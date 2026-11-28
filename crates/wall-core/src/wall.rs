@@ -561,6 +561,28 @@ pub struct PanelsFrame {
     pub palette: PanelSize,
 }
 
+/// One relationship drawn between two terminals on the wall (`wall.graph`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphEdgeFrame {
+    pub kind: crate::graph::EdgeKind,
+    /// The nodes it runs between (`name@host`, or a terminal id).
+    pub from: String,
+    pub to: String,
+    pub from_terminal: String,
+    pub to_terminal: String,
+    /// The two windows in world units, title bars included.
+    pub from_rect: Rect,
+    pub to_rect: Rect,
+    /// Just under the nearer-back of the two windows, so it passes beneath both.
+    pub z: f64,
+    /// Messages sent (1 for spawn and link).
+    pub count: u32,
+    /// A live message's pulse, `1.0` as it arrives down to `0.0`.
+    pub pulse: f64,
+    /// A link's label, or the last message's start.
+    pub label: Option<String>,
+}
+
 /// Complete plain-data description of one rendered frame of the wall.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallFrame {
@@ -588,6 +610,8 @@ pub struct WallFrame {
     pub menu: Option<OpenMenu>,
     pub palette_open: bool,
     pub panels: PanelsFrame,
+    /// The relationships drawn between terminals (`wall.graph`); empty when hidden.
+    pub graph_edges: Vec<GraphEdgeFrame>,
 }
 
 // ── Internal pending state ───────────────────────────────────────────────────
@@ -638,6 +662,8 @@ struct WallCore {
     bus_stale: Option<crate::sidebar::BusStale>,
     /// How the wall is running and a switch under way (`wall.mode`).
     run_mode: crate::run_mode::RunModeState,
+    /// Who is related to whom: recorded messages and drawn links (`wall.graph`).
+    graph: crate::graph::AgentGraph,
     /// True when the local `agents` extra `termd` namespace is connected (`--wall-extra-ns agents`),
     /// so `wall.attach` prefers direct local subscription (`gx-<name>`) over spawning a shell wrapper.
     agents_extra_connected: bool,
@@ -1426,6 +1452,7 @@ impl WallCore {
             bus_reason: "no gomuxai snapshot yet".to_owned(),
             bus_stale: None,
             run_mode: crate::run_mode::RunModeState::default(),
+            graph: crate::graph::AgentGraph::default(),
             agents_extra_connected: false,
             agent_program: None,
             platform: opts.platform,
@@ -3182,10 +3209,12 @@ impl WallCore {
             palette: self.model.store().palette_size(),
         };
 
+        let (graph_edges, graph_pulsing) = self.graph_edge_frames(&terminals, &title_bars);
         let animating = self.model.camera().moving()
             || pointer_gliding
             || self.fullscreen.settling()
-            || self.close_hold.is_some();
+            || self.close_hold.is_some()
+            || graph_pulsing;
 
         WallFrame {
             camera,
@@ -3206,7 +3235,121 @@ impl WallCore {
             menu: self.model.menu().cloned(),
             palette_open: self.palette_open,
             panels,
+            graph_edges,
         }
+    }
+
+    /// The node `name` names: an agent as the fleet names it (`name@host`; a bare
+    /// name is this host's), a terminal an agent is in as that agent, and any other
+    /// terminal by its id.
+    fn graph_node_id(&self, name: &str) -> String {
+        let name = name.trim();
+        if self.model.terminal(name).is_some() {
+            return match self.title_parts(name).1 {
+                Some(agent) if self.model.terminal(&agent).is_none() => self.graph_node_id(&agent),
+                _ => name.to_string(),
+            };
+        }
+        if let Some(a) = find_bus_agent(self.bus.as_ref(), name) {
+            return a.target;
+        }
+        match self.bus.as_ref().and_then(|s| s.host.as_deref()).filter(|h| !h.is_empty()) {
+            Some(host) if !name.contains('@') => format!("{name}@{host}"),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Both ends of an edge as node ids, or why they name none.
+    fn graph_ends(&self, from: &str, to: &str) -> Result<(String, String), String> {
+        let f = self.graph_node_id(from);
+        let t = self.graph_node_id(to);
+        if f.is_empty() || t.is_empty() {
+            return Err("an edge needs two ends: an agent (name or name@host) or a terminal id".to_string());
+        }
+        if f == t {
+            return Err(format!("an edge needs two different ends, not {f} twice"));
+        }
+        Ok((f, t))
+    }
+
+    /// The fleet and the shown terminals, joined with what the graph records.
+    fn graph_view(&self) -> crate::graph::GraphView {
+        use crate::graph::{FleetNode, WallTerminal};
+        let mut fleet = Vec::new();
+        for h in bus_hosts(self.bus.as_ref()) {
+            for a in h.agents {
+                let parent = (!a.agent.parent.is_empty()).then(|| {
+                    if a.agent.parent.contains('@') || h.host.is_empty() {
+                        a.agent.parent.clone()
+                    } else {
+                        format!("{}@{}", a.agent.parent, h.host)
+                    }
+                });
+                fleet.push(FleetNode { target: a.target.clone(), parent, status: a.agent.status.clone() });
+            }
+        }
+        let terminals: Vec<WallTerminal> = self
+            .model
+            .shown_order()
+            .iter()
+            .map(|id| WallTerminal {
+                id: id.clone(),
+                agent: self.title_parts(id).1.map(|a| self.graph_node_id(&a)),
+            })
+            .collect();
+        self.graph.view(&fleet, &terminals)
+    }
+
+    /// The edges to draw this frame, and whether a message is still pulsing.
+    fn graph_edge_frames(
+        &self,
+        terminals: &[TerminalFrame],
+        title_bars: &[TitleBarFrame],
+    ) -> (Vec<GraphEdgeFrame>, bool) {
+        if !self.graph.shown || self.fullscreen.active() {
+            return (Vec::new(), false);
+        }
+        let view = self.graph_view();
+        let window = |id: &str| -> Option<(Rect, f64)> {
+            let t = terminals.iter().find(|t| t.id == id)?;
+            let mut r = t.body_rect;
+            if let Some(b) = title_bars.iter().find(|b| b.terminal_id == id) {
+                r.min_x = r.min_x.min(b.rect.min_x);
+                r.min_y = r.min_y.min(b.rect.min_y);
+                r.max_x = r.max_x.max(b.rect.max_x);
+                r.max_y = r.max_y.max(b.rect.max_y);
+            }
+            Some((r, t.z))
+        };
+        let mut pulsing = false;
+        let mut out = Vec::new();
+        for e in &view.edges {
+            let (Some(ft), Some(tt)) = (e.from_terminal.as_deref(), e.to_terminal.as_deref()) else {
+                continue;
+            };
+            if ft == tt {
+                continue;
+            }
+            let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
+                continue;
+            };
+            let pulse = e.pulse(self.now_ms);
+            pulsing |= pulse > 0.0;
+            out.push(GraphEdgeFrame {
+                kind: e.kind,
+                from: e.from.clone(),
+                to: e.to.clone(),
+                from_terminal: ft.to_string(),
+                to_terminal: tt.to_string(),
+                from_rect: fr,
+                to_rect: tr,
+                z: fz.min(tz) - 0.05,
+                count: e.count,
+                pulse,
+                label: e.label.clone(),
+            });
+        }
+        (out, pulsing)
     }
 
     fn agent_footprint_changed(&mut self, id: &str) {
@@ -3939,6 +4082,51 @@ impl WallApi for WallCore {
         let to = self.run_mode.fail()?;
         self.model.notify(format!("the switch to {} failed: {}", to.as_str(), text.trim()), self.now_ms);
         Some(to)
+    }
+
+    fn graph_view(&self) -> crate::graph::GraphView {
+        WallCore::graph_view(self)
+    }
+
+    fn graph_shown(&self) -> bool {
+        self.graph.shown
+    }
+
+    fn set_graph_shown(&mut self, on: bool) -> Result<(), String> {
+        self.graph.shown = on;
+        self.model.notify_changed();
+        Ok(())
+    }
+
+    fn graph_message(&mut self, from: &str, to: &str, text: &str) -> Result<(String, String, u32), String> {
+        let (f, t) = self.graph_ends(from, to)?;
+        let n = self.graph.note_message(&f, &t, text, None, Some(self.now_ms));
+        self.model.notify_changed();
+        Ok((f, t, n))
+    }
+
+    fn graph_link(&mut self, from: &str, to: &str, label: &str) -> Result<(String, String, bool), String> {
+        let (f, t) = self.graph_ends(from, to)?;
+        let new = self.graph.link(&f, &t, label);
+        self.model.notify_changed();
+        Ok((f, t, new))
+    }
+
+    fn graph_unlink(&mut self, from: &str, to: &str) -> Result<bool, String> {
+        let (f, t) = self.graph_ends(from, to)?;
+        let had = self.graph.unlink(&f, &t);
+        if had {
+            self.model.notify_changed();
+        }
+        Ok(had)
+    }
+
+    fn graph_clear(&mut self, messages: bool, links: bool) -> usize {
+        let n = self.graph.clear(messages, links);
+        if n > 0 {
+            self.model.notify_changed();
+        }
+        n
     }
 
     fn bus_view(&self) -> BusView {
@@ -5754,6 +5942,32 @@ impl Wall {
         self.router.context.bus = snapshot;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
+    }
+
+    /// Record a message `from` sent `to` (agents or terminals, as `wall.graph.message`
+    /// takes them), seen by the host: `at` is when its source says it was sent, and
+    /// `live` that it was sent just now (it pulses along its edge) rather than read
+    /// from a backlog. The edge's count.
+    pub fn note_message(&mut self, from: &str, to: &str, text: &str, at: Option<&str>, live: bool) -> u32 {
+        let c = &mut self.router.context;
+        let (f, t) = (c.graph_node_id(from), c.graph_node_id(to));
+        if f.is_empty() || t.is_empty() || f == t {
+            return 0;
+        }
+        let arrived = live.then_some(c.now_ms);
+        let n = c.graph.note_message(&f, &t, text, at, arrived);
+        c.model.notify_changed();
+        n
+    }
+
+    /// Whether the wall draws the graph's edges (`wall.graph show|hide`).
+    pub fn graph_shown(&self) -> bool {
+        self.router.context.graph.shown
+    }
+
+    /// Who is related to whom, now (`wall.graph`).
+    pub fn graph_view(&self) -> crate::graph::GraphView {
+        self.router.context.graph_view()
     }
 
     /// Say how this wall was started (live or compiled, its tree, build and log), which

@@ -65,7 +65,7 @@ pub use renderer::{
 };
 #[cfg(feature = "wgpu")]
 pub use replay::render_replay_offscreen;
-pub use shapes::{DashStyle, DotShape, LeaderShape, LineShape, PolygonShape, RectShape, Shape};
+pub use shapes::{DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape};
 #[cfg(feature = "egui-ui")]
 pub use ui::{
     DebugHudInput, HudTerminalInfo, PaintedUi, UiEventOutcome, UiFrame, WallUi,

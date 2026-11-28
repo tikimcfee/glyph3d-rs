@@ -22,6 +22,7 @@ pub mod commands;
 pub mod config;
 pub mod dock;
 pub mod fullscreen;
+pub mod graph;
 pub mod groups;
 pub mod import;
 pub mod keymap;

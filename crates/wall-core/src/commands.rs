@@ -823,6 +823,35 @@ pub trait WallApi {
         None
     }
 
+    // ── Relationships (`wall.graph`, [`crate::graph`]) ───────────────────
+    /// The nodes and edges as they are now.
+    fn graph_view(&self) -> crate::graph::GraphView {
+        crate::graph::GraphView::default()
+    }
+    /// Whether the wall draws the edges.
+    fn graph_shown(&self) -> bool {
+        false
+    }
+    fn set_graph_shown(&mut self, _on: bool) -> Result<(), String> {
+        Err("this wall keeps no graph".to_string())
+    }
+    /// Record a message: its two ends as node ids, and the edge's count.
+    fn graph_message(&mut self, _from: &str, _to: &str, _text: &str) -> Result<(String, String, u32), String> {
+        Err("this wall keeps no graph".to_string())
+    }
+    /// Draw or relabel a link: its two ends as node ids, and whether it is new.
+    fn graph_link(&mut self, _from: &str, _to: &str, _label: &str) -> Result<(String, String, bool), String> {
+        Err("this wall keeps no graph".to_string())
+    }
+    /// Remove a link; whether there was one.
+    fn graph_unlink(&mut self, _from: &str, _to: &str) -> Result<bool, String> {
+        Err("this wall keeps no graph".to_string())
+    }
+    /// Forget recorded messages and/or links; how many edges went.
+    fn graph_clear(&mut self, _messages: bool, _links: bool) -> usize {
+        0
+    }
+
     // ── gomuxai bus, Agent View & relay token ────────────────────────────
     fn bus_view(&self) -> BusView;
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
@@ -2282,8 +2311,8 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.mode",
-        "[live [tree]|compiled|finish [tree]|report <text>|failed <text>]",
-        "How the wall is running (live under relax, or compiled) and switching between them: live boots a source tree under relax, compiled starts the installed build, finish builds the tree, installs it and starts that",
+        "[live [tree]|compiled|finish [tree]|restart|report <text>|failed <text>]",
+        "How the wall is running (live under relax, or compiled) and switching between them: live boots a source tree under relax, compiled starts the installed build, finish builds the tree, installs it and starts that, restart starts this wall's mode again",
         |args, wall| {
             use crate::run_mode::ModeSwitch;
             let Some(word) = args.first() else {
@@ -2315,10 +2344,17 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     None => Err("no switch is under way".to_string()),
                 },
                 w => {
-                    let Some(to) = ModeSwitch::parse(w) else {
-                        return Err(format!(
-                            "wall.mode takes live|compiled|finish|report|failed, not '{w}'"
-                        ));
+                    let to = if w == "restart" {
+                        if !rest.is_empty() {
+                            return Err("wall.mode restart takes no tree: it boots the one this wall runs".to_string());
+                        }
+                        wall.run_mode().restart_switch().ok_or_else(|| {
+                            "this wall was not told how it was started, so it cannot restart".to_string()
+                        })?
+                    } else {
+                        ModeSwitch::parse(w).ok_or_else(|| {
+                            format!("wall.mode takes live|compiled|finish|restart|report|failed, not '{w}'")
+                        })?
                     };
                     if to == ModeSwitch::Compiled && !rest.is_empty() {
                         return Err("wall.mode compiled starts the installed build and takes no tree".to_string());
@@ -2335,6 +2371,145 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     ))
                 }
             }
+        },
+    );
+
+    reg(
+        router,
+        "wall.graph",
+        "[show|hide]",
+        "Who is related to whom: every agent and terminal as a node, and the edges between them (spawn: who spawned whom; message: who sent whom messages; link: drawn with wall.graph.link). show or hide draws or hides the edges between terminals",
+        |args, wall| {
+            match args.first().map(String::as_str) {
+                Some(w @ ("show" | "hide")) => {
+                    wall.set_graph_shown(w == "show")?;
+                    return Ok(CommandReply::ok(
+                        format!("the graph's edges are {}", if w == "show" { "shown" } else { "hidden" }),
+                        Some(json!({ "shown": w == "show" })),
+                    ));
+                }
+                Some(w) => return Err(format!("wall.graph takes show or hide, not '{w}'")),
+                None => {}
+            }
+            let v = wall.graph_view();
+            let shown = wall.graph_shown();
+            let mut out = vec![format!(
+                "graph {}: {} nodes, {} edges",
+                if shown { "shown" } else { "hidden" },
+                v.nodes.len(),
+                v.edges.len()
+            )];
+            for n in &v.nodes {
+                let mut line = format!("node {} {}", n.id, if n.agent { "agent" } else { "terminal" });
+                if n.agent {
+                    match &n.terminal {
+                        Some(t) => line.push_str(&format!(" on {t}")),
+                        None => line.push_str(" (no terminal)"),
+                    }
+                }
+                if let Some(st) = n.status.as_deref().filter(|s| !s.is_empty()) {
+                    line.push_str(&format!(" {st}"));
+                }
+                out.push(line);
+            }
+            for e in &v.edges {
+                let mut line = format!("edge {} {} -> {}", e.kind.as_str(), e.from, e.to);
+                if e.kind == crate::graph::EdgeKind::Message {
+                    line.push_str(&format!(" x{}", e.count));
+                }
+                if let Some(at) = &e.last_at {
+                    line.push_str(&format!(" last {at}"));
+                }
+                if let Some(l) = &e.label {
+                    line.push_str(&format!(" \"{l}\""));
+                }
+                if e.from_terminal.is_none() || e.to_terminal.is_none() {
+                    line.push_str(" (not drawn: an end has no terminal)");
+                }
+                out.push(line);
+            }
+            let data = json!({
+                "shown": shown,
+                "nodes": v.nodes.iter().map(|n| json!({
+                    "id": n.id, "agent": n.agent, "terminal": n.terminal, "status": n.status,
+                })).collect::<Vec<_>>(),
+                "edges": v.edges.iter().map(|e| json!({
+                    "kind": e.kind.as_str(), "from": e.from, "to": e.to, "count": e.count,
+                    "label": e.label, "last_at": e.last_at,
+                    "from_terminal": e.from_terminal, "to_terminal": e.to_terminal,
+                })).collect::<Vec<_>>(),
+            });
+            Ok(CommandReply::ok(out.join("\n"), Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.graph.message",
+        "<from> <to> [text…]",
+        "Record that one agent sent another a message (the host records `agent send`s itself): its edge counts it, and it pulses along the edge as it arrives",
+        |args, wall| {
+            let (Some(from), Some(to)) = (args.first(), args.get(1)) else {
+                return Err("usage: wall.graph.message <from> <to> [text…]".to_string());
+            };
+            let text = args[2..].join(" ");
+            let (f, t, n) = wall.graph_message(from, to, &text)?;
+            Ok(CommandReply::ok(
+                format!("{f} -> {t}: {n} message{}", if n == 1 { "" } else { "s" }),
+                Some(json!({ "from": f, "to": t, "count": n })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.graph.link",
+        "<from> <to> [label…]",
+        "Draw an edge of your own between two agents or terminals, with a label (\"reviews\", \"waits on\"); again with a new label relabels it",
+        |args, wall| {
+            let (Some(from), Some(to)) = (args.first(), args.get(1)) else {
+                return Err("usage: wall.graph.link <from> <to> [label…]".to_string());
+            };
+            let label = args[2..].join(" ");
+            let (f, t, new) = wall.graph_link(from, to, &label)?;
+            Ok(CommandReply::ok(
+                format!("{} {f} -> {t}{}", if new { "linked" } else { "relabelled" }, if label.is_empty() { String::new() } else { format!(" \"{}\"", label.trim()) }),
+                Some(json!({ "from": f, "to": t, "new": new })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.graph.unlink",
+        "<from> <to>",
+        "Remove an edge drawn with wall.graph.link (either way round)",
+        |args, wall| {
+            let (Some(from), Some(to)) = (args.first(), args.get(1)) else {
+                return Err("usage: wall.graph.unlink <from> <to>".to_string());
+            };
+            if wall.graph_unlink(from, to)? {
+                Ok(CommandReply::ok(format!("unlinked {from} and {to}"), None))
+            } else {
+                Err(format!("no link between {from} and {to}"))
+            }
+        },
+    );
+
+    reg(
+        router,
+        "wall.graph.clear",
+        "[messages|links|all]",
+        "Forget the recorded messages, the drawn links, or both (default: all); spawn edges come from the fleet and stay",
+        |args, wall| {
+            let (m, l) = match args.first().map(String::as_str) {
+                None | Some("all") => (true, true),
+                Some("messages") => (true, false),
+                Some("links") => (false, true),
+                Some(w) => return Err(format!("wall.graph.clear takes messages, links or all, not '{w}'")),
+            };
+            let n = wall.graph_clear(m, l);
+            Ok(CommandReply::ok(format!("cleared {n} edge{}", if n == 1 { "" } else { "s" }), Some(json!({ "cleared": n }))))
         },
     );
 
@@ -3632,8 +3807,8 @@ mod tests {
         let r = wall_router();
         let cmds = r.list_commands();
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
-        // + call + help.
-        assert_eq!(cmds.len(), 60);
+        // + the five wall.graph verbs + call + help.
+        assert_eq!(cmds.len(), 65);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

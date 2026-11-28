@@ -90,6 +90,8 @@ pub struct TopbarInput<'a> {
     pub palette_verb: &'a str,
     /// The live/compiled switch, beside the name; `None` when the wall cannot switch.
     pub mode_button: Option<&'a wall_core::run_mode::ModeButton>,
+    /// The restart beside it (`wall.mode restart`); `None` when there is none to offer.
+    pub restart_button: Option<&'a wall_core::run_mode::ModeButton>,
 }
 
 impl Default for TopbarInput<'static> {
@@ -111,6 +113,7 @@ impl Default for TopbarInput<'static> {
             help_open: false,
             palette_verb: DEFAULT_PALETTE_VERB,
             mode_button: None,
+            restart_button: None,
         }
     }
 }
@@ -200,14 +203,19 @@ pub fn show(
         input.palette_verb
     };
 
-    let mut row_labels: Vec<&str> = input.mode_button.iter().map(|b| b.label.as_str()).collect();
+    let mut row_labels: Vec<&str> = input
+        .mode_button
+        .iter()
+        .chain(input.restart_button.iter())
+        .map(|b| b.label.as_str())
+        .collect();
     row_labels.extend(["+ terminal", "fit all", &find_label, &list_label, &status_label, "settings", "?"]);
     let single_row_w = measure_single_row_width(ctx, input.wall_name, &row_labels);
     let target_w = single_row_w.min(max_bar_width);
     let start_x = (buttons_right - target_w).max(buttons_left_min);
 
     let area_resp = egui::Area::new(egui::Id::new("wall_topbar"))
-        .order(egui::Order::Foreground)
+        .order(super::layer::CHROME)
         .fixed_pos(egui::pos2(start_x, TOPBAR_TOP_PX))
         .default_width(target_w + 2.0)
         .fade_in(false)
@@ -235,6 +243,18 @@ pub fn show(
                     }
                 } else {
                     state.button_rects.remove("mode");
+                }
+                if let Some(restart) = input.restart_button {
+                    let style = if restart.live { ButtonStyle::Live } else { ButtonStyle::Idle };
+                    let (clicked, r) = draw_topbar_button_styled(ui, &restart.label, style, &restart.tooltip);
+                    state.button_rects.insert("restart", r);
+                    if clicked {
+                        if let Some(verb) = &restart.verb {
+                            out.push(verb.clone());
+                        }
+                    }
+                } else {
+                    state.button_rects.remove("restart");
                 }
 
                 let (spawn_clicked, spawn_r) = draw_topbar_button_with_rect(
@@ -770,5 +790,41 @@ mod tests {
             let _ = show(ctx, &mut state, &input, &mut verbs);
         });
         assert!(!state.button_rects.contains_key("mode"));
+    }
+
+    #[test]
+    fn the_restart_button_sits_after_the_mode_button_and_runs_a_restart() {
+        use wall_core::run_mode::ModeButton;
+        let ctx = make_ctx();
+        let mut state = TopbarState::default();
+        let mode = ModeButton {
+            label: "live · finish".to_string(),
+            tooltip: "Live".to_string(),
+            verb: Some("wall.mode finish".to_string()),
+            live: true,
+        };
+        let restart = ModeButton {
+            label: "restart".to_string(),
+            verb: Some("wall.mode restart".to_string()),
+            ..mode.clone()
+        };
+        let input = TopbarInput {
+            wall_name: "rs-wall",
+            mode_button: Some(&mode),
+            restart_button: Some(&restart),
+            ..TopbarInput::default()
+        };
+        let mut verbs = Vec::new();
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        let (m, r) = (state.button_rects["mode"], state.button_rects["restart"]);
+        assert!(m.max.x <= r.min.x && r.max.x <= state.button_rects["spawn"].min.x, "{m:?} {r:?}");
+        assert_eq!(click_at(&ctx, &mut state, &input, r), vec!["wall.mode restart"]);
+        let input = TopbarInput { restart_button: None, ..input };
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        assert!(!state.button_rects.contains_key("restart"));
     }
 }

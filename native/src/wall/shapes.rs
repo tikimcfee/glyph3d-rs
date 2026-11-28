@@ -106,6 +106,17 @@ pub struct DotShape {
     pub radius_px: f32,
 }
 
+/// Open world-space polyline (a graph edge's curve): its dash pattern runs on
+/// along it from segment to segment rather than starting again at each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathShape {
+    pub points: Vec<Vec2>,
+    pub z: f32,
+    pub color: [f32; 4],
+    pub width_px: f32,
+    pub dash: DashStyle,
+}
+
 /// One vector shape drawn in world space at a world `z` by [`super::WallRenderer`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
@@ -114,6 +125,7 @@ pub enum Shape {
     Polygon(PolygonShape),
     Leader(LeaderShape),
     Dot(DotShape),
+    Path(PathShape),
 }
 
 impl Shape {
@@ -125,6 +137,7 @@ impl Shape {
             Self::Polygon(p) => p.z,
             Self::Leader(l) => l.z,
             Self::Dot(d) => d.z,
+            Self::Path(p) => p.z,
         }
     }
 }
@@ -334,6 +347,39 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                 }
             }
         }
+        Shape::Path(p) => {
+            if p.points.len() < 2 || p.width_px <= 0.0 || p.color[3] <= 0.0 {
+                return;
+            }
+            let (dash_px, gap_px) = if p.dash.is_dashed() {
+                (p.dash.dash_px, p.dash.gap_px)
+            } else {
+                (0.0, 0.0)
+            };
+            let safe_zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+            let mut offset_px = 0.0_f32;
+            for w in p.points.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let seg_px = (b - a).length() * safe_zoom;
+                if seg_px < 1e-4 {
+                    continue;
+                }
+                emit(
+                    false,
+                    ShapeGpu {
+                        geom: [a.x, a.y, b.x, b.y],
+                        extra: [p.width_px, dash_px, gap_px, offset_px],
+                        fill_color: [0.0; 4],
+                        stroke_color: p.color,
+                        z: p.z,
+                        kind: SHAPE_KIND_LINE,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                );
+                offset_px += seg_px;
+            }
+        }
     }
 }
 
@@ -483,6 +529,24 @@ mod tests {
         });
         assert_eq!(tris, 2);
         assert_eq!(offsets, vec![0.0, 100.0, 150.0, 250.0]);
+    }
+
+    #[test]
+    fn expand_path_is_open_and_runs_its_dashes_on() {
+        let path = Shape::Path(PathShape {
+            points: vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 5.0)],
+            z: 1.0,
+            color: [0.5, 0.7, 1.0, 0.85],
+            width_px: 1.5,
+            dash: DashStyle::new(6.0, 4.0),
+        });
+        let mut offsets = Vec::new();
+        expand_shape(&path, 10.0, |_, g| {
+            assert_eq!(g.kind, SHAPE_KIND_LINE);
+            offsets.push(g.extra[3]);
+        });
+        // Two segments, no closing one back to the start.
+        assert_eq!(offsets, vec![0.0, 100.0]);
     }
 
     #[test]

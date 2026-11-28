@@ -12,10 +12,11 @@ use wall_core::wall::{TerminalFrame, WallFrame as DescribedFrame};
 
 use super::camera::WallCamera;
 use super::chrome::{
-    ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc, FullscreenVeilDesc, GroupFrameDesc,
+    ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc,
+    GraphEdgeStyle, GroupFrameDesc,
     LassoDesc, MapLabelDesc, MapLabelGeometry, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc,
     SelectionOutlineDesc, TitleBarDesc, push_drop_preview, push_fullscreen_veil, push_group_frame,
-    push_lasso, push_map_label, push_notice, push_scrollback_indicator, push_selection_outline,
+    push_graph_edge, push_lasso, push_map_label, push_notice, push_scrollback_indicator, push_selection_outline,
     push_title_bar,
 };
 
@@ -366,6 +367,30 @@ pub fn describe_frame_chrome_with_options(
                 rect: to_world_rect(drop.rect),
                 z: Z_OVERLAY + 1.0,
                 accepted: drop.ok,
+            },
+        );
+    }
+
+    // 5b. Graph edges (`wall.graph`): under the windows they join, culled with them.
+    for edge in &described.graph_edges {
+        let (from_rect, to_rect) = (to_world_rect(edge.from_rect), to_world_rect(edge.to_rect));
+        if !from_rect.union(to_rect).intersects(visible) {
+            continue;
+        }
+        push_graph_edge(
+            shapes,
+            view,
+            &GraphEdgeDesc {
+                from_rect,
+                to_rect,
+                z: edge.z as f32,
+                style: match edge.kind {
+                    wall_core::graph::EdgeKind::Spawn => GraphEdgeStyle::Spawn,
+                    wall_core::graph::EdgeKind::Message => GraphEdgeStyle::Message,
+                    wall_core::graph::EdgeKind::Link => GraphEdgeStyle::Link,
+                },
+                count: edge.count,
+                pulse: edge.pulse as f32,
             },
         );
     }

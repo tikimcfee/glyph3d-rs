@@ -16,6 +16,11 @@
 //! (`wall.mode report`), and goes back to normal if the switch fails
 //! (`wall.mode failed`).
 //!
+//! A restart (`wall.mode restart`, the topbar's `restart` beside the mode
+//! button, 2026-11-28) is the switch into the mode the wall is in: a live wall
+//! boots its tree under relax again (what an edit relax holds for a restart
+//! needs), a compiled one starts the installed build again.
+//!
 //! This module is the model: what the wall knows of its own start, whether a
 //! switch is under way, and what the button says. Starting processes is the
 //! host's (`WallEffect::SwitchMode`).
@@ -184,6 +189,39 @@ impl RunModeState {
         self.switching.take().map(|s| s.to)
     }
 
+    /// The switch a restart is: into the mode this wall is in. `None` when the
+    /// host never said how it was started.
+    pub fn restart_switch(&self) -> Option<ModeSwitch> {
+        Some(match self.info.as_ref()?.mode {
+            RunMode::Live => ModeSwitch::Live,
+            RunMode::Compiled => ModeSwitch::Compiled,
+        })
+    }
+
+    /// The topbar's restart button, beside [`Self::button`]: `None` when the
+    /// wall cannot switch, or a switch is under way (the mode button says so).
+    pub fn restart_button(&self) -> Option<ModeButton> {
+        let info = self.info.as_ref()?;
+        if self.switching.is_some() {
+            return None;
+        }
+        let live = info.mode == RunMode::Live;
+        let tooltip = if live {
+            let tree = info.tree.as_deref()?;
+            format!(
+                "Restart: boot {tree} under relax again, for an edit relax holds until a restart (a struct that changed its layout).\nThe terminals and the layout carry over."
+            )
+        } else {
+            "Restart: start the installed build again.\nThe terminals and the layout carry over.".to_string()
+        };
+        Some(ModeButton {
+            label: "restart".to_string(),
+            tooltip,
+            verb: Some("wall.mode restart".to_string()),
+            live,
+        })
+    }
+
     /// The topbar's button: `None` when the wall cannot switch.
     pub fn button(&self) -> Option<ModeButton> {
         let info = self.info.as_ref()?;
@@ -322,6 +360,24 @@ mod tests {
         assert_eq!(st.fail(), Some(ModeSwitch::Finish));
         assert_eq!(st.fail(), None);
         assert_eq!(st.button().unwrap().verb.as_deref(), Some("wall.mode finish"), "back as it was");
+    }
+
+    #[test]
+    fn a_restart_is_the_switch_into_the_mode_the_wall_is_in() {
+        let live = state(RunMode::Live, Some("/src/wall-live"));
+        assert_eq!(live.restart_switch(), Some(ModeSwitch::Live));
+        let b = live.restart_button().unwrap();
+        assert_eq!((b.label.as_str(), b.verb.as_deref(), b.live), ("restart", Some("wall.mode restart"), true));
+        assert!(b.tooltip.contains("/src/wall-live"), "{}", b.tooltip);
+        let compiled = state(RunMode::Compiled, None);
+        assert_eq!(compiled.restart_switch(), Some(ModeSwitch::Compiled));
+        assert!(compiled.restart_button().unwrap().tooltip.contains("installed build"));
+        // A live wall with no tree cannot boot it again; a switch under way hides it.
+        assert_eq!(state(RunMode::Live, None).restart_button(), None);
+        let mut busy = state(RunMode::Live, Some("/src/wall-live"));
+        busy.begin(ModeSwitch::Live, None).unwrap();
+        assert_eq!(busy.restart_button(), None);
+        assert_eq!(RunModeState::default().restart_switch(), None);
     }
 
     #[test]

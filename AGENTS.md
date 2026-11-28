@@ -139,7 +139,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     (`Wall`, `WallModel`, `Groups`, `split`, `WallFullscreen`, `WallNames`,
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
-    `run_mode` (live or compiled, and the switch, `wall.mode`),
+    `run_mode` (live or compiled, and the switch, `wall.mode`, restart
+    included), `graph` (who is related to whom: spawn edges from the fleet,
+    message edges from `agent history`, links drawn with `wall.graph.link`;
+    `wall.graph`, 2026-11-28),
     `WallStore`, and `import` for browser `localStorage` exports). Depends on
     `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
     GPU, or socket.
@@ -153,7 +156,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   - `crates/agent-feed` — background `gomuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over
-    `agent transcript <id> --follow` with tail-window `load_earlier`). Depends
+    `agent transcript <id> --follow` with tail-window `load_earlier`, and
+    `MessagePoller` over `agent history --json` for who sent whom a message). Depends
     on `std` and `serde`/`serde_json` alone: must not depend on a window, GPU,
     or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
@@ -182,7 +186,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   `glyph_schema.mjs`, generated from the schema.
 - `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
   repro helpers, and the terminal-wall scripts (2026-11-26):
-  `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
+  `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a
+  stub fleet and command log: spawn, backlog and live message edges, and the
+  `wall.graph` verbs), `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
   scratch-daemon + window + `wallctl` gesture and selection-lifetime smoke
   checks), `tools/wall-relax.sh` (runs the wall under Makepad's `relax` JIT
   against a scratch daemon with `GLYPH_WALL_SHADER_DIR=native/src/shaders` live
@@ -191,8 +197,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   throughput, wake-rate, and zero-frame idle CPU harness against scratch
   daemons), `tools/wall-mode.sh` (2026-11-27: switches a wall between live
   editing under relax and compiled: `live`, `compiled`, or `finish`, which
-  builds, installs and starts the build; the topbar's `edit live` /
-  `live · finish` button and `wallctl wall.mode` run it in a terminal of the
+  builds, installs and starts the build; `wall.mode restart` boots the
+  mode the wall is in again, for an edit relax holds until a restart; the
+  topbar's `edit live` / `live · finish` and `restart` buttons and `wallctl wall.mode` run it in a terminal of the
   `wall-host` termd namespace, which then hosts the new wall, and the new
   wall takes the namespace over from the old one once it has booted,
   terminals and layout included), and `tools/wall-bundle.sh` (packages `target/bundle/Glyph3D Wall.app`

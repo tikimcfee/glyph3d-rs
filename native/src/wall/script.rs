@@ -1544,6 +1544,21 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
         ));
     }
 
+    // The relationships drawn between windows (`wall.graph`; `wall.graph` lists them all).
+    for e in &described.graph_edges {
+        lines.push(format!(
+            "graph_edge {} {}->{} terminals={}->{} count={} pulse={:.2} label={:?}",
+            e.kind.as_str(),
+            e.from,
+            e.to,
+            e.from_terminal,
+            e.to_terminal,
+            e.count,
+            e.pulse,
+            e.label.as_deref().unwrap_or(""),
+        ));
+    }
+
     lines.join("\n")
 }
 

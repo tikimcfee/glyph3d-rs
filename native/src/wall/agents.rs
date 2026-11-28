@@ -460,6 +460,11 @@ pub struct WallAgents {
     feed_requested: bool,
     bus_requested: bool,
     last_notice: Option<String>,
+    /// This host's sends, for the graph's message edges: running while the graph is
+    /// shown and a terminal on the wall is an agent's.
+    messages: Option<agent_feed::messages::MessagePoller>,
+    cli: AgentCli,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl WallAgents {
@@ -480,6 +485,8 @@ impl WallAgents {
         let followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let cli = opts.cli.clone();
+        let wake_messages = Arc::clone(&wake);
         let control_bg = Arc::clone(&control);
         let inbox_bg = Arc::clone(&inbox);
         let fleet_bg = Arc::clone(&fleet_slot);
@@ -512,6 +519,9 @@ impl WallAgents {
             feed_requested: false,
             bus_requested: false,
             last_notice: None,
+            messages: None,
+            cli,
+            wake: wake_messages,
         }
     }
 
@@ -948,6 +958,26 @@ impl WallAgents {
             || wall.palette_open()
             || self.bus_requested;
         let want_sessions_poll = any_open_view;
+
+        // 10. Who sent whom a message (`agent history`), while the graph can draw it.
+        let want_messages = wall.graph_shown() && self.any_agent_terminal(wall);
+        if want_messages && self.messages.is_none() {
+            let wake = Arc::clone(&self.wake);
+            self.messages = Some(agent_feed::messages::MessagePoller::start(
+                self.cli.clone(),
+                agent_feed::messages::DEFAULT_POLL_INTERVAL,
+                move || wake(),
+            ));
+        } else if !want_messages {
+            self.messages = None;
+        }
+        if let Some(poller) = &self.messages {
+            for (m, live) in poller.drain() {
+                if wall.note_message(&m.from, &m.to, &m.text, Some(&m.at), live) > 0 {
+                    wall_mutated = true;
+                }
+            }
+        }
 
         {
             let (lock, cvar) = &*self.control;

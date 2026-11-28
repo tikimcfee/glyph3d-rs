@@ -4456,3 +4456,100 @@ fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
     h.pump();
     assert_eq!(h.mode_switches[1], (ModeSwitch::Finish, "/src/other tree".to_string()));
 }
+
+#[test]
+fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
+    use wall_core::graph::{EdgeKind, PULSE_MS};
+    let mut h = Harness::new();
+    let agent = |name: &str, host: &str, parent: &str| GomuxAgent {
+        name: name.to_owned(),
+        host: Some(host.to_owned()),
+        parent: parent.to_owned(),
+        live: true,
+        status: Some("idle".to_owned()),
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(
+        Some(GomuxSnapshot {
+            gen: 1,
+            host: Some("m2".to_owned()),
+            agents: vec![agent("lead", "m2", ""), agent("ui", "m2", "lead"), agent("far", "hub", "")],
+            ..Default::default()
+        }),
+        "",
+    );
+    h.run_ok("wall.attach lead");
+    h.pump();
+    h.run_ok("wall.attach ui");
+    h.pump();
+    h.settle();
+
+    // The spawn edge is read off the fleet and drawn between the two terminals.
+    let listed = h.wall.run("wall.graph");
+    assert!(listed.text.contains("edge spawn lead@m2 -> ui@m2"), "{}", listed.text);
+    assert!(listed.text.contains("node far@hub agent (no terminal)"), "{}", listed.text);
+    let f = h.frame();
+    assert_eq!(f.graph_edges.len(), 1, "{:?}", f.graph_edges);
+    let spawn = &f.graph_edges[0];
+    assert_eq!((spawn.kind, spawn.from.as_str(), spawn.to.as_str()), (EdgeKind::Spawn, "lead@m2", "ui@m2"));
+    assert_ne!(spawn.from_terminal, spawn.to_terminal);
+    assert!(spawn.from_rect.width() > 0.0 && spawn.to_rect.width() > 0.0);
+    assert!(!f.animating, "a spawn edge does not animate");
+
+    // A message, named the way an agent names its peer (bare: this host's), pulses.
+    let sent = h.wall.run("wall.graph.message lead ui review the menu fix");
+    assert_eq!(sent.text, "OK: lead@m2 -> ui@m2: 1 message");
+    let f = h.frame();
+    let msg = f.graph_edges.iter().find(|e| e.kind == EdgeKind::Message).expect("drawn");
+    assert_eq!((msg.count, msg.label.as_deref()), (1, Some("review the menu fix")));
+    assert!(msg.pulse > 0.99 && f.animating, "pulse {}", msg.pulse);
+    h.now_ms += PULSE_MS + 1.0;
+    h.wall.tick(PULSE_MS / 1000.0, h.now_ms);
+    let f = h.frame();
+    let msg = f.graph_edges.iter().find(|e| e.kind == EdgeKind::Message).unwrap();
+    assert_eq!(msg.pulse, 0.0);
+    // One to an agent with no terminal is listed, not drawn; one read from a
+    // backlog never pulses.
+    assert_eq!(h.wall.note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false), 1);
+    assert!(h.wall.run("wall.graph").text.contains("edge message ui@m2 -> far@hub x1 last 2026-11-28T17:00:00Z \"ping\" (not drawn: an end has no terminal)"));
+    assert!(!h.frame().animating);
+
+    // A link of one's own, labelled, between terminals by id.
+    let (a, b) = (spawn.from_terminal.clone(), spawn.to_terminal.clone());
+    // A terminal an agent is in names that agent: the link is between the agents.
+    let linked = h.wall.run(format!("wall.graph.link {b} {a} waits on"));
+    assert_eq!(linked.text, "OK: linked ui@m2 -> lead@m2 \"waits on\"");
+    assert!(h.frame().graph_edges.iter().any(|e| e.kind == EdgeKind::Link && e.label.as_deref() == Some("waits on")));
+    assert!(h.wall.run("wall.graph.link lead lead x").is_err(), "two ends");
+    h.run_ok(&format!("wall.graph.unlink {a} {b}"));
+    assert!(h.wall.run(format!("wall.graph.unlink {a} {b}")).is_err());
+
+    // Hidden, nothing is drawn; the graph is still listed.
+    h.run_ok("wall.graph hide");
+    assert!(h.frame().graph_edges.is_empty());
+    assert!(h.wall.run("wall.graph").text.starts_with("OK: graph hidden"));
+    h.run_ok("wall.graph show");
+    assert_eq!(h.wall.run("wall.graph.clear messages").text, "OK: cleared 2 edges");
+    assert_eq!(h.frame().graph_edges.len(), 1, "the spawn edge stays");
+    let data = h.wall.run("wall.graph").data.unwrap();
+    assert_eq!(data["edges"][0]["kind"], "spawn");
+}
+
+#[test]
+fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
+    use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};
+    let mut h = Harness::new();
+    assert!(h.wall.run("wall.mode restart").text.contains("cannot restart"));
+    h.wall.set_run_mode(RunModeInfo {
+        mode: RunMode::Live,
+        tree: Some("/src/wall-live".to_string()),
+        build: None,
+        log: None,
+    });
+    assert!(h.wall.run("wall.mode restart /x").is_err(), "a restart takes no tree");
+    let started = h.wall.run("wall.mode restart");
+    assert!(started.text.contains("switching to live"), "{}", started.text);
+    h.pump();
+    assert_eq!(h.mode_switches, vec![(ModeSwitch::Live, "/src/wall-live".to_string())]);
+    assert_eq!(h.wall.run_mode().restart_button(), None, "hidden while a switch is under way");
+}
