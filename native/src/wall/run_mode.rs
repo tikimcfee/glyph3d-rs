@@ -1,0 +1,223 @@
+//! The host half of live and compiled (`wall_core::run_mode`, 2026-11-27):
+//! how this process was started, starting a switch, and taking over from the
+//! wall it replaces.
+//!
+//! A switch runs `tools/wall-mode.sh <live|compiled|finish>` from the source
+//! tree in a terminal of its own, in the `wall-host` termd namespace (never
+//! the wall's own, where closing a terminal would end the wall). That terminal
+//! then hosts the new wall, so its output is always one `g3d --ns wall-host
+//! capture <id>` away, and `wall.mode` names the id. The new wall finds the
+//! namespace's control socket held, asks the wall holding it to quit
+//! (`app.quit`), and binds it once it is free (`GLYPH_WALL_TAKEOVER=1`): this
+//! wall stays until the new one has booted, and stays for good if it never does.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};
+
+/// The termd namespace a switched wall runs in (its terminal, not its terminals).
+pub const HOST_NS: &str = "wall-host";
+
+/// The script a switch runs, relative to a source tree.
+pub const SWITCH_SCRIPT: &str = "tools/wall-mode.sh";
+
+/// Set by `tools/wall-mode.sh` on the wall it starts: take the namespace over
+/// from the wall holding it.
+pub const TAKEOVER_ENV: &str = "GLYPH_WALL_TAKEOVER";
+
+/// Set by `tools/wall-mode.sh`: the command that prints this wall's output.
+pub const LOG_ENV: &str = "GLYPH_WALL_LOG";
+
+/// How long a new wall waits for the one it replaces to leave.
+pub const TAKEOVER_WAIT: Duration = Duration::from_secs(30);
+
+/// How this process was started, from its environment and where its binary is.
+pub fn detect() -> RunModeInfo {
+    let exe = std::env::current_exe().ok();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let live = env("GLYPH_WALL_MODE").as_deref() == Some("live");
+    let build_file = exe.as_deref().and_then(build_file_of);
+    let build_text = build_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+    let (build, stamped_tree) = build_text.as_deref().map(parse_build).unwrap_or_default();
+    let tree = if live {
+        env("GLYPH_WALL_TREE")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+    } else {
+        stamped_tree
+            .map(PathBuf::from)
+            .or_else(|| exe.as_deref().and_then(tree_of_target_binary))
+    };
+    RunModeInfo {
+        mode: if live { RunMode::Live } else { RunMode::Compiled },
+        tree: tree
+            .filter(|t| t.join(SWITCH_SCRIPT).is_file())
+            .map(|t| t.to_string_lossy().into_owned()),
+        build,
+        // Named by tools/wall-mode.sh for the terminal it hosts this wall in. Not read
+        // off `G3D_TERMD_ID`: a wall started from any shell in a terminal has that too,
+        // and its output need not go there.
+        log: env(LOG_ENV),
+    }
+}
+
+/// The install's build stamp beside `exe`: `Contents/Resources/BUILD` in the
+/// macOS app, `share/glyph3d-wall/BUILD` beside a Linux install's `bin`.
+fn build_file_of(exe: &Path) -> Option<PathBuf> {
+    let bin_dir = exe.parent()?;
+    [
+        bin_dir.join("../Resources/BUILD"),
+        bin_dir.join("../share/glyph3d-wall/BUILD"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// A build stamp's first line, and its `tree <path>` line
+/// (`tools/wall-install.sh` writes both).
+pub fn parse_build(text: &str) -> (Option<String>, Option<String>) {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let stamp = lines.next().map(str::to_string);
+    let tree = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("tree ").map(|t| t.trim().to_string()))
+        .filter(|t| !t.is_empty());
+    (stamp, tree)
+}
+
+/// The tree a `<tree>/target/<profile>/glyph3d-native` was built in.
+fn tree_of_target_binary(exe: &Path) -> Option<PathBuf> {
+    let target = exe.parent()?.parent()?;
+    (target.file_name()? == "target").then(|| target.parent().map(Path::to_path_buf))?
+}
+
+/// The terminal ids a switch to `to` on namespace `ns` tries, in order: the
+/// second while the first still hosts the wall being replaced (a restart into
+/// the same mode).
+pub fn host_terminal_ids(ns: &str, to: ModeSwitch) -> [String; 2] {
+    let base = format!("wall-{ns}-{}", to.lands_in().as_str());
+    [base.clone(), format!("{base}-2")]
+}
+
+/// The `g3d` CLI: `G3D_BIN`, else `~/.local/bin/g3d`, else `g3d` on `PATH`.
+fn g3d_program() -> PathBuf {
+    if let Some(p) = std::env::var_os("G3D_BIN").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = Path::new(&home).join(".local/bin/g3d");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("g3d")
+}
+
+/// Start a switch to `to` for namespace `ns`: `tools/wall-mode.sh` from
+/// `tree` in a `wall-host` terminal. The terminal's id, or why it did not start.
+pub fn start_switch(to: ModeSwitch, tree: &str, ns: &str) -> Result<String, String> {
+    if tree.is_empty() {
+        return Err(format!("no source tree to run {SWITCH_SCRIPT} from"));
+    }
+    let script = Path::new(tree).join(SWITCH_SCRIPT);
+    if !script.is_file() {
+        return Err(format!("{} is not there", script.display()));
+    }
+    let g3d = g3d_program();
+    let mut last_err = String::new();
+    for id in host_terminal_ids(ns, to) {
+        let out = std::process::Command::new(&g3d)
+            // termd keeps `G3D_TERMD_DIR` out of a terminal unless it is named: without
+            // it a wall in a scratch directory would start its successor (and its
+            // progress reports) in the default one (measured 2026-11-27).
+            .args(["--ns", HOST_NS, "new", &id, "--cols", "120", "--rows", "36", "--cwd", tree])
+            .args(["-e", "G3D_TERMD_DIR", "--"])
+            .arg("/bin/bash")
+            .arg(&script)
+            .args([to.as_str(), "--ns", ns])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("{} could not run: {e}", g3d.display()))?;
+        if out.status.success() {
+            return Ok(id);
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    Err(format!("g3d could not start the switch: {last_err}"))
+}
+
+/// Whether this process was started to take over its namespace.
+pub fn takeover_requested() -> bool {
+    std::env::var(TAKEOVER_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Take the namespace's control socket over from the wall holding it: ask it
+/// to quit, then bind once it has gone, within [`TAKEOVER_WAIT`].
+pub fn take_over(
+    target: &wall_control::Target,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Result<wall_control::Server, String> {
+    match wall_control::Client::connect(target) {
+        Ok(mut client) => {
+            let _ = client.set_timeout(Some(Duration::from_secs(5)));
+            if let Err(e) = client.send("app.quit") {
+                log::warn!("the wall being replaced did not take app.quit: {e}");
+            }
+        }
+        Err(e) => log::warn!("could not reach the wall being replaced: {e}"),
+    }
+    let deadline = Instant::now() + TAKEOVER_WAIT;
+    loop {
+        match wall_control::Server::bind(target, wake.clone()) {
+            Ok(server) => return Ok(server),
+            Err(wall_control::Error::AlreadyRunning { path, .. }) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "the wall holding {} did not leave within {} s",
+                        path.display(),
+                        TAKEOVER_WAIT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_stamp_names_the_build_and_the_tree_it_came_from() {
+        assert_eq!(
+            parse_build("e9c7f55 wall-live 2026-11-27 15:33\ntree /src/glyph3d-rs/.claude/worktrees/wall-live\n"),
+            (
+                Some("e9c7f55 wall-live 2026-11-27 15:33".to_string()),
+                Some("/src/glyph3d-rs/.claude/worktrees/wall-live".to_string())
+            )
+        );
+        // A stamp from before the tree line: the build, no tree.
+        assert_eq!(parse_build("e9c7f55 main 2026-11-27 15:33\n"), (Some("e9c7f55 main 2026-11-27 15:33".to_string()), None));
+        assert_eq!(parse_build(""), (None, None));
+    }
+
+    #[test]
+    fn a_target_binary_knows_its_tree() {
+        assert_eq!(
+            tree_of_target_binary(Path::new("/src/wall-live/target/release/glyph3d-native")),
+            Some(PathBuf::from("/src/wall-live"))
+        );
+        assert_eq!(tree_of_target_binary(Path::new("/Applications/W.app/Contents/MacOS/glyph3d-native")), None);
+    }
+
+    #[test]
+    fn a_switch_is_hosted_by_a_terminal_named_for_what_it_lands_in() {
+        assert_eq!(host_terminal_ids("rs-wall", ModeSwitch::Live), ["wall-rs-wall-live", "wall-rs-wall-live-2"]);
+        assert_eq!(host_terminal_ids("rs-wall", ModeSwitch::Finish)[0], "wall-rs-wall-compiled");
+        let err = start_switch(ModeSwitch::Live, "/nonexistent-tree", "rs-wall").unwrap_err();
+        assert!(err.contains("tools/wall-mode.sh is not there"), "{err}");
+    }
+}

@@ -511,6 +511,17 @@ documentation.
 - `G3D_TERMD_BIN=<path>` — explicit path to the `g3d-termd` executable used by
   `termd_client::paths::find_termd` before searching sibling binaries, sibling
   `glyph3d-js/bin/g3d-termd`, or `PATH`.
+- `GLYPH_WALL_MODE=live`, `GLYPH_WALL_TREE=<dir>` — windowed
+  (`wall/run_mode.rs`, 2026-11-27): the wall runs live under relax from
+  `<dir>` (`tools/wall-relax.sh` sets both), so its topbar offers
+  `live · finish`; otherwise it is compiled, its tree read from the install's
+  `BUILD` stamp (`tree <path>`, `tools/wall-install.sh`) or from a
+  `<tree>/target/release` binary's place, and offers `edit live`.
+  `GLYPH_WALL_TAKEOVER=1` (set by `tools/wall-mode.sh`): when the
+  namespace's control socket is held, ask that wall to `app.quit` and bind
+  once it has gone (30 s), instead of refusing. `GLYPH_WALL_LOG=<command>`
+  (set by the same script): what `wall.mode` names as the command that
+  prints this wall's output.
 - `GLYPH_WALL_HUD=1` — windowed (`egui-ui`): opens the `F1` wall debug HUD on
   startup (any non-empty value other than `"0"`; `wallctl app.hud` toggles it
   live).

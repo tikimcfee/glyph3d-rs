@@ -801,6 +801,28 @@ pub trait WallApi {
         search_fallback_knobs(query)
     }
 
+    // ── Live and compiled (`wall.mode`, [`crate::run_mode`]) ─────────────
+    /// How the wall is running, and a switch under way.
+    fn run_mode(&self) -> crate::run_mode::RunModeState {
+        crate::run_mode::RunModeState::default()
+    }
+    /// Start a switch; on success the host is asked to start the new wall.
+    fn begin_mode_switch(
+        &mut self,
+        _to: crate::run_mode::ModeSwitch,
+        _tree: Option<&str>,
+    ) -> Result<crate::run_mode::Switching, String> {
+        Err("this wall cannot switch".to_string())
+    }
+    /// The switcher's progress, shown as a notice.
+    fn report_mode_switch(&mut self, _text: &str) -> Result<crate::run_mode::ModeSwitch, String> {
+        Err("no switch is under way".to_string())
+    }
+    /// The switch failed (`text` says why): the wall carries on as it was.
+    fn fail_mode_switch(&mut self, _text: &str) -> Option<crate::run_mode::ModeSwitch> {
+        None
+    }
+
     // ── gomuxai bus, Agent View & relay token ────────────────────────────
     fn bus_view(&self) -> BusView;
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
@@ -2259,6 +2281,65 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.mode",
+        "[live [tree]|compiled|finish [tree]|report <text>|failed <text>]",
+        "How the wall is running (live under relax, or compiled) and switching between them: live boots a source tree under relax, compiled starts the installed build, finish builds the tree, installs it and starts that",
+        |args, wall| {
+            use crate::run_mode::ModeSwitch;
+            let Some(word) = args.first() else {
+                let st = wall.run_mode();
+                let data = st.info.as_ref().map(|i| {
+                    json!({
+                        "mode": i.mode.as_str(),
+                        "tree": i.tree,
+                        "build": i.build,
+                        "log": i.log,
+                        "switching": st.switching.as_ref().map(|s| json!({
+                            "to": s.to.as_str(), "tree": s.tree, "progress": s.progress,
+                        })),
+                    })
+                });
+                return Ok(CommandReply::ok(st.describe(), data));
+            };
+            let rest = args[1..].join(" ");
+            match word.as_str() {
+                "report" if !rest.is_empty() => {
+                    let to = wall.report_mode_switch(&rest)?;
+                    Ok(CommandReply::ok(format!("switching to {}: {rest}", to.as_str()), None))
+                }
+                "failed" if !rest.is_empty() => match wall.fail_mode_switch(&rest) {
+                    Some(to) => Ok(CommandReply::ok(
+                        format!("the switch to {} failed, and this wall carries on: {rest}", to.as_str()),
+                        None,
+                    )),
+                    None => Err("no switch is under way".to_string()),
+                },
+                w => {
+                    let Some(to) = ModeSwitch::parse(w) else {
+                        return Err(format!(
+                            "wall.mode takes live|compiled|finish|report|failed, not '{w}'"
+                        ));
+                    };
+                    if to == ModeSwitch::Compiled && !rest.is_empty() {
+                        return Err("wall.mode compiled starts the installed build and takes no tree".to_string());
+                    }
+                    let s = wall.begin_mode_switch(to, (!rest.is_empty()).then_some(rest.as_str()))?;
+                    let from = if s.tree.is_empty() { String::new() } else { format!(" from {}", s.tree) };
+                    Ok(CommandReply::ok(
+                        format!(
+                            "switching to {}: {}{from}; this wall stays until the new one is up",
+                            to.lands_in().as_str(),
+                            to.doing()
+                        ),
+                        Some(json!({ "to": to.as_str(), "tree": s.tree })),
+                    ))
+                }
+            }
+        },
+    );
+
+    reg(
+        router,
         "wall.bus",
         "",
         "The gomuxai agents the relay sees, by host, with their status and the terminal attached to each",
@@ -3550,8 +3631,9 @@ mod tests {
     fn registers_all_54_wall_verbs_plus_call_and_help_and_feeds_help_sections() {
         let r = wall_router();
         let cmds = r.list_commands();
-        // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + call + help.
-        assert_eq!(cmds.len(), 59);
+        // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
+        // + call + help.
+        assert_eq!(cmds.len(), 60);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

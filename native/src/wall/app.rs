@@ -227,6 +227,9 @@ struct App {
     ctx: GpuContext,
     opts: Option<WallOptions>,
     persistent_ns: Option<String>,
+    /// How this process was started (`wall.mode`), for a namespace-backed window;
+    /// `None` for a test pattern or a counted run, which offer no switch.
+    run_mode_info: Option<wall_core::run_mode::RunModeInfo>,
     proxy: EventLoopProxy<Wake>,
     wall: Option<Wall>,
     terms: Option<Terminals>,
@@ -855,6 +858,8 @@ impl App {
         let opts = self.opts.take().expect("the window opens once");
         self.exit_after = opts.exit_after;
         self.persistent_ns.clone_from(&opts.namespace);
+        self.run_mode_info = (opts.namespace.is_some() && opts.exit_after.is_none())
+            .then(super::run_mode::detect);
 
         let proxy_ctl = self.proxy.clone();
         let gate_ctl = self.wakes.clone();
@@ -870,6 +875,18 @@ impl App {
             let _s = super::startup::span("control_socket_bind");
             match wall_control::Server::bind(&wall_control::Target::namespace(ns.clone()), control_wake.clone()) {
                 Ok(server) => self.control = Some(server),
+                // Started by a mode switch: the wall holding the namespace is the one
+                // this replaces. It is asked to quit only now, with this one booted.
+                Err(wall_control::Error::AlreadyRunning { .. }) if super::run_mode::takeover_requested() => {
+                    let target = wall_control::Target::namespace(ns.clone());
+                    match super::run_mode::take_over(&target, control_wake.clone()) {
+                        Ok(server) => self.control = Some(server),
+                        Err(e) => {
+                            eprintln!("error: could not take namespace `{ns}` over: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 Err(wall_control::Error::AlreadyRunning { path, .. }) => {
                     eprintln!(
                         "error: another wall window is already open on namespace `{ns}` ({}); close it first or choose another namespace with --wall-ns",
@@ -970,6 +987,9 @@ impl App {
             let _s = super::startup::span("wall_store_load");
             if opts.namespace.is_some() { Wall::open(store, namespace.clone(), rules) } else { Wall::in_memory(rules) }
         };
+        if let Some(info) = &self.run_mode_info {
+            wall.set_run_mode(info.clone());
+        }
 
         let terms = if opts.namespace.is_some() {
             Terminals::Connecting
@@ -1382,6 +1402,28 @@ impl App {
                 open_external_url(&url);
                 return;
             }
+            WallEffect::SwitchMode { to, tree } => {
+                let ns = self.persistent_ns.clone().unwrap_or_default();
+                let started = super::run_mode::start_switch(to, &tree, &ns);
+                if let Some(wall) = &mut self.wall {
+                    let line = match started {
+                        // The script's own first word, when it beat this, says more.
+                        Ok(id) => wall
+                            .run_mode()
+                            .switching
+                            .as_ref()
+                            .is_some_and(|s| s.progress.is_none())
+                            .then(|| format!("wall.mode report started in g3d --ns {} terminal {id}", super::run_mode::HOST_NS)),
+                        Err(e) => Some(format!("wall.mode failed {e}")),
+                    };
+                    if let Some(line) = line {
+                        let reply = wall.run(line);
+                        log::info!("wall.mode {}: {}", to.as_str(), reply.text);
+                    }
+                }
+                self.redraw();
+                return;
+            }
             WallEffect::ConfigKnobChanged { key, value } => {
                 log::debug!("wall knob {key} is now {value:?}");
                 if key == "optionAsAlt" {
@@ -1678,6 +1720,9 @@ impl App {
                 ..RulesOptions::default()
             };
             let mut wall = Wall::open(dir, ns, rules);
+            if let Some(info) = &self.run_mode_info {
+                wall.set_run_mode(info.clone());
+            }
             if let Some(Terminals::Live(sessions)) = &self.terms {
                 let welcome = sessions.hub().welcome();
                 wall.on_termd_welcome(
@@ -3574,6 +3619,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         ctx,
         opts: Some(opts),
         persistent_ns: None,
+        run_mode_info: None,
         proxy: event_loop.create_proxy(),
         wall: None,
         terms: None,

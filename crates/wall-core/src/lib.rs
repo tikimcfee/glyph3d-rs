@@ -35,6 +35,7 @@ pub mod names;
 pub mod palette;
 pub mod pointer;
 pub mod router;
+pub mod run_mode;
 pub mod scroll;
 pub mod selection;
 pub mod settings;

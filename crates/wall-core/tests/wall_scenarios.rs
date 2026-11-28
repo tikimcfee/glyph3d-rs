@@ -97,6 +97,7 @@ struct Harness {
     cursors: Vec<CursorIcon>,
     knobs_changed: Vec<String>,
     opened_urls: Vec<String>,
+    mode_switches: Vec<(wall_core::run_mode::ModeSwitch, String)>,
 }
 
 impl Harness {
@@ -135,6 +136,7 @@ impl Harness {
             cursors: Vec::new(),
             knobs_changed: Vec::new(),
             opened_urls: Vec::new(),
+            mode_switches: Vec::new(),
         }
     }
 
@@ -203,6 +205,9 @@ impl Harness {
                     }
                     WallEffect::ConfigKnobChanged { key, .. } => {
                         self.knobs_changed.push(key);
+                    }
+                    WallEffect::SwitchMode { to, tree } => {
+                        self.mode_switches.push((to, tree));
                     }
                     WallEffect::RefreshTerminal { .. } | WallEffect::Redraw => {}
                 }
@@ -4403,4 +4408,51 @@ fn a_rows_menu_opens_for_a_hidden_terminal_and_an_agents_attach_can_bring_its_vi
     let again = h.wall.run("wall.attach coder@laptop-2 view");
     assert!(again.text.contains("revealed") && again.text.contains("with its agent view"), "{}", again.text);
     assert_eq!(h.wall.snapshot().terminals.len(), before + 1);
+}
+
+#[test]
+fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
+    use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};
+    let mut h = Harness::new();
+    // Not told how it was started: no button, and no switch.
+    assert_eq!(h.wall.run_mode().button(), None);
+    let refused = h.wall.run("wall.mode live");
+    assert!(refused.is_err() && refused.text.contains("cannot switch"), "{}", refused.text);
+
+    h.wall.set_run_mode(RunModeInfo {
+        mode: RunMode::Compiled,
+        tree: Some("/src/wall-live".to_string()),
+        build: Some("e9c7f55 wall-live 2026-11-27 15:33".to_string()),
+        log: None,
+    });
+    let said = h.wall.run("wall.mode");
+    assert_eq!(said.text, "OK: mode compiled\ntree /src/wall-live\nbuild e9c7f55 wall-live 2026-11-27 15:33");
+    assert_eq!(said.data.unwrap()["mode"], "compiled");
+    assert_eq!(h.wall.run_mode().button().unwrap().verb.as_deref(), Some("wall.mode live"));
+
+    let started = h.wall.run("wall.mode live");
+    assert!(started.text.contains("booting the tree under relax from /src/wall-live"), "{}", started.text);
+    h.pump();
+    assert_eq!(h.mode_switches, vec![(ModeSwitch::Live, "/src/wall-live".to_string())]);
+    assert!(h.wall.notice().unwrap().starts_with("switching to live"), "{:?}", h.wall.notice());
+    // One at a time: a second click asks the host for nothing.
+    assert!(h.wall.run("wall.mode finish").is_err());
+    h.pump();
+    assert_eq!(h.mode_switches.len(), 1);
+
+    h.run_ok("wall.mode report relax is compiling");
+    assert_eq!(h.wall.notice(), Some("switching to live: relax is compiling"));
+    assert!(h.wall.run_mode().button().unwrap().tooltip.contains("relax is compiling"));
+
+    h.run_ok("wall.mode failed relax exited with status 101");
+    assert_eq!(h.wall.notice(), Some("the switch to live failed: relax exited with status 101"));
+    assert_eq!(h.wall.run_mode().switching, None);
+    assert!(h.wall.run("wall.mode failed again").is_err(), "nothing left to fail");
+    assert!(h.wall.run("wall.mode compiled /src/x").is_err(), "compiled takes no tree");
+    assert!(h.wall.run("wall.mode jit").text.contains("live|compiled|finish"));
+
+    // Another tree, named: the switch runs from it.
+    h.run_ok("wall.mode finish /src/other tree");
+    h.pump();
+    assert_eq!(h.mode_switches[1], (ModeSwitch::Finish, "/src/other tree".to_string()));
 }

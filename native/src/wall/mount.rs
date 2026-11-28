@@ -410,6 +410,7 @@ impl Panels {
         // 0b. Topbar strip (`panels::topbar`), reserving space on the right for `TermdChip`.
         let ns = wall.termd().namespace();
         let wall_name = if ns.is_empty() { "wall" } else { ns };
+        let mode_button = wall.run_mode().button();
         let termd_chip_width = if fullscreen {
             0.0
         } else {
@@ -431,6 +432,7 @@ impl Panels {
                 settings_open: described.panels.settings_panel.open,
                 help_open: described.panels.help_panel.open,
                 palette_verb: topbar::DEFAULT_PALETTE_VERB,
+                mode_button: mode_button.as_ref(),
             },
             &mut out,
         );
@@ -748,7 +750,7 @@ impl Panels {
         if let Some(bar_rect) = self.topbar.last_bar_rect {
             let btn = |k: &str| fmt_opt_rect(self.topbar.button_rects.get(k).copied());
             lines.push(format!(
-                "topbar rect={} spawn={} fit={} find={} sidebar={} status={} settings={} help={} chip={}",
+                "topbar rect={} spawn={} fit={} find={} sidebar={} status={} settings={} help={} chip={} mode={} mode_label={}",
                 fmt_rect(bar_rect),
                 btn("spawn"),
                 btn("fit"),
@@ -758,6 +760,9 @@ impl Panels {
                 btn("settings"),
                 btn("help"),
                 fmt_opt_rect(self.topbar.last_chip_rect),
+                btn("mode"),
+                // `edit_live`, `live_·_finish`, `switching…`: one token, or `none`.
+                wall.run_mode().button().map_or_else(|| "none".to_string(), |b| b.label.replace(' ', "_")),
             ));
         }
 

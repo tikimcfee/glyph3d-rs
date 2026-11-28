@@ -636,6 +636,8 @@ struct WallCore {
     bus_reason: String,
     /// `Some` while the host's fleet feed is down: `bus` is the fleet as it last was.
     bus_stale: Option<crate::sidebar::BusStale>,
+    /// How the wall is running and a switch under way (`wall.mode`).
+    run_mode: crate::run_mode::RunModeState,
     /// True when the local `agents` extra `termd` namespace is connected (`--wall-extra-ns agents`),
     /// so `wall.attach` prefers direct local subscription (`gx-<name>`) over spawning a shell wrapper.
     agents_extra_connected: bool,
@@ -1423,6 +1425,7 @@ impl WallCore {
             bus: None,
             bus_reason: "no gomuxai snapshot yet".to_owned(),
             bus_stale: None,
+            run_mode: crate::run_mode::RunModeState::default(),
             agents_extra_connected: false,
             agent_program: None,
             platform: opts.platform,
@@ -3911,6 +3914,33 @@ impl WallApi for WallCore {
         commands::search_fallback_knobs(query)
     }
 
+    fn run_mode(&self) -> crate::run_mode::RunModeState {
+        self.run_mode.clone()
+    }
+
+    fn begin_mode_switch(
+        &mut self,
+        to: crate::run_mode::ModeSwitch,
+        tree: Option<&str>,
+    ) -> Result<crate::run_mode::Switching, String> {
+        let s = self.run_mode.begin(to, tree)?;
+        self.model.push_effect(WallEffect::SwitchMode { to, tree: s.tree.clone() });
+        self.model.notify(format!("switching to {}: {}", to.lands_in().as_str(), to.doing()), self.now_ms);
+        Ok(s)
+    }
+
+    fn report_mode_switch(&mut self, text: &str) -> Result<crate::run_mode::ModeSwitch, String> {
+        let to = self.run_mode.report(text)?;
+        self.model.notify(format!("switching to {}: {}", to.lands_in().as_str(), text.trim()), self.now_ms);
+        Ok(to)
+    }
+
+    fn fail_mode_switch(&mut self, text: &str) -> Option<crate::run_mode::ModeSwitch> {
+        let to = self.run_mode.fail()?;
+        self.model.notify(format!("the switch to {} failed: {}", to.as_str(), text.trim()), self.now_ms);
+        Some(to)
+    }
+
     fn bus_view(&self) -> BusView {
         let Some(ref snap) = self.bus else {
             return BusView {
@@ -5724,6 +5754,18 @@ impl Wall {
         self.router.context.bus = snapshot;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
+    }
+
+    /// Say how this wall was started (live or compiled, its tree, build and log), which
+    /// lets it offer a switch (`wall.mode`, the topbar's mode button).
+    pub fn set_run_mode(&mut self, info: crate::run_mode::RunModeInfo) {
+        self.router.context.run_mode.info = Some(info);
+        self.router.context.model.notify_changed();
+    }
+
+    /// How the wall is running, and a switch under way.
+    pub fn run_mode(&self) -> &crate::run_mode::RunModeState {
+        &self.router.context.run_mode
     }
 
     /// Say that the host's fleet feed is down (`Some`, with since when) or up again (`None`).

@@ -312,6 +312,10 @@ pub enum WallEffect {
     ConfigKnobChanged { key: String, value: KnobValue },
     /// Visible canvas or UI chrome state changed; schedule a frame redraw.
     Redraw,
+    /// Start a switch between live and compiled (`wall.mode`, [`crate::run_mode`]): the
+    /// host starts the new wall from `tree` (empty for `compiled`), which takes over
+    /// from this one once it is up.
+    SwitchMode { to: crate::run_mode::ModeSwitch, tree: String },
 }
 
 /// Open right-click context menu state (`TerminalWall.menu`).

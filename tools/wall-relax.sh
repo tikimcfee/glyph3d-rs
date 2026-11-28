@@ -97,6 +97,10 @@ if [[ "$SCRATCH" -eq 1 ]]; then
 fi
 
 export GLYPH_WALL_SHADER_DIR="${GLYPH_WALL_SHADER_DIR:-$REPO_ROOT/native/src/shaders}"
+# The wall says it runs live, from this tree (`wall.mode`; its topbar offers
+# `live · finish`, tools/wall-mode.sh).
+export GLYPH_WALL_MODE=live
+export GLYPH_WALL_TREE="${GLYPH_WALL_TREE:-$REPO_ROOT}"
 # Disable relax's background full-graph typeck by default: on warm boots it
 # triggers proc-macro expansion (pmhost) concurrently with worker const_drain,
 # which hits a host SIGSEGV in relax_compiler::jit::Unit::{vtable,const_addr}
@@ -142,8 +146,12 @@ if [[ "$SCRATCH" -eq 1 ]]; then
 fi
 
 # Background readiness timer: reports elapsed time when the wall's control socket opens.
+# A socket already there (the wall a mode switch replaces, or a stale one) counts
+# only once it has been replaced, so it waits for a new inode.
+sock_inode() { stat -f %i "$1" 2>/dev/null || stat -c %i "$1" 2>/dev/null || echo none; }
+OLD_SOCK_INODE="$(sock_inode "$SOCK_PATH")"
 (
-    while [[ ! -S "$SOCK_PATH" ]]; do
+    while [[ ! -S "$SOCK_PATH" || "$(sock_inode "$SOCK_PATH")" == "$OLD_SOCK_INODE" ]]; do
         sleep 0.05
     done
     T1_MS="$(now_ms)"

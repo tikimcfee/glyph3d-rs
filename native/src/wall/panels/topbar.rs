@@ -3,7 +3,9 @@
 //! Ports the top action strip of `wall/main.jsx` (`Chrome`) to egui under the
 //! `P-panels.md` contract: displays the wall's name, emits verbs for spawning,
 //! fitting, and toggling the palette, sidebar, status window, settings, and
-//! help panels, hides completely during fullscreen, respects docked panel
+//! help panels, offers the switch between live editing and compiled
+//! (`wall_core::run_mode`: `edit live`, or `live · finish` in amber while the
+//! wall runs live), hides completely during fullscreen, respects docked panel
 //! insets (`wall_core::dock`), and leaves explicit room for the status panel's
 //! `termd` chip and notice.
 
@@ -37,6 +39,11 @@ const BTN_FG_IDLE: egui::Color32 = egui::Color32::from_rgb(0xc8, 0xce, 0xd8);
 const BTN_FG_HOVER: egui::Color32 = egui::Color32::from_rgb(0xee, 0xf2, 0xf8);
 const BTN_FG_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0x8e, 0xf0, 0xb8);
 
+/// The mode button while the wall runs live: amber, as a thing in progress.
+const BTN_BG_LIVE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x26, 0x10);
+const BTN_BORDER_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xb4, 0x5a);
+const BTN_FG_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf6, 0xcf, 0x8f);
+
 const NAME_BG: egui::Color32 = egui::Color32::from_rgb(0x0f, 0x13, 0x1b);
 const NAME_BORDER: egui::Color32 = egui::Color32::from_rgb(0x22, 0x28, 0x34);
 const NAME_FG: egui::Color32 = egui::Color32::from_rgb(0x9a, 0xa3, 0xb2);
@@ -50,7 +57,7 @@ pub struct TopbarState {
     pub last_bar_rect: Option<egui::Rect>,
     /// Last rendered `termd` chip slot rectangle (`None` in fullscreen or when width is 0).
     pub last_chip_rect: Option<egui::Rect>,
-    /// Last rendered button rectangles keyed by short action name (`spawn`, `fit`, `find`, `sidebar`, `status`, `settings`, `help`).
+    /// Last rendered button rectangles keyed by short action name (`mode`, `spawn`, `fit`, `find`, `sidebar`, `status`, `settings`, `help`).
     pub button_rects: std::collections::BTreeMap<&'static str, egui::Rect>,
 }
 
@@ -81,6 +88,8 @@ pub struct TopbarInput<'a> {
     pub help_open: bool,
     /// Verb line pushed when the palette (`find`) button is clicked.
     pub palette_verb: &'a str,
+    /// The live/compiled switch, beside the name; `None` when the wall cannot switch.
+    pub mode_button: Option<&'a wall_core::run_mode::ModeButton>,
 }
 
 impl Default for TopbarInput<'static> {
@@ -101,6 +110,7 @@ impl Default for TopbarInput<'static> {
             settings_open: false,
             help_open: false,
             palette_verb: DEFAULT_PALETTE_VERB,
+            mode_button: None,
         }
     }
 }
@@ -190,19 +200,9 @@ pub fn show(
         input.palette_verb
     };
 
-    let single_row_w = measure_single_row_width(
-        ctx,
-        input.wall_name,
-        &[
-            "+ terminal",
-            "fit all",
-            &find_label,
-            &list_label,
-            &status_label,
-            "settings",
-            "?",
-        ],
-    );
+    let mut row_labels: Vec<&str> = input.mode_button.iter().map(|b| b.label.as_str()).collect();
+    row_labels.extend(["+ terminal", "fit all", &find_label, &list_label, &status_label, "settings", "?"]);
+    let single_row_w = measure_single_row_width(ctx, input.wall_name, &row_labels);
     let target_w = single_row_w.min(max_bar_width);
     let start_x = (buttons_right - target_w).max(buttons_left_min);
 
@@ -223,6 +223,19 @@ pub fn show(
             ui.spacing_mut().item_spacing = egui::vec2(TOPBAR_ITEM_GAP_PX, TOPBAR_ITEM_GAP_PX);
             ui.horizontal_wrapped(|ui| {
                 draw_wall_name_badge(ui, input.wall_name);
+
+                if let Some(mode) = input.mode_button {
+                    let style = if mode.live { ButtonStyle::Live } else { ButtonStyle::Idle };
+                    let (clicked, r) = draw_topbar_button_styled(ui, &mode.label, style, &mode.tooltip);
+                    state.button_rects.insert("mode", r);
+                    if clicked {
+                        if let Some(verb) = &mode.verb {
+                            out.push(verb.clone());
+                        }
+                    }
+                } else {
+                    state.button_rects.remove("mode");
+                }
 
                 let (spawn_clicked, spawn_r) = draw_topbar_button_with_rect(
                     ui,
@@ -421,10 +434,30 @@ fn draw_wall_name_badge(ui: &mut egui::Ui, wall_name: &str) {
     });
 }
 
+/// How a topbar button is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonStyle {
+    Idle,
+    /// Its panel is open.
+    Open,
+    /// The wall runs live (the mode button).
+    Live,
+}
+
 fn draw_topbar_button_with_rect(
     ui: &mut egui::Ui,
     label: &str,
     is_open: bool,
+    tooltip: &str,
+) -> (bool, egui::Rect) {
+    let style = if is_open { ButtonStyle::Open } else { ButtonStyle::Idle };
+    draw_topbar_button_styled(ui, label, style, tooltip)
+}
+
+fn draw_topbar_button_styled(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: ButtonStyle,
     tooltip: &str,
 ) -> (bool, egui::Rect) {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
@@ -441,7 +474,9 @@ fn draw_topbar_button_with_rect(
     let clicked = resp.clicked();
 
     if ui.is_rect_visible(rect) {
-        let (bg, border, fg) = if is_open {
+        let (bg, border, fg) = if style == ButtonStyle::Live {
+            (BTN_BG_LIVE, BTN_BORDER_LIVE, if hovered { BTN_FG_HOVER } else { BTN_FG_LIVE })
+        } else if style == ButtonStyle::Open {
             (BTN_BG_ACTIVE, BTN_BORDER_ACTIVE, BTN_FG_ACTIVE)
         } else if hovered {
             (BTN_BG_HOVER, BTN_BORDER_ACTIVE, BTN_FG_HOVER)
@@ -669,5 +704,71 @@ mod tests {
                 "wall.help toggle",
             ]
         );
+    }
+
+    /// Click the centre of `rect`: press, then release.
+    fn click_at(ctx: &egui::Context, state: &mut TopbarState, input: &TopbarInput<'_>, rect: egui::Rect) -> Vec<String> {
+        let pos = rect.center();
+        let mut verbs = Vec::new();
+        for pressed in [true, false] {
+            let mut raw = raw_with_viewport(1600.0, 900.0);
+            raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            let _ = run_headless(ctx, raw, |ctx| {
+                let _ = show(ctx, state, input, &mut verbs);
+            });
+        }
+        verbs
+    }
+
+    #[test]
+    fn the_mode_button_sits_by_the_name_and_runs_its_switch() {
+        use wall_core::run_mode::ModeButton;
+        let ctx = make_ctx();
+        let mut state = TopbarState::default();
+        let compiled = ModeButton {
+            label: "edit live".to_string(),
+            tooltip: "Run this wall from /src/wall-live under relax".to_string(),
+            verb: Some("wall.mode live".to_string()),
+            live: false,
+        };
+        let input = TopbarInput { wall_name: "rs-wall", mode_button: Some(&compiled), ..TopbarInput::default() };
+        let mut verbs = Vec::new();
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        let mode = state.button_rects["mode"];
+        assert!(mode.max.x <= state.button_rects["spawn"].min.x, "before + terminal: {mode:?}");
+        assert_eq!(click_at(&ctx, &mut state, &input, mode), vec!["wall.mode live"]);
+
+        let live = ModeButton { label: "live · finish".to_string(), verb: Some("wall.mode finish".to_string()), live: true, ..compiled.clone() };
+        let input = TopbarInput { mode_button: Some(&live), ..input };
+        let mut shapes = Vec::new();
+        let full = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        shapes.extend(full.shapes);
+        let amber = shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Rect(r) if r.stroke.color == BTN_BORDER_LIVE));
+        assert!(amber, "a live wall's button is drawn in amber");
+        let r = state.button_rects["mode"];
+        assert_eq!(click_at(&ctx, &mut state, &input, r), vec!["wall.mode finish"]);
+
+        // Under way: it says so, and a click asks for nothing more.
+        let busy = ModeButton { label: "finishing…".to_string(), verb: None, ..live.clone() };
+        let input = TopbarInput { mode_button: Some(&busy), ..input };
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        let r = state.button_rects["mode"];
+        assert!(click_at(&ctx, &mut state, &input, r).is_empty());
+
+        // A wall that cannot switch has no such button.
+        let input = TopbarInput { mode_button: None, ..input };
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        assert!(!state.button_rects.contains_key("mode"));
     }
 }

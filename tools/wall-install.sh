@@ -85,9 +85,12 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 fi
 
 # One line saying what was installed: the commit, whether the tree was clean,
-# and when. `g3d-wall --installed` prints it.
+# and when. `g3d-wall --installed` prints it. A second, `tree <path>`, names the
+# tree it was built from: the installed wall's `edit live` boots that tree
+# (tools/wall-mode.sh).
 STAMP="$(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
 STAMP="$STAMP $(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?') $(date '+%Y-%m-%d %H:%M')"
+BUILD_TEXT="$(printf '%s\ntree %s' "$STAMP" "$REPO_ROOT")"
 
 # Write a file beside its destination, then rename it over: a running program
 # keeps the file it opened.
@@ -113,7 +116,7 @@ if [[ "$OS" == Darwin ]]; then
     [[ "$DO_BUILD" -eq 0 ]] && bundle_args+=(--no-build)
     "$REPO_ROOT/tools/wall-bundle.sh" ${bundle_args[@]+"${bundle_args[@]}"}
     BUILT="$REPO_ROOT/target/bundle/$APP_NAME.app"
-    printf '%s\n' "$STAMP" > "$BUILT/Contents/Resources/BUILD"
+    printf '%s\n' "$BUILD_TEXT" > "$BUILT/Contents/Resources/BUILD"
     # The stamp is a new file in a signed bundle: seal it again.
     /usr/bin/codesign --force --sign - "$BUILT"
 
@@ -162,7 +165,7 @@ else
     for f in "$REPO_ROOT"/assets/fonts/*.ttf "$REPO_ROOT"/assets/fonts/*-LICENSE.txt; do
         install_over 0644 "$f" "$SHARE_DIR/fonts/$(basename "$f")"
     done
-    printf '%s\n' "$STAMP" | write_over 0644 "$SHARE_DIR/BUILD"
+    printf '%s\n' "$BUILD_TEXT" | write_over 0644 "$SHARE_DIR/BUILD"
 
     for size in 256 512; do
         icon="$ICON_ROOT/${size}x${size}/apps/glyph3d-wall.png"

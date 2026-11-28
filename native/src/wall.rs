@@ -31,6 +31,8 @@ pub mod perf;
 pub mod renderer;
 pub mod replay;
 #[cfg(feature = "windowed")]
+pub mod run_mode;
+#[cfg(feature = "windowed")]
 pub mod script;
 #[cfg(feature = "windowed")]
 pub mod session;

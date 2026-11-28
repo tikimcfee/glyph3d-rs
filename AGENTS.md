@@ -139,6 +139,7 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     (`Wall`, `WallModel`, `Groups`, `split`, `WallFullscreen`, `WallNames`,
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
+    `run_mode` (live or compiled, and the switch, `wall.mode`),
     `WallStore`, and `import` for browser `localStorage` exports). Depends on
     `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
     GPU, or socket.
@@ -188,7 +189,13 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   shader reload), `tools/vt-diff.sh` (differential VT corpus check comparing
   `glyph-vt` against reference emulators), `tools/wall-perf.sh` (flood
   throughput, wake-rate, and zero-frame idle CPU harness against scratch
-  daemons), and `tools/wall-bundle.sh` (packages `target/bundle/Glyph3D Wall.app`
+  daemons), `tools/wall-mode.sh` (2026-11-27: switches a wall between live
+  editing under relax and compiled: `live`, `compiled`, or `finish`, which
+  builds, installs and starts the build; the topbar's `edit live` /
+  `live · finish` button and `wallctl wall.mode` run it in a terminal of the
+  `wall-host` termd namespace, which then hosts the new wall, and the new
+  wall takes the namespace over from the old one once it has booted,
+  terminals and layout included), and `tools/wall-bundle.sh` (packages `target/bundle/Glyph3D Wall.app`
   on macOS with `glyph3d-native`, `wallctl`, `Info.plist`, generated `.icns`,
   and bundled `assets/atlas/emoji-sheet.bin`). `tools/wall-install.sh` is how
   a person gets the wall (2026-11-26): it copies that app into
