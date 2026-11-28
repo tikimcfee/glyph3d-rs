@@ -21,6 +21,7 @@ pub mod chord;
 pub mod commands;
 pub mod config;
 pub mod dock;
+pub mod focus_publish;
 pub mod fullscreen;
 pub mod graph;
 pub mod groups;

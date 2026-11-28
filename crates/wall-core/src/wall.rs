@@ -664,6 +664,11 @@ struct WallCore {
     run_mode: crate::run_mode::RunModeState,
     /// Who is related to whom: recorded messages and drawn links (`wall.graph`).
     graph: crate::graph::AgentGraph,
+    /// What the host last published of the focus, and how it went (`wall.focus.publish`).
+    focus_report: Option<String>,
+    /// Bumped whenever `focusPublish` or `focusForBot` is set, from anywhere: the host
+    /// tries again an `agent` that refused, however quickly it was toggled.
+    focus_epoch: u64,
     /// True when the local `agents` extra `termd` namespace is connected (`--wall-extra-ns agents`),
     /// so `wall.attach` prefers direct local subscription (`gx-<name>`) over spawning a shell wrapper.
     agents_extra_connected: bool,
@@ -1453,6 +1458,8 @@ impl WallCore {
             bus_stale: None,
             run_mode: crate::run_mode::RunModeState::default(),
             graph: crate::graph::AgentGraph::default(),
+            focus_report: None,
+            focus_epoch: 0,
             agents_extra_connected: false,
             agent_program: None,
             platform: opts.platform,
@@ -2791,6 +2798,9 @@ impl WallCore {
     }
 
     fn apply_config_side_effects(&mut self, key: &str) {
+        if matches!(key, "focusPublish" | "focusForBot") {
+            self.focus_epoch += 1;
+        }
         if key == "selectionWordChars" {
             let word_chars = self.model.config().selection_word_chars.clone();
             for sel in self.selections.values_mut() {
@@ -4086,6 +4096,10 @@ impl WallApi for WallCore {
 
     fn graph_view(&self) -> crate::graph::GraphView {
         WallCore::graph_view(self)
+    }
+
+    fn focus_publish_report(&self) -> Option<String> {
+        self.focus_report.clone()
     }
 
     fn graph_shown(&self) -> bool {
@@ -5958,6 +5972,30 @@ impl Wall {
         let n = c.graph.note_message(&f, &t, text, at, arrived);
         c.model.notify_changed();
         n
+    }
+
+    /// What the wall has focused, as the agent bus is told (`wall.focus.publish`): the
+    /// agent a focused terminal shows, else the terminal, else nothing.
+    pub fn focus_target(&self) -> crate::focus_publish::FocusTarget {
+        use crate::focus_publish::FocusTarget;
+        let c = &self.router.context;
+        match c.model.focused_id() {
+            None => FocusTarget::Nothing,
+            Some(id) => match c.title_parts(id).1 {
+                Some(agent) => FocusTarget::Agent(agent),
+                None => FocusTarget::Terminal(id.to_string()),
+            },
+        }
+    }
+
+    /// Bumped each time publishing is set (`focusPublish` or `focusForBot`), from any path.
+    pub fn focus_epoch(&self) -> u64 {
+        self.router.context.focus_epoch
+    }
+
+    /// Say what the host last published of the focus and how it went (`wall.focus.publish`).
+    pub fn set_focus_report(&mut self, report: Option<String>) {
+        self.router.context.focus_report = report;
     }
 
     /// Whether the wall draws the graph's edges (`wall.graph show|hide`).

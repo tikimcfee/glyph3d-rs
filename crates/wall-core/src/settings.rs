@@ -59,7 +59,7 @@ pub const SECTIONS: &[SettingsSection] = &[
     SettingsSection {
         id: "agent",
         title: "Agent View",
-        subtitle: "where it opens · how big",
+        subtitle: "where it opens · how big · voice focus",
     },
     SettingsSection {
         id: "status",
@@ -108,6 +108,9 @@ pub enum TextParser {
     MenuSizes,
     /// Exactly one `COLSxROWS` pair (`100x30`), written back with a plain `x`.
     TerminalSize,
+    /// A bot's name as the agent bus validates it (`[A-Za-z0-9][A-Za-z0-9._-]*`,
+    /// a hostname like `tinybot`), or empty for none.
+    BotName,
 }
 
 impl TextParser {
@@ -141,6 +144,22 @@ impl TextParser {
             TextParser::TerminalSize => {
                 let size = crate::menu::parse_size(input)?;
                 Ok(format!("{}x{}", size.cols, size.rows))
+            }
+            TextParser::BotName => {
+                let s = input.trim();
+                let mut chars = s.chars();
+                let ok = match chars.next() {
+                    None => true,
+                    Some(c) => {
+                        c.is_ascii_alphanumeric()
+                            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    }
+                };
+                if ok {
+                    Ok(s.to_string())
+                } else {
+                    Err(format!("'{s}' is not a bot's name (letters, digits, . _ -; empty for any bot)"))
+                }
             }
         }
     }
@@ -898,6 +917,26 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
                 unit: Some("world units"),
             },
             description: "World space between a terminal and its attached Agent View.",
+        },
+    ),
+    (
+        "focusPublish",
+        KnobDef {
+            section: "agent",
+            label: "Publish focus",
+            summary: "Tell the agent bus which terminal is focused, for voice.",
+            kind: KnobKind::Bool,
+            description: "Publish the focused terminal to the agent bus (agent focus --client wall), so a voice bot that follows the wall sends what you say to the agent or terminal you are looking at. Cleared when nothing is focused and when the wall quits. wall.focus.publish on|off|<bot>.",
+        },
+    ),
+    (
+        "focusForBot",
+        KnobDef {
+            section: "agent",
+            label: "Send focus to",
+            summary: "The bot the focus is for; empty for any bot.",
+            kind: KnobKind::Text { parser: TextParser::BotName },
+            description: "The voice bot the published focus is meant for (--for-bot, like tinybot): a bot acts only on focus meant for it, or for any bot when this is empty.",
         },
     ),
     (
@@ -1833,7 +1872,7 @@ mod tests {
         );
 
         // Every knob, by where it is now. Nothing is lost by the regrouping:
-        // the list is the 53 knobs of `WALL_CONFIG_KEYS`.
+        // the list is the 55 knobs of `WALL_CONFIG_KEYS`.
         let expected: &[(&str, &[&str])] = &[
             (
                 "terminals",
@@ -1913,6 +1952,8 @@ mod tests {
                     "agentViewWidth",
                     "agentViewHeight",
                     "agentViewGap",
+                    "focusPublish",
+                    "focusForBot",
                 ],
             ),
             (
@@ -1933,7 +1974,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 53);
+        assert_eq!(all.len(), 55);
     }
 
     #[test]
@@ -1958,7 +1999,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 50);
+        assert_eq!(v.matched, 52);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -1970,7 +2011,7 @@ mod tests {
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 4),
+                ("agent", 6),
                 ("status", 3),
             ]
         );

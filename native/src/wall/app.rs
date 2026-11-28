@@ -234,6 +234,8 @@ struct App {
     wall: Option<Wall>,
     terms: Option<Terminals>,
     agents: Option<super::agents::WallAgents>,
+    /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
+    focus_publisher: Option<super::focus_publish::FocusPublisher>,
     /// The socket `wallctl` reaches this wall by; None if it could not bind
     /// (another wall holds the namespace) or the wall has no namespace.
     control: Option<wall_control::Server>,
@@ -1036,6 +1038,14 @@ impl App {
         if let Some(wall) = &mut self.wall {
             let program = &agent_opts.cli.program;
             wall.set_agent_program(program.is_absolute().then(|| program.to_string_lossy().into_owned()));
+        }
+        // The focus goes out through the same `agent` (`wall.focus.publish`; off by default).
+        if let (Some(ns), None) = (&opts.namespace, opts.exit_after) {
+            self.focus_publisher = Some(super::focus_publish::FocusPublisher::start(
+                agent_opts.cli.program.clone(),
+                ns.clone(),
+                Arc::clone(&session_wake),
+            ));
         }
         self.agents = Some(super::agents::WallAgents::with_options(agent_opts, session_wake));
         self.poll_pending_termd();
@@ -1916,6 +1926,9 @@ impl App {
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
             }
+        }
+        if let (Some(wall), Some(fp)) = (&mut self.wall, &mut self.focus_publisher) {
+            agents_changed |= fp.update(wall);
         }
         if agents_changed {
             self.apply_effects();
@@ -2909,6 +2922,10 @@ impl App {
                         // The `agent` binary an attach terminal runs (the wall's own feed's),
                         // or `unresolved` when the terminal is left to look one up.
                         out.push_str(&format!("\nagent_cli {}", wall.agent_program().unwrap_or("unresolved")));
+                        if let Some(fp) = &self.focus_publisher {
+                            out.push('\n');
+                            out.push_str(&fp.where_line(wall));
+                        }
                         out.push_str(&format!(
                             "\ntermd state={} left={} says={}",
                             wall.termd().state().as_str(),
@@ -3478,6 +3495,10 @@ impl ApplicationHandler<Wake> for App {
         // The egui layer, the surface and the window go while the event
         // loop's display connection is still alive (see `Gfx`).
         self.perf.clear_gpu();
+        if let Some(fp) = &mut self.focus_publisher {
+            fp.shutdown();
+        }
+        self.focus_publisher = None;
         self.agents = None;
         self.control = None;
         self.gfx = None;
@@ -3624,6 +3645,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agents: None,
+        focus_publisher: None,
         control: None,
         pending_shot: None,
         quit: false,

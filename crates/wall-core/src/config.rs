@@ -292,6 +292,8 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "agentViewWidth",
     "agentViewHeight",
     "agentViewGap",
+    "focusPublish",
+    "focusForBot",
     "groupLayout",
     "groupColumns",
     "groupGap",
@@ -362,6 +364,11 @@ pub struct WallConfig {
     pub agent_view_height: f64,
     /// World gap between a terminal and its attached Agent View.
     pub agent_view_gap: f64,
+    /// Publish the focused terminal to the agent bus (`agent focus --client wall`),
+    /// for a voice bot to send to (`wall.focus.publish`). Off until turned on.
+    pub focus_publish: bool,
+    /// The bot the focus is published for (`--for-bot`); empty: any bot.
+    pub focus_for_bot: String,
     /// Layout mode a newly created group starts with.
     pub group_layout: GroupLayout,
     /// Column count for a new tiled group (`0` picks `ceil(sqrt(len))`).
@@ -464,6 +471,8 @@ impl Default for WallConfig {
             agent_view_width: 76.0,
             agent_view_height: 44.0,
             agent_view_gap: 1.5,
+            focus_publish: false,
+            focus_for_bot: String::new(),
             group_layout: GroupLayout::Tile,
             group_columns: 0.0,
             group_gap: 2.0,
@@ -550,6 +559,8 @@ impl WallConfig {
             "agentViewWidth" => KnobValue::Number(self.agent_view_width),
             "agentViewHeight" => KnobValue::Number(self.agent_view_height),
             "agentViewGap" => KnobValue::Number(self.agent_view_gap),
+            "focusPublish" => KnobValue::Bool(self.focus_publish),
+            "focusForBot" => KnobValue::Text(self.focus_for_bot.clone()),
             "groupLayout" => KnobValue::Text(self.group_layout.as_str().to_string()),
             "groupColumns" => KnobValue::Number(self.group_columns),
             "groupGap" => KnobValue::Number(self.group_gap),
@@ -657,6 +668,8 @@ impl WallConfig {
             "agentViewWidth" => self.agent_view_width = num(checked),
             "agentViewHeight" => self.agent_view_height = num(checked),
             "agentViewGap" => self.agent_view_gap = num(checked),
+            "focusPublish" => self.focus_publish = flag(checked),
+            "focusForBot" => self.focus_for_bot = text(checked).to_string(),
             "groupLayout" => {
                 self.group_layout =
                     GroupLayout::parse(text(checked)).expect("checked groupLayout option")
@@ -765,8 +778,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 53);
-        assert_eq!(KNOBS.len(), 53);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 55);
+        assert_eq!(KNOBS.len(), 55);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

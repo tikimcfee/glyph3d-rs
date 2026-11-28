@@ -4553,3 +4553,54 @@ fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
     assert_eq!(h.mode_switches, vec![(ModeSwitch::Live, "/src/wall-live".to_string())]);
     assert_eq!(h.wall.run_mode().restart_button(), None, "hidden while a switch is under way");
 }
+
+#[test]
+fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
+    use wall_core::focus_publish::{FocusTarget, focus_argv};
+    let mut h = Harness::new();
+    h.wall.set_bus_snapshot(
+        Some(GomuxSnapshot {
+            gen: 1,
+            host: Some("laptop-2".to_owned()),
+            agents: vec![GomuxAgent {
+                name: "helper".to_owned(),
+                host: Some("laptop-2".to_owned()),
+                live: true,
+                status: Some("idle".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        "",
+    );
+    assert_eq!(h.wall.focus_target(), FocusTarget::Nothing);
+    let said = h.wall.run("wall.focus.publish");
+    assert_eq!(said.text, "OK: focus publishing off · for any bot\nlast: nothing published yet");
+    assert!(!h.wall.config().focus_publish);
+
+    h.run_ok("wall.spawn");
+    h.settle();
+    let raw = h.wall.focused_id().expect("a new terminal is focused").to_string();
+    assert_eq!(h.wall.focus_target(), FocusTarget::Terminal(raw.clone()));
+    h.run_ok("wall.attach helper");
+    h.settle();
+    assert_eq!(h.wall.focus_target(), FocusTarget::Agent("helper@laptop-2".into()));
+    assert_eq!(
+        focus_argv(&h.wall.focus_target(), "rs-wall", "tinybot"),
+        ["focus", "--client", "wall", "helper@laptop-2", "--for-bot", "tinybot"]
+    );
+
+    // A bot's name turns it on for that bot; `any` keeps it on for every bot;
+    // each set, from the verb or wall.config, bumps the epoch the host retries on.
+    let e0 = h.wall.focus_epoch();
+    let on = h.wall.run("wall.focus.publish tinybot");
+    assert!(on.text.starts_with("OK: focus publishing on · for tinybot"), "{}", on.text);
+    assert!(h.wall.config().focus_publish && h.wall.config().focus_for_bot == "tinybot");
+    h.run_ok("wall.focus.publish any");
+    assert_eq!(h.wall.config().focus_for_bot, "");
+    h.run_ok("wall.config focusPublish false");
+    assert!(h.wall.focus_epoch() >= e0 + 4, "{} -> {}", e0, h.wall.focus_epoch());
+    assert!(h.wall.run("wall.focus.publish -bad").is_err(), "not a bot's name");
+    h.wall.set_focus_report(Some("agent focus --client wall --clear · ok".into()));
+    assert!(h.wall.run("wall.focus.publish").text.ends_with("last: agent focus --client wall --clear · ok"));
+}

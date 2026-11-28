@@ -852,6 +852,12 @@ pub trait WallApi {
         0
     }
 
+    /// What the host last published of the wall's focus, and how it went
+    /// (`wall.focus.publish`); `None` before it has published anything.
+    fn focus_publish_report(&self) -> Option<String> {
+        None
+    }
+
     // ── gomuxai bus, Agent View & relay token ────────────────────────────
     fn bus_view(&self) -> BusView;
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
@@ -1212,6 +1218,40 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let id = &ids[0];
             wall.focus(id)?;
             Ok(CommandReply::ok(format!("focused {id}"), Some(json!({ "id": id }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.focus.publish",
+        "[on|off|any|<bot>]",
+        "Publish the focused terminal to the agent bus (agent focus --client wall) for a voice bot to follow: on, off, any (for any bot), or a bot's name (for that bot only, and on); with nothing, what it publishes and what it last did",
+        |args, wall| {
+            let knob = |wall: &dyn WallApi, key: &str| wall.config_get(key).unwrap_or(Value::Null);
+            match args.first().map(String::as_str) {
+                None => {}
+                Some("on") => {
+                    wall.config_set("focusPublish", json!(true))?;
+                }
+                Some("off") => {
+                    wall.config_set("focusPublish", json!(false))?;
+                }
+                Some(bot) => {
+                    let bot = if bot == "any" { "" } else { bot };
+                    wall.config_set("focusForBot", json!(bot))?;
+                    wall.config_set("focusPublish", json!(true))?;
+                }
+            }
+            let on = knob(wall, "focusPublish").as_bool().unwrap_or(false);
+            let bot = knob(wall, "focusForBot").as_str().unwrap_or("").to_string();
+            let last = wall.focus_publish_report();
+            let mut text = format!(
+                "focus publishing {} · for {}",
+                if on { "on" } else { "off" },
+                if bot.is_empty() { "any bot".to_string() } else { bot.clone() }
+            );
+            text.push_str(&format!("\nlast: {}", last.as_deref().unwrap_or("nothing published yet")));
+            Ok(CommandReply::ok(text, Some(json!({ "on": on, "for_bot": bot, "last": last }))))
         },
     );
 
@@ -3807,8 +3847,8 @@ mod tests {
         let r = wall_router();
         let cmds = r.list_commands();
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
-        // + the five wall.graph verbs + call + help.
-        assert_eq!(cmds.len(), 65);
+        // + the five wall.graph verbs + wall.focus.publish + call + help.
+        assert_eq!(cmds.len(), 66);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

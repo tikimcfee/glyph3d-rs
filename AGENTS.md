@@ -142,7 +142,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart
     included), `graph` (who is related to whom: spawn edges from the fleet,
     message edges from `agent history`, links drawn with `wall.graph.link`;
-    `wall.graph`, 2026-11-28),
+    `wall.graph`, 2026-11-28), `focus_publish` (the focused agent or
+    terminal as `agent focus --client wall ...` for a voice bot, off by
+    default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
+    tinybot's `docs/research/wall-focus-voice-contract.md`),
     `WallStore`, and `import` for browser `localStorage` exports). Depends on
     `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
     GPU, or socket.
@@ -186,7 +189,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   `glyph_schema.mjs`, generated from the schema.
 - `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
   repro helpers, and the terminal-wall scripts (2026-11-26):
-  `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a
+  `tools/wall-smoke-focus.sh` (2026-11-28: focus publishing against a stub
+  `agent` that records each `agent focus` argv and can reject the flags as
+  an older CLI does), `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a
   stub fleet and command log: spawn, backlog and live message edges, and the
   `wall.graph` verbs), `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
   scratch-daemon + window + `wallctl` gesture and selection-lifetime smoke

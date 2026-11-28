@@ -1466,6 +1466,11 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
         described.palette_open,
         described.paper.grid_show,
     ));
+    // The wall's own notice (amber, transient), to the end of the line.
+    lines.push(format!(
+        "notice {}",
+        described.notice.as_deref().map_or_else(|| "none".to_string(), |n| n.replace('\n', " "))
+    ));
     // The termd banner (`wall_core::status::notice_for`): its kind, and its text to the
     // end of the line.
     lines.push(match &described.status_notice {
