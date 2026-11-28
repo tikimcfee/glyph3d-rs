@@ -249,6 +249,9 @@ pub struct ContextMenuState {
     closed_empty: bool,
     /// Last rendered item row rectangles keyed by menu item id (`split-right`, `close`, `spawn`, etc.).
     pub item_rects: std::collections::BTreeMap<String, egui::Rect>,
+    /// Last rendered option chips of the menu's choice rows, keyed `<item>.<option>`
+    /// (`layout.tile`, `columns.2`).
+    pub chip_rects: std::collections::BTreeMap<String, egui::Rect>,
 }
 
 impl ContextMenuState {
@@ -344,6 +347,7 @@ pub fn show(
         };
     }
     state.item_rects.clear();
+    state.chip_rects.clear();
 
     let pointer_moved = match (current_hover, state.last_pointer_pos) {
         (Some(now), Some(prev)) => (now - prev).length_sq() > 0.01,
@@ -845,7 +849,7 @@ fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area {
     let _ = ctx;
     egui::Area::new(egui::Id::new("wall_context_menu"))
         .fixed_pos(top_left)
-        .order(egui::Order::Tooltip)
+        .order(crate::wall::panels::layer::POPUP)
         .constrain(false)
         .interactable(true)
 }
@@ -1085,7 +1089,17 @@ fn draw_choice_row(
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let mut clicked_chip = false;
 
-    let inner = egui::Frame::new()
+    // The row senses its click BELOW its chips (`UiBuilder::sense`): egui gives a
+    // press to the last widget registered under it, and until 2026-11-28 the row
+    // was registered after its chips, so it took every chip's hover and click and
+    // a click on a chip picked whichever option was highlighted already (Ivan:
+    // the group menu's items could not be clicked).
+    let scope = ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("wall_menu_choice_row", item_id))
+            .sense(egui::Sense::click()),
+        |ui| {
+    egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 6,
             right: 10,
@@ -1165,6 +1179,9 @@ fn draw_choice_row(
                             egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
                             egui::Sense::click(),
                         );
+                        state
+                            .chip_rects
+                            .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
                         if pointer_moved && chip_resp.hovered() {
                             set_active_row(state, non_sep, row_idx);
                             state.active_option = opt_idx;
@@ -1179,17 +1196,15 @@ fn draw_choice_row(
                 });
             });
         });
+        },
+    );
 
-    let row_rect = inner.response.rect;
+    let row_resp = scope.response;
+    let row_rect = row_resp.rect;
     if state.active_row == Some(row_idx) {
         ui.painter()
             .set(bg_idx, egui::Shape::rect_filled(row_rect, 0.0, ACTIVE_ROW_BG));
     }
-    let row_resp = ui.interact(
-        row_rect,
-        egui::Id::new(("wall_menu_choice_row", item_id)),
-        egui::Sense::click(),
-    );
     if pointer_moved && row_resp.hovered() {
         set_active_row(state, non_sep, row_idx);
     }

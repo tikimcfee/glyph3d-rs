@@ -112,7 +112,7 @@ pub fn show(
     let mut clear_rect = None;
 
     egui::Area::new(egui::Id::new("wall_selection_bar"))
-        .order(egui::Order::Foreground)
+        .order(super::layer::WORLD)
         .fixed_pos(bar_rect.min)
         .default_size(bar_rect.size())
         .fade_in(false)

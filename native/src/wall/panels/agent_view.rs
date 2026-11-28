@@ -789,16 +789,16 @@ pub fn show(
             }
         }
 
-        let area_order = if card.placement.focused {
-            egui::Order::Foreground
-        } else {
-            egui::Order::Middle
-        };
+        // A card is world content: under every panel (`layer::WORLD`), stacked
+        // among the other cards by `z_index` (the focused one on top), raised in
+        // that order every frame since egui raises whatever was clicked last.
+        let area_order = super::layer::WORLD;
         let area_id = egui::Id::new(("wall_agent_view_card", &view.id));
         let layer_id = egui::LayerId::new(area_order, area_id);
+        ctx.move_to_top(layer_id);
 
         // Ensure `egui::Area` completes its sizing pass inside `Context::run_ui`'s built-in
-        // multi-pass loop on the first frame (and on `Middle` <-> `Foreground` focus switches)
+        // multi-pass loop on the first frame
         // so cards render immediately in an on-demand `Wait` event loop or single-frame capture
         // while keeping `layer_id` registered in `Memory::areas()` for pointer hit-testing.
         if !ctx.memory(|mem| mem.areas().visible_last_frame(&layer_id)) {
@@ -3870,6 +3870,61 @@ mod tests {
         )
         .0;
         assert_eq!(grew, vec!["wall.config agentViewHeight 36"]);
+    }
+
+    #[test]
+    fn a_focused_card_stays_under_the_chrome_it_slides_beneath() {
+        // A chrome panel (the sidebar's tier) over the card's left half, drawn
+        // BEFORE the cards, as the mount draws the sidebar; then a press on the
+        // card, which egui answers by raising its layer.
+        let ctx = egui::Context::default();
+        let vp = egui::vec2(1280.0, 900.0);
+        let input = AgentViewPanelInput {
+            cards: vec![AgentViewCardInput {
+                view: sample_descriptor("t1"),
+                placement: placement_at(400, 100, 448, 272, 1.0, true),
+                terminal_screen_rect: None,
+            }],
+            fullscreen: false,
+            units: PlacementUnits::Points,
+        };
+        let panel_id = egui::Id::new("probe_chrome_panel");
+        let mut state = AgentViewPanelState::new();
+        let frame = |events: Vec<egui::Event>, state: &mut AgentViewPanelState| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vp)),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut full = ctx.run_ui(raw, |ui| {
+                egui::Area::new(panel_id)
+                    .order(crate::wall::panels::layer::CHROME)
+                    .fixed_pos(egui::pos2(0.0, 0.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(egui::vec2(600.0, 900.0), egui::Sense::click());
+                    });
+                let _ = show(ui.ctx(), state, &input, &mut out);
+            });
+            full.textures_delta.clear();
+        };
+        let on_card = egui::pos2(700.0, 200.0);
+        let under_panel = egui::pos2(500.0, 200.0);
+        for events in [
+            Vec::new(),
+            Vec::new(),
+            click_events(on_card, egui::PointerButton::Primary),
+            Vec::new(),
+        ] {
+            frame(events, &mut state);
+            let card = ctx.layer_id_at(on_card).expect("the card is hit where no panel is");
+            assert_eq!(card.order, crate::wall::panels::layer::WORLD);
+            assert_eq!(
+                ctx.layer_id_at(under_panel).map(|l| l.id),
+                Some(panel_id),
+                "the panel is under the pointer, not the focused card"
+            );
+        }
     }
 
     #[test]

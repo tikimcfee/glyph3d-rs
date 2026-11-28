@@ -219,7 +219,7 @@ pub fn show(
     // Full-viewport scrim (`Palette.jsx:239`).
     let mut scrim_clicked = false;
     egui::Area::new(egui::Id::new(SCRIM_ID_SALT))
-        .order(egui::Order::Middle)
+        .order(super::layer::CHROME)
         .fixed_pos(viewport.min)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -246,8 +246,13 @@ pub fn show(
     let mut chosen_row: Option<usize> = None;
     let mut modal_rect = egui::Rect::NOTHING;
 
+    // The scrim, then the box, over every other chrome panel: they share its
+    // tier, where egui stacks by what was raised last.
+    for salt in [SCRIM_ID_SALT, MODAL_ID_SALT] {
+        ctx.move_to_top(egui::LayerId::new(super::layer::CHROME, egui::Id::new(salt)));
+    }
     let area_resp = egui::Area::new(egui::Id::new(MODAL_ID_SALT))
-        .order(egui::Order::Foreground)
+        .order(super::layer::CHROME)
         .fixed_pos(egui::pos2(box_left, box_top))
         .fade_in(false)
         .show(ctx, |ui| {

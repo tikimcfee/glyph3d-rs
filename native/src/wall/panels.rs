@@ -26,6 +26,23 @@ pub use menus::{context_menu, help};
 
 use std::path::Path;
 
+/// Where each kind of `egui` layer stacks (2026-11-28), lowest first: what
+/// is anchored in the world under every panel, the panels over it, and what a
+/// panel pops up over them. Until then the sidebar was `Middle` beside the
+/// world's Agent View cards (and a focused card `Foreground`), so a card could
+/// draw over the sidebar's rows and take their clicks (Ivan: the agent history
+/// floated above the terminal list).
+pub mod layer {
+    /// Drawn with the world and moving with it: Agent View cards, a
+    /// terminal's title-bar buttons, the selection's action bar.
+    pub const WORLD: egui::Order = egui::Order::Middle;
+    /// The window's chrome: the sidebar, the top bar, the docked and floating
+    /// panels, the palette.
+    pub const CHROME: egui::Order = egui::Order::Foreground;
+    /// What chrome pops up over itself: the right-click menu, notices.
+    pub const POPUP: egui::Order = egui::Order::Tooltip;
+}
+
 use wall_core::dock::DockSide;
 
 /// Format a `wall.*` command argv slice into a single verb line parseable by

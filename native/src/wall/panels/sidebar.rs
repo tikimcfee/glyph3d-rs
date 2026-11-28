@@ -1204,7 +1204,7 @@ pub fn show(
     };
 
     egui::Area::new(egui::Id::new(SIDEBAR_AREA_ID))
-        .order(egui::Order::Middle)
+        .order(super::layer::CHROME)
         .fixed_pos(pos)
         .fade_in(false)
         .show(ctx, |ui| {

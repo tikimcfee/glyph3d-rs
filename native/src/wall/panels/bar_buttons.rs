@@ -280,7 +280,7 @@ pub fn show(
     let mut is_sizing_pass = false;
 
     egui::Area::new(egui::Id::new("wall_bar_buttons"))
-        .order(egui::Order::Foreground)
+        .order(super::layer::WORLD)
         .fixed_pos(cluster_rect.min)
         .default_size(cluster_rect.size())
         .fade_in(false)
@@ -424,7 +424,7 @@ fn paint_external_hold_badge(
         .clamp(vp.min.y + 4.0, (vp.max.y - badge_size - 4.0).max(vp.min.y + 4.0));
     let badge_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(badge_size, badge_size));
     let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
+        super::layer::WORLD,
         egui::Id::new("wall_bar_buttons_hold_badge"),
     ));
     painter.rect(

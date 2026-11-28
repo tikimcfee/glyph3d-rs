@@ -969,11 +969,18 @@ impl Panels {
             .map(|(k, r)| format!("{k}:{}", fmt_rect(*r)))
             .collect();
         menu_items.sort();
+        let chips: Vec<String> = self
+            .context_menu
+            .chip_rects
+            .iter()
+            .map(|(k, r)| format!("{k}:{}", fmt_rect(*r)))
+            .collect();
         lines.push(format!(
-            "context_menu open={} rect={} items={}",
+            "context_menu open={} rect={} items={} chips={}",
             described.menu.is_some(),
             fmt_opt_rect(self.context_menu.last_rect()),
             if menu_items.is_empty() { "none".to_string() } else { menu_items.join(";") },
+            if chips.is_empty() { "none".to_string() } else { chips.join(";") },
         ));
 
         lines.join("\n")
@@ -2015,6 +2022,55 @@ mod tests {
         pass(Vec::new(), &mut panels, &mut wall);
         pass(Vec::new(), &mut panels, &mut wall);
         assert_eq!(panels.settings.shown_section.as_deref(), Some("selection"));
+    }
+
+    #[test]
+    fn a_click_on_a_group_menus_layout_chip_runs_that_chip() {
+        // Until 2026-11-28 a choice row took its chips' clicks and ran the option
+        // highlighted already (the first, `tile`), whichever chip was clicked.
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &crate::config::settings().wall);
+        let mut wall = test_wall();
+        wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("logs"));
+        let grouped = wall.run("wall.group t1 t2").text;
+        let gid = grouped
+            .strip_prefix("OK: ")
+            .and_then(|t| t.split_whitespace().next())
+            .unwrap_or_else(|| panic!("{grouped}"))
+            .to_owned();
+        let _ = wall.tick(5.0, 6000.0);
+        let _ = wall.drain_effects();
+        let mut panels = Panels::new();
+        let mut now = 1.0;
+        let mut pass = |events: Vec<egui::Event>, panels: &mut Panels, wall: &mut Wall| {
+            now += 0.05;
+            run_pass_at(&ctx, now, events, panels, wall).0
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (chip, layout) in [("layout.split", "split"), ("layout.freeform", "freeform")] {
+            assert!(wall.run(format!("wall.menu group {gid} 300 200")).text.starts_with("OK"));
+            pass(Vec::new(), &mut panels, &mut wall);
+            pass(Vec::new(), &mut panels, &mut wall);
+            let at = panels
+                .context_menu
+                .chip_rects
+                .get(chip)
+                .unwrap_or_else(|| panic!("no {chip}: {:?}", panels.context_menu.chip_rects.keys()))
+                .center();
+            let mut sent = pass(vec![egui::Event::PointerMoved(at)], &mut panels, &mut wall);
+            sent.extend(pass(vec![press(at, true)], &mut panels, &mut wall));
+            sent.extend(pass(vec![press(at, false)], &mut panels, &mut wall));
+            assert!(
+                sent.contains(&format!("wall.group.layout {gid} {layout}")),
+                "{chip}: {sent:?}"
+            );
+            pass(Vec::new(), &mut panels, &mut wall);
+        }
     }
 
     #[test]
