@@ -2245,44 +2245,43 @@ impl App {
                     || self.wall.as_ref().is_some_and(|w| self.panels.any_open(w, &described))
                     || g.ui.as_ref().is_some_and(WallUi::is_active)
                     || g.ui.as_ref().is_some_and(WallUi::has_pending_input));
-            // While only the camera moves (a pan, a zoom), the panels show what
-            // they showed: paint the kept frame again instead of laying it out.
-            // A held button (a drag, a hold) or egui's own drag always reruns.
+            // Reuse the cached offscreen egui texture whenever nothing any panel
+            // displays has changed: panning/zooming (when no panel tracks the
+            // camera), 15 Hz graph pulses, streaming terminal output, and typing
+            // into terminals all skip `ctx.run_ui`, tessellation, and buffer
+            // uploads, compositing only the active panel rects.
             let over_ui = self.buttons != 0
                 || g.ui.as_ref().is_some_and(|ui| {
                     ui.context().dragged_id().is_some()
                         || pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons) == PointerTarget::Ui
                 });
             let generation = self.wall.as_ref().map_or(0, |w| w.model().generation());
+            let camera_matters = agents_open || self.panels.follows_camera(&described);
             let same_inputs = self.ui_kept_for.as_ref().is_some_and(|(gen, epoch, kept)| {
-                let camera_free = kept.camera == described.camera || !self.panels.follows_camera(&described);
-                *gen == generation && *epoch == self.ui_epoch && camera_free && {
-                    let mut was = (**kept).clone();
-                    was.camera = described.camera;
-                    was == described
-                }
+                *gen == generation
+                    && *epoch == self.ui_epoch
+                    && ui_frame_matches(kept, &described, camera_matters)
             });
             let reused = if ui_needed
                 && same_inputs
                 && !self.hud_open
-                && !agents_open
                 && !self.panels.holding()
                 && self.ui_rerun_at.is_none_or(|at| Instant::now() < at)
                 && !g.ui.as_mut().is_some_and(|ui| ui.input_needs_run(over_ui))
             {
-                g.ui.as_ref().and_then(|ui| ui.reuse(viewport))
+                g.ui.as_ref().and_then(|ui| ui.reuse_ready(viewport))
             } else {
                 None
             };
             self.latency.ui(reused.is_some());
-            if let Some(mut ui_frame) = reused {
+            if let Some((wants_keyboard, _wants_pointer)) = reused {
                 let ui = g.ensure_ui(&self.ctx.device);
-                panel_egui_keys = ui_frame.wants_keyboard;
-                if let (Some(painted), Some(v), Some(enc)) = (ui_frame.painted.as_mut(), &view, &mut encoder) {
-                    ui.paint(&self.ctx.device, &self.ctx.queue, enc, v, painted);
+                panel_egui_keys = wants_keyboard;
+                if let (Some(v), Some(enc)) = (&view, &mut encoder) {
+                    ui.paint_reused(enc, v);
                     ui_painted_on_gpu = true;
                 }
-                ui_frame.painted
+                None
             } else if ui_needed {
                 self.ui_kept_for = Some((generation, self.ui_epoch, Box::new(described.clone())));
                 let hud_terms: Vec<HudTerminalInfo<'_>> = described
@@ -2336,6 +2335,9 @@ impl App {
             } else {
                 self.ui_repaint_at = None;
                 self.ui_kept_for = None;
+                if let Some(ui) = g.ui.as_mut() {
+                    ui.clear_offscreen();
+                }
                 None
             }
         };
@@ -2363,9 +2365,17 @@ impl App {
             for path in asked.iter().map(|(p, _)| p.clone()).chain(counted) {
                 super::renderer::render_wall_to_png_with_overlay(&self.ctx, &mut g.renderer, &camera, &wall_frame, viewport, 1, &path, |enc, color_view| {
                     #[cfg(feature = "egui-ui")]
-                    if let (Some(ui), Some(painted)) = (g.ui.as_mut(), ui_painted.as_mut()) {
-                        ui.paint(&self.ctx.device, &self.ctx.queue, enc, color_view, painted);
-                        ui_painted_on_gpu = true;
+                    if let Some(ui) = g.ui.as_mut() {
+                        if !ui_painted_on_gpu {
+                            if let Some(painted) = ui_painted.as_mut() {
+                                ui.paint(&self.ctx.device, &self.ctx.queue, enc, color_view, painted);
+                                ui_painted_on_gpu = true;
+                            } else if ui.has_offscreen_frame(viewport) {
+                                ui.composite(enc, color_view);
+                            }
+                        } else if ui.has_offscreen_frame(viewport) {
+                            ui.composite(enc, color_view);
+                        }
                     }
                     #[cfg(not(feature = "egui-ui"))]
                     let _ = (enc, color_view);
@@ -3493,18 +3503,6 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        // Pointer motion, the wheel and a pinch move the canvas or reach the UI as
-        // its own input (`WallUi::input_needs_run`); anything else can change a panel.
-        if !matches!(
-            event,
-            WindowEvent::CursorMoved { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::PinchGesture { .. }
-                | WindowEvent::RedrawRequested
-                | WindowEvent::Moved(_)
-        ) {
-            self.ui_epoch += 1;
-        }
         if let WindowEvent::CursorMoved { position, .. } = &event {
             let sf = self.scale_factor();
             self.cursor = Point::new(position.x / sf, position.y / sf);
@@ -3526,6 +3524,35 @@ impl ApplicationHandler<Wake> for App {
         let panels_want_keys = self.wall.as_ref().is_some_and(|w| self.panels.wants_keyboard(w))
             || self.agents.as_ref().is_some_and(|a| a.panel_state().wants_keyboard);
         #[cfg(feature = "egui-ui")]
+        let egui_wants_keys = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| ui.context().egui_wants_keyboard_input());
+        // Pointer motion, the wheel, a pinch, and keystrokes going strictly to
+        // a terminal (not any panel) cannot change what an egui panel displays;
+        // if a chord mutates wall state, `generation` / `ui_frame_matches` catches it.
+        #[cfg(feature = "egui-ui")]
+        let terminal_only_key = matches!(
+            event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) | WindowEvent::Ime(_)
+        ) && !panels_want_keys
+            && !egui_wants_keys;
+        #[cfg(not(feature = "egui-ui"))]
+        let terminal_only_key = false;
+        if !terminal_only_key
+            && !matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::PinchGesture { .. }
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::Moved(_)
+            )
+        {
+            self.ui_epoch += 1;
+        }
+        #[cfg(feature = "egui-ui")]
         // The wheel and a pinch over the canvas move the canvas: egui is not
         // told, or it smooths a scroll nothing of its own takes and asks to
         // repaint every frame while it does.
@@ -3540,7 +3567,7 @@ impl ApplicationHandler<Wake> for App {
             && !matches!(event, WindowEvent::RedrawRequested)
             && (!matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_))
                 || panels_want_keys
-                || self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| ui.context().egui_wants_keyboard_input()));
+                || egui_wants_keys);
         #[cfg(feature = "egui-ui")]
         let ui_outcome = match (&mut self.gfx, feed_ui) {
             (Some(g), true) => g.ui.as_mut().map_or_else(UiEventOutcome::default, |ui| ui.on_window_event(&g.window, &event)),
@@ -4486,5 +4513,82 @@ mod pointer_fidelity_tests {
             middle_paste_target_at(&described, Point::new(20.0, 20.0)),
             None
         );
+    }
+
+    #[cfg(feature = "egui-ui")]
+    #[test]
+    fn ui_frame_matches_ignores_canvas_only_churn_and_catches_panel_or_camera_changes() {
+        let mut wall = Wall::in_memory(RulesOptions {
+            viewport: Size::new(1600.0, 1000.0),
+            scale_factor: 2.0,
+            ..RulesOptions::default()
+        });
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        let base = wall.frame();
+
+        // 15 Hz graph pulses, ambient flag, paper grid, and camera motion (when
+        // no panel tracks the camera) must all keep the cached UI frame valid.
+        let mut pulsed = base.clone();
+        pulsed.ambient = !pulsed.ambient;
+        pulsed.animating = !pulsed.animating;
+        pulsed.camera.x += 42.0;
+        pulsed.graph_edges.push(wall_core::wall::GraphEdgeFrame {
+            kind: wall_core::graph::EdgeKind::Message,
+            from: "a".to_string(),
+            to: "b".to_string(),
+            from_terminal: "t1".to_string(),
+            to_terminal: "t1".to_string(),
+            from_rect: base.terminals[0].body_rect,
+            to_rect: base.terminals[0].body_rect,
+            z: 1.0,
+            count: 1,
+            pulse: 0.75,
+            label: Some("hi".to_string()),
+        });
+        assert!(ui_frame_matches(&base, &pulsed, false));
+        // When an Agent View or hovered title bar tracks the camera, moving the
+        // camera must invalidate the cached UI frame.
+        assert!(!ui_frame_matches(&base, &pulsed, true));
+
+        // Any change to panel state or notices must invalidate immediately.
+        let mut noticed = base.clone();
+        noticed.notice = Some("saved".to_string());
+        assert!(!ui_frame_matches(&base, &noticed, false));
+    }
+}
+
+/// Whether two wall frames show the exact same `egui` panel chrome, ignoring
+/// canvas-only churn (15 Hz `graph_edges` pulses, `ambient`, `animating`,
+/// `paper`, `map_labels`, `drop_preview`, and `camera` when `!camera_matters`).
+#[cfg(feature = "egui-ui")]
+fn ui_frame_matches(a: &Described, b: &Described, camera_matters: bool) -> bool {
+    if a.viewport != b.viewport
+        || a.scale_factor != b.scale_factor
+        || a.corner_radius != b.corner_radius
+        || a.panels != b.panels
+        || a.menu != b.menu
+        || a.palette_open != b.palette_open
+        || a.notice != b.notice
+        || a.status_notice != b.status_notice
+        || a.fullscreen_backdrop != b.fullscreen_backdrop
+        || a.selection_outlines != b.selection_outlines
+        || a.lasso.is_some() != b.lasso.is_some()
+    {
+        return false;
+    }
+    if camera_matters {
+        a.camera == b.camera && a.title_bars == b.title_bars && a.terminals == b.terminals
+    } else {
+        a.terminals.len() == b.terminals.len()
+            && a.terminals.iter().zip(&b.terminals).all(|(x, y)| {
+                x.id == y.id
+                    && x.focused == y.focused
+                    && x.close_hold_progress == y.close_hold_progress
+            })
+            && a.title_bars.len() == b.title_bars.len()
+            && a.title_bars
+                .iter()
+                .zip(&b.title_bars)
+                .all(|(x, y)| x.terminal_id == y.terminal_id && x.hovered == y.hovered)
     }
 }

@@ -14,25 +14,496 @@
 //! 3. [`WallUi::paint`] — paint a [`PaintedUi`] over the wall's scene into the
 //!    same surface `TextureView` (`LoadOp::Load`, no depth attachment).
 //!
-//! ## Colour space on sRGB targets
-//! The wall's surface (and offscreen screenshot target) is sRGB
-//! (`Bgra8UnormSrgb` / `Rgba8UnormSrgb`). [`egui_wgpu::Renderer`] is created
-//! with that exact surface format, which selects egui-wgpu's
-//! `fs_main_linear_framebuffer` fragment shader: `egui::Color32` sRGB inputs
-//! are decoded to linear in the shader and hardware-encoded back to sRGB on
-//! store, preserving exact dark panel hues without touching the wall's colour
-//! pipeline. Alpha blending therefore occurs in linear space (the same accepted
-//! trade-off as `native/src/windowed/app.rs`), so panel fills stay nearly opaque.
+//! ## Offscreen `Rgba8Unorm` UI layer & panel-rect compositing
+//! [`egui_wgpu::Renderer`] renders into a persistent offscreen `Rgba8Unorm`
+//! texture using its preferred perceptual sRGB gamma shader
+//! (`fs_main_gamma_framebuffer`, premultiplied alpha). [`UiCompositor`] then
+//! composites ONLY the disjoint bounding rects of active UI primitives onto
+//! the wall's surface (`wall_ui_composite.wgsl`), decoding premultiplied sRGB
+//! to linear with the exact IEC 61966-2-1 EOTF on sRGB targets.
+//!
+//! That gives three wins at once:
+//! - Proper perceptual sRGB alpha blending inside `egui` (fixing linear-blend
+//!   dark-panel ghosting and unlocking translucent panels / future effects).
+//! - On reused frames ([`WallUi::reuse_ready`] + [`WallUi::paint_reused`]):
+//!   zero `ctx.run_ui`, zero tessellation, zero primitive cloning, zero
+//!   `update_buffers` uploads, and zero `egui` GPU passes — only a 1-pass
+//!   composite over the ~15 % of screen tiles covered by open panels.
+//! - A clean per-quad GPU seam (`UiQuadGpu::params`) for future UI layer
+//!   animations, fades, and shader effects.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use winit::event::{MouseButton, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
 use crate::config::WallSettings;
+
+/// Offscreen texture format used by `egui_wgpu::Renderer`: non-sRGB `Rgba8Unorm`
+/// so `egui-wgpu` uses `fs_main_gamma_framebuffer` (perceptual sRGB blending).
+const OFFSCREEN_UI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Per-instance quad for `wall_ui_composite.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub(crate) struct UiQuadGpu {
+    /// Destination rect in normalized `[0..1]` viewport coords (`x0, y0, x1, y1`, y-down).
+    pub dst_rect: [f32; 4],
+    /// Source UV rect in normalized `[0..1]` offscreen texture coords (`u0, v0, u1, v1`).
+    pub uv_rect: [f32; 4],
+    /// `x = opacity` (`1.0` default); `yzw` reserved for future UI layer effects.
+    pub params: [f32; 4],
+}
+
+/// Integer physical-pixel rectangle (`x0 < x1`, `y0 < y1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PxRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl PxRect {
+    fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<Self> {
+        (x0 < x1 && y0 < y1).then_some(Self { x0, y0, x1, y1 })
+    }
+
+    fn area(self) -> u64 {
+        u64::from(self.x1 - self.x0) * u64::from(self.y1 - self.y0)
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
+    }
+
+    fn touches_within(self, other: Self, pad: u32) -> bool {
+        self.x0 <= other.x1.saturating_add(pad)
+            && other.x0 <= self.x1.saturating_add(pad)
+            && self.y0 <= other.y1.saturating_add(pad)
+            && other.y0 <= self.y1.saturating_add(pad)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    /// Subtract `cut` from `self`, emitting up to 4 strictly disjoint strips
+    /// covering `self \ cut`.
+    fn subtract(self, cut: Self, out: &mut Vec<Self>) {
+        if !self.intersects(cut) {
+            out.push(self);
+            return;
+        }
+        let ix0 = self.x0.max(cut.x0);
+        let iy0 = self.y0.max(cut.y0);
+        let ix1 = self.x1.min(cut.x1);
+        let iy1 = self.y1.min(cut.y1);
+        // Top strip
+        if let Some(r) = Self::new(self.x0, self.y0, self.x1, iy0) {
+            out.push(r);
+        }
+        // Bottom strip
+        if let Some(r) = Self::new(self.x0, iy1, self.x1, self.y1) {
+            out.push(r);
+        }
+        // Left strip (between iy0 and iy1)
+        if let Some(r) = Self::new(self.x0, iy0, ix0, iy1) {
+            out.push(r);
+        }
+        // Right strip (between iy0 and iy1)
+        if let Some(r) = Self::new(ix1, iy0, self.x1, iy1) {
+            out.push(r);
+        }
+    }
+}
+
+/// Collapse a list of pixel rects into a small, strictly pairwise-disjoint set
+/// covering every pixel of every input rect exactly once (never double-blending
+/// semi-transparent UI edges and avoiding fullscreen overdraw over empty canvas).
+fn build_disjoint_rects(raw: &[PxRect], width: u32, height: u32) -> Vec<PxRect> {
+    if raw.is_empty() || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    const MERGE_PAD: u32 = 8;
+    const MAX_MERGE_WASTE: u64 = 128 * 128;
+
+    // 1) Greedily cluster touching/overlapping rects when merging doesn't waste
+    //    large canvas area (prevents an L-shaped sidebar + topbar from collapsing
+    //    into one fullscreen box).
+    let mut clusters: Vec<PxRect> = Vec::with_capacity(raw.len().min(16));
+    for &rect in raw {
+        let mut cur = rect;
+        loop {
+            let mut merged_idx = None;
+            for (i, &existing) in clusters.iter().enumerate() {
+                if cur.touches_within(existing, MERGE_PAD) {
+                    let u = cur.union(existing);
+                    let overlap = if cur.intersects(existing) {
+                        let ox = cur.x1.min(existing.x1) - cur.x0.max(existing.x0);
+                        let oy = cur.y1.min(existing.y1) - cur.y0.max(existing.y0);
+                        u64::from(ox) * u64::from(oy)
+                    } else {
+                        0
+                    };
+                    let covered = cur.area() + existing.area() - overlap;
+                    if u.area().saturating_sub(covered) <= MAX_MERGE_WASTE {
+                        cur = u;
+                        merged_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = merged_idx {
+                clusters.swap_remove(idx);
+            } else {
+                break;
+            }
+        }
+        clusters.push(cur);
+    }
+
+    // 2) Guarantee strict pairwise disjointness by subtracting already-accepted
+    //    rects from each new cluster.
+    let mut accepted: Vec<PxRect> = Vec::with_capacity(clusters.len());
+    let mut pending: Vec<PxRect> = Vec::new();
+    let mut next_pending: Vec<PxRect> = Vec::new();
+    for cand in clusters {
+        pending.clear();
+        pending.push(cand);
+        for &acc in &accepted {
+            next_pending.clear();
+            for p in pending.drain(..) {
+                p.subtract(acc, &mut next_pending);
+            }
+            std::mem::swap(&mut pending, &mut next_pending);
+            if pending.is_empty() {
+                break;
+            }
+        }
+        accepted.append(&mut pending);
+    }
+
+    // Safety cap for pathological fragmented scenes: fall back to overall bbox.
+    if accepted.len() > 64 {
+        let bbox = accepted
+            .iter()
+            .copied()
+            .reduce(PxRect::union)
+            .unwrap_or(PxRect { x0: 0, y0: 0, x1: width, y1: height });
+        return vec![bbox];
+    }
+    accepted
+}
+
+/// Extract strictly disjoint [`UiQuadGpu`] instances covering every drawn
+/// primitive in `clipped` at `size_in_pixels` and `pixels_per_point`.
+pub(crate) fn extract_ui_quads(
+    clipped: &[egui::ClippedPrimitive],
+    size_in_pixels: [u32; 2],
+    pixels_per_point: f32,
+    opacity: f32,
+) -> Vec<UiQuadGpu> {
+    let [w, h] = size_in_pixels;
+    if w == 0 || h == 0 || clipped.is_empty() || pixels_per_point <= 0.0 {
+        return Vec::new();
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let mut raw = Vec::with_capacity(clipped.len());
+    for prim in clipped {
+        let clip = prim.clip_rect;
+        if !clip.is_positive() {
+            continue;
+        }
+        let bounds = match &prim.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for v in &mesh.vertices {
+                    min_x = min_x.min(v.pos.x);
+                    min_y = min_y.min(v.pos.y);
+                    max_x = max_x.max(v.pos.x);
+                    max_y = max_y.max(v.pos.y);
+                }
+                egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+                    .intersect(clip)
+            }
+            egui::epaint::Primitive::Callback(_) => clip,
+        };
+        if !bounds.is_positive() {
+            continue;
+        }
+        let x0 = ((bounds.min.x * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(w)) as u32;
+        let y0 = ((bounds.min.y * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(h)) as u32;
+        let x1 = ((bounds.max.x * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(w)) as u32;
+        let y1 = ((bounds.max.y * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(h)) as u32;
+        if let Some(r) = PxRect::new(x0, y0, x1, y1) {
+            raw.push(r);
+        }
+    }
+    let disjoint = build_disjoint_rects(&raw, w, h);
+    disjoint
+        .into_iter()
+        .map(|r| {
+            let rect = [
+                r.x0 as f32 / wf,
+                r.y0 as f32 / hf,
+                r.x1 as f32 / wf,
+                r.y1 as f32 / hf,
+            ];
+            UiQuadGpu {
+                dst_rect: rect,
+                uv_rect: rect,
+                params: [opacity, 0.0, 0.0, 0.0],
+            }
+        })
+        .collect()
+}
+
+struct UiOffscreen {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    size: [u32; 2],
+    populated: bool,
+}
+
+/// Persistent offscreen `Rgba8Unorm` UI texture and disjoint-rect compositor.
+pub(crate) struct UiCompositor {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    offscreen: Option<UiOffscreen>,
+    quad_buf: wgpu::Buffer,
+    quad_cap: usize,
+    quad_count: u32,
+    layer_opacity: f32,
+}
+
+impl UiCompositor {
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wall_ui_composite.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/wall_ui_composite.wgsl").into(),
+            ),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wall ui composite bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wall ui composite layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let fs_entry = if target_format.is_srgb() {
+            "fs_main_srgb"
+        } else {
+            "fs_main_gamma"
+        };
+        const QUAD_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Float32x4,
+            2 => Float32x4,
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wall ui composite pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiQuadGpu>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &QUAD_ATTRS,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fs_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wall ui composite sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let quad_cap = 16usize;
+        let quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wall ui composite quads"),
+            size: (quad_cap * std::mem::size_of::<UiQuadGpu>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            bgl,
+            sampler,
+            offscreen: None,
+            quad_buf,
+            quad_cap,
+            quad_count: 0,
+            layer_opacity: 1.0,
+        }
+    }
+
+    pub fn ensure_offscreen(&mut self, device: &wgpu::Device, size: [u32; 2]) -> &wgpu::TextureView {
+        let size = [size[0].max(1), size[1].max(1)];
+        let need_alloc = self.offscreen.as_ref().is_none_or(|o| o.size != size);
+        if need_alloc {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wall egui offscreen rgba8"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OFFSCREEN_UI_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wall ui composite bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.offscreen = Some(UiOffscreen {
+                _texture: texture,
+                view,
+                bind_group,
+                size,
+                populated: false,
+            });
+        }
+        &self.offscreen.as_ref().expect("allocated above").view
+    }
+
+    pub fn upload_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[UiQuadGpu]) {
+        if quads.len() > self.quad_cap {
+            self.quad_cap = quads.len().next_power_of_two();
+            self.quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wall ui composite quads"),
+                size: (self.quad_cap * std::mem::size_of::<UiQuadGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !quads.is_empty() {
+            queue.write_buffer(&self.quad_buf, 0, bytemuck::cast_slice(quads));
+        }
+        self.quad_count = quads.len() as u32;
+    }
+
+    pub fn mark_populated(&mut self, populated: bool) {
+        if let Some(o) = &mut self.offscreen {
+            o.populated = populated;
+        }
+        if !populated {
+            self.quad_count = 0;
+        }
+    }
+
+    pub fn has_frame_at(&self, viewport: (u32, u32)) -> bool {
+        let want = [viewport.0.max(1), viewport.1.max(1)];
+        self.quad_count > 0
+            && self
+                .offscreen
+                .as_ref()
+                .is_some_and(|o| o.populated && o.size == want)
+    }
+
+    pub fn composite(&self, encoder: &mut wgpu::CommandEncoder, color_view: &wgpu::TextureView) {
+        let Some(off) = self.offscreen.as_ref().filter(|o| o.populated) else {
+            return;
+        };
+        if self.quad_count == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wall ui composite pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &off.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+        pass.draw(0..6, 0..self.quad_count);
+    }
+}
 
 use super::renderer::UploadStats;
 
@@ -98,24 +569,27 @@ pub struct UiFrame {
     pub repaint_after: Option<Duration>,
 }
 
-/// egui host for the wall window: context, winit event bridge, and wgpu painter.
+/// egui host for the wall window: context, winit event bridge, offscreen
+/// `Rgba8Unorm` `egui-wgpu` painter, and panel-rect swapchain compositor.
 pub struct WallUi {
     ctx: egui::Context,
     state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
+    compositor: UiCompositor,
     /// Whether the most recent `run` drew any shapes (when false, window events
     /// short-circuit with zero repaint requests and zero consumption).
     active: bool,
     /// Texture ids scheduled for deletion after the previous frame's `queue.submit`.
     pending_free: Vec<egui::TextureId>,
-    /// The last run's tessellated frame, painted again by [`Self::reuse`].
+    /// Metadata from the last run, paired with the cached offscreen UI texture
+    /// painted again by [`Self::reuse_ready`] + [`Self::paint_reused`].
     kept: Option<KeptUi>,
 }
 
-/// What [`WallUi::reuse`] paints again: the last run's primitives and answers.
+/// Metadata kept alongside the cached offscreen `egui` texture for zero-upload
+/// frame reuse.
 struct KeptUi {
-    clipped: Vec<egui::ClippedPrimitive>,
-    screen: egui_wgpu::ScreenDescriptor,
+    size_in_pixels: [u32; 2],
     wants_keyboard: bool,
     wants_pointer: bool,
 }
@@ -138,22 +612,42 @@ impl WallUi {
             None,
             Some(device.limits().max_texture_dimension_2d as usize),
         );
-        // Pass the surface's actual sRGB format so egui-wgpu picks its
-        // linear-framebuffer fragment shader and paints directly onto the
-        // wall's surface view without changing the wall's colour encoding.
+        // Render egui into an offscreen non-sRGB `Rgba8Unorm` texture so
+        // egui-wgpu uses its preferred `fs_main_gamma_framebuffer` shader
+        // (proper perceptual sRGB alpha blending), then composite only the
+        // disjoint active panel rects onto `surface_format`.
         let renderer = egui_wgpu::Renderer::new(
             device,
-            surface_format,
+            OFFSCREEN_UI_FORMAT,
             egui_wgpu::RendererOptions::default(),
         );
+        let compositor = UiCompositor::new(device, surface_format);
         Self {
             ctx,
             state,
             renderer,
+            compositor,
             active: false,
             pending_free: Vec::new(),
             kept: None,
         }
+    }
+
+    /// Global opacity multiplier applied by the UI compositor (`1.0` default).
+    pub fn layer_opacity(&self) -> f32 {
+        self.compositor.layer_opacity
+    }
+
+    /// Set the compositor's global opacity multiplier (`0.0..=1.0`) for UI
+    /// layer fades/effects without re-running `egui`.
+    pub fn set_layer_opacity(&mut self, opacity: f32) {
+        self.compositor.layer_opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    /// Mark the cached offscreen UI layer empty (e.g., when all panels close).
+    pub fn clear_offscreen(&mut self) {
+        self.compositor.mark_populated(false);
+        self.kept = None;
     }
 
     /// True if the previous UI frame drew any panels (so callers can skip
@@ -226,26 +720,42 @@ impl WallUi {
         false
     }
 
-    /// The last run's frame again, without running the UI, when there is one at
-    /// `viewport`: the caller has found that nothing the UI shows has changed.
-    pub fn reuse(&self, viewport: (u32, u32)) -> Option<UiFrame> {
+    /// Check whether the cached offscreen UI texture can be composited again
+    /// at `viewport` without running `egui`, cloning meshes, or uploading GPU
+    /// buffers. Returns `Some((wants_keyboard, wants_pointer))` on a hit.
+    pub fn reuse_ready(&self, viewport: (u32, u32)) -> Option<(bool, bool)> {
         let kept = self.kept.as_ref()?;
-        if kept.screen.size_in_pixels != [viewport.0.max(1), viewport.1.max(1)] {
+        let want = [viewport.0.max(1), viewport.1.max(1)];
+        if kept.size_in_pixels != want || !self.compositor.has_frame_at(viewport) {
             return None;
         }
-        Some(UiFrame {
-            painted: Some(PaintedUi {
-                clipped: kept.clipped.clone(),
-                textures_delta: egui::TexturesDelta::default(),
-                screen: egui_wgpu::ScreenDescriptor {
-                    size_in_pixels: kept.screen.size_in_pixels,
-                    pixels_per_point: kept.screen.pixels_per_point,
-                },
-            }),
-            wants_keyboard: kept.wants_keyboard,
-            wants_pointer: kept.wants_pointer,
-            repaint_after: None,
-        })
+        Some((kept.wants_keyboard, kept.wants_pointer))
+    }
+
+    /// Composite the cached offscreen UI texture over `color_view` using only
+    /// the disjoint active panel rects (zero CPU clone, zero `update_buffers`,
+    /// zero `egui` pass).
+    pub fn paint_reused(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+    ) {
+        self.compositor.composite(encoder, color_view);
+    }
+
+    /// Whether the offscreen UI texture holds a populated frame at `viewport`.
+    pub fn has_offscreen_frame(&self, viewport: (u32, u32)) -> bool {
+        self.compositor.has_frame_at(viewport)
+    }
+
+    /// Composite the current offscreen UI layer onto `color_view` (used both
+    /// on reused frames and for `app.shot` / `GLYPH_WALL_SHOT` captures).
+    pub fn composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+    ) {
+        self.compositor.composite(encoder, color_view);
     }
 
     /// Synchronize modifier state for scripted input (`egui` 0.34 carries `modifiers` per event).
@@ -428,12 +938,8 @@ impl WallUi {
             || !textures_delta.free.is_empty()
             || !self.pending_free.is_empty();
 
-        self.kept = has_shapes.then(|| KeptUi {
-            clipped: clipped.clone(),
-            screen: egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [viewport.0.max(1), viewport.1.max(1)],
-                pixels_per_point,
-            },
+        self.kept = has_shapes.then_some(KeptUi {
+            size_in_pixels: [viewport.0.max(1), viewport.1.max(1)],
             wants_keyboard,
             wants_pointer,
         });
@@ -486,6 +992,18 @@ impl WallUi {
         self.pending_free.extend(painted.textures_delta.free.drain());
 
         if painted.clipped.is_empty() {
+            self.compositor.mark_populated(false);
+            return;
+        }
+
+        let quads = extract_ui_quads(
+            &painted.clipped,
+            painted.screen.size_in_pixels,
+            painted.screen.pixels_per_point,
+            self.compositor.layer_opacity,
+        );
+        if quads.is_empty() {
+            self.compositor.mark_populated(false);
             return;
         }
 
@@ -500,22 +1018,31 @@ impl WallUi {
             queue.submit(user_cmds);
         }
 
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("wall egui pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-        self.renderer
-            .render(&mut pass.forget_lifetime(), &painted.clipped, &painted.screen);
+        {
+            let offscreen_view = self
+                .compositor
+                .ensure_offscreen(device, painted.screen.size_in_pixels);
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wall egui offscreen pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: offscreen_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            self.renderer
+                .render(&mut pass.forget_lifetime(), &painted.clipped, &painted.screen);
+        }
+
+        self.compositor.upload_quads(device, queue, &quads);
+        self.compositor.mark_populated(true);
+        self.compositor.composite(encoder, color_view);
     }
 }
 
@@ -1184,6 +1711,220 @@ mod tests {
         assert!(
             got[0].abs_diff(0x16) <= 1 && got[1].abs_diff(0x40) <= 1 && got[2].abs_diff(0x2c) <= 1,
             "expected sRGB #16402c (22, 64, 44) on sRGB target, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn disjoint_ui_rects_are_pairwise_disjoint_cover_all_inputs_and_stay_tight() {
+        let w = 3840u32;
+        let h = 2344u32;
+        // Sidebar on left + topbar across top right + an overlapping corner tooltip.
+        let sidebar = PxRect::new(0, 0, 496, 2344).unwrap();
+        let topbar = PxRect::new(1980, 20, 3816, 68).unwrap();
+        let l_overlap = PxRect::new(400, 0, 900, 60).unwrap();
+        let inputs = vec![sidebar, topbar, l_overlap];
+        let out = build_disjoint_rects(&inputs, w, h);
+        assert!(!out.is_empty());
+
+        // 1) Strictly pairwise disjoint (zero double-blending).
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                assert!(
+                    !out[i].intersects(out[j]),
+                    "output rects must never overlap: {:?} vs {:?}",
+                    out[i],
+                    out[j]
+                );
+            }
+        }
+        // 2) Every sample point inside every input rect is covered by an output rect.
+        let covered = |x: u32, y: u32| out.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+        for r in &inputs {
+            for (x, y) in [
+                (r.x0, r.y0),
+                (r.x1 - 1, r.y0),
+                (r.x0, r.y1 - 1),
+                (r.x1 - 1, r.y1 - 1),
+                ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2),
+            ] {
+                assert!(covered(x, y), "pixel ({x}, {y}) from {r:?} missing in {out:?}");
+            }
+        }
+        // 3) Tightness: total composited area must stay well below 25% of fullscreen.
+        let total_area: u64 = out.iter().map(|r| r.area()).sum();
+        let full_area = u64::from(w) * u64::from(h);
+        assert!(
+            total_area * 4 < full_area,
+            "expected <25% screen coverage for sidebar+topbar, got {:.1}% ({out:?})",
+            (total_area as f64 / full_area as f64) * 100.0
+        );
+    }
+
+    /// Verifies the offscreen `Rgba8Unorm` `egui` pass + `UiCompositor` renders
+    /// exact sRGB panel colors onto an `Rgba8UnormSrgb` target, leaves canvas
+    /// pixels outside the panel rect untouched, and reproduces the exact frame
+    /// on a reused `composite()` pass without re-running `egui`.
+    #[test]
+    fn gpu_offscreen_ui_compositor_preserves_srgb_and_reuses_cached_texture() {
+        let ctx = crate::gpu::test_device::context();
+        let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut egui_renderer = egui_wgpu::Renderer::new(
+            &ctx.device,
+            OFFSCREEN_UI_FORMAT,
+            egui_wgpu::RendererOptions::default(),
+        );
+        let mut compositor = UiCompositor::new(&ctx.device, target_format);
+        let egui_ctx = egui::Context::default();
+        configure_wall_context(&egui_ctx, &crate::config::settings().wall);
+
+        let w = 128u32;
+        let h = 128u32;
+        let panel_col = egui::Color32::from_rgb(0x16, 0x40, 0x2c);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..Default::default()
+        };
+        let mut full = egui_ctx.run_ui(raw, |ui| {
+            // Left half only: right half must stay untouched canvas colour.
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(48.0, h as f32));
+            ui.ctx()
+                .layer_painter(egui::LayerId::background())
+                .rect_filled(rect, 0.0, panel_col);
+        });
+        let clipped = egui_ctx.tessellate(full.shapes, full.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [w, h],
+            pixels_per_point: full.pixels_per_point,
+        };
+        let quads = extract_ui_quads(&clipped, screen.size_in_pixels, screen.pixels_per_point, 1.0);
+        assert_eq!(quads.len(), 1, "single panel should produce one tight quad: {quads:?}");
+
+        for (id, deltas) in full.textures_delta.set.drain() {
+            for delta in deltas {
+                egui_renderer.update_texture(&ctx.device, &ctx.queue, id, &delta);
+            }
+        }
+
+        // 1) Render egui into offscreen `Rgba8Unorm` texture once.
+        let mut enc0 = ctx.device.create_command_encoder(&Default::default());
+        let user_cmds = egui_renderer.update_buffers(&ctx.device, &ctx.queue, &mut enc0, &clipped, &screen);
+        if !user_cmds.is_empty() {
+            ctx.queue.submit(user_cmds);
+        }
+        {
+            let off_view = compositor.ensure_offscreen(&ctx.device, screen.size_in_pixels);
+            let pass = enc0.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test egui offscreen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: off_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            egui_renderer.render(&mut pass.forget_lifetime(), &clipped, &screen);
+        }
+        compositor.upload_quads(&ctx.device, &ctx.queue, &quads);
+        compositor.mark_populated(true);
+        ctx.queue.submit([enc0.finish()]);
+        for id in full.textures_delta.free.drain() {
+            egui_renderer.free_texture(&id);
+        }
+        assert!(compositor.has_frame_at((w, h)));
+
+        // 2) Composite the cached offscreen texture onto a fresh sRGB canvas
+        //    cleared to a distinct colour (simulating a reused frame with zero egui pass).
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test ui composite target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let unpadded_bpr = w * 4;
+        let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test ui composite readback"),
+            size: u64::from(padded_bpr * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc1 = ctx.device.create_command_encoder(&Default::default());
+        {
+            let _clear = enc1.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test canvas clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.1, b: 0.1, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        compositor.composite(&mut enc1, &target_view);
+        enc1.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        ctx.queue.submit([enc1.finish()]);
+
+        let slice = readback.slice(..);
+        glyph_field::map_read(
+            &ctx.device,
+            &slice,
+            crate::config::settings().gpu.wait_limit(),
+            "test ui composite readback",
+        );
+        let data = slice.get_mapped_range().expect("mapped");
+        let px = |x: u32, y: u32| {
+            let i = (y * padded_bpr + x * 4) as usize;
+            [data[i], data[i + 1], data[i + 2]]
+        };
+        let inside = px(20, h / 2);
+        let outside = px(100, h / 2);
+        drop(data);
+        readback.unmap();
+
+        assert!(
+            inside[0].abs_diff(0x16) <= 1
+                && inside[1].abs_diff(0x40) <= 1
+                && inside[2].abs_diff(0x2c) <= 1,
+            "panel pixel must decode to exact sRGB #16402c, got {inside:?}"
+        );
+        assert!(
+            outside[0] > 180 && outside[1] < 100,
+            "canvas pixel outside panel quad must remain untouched clear colour, got {outside:?}"
         );
     }
 }
