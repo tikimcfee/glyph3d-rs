@@ -39,7 +39,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   `wall_{cells,paper,shapes}.wgsl`, runtime `GlyphSource` atlas textures,
   offscreen PNG capture); `windowed` adds `app` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
-  (`WallPerf` frame/pump/idle probe), `script` (`app.*` synthetic
+  (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing,
+  `app.latency`, 2026-11-28), `script` (`app.*` synthetic
   input/clipboard/screenshot/state verbs), and `session`; `egui-ui` adds `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status}`,
@@ -189,6 +190,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   `glyph_schema.mjs`, generated from the schema.
 - `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
   repro helpers, and the terminal-wall scripts (2026-11-26):
+  `tools/wall-latency.sh` (2026-11-28: keypress-to-glyph latency against a
+  scratch daemon, typed into `cat` or the shell, read from `app.latency`;
+  its window must be on screen and uncovered, or it measures the
+  compositor's throttling instead),
   `tools/wall-smoke-focus.sh` (2026-11-28: focus publishing against a stub
   `agent` that records each `agent focus` argv and can reject the flags as
   an older CLI does), `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a

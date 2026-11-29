@@ -589,7 +589,12 @@ pub struct WallFrame {
     pub camera: CameraPose,
     pub viewport: Size,
     pub scale_factor: f64,
+    /// Something moves every frame (the camera, a glide, a fullscreen settle,
+    /// a close hold): the host draws at the display's rate.
     pub animating: bool,
+    /// Something changes slowly (a message pulse fading along a graph edge):
+    /// the host redraws at a low rate of its choosing, not every refresh.
+    pub ambient: bool,
     pub paper: PaperFrame,
     pub terminals: Vec<TerminalFrame>,
     pub title_bars: Vec<TitleBarFrame>,
@@ -3223,14 +3228,14 @@ impl WallCore {
         let animating = self.model.camera().moving()
             || pointer_gliding
             || self.fullscreen.settling()
-            || self.close_hold.is_some()
-            || graph_pulsing;
+            || self.close_hold.is_some();
 
         WallFrame {
             camera,
             viewport: Size::new(vw, vh),
             scale_factor: self.scale_factor,
             animating,
+            ambient: graph_pulsing,
             paper,
             terminals,
             title_bars,

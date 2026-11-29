@@ -4494,7 +4494,7 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     assert_eq!((spawn.kind, spawn.from.as_str(), spawn.to.as_str()), (EdgeKind::Spawn, "lead@m2", "ui@m2"));
     assert_ne!(spawn.from_terminal, spawn.to_terminal);
     assert!(spawn.from_rect.width() > 0.0 && spawn.to_rect.width() > 0.0);
-    assert!(!f.animating, "a spawn edge does not animate");
+    assert!(!f.animating && !f.ambient, "a spawn edge does not animate");
 
     // A message, named the way an agent names its peer (bare: this host's), pulses.
     let sent = h.wall.run("wall.graph.message lead ui review the menu fix");
@@ -4502,7 +4502,8 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     let f = h.frame();
     let msg = f.graph_edges.iter().find(|e| e.kind == EdgeKind::Message).expect("drawn");
     assert_eq!((msg.count, msg.label.as_deref()), (1, Some("review the menu fix")));
-    assert!(msg.pulse > 0.99 && f.animating, "pulse {}", msg.pulse);
+    // A pulse fades over seconds: it asks for slow redraws, not every refresh.
+    assert!(msg.pulse > 0.99 && f.ambient && !f.animating, "pulse {}", msg.pulse);
     h.now_ms += PULSE_MS + 1.0;
     h.wall.tick(PULSE_MS / 1000.0, h.now_ms);
     let f = h.frame();
@@ -4512,7 +4513,7 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     // backlog never pulses.
     assert_eq!(h.wall.note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false), 1);
     assert!(h.wall.run("wall.graph").text.contains("edge message ui@m2 -> far@hub x1 last 2026-11-28T17:00:00Z \"ping\" (not drawn: an end has no terminal)"));
-    assert!(!h.frame().animating);
+    assert!(!h.frame().ambient);
 
     // A link of one's own, labelled, between terminals by id.
     let (a, b) = (spawn.from_terminal.clone(), spawn.to_terminal.clone());

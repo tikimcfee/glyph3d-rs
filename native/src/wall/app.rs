@@ -236,6 +236,8 @@ struct App {
     agents: Option<super::agents::WallAgents>,
     /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
     focus_publisher: Option<super::focus_publish::FocusPublisher>,
+    /// Keypress-to-glyph timing (`app.latency`).
+    latency: super::latency::KeyLatency,
     /// The socket `wallctl` reaches this wall by; None if it could not bind
     /// (another wall holds the namespace) or the wall has no namespace.
     control: Option<wall_control::Server>,
@@ -264,6 +266,11 @@ struct App {
     #[cfg(feature = "egui-ui")]
     ui_repaint_at: Option<Instant>,
     blink_repaint_at: Option<Instant>,
+    /// A key went to a terminal and nothing else changed: its echo draws the
+    /// frame (`pump`), and this redraws if none came by then (`KEY_ECHO_FALLBACK`).
+    key_echo_at: Option<Instant>,
+    /// The next redraw of something that changes slowly (`WallFrame::ambient`).
+    ambient_at: Option<Instant>,
     /// Last drawn scrolled-back jump-to-live pills (back-to-front by Z), for hover/click.
     scrollback_pills: Vec<super::describe::ScrollbackPillHit>,
     /// Terminal whose scrolled-back pill is currently under the pointer.
@@ -945,7 +952,10 @@ impl App {
                 width: size.width.max(1),
                 height: size.height.max(1),
                 present_mode: wgpu::PresentMode::Fifo,
-                desired_maximum_frame_latency: 2,
+                // One frame queued, not two: the wall draws on change, and a
+                // second queued frame is a refresh of latency for every echo
+                // drawn while one is already waiting.
+                desired_maximum_frame_latency: 1,
                 alpha_mode: caps.alpha_modes[0],
                 view_formats: vec![],
             };
@@ -1514,7 +1524,14 @@ impl App {
                         self.refresh_termd_status();
                     }
                     WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(&id, cols.min(u32::from(u16::MAX)) as u16, rows.min(u32::from(u16::MAX)) as u16),
-                    WallEffect::SendKey { id, key } => sessions.key(&id, &key),
+                    WallEffect::SendKey { id, key } => {
+                        if key.action != wall_core::keymap::TerminalKeyAction::Release {
+                            if let Some(screen) = sessions.screen(&id) {
+                                self.latency.key_sent(&id, screen.generation, Instant::now());
+                            }
+                        }
+                        sessions.key(&id, &key);
+                    }
                     WallEffect::PasteTerminal { id, text } => sessions.paste(&id, &text),
                     WallEffect::SendMouse { id, event } => sessions.mouse(&id, &event),
                     // wall-core emits +lines for up-into-history; Sessions::scroll takes negative for up.
@@ -1789,6 +1806,9 @@ impl App {
             sessions.set_live_status_updates(wall.store().status_window().open);
             let (sess_changed, news) = sessions.pump();
             changed = sess_changed;
+            if changed {
+                self.latency.pumped(Instant::now(), |id| sessions.screen(id).map(|s| s.generation));
+            }
             wall.set_agents_extra_connected(sessions.is_extra_connected("agents"));
             // Catch metadata-only scrollback updates (`ViewReply` offset/max or
             // `status_follow` scrollback_rows arriving after `Event::Repaint`).
@@ -1955,10 +1975,12 @@ impl App {
     #[expect(clippy::too_many_lines, reason = "one arm per kind of thing the wall describes; splitting it scatters the mapping")]
     fn draw(&mut self, to_surface: bool) {
         self.wakes.redraw_armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.key_echo_at = None;
         self.pump(false);
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64().min(1.0 / 30.0);
         self.last_tick = now;
+        self.latency.frame_started(now);
         let now_ms = self.now_ms();
         let Some(wall) = &mut self.wall else { return };
         let moving = wall.tick(dt, now_ms);
@@ -1970,6 +1992,7 @@ impl App {
         let mut described: Described = wall.frame();
         let termd_state = wall.termd().state();
         self.animating = moving || described.animating;
+        self.ambient_at = (described.ambient && !self.animating).then(|| now + AMBIENT_TICK);
         self.termd_tick_at = match termd_state {
             TermdState::Restarting => Some(Instant::now() + std::time::Duration::from_millis(200)),
             TermdState::Unreachable => Some(Instant::now() + std::time::Duration::from_secs(1)),
@@ -2232,6 +2255,7 @@ impl App {
         if let Some(enc) = encoder {
             let presented = frame.is_some();
             self.perf.submit_and_record(&self.ctx, enc, frame, (now, t_acq, t_post_acq), stats);
+            self.latency.frame_done(Instant::now(), presented);
             if presented {
                 super::startup::mark_once("first_frame_presented");
                 if !draws.is_empty() && g.renderer.pipelines_ready() {
@@ -2564,7 +2588,19 @@ impl App {
             cur
         });
         let lookup = screen_lookup(|id| terms.screen(id));
+        let had_selection = |w: &Wall, id: &str| w.terminal(id).is_some_and(|t| t.has_selection);
+        let selected_before = wall.model().focused_id().is_some_and(|id| had_selection(wall, id));
         let decision = wall.key(&key, &lookup);
+        // A key that only goes to a terminal changes nothing the wall draws until
+        // the program answers; drawing now would put a frame without the echo in
+        // the swap chain, and the echo's frame would wait a refresh behind it.
+        // A plain key's release changes nothing drawn either (a close-hold's end
+        // does, and a modifier can change what a hovered link looks like).
+        let quiet_release = !key.pressed
+            && !decision.releases_close_hold()
+            && !matches!(decision, wall_core::keymap::KeyDecision::Chord { .. } | wall_core::keymap::KeyDecision::Copy { .. } | wall_core::keymap::KeyDecision::Palette)
+            && !is_modifier_code(&key.code);
+        let echo_draws = (matches!(&decision, wall_core::keymap::KeyDecision::TerminalKey { .. }) && !selected_before) || quiet_release;
         if let Some(prev) = saved_focus {
             if prev != FieldFocus::None && wall.palette_open() {
                 wall.set_field_focus(prev);
@@ -2581,7 +2617,12 @@ impl App {
         let _ = decision;
         self.apply_effects();
         self.sync_macos_option_as_alt();
-        self.redraw();
+        if echo_draws {
+            let at = Instant::now() + KEY_ECHO_FALLBACK;
+            self.key_echo_at = Some(self.key_echo_at.map_or(at, |d| d.min(at)));
+        } else {
+            self.redraw();
+        }
     }
 
     fn key(&mut self, ev: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
@@ -2906,6 +2947,18 @@ impl App {
     fn run_script(&mut self, cmd: super::script::ScriptCommand) -> String {
         use super::script::{button_label, keys_for_typed_text, ScriptCommand};
         match cmd {
+            ScriptCommand::Latency { reset } => {
+                let out = format!(
+                    "{} present_mode={:?} occluded={}",
+                    self.latency.report(),
+                    self.gfx.as_ref().map(|g| g.config.present_mode),
+                    self.occluded
+                );
+                if reset {
+                    self.latency.reset();
+                }
+                out
+            }
             ScriptCommand::Where => {
                 self.draw(false);
                 match &mut self.wall {
@@ -3603,6 +3656,22 @@ impl ApplicationHandler<Wake> for App {
                 next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
             }
         }
+        if let Some(deadline) = self.ambient_at {
+            if now >= deadline {
+                self.ambient_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.key_echo_at {
+            if now >= deadline {
+                self.key_echo_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
         if let Some(deadline) = self.blink_repaint_at {
             if now >= deadline {
                 self.blink_repaint_at = None;
@@ -3631,6 +3700,23 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
+/// Whether `code` (a W3C `KeyboardEvent.code`) names a modifier key.
+fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ShiftLeft" | "ShiftRight" | "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight" | "CapsLock" | "Fn"
+    )
+}
+
+/// How long a key sent to a terminal waits for its echo before the wall draws
+/// a frame anyway (a program that does not echo, or a key whose effect is
+/// elsewhere): a refresh and a half at 60 Hz.
+const KEY_ECHO_FALLBACK: std::time::Duration = std::time::Duration::from_millis(24);
+
+/// How often something that changes slowly redraws (`WallFrame::ambient`, a
+/// message's pulse fading over seconds): 15 Hz, not every refresh.
+const AMBIENT_TICK: std::time::Duration = std::time::Duration::from_millis(66);
+
 /// Open the wall and run until its window closes.
 pub fn run(ctx: GpuContext, opts: WallOptions) {
     let event_loop = EventLoop::<Wake>::with_user_event().build().expect("event loop creation failed");
@@ -3646,6 +3732,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         terms: None,
         agents: None,
         focus_publisher: None,
+        latency: super::latency::KeyLatency::default(),
         control: None,
         pending_shot: None,
         quit: false,
@@ -3666,6 +3753,8 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         #[cfg(feature = "egui-ui")]
         ui_repaint_at: None,
         blink_repaint_at: None,
+        key_echo_at: None,
+        ambient_at: None,
         scrollback_pills: Vec::new(),
         hovered_scrollback_pill: None,
         pressed_scrollback_pill: None,

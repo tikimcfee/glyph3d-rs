@@ -26,6 +26,8 @@ pub mod mount;
 pub mod panels;
 pub mod paper;
 #[cfg(feature = "windowed")]
+pub mod latency;
+#[cfg(feature = "windowed")]
 pub mod perf;
 #[cfg(feature = "wgpu")]
 pub mod renderer;

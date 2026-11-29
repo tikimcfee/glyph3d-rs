@@ -52,6 +52,8 @@ pub enum ScriptPinchAmount {
 /// One parsed `app.*` scripted-input or inspection command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptCommand {
+    /// `app.latency [reset]`: keypress-to-glyph timing (`super::latency`); `reset` forgets it after reporting.
+    Latency { reset: bool },
     /// `app.move <x> <y>`
     Move { x: f64, y: f64 },
     /// `app.down [left|right|middle] [mods]`
@@ -226,6 +228,11 @@ pub fn parse_script_line(line: &str) -> Option<Result<ScriptCommand, String>> {
         "app.focus" => Some(parse_focus_verb(args)),
         "app.clipboard" => Some(parse_clipboard_verb("app.clipboard", args, ScriptCommand::Clipboard)),
         "app.primary" => Some(parse_clipboard_verb("app.primary", args, ScriptCommand::Primary)),
+        "app.latency" => match args {
+            [] => Some(Ok(ScriptCommand::Latency { reset: false })),
+            [a] if a == "reset" => Some(Ok(ScriptCommand::Latency { reset: true })),
+            _ => Some(Err("usage: app.latency [reset]".to_string())),
+        },
         "app.where" => {
             if !args.is_empty() {
                 Some(Err("usage: app.where".to_string()))
@@ -1760,6 +1767,8 @@ mod tests {
             parse_script_line("app.where").unwrap().unwrap(),
             ScriptCommand::Where
         );
+        assert_eq!(parse_script_line("app.latency reset").unwrap().unwrap(), ScriptCommand::Latency { reset: true });
+        assert!(parse_script_line("app.latency now").unwrap().is_err());
 
         assert!(parse_script_line("app.pinch 10 10 0").unwrap().is_err());
         assert!(parse_script_line("app.drag 0 0 10 10 0").unwrap().is_err());
