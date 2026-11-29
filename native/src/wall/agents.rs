@@ -501,17 +501,12 @@ pub struct WallAgents {
     feed_requested: bool,
     bus_requested: bool,
     last_notice: Option<String>,
-    /// This host's sends, for the graph's message edges: running while the graph is
-    /// shown and a terminal on the wall is an agent's.
-    messages: Option<agent_feed::messages::MessagePoller>,
     /// Best-effort `(host, name) -> model` cache from `agent fleet --json`.
     model_by_agent: HashMap<(String, String), String>,
     /// Best-effort `session_id -> model` cache from `agent sessions --json`.
     model_by_session: HashMap<String, String>,
     models_refreshed_at: Option<Instant>,
     models_refresh_in_flight: bool,
-    cli: AgentCli,
-    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl WallAgents {
@@ -532,8 +527,6 @@ impl WallAgents {
         let followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        let cli = opts.cli.clone();
-        let wake_messages = Arc::clone(&wake);
         let control_bg = Arc::clone(&control);
         let inbox_bg = Arc::clone(&inbox);
         let fleet_bg = Arc::clone(&fleet_slot);
@@ -566,13 +559,10 @@ impl WallAgents {
             feed_requested: false,
             bus_requested: false,
             last_notice: None,
-            messages: None,
             model_by_agent: HashMap::new(),
             model_by_session: HashMap::new(),
             models_refreshed_at: None,
             models_refresh_in_flight: false,
-            cli,
-            wake: wake_messages,
         }
     }
 
@@ -1093,21 +1083,12 @@ impl WallAgents {
             }
         }
 
-        // 10. Who sent whom a message (`agent history`), while the graph can draw it.
-        let want_messages = wall.graph_shown() && self.any_agent_terminal(wall);
-        if want_messages && self.messages.is_none() {
-            let wake = Arc::clone(&self.wake);
-            self.messages = Some(agent_feed::messages::MessagePoller::start(
-                self.cli.clone(),
-                agent_feed::messages::DEFAULT_POLL_INTERVAL,
-                move || wake(),
-            ));
-        } else if !want_messages {
-            self.messages = None;
-        }
-        if let Some(poller) = &self.messages {
-            for (m, live) in poller.drain() {
-                if wall.note_message(&m.from, &m.to, &m.text, Some(&m.at), live) > 0 {
+        // 10. Who sent whom a message: the fleet feed's message lines, every host's
+        // (`agent export --hosts`), each once by its msg id.
+        let fleet = self.fleet_slot.lock().expect("fleet slot mutex poisoned").clone();
+        if let Some(fleet) = fleet {
+            for (m, live) in fleet.drain_messages() {
+                if wall.note_message(&m.from, &m.to, &m.preview, Some(&m.at), live) > 0 {
                     wall_mutated = true;
                 }
             }

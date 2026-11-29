@@ -11,8 +11,8 @@
 //!   snapshot and host-grouped shapes `wall_core::bus` expects, invokes a `wake` callback only
 //!   when the published fleet changes, and restarts a departed child process with exponential
 //!   backoff.
-//! - [`messages`] reads this host's command log (`agent history --json`) for who sent whom a
-//!   message, for the wall's graph.
+//!   It also hands on every host's messages, once each, for the wall's graph
+//!   ([`fleet::FleetFollower::drain_messages`]; `agent history` polling until 2026-11-28).
 //! - [`sessions`] runs `agent sessions --json`, deduplicating poll notifications by canonical
 //!   session shape (ignoring `size`, `mtime`, `status_at`, and list order) and resolving queries
 //!   by exact `session_id`, transcript `path`, workgroup `name`, or unique `session_id` prefix.
@@ -25,7 +25,6 @@
 pub mod cli;
 pub mod events;
 pub mod fleet;
-pub mod messages;
 pub mod sessions;
 pub mod transcript;
 

@@ -5,7 +5,8 @@
 //! - **spawn**: an agent and the agent that spawned it, from the fleet feed's
 //!   `parent` (nothing to record: it is read off each snapshot);
 //! - **message**: one agent sent another a message (`agent send`), recorded by
-//!   [`AgentGraph::note_message`] from the host's reading of `agent history`,
+//!   [`AgentGraph::note_message`] from the fleet feed's message lines (every
+//!   host's, over the bus; this host's `agent history` until 2026-11-28),
 //!   or from `wall.graph.message`;
 //! - **link**: one drawn on purpose by whoever drives the wall
 //!   (`wall.graph.link a b <label>`): a person, an agent, or the view's

@@ -142,7 +142,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart
     included), `graph` (who is related to whom: spawn edges from the fleet,
-    message edges from `agent history`, links drawn with `wall.graph.link`;
+    message edges from the fleet feed's message lines, every host's, links
+    drawn with `wall.graph.link`;
     `wall.graph`, 2026-11-28), `focus_publish` (the focused agent or
     terminal as `agent focus --client wall ...` for a voice bot, off by
     default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
@@ -160,8 +161,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   - `crates/agent-feed` — background `gomuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over
-    `agent transcript <id> --follow` with tail-window `load_earlier`, and
-    `MessagePoller` over `agent history --json` for who sent whom a message). Depends
+    `agent transcript <id> --follow` with tail-window `load_earlier`; the
+    fleet follower also hands on export's `message` lines, every host's,
+    once each by `msg`, for who sent whom a message). Depends
     on `std` and `serde`/`serde_json` alone: must not depend on a window, GPU,
     or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /

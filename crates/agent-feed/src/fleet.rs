@@ -5,9 +5,18 @@
 //!
 //! Direct port of `glyph3d-js/cli/gomux.go` and the host/status
 //! ordering of `wall/WallBus.js` (`crates/wall-core/src/bus.rs`).
+//!
+//! It also passes on who sent whom a message (2026-11-28, gomuxai e438f1c): a
+//! `message` line per step of a message (held, typed, delivered, unsent), from
+//! this host's store and, with `--hosts`, every peer's over the bus, and the
+//! snapshot's `messages` (the newest 50 per host). Every step of one message
+//! shares its `msg` (`<recording-host>:<n>`), so each is handed on once, at its
+//! first sight: the snapshot's as a backlog, a line's as live
+//! ([`FleetFollower::drain_messages`]). A peer's line carries that peer's event
+//! id, so a restarted child is resumed from its snapshot, never `--since`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -18,6 +27,39 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{parse_rfc3339_ms, parse_rfc3339_nanos, AgentCli};
+
+/// One message one agent sent another, as `agent export` records it: a
+/// `message` line, or an entry of the snapshot's `messages`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FleetMessage {
+    /// The id every step of this message shares, `<recording-host>:<n>`.
+    #[serde(default)]
+    pub msg: String,
+    /// The host that sent it.
+    #[serde(default)]
+    pub origin: String,
+    /// The sender, `name@host` (`person@host` for a person).
+    #[serde(default)]
+    pub from: String,
+    /// The target, `name@host`.
+    #[serde(default)]
+    pub to: String,
+    /// When this step was recorded (RFC 3339).
+    #[serde(default)]
+    pub at: String,
+    /// `typed`, `held`, `delivered` or `unsent`.
+    #[serde(default)]
+    pub state: String,
+    /// `local` or `bus`.
+    #[serde(default)]
+    pub via: String,
+    /// Its first 120 characters, secrets redacted.
+    #[serde(default)]
+    pub preview: String,
+}
+
+/// How many message ids a fold remembers, to hand each message on once.
+const SEEN_MESSAGES: usize = 4096;
 
 /// One agent entry in a [`FleetSnapshot`] (`gomuxNode` in `cli/gomux.go`, matching
 /// `wall_core::bus::GomuxAgent` field-for-field and in camelCase JSON).
@@ -334,6 +376,26 @@ struct ExportLine {
     agents: Vec<ExportAgent>,
     #[serde(default)]
     agent: Option<ExportAgent>,
+    /// A snapshot's newest messages.
+    #[serde(default)]
+    messages: Vec<FleetMessage>,
+    /// A `message` line's own fields (the line is the message).
+    #[serde(default)]
+    msg: String,
+    #[serde(default)]
+    origin: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    at: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    via: String,
+    #[serde(default)]
+    preview: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -443,6 +505,12 @@ pub struct FleetState {
     stores: Vec<String>,
     agents: HashMap<AgentKey, ExportAgent>,
     snap: FleetSnapshot,
+    /// Message ids handed on, oldest first (bounded by `SEEN_MESSAGES`).
+    seen_order: VecDeque<String>,
+    seen: HashSet<String>,
+    /// Messages seen for the first time since the last [`Self::take_messages`],
+    /// each with whether it arrived live (a line) or in a snapshot's backlog.
+    fresh: Vec<(FleetMessage, bool)>,
 }
 
 impl FleetState {
@@ -453,6 +521,26 @@ impl FleetState {
     /// Current published [`FleetSnapshot`].
     pub fn snapshot(&self) -> &FleetSnapshot {
         &self.snap
+    }
+
+    /// The messages first seen since the last call, each with whether it arrived
+    /// live (`true`) or in a snapshot's backlog.
+    pub fn take_messages(&mut self) -> Vec<(FleetMessage, bool)> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    fn note_message(&mut self, m: FleetMessage, live: bool) {
+        if m.msg.is_empty() || self.seen.contains(&m.msg) {
+            return;
+        }
+        if self.seen_order.len() == SEEN_MESSAGES {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        self.seen.insert(m.msg.clone());
+        self.seen_order.push_back(m.msg.clone());
+        self.fresh.push((m, live));
     }
 
     fn put_agent(&mut self, a: ExportAgent) {
@@ -523,6 +611,9 @@ impl FleetState {
                 for a in line.agents {
                     self.put_agent(a);
                 }
+                for m in line.messages {
+                    self.note_message(m, false);
+                }
             }
             "spawned" | "removed" => {
                 if let Some(a) = line.agent {
@@ -557,6 +648,20 @@ impl FleetState {
                 }
             }
             "unrecorded" => return Ok(false),
+            "message" => {
+                let m = FleetMessage {
+                    msg: line.msg,
+                    origin: line.origin,
+                    from: line.from,
+                    to: line.to,
+                    at: line.at,
+                    state: line.state,
+                    via: line.via,
+                    preview: line.preview,
+                };
+                self.note_message(m, true);
+                return Ok(false);
+            }
             other => return Err(format!("unknown line type {other:?}")),
         }
 
@@ -724,6 +829,8 @@ pub fn fleet_models(cli: &AgentCli) -> Result<HashMap<(String, String), String>,
 
 struct FollowerShared {
     snap: FleetSnapshot,
+    /// Messages the window has not drained yet (`FleetFollower::drain_messages`).
+    messages: Vec<(FleetMessage, bool)>,
     last_error: Option<String>,
     /// When the feed went down: the child ended (or could not be started) and no child has
     /// printed a line since. `None` while one is up and talking.
@@ -751,6 +858,7 @@ impl FleetFollower {
         let shared = Arc::new((
             Mutex::new(FollowerShared {
                 snap: FleetSnapshot::default(),
+                messages: Vec::new(),
                 last_error: None,
                 down_since: None,
                 restarts: 0,
@@ -774,6 +882,12 @@ impl FleetFollower {
             child: child_slot,
             thread: Mutex::new(Some(handle)),
         }
+    }
+
+    /// The messages seen for the first time since the last call, oldest first,
+    /// each with whether it arrived live or in a snapshot's backlog.
+    pub fn drain_messages(&self) -> Vec<(FleetMessage, bool)> {
+        std::mem::take(&mut self.shared.0.lock().expect("fleet follower mutex poisoned").messages)
     }
 
     /// Latest published [`FleetSnapshot`].
@@ -980,6 +1094,17 @@ fn run_fleet_loop(
                                         .last_error = Some(e);
                                 }
                             }
+                            let fresh = state.take_messages();
+                            if !fresh.is_empty() {
+                                {
+                                    let mut guard = shared.0.lock().expect("fleet follower mutex poisoned");
+                                    guard.messages.extend(fresh);
+                                    // A window that never drains (no graph) keeps the newest.
+                                    let over = guard.messages.len().saturating_sub(SEEN_MESSAGES);
+                                    guard.messages.drain(..over);
+                                }
+                                wake();
+                            }
                         }
                         Err(e) => {
                             stream_err = Some(format!("export stdout read error: {e}"));
@@ -1095,6 +1220,31 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn each_message_is_handed_on_once_backlog_then_live() {
+        // Shapes as `agent export --json --follow --hosts all` printed them (e438f1c).
+        let mut st = FleetState::new();
+        let snapshot = r#"{"type":"snapshot","host":"laptop-2","stores":[],"agents":[],"messages":[
+            {"type":"message","id":7,"msg":"laptop-2:41","origin":"laptop-2","from":"lead@laptop-2","to":"helper@laptop-2","at":"2026-11-28T20:00:00Z","state":"held","via":"local","preview":"take the menu"},
+            {"type":"message","id":8,"msg":"laptop-2:41","origin":"laptop-2","from":"lead@laptop-2","to":"helper@laptop-2","at":"2026-11-28T20:00:02Z","state":"delivered","via":"local","preview":"take the menu"}]}"#;
+        st.apply_line(snapshot).unwrap();
+        let backlog = st.take_messages();
+        assert_eq!(backlog.len(), 1, "two steps of one message are one message");
+        assert_eq!((backlog[0].0.from.as_str(), backlog[0].0.to.as_str(), backlog[0].1), ("lead@laptop-2", "helper@laptop-2", false));
+
+        // A peer's line, held then delivered: live, once. A message line is no error.
+        let held = r#"{"type":"message","id":4479,"msg":"workstation:9","origin":"workstation","from":"person@tinybot","to":"lead@laptop-2","at":"2026-11-28T20:01:00Z","state":"held","via":"bus","preview":"[redacted: token]"}"#;
+        assert!(!st.apply_line(held).unwrap(), "a message changes no agent");
+        assert!(!st.apply_line(&held.replace("held", "delivered")).unwrap());
+        let live = st.take_messages();
+        assert_eq!(live.len(), 1);
+        assert!(live[0].1 && live[0].0.msg == "workstation:9" && live[0].0.via == "bus");
+
+        // A restarted child's snapshot repeats what was seen: nothing new.
+        st.apply_line(snapshot).unwrap();
+        assert!(st.take_messages().is_empty());
     }
 
     #[test]

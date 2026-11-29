@@ -2,11 +2,13 @@
 # tools/wall-smoke-graph.sh — end-to-end smoke of the wall's relationship graph (`wall.graph`).
 #
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `graph` under
-# /tmp/g3d-graph-$$, with a stub `agent` that serves a two-agent fleet (`lead` spawned
-# `ui`) and a command log (`agent history --json`) holding sends between them: two before
-# the wall looks (a backlog) and one written after it has started (live). It checks that
-# the wall draws the spawn edge between the two agents' terminals, counts the messages
-# from the log, pulses the live one, and takes edges of its own from the CLI
+# /tmp/g3d-graph-$$, with a stub `agent` whose `export` serves a two-agent fleet (`lead`
+# spawned `ui`) and the messages between them as gomuxai records them (e438f1c): two in
+# the snapshot's `messages` (a backlog; one of them a held then delivered pair sharing
+# one msg id) and one appended as `message` lines after the wall has started (live, held
+# then delivered over the bus). It checks that the wall draws the spawn edge between the
+# two agents' terminals, counts each message once, pulses the live one, and takes edges
+# of its own from the CLI
 # (`wall.graph.link`, `wall.graph.message`, `wall.graph hide|show`), and saves a PNG of
 # the edges under target/glyph-scratch/wall-smoke-graph/. It kills only the PIDs it
 # started.
@@ -15,6 +17,8 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# shellcheck source=lib/fresh-exec.sh
+source "$REPO_ROOT/tools/lib/fresh-exec.sh"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
@@ -30,31 +34,30 @@ fi
 D="/tmp/g3d-graph-$$"
 mkdir -m 700 -p "$D/bin" "$D/data"
 export G3D_TERMD_DIR="$D"
-HISTORY="$D/data/history.json"
+EXPORT="$D/data/export.jsonl"
 
-python3 - "$D" "$HISTORY" <<'PY'
+python3 - "$D" <<'PY'
 import json, sys
-d, history = sys.argv[1], sys.argv[2]
+d = sys.argv[1]
 agent = lambda name, parent: {
     "name": name, "host": "smoke", "parent": parent, "backend": "claude", "session": name,
     "cwd": d, "created_at": "2026-11-28T17:00:00Z", "live": True, "attached": True,
     "status": "idle",
 }
+msg = lambda i, n, frm, to, state, text: {
+    "type": "message", "id": i, "msg": f"smoke:{n}", "origin": "smoke", "from": frm + "@smoke",
+    "to": to + "@smoke", "at": f"2026-11-28T17:10:{i:02d}Z", "state": state, "via": "local",
+    "preview": text,
+}
 with open(d + "/data/export.jsonl", "w") as fh:
     fh.write(json.dumps({"type": "snapshot", "host": "smoke", "stores": [],
-                         "agents": [agent("lead", ""), agent("ui", "lead")]}) + "\n")
-send = lambda i, frm, to, text: {
-    "id": i, "started_at": f"2026-11-28T17:10:{i:02d}.000Z", "duration_ms": 400, "host": "smoke",
-    "agent": frm, "cwd": d, "args": ["send", to, text], "exit_code": 0, "build": "smoke",
-}
-with open(history, "w") as fh:
-    json.dump([send(1, "lead", "ui", "lead: start on the menus"),
-               {"id": 2, "started_at": "2026-11-28T17:10:02.000Z", "host": "smoke",
-                "args": ["list"], "exit_code": 0},
-               send(3, "ui", "lead", "ui: menus done")], fh)
+                         "agents": [agent("lead", ""), agent("ui", "lead")],
+                         "messages": [msg(1, 1, "lead", "ui", "held", "lead: start on the menus"),
+                                      msg(2, 1, "lead", "ui", "delivered", "lead: start on the menus"),
+                                      msg(3, 2, "ui", "lead", "typed", "ui: menus done")]}) + "\n")
 PY
 
-# Isolate the window from the host's live gomuxai fleet and command log.
+# Isolate the window from the host's live gomuxai fleet.
 cat >"$D/bin/agent" <<EOF
 #!/bin/sh
 while [ \$# -gt 0 ]; do
@@ -68,12 +71,12 @@ done
 case "\${1:-}" in
     export) exec tail -n +1 -f "$D/data/export.jsonl" ;;
     sessions) printf '[]\n' ;;
-    history) cat "$HISTORY" ;;
     attach) printf 'STUB_ATTACHED %s\n' "\${2:-}"; exec sleep 600 ;;
     *) exit 0 ;;
 esac
 EOF
 chmod +x "$D/bin/agent"
+warm_up_exec "$D/bin/agent"
 export PATH="$D/bin:${PATH}"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-graph"
@@ -144,7 +147,7 @@ else
     record_fail "spawn edge drawn" "no spawn graph_edge in app.where"
 fi
 
-# ── 2. Backlog messages from `agent history` ─────────────────────────────────
+# ── 2. Backlog messages from the snapshot (two steps of one count once) ──────
 W="$(wait_for app.where "^graph_edge message ui@smoke->lead@smoke ")"
 if grep -q '^graph_edge message lead@smoke->ui@smoke .*count=1 pulse=0.00 label="lead: start on the menus"' <<<"$W" \
     && grep -q '^graph_edge message ui@smoke->lead@smoke .*count=1 pulse=0.00' <<<"$W"; then
@@ -153,14 +156,14 @@ else
     record_fail "backlog messages, no pulse" "$(grep '^graph_edge message' <<<"$W" | tr '\n' ' ')"
 fi
 
-# ── 3. A send written after start arrives live and pulses ────────────────────
-python3 - "$HISTORY" <<'PY'
+# ── 3. A message recorded after start arrives live, once, and pulses ─────────
+python3 - "$EXPORT" <<'PY'
 import json, sys
-p = sys.argv[1]
-h = json.load(open(p))
-h.append({"id": 4, "started_at": "2026-11-28T17:12:00.000Z", "host": "smoke", "agent": "lead",
-          "args": ["send", "--now", "ui", "lead: and the sidebar"], "exit_code": 0})
-json.dump(h, open(p, "w"))
+with open(sys.argv[1], "a") as fh:
+    for i, state in ((4, "held"), (5, "delivered")):
+        fh.write(json.dumps({"type": "message", "id": i, "msg": "smoke:3", "origin": "smoke",
+                             "from": "lead@smoke", "to": "ui@smoke", "at": f"2026-11-28T17:12:0{i}Z",
+                             "state": state, "via": "bus", "preview": "lead: and the sidebar"}) + "\n")
 PY
 W="$(wait_for app.where '^graph_edge message lead@smoke->ui@smoke .*count=2 ')"
 PULSE="$(sed -n 's/^graph_edge message lead@smoke->ui@smoke .*pulse=\([0-9.]*\).*/\1/p' <<<"$W")"
@@ -210,6 +213,7 @@ else
 fi
 
 echo ""
+fresh_exec_report
 echo "=== GRAPH SMOKE SUMMARY: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 echo "PNGs saved under: $SHOT_DIR"
 [[ "$FAIL_COUNT" -eq 0 ]]
