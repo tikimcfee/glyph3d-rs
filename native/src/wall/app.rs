@@ -2114,6 +2114,7 @@ impl App {
                     )
                 }),
                 square_top: barred.contains(t.id.as_str()),
+                frame_size: Some(Vec2::new(t.body_rect.width() as f32, t.body_rect.height() as f32)),
             });
         }
 
@@ -3852,6 +3853,7 @@ mod render_id_tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
 
         assert_eq!(renderer.cached_terminal_count(), 0);

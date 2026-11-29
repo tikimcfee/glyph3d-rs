@@ -70,6 +70,7 @@ pub fn render_replay_offscreen(
         selection: None,
         hover_link: None,
         square_top: false,
+        frame_size: None,
     }];
 
     let pad = renderer.style().panel_padding;

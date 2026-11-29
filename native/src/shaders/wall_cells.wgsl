@@ -90,6 +90,9 @@ struct TerminalUniform {
     cursor_color: u32,
     far_tint: u32,
     square_top: u32,
+    // The panel's world size as the wall frames it; 0 = the screen's own.
+    panel_size: vec2<f32>,
+    _pad3: vec2<u32>,
 };
 
 struct CellGpu {
@@ -296,10 +299,13 @@ fn vs_panel(@builtin(vertex_index) vi: u32) -> PanelVsOut {
     let pad = frame.panel_padding * term.scale;
     let grid_w = f32(term.cols) * cell_size.x;
     let grid_h = f32(term.rows) * cell_size.y;
+    // While a resize waits on the program's reflow, the wall's frame (not the
+    // screen's old size) is the panel, anchored at its top-left.
+    let framed = term.panel_size.x > 0.0 && term.panel_size.y > 0.0;
     let x0 = term.origin.x - pad;
-    let x1 = term.origin.x + grid_w + pad;
-    let y0 = term.origin.y - grid_h - pad;
+    let x1 = select(term.origin.x + grid_w + pad, x0 + term.panel_size.x, framed);
     let y1 = term.origin.y + pad;
+    let y0 = select(term.origin.y - grid_h - pad, y1 - term.panel_size.y, framed);
     let x = select(x0, x1, c.x > 0.5);
     let y = select(y0, y1, c.y > 0.5);
     let z = term.z + Z_OFFSET_PANEL;

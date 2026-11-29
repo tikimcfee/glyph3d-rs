@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
+use crate::wall::WorldRect;
 use glyph_font::FamilyId;
 use term_cells::{CursorShape, Screen};
 use wgpu::util::DeviceExt;
@@ -111,6 +112,19 @@ impl Default for WallStyle {
     }
 }
 
+/// `rect` on a `viewport`-sized target as a scissor (`x, y, w, h` px), clamped
+/// to the target and rounded outward; `w`/`h` are `0` when it is off the target.
+fn screen_clip(camera: &WallCamera, viewport: (u32, u32), rect: WorldRect) -> [u32; 4] {
+    let a = camera.world_to_screen(Vec2::new(rect.min.x, rect.max.y), viewport);
+    let b = camera.world_to_screen(Vec2::new(rect.max.x, rect.min.y), viewport);
+    let (vw, vh) = (viewport.0.max(1) as f32, viewport.1.max(1) as f32);
+    let x0 = a.x.min(b.x).floor().clamp(0.0, vw);
+    let y0 = a.y.min(b.y).floor().clamp(0.0, vh);
+    let x1 = a.x.max(b.x).ceil().clamp(0.0, vw);
+    let y1 = a.y.max(b.y).ceil().clamp(0.0, vh);
+    [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
+}
+
 /// One terminal submitted to [`WallRenderer::render`].
 pub struct TerminalDraw<'a> {
     /// Stable caller-chosen key identifying this terminal across frames (for GPU buffer caching).
@@ -137,6 +151,10 @@ pub struct TerminalDraw<'a> {
     /// Keep the panel's top corners square (a title bar sits on them and
     /// rounds its own); the bottom ones round by `panel_corner_radius_px`.
     pub square_top: bool,
+    /// The panel's world size as the wall frames it (`None` = the screen's own
+    /// cols and rows). While a resize waits on the program's reflow the screen
+    /// is the old size: the panel draws at this one, and the text is clipped to it.
+    pub frame_size: Option<Vec2>,
 }
 
 /// Complete description of one wall frame submitted to [`WallRenderer::render`].
@@ -183,7 +201,7 @@ struct WallFrameUniform {
     _pad1: u32,
 }
 
-/// Per-terminal uniform block (`TerminalUniform` in `wall_cells.wgsl`, 64 B).
+/// Per-terminal uniform block (`TerminalUniform` in `wall_cells.wgsl`, 80 B).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TerminalUniform {
@@ -202,6 +220,9 @@ struct TerminalUniform {
     cursor_color: u32,
     far_tint: u32,
     square_top: u32,
+    /// The panel's world size as the wall frames it (`0` = the screen's own).
+    panel_size: [f32; 2],
+    _pad3: [u32; 2],
 }
 
 struct TerminalGpu {
@@ -236,7 +257,13 @@ pub struct UploadStats {
 enum DrawRun {
     ShapesOpaque(Range<u32>),
     ShapesBlend(Range<u32>),
-    Terminal { idx: usize, far_lod: bool },
+    Terminal {
+        idx: usize,
+        far_lod: bool,
+        /// The panel on screen (`x, y, w, h` px) the text is clipped to, and the
+        /// whole target to restore after; `None` draws unclipped.
+        clip: Option<([u32; 4], [u32; 2])>,
+    },
     Labels(Range<u32>),
 }
 
@@ -1787,6 +1814,8 @@ impl WallRenderer {
             cursor_color: screen.cursor_color,
             far_tint,
             square_top: u32::from(draw.square_top),
+            panel_size: draw.frame_size.map_or([0.0; 2], |s| [s.x.max(0.0), s.y.max(0.0)]),
+            _pad3: [0; 2],
         };
         queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&term_uniform));
 
@@ -1952,13 +1981,7 @@ impl WallRenderer {
         self.last_far_lod_terminals = 0;
         let mut visible_terminals: Vec<(usize, bool)> = Vec::with_capacity(terminals.len());
         for (i, draw) in terminals.iter().enumerate() {
-            let panel_rect = self.metrics.terminal_panel_rect(
-                draw.position,
-                draw.screen.cols,
-                draw.screen.rows,
-                self.style.panel_padding,
-                draw.scale,
-            );
+            let panel_rect = self.panel_world_rect(draw);
             if !panel_rect.intersects(visible_world) {
                 self.last_culled_terminals += 1;
                 continue;
@@ -2079,7 +2102,11 @@ impl WallRenderer {
                     }
                 }
                 Pending::Terminal { idx, far_lod } => {
-                    self.draw_runs.push(DrawRun::Terminal { idx, far_lod });
+                    let clip = terminals[idx].frame_size.map(|_| {
+                        let r = self.panel_world_rect(&terminals[idx]);
+                        (screen_clip(camera, viewport, r), [viewport.0.max(1), viewport.1.max(1)])
+                    });
+                    self.draw_runs.push(DrawRun::Terminal { idx, far_lod, clip });
                 }
                 Pending::Label(raw_idx) => {
                     let gpu_idx = self.label_scratch.len() as u32;
@@ -2162,6 +2189,25 @@ impl WallRenderer {
         stats
     }
 
+    /// `draw`'s panel in world space: the frame the wall gives it, or else its screen's.
+    fn panel_world_rect(&self, draw: &TerminalDraw<'_>) -> WorldRect {
+        let screen_rect = self.metrics.terminal_panel_rect(
+            draw.position,
+            draw.screen.cols,
+            draw.screen.rows,
+            self.style.panel_padding,
+            draw.scale,
+        );
+        match draw.frame_size {
+            // Anchored where the screen's is: its top-left corner.
+            Some(size) => WorldRect::new(
+                Vec2::new(screen_rect.min.x, screen_rect.max.y - size.y.max(0.0)),
+                Vec2::new(screen_rect.min.x + size.x.max(0.0), screen_rect.max.y),
+            ),
+            None => screen_rect,
+        }
+    }
+
     /// Record draw calls for the prepared `frame` into an existing render pass.
     /// The pass's colour attachment must match `color_format` and its depth
     /// attachment must be [`WALL_DEPTH_FORMAT`] (reverse-Z, cleared to 0.0).
@@ -2201,7 +2247,7 @@ impl WallRenderer {
                     pass.set_bind_group(0, &self.shapes_bg, &[]);
                     pass.draw_indexed(0..6, 0, range.clone());
                 }
-                DrawRun::Terminal { idx, far_lod } => {
+                DrawRun::Terminal { idx, far_lod, clip } => {
                     let Some(cp) = &self.cell_pipelines else {
                         continue;
                     };
@@ -2218,6 +2264,12 @@ impl WallRenderer {
 
                     if *far_lod {
                         continue;
+                    }
+                    if let Some(([x, y, w, h], _)) = clip {
+                        if *w == 0 || *h == 0 {
+                            continue;
+                        }
+                        pass.set_scissor_rect(*x, *y, *w, *h);
                     }
 
                     let cursor_drawn = cursor_drawn_now(draw, self.cursor_blink.visible);
@@ -2245,6 +2297,9 @@ impl WallRenderer {
                     if cursor_drawn && !cursor_solid {
                         pass.set_pipeline(&cp.cursor);
                         pass.draw_indexed(0..6, 0, 0..1);
+                    }
+                    if let Some((_, [vw, vh])) = clip {
+                        pass.set_scissor_rect(0, 0, *vw, *vh);
                     }
                 }
                 DrawRun::Labels(range) => {
@@ -2545,6 +2600,7 @@ pub fn render_test_pattern_offscreen(
             selection: t.selection,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         })
         .collect();
 
@@ -2637,6 +2693,7 @@ pub fn render_chrome_pattern_offscreen(
             selection: t.selection,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         })
         .collect();
 
@@ -2682,9 +2739,22 @@ mod tests {
     use term_cells::rgb;
 
     #[test]
+    fn a_terminal_s_text_is_clipped_to_its_panel_on_screen() {
+        // Zoom 10 px per world unit, centred on the origin, 200 x 100 px target.
+        let cam = WallCamera::new(Vec2::ZERO, 10.0);
+        let rect = WorldRect::new(Vec2::new(-5.0, -2.0), Vec2::new(5.0, 3.0));
+        assert_eq!(screen_clip(&cam, (200, 100), rect), [50, 20, 100, 50]);
+        // Past the target's edge it is cut there; wholly off it, it is empty.
+        let wide = WorldRect::new(Vec2::new(-50.0, -2.0), Vec2::new(5.0, 3.0));
+        assert_eq!(screen_clip(&cam, (200, 100), wide), [0, 20, 150, 50]);
+        let off = WorldRect::new(Vec2::new(30.0, 0.0), Vec2::new(40.0, 1.0));
+        assert_eq!(screen_clip(&cam, (200, 100), off)[2], 0);
+    }
+
+    #[test]
     fn uniform_sizes_match_wgsl() {
         assert_eq!(std::mem::size_of::<WallFrameUniform>(), 224);
-        assert_eq!(std::mem::size_of::<TerminalUniform>(), 64);
+        assert_eq!(std::mem::size_of::<TerminalUniform>(), 80);
     }
 
     fn render_rgba_bytes(
@@ -2808,6 +2878,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             };
             let near = TerminalDraw {
                 id: 2,
@@ -2821,6 +2892,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             };
             let list = if reverse_input { [near, far] } else { [far, near] };
             let frame = WallFrame { terminals: &list, ..Default::default() };
@@ -2865,6 +2937,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             }
         }
         let cam = WallCamera::new(Vec2::new(3.0, -4.0), 32.0);
@@ -3098,6 +3171,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
 
         let shapes = vec![
@@ -3343,6 +3417,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
 
         let w = 256u32;
@@ -3432,6 +3507,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             };
             render_rgba_bytes(
                 &ctx,
@@ -3476,6 +3552,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let cam = WallCamera::new(Vec2::new(1.0, -0.5), 48.0);
         let s_before = renderer.prepare(
@@ -3507,6 +3584,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let s_after = renderer.prepare(
             &ctx.device,
@@ -3587,6 +3665,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             }
         }
 
@@ -3695,6 +3774,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             }
         }
 
@@ -3872,6 +3952,7 @@ mod tests {
                 selection,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             }
         }
 
@@ -4071,6 +4152,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         }];
         let cam = WallCamera::new(Vec2::ZERO, 32.0);
         let (w, h) = (128, 128);
@@ -4211,6 +4293,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let px = render_rgba_bytes(
             &ctx,
@@ -4383,6 +4466,7 @@ mod tests {
             selection: Some(split_sel),
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let frame = WallFrame { terminals: &[draw], ..Default::default() };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
@@ -4553,6 +4637,7 @@ mod tests {
             selection: None,
             hover_link,
             square_top: false,
+            frame_size: None,
         };
 
         // 1. Initial upload without hover link -> all 4 rows uploaded.
@@ -4743,6 +4828,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let frame = WallFrame {
             paper: None,
@@ -4875,6 +4961,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         };
         let frame = WallFrame { terminals: &[draw], ..Default::default() };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
@@ -4999,6 +5086,7 @@ mod tests {
             selection: None,
             hover_link: None,
             square_top: false,
+            frame_size: None,
         }];
         let px_term = render_rgba_bytes(
             &ctx,
@@ -5045,6 +5133,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             },
             TerminalDraw {
                 id: 2,
@@ -5058,6 +5147,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             },
         ];
         let frame = WallFrame { terminals: &draws, ..Default::default() };
@@ -5129,6 +5219,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             },
             TerminalDraw {
                 id: 2,
@@ -5142,6 +5233,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             },
         ];
         let frame = WallFrame { terminals: &draws, ..Default::default() };

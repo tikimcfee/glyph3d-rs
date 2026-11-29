@@ -4096,6 +4096,7 @@ mod tests {
                 selection: None,
                 hover_link: None,
                 square_top: false,
+                frame_size: None,
             })
             .collect();
         let paper = crate::wall::PaperStyle::default();
