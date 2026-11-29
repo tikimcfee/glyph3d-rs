@@ -508,6 +508,7 @@ impl WallPerf {
 
     /// Submit `encoder`, present `frame` (or wait on GPU completion when rendering
     /// to the occluded fallback target), and record `App::draw` CPU + wait timings.
+    /// Returns when the submit itself returned (before the present or the wait).
     pub fn submit_and_record(
         &mut self,
         ctx: &GpuContext,
@@ -515,9 +516,10 @@ impl WallPerf {
         frame: Option<wgpu::SurfaceTexture>,
         timings: (Instant, Instant, Instant),
         upload: UploadStats,
-    ) {
+    ) -> Instant {
         let t_before_submit = Instant::now();
         let sub = ctx.queue.submit([encoder.finish()]);
+        let t_submitted = Instant::now();
         let (t_draw_start, t_acquire, t_post_acquire) = timings;
         let (t_cpu_done, extra_wait_ns) = if let Some(f) = frame {
             ctx.queue.present(f);
@@ -591,6 +593,7 @@ impl WallPerf {
         inner.uploads.terminals_uploaded += upload.terminals_uploaded;
         inner.uploads.rows_uploaded += upload.rows_uploaded;
         inner.uploads.write_calls += upload.write_calls;
+        t_submitted
     }
 
     /// Answer `wallctl app.perf [reset]` over the current accumulated window.

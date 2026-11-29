@@ -662,6 +662,16 @@ impl WallModel {
         self.camera.moving()
     }
 
+    /// Only the view moved (the camera): ask for a redraw without counting a
+    /// change to what the wall holds ([`Self::generation`] stays, so a host
+    /// can keep what it laid out from the model, e.g. its panels, while it pans).
+    pub fn notify_view_changed(&mut self) {
+        self.dirty = true;
+        if !matches!(self.effects.last(), Some(WallEffect::Redraw)) {
+            self.effects.push(WallEffect::Redraw);
+        }
+    }
+
     fn emit_change(&mut self) {
         self.prune_menu();
         self.generation += 1;
@@ -1326,7 +1336,7 @@ impl WallModel {
         let was_moving = self.camera.moving();
         self.camera.step(dt_secs);
         let still_moving = self.camera.moving();
-        let mut changed = was_moving || still_moving;
+        let mut changed = false;
         if let Some(expires) = self.notice_expires_at_ms {
             if now_ms >= expires {
                 self.notice = None;
@@ -1336,6 +1346,8 @@ impl WallModel {
         }
         if changed {
             self.emit_change();
+        } else if was_moving || still_moving {
+            self.notify_view_changed();
         }
         still_moving
     }

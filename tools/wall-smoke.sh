@@ -520,7 +520,9 @@ W="$(wait_settled)"
 read -r SX0 SY SX1 < <(python3 -c '
 import sys
 zoom = 20.0
-for line in sys.stdin:
+LINES = sys.stdin.read().splitlines()
+INSET = next((float(l.split("=")[1]) for l in LINES if l.startswith("inset world=")), 0.3)
+for line in LINES:
     if line.startswith("camera "):
         p = dict(tok.split("=") for tok in line.split()[1:])
         zoom = float(p["zoom"])
@@ -529,7 +531,7 @@ for line in sys.stdin:
         cols = int([p[5:] for p in parts if p.startswith("cols=")][0])
         rows = int([p[5:] for p in parts if p.startswith("rows=")][0])
         l, t, r, b = map(float, [p[5:] for p in parts if p.startswith("rect=")][0].split(","))
-        pad = 0.3 * zoom
+        pad = INSET * zoom
         cell_w = (r - l - 2.0 * pad) / max(1, cols)
         cell_h = (b - t - 2.0 * pad) / max(1, rows)
         x0 = l + max(pad + 1.2 * cell_w, 12.0)
@@ -1168,7 +1170,9 @@ W_SEL_TEST="$(wait_settled)"
 read -r WORD_X WORD_Y LINE_X LINE_Y BODY_MID_X BODY_MID_Y < <(python3 -c '
 import sys
 zoom = 20.0
-for line in sys.stdin:
+LINES = sys.stdin.read().splitlines()
+INSET = next((float(l.split("=")[1]) for l in LINES if l.startswith("inset world=")), 0.3)
+for line in LINES:
     if line.startswith("camera "):
         zoom = float(dict(tok.split("=") for tok in line.split()[1:])["zoom"])
     elif line.startswith("terminal t1 "):
@@ -1176,7 +1180,7 @@ for line in sys.stdin:
         cols = int([p[5:] for p in parts if p.startswith("cols=")][0])
         rows = int([p[5:] for p in parts if p.startswith("rows=")][0])
         l, t, r, b = map(float, [p[5:] for p in parts if p.startswith("rect=")][0].split(","))
-        pad = 0.3 * zoom
+        pad = INSET * zoom
         cw = (r - l - 2.0 * pad) / max(1, cols)
         ch = (b - t - 2.0 * pad) / max(1, rows)
         # Row 0 col 5 is inside "WORD_ALPHA"; row 1 col 6 is inside "SECOND_ROW_TOKEN".
@@ -1253,7 +1257,9 @@ read -r BX0 BY0 BX1 BY1 T1_WX0 T1_WY0 < <(python3 -c '
 import sys
 zoom = 20.0
 wx = wy = 0.0
-for line in sys.stdin:
+LINES = sys.stdin.read().splitlines()
+INSET = next((float(l.split("=")[1]) for l in LINES if l.startswith("inset world=")), 0.3)
+for line in LINES:
     if line.startswith("camera "):
         zoom = float(dict(tok.split("=") for tok in line.split()[1:])["zoom"])
     elif line.startswith("terminal t1 "):
@@ -1262,7 +1268,7 @@ for line in sys.stdin:
         rows = int([p[5:] for p in parts if p.startswith("rows=")][0])
         l, t, r, b = map(float, [p[5:] for p in parts if p.startswith("rect=")][0].split(","))
         wx, wy, _, _ = map(float, [p[6:] for p in parts if p.startswith("world=")][0].split(","))
-        pad = 0.3 * zoom
+        pad = INSET * zoom
         cw = (r - l - 2.0 * pad) / max(1, cols)
         ch = (b - t - 2.0 * pad) / max(1, rows)
         # Slice cols 5..8 ("1111" / "2222") across rows 0..1.
@@ -1302,7 +1308,9 @@ W_MT="$(wait_settled)"
 read -r MX0 MY0 MX1 < <(python3 -c '
 import sys
 zoom = 20.0
-for line in sys.stdin:
+LINES = sys.stdin.read().splitlines()
+INSET = next((float(l.split("=")[1]) for l in LINES if l.startswith("inset world=")), 0.3)
+for line in LINES:
     if line.startswith("camera "):
         zoom = float(dict(tok.split("=") for tok in line.split()[1:])["zoom"])
     elif line.startswith("terminal t1 "):
@@ -1310,7 +1318,7 @@ for line in sys.stdin:
         cols = int([p[5:] for p in parts if p.startswith("cols=")][0])
         rows = int([p[5:] for p in parts if p.startswith("rows=")][0])
         l, t, r, b = map(float, [p[5:] for p in parts if p.startswith("rect=")][0].split(","))
-        pad = 0.3 * zoom
+        pad = INSET * zoom
         cw = (r - l - 2.0 * pad) / max(1, cols)
         ch = (b - t - 2.0 * pad) / max(1, rows)
         print(f"{l + pad + 0.25 * cw:.2f} {t + pad + 0.5 * ch:.2f} {l + pad + 15.2 * cw:.2f}")

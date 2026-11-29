@@ -108,6 +108,16 @@ pub struct WallUi {
     active: bool,
     /// Texture ids scheduled for deletion after the previous frame's `queue.submit`.
     pending_free: Vec<egui::TextureId>,
+    /// The last run's tessellated frame, painted again by [`Self::reuse`].
+    kept: Option<KeptUi>,
+}
+
+/// What [`WallUi::reuse`] paints again: the last run's primitives and answers.
+struct KeptUi {
+    clipped: Vec<egui::ClippedPrimitive>,
+    screen: egui_wgpu::ScreenDescriptor,
+    wants_keyboard: bool,
+    wants_pointer: bool,
 }
 
 impl WallUi {
@@ -142,6 +152,7 @@ impl WallUi {
             renderer,
             active: false,
             pending_free: Vec::new(),
+            kept: None,
         }
     }
 
@@ -185,6 +196,56 @@ impl WallUi {
     /// True if scripted or window events are queued in `RawInput` awaiting [`Self::run`].
     pub fn has_pending_input(&self) -> bool {
         !self.state.egui_input().events.is_empty()
+    }
+
+    /// Whether the queued input needs a run of the UI. Pointer motion and wheel
+    /// scrolling over the canvas (`over_ui` false) do not: the wheel went to the
+    /// canvas and is dropped here, and only the latest pointer position is kept
+    /// for the next run. Anything else, or anything over the UI, does.
+    pub fn input_needs_run(&mut self, over_ui: bool) -> bool {
+        // A move to where the pointer already is tells egui nothing (a scripted
+        // wheel moves it there first), and would cost a run and a repaint after it.
+        let at = self.ctx.input(|i| i.pointer.latest_pos());
+        let events = &mut self.state.egui_input_mut().events;
+        events.retain(|e| !matches!(e, egui::Event::PointerMoved(p) if Some(*p) == at));
+        if events.is_empty() {
+            return false;
+        }
+        let canvas_only = events
+            .iter()
+            .all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        if over_ui || !canvas_only {
+            return true;
+        }
+        let last = events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerMoved(p) => Some(*p),
+            _ => None,
+        });
+        events.clear();
+        events.extend(last.map(egui::Event::PointerMoved));
+        false
+    }
+
+    /// The last run's frame again, without running the UI, when there is one at
+    /// `viewport`: the caller has found that nothing the UI shows has changed.
+    pub fn reuse(&self, viewport: (u32, u32)) -> Option<UiFrame> {
+        let kept = self.kept.as_ref()?;
+        if kept.screen.size_in_pixels != [viewport.0.max(1), viewport.1.max(1)] {
+            return None;
+        }
+        Some(UiFrame {
+            painted: Some(PaintedUi {
+                clipped: kept.clipped.clone(),
+                textures_delta: egui::TexturesDelta::default(),
+                screen: egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: kept.screen.size_in_pixels,
+                    pixels_per_point: kept.screen.pixels_per_point,
+                },
+            }),
+            wants_keyboard: kept.wants_keyboard,
+            wants_pointer: kept.wants_pointer,
+            repaint_after: None,
+        })
     }
 
     /// Synchronize modifier state for scripted input (`egui` 0.34 carries `modifiers` per event).
@@ -367,6 +428,15 @@ impl WallUi {
             || !textures_delta.free.is_empty()
             || !self.pending_free.is_empty();
 
+        self.kept = has_shapes.then(|| KeptUi {
+            clipped: clipped.clone(),
+            screen: egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [viewport.0.max(1), viewport.1.max(1)],
+                pixels_per_point,
+            },
+            wants_keyboard,
+            wants_pointer,
+        });
         let painted = if needs_gpu {
             Some(PaintedUi {
                 clipped,

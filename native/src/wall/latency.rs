@@ -43,9 +43,17 @@ struct Probe {
     stale: u32,
 }
 
+/// The parts of a presented frame [`KeyLatency::phases`] times, in order.
+pub const PHASES: [&str; 8] = ["frame", "prep", "acquire", "chrome", "render", "ui", "submit", "present"];
+
 /// The probe and its samples.
 #[derive(Debug, Default)]
 pub struct KeyLatency {
+    /// Per presented frame, each of [`PHASES`] in ms (the last `KEEP`).
+    phase_ms: Vec<[f32; 8]>,
+    /// Frames that painted the kept egui frame again, and frames that ran it.
+    ui_reused: u64,
+    ui_ran: u64,
     probe: Option<Probe>,
     drawing: Option<Instant>,
     samples: Vec<Sample>,
@@ -131,8 +139,52 @@ impl KeyLatency {
         self.samples.push(sample);
     }
 
+    /// A presented frame's boundaries: its start, the wall's frame built
+    /// (tick and describe), the drawable asked for and had, the chrome laid
+    /// out (shapes and labels), the renderer's prepare and record, egui, the
+    /// encoder finished and submitted, and the present (or, drawing offscreen
+    /// under `GLYPH_WALL_PERF`, the wait for the GPU) done. Feeds [`Self::phases_report`].
+    pub fn phases(&mut self, at: &[Instant; 9]) {
+        let mut ms = [0.0f32; 8];
+        for (i, m) in ms.iter_mut().enumerate() {
+            *m = at[i + 1].saturating_duration_since(at[i]).as_secs_f32() * 1e3;
+        }
+        if self.phase_ms.len() == KEEP {
+            self.phase_ms.remove(0);
+        }
+        self.phase_ms.push(ms);
+    }
+
+    /// Count a frame's egui: painted again from the kept frame, or run.
+    pub fn ui(&mut self, reused: bool) {
+        if reused {
+            self.ui_reused += 1;
+        } else {
+            self.ui_ran += 1;
+        }
+    }
+
+    /// `phases n=N frame=p50/p95/max prep=… …` in ms over the kept frames.
+    pub fn phases_report(&self) -> String {
+        let n = self.phase_ms.len();
+        if n == 0 {
+            return "phases n=0".to_string();
+        }
+        let mut out = format!("phases n={n} ui_reused={} ui_ran={} (ms p50/p95/max)", self.ui_reused, self.ui_ran);
+        for (i, name) in PHASES.iter().enumerate() {
+            let mut v: Vec<f32> = self.phase_ms.iter().map(|p| p[i]).collect();
+            v.sort_by(f32::total_cmp);
+            let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+            out.push_str(&format!(" {name}={:.2}/{:.2}/{:.2}", at(0.5), at(0.95), v[n - 1]));
+        }
+        out
+    }
+
     /// Forget every sample.
     pub fn reset(&mut self) {
+        self.phase_ms.clear();
+        self.ui_reused = 0;
+        self.ui_ran = 0;
         self.samples.clear();
         self.probe = None;
         self.counts = Counts::default();

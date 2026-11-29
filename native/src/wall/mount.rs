@@ -84,6 +84,22 @@ impl Panels {
         self.wall_dragging = dragging;
     }
 
+    /// Whether anything the mount draws follows the canvas, so that moving the
+    /// camera moves it: a title bar's hover buttons or close-hold ring, and the
+    /// selection's action bar. The rest (topbar, sidebar, docked and floating
+    /// panels, palette, menus) stays put on screen.
+    pub fn follows_camera(&self, described: &WallFrame) -> bool {
+        self.bar_buttons.hold_target().is_some()
+            || described.terminals.iter().any(|t| t.close_hold_progress.is_some())
+            || (!self.wall_dragging && described.title_bars.iter().any(|b| b.hovered))
+            || !described.selection_outlines.is_empty()
+    }
+
+    /// Whether a title bar's close hold is running (its ring fills over time).
+    pub fn holding(&self) -> bool {
+        self.bar_buttons.is_holding() || self.bar_buttons.hold_target().is_some()
+    }
+
     /// Whether any mounted chrome strip, panel, title-bar hold, or `termd` notice
     /// needs an `egui` pass on this frame.
     pub fn any_open(&self, _wall: &Wall, described: &WallFrame) -> bool {
@@ -1344,6 +1360,21 @@ mod tests {
             panels.record_verb_reply(v, &reply.text);
         }
         (verbs, shapes)
+    }
+
+    #[test]
+    fn only_hover_buttons_and_a_selection_follow_the_camera() {
+        let mut wall = test_wall();
+        let panels = Panels::new();
+        let mut frame = wall.frame();
+        // Topbar and the screen-anchored panels: a pan can keep the last egui frame.
+        assert!(!panels.follows_camera(&frame));
+        // A hovered title bar puts its buttons on the bar: they move with it.
+        frame.title_bars[0].hovered = true;
+        assert!(panels.follows_camera(&frame));
+        frame.title_bars[0].hovered = false;
+        frame.terminals[0].close_hold_progress = Some(0.5);
+        assert!(panels.follows_camera(&frame));
     }
 
     #[test]

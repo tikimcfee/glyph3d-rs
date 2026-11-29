@@ -39,8 +39,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   `wall_{cells,paper,shapes}.wgsl`, runtime `GlyphSource` atlas textures,
   offscreen PNG capture); `windowed` adds `app` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
-  (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing,
-  `app.latency`, 2026-11-28), `script` (`app.*` synthetic
+  (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing and each
+  frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic
   input/clipboard/screenshot/state verbs), and `session`; `egui-ui` adds `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status}`,

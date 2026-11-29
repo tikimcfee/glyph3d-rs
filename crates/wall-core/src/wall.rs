@@ -5473,7 +5473,7 @@ impl Wall {
             self.pointer.on_wheel(&mut bridge, event);
         }
         self.sync_pointer_flags();
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed(); // the view moved (a terminal scroll or a closed menu counts where it happens)
     }
 
     /// Handle a trackpad pinch gesture zooming by `factor` about logical screen
@@ -5488,7 +5488,7 @@ impl Wall {
             .model
             .camera_mut()
             .zoom_at(Point::new(screen_x, screen_y), factor);
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed();
     }
 
     /// Evaluate and act on a right-click / context-menu request at logical screen
