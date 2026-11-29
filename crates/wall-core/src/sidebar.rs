@@ -680,6 +680,10 @@ pub fn menu_agents(model: &SidebarModel) -> Vec<crate::menu::MenuAgent> {
 
 /// One row of the sidebar's list, in drawing order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "most rows in SidebarModel::rows are Entry; boxing the dominant variant would allocate per row"
+)]
 pub enum SidebarRow {
     /// Group mode: a foldable group header.
     Group(GroupRow),

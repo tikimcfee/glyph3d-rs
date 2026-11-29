@@ -817,12 +817,13 @@ impl WallAgents {
                 } => {
                     let mut models_updated = false;
                     for s in &sessions {
-                        if !s.session_id.is_empty() && !s.model.is_empty() {
-                            if self.model_by_session.get(&s.session_id) != Some(&s.model) {
-                                self.model_by_session
-                                    .insert(s.session_id.clone(), s.model.clone());
-                                models_updated = true;
-                            }
+                        if !s.session_id.is_empty()
+                            && !s.model.is_empty()
+                            && self.model_by_session.get(&s.session_id) != Some(&s.model)
+                        {
+                            self.model_by_session
+                                .insert(s.session_id.clone(), s.model.clone());
+                            models_updated = true;
                         }
                     }
                     if models_updated {
