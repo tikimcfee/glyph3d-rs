@@ -262,6 +262,13 @@ pub const UNDERLINE_RAISE_DEFAULT: f64 = 0.0;
 pub const CURLY_AMPLITUDE_DEFAULT: f64 = 1.5;
 /// Default `dimAlpha` (`GLYPH_LINE_DEFAULTS.dimAlpha`).
 pub const DIM_ALPHA_DEFAULT: f64 = 0.5;
+/// Default `terminalInset`: px between a terminal's border and its text, at
+/// the terminal's own size (it scales with the terminal; 2026-11-28, was ~1.75).
+pub const TERMINAL_INSET_DEFAULT: f64 = 6.0;
+
+/// Default `cornerRadius`: how round a terminal's and a panel's corners are, in px.
+pub const CORNER_RADIUS_DEFAULT: f64 = 5.0;
+
 /// Default `panelOpacity` (`config/defaults.toml` `[wall] panel_opacity`).
 pub const PANEL_OPACITY_DEFAULT: f64 = 1.0;
 /// Default `cursorBlinkMs` (`config/defaults.toml` `[wall] cursor_blink_ms`).
@@ -287,6 +294,8 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "closeHoldMs",
     "barButtonsMinPx",
     "panelOpacity",
+    "terminalInset",
+    "cornerRadius",
     "cursorBlinkMs",
     "agentViewSide",
     "agentViewWidth",
@@ -354,6 +363,10 @@ pub struct WallConfig {
     pub bar_buttons_min_px: f64,
     /// Opacity of each terminal's background panel (`0..=1`, default `1.0`).
     pub panel_opacity: f64,
+    /// Px between a terminal's border and its text, at the terminal's own size.
+    pub terminal_inset: f64,
+    /// Corner radius of terminals and panels in screen px (`0` = square).
+    pub corner_radius: f64,
     /// Half-period of a blinking cursor in milliseconds (`0` = steady, default `530`).
     pub cursor_blink_ms: f64,
     /// Default side of a terminal a newly opened Agent View attaches to.
@@ -466,6 +479,8 @@ impl Default for WallConfig {
             close_hold_ms: 650.0,
             bar_buttons_min_px: 14.0,
             panel_opacity: PANEL_OPACITY_DEFAULT,
+            terminal_inset: TERMINAL_INSET_DEFAULT,
+            corner_radius: CORNER_RADIUS_DEFAULT,
             cursor_blink_ms: CURSOR_BLINK_MS_DEFAULT,
             agent_view_side: AgentSide::Right,
             agent_view_width: 76.0,
@@ -554,6 +569,8 @@ impl WallConfig {
             "closeHoldMs" => KnobValue::Number(self.close_hold_ms),
             "barButtonsMinPx" => KnobValue::Number(self.bar_buttons_min_px),
             "panelOpacity" => KnobValue::Number(self.panel_opacity),
+            "terminalInset" => KnobValue::Number(self.terminal_inset),
+            "cornerRadius" => KnobValue::Number(self.corner_radius),
             "cursorBlinkMs" => KnobValue::Number(self.cursor_blink_ms),
             "agentViewSide" => KnobValue::Text(self.agent_view_side.as_str().to_string()),
             "agentViewWidth" => KnobValue::Number(self.agent_view_width),
@@ -660,6 +677,8 @@ impl WallConfig {
             "closeHoldMs" => self.close_hold_ms = num(checked),
             "barButtonsMinPx" => self.bar_buttons_min_px = num(checked),
             "panelOpacity" => self.panel_opacity = num(checked),
+            "terminalInset" => self.terminal_inset = num(checked),
+            "cornerRadius" => self.corner_radius = num(checked),
             "cursorBlinkMs" => self.cursor_blink_ms = num(checked),
             "agentViewSide" => {
                 self.agent_view_side =
@@ -778,8 +797,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 55);
-        assert_eq!(KNOBS.len(), 55);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 57);
+        assert_eq!(KNOBS.len(), 57);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

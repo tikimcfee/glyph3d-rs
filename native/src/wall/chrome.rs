@@ -20,7 +20,7 @@ use super::camera::WallCamera;
 use super::labels::{Label, LabelHeight, measure_label_width};
 use super::metrics::{CellMetrics, WorldRect};
 use super::paper::PaperStyle;
-use super::shapes::{DashStyle, DotShape, LeaderShape, PathShape, PolygonShape, RectShape, Shape};
+use super::shapes::{Corners, DashStyle, DotShape, LeaderShape, PathShape, PolygonShape, RectShape, Shape};
 use super::srgb_hex;
 use super::test_pattern::{RunStyle, TestPatternChrome, TestPatternTerminal, write_run};
 
@@ -45,6 +45,9 @@ pub struct ChromeStyle {
     pub title_text_inset: f32,
     /// Extra right-hand room reserved for hover bar buttons, in bar heights (`BAR_BUTTON_ROOM = 3.15`).
     pub title_hover_reserve_bars: f32,
+    /// Corner radius of a title bar's top corners, in logical px (`0` = square;
+    /// the `cornerRadius` knob, matched by the body's bottom corners).
+    pub bar_corner_radius_px: f32,
     pub bar_fill_idle: [f32; 4],
     pub bar_fill_focused: [f32; 4],
     pub bar_fill_hovered: [f32; 4],
@@ -142,6 +145,7 @@ impl Default for ChromeStyle {
             title_text_fraction: 0.60,
             title_text_inset: 0.45,
             title_hover_reserve_bars: 3.15,
+            bar_corner_radius_px: 0.0,
             bar_fill_idle: srgb_hex(0x1f2633, 1.0),
             bar_fill_focused: srgb_hex(0x16402c, 1.0),
             bar_fill_hovered: srgb_hex(0x273042, 1.0),
@@ -499,7 +503,8 @@ pub fn push_title_bar(
         stroke: None,
         stroke_px: 0.0,
         dash: DashStyle::SOLID,
-        corner_radius_px: 0.0,
+        corner_radius_px: view.phys_px(style.bar_corner_radius_px),
+        corners: Corners::TOP,
     }));
 
     let full_title = match desc.agent_status {
@@ -663,6 +668,7 @@ pub fn push_group_frame(
         stroke_px: border_px,
         dash: DashStyle::SOLID,
         corner_radius_px: 0.0,
+        corners: Corners::ALL,
     }));
 
     let bar_h = title_bar_world_height(style, view, None);
@@ -700,6 +706,7 @@ pub fn push_group_frame(
             stroke_px: border_px,
             dash: DashStyle::SOLID,
             corner_radius_px: 0.0,
+            corners: Corners::ALL,
         }));
 
         // `GroupFrame.js` passes `minTextPx: 0`, so a group header always shrinks
@@ -779,6 +786,7 @@ pub fn push_selection_outline(
         stroke_px: view.phys_px(style.selection_stroke_px),
         dash: DashStyle::SOLID,
         corner_radius_px: view.phys_px(style.selection_corner_radius_px),
+        corners: Corners::ALL,
     }));
     rect
 }
@@ -874,6 +882,7 @@ pub fn push_drop_preview(
         stroke_px: view.phys_px(style.drop_stroke_px),
         dash,
         corner_radius_px: view.phys_px(style.drop_corner_radius_px),
+        corners: Corners::ALL,
     }));
 }
 
@@ -1173,6 +1182,7 @@ pub fn push_map_label(
         stroke_px: view.phys_px(style.map_label_border_px),
         dash: DashStyle::SOLID,
         corner_radius_px: view.phys_px(style.map_label_corner_radius_px),
+        corners: Corners::ALL,
     }));
 
     if !desc.text.is_empty() && pill_rect.width() > 0.0 && pill_rect.height() > 0.0 {
@@ -1347,6 +1357,7 @@ pub fn push_notice(
         stroke_px: view.phys_px(style.notice_border_px),
         dash: DashStyle::SOLID,
         corner_radius_px: view.phys_px(style.notice_corner_radius_px),
+        corners: Corners::ALL,
     }));
 
     let text_h_world = font_px / desc.camera.zoom.max(1e-4);
@@ -1463,6 +1474,7 @@ pub fn push_scrollback_indicator(
                 stroke_px: 0.0,
                 dash: DashStyle::SOLID,
                 corner_radius_px: view.phys_px(1.5),
+                corners: Corners::ALL,
             }));
             has_thumb = true;
         }
@@ -1527,6 +1539,7 @@ pub fn push_scrollback_indicator(
         stroke_px: view.phys_px(1.0),
         dash: DashStyle::SOLID,
         corner_radius_px: view.phys_px(2.0),
+        corners: Corners::ALL,
     }));
     labels.push(
         Label::new(
@@ -1607,6 +1620,7 @@ pub fn push_ime_preedit(
         stroke_px: view.phys_px(1.0),
         dash: DashStyle::SOLID,
         corner_radius_px: view.phys_px(1.5),
+        corners: Corners::ALL,
     }));
     // Crisp underline along the bottom edge of the active composition text.
     let ul_h = (view.css_to_world(1.75)).max(ch * 0.07).min(ch * 0.2);
@@ -1624,6 +1638,7 @@ pub fn push_ime_preedit(
             stroke_px: 0.0,
             dash: DashStyle::SOLID,
             corner_radius_px: 0.0,
+            corners: Corners::ALL,
         }));
     }
     labels.push(
@@ -1779,6 +1794,7 @@ pub fn push_fullscreen_veil(
             stroke_px: 0.0,
             dash: DashStyle::SOLID,
             corner_radius_px: 0.0,
+            corners: Corners::ALL,
         }));
     }
     count
@@ -2367,6 +2383,7 @@ pub fn build_chrome_pattern_scene(
             stroke_px: view.phys_px(1.0),
             dash: DashStyle::new(view.phys_px(4.0), view.phys_px(4.0)),
             corner_radius_px: 0.0,
+            corners: Corners::ALL,
         }));
         include(veil_bounds);
         obstacle_world_rects.push(veil_bounds);

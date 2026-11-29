@@ -57,6 +57,24 @@ pub struct RectShape {
     pub dash: DashStyle,
     /// Corner radius in physical screen pixels (`0.0` = sharp corners).
     pub corner_radius_px: f32,
+    /// Which corners `corner_radius_px` rounds (the others stay square).
+    pub corners: Corners,
+}
+
+/// Which corners of a [`RectShape`] are rounded; top is world `+Y` (up on
+/// screen). A title bar rounds its top over a terminal that rounds its bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Corners(pub u32);
+
+impl Corners {
+    pub const BOTTOM_LEFT: u32 = 1;
+    pub const BOTTOM_RIGHT: u32 = 2;
+    pub const TOP_RIGHT: u32 = 4;
+    pub const TOP_LEFT: u32 = 8;
+    /// Every corner (the GPU record's `0`, what a rect was before corners).
+    pub const ALL: Self = Self(0);
+    pub const TOP: Self = Self(Self::TOP_LEFT | Self::TOP_RIGHT);
+    pub const BOTTOM: Self = Self(Self::BOTTOM_LEFT | Self::BOTTOM_RIGHT);
 }
 
 /// World-space line segment (solid or dashed, screen-pixel thickness).
@@ -162,7 +180,8 @@ pub struct ShapeGpu {
     pub stroke_color: [f32; 4],
     pub z: f32,
     pub kind: u32,
-    pub _pad0: u32,
+    /// A rect's rounded corners ([`Corners`] bits; `0` = all), `0` for other kinds.
+    pub corners: u32,
     pub _pad1: u32,
 }
 
@@ -205,7 +224,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                     stroke_color: stroke,
                     z: r.z,
                     kind: SHAPE_KIND_RECT,
-                    _pad0: 0,
+                    corners: r.corners.0,
                     _pad1: 0,
                 },
             );
@@ -228,7 +247,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                     stroke_color: l.color,
                     z: l.z,
                     kind: SHAPE_KIND_LINE,
-                    _pad0: 0,
+                    corners: 0,
                     _pad1: 0,
                 },
             );
@@ -246,7 +265,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                     stroke_color: [0.0; 4],
                     z: d.z,
                     kind: SHAPE_KIND_DOT,
-                    _pad0: 0,
+                    corners: 0,
                     _pad1: 0,
                 },
             );
@@ -270,7 +289,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                         stroke_color: l.color,
                         z: l.z,
                         kind: SHAPE_KIND_LINE,
-                        _pad0: 0,
+                        corners: 0,
                         _pad1: 0,
                     },
                 );
@@ -285,7 +304,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                         stroke_color: [0.0; 4],
                         z: l.z,
                         kind: SHAPE_KIND_DOT,
-                        _pad0: 0,
+                        corners: 0,
                         _pad1: 0,
                     },
                 );
@@ -307,7 +326,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                                 stroke_color: [0.0; 4],
                                 z: p.z,
                                 kind: SHAPE_KIND_TRI,
-                                _pad0: 0,
+                                corners: 0,
                                 _pad1: 0,
                             },
                         );
@@ -339,7 +358,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                             stroke_color: p.stroke,
                             z: p.z,
                             kind: SHAPE_KIND_LINE,
-                            _pad0: 0,
+                            corners: 0,
                             _pad1: 0,
                         },
                     );
@@ -373,7 +392,7 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                         stroke_color: p.color,
                         z: p.z,
                         kind: SHAPE_KIND_LINE,
-                        _pad0: 0,
+                        corners: 0,
                         _pad1: 0,
                     },
                 );

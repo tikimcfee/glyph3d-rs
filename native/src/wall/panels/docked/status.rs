@@ -415,7 +415,7 @@ pub fn show_window(
     let max_height = max_height - 2.0 * rim;
 
     let rounding = match side {
-        PanelSide::Float => egui::CornerRadius::same(7),
+        PanelSide::Float => ctx.global_style().visuals.window_corner_radius,
         PanelSide::Left | PanelSide::Right => egui::CornerRadius::ZERO,
     };
     let frame_stroke = match side {

@@ -9,7 +9,7 @@ use super::cell::CellSelection;
 use super::labels::{Label, LabelHeight, measure_label_width};
 use super::metrics::{CellMetrics, WorldRect};
 use super::paper::PaperStyle;
-use super::shapes::{DashStyle, LeaderShape, PolygonShape, RectShape, Shape};
+use super::shapes::{Corners, DashStyle, LeaderShape, PolygonShape, RectShape, Shape};
 use super::srgb_hex;
 
 /// Colours and attribute flags for a styled run written into a test-pattern [`Screen`].
@@ -572,6 +572,7 @@ fn push_title_bar(
         stroke_px: if spec.stroke.is_some() { 1.0 } else { 0.0 },
         dash: DashStyle::SOLID,
         corner_radius_px: 0.0,
+        corners: Corners::ALL,
     }));
 
     let inset = spec.bar_h * TITLE_TEXT_INSET;
@@ -689,6 +690,7 @@ pub fn build_test_pattern_chrome(
             stroke_px: 1.0,
             dash: DashStyle::SOLID,
             corner_radius_px: 0.0,
+            corners: Corners::ALL,
         }));
         let header_fill = if group_focused {
             srgb_hex(0x12261d, 1.0)
@@ -731,6 +733,7 @@ pub fn build_test_pattern_chrome(
             stroke_px: 1.5,
             dash: DashStyle::SOLID,
             corner_radius_px: 3.0,
+            corners: Corners::ALL,
         }));
         include_rect(sel_rect);
     }
@@ -766,6 +769,7 @@ pub fn build_test_pattern_chrome(
             stroke_px: 1.0,
             dash: DashStyle::SOLID,
             corner_radius_px: 4.0,
+            corners: Corners::ALL,
         }));
         let text_h_world = label_px / safe_zoom;
         labels.push(
@@ -795,6 +799,7 @@ pub fn build_test_pattern_chrome(
             stroke_px: 2.0,
             dash: DashStyle::new(8.0, 5.0),
             corner_radius_px: 3.0,
+            corners: Corners::ALL,
         }));
         include_rect(drop_rect);
 

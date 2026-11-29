@@ -70,7 +70,7 @@ struct WallFrameUniform {
     cursor_fill_alpha: f32,
     cursor_border_px: f32,
     target_is_srgb: u32,
-    _pad0: u32,
+    panel_corner_radius_px: f32,
     _pad1: u32,
 };
 
@@ -89,7 +89,7 @@ struct TerminalUniform {
     scale: f32,
     cursor_color: u32,
     far_tint: u32,
-    _pad2: u32,
+    square_top: u32,
 };
 
 struct CellGpu {
@@ -284,6 +284,9 @@ struct PanelVsOut {
     @location(5) @interpolate(flat) foot_pu: vec3<f32>,
     @location(6) @interpolate(flat) foot_pv: vec3<f32>,
     @location(7) @interpolate(flat) far_tint: vec4<f32>,
+    // The text inset as a fraction of the panel's width and height.
+    @location(8) @interpolate(flat) pad_uv: vec2<f32>,
+    @location(9) @interpolate(flat) square_top: u32,
 };
 
 @vertex
@@ -325,6 +328,8 @@ fn vs_panel(@builtin(vertex_index) vi: u32) -> PanelVsOut {
     out.foot_pu = foot_cu.xyw * foot_scale;
     out.foot_pv = foot_cv.xyw * foot_scale;
     out.far_tint = unpack_rgba8(term.far_tint);
+    out.pad_uv = vec2<f32>(pad / max(x1 - x0, 1e-6), pad / max(y1 - y0, 1e-6));
+    out.square_top = term.square_top;
     return out;
 }
 
@@ -334,7 +339,20 @@ fn fs_panel(in: PanelVsOut) -> @location(0) vec4<f32> {
     let fw = max(abs(j[0]) + abs(j[1]), vec2<f32>(1e-6));
     let edge = vec2<f32>(0.5) - abs(in.uv - vec2<f32>(0.5));
     let edge_px = edge / fw;
-    let dist_px = min(edge_px.x, edge_px.y);
+    // Rounded corners (the wall's `cornerRadius`): never more than a quarter of
+    // the panel on screen, nor more than the text inset allows (a corner cell
+    // stays inside the curve up to ~3.4 insets), and none on a top a title bar covers.
+    let size_px = vec2<f32>(1.0) / fw;
+    let pad_px = in.pad_uv * size_px;
+    let r_max = min(0.25 * min(size_px.x, size_px.y), 3.0 * min(pad_px.x, pad_px.y));
+    let covered_top = in.square_top != 0u && in.uv.y > 0.5;
+    let r = select(clamp(frame.panel_corner_radius_px, 0.0, r_max), 0.0, covered_top);
+    let q = vec2<f32>(r) - edge_px;
+    let dist_px = -(length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r);
+    let cover = select(1.0, clamp(dist_px + 0.5, 0.0, 1.0), r > 0.0);
+    if cover <= 0.0 {
+        discard;
+    }
     let w = in.border_width_px;
     let band = select(0.0, 1.0 - smoothstep(w - 0.5, w + 0.5, dist_px), w > 0.0);
     let rim = band * in.border_color.a;
@@ -347,7 +365,7 @@ fn fs_panel(in: PanelVsOut) -> @location(0) vec4<f32> {
     );
     let border_rgb = srgb_to_output(in.border_color.rgb);
     let final_rgb = mix(tinted_rgb, border_rgb, rim);
-    let final_alpha = max(in.fill_color.a, rim);
+    let final_alpha = max(in.fill_color.a, rim) * cover;
     return vec4<f32>(final_rgb * final_alpha, final_alpha);
 }
 

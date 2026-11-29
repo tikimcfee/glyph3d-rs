@@ -152,6 +152,24 @@ impl WallUi {
     }
 
     /// Access the underlying egui context (e.g. for tests or external styling).
+    /// Round floating panels and menus by the wall's `cornerRadius` (px):
+    /// panels at `px + 2`, menus at `px - 1` (7 and 4 at the default 5, what
+    /// they were before the knob). A no-op while it is already so.
+    pub fn set_corner_radius(&self, px: f64) {
+        let r = px.clamp(0.0, 30.0).round() as u8;
+        let window = egui::CornerRadius::same(r.saturating_add(2));
+        let menu = egui::CornerRadius::same(r.saturating_sub(1));
+        let style = self.ctx.global_style();
+        let v = &style.visuals;
+        if v.window_corner_radius == window && v.menu_corner_radius == menu {
+            return;
+        }
+        self.ctx.all_styles_mut(|s| {
+            s.visuals.window_corner_radius = window;
+            s.visuals.menu_corner_radius = menu;
+        });
+    }
+
     pub fn context(&self) -> &egui::Context {
         &self.ctx
     }

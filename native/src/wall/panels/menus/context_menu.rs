@@ -378,7 +378,7 @@ pub fn show(
     // Empty menu items: display a quiet empty row instead of nothing AND close cleanly.
     if menu.items.is_empty() {
         let area_resp = menu_area(ctx, top_left).show(ctx, |ui| {
-            menu_frame().show(ui, |ui| {
+            menu_frame(ui).show(ui, |ui| {
                 ui.set_min_width(MENU_MIN_WIDTH);
                 ui.set_max_width(MENU_MAX_WIDTH);
                 draw_caption(ui, &menu.caption);
@@ -477,7 +477,7 @@ pub fn show(
             ui.ctx().request_discard("wall_context_menu initial sizing");
         }
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        menu_frame().show(ui, |ui| {
+        menu_frame(ui).show(ui, |ui| {
             ui.set_min_width(MENU_MIN_WIDTH);
             ui.set_max_width(MENU_MAX_WIDTH);
             draw_caption(ui, &menu.caption);
@@ -854,11 +854,11 @@ fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area {
         .interactable(true)
 }
 
-fn menu_frame() -> egui::Frame {
+fn menu_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(BOX_BG)
         .stroke(egui::Stroke::new(1.0, BORDER_COLOR))
-        .corner_radius(7.0)
+        .corner_radius(ui.visuals().window_corner_radius)
         .inner_margin(egui::Margin {
             left: 0,
             right: 0,

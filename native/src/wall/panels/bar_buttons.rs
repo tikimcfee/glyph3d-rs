@@ -1100,6 +1100,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         }];
         let frame = WallFrame {
             terminals: &draws,

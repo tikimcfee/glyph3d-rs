@@ -62,7 +62,18 @@ use super::ui::{show_debug_hud, DebugHudInput, HudTerminalInfo, UiEventOutcome, 
 /// wall's rules is tuned to that, so the native wall keeps the same world.
 const WORLD_CELL_HEIGHT: f32 = 2.4;
 /// The panel's padding round its cells, in world units (the JS wall's 0.3).
-const PANEL_PAD: f32 = 0.3;
+/// A terminal's text inset in world units (the `terminalInset` knob, px at the
+/// terminal's own size: a default cell is `FONT_SIZE_DEFAULT` px tall at line
+/// height 1, and `WORLD_CELL_HEIGHT` world). It was a fixed 0.3 (~1.75 px)
+/// until 2026-11-28.
+fn panel_pad(inset_px: f64) -> f32 {
+    (inset_px.max(0.0) * f64::from(WORLD_CELL_HEIGHT) / wall_core::config::FONT_SIZE_DEFAULT) as f32
+}
+
+/// [`panel_pad`] of `wall`'s knob, or of its default before a wall is open.
+fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
+    panel_pad(wall.map_or(wall_core::config::TERMINAL_INSET_DEFAULT, |w| w.config().terminal_inset))
+}
 /// Maximum pointer drift in logical px between clicks counted as a double click
 /// (interval comes live from `wall.config().click_repeat_ms`).
 const DOUBLE_CLICK_PX: f64 = 5.0;
@@ -979,7 +990,8 @@ impl App {
         };
         let metrics = renderer.metrics();
         let cell_scale = WORLD_CELL_HEIGHT / metrics.cell_height;
-        renderer.style_mut().panel_padding = PANEL_PAD / cell_scale;
+        let pad = panel_pad(wall_core::config::TERMINAL_INSET_DEFAULT);
+        renderer.style_mut().panel_padding = pad / cell_scale;
         #[cfg(target_os = "linux")]
         let linux_primary = LinuxPrimaryClipboard::new(&window);
         let sf = self.win.finish_open(&window, WallStyle::default(), renderer.style_mut());
@@ -987,7 +999,7 @@ impl App {
         // The rules, at the renderer's cell size and the window's viewport.
         let namespace = opts.namespace.clone().unwrap_or_else(|| "pattern".to_string());
         let rules = RulesOptions {
-            geometry: CellGeometry::with_padding(f64::from(metrics.cell_width * cell_scale), f64::from(metrics.cell_height * cell_scale), f64::from(PANEL_PAD), f64::from(PANEL_PAD)),
+            geometry: CellGeometry::with_padding(f64::from(metrics.cell_width * cell_scale), f64::from(metrics.cell_height * cell_scale), f64::from(pad), f64::from(pad)),
             char_widths: CharWidths::from_unit_width(f64::from(metrics.cell_width / metrics.cell_height)),
             platform: Platform::host(),
             viewport: Size::new(f64::from(config.width) / sf, f64::from(config.height) / sf),
@@ -1194,7 +1206,7 @@ impl App {
         let Some(focused) = described.terminals.iter().find(|t| t.focused) else { return };
         let Some(screen) = terms.screen(&focused.id) else { return };
         let sb = described.camera.to_screen_box(focused.body_rect, described.viewport.w, described.viewport.h);
-        let pad_px = f64::from(PANEL_PAD) * focused.scale * described.camera.zoom;
+        let pad_px = f64::from(wall_panel_pad(self.wall.as_ref())) * focused.scale * described.camera.zoom;
         let inner_w = ((sb.right - sb.left) - 2.0 * pad_px).max(1.0);
         let inner_h = ((sb.bottom - sb.top) - 2.0 * pad_px).max(1.0);
         let cw = (inner_w / f64::from(screen.cols.max(1))).max(1.0);
@@ -1238,7 +1250,8 @@ impl App {
         style.curly_amplitude = cfg.curly_amplitude as f32;
         style.dim_alpha = cfg.dim_alpha as f32;
 
-        let font_changed = matches!(changed_key, None | Some("fontFamily" | "fontSize" | "lineHeight"));
+        // The inset is geometry too: the panels keep their size and refit.
+        let font_changed = matches!(changed_key, None | Some("fontFamily" | "fontSize" | "lineHeight" | "terminalInset"));
         if !font_changed {
             return;
         }
@@ -1261,12 +1274,13 @@ impl App {
         let active_lh = g.renderer.glyphs().line_height_scale() as f32;
         let base_cell_h = (metrics.cell_height / active_lh.max(0.1)).max(1e-4);
         g.cell_scale = (WORLD_CELL_HEIGHT * size_factor) / base_cell_h;
-        g.renderer.style_mut().panel_padding = PANEL_PAD / g.cell_scale;
+        let pad = panel_pad(wall.config().terminal_inset);
+        g.renderer.style_mut().panel_padding = pad / g.cell_scale;
         let geom = CellGeometry::with_padding(
             f64::from(metrics.cell_width * g.cell_scale),
             f64::from(metrics.cell_height * g.cell_scale),
-            f64::from(PANEL_PAD),
-            f64::from(PANEL_PAD),
+            f64::from(pad),
+            f64::from(pad),
         );
         wall.set_geometry_preserving_panels(geom);
         wall.set_char_widths(CharWidths::from_unit_width(f64::from(
@@ -1734,8 +1748,8 @@ impl App {
                 geometry: CellGeometry::with_padding(
                     f64::from(metrics.cell_width * g.cell_scale),
                     f64::from(metrics.cell_height * g.cell_scale),
-                    f64::from(PANEL_PAD),
-                    f64::from(PANEL_PAD),
+                    f64::from(wall_panel_pad(self.wall.as_ref())),
+                    f64::from(wall_panel_pad(self.wall.as_ref())),
                 ),
                 platform: Platform::host(),
                 viewport: Size::new(
@@ -2062,6 +2076,10 @@ impl App {
         let viewport = (g.config.width, g.config.height);
 
         let mut draws: Vec<TerminalDraw<'_>> = Vec::with_capacity(described.terminals.len());
+        // A body under a title bar keeps its top corners square; the bar rounds them.
+        let barred: std::collections::HashSet<&str> =
+            described.title_bars.iter().filter(|b| b.rect.height() > 0.0).map(|b| b.terminal_id.as_str()).collect();
+        g.renderer.style_mut().panel_corner_radius_px = (described.corner_radius * f64::from(sf)) as f32;
         for (t, (_, render_id)) in described.terminals.iter().zip(&ids) {
             let Some(screen) = terms.screen(&t.id) else { continue };
             let (focused, border_color) = self.win.terminal_draw_focus(t.focused, t.hovered);
@@ -2095,6 +2113,7 @@ impl App {
                         link.end_col.min(usize::from(u16::MAX)) as u16,
                     )
                 }),
+                square_top: barred.contains(t.id.as_str()),
             });
         }
 
@@ -2218,6 +2237,7 @@ impl App {
                 let window_sf = self.win.scale_factor();
                 let window_arc = g.window.clone();
                 let ui = g.ensure_ui(&self.ctx.device);
+                ui.set_corner_radius(described.corner_radius);
                 let mut ui_frame = ui.run(&window_arc, viewport, |ctx| {
                     agent_verbs.clear();
                     if let (Some(w), Some(ag)) = (wall_ref, agents_ref.as_deref_mut()) {
@@ -3831,6 +3851,7 @@ mod render_id_tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
 
         assert_eq!(renderer.cached_terminal_count(), 0);

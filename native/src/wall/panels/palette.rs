@@ -265,7 +265,7 @@ pub fn show(
                     1.0,
                     egui::Color32::from_rgb(0x2a, 0x30, 0x3c),
                 ))
-                .corner_radius(egui::CornerRadius::same(8))
+                .corner_radius(ui.visuals().window_corner_radius)
                 .shadow(egui::Shadow {
                     offset: [0, 12],
                     blur: 32,

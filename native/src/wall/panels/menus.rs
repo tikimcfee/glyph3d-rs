@@ -58,6 +58,7 @@ mod tests {
                 border_color: t.border_color,
                 selection: t.selection,
                 hover_link: None,
+                square_top: false,
             })
             .collect();
         let pad = wall_renderer.style().panel_padding;

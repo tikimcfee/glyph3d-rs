@@ -25,7 +25,9 @@ struct ShapeGpu {
     stroke_color: vec4<f32>,
     z: f32,
     kind: u32,
-    _pad0: u32,
+    // A rect's rounded corners: bits 1 bottom-left, 2 bottom-right, 4 top-right,
+    // 8 top-left (top is world +Y); 0 = all four.
+    corners: u32,
     _pad1: u32,
 };
 
@@ -40,6 +42,7 @@ struct ShapeVsOut {
     @location(3) @interpolate(flat) fill_color: vec4<f32>,
     @location(4) @interpolate(flat) stroke_color: vec4<f32>,
     @location(5) @interpolate(flat) kind: u32,
+    @location(6) @interpolate(flat) corners: u32,
 };
 
 fn quad_corner(vi: u32) -> vec2<f32> {
@@ -101,6 +104,7 @@ fn vs_shape(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     out.fill_color = s.fill_color;
     out.stroke_color = s.stroke_color;
     out.kind = s.kind;
+    out.corners = s.corners;
 
     if s.kind == SHAPE_RECT {
         let x0 = s.geom.x;
@@ -178,7 +182,9 @@ fn fs_shape(in: ShapeVsOut) -> @location(0) vec4<f32> {
     if in.kind == SHAPE_RECT {
         let half = 0.5 * in.size_px;
         let p = in.local_px - half;
-        let r = clamp(in.extra.w, 0.0, min(half.x, half.y));
+        let bit = select(select(1u, 2u, p.x > 0.0), select(8u, 4u, p.x > 0.0), p.y > 0.0);
+        let rounded = in.corners == 0u || (in.corners & bit) != 0u;
+        let r = select(0.0, clamp(in.extra.w, 0.0, min(half.x, half.y)), rounded);
         let q = abs(p) - (half - vec2<f32>(r));
         let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
         let outer = select(1.0, 1.0 - smoothstep(-0.5, 0.5, sdf), r > 0.0);

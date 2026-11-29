@@ -70,6 +70,9 @@ pub struct WallStyle {
     pub show_glyphs_px: f32,
     /// Multiplier on mean ink coverage for far-zoom panel tint (`[lod] backdrop_gain`).
     pub far_backdrop_gain: f32,
+    /// Corner radius of a terminal's panel in physical px (`0.0` = square; the
+    /// wall's `cornerRadius`). The shader rounds less on a panel too small for it.
+    pub panel_corner_radius_px: f32,
 }
 
 impl From<&WallSettings> for WallStyle {
@@ -97,6 +100,7 @@ impl From<&WallSettings> for WallStyle {
             dim_alpha: s.dim_alpha,
             show_glyphs_px: lod.show_glyphs_px,
             far_backdrop_gain: lod.backdrop_gain,
+            panel_corner_radius_px: 0.0,
         }
     }
 }
@@ -130,6 +134,9 @@ pub struct TerminalDraw<'a> {
     pub selection: Option<CellSelection>,
     /// Optional cell-coordinate hovered hyperlink range drawn as a single underline.
     pub hover_link: Option<CellLinkHover>,
+    /// Keep the panel's top corners square (a title bar sits on them and
+    /// rounds its own); the bottom ones round by `panel_corner_radius_px`.
+    pub square_top: bool,
 }
 
 /// Complete description of one wall frame submitted to [`WallRenderer::render`].
@@ -172,7 +179,7 @@ struct WallFrameUniform {
     cursor_fill_alpha: f32,
     cursor_border_px: f32,
     target_is_srgb: u32,
-    _pad0: u32,
+    panel_corner_radius_px: f32,
     _pad1: u32,
 }
 
@@ -194,7 +201,7 @@ struct TerminalUniform {
     scale: f32,
     cursor_color: u32,
     far_tint: u32,
-    _pad2: u32,
+    square_top: u32,
 }
 
 struct TerminalGpu {
@@ -1779,7 +1786,7 @@ impl WallRenderer {
             scale: sanitize_scale(draw.scale),
             cursor_color: screen.cursor_color,
             far_tint,
-            _pad2: 0,
+            square_top: u32::from(draw.square_top),
         };
         queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&term_uniform));
 
@@ -2037,7 +2044,7 @@ impl WallRenderer {
             cursor_fill_alpha: self.style.cursor_fill_opacity,
             cursor_border_px: self.style.cursor_border_px,
             target_is_srgb: u32::from(target_is_srgb),
-            _pad0: 0,
+            panel_corner_radius_px: self.style.panel_corner_radius_px,
             _pad1: 0,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_uniform));
@@ -2537,6 +2544,7 @@ pub fn render_test_pattern_offscreen(
             border_color: t.border_color,
             selection: t.selection,
             hover_link: None,
+            square_top: false,
         })
         .collect();
 
@@ -2628,6 +2636,7 @@ pub fn render_chrome_pattern_offscreen(
             border_color: t.border_color,
             selection: t.selection,
             hover_link: None,
+            square_top: false,
         })
         .collect();
 
@@ -2798,6 +2807,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             };
             let near = TerminalDraw {
                 id: 2,
@@ -2810,6 +2820,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             };
             let list = if reverse_input { [near, far] } else { [far, near] };
             let frame = WallFrame { terminals: &list, ..Default::default() };
@@ -2853,6 +2864,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             }
         }
         let cam = WallCamera::new(Vec2::new(3.0, -4.0), 32.0);
@@ -3085,6 +3097,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
 
         let shapes = vec![
@@ -3097,6 +3110,7 @@ mod tests {
                 stroke_px: 0.0,
                 dash: DashStyle::SOLID,
                 corner_radius_px: 0.0,
+                corners: crate::wall::shapes::Corners::ALL,
             }),
             // Translucent dashed red rect IN FRONT of terminal (z = 5.0).
             Shape::Rect(RectShape {
@@ -3107,6 +3121,7 @@ mod tests {
                 stroke_px: 4.0,
                 dash: DashStyle::new(16.0, 16.0),
                 corner_radius_px: 0.0,
+                corners: crate::wall::shapes::Corners::ALL,
             }),
             // Leader line + dot on the right side (z = 5.0).
             Shape::Leader(LeaderShape {
@@ -3327,6 +3342,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
 
         let w = 256u32;
@@ -3415,6 +3431,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             };
             render_rgba_bytes(
                 &ctx,
@@ -3458,6 +3475,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
         let cam = WallCamera::new(Vec2::new(1.0, -0.5), 48.0);
         let s_before = renderer.prepare(
@@ -3488,6 +3506,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
         let s_after = renderer.prepare(
             &ctx.device,
@@ -3567,6 +3586,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             }
         }
 
@@ -3674,6 +3694,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             }
         }
 
@@ -3850,6 +3871,7 @@ mod tests {
                 border_color: None,
                 selection,
                 hover_link: None,
+                square_top: false,
             }
         }
 
@@ -4048,6 +4070,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         }];
         let cam = WallCamera::new(Vec2::ZERO, 32.0);
         let (w, h) = (128, 128);
@@ -4187,6 +4210,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
         let px = render_rgba_bytes(
             &ctx,
@@ -4358,6 +4382,7 @@ mod tests {
             border_color: None,
             selection: Some(split_sel),
             hover_link: None,
+            square_top: false,
         };
         let frame = WallFrame { terminals: &[draw], ..Default::default() };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
@@ -4527,6 +4552,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link,
+            square_top: false,
         };
 
         // 1. Initial upload without hover link -> all 4 rows uploaded.
@@ -4716,6 +4742,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
         let frame = WallFrame {
             paper: None,
@@ -4847,6 +4874,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         };
         let frame = WallFrame { terminals: &[draw], ..Default::default() };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
@@ -4970,6 +4998,7 @@ mod tests {
             border_color: None,
             selection: None,
             hover_link: None,
+            square_top: false,
         }];
         let px_term = render_rgba_bytes(
             &ctx,
@@ -5015,6 +5044,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             },
             TerminalDraw {
                 id: 2,
@@ -5027,6 +5057,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             },
         ];
         let frame = WallFrame { terminals: &draws, ..Default::default() };
@@ -5097,6 +5128,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             },
             TerminalDraw {
                 id: 2,
@@ -5109,6 +5141,7 @@ mod tests {
                 border_color: None,
                 selection: None,
                 hover_link: None,
+                square_top: false,
             },
         ];
         let frame = WallFrame { terminals: &draws, ..Default::default() };

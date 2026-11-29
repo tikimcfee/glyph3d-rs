@@ -303,6 +303,40 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "terminalInset",
+        KnobDef {
+            section: "terminals",
+            label: "Text inset",
+            summary: "Room between a terminal's border and its text.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(24.0),
+                step: Some(1.0),
+                whole: false,
+                unit: Some("px"),
+            },
+            description: "Space between each terminal's border and its text, in px at the terminal's own size: it grows and shrinks with the terminal. Changing it keeps each terminal's size on the canvas and refits its rows and columns.",
+        },
+    ),
+    (
+        "cornerRadius",
+        KnobDef {
+            section: "terminals",
+            label: "Corner radius",
+            summary: "How round the corners of terminals and panels are.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(16.0),
+                step: Some(1.0),
+                whole: false,
+                unit: Some("px"),
+            },
+            description: "Corner radius of terminals, their title bars and the wall's panels, in screen px; 0 is square. A terminal too small on screen for it rounds less.",
+        },
+    ),
+    (
         "cursorBlinkMs",
         KnobDef {
             section: "terminals",
@@ -1872,7 +1906,7 @@ mod tests {
         );
 
         // Every knob, by where it is now. Nothing is lost by the regrouping:
-        // the list is the 55 knobs of `WALL_CONFIG_KEYS`.
+        // the list is the 57 knobs of `WALL_CONFIG_KEYS`.
         let expected: &[(&str, &[&str])] = &[
             (
                 "terminals",
@@ -1882,6 +1916,8 @@ mod tests {
                     "closeHoldMs",
                     "barButtonsMinPx",
                     "panelOpacity",
+                    "terminalInset",
+                    "cornerRadius",
                     "cursorBlinkMs",
                 ],
             ),
@@ -1974,7 +2010,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 55);
+        assert_eq!(all.len(), 57);
     }
 
     #[test]
@@ -1999,12 +2035,12 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 52);
+        assert_eq!(v.matched, 54);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
-                ("terminals", 6),
+                ("terminals", 8),
                 ("text", 9),
                 ("canvas", 9),
                 ("groups", 7),
@@ -2016,7 +2052,7 @@ mod tests {
             ]
         );
         let starts: Vec<bool> = v.rows.iter().map(|r| r.starts_section).collect();
-        assert_eq!(starts, vec![true, false, false, false, false, false]);
+        assert_eq!(starts, vec![true, false, false, false, false, false, false, false]);
 
         let v = settings_view("", Some("text"), HIDDEN);
         assert_eq!(v.shown, Some("text"));

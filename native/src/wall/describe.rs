@@ -207,6 +207,7 @@ pub fn describe_frame_chrome_with_options(
         // `WallNames` in `wall-core` has already made the bar-vs-map-label
         // decision (with hysteresis) and exposed it in `bar.text_visible`.
         min_text_px: 0.0,
+        bar_corner_radius_px: described.corner_radius as f32,
         ..ChromeStyle::default()
     };
     if let Some(veil) = &described.fullscreen_backdrop {

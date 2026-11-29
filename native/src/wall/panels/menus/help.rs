@@ -304,7 +304,7 @@ pub fn show(
         egui::Frame::new()
             .fill(PANEL_BG)
             .stroke(egui::Stroke::new(1.0, BORDER_COLOR))
-            .corner_radius(7.0)
+            .corner_radius(ctx.global_style().visuals.window_corner_radius)
             .shadow(egui::Shadow {
                 offset: [0, 8],
                 blur: 24,

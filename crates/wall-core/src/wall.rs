@@ -595,6 +595,9 @@ pub struct WallFrame {
     /// Something changes slowly (a message pulse fading along a graph edge):
     /// the host redraws at a low rate of its choosing, not every refresh.
     pub ambient: bool,
+    /// Corner radius of terminals, their title bars and the panels, in CSS
+    /// px (the `cornerRadius` knob; `0` = square).
+    pub corner_radius: f64,
     pub paper: PaperFrame,
     pub terminals: Vec<TerminalFrame>,
     pub title_bars: Vec<TitleBarFrame>,
@@ -3236,6 +3239,7 @@ impl WallCore {
             scale_factor: self.scale_factor,
             animating,
             ambient: graph_pulsing,
+            corner_radius: self.model.config().corner_radius,
             paper,
             terminals,
             title_bars,

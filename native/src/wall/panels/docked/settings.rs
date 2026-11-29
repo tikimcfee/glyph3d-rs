@@ -393,7 +393,7 @@ pub fn show(
     let panel_frame = match side {
         PanelSide::Float => egui::Frame::NONE
             .fill(settings_panel_bg())
-            .corner_radius(egui::CornerRadius::same(7))
+            .corner_radius(ctx.global_style().visuals.window_corner_radius)
             .stroke(egui::Stroke::new(1.0, BORDER))
             .shadow(egui::Shadow {
                 offset: [0, 8],
