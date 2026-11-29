@@ -662,7 +662,10 @@ impl FleetState {
                 self.note_message(m, true);
                 return Ok(false);
             }
-            other => return Err(format!("unknown line type {other:?}")),
+            // Export gains line types and fields over time, and a reader skips what it
+            // does not know (gomuxai's Export docs, 2026-11-28): until then a new type
+            // (`message`) put this feed in error on every line of it.
+            _ => return Ok(false),
         }
 
         // Deduplicate by (host, name) across stores: live beats departed, then newer createdAt,
@@ -1385,9 +1388,9 @@ mod tests {
             vec!["dead@far-host", "lead@far-host"]
         );
 
-        // Unknown line type errors cleanly without corrupting snapshot.
+        // A line type (or a field) this fold does not know yet is skipped, not an error.
         let prev_gen = st.snapshot().gen;
-        assert!(st.apply_line(r#"{"type":"mystery"}"#).is_err());
+        assert!(!st.apply_line(r#"{"type":"mystery","novel":{"x":1}}"#).unwrap());
         assert_eq!(st.snapshot().gen, prev_gen);
 
         // Pretty-printed multi-line JSON (as emitted by `agent export --json` without `--follow`):
