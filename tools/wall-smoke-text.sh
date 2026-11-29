@@ -20,6 +20,8 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# shellcheck source=lib/fresh-exec.sh
+source "$REPO_ROOT/tools/lib/fresh-exec.sh"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 BIN="$REPO_ROOT/target/release/glyph3d-native"
@@ -62,6 +64,7 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$D/bin/agent"
+warm_up_exec "$D/bin/agent"
 export PATH="$D/bin:${HOME}/.local/bin:${PATH}"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-text"
@@ -354,6 +357,7 @@ else
 fi
 
 echo ""
+fresh_exec_report
 echo "=== TEXT SELECTION SMOKE SUMMARY: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 echo "PNGs saved under: $SHOT_DIR"
 [[ "$FAIL_COUNT" -eq 0 ]]

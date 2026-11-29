@@ -35,6 +35,8 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# shellcheck source=lib/fresh-exec.sh
+source "$REPO_ROOT/tools/lib/fresh-exec.sh"
 
 BIN="$REPO_ROOT/target/release/glyph3d-native"
 WALLCTL="$REPO_ROOT/target/release/wallctl"
@@ -463,6 +465,9 @@ case "\$sub" in
 esac
 EOF
 chmod +x "$D/bin/agent"
+warm_up_exec "$D/bin/agent"
+# The warm-up is not the wall's: its call log starts empty.
+: >"$INVOCATIONS_LOG"
 
 export PATH="$D/bin:${HOME}/.local/bin:${PATH}"
 
@@ -1488,6 +1493,7 @@ fi
 
 ELAPSED="$(python3 -c "import time; print(f'{time.time() - $START_EPOCH:.1f}')")"
 echo ""
+fresh_exec_report
 echo "=== AGENT VIEW SMOKE SUMMARY: ${PASS_COUNT} passed, ${FAIL_COUNT} failed in ${ELAPSED}s ==="
 echo "PNGs saved under: $SHOT_DIR"
 [[ "$FAIL_COUNT" -eq 0 ]]
