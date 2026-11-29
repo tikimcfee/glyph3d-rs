@@ -210,7 +210,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   builds, installs and starts the build; `wall.mode restart` boots the
   mode the wall is in again, for an edit relax holds until a restart; the
   topbar's `edit live` / `live · finish` and `restart` buttons and `wallctl wall.mode` run it in a terminal of the
-  `wall-host` termd namespace, which then hosts the new wall, and the new
+  `wall-host` termd namespace, which then hosts the new wall (run from
+  any other shell, `tools/wall-mode.sh live` opens that terminal itself
+  and returns, 2026-11-28; `--here` runs in the shell), and the new
   wall takes the namespace over from the old one once it has booted,
   terminals and layout included), and `tools/wall-bundle.sh` (packages `target/bundle/Glyph3D Wall.app`
   on macOS with `glyph3d-native`, `wallctl`, `Info.plist`, generated `.icns`,

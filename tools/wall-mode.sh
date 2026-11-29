@@ -2,7 +2,12 @@
 # Switch the wall between live editing (relax) and compiled, from this tree.
 #
 # Usage:
-#   tools/wall-mode.sh live|compiled|finish [--ns NAME]
+#   tools/wall-mode.sh live|compiled|finish [--ns NAME] [--here]
+#
+#   From any shell this is the whole launch: unless it already runs in a
+#   terminal of the `wall-host` termd namespace, it opens one there
+#   (`wall-<ns>-<mode>`, numbered if taken), runs itself in it, prints how to
+#   read its output, and returns. `--here` runs it in this shell instead.
 #
 #   live      boot this tree under relax (tools/wall-relax.sh): edits saved in
 #             it patch into the running wall
@@ -32,17 +37,19 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-}"
 shift || true
 NS="rs-wall"
+HERE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ns) NS="${2:?--ns takes a namespace}"; shift 2 ;;
         --ns=*) NS="${1#--ns=}"; shift ;;
-        -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --here) HERE=1; shift ;;
+        -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "error: unknown argument '$1' (see --help)" >&2; exit 2 ;;
     esac
 done
 case "$MODE" in
     live|compiled|finish) ;;
-    -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: the mode is live, compiled or finish, not '${MODE}'" >&2; exit 2 ;;
 esac
 
@@ -58,6 +65,23 @@ if [[ -x "$REPO_ROOT/target/release/wallctl" ]]; then
 else
     WALLCTL="$(command -v wallctl || echo wallctl)"
 fi
+# Not in a wall-host terminal (and not told --here): open one and run there.
+if [[ "$HERE" -eq 0 && "${G3D_TERMD_SOCKET:-}" != *termd-wall-host.sock ]]; then
+    G3D="$(command -v g3d || echo "$HOME/.local/bin/g3d")"
+    taken="$("$G3D" --ns wall-host ls 2>/dev/null | awk '{print $1}')"
+    id="wall-${NS}-${MODE}"
+    n=2
+    while grep -qx -- "$id" <<<"$taken"; do
+        id="wall-${NS}-${MODE}-${n}"
+        n=$((n + 1))
+    done
+    "$G3D" --ns wall-host new "$id" --cwd "$REPO_ROOT" -- /bin/bash "$REPO_ROOT/tools/wall-mode.sh" "$MODE" --ns "$NS" --here >/dev/null \
+        || { echo "error: could not open a wall-host terminal for it" >&2; exit 1; }
+    echo "[wall-mode] $MODE for $NS is starting in wall-host terminal $id"
+    echo "[wall-mode] its output: g3d --ns wall-host capture $id"
+    exit 0
+fi
+
 LOG_HINT="g3d --ns wall-host capture ${G3D_TERMD_ID:-<this terminal>}"
 
 say() {
