@@ -179,6 +179,10 @@ pub struct BusAgentInput {
     pub attached: Option<bool>,
     pub detail: String,
     pub cwd: String,
+    /// Harness backend name (e.g. `"claude"`, `"agy"`), when known.
+    pub backend: String,
+    /// Model running inside this agent (e.g. `"claude-opus-5-5"`, `"gemini-4-neon-xhigh"`), when known.
+    pub model: String,
 }
 
 /// The fleet feed is down: the agents listed are the fleet as it was when the feed was
@@ -227,6 +231,10 @@ pub struct BusAgent {
     pub attached: Option<bool>,
     pub detail: String,
     pub cwd: String,
+    /// Harness backend name (e.g. `"claude"`, `"agy"`), when known.
+    pub backend: String,
+    /// Model running inside this agent (e.g. `"claude-opus-5-5"`, `"gemini-4-neon-xhigh"`), when known.
+    pub model: String,
 }
 
 /// Live agents on one host, sorted by urgency rank then name (`busHosts` in
@@ -258,6 +266,8 @@ pub fn bus_hosts(snap: &BusSnapshot) -> Vec<BusHost> {
             attached: a.attached,
             detail: a.detail.clone(),
             cwd: a.cwd.clone(),
+            backend: a.backend.clone(),
+            model: a.model.clone(),
         });
     }
 
@@ -577,6 +587,24 @@ pub struct AgentPart {
     /// terminal for a merged row. The panel fills the status dot for an agent
     /// on the wall and leaves it hollow for one that is not.
     pub on_wall: Option<String>,
+    /// Harness backend name (`"claude"`, `"agy"`, ...), when known.
+    pub backend: String,
+    /// Model running inside this agent (`"claude-opus-5-5"`, ...), when known.
+    pub model: String,
+}
+
+impl AgentPart {
+    /// Best concise label for what model/backend this fleet agent is running:
+    /// the explicit `model` when known, falling back to `backend`.
+    pub fn model_label(&self) -> Option<&str> {
+        if !self.model.is_empty() {
+            Some(self.model.as_str())
+        } else if !self.backend.is_empty() {
+            Some(self.backend.as_str())
+        } else {
+            None
+        }
+    }
 }
 
 /// One row of the list: a terminal, a terminal with the agent it shows merged
@@ -831,10 +859,17 @@ fn build_agent_tooltip(
     let as_of = stale.map_or_else(String::new, |st| {
         format!("as of {}: the agents feed is down", st.clock)
     });
-    let mut lines = Vec::with_capacity(6);
+    let model_line = match (!a.model.is_empty(), !a.backend.is_empty()) {
+        (true, true) => format!("model: {} ({})", a.model, a.backend),
+        (true, false) => format!("model: {}", a.model),
+        (false, true) => format!("backend: {}", a.backend),
+        (false, false) => String::new(),
+    };
+    let mut lines = Vec::with_capacity(7);
     for candidate in [
         a.target.as_str(),
         status_line.as_str(),
+        model_line.as_str(),
         a.detail.as_str(),
         a.cwd.as_str(),
         footer.as_str(),
@@ -859,6 +894,8 @@ fn build_agent_part(a: &BusAgent, on_wall: Option<&str>) -> AgentPart {
         },
         attachable: bus_attachable(a.attached),
         on_wall: on_wall.map(str::to_string),
+        backend: a.backend.clone(),
+        model: a.model.clone(),
     }
 }
 
@@ -1906,5 +1943,75 @@ mod tests {
             assert_eq!(color, group_color(id));
         }
         assert_ne!(group_color("build"), group_color("docs"));
+    }
+
+    #[test]
+    fn fleet_agent_carries_model_with_backend_fallback_into_row_and_tooltip() {
+        let model = build_sidebar(&SidebarInput {
+            terminals: vec![
+                SidebarTerminal {
+                    id: "t1".to_string(),
+                    name: "wall-ui".to_string(),
+                    attached: Some("wall-ui@mac".to_string()),
+                    ..SidebarTerminal::default()
+                },
+                SidebarTerminal {
+                    id: "t2".to_string(),
+                    name: "plain-shell".to_string(),
+                    ..SidebarTerminal::default()
+                },
+            ],
+            bus: BusSnapshot {
+                host: "mac".to_string(),
+                agents: vec![
+                    BusAgentInput {
+                        name: "wall-ui".to_string(),
+                        host: "mac".to_string(),
+                        live: true,
+                        status: "processing".to_string(),
+                        backend: "claude".to_string(),
+                        model: "claude-opus-5-5".to_string(),
+                        attached: Some(true),
+                        ..BusAgentInput::default()
+                    },
+                    BusAgentInput {
+                        name: "helper".to_string(),
+                        host: "tinybot".to_string(),
+                        live: true,
+                        status: "idle".to_string(),
+                        backend: "agy".to_string(),
+                        model: String::new(),
+                        attached: Some(true),
+                        ..BusAgentInput::default()
+                    },
+                ],
+                ..BusSnapshot::default()
+            },
+            mode: SidebarMode::Group,
+            ..SidebarInput::default()
+        });
+
+        let entries: Vec<&EntryRow> = model
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::Entry(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 3);
+
+        let wall_ui = entries[0];
+        let wall_ui_agent = wall_ui.agent.as_ref().expect("t1 is in the fleet");
+        assert_eq!(wall_ui_agent.model_label(), Some("claude-opus-5-5"));
+        assert!(wall_ui.tooltip.contains("model: claude-opus-5-5 (claude)"));
+
+        let plain = entries[1];
+        assert!(plain.agent.is_none(), "t2 is not in the fleet");
+
+        let helper = entries[2];
+        let helper_agent = helper.agent.as_ref().expect("helper is in the fleet");
+        assert_eq!(helper_agent.model_label(), Some("agy"));
+        assert!(helper.tooltip.contains("backend: agy"));
     }
 }

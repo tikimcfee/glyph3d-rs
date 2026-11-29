@@ -37,8 +37,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use agent_feed::{
-    read_transcript_window, AgentCli, AgentCliConfig, FleetAgent, FleetFollower, FleetOptions,
-    FleetSnapshot, LineFollower, SessionInfo, SessionStore, TranscriptWindow, WindowParams,
+    fleet_models, read_transcript_window, AgentCli, AgentCliConfig, FleetAgent, FleetFollower,
+    FleetOptions, FleetSnapshot, LineFollower, SessionInfo, SessionStore, TranscriptWindow,
+    WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -71,6 +72,9 @@ pub const FLEET_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Upper cap on exponential restart backoff for `agent export --follow` (`30s`).
 pub const FLEET_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Minimum interval between best-effort `agent fleet` / `agent sessions` model enrichment runs.
+const MODEL_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Options controlling how [`WallAgents`] locates `agent` and paces its background feeds.
 #[derive(Clone, Debug)]
@@ -148,6 +152,7 @@ enum WorkerCmd {
     UnfollowSession {
         session_id: String,
     },
+    RefreshModels,
 }
 
 #[derive(Debug)]
@@ -157,6 +162,10 @@ enum WorkerEvent {
         restart_follows: bool,
     },
     SessionsError(String),
+    Models {
+        by_agent: HashMap<(String, String), String>,
+        by_session: HashMap<String, String>,
+    },
     ReadResult {
         session_id: String,
         until: Option<i64>,
@@ -190,12 +199,35 @@ fn agent_side_str(side: AgentSide) -> &'static str {
     }
 }
 
-fn fleet_agent_to_gomux(a: &FleetAgent) -> GomuxAgent {
+fn fleet_agent_to_gomux(
+    a: &FleetAgent,
+    snap_host: &str,
+    model_by_agent: &HashMap<(String, String), String>,
+    model_by_session: &HashMap<String, String>,
+) -> GomuxAgent {
+    let resolved_model = a
+        .model
+        .clone()
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            let host = a.host.as_deref().filter(|h| !h.is_empty()).unwrap_or(snap_host);
+            model_by_agent
+                .get(&(host.to_string(), a.name.clone()))
+                .or_else(|| model_by_agent.get(&(String::new(), a.name.clone())))
+                .cloned()
+        })
+        .or_else(|| {
+            a.session_id
+                .as_deref()
+                .and_then(|sid| model_by_session.get(sid))
+                .cloned()
+        });
     GomuxAgent {
         name: a.name.clone(),
         host: a.host.clone(),
         parent: a.parent.clone(),
         backend: a.backend.clone(),
+        model: resolved_model,
         session: a.session.clone(),
         namespace: a.namespace.clone(),
         data_dir: a.data_dir.clone(),
@@ -218,12 +250,21 @@ fn fleet_agent_to_gomux(a: &FleetAgent) -> GomuxAgent {
     }
 }
 
-fn fleet_snapshot_to_gomux(snap: &FleetSnapshot) -> GomuxSnapshot {
+fn fleet_snapshot_to_gomux(
+    snap: &FleetSnapshot,
+    model_by_agent: &HashMap<(String, String), String>,
+    model_by_session: &HashMap<String, String>,
+) -> GomuxSnapshot {
+    let snap_host = snap.host.as_deref().unwrap_or("");
     GomuxSnapshot {
         gen: snap.gen,
         host: snap.host.clone(),
         dirs: snap.dirs.clone(),
-        agents: snap.agents.iter().map(fleet_agent_to_gomux).collect(),
+        agents: snap
+            .agents
+            .iter()
+            .map(|a| fleet_agent_to_gomux(a, snap_host, model_by_agent, model_by_session))
+            .collect(),
     }
 }
 
@@ -463,6 +504,12 @@ pub struct WallAgents {
     /// This host's sends, for the graph's message edges: running while the graph is
     /// shown and a terminal on the wall is an agent's.
     messages: Option<agent_feed::messages::MessagePoller>,
+    /// Best-effort `(host, name) -> model` cache from `agent fleet --json`.
+    model_by_agent: HashMap<(String, String), String>,
+    /// Best-effort `session_id -> model` cache from `agent sessions --json`.
+    model_by_session: HashMap<String, String>,
+    models_refreshed_at: Option<Instant>,
+    models_refresh_in_flight: bool,
     cli: AgentCli,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -520,6 +567,10 @@ impl WallAgents {
             bus_requested: false,
             last_notice: None,
             messages: None,
+            model_by_agent: HashMap::new(),
+            model_by_session: HashMap::new(),
+            models_refreshed_at: None,
+            models_refresh_in_flight: false,
             cli,
             wake: wake_messages,
         }
@@ -729,7 +780,8 @@ impl WallAgents {
                 // last follower ended on and be taken for the fleet already shown.
                 let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
                 if fleet_changed || reason != self.last_bus_reason {
-                    let gomux = fleet_snapshot_to_gomux(&snap);
+                    let gomux =
+                        fleet_snapshot_to_gomux(&snap, &self.model_by_agent, &self.model_by_session);
                     wall.set_bus_snapshot(Some(gomux), reason.clone());
                     self.last_fleet = Some(snap);
                     self.last_bus_reason = reason;
@@ -763,6 +815,27 @@ impl WallAgents {
                     sessions,
                     restart_follows,
                 } => {
+                    let mut models_updated = false;
+                    for s in &sessions {
+                        if !s.session_id.is_empty() && !s.model.is_empty() {
+                            if self.model_by_session.get(&s.session_id) != Some(&s.model) {
+                                self.model_by_session
+                                    .insert(s.session_id.clone(), s.model.clone());
+                                models_updated = true;
+                            }
+                        }
+                    }
+                    if models_updated {
+                        if let Some(snap) = &self.last_fleet {
+                            let gomux = fleet_snapshot_to_gomux(
+                                snap,
+                                &self.model_by_agent,
+                                &self.model_by_session,
+                            );
+                            wall.set_bus_snapshot(Some(gomux), self.last_bus_reason.clone());
+                            bus_changed = true;
+                        }
+                    }
                     let mapped: Vec<AgentSession> = sessions
                         .iter()
                         .filter_map(session_info_to_agent_session)
@@ -776,6 +849,37 @@ impl WallAgents {
                 }
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
+                }
+                WorkerEvent::Models {
+                    by_agent,
+                    by_session,
+                } => {
+                    self.models_refresh_in_flight = false;
+                    self.models_refreshed_at = Some(Instant::now());
+                    let mut models_updated = false;
+                    for (k, v) in by_agent {
+                        if self.model_by_agent.get(&k) != Some(&v) {
+                            self.model_by_agent.insert(k, v);
+                            models_updated = true;
+                        }
+                    }
+                    for (k, v) in by_session {
+                        if self.model_by_session.get(&k) != Some(&v) {
+                            self.model_by_session.insert(k, v);
+                            models_updated = true;
+                        }
+                    }
+                    if models_updated {
+                        if let Some(snap) = &self.last_fleet {
+                            let gomux = fleet_snapshot_to_gomux(
+                                snap,
+                                &self.model_by_agent,
+                                &self.model_by_session,
+                            );
+                            wall.set_bus_snapshot(Some(gomux), self.last_bus_reason.clone());
+                            bus_changed = true;
+                        }
+                    }
                 }
                 WorkerEvent::ReadResult {
                     session_id,
@@ -958,6 +1062,35 @@ impl WallAgents {
             || wall.palette_open()
             || self.bus_requested;
         let want_sessions_poll = any_open_view;
+
+        // Best-effort model enrichment (`agent fleet --json` + `agent sessions --json`) while
+        // the sidebar or palette is open and at least one live agent has no model yet.
+        if (wall.store().sidebar().open || wall.palette_open())
+            && !self.models_refresh_in_flight
+        {
+            if let Some(snap) = &self.last_fleet {
+                let snap_host = snap.host.as_deref().unwrap_or("");
+                let any_missing_model = snap.agents.iter().any(|a| {
+                    if !a.live {
+                        return false;
+                    }
+                    let host = a.host.as_deref().filter(|h| !h.is_empty()).unwrap_or(snap_host);
+                    a.model.as_deref().unwrap_or("").is_empty()
+                        && !self.model_by_agent.contains_key(&(host.to_string(), a.name.clone()))
+                        && !a
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|sid| self.model_by_session.contains_key(sid))
+                });
+                let due = self
+                    .models_refreshed_at
+                    .is_none_or(|at| at.elapsed() >= MODEL_REFRESH_COOLDOWN);
+                if any_missing_model && due {
+                    self.models_refresh_in_flight = true;
+                    outbound_cmds.push(WorkerCmd::RefreshModels);
+                }
+            }
+        }
 
         // 10. Who sent whom a message (`agent history`), while the graph can draw it.
         let want_messages = wall.graph_shown() && self.any_agent_terminal(wall);
@@ -1771,6 +1904,25 @@ fn handle_worker_cmd(
             if let Some(old) = prev {
                 old.stop();
             }
+        }
+        WorkerCmd::RefreshModels => {
+            let by_agent = fleet_models(cli).unwrap_or_default();
+            let mut by_session = HashMap::new();
+            let _ = session_store.refresh();
+            for s in session_store.snapshot().sessions {
+                if !s.session_id.is_empty() && !s.model.is_empty() {
+                    by_session.insert(s.session_id, s.model);
+                }
+            }
+            inbox
+                .lock()
+                .expect("agents inbox mutex poisoned")
+                .events
+                .push_back(WorkerEvent::Models {
+                    by_agent,
+                    by_session,
+                });
+            wake();
         }
     }
 }

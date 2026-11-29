@@ -113,6 +113,8 @@ pub struct GomuxAgent {
     #[serde(default)]
     pub backend: String,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub session: String,
     #[serde(default)]
     pub namespace: Option<String>,

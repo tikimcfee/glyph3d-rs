@@ -6183,6 +6183,8 @@ impl Wall {
                     attached: a.attached,
                     detail: a.detail.clone().unwrap_or_default(),
                     cwd: a.cwd.clone().unwrap_or_default(),
+                    backend: a.backend.clone(),
+                    model: a.model.clone().unwrap_or_default(),
                 })
                 .collect(),
         }

@@ -40,8 +40,8 @@ pub use events::{
     ToolEvent, ToolResult, ToolStatus, TurnInfo, TurnRef, Workgroup, ACTION_NOISE,
 };
 pub use fleet::{
-    export_once, FleetAgent, FleetFollower, FleetHostAgent, FleetHostGroup, FleetOptions,
-    FleetSnapshot, FleetState,
+    export_once, fleet_models, parse_fleet_models_json, FleetAgent, FleetFollower, FleetHostAgent,
+    FleetHostGroup, FleetOptions, FleetSnapshot, FleetState,
 };
 pub use sessions::{
     list_sessions, nest_subagents, ResolveError, SessionListSnapshot, SessionPoller, SessionStore,

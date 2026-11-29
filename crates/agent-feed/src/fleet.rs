@@ -31,6 +31,8 @@ pub struct FleetAgent {
     pub parent: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +277,8 @@ struct ExportAgent {
     #[serde(default)]
     backend: String,
     #[serde(default)]
+    model: String,
+    #[serde(default)]
     session: String,
     #[serde(default)]
     namespace: String,
@@ -409,6 +413,7 @@ fn to_fleet_agent(a: &ExportAgent, snap_host: &str) -> FleetAgent {
         host: opt_non_empty(&a.host),
         parent: a.parent.clone(),
         backend: a.backend.clone(),
+        model: opt_non_empty(&a.model),
         session: a.session.clone(),
         namespace: opt_non_empty(&ns),
         data_dir: a.store.clone(),
@@ -663,6 +668,58 @@ pub fn export_once(cli: &AgentCli, opts: &FleetOptions) -> Result<FleetSnapshot,
     let mut state = FleetState::new();
     state.apply_json_stream(&stdout)?;
     Ok(state.snapshot().clone())
+}
+
+#[derive(Deserialize)]
+struct FleetJsonDoc {
+    #[serde(default)]
+    hosts: Vec<FleetJsonHost>,
+}
+
+#[derive(Deserialize)]
+struct FleetJsonHost {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    agents: Vec<FleetJsonAgent>,
+}
+
+#[derive(Deserialize)]
+struct FleetJsonAgent {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    children: Vec<FleetJsonAgent>,
+}
+
+fn collect_fleet_models(host: &str, agents: &[FleetJsonAgent], out: &mut HashMap<(String, String), String>) {
+    for a in agents {
+        if !a.name.is_empty() && !a.model.is_empty() {
+            out.insert((host.to_string(), a.name.clone()), a.model.clone());
+        }
+        collect_fleet_models(host, &a.children, out);
+    }
+}
+
+/// Parse `agent fleet --json` output into a `(host, name) -> model` lookup table,
+/// walking nested `children` on every host.
+pub fn parse_fleet_models_json(raw: &[u8]) -> Result<HashMap<(String, String), String>, String> {
+    let doc: FleetJsonDoc =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid fleet JSON: {e}"))?;
+    let mut out = HashMap::new();
+    for h in &doc.hosts {
+        collect_fleet_models(&h.host, &h.agents, &mut out);
+    }
+    Ok(out)
+}
+
+/// Run `agent fleet --json -q` once and return `(host, name) -> model` for every agent
+/// whose host reports a model (including remote peers).
+pub fn fleet_models(cli: &AgentCli) -> Result<HashMap<(String, String), String>, String> {
+    let stdout = cli.run(&["fleet", "--json", "-q"])?;
+    parse_fleet_models_json(&stdout)
 }
 
 struct FollowerShared {
@@ -1651,5 +1708,49 @@ mod tests {
                 .map(|s| s.success())
                 .unwrap_or(false)
         });
+    }
+
+    #[test]
+    fn fleet_models_json_walks_hosts_and_children_and_export_keeps_model() {
+        let raw = br#"{
+          "hosts": [
+            {
+              "host": "workstation",
+              "agents": [
+                {
+                  "name": "rmuxai-lead",
+                  "backend": "claude",
+                  "children": [
+                    { "name": "rmuxai-lead-client", "backend": "claude", "model": "claude-opus-5-5" }
+                  ]
+                }
+              ]
+            },
+            {
+              "host": "tinybot",
+              "agents": [
+                { "name": "lgtm-board", "backend": "agy", "model": "gemini-4-neon-xhigh" },
+                { "name": "tinybot-ui", "backend": "agy" }
+              ]
+            }
+          ]
+        }"#;
+        let models = parse_fleet_models_json(raw).expect("valid fleet json");
+        assert_eq!(
+            models.get(&("workstation".to_string(), "rmuxai-lead-client".to_string())).map(String::as_str),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            models.get(&("tinybot".to_string(), "lgtm-board".to_string())).map(String::as_str),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert!(!models.contains_key(&("tinybot".to_string(), "tinybot-ui".to_string())));
+
+        let mut state = FleetState::new();
+        let line = r#"{"type":"snapshot","host":"mac","stores":[],"agents":[{"name":"coder","host":"mac","backend":"claude","model":"claude-opus-5-5","live":true,"status":"idle"}]}"#;
+        assert!(state.apply_line(line).unwrap());
+        let coder = state.snapshot().local_agent("coder").expect("coder present");
+        assert_eq!(coder.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(coder.backend, "claude");
     }
 }

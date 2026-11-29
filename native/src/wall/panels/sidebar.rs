@@ -393,19 +393,29 @@ fn hold_close_btn(
 }
 
 const ROW_H: f32 = 22.0;
+/// Height of a terminal or agent row: vertical padding plus primary line (name
+/// & status/tools) and subtitle line (fleet membership, model, group & host).
+const ENTRY_ROW_H: f32 = 40.0;
+/// Vertical center of the primary line inside an entry row.
+const ENTRY_LINE1_OFFSET: f32 = 13.0;
+/// Vertical center of the subtitle line inside an entry row.
+const ENTRY_LINE2_OFFSET: f32 = 29.0;
 /// Air above every header but the list's first row.
 const SECTION_GAP: f32 = 4.0;
 /// Where an entry's name starts: past the group chip and the status marker.
 const NAME_X: f32 = 31.0;
 /// The name keeps this much (or all of it, when shorter) before a status
-/// word, group pill or host tag is allowed beside it.
+/// word or `hidden` tag is allowed beside it.
 const NAME_MIN_W: f32 = 80.0;
 
 const FG_TEXT: egui::Color32 = egui::Color32::from_rgb(0xd4, 0xd9, 0xe2);
 const FG_HEAD: egui::Color32 = egui::Color32::from_rgb(0xae, 0xb7, 0xc6);
 const FG_FOCUS: egui::Color32 = egui::Color32::from_rgb(0x8e, 0xf0, 0xb8);
+const FG_FLEET: egui::Color32 = egui::Color32::from_rgb(0x6e, 0xc6, 0xff);
+const FG_MODEL: egui::Color32 = egui::Color32::from_rgb(0x9a, 0xa5, 0xb8);
 const FG_DIM: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x73, 0x83);
 const FG_FAINT: egui::Color32 = egui::Color32::from_rgb(0x5d, 0x65, 0x74);
+const BG_ROW_DIV: egui::Color32 = egui::Color32::from_rgb(0x14, 0x18, 0x22);
 /// The panel's fill: opaque `#0c0e14` (`Sidebar.jsx` drew it at 96 %, which
 /// on the wall's linear-blended target let a terminal behind a floating
 /// sidebar ghost through its rows).
@@ -424,13 +434,30 @@ fn pointer_in(ui: &egui::Ui, rect: egui::Rect) -> bool {
         .is_some_and(|p| rect.contains(p))
 }
 
-/// A group's chip: a short bar in its colour, on its header and on every
-/// member row.
+/// A group's chip: a short bar in its colour, on its header.
 fn paint_group_chip(painter: &egui::Painter, x: f32, center_y: f32, color: egui::Color32) {
     painter.rect_filled(
         egui::Rect::from_min_max(
             egui::pos2(x, center_y - 6.0),
             egui::pos2(x + 3.0, center_y + 6.0),
+        ),
+        egui::CornerRadius::same(1),
+        color,
+    );
+}
+
+/// Taller vertical group accent bar spanning both lines of a member's entry row.
+fn paint_entry_group_chip(
+    painter: &egui::Painter,
+    x: f32,
+    row_top: f32,
+    row_bottom: f32,
+    color: egui::Color32,
+) {
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(x, row_top + 6.0),
+            egui::pos2(x + 3.0, row_bottom - 6.0),
         ),
         egui::CornerRadius::same(1),
         color,
@@ -761,9 +788,11 @@ fn draw_entry_row(
     state: &mut SidebarState,
     out: &mut Vec<String>,
 ) {
-    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(panel_w, ROW_H), egui::Sense::hover());
+    let (row_rect, _) =
+        ui.allocate_exact_size(egui::vec2(panel_w, ENTRY_ROW_H), egui::Sense::hover());
     let pointer_in_row = pointer_in(ui, row_rect);
-    let center_y = row_rect.center().y;
+    let line1_y = row_rect.top() + ENTRY_LINE1_OFFSET;
+    let line2_y = row_rect.top() + ENTRY_LINE2_OFFSET;
 
     let tools_hit_w = match &e.terminal {
         Some(t) if t.leave_group_cmd.is_some() => 4.0 * 19.0 + 8.0,
@@ -780,11 +809,19 @@ fn draw_entry_row(
             ui.painter()
                 .rect_filled(row_rect, egui::CornerRadius::ZERO, BG_HOVER);
         }
+        // Subtle bottom separator between padded entry rows.
+        ui.painter().line_segment(
+            [
+                egui::pos2(row_rect.left() + 8.0, row_rect.bottom() - 0.5),
+                egui::pos2(row_rect.right() - 8.0, row_rect.bottom() - 0.5),
+            ],
+            egui::Stroke::new(1.0, BG_ROW_DIV),
+        );
 
         // A hidden terminal's row is dimmed whole.
         let fade = if e.hidden { 0.5 } else { 1.0 };
-        // While the fleet feed is down, an agent's mark and status are as they last
-        // were: dimmed further, so a frozen list never reads as live.
+        // While the fleet feed is down, an agent's mark, fleet badge and status are
+        // as they last were: dimmed further, so a frozen list never reads as live.
         let stale_agent = agents_stale && e.agent.is_some();
         let agent_fade = if stale_agent { fade * STALE_FADE } else { fade };
         if stale_agent {
@@ -792,16 +829,17 @@ fn draw_entry_row(
         }
         if let Some(chip) = &e.chip {
             let color = parse_hex_color(chip.color).unwrap_or(FG_FAINT);
-            paint_group_chip(
+            paint_entry_group_chip(
                 ui.painter(),
                 row_rect.left() + 10.0,
-                center_y,
+                row_rect.top(),
+                row_rect.bottom(),
                 color.gamma_multiply(fade),
             );
         }
         paint_row_marker(
             ui.painter(),
-            egui::pos2(row_rect.left() + 22.0, center_y),
+            egui::pos2(row_rect.left() + 22.0, line1_y),
             e,
             agent_fade,
         );
@@ -821,10 +859,8 @@ fn draw_entry_row(
                 .layout_no_wrap(sanitize_egui_text(&e.name), egui::FontId::monospace(12.5), name_fg);
         let name_need = name_full.size().x.min(NAME_MIN_W);
 
-        // What sits right of the name, by what it is worth when the row is
-        // too narrow for all of it: `hidden`, the agent's status, then the
-        // group's name (host mode) or the host's (group mode). The row's
-        // tools take the place of the last two while the pointer is on it.
+        // Primary line (top): name on the left; `hidden` and agent status on the
+        // right (yielding to hover tools while the pointer is on the row).
         let right_edge = row_rect.right() - if tools_shown { tools_hit_w } else { 8.0 };
         let mut room = right_edge - name_x;
         let mut take = |galley: &std::sync::Arc<egui::Galley>, pad: f32| -> bool {
@@ -856,33 +892,11 @@ fn draw_entry_row(
             _ => None,
         };
 
-        // (galley, colour, drawn as a pill)
-        let side_galley = if tools_shown {
-            None
-        } else if let Some(chip) = e.chip.as_ref().filter(|c| c.show_name) {
-            let color = parse_hex_color(chip.color)
-                .unwrap_or(FG_FAINT)
-                .gamma_multiply(fade);
-            let galley = layout_elided(ui.painter(), &chip.name, small.clone(), color, 72.0);
-            take(&galley, 8.0).then_some((galley, color, true))
-        } else if let Some(host) = &e.host_tag {
-            let galley = layout_elided(
-                ui.painter(),
-                &format!("@{host}"),
-                small.clone(),
-                FG_FAINT,
-                84.0,
-            );
-            take(&galley, 0.0).then_some((galley, FG_FAINT, false))
-        } else {
-            None
-        };
-
         let mut x = right_edge;
         if let Some((galley, color)) = status_galley {
             x -= galley.size().x;
             ui.painter().galley(
-                egui::pos2(x, center_y - galley.size().y * 0.5),
+                egui::pos2(x, line1_y - galley.size().y * 0.5),
                 galley,
                 color,
             );
@@ -891,29 +905,9 @@ fn draw_entry_row(
         if let Some(galley) = hidden_galley {
             x -= galley.size().x;
             ui.painter().galley(
-                egui::pos2(x, center_y - galley.size().y * 0.5),
+                egui::pos2(x, line1_y - galley.size().y * 0.5),
                 galley,
                 FG_FAINT,
-            );
-            x -= 6.0;
-        }
-        if let Some((galley, color, pill)) = side_galley {
-            let pad = if pill { 4.0 } else { 0.0 };
-            x -= galley.size().x + pad;
-            if pill {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x - pad, center_y - 7.5),
-                        egui::pos2(x + galley.size().x + pad, center_y + 7.5),
-                    ),
-                    egui::CornerRadius::same(4),
-                    color.gamma_multiply(0.16),
-                );
-            }
-            ui.painter().galley(
-                egui::pos2(x, center_y - galley.size().y * 0.5),
-                galley,
-                color,
             );
         }
 
@@ -925,17 +919,154 @@ fn draw_entry_row(
             room.max(20.0),
         );
         ui.painter().galley(
-            egui::pos2(name_x, center_y - name_galley.size().y * 0.5),
+            egui::pos2(name_x, line1_y - name_galley.size().y * 0.5),
             name_galley,
             name_fg,
         );
+
+        // Subtitle line (bottom): fleet badge + model (or `not in fleet`) on the
+        // left; group pill and remote `@host` tag on the right (always visible).
+        let sub_font = egui::FontId::monospace(10.0);
+        let mut sub_right = row_rect.right() - 8.0;
+        let sub_min_left = 76.0_f32;
+
+        // 1) Group info pill on the subtitle row (in both group and host modes).
+        if let Some(chip) = &e.chip {
+            let color = parse_hex_color(chip.color)
+                .unwrap_or(FG_FAINT)
+                .gamma_multiply(fade);
+            let pad = 4.0_f32;
+            let avail_for_group = (sub_right - name_x - sub_min_left - 2.0 * pad - 6.0).min(80.0);
+            if avail_for_group >= 24.0 {
+                let galley = layout_elided(
+                    ui.painter(),
+                    &chip.name,
+                    sub_font.clone(),
+                    color,
+                    avail_for_group,
+                );
+                let pill_w = galley.size().x + 2.0 * pad;
+                let pill_left = sub_right - pill_w;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(pill_left, line2_y - 6.5),
+                        egui::pos2(sub_right, line2_y + 6.5),
+                    ),
+                    egui::CornerRadius::same(3),
+                    color.gamma_multiply(0.16),
+                );
+                ui.painter().galley(
+                    egui::pos2(pill_left + pad, line2_y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+                sub_right = pill_left - 6.0;
+            }
+        }
+
+        // 2) Remote host tag (`@host`) beside the group pill in group mode.
+        if let Some(host) = &e.host_tag {
+            let avail_for_host = (sub_right - name_x - sub_min_left - 6.0).min(78.0);
+            if avail_for_host >= 24.0 {
+                let host_color = FG_FAINT.gamma_multiply(fade);
+                let galley = layout_elided(
+                    ui.painter(),
+                    &format!("@{host}"),
+                    sub_font.clone(),
+                    host_color,
+                    avail_for_host,
+                );
+                let host_x = sub_right - galley.size().x;
+                ui.painter().galley(
+                    egui::pos2(host_x, line2_y - galley.size().y * 0.5),
+                    galley,
+                    host_color,
+                );
+                sub_right = host_x - 6.0;
+            }
+        }
+
+        // 3) Fleet membership + model on the left of the subtitle row.
+        let mut sub_x = name_x;
+        let sub_avail = (sub_right - sub_x).max(0.0);
+        if sub_avail >= 24.0 {
+            match &e.agent {
+                Some(a) => {
+                    let badge_color = FG_FLEET.gamma_multiply(agent_fade);
+                    let badge_galley = ui.painter().layout_no_wrap(
+                        "fleet".to_string(),
+                        sub_font.clone(),
+                        badge_color,
+                    );
+                    let pad = 3.5_f32;
+                    let badge_w = badge_galley.size().x + 2.0 * pad;
+                    if badge_w <= sub_avail {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(sub_x, line2_y - 6.5),
+                                egui::pos2(sub_x + badge_w, line2_y + 6.5),
+                            ),
+                            egui::CornerRadius::same(3),
+                            badge_color.gamma_multiply(0.14),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(sub_x + pad, line2_y - badge_galley.size().y * 0.5),
+                            badge_galley,
+                            badge_color,
+                        );
+                        sub_x += badge_w + 5.0;
+                    }
+                    let model_avail = (sub_right - sub_x).max(0.0);
+                    if model_avail >= 16.0 {
+                        if let Some(model_label) = a.model_label() {
+                            let model_color = if !a.model.is_empty() {
+                                FG_MODEL.gamma_multiply(agent_fade)
+                            } else {
+                                FG_DIM.gamma_multiply(agent_fade)
+                            };
+                            let model_galley = layout_elided(
+                                ui.painter(),
+                                model_label,
+                                sub_font.clone(),
+                                model_color,
+                                model_avail,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(sub_x, line2_y - model_galley.size().y * 0.5),
+                                model_galley,
+                                model_color,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let plain_color = FG_FAINT.gamma_multiply(fade);
+                    let plain_galley = layout_elided(
+                        ui.painter(),
+                        "not in fleet",
+                        sub_font,
+                        plain_color,
+                        sub_avail,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(sub_x, line2_y - plain_galley.size().y * 0.5),
+                        plain_galley,
+                        plain_color,
+                    );
+                }
+            }
+        }
     }
 
     let mut tool_interacted = false;
     if let Some(t) = &e.terminal {
+        let tools_rect = egui::Rect::from_min_max(
+            egui::pos2(row_rect.left(), row_rect.top() + 4.0),
+            egui::pos2(row_rect.right(), row_rect.top() + 22.0),
+        );
         let mut row_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(row_rect)
+                .max_rect(tools_rect)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         row_ui.spacing_mut().item_spacing = egui::vec2(1.0, 0.0);
@@ -1902,12 +2033,13 @@ mod tests {
                 "a:gate@linux=waiting",
             ]
         );
-        // The header is 30 + a 1 px divider + 4 px of air, and a row is 22:
-        // g1 is 35..57 and t1 57..79. The next header sits 4 px lower.
+        // The header is 30 + a 1 px divider + 4 px of air; a group/section header
+        // is 22 and an entry row is 40: g1 is 35..57 and t1 57..97. The next
+        // header sits 4 px lower (101..123), so t2 is 123..163.
         let t1 = state.term_row_rects["t1"];
-        assert_eq!((t1.top(), t1.bottom()), (57.0, 79.0));
+        assert_eq!((t1.top(), t1.bottom()), (57.0, 97.0));
         let t2 = state.term_row_rects["t2"];
-        assert_eq!((t2.top(), t2.bottom()), (105.0, 127.0));
+        assert_eq!((t2.top(), t2.bottom()), (123.0, 163.0));
         assert!(!state.term_row_rects.contains_key("lead@mac"));
         assert_eq!(state.agent_row_rects.len(), 2);
 
@@ -1936,12 +2068,12 @@ mod tests {
         assert!(!state.term_row_rects.contains_key("t1"));
         assert_eq!(state.rows_drawn[..3], ["g:g1[mac=1]", "s:none[mac=3,linux=1]", "t:t2"]);
         let t2 = state.term_row_rects["t2"];
-        assert_eq!((t2.top(), t2.bottom()), (83.0, 105.0));
+        assert_eq!((t2.top(), t2.bottom()), (83.0, 123.0));
 
-        // 4) The hidden terminal's show button, second tool from the right
-        //    (close is 224..242, show 205..223) -> `wall.show t2`.
+        // 4) The hidden terminal's show button, second tool from the right on the
+        //    primary line (close is 224..242, show 205..223) -> `wall.show t2`.
         out.clear();
-        let t2_y = t2.center().y;
+        let t2_y = t2.top() + ENTRY_LINE1_OFFSET;
         click_at(&ctx, vp_size, egui::pos2(213.0, t2_y), 0.5, &mut state, &input, &mut out);
         assert_eq!(out, vec!["wall.show t2"]);
 
