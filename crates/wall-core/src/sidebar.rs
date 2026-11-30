@@ -674,6 +674,7 @@ pub fn menu_agents(model: &SidebarModel) -> Vec<crate::menu::MenuAgent> {
             name: a.name.clone(),
             attachable: a.attachable,
             on_wall: a.on_wall.clone(),
+            status: a.status.word().to_owned(),
         })
         .collect()
 }

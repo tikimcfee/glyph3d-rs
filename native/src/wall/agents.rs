@@ -153,7 +153,16 @@ enum WorkerCmd {
         session_id: String,
     },
     RefreshModels,
+    /// `agent <action> <target>` for the menu's management rows
+    /// (`wall.agent.manage`), run on a thread of its own: a revive takes seconds.
+    Manage {
+        action: String,
+        target: String,
+    },
 }
+
+/// What `wall.agent.manage` runs: the `agent` subcommands the menu offers.
+const MANAGE_ACTIONS: [&str; 5] = ["approve", "deny", "revive", "resume", "cleanup"];
 
 #[derive(Debug)]
 enum WorkerEvent {
@@ -174,6 +183,12 @@ enum WorkerEvent {
     FollowError {
         session_id: String,
         error: String,
+    },
+    /// A `WorkerCmd::Manage` finished: `agent`'s own words, or its error.
+    Managed {
+        action: String,
+        target: String,
+        result: Result<String, String>,
     },
 }
 
@@ -841,6 +856,18 @@ impl WallAgents {
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
                 }
+                WorkerEvent::Managed { action, target, result } => {
+                    let said = match result {
+                        Ok(out) => {
+                            let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
+                            format!("agent {action} {target}: {}", first.trim())
+                        }
+                        Err(err) => format!("agent {action} {target} failed: {}", err.trim()),
+                    };
+                    log::info!("{said}");
+                    wall.notify(&said);
+                    wall_mutated = true;
+                }
                 WorkerEvent::Models {
                     by_agent,
                     by_session,
@@ -1115,6 +1142,9 @@ impl WallAgents {
     /// `show`, `jump`, `earlier`) against [`AgentViews`] and forwarding all other verbs to `wall`,
     /// then pumping any resulting state/effect transitions immediately.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
+        if let Some(reply) = self.try_run_manage_verb(line) {
+            return reply;
+        }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
             let _ = self.pump(wall);
             return reply;
@@ -1133,6 +1163,9 @@ impl WallAgents {
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
+        if let Some(reply) = self.try_run_manage_verb(line) {
+            return reply;
+        }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
             let _ = self.pump(wall);
             return reply;
@@ -1474,6 +1507,43 @@ impl WallAgents {
         {
             self.bus_requested = true;
         }
+    }
+
+    /// `wall.agent.manage <approve|deny|revive|resume|cleanup> <name[@host]>`:
+    /// the menu's agent management rows. It hands `agent <action> <target>`
+    /// to the worker and answers at once; what `agent` said comes back as a
+    /// notice when it is done, and the fleet feed shows the change.
+    fn try_run_manage_verb(&mut self, line: &str) -> Option<CommandReply> {
+        let words = split_verb_words(line);
+        let args: &[String] = match words.first().map(String::as_str) {
+            Some("wall.agent.manage") => &words[1..],
+            Some("wall")
+                if words.get(1).map(String::as_str) == Some("agent")
+                    && words.get(2).map(String::as_str) == Some("manage") =>
+            {
+                &words[3..]
+            }
+            _ => return None,
+        };
+        let usage = || {
+            format!("usage: wall.agent.manage <{}> <name[@host]>", MANAGE_ACTIONS.join("|"))
+        };
+        let (Some(action), Some(target)) = (args.first(), args.get(1)) else {
+            return Some(CommandReply::err(usage()));
+        };
+        if !MANAGE_ACTIONS.contains(&action.as_str()) || target.is_empty() || target.starts_with('-') {
+            return Some(CommandReply::err(usage()));
+        }
+        {
+            let (lock, cvar) = &*self.control;
+            let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+            ctrl.commands.push_back(WorkerCmd::Manage {
+                action: action.clone(),
+                target: target.clone(),
+            });
+            cvar.notify_one();
+        }
+        Some(CommandReply::ok(format!("agent {action} {target}: asked"), None))
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
@@ -1887,6 +1957,27 @@ fn handle_worker_cmd(
                 old.stop();
             }
         }
+        WorkerCmd::Manage { action, target } => {
+            let cli = cli.clone();
+            let inbox = Arc::clone(inbox);
+            let wake = Arc::clone(wake);
+            let spawned = std::thread::Builder::new()
+                .name("wall-agent-manage".to_string())
+                .spawn(move || {
+                    let result = cli
+                        .run(&[action.as_str(), target.as_str()])
+                        .map(|out| String::from_utf8_lossy(&out).into_owned());
+                    inbox
+                        .lock()
+                        .expect("agents inbox mutex poisoned")
+                        .events
+                        .push_back(WorkerEvent::Managed { action, target, result });
+                    wake();
+                });
+            if let Err(err) = spawned {
+                log::warn!("wall.agent.manage: no thread to run agent on: {err}");
+            }
+        }
         WorkerCmd::RefreshModels => {
             let by_agent = fleet_models(cli).unwrap_or_default();
             let mut by_session = HashMap::new();
@@ -2168,6 +2259,61 @@ mod tests {
             assert!(got.len() == 5 && h < 24 && m < 60, "{got}");
             assert_eq!((m + 60 - (secs / 60) % 60) % 15, 0, "{got} at {secs}");
         }
+    }
+
+    /// The menu's management rows run `agent <action> <target>` off the window
+    /// thread and say what `agent` answered as a notice; a verb `agent` would
+    /// not take is refused before anything runs.
+    #[test]
+    fn managing_an_agent_runs_agent_and_says_what_it_answered() {
+        let scratch = Scratch::new("manage");
+        let calls_file = scratch.0.join("calls.log");
+        let stub = scratch.0.join("agent");
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$1\" in cleanup) echo \"removed $2\" ;; revive) echo \"no handoff\" >&2; exit 1 ;; esac\n\
+                 exit 0\n",
+                calls_file.display()
+            ),
+        );
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(
+            WallAgentsOptions {
+                cli: AgentCli::new(&stub),
+                ..WallAgentsOptions::default()
+            },
+            Arc::new(|| {}),
+        );
+
+        for bad in ["wall.agent.manage", "wall.agent.manage shutdown lead", "wall.agent.manage cleanup --all"] {
+            assert!(agents.run_verb(&mut wall, bad).is_err(), "{bad}");
+        }
+        let asked = agents.run_verb(&mut wall, "wall.agent.manage cleanup lead@laptop-2");
+        assert!(!asked.is_err(), "{asked:?}");
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall);
+                wall.notice() == Some("agent cleanup lead@laptop-2: removed lead@laptop-2")
+            }),
+            "notice: {:?}",
+            wall.notice()
+        );
+        let _ = agents.run_verb(&mut wall, "wall agent manage revive old-helper");
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall);
+                wall.notice().is_some_and(|n| {
+                    n.starts_with("agent revive old-helper failed:") && n.contains("no handoff")
+                })
+            }),
+            "notice: {:?}",
+            wall.notice()
+        );
+        let calls = fs::read_to_string(&calls_file).unwrap_or_default();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), ["cleanup lead@laptop-2", "revive old-helper"]);
+        agents.shutdown();
     }
 
     #[test]

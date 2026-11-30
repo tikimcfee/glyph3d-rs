@@ -336,6 +336,9 @@ pub struct MenuAgent {
     pub attachable: bool,
     /// The terminal on the wall that shows it, if one does.
     pub on_wall: Option<String>,
+    /// Its status word (`idle`, `processing`, `waiting`, `ended`, ...): what
+    /// its management rows offer ([`agent_manage_items`]).
+    pub status: String,
 }
 
 /// Wall snapshot state read by [`menu_items`].
@@ -495,6 +498,10 @@ fn row_items(
     if let Some(grp) = group_of(term, state) {
         items.push(leave_item(id, grp));
     }
+    if let Some(agent) = agent_on(id, state) {
+        items.push(sep("s-agent"));
+        items.extend(agent_manage_items(agent));
+    }
     items.push(sep("s3"));
     items.push(close_item(id));
     items
@@ -508,6 +515,63 @@ fn agent_items(target: &str, state: &MenuState) -> Vec<MenuItem> {
     let Some(agent) = state.agents.iter().find(|a| a.target == target) else {
         return Vec::new();
     };
+    let mut items = agent_view_items(target, agent);
+    if !items.is_empty() {
+        items.push(sep("s-agent"));
+    }
+    items.extend(agent_manage_items(agent));
+    items
+}
+
+/// The agent shown by terminal `id`, if the list knows one.
+fn agent_on<'a>(id: &str, state: &'a MenuState) -> Option<&'a MenuAgent> {
+    state.agents.iter().find(|a| a.on_wall.as_deref() == Some(id))
+}
+
+/// What managing an agent offers, by its status, each run through `agent`
+/// (`wall.agent.manage <action> <target>`): a prompt it waits on answered
+/// yes or no, an ended one revived (on its conversation, re-briefed) or
+/// resumed, and any one cleaned up (stopped, its record deleted), held
+/// like a close.
+pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
+    let manage = |what: &str| verb(["wall.agent.manage", what, &agent.target]);
+    let chip = |what: &str, label: &str| ChoiceOption {
+        id: what.to_owned(),
+        label: label.to_owned(),
+        verb: Some(manage(what)),
+        on: false,
+        custom: false,
+    };
+    let mut items = Vec::new();
+    let options = match agent.status.as_str() {
+        "waiting" => vec![chip("approve", "approve"), chip("deny", "deny")],
+        "ended" => vec![chip("revive", "revive"), chip("resume", "resume")],
+        _ => Vec::new(),
+    };
+    if !options.is_empty() {
+        items.push(MenuItem::Choice {
+            id: "agent-manage".to_owned(),
+            label: "agent".to_owned(),
+            detail: Some(agent.status.clone()),
+            options,
+            edit: None,
+        });
+    }
+    items.push(MenuItem::Hold {
+        id: "agent-cleanup".to_owned(),
+        label: format!("clean up {}", curly_quote(&agent.name)),
+        verb: manage("cleanup"),
+        detail: Some(if agent.status == "ended" {
+            "hold · deletes its record".to_owned()
+        } else {
+            "hold · stops it, deletes its record".to_owned()
+        }),
+    });
+    items
+}
+
+/// An agent's row's view rows: its terminal, or attaching one.
+fn agent_view_items(target: &str, agent: &MenuAgent) -> Vec<MenuItem> {
     match &agent.on_wall {
         Some(id) => vec![
             action("frame", "frame its terminal", verb(["wall.reveal", id]), None),
@@ -789,6 +853,10 @@ fn terminal_items(
         }),
     });
 
+    if let Some(agent) = agent_on(id, state) {
+        items.push(sep("s-agent"));
+        items.extend(agent_manage_items(agent));
+    }
     append_tail(&mut items, id, config);
     items
 }
@@ -1261,18 +1329,21 @@ mod tests {
                     name: "probe".to_owned(),
                     attachable: true,
                     on_wall: None,
+                    status: "idle".to_owned(),
                 },
                 MenuAgent {
                     target: "lead@laptop-2".to_owned(),
                     name: "lead".to_owned(),
                     attachable: true,
                     on_wall: Some("t4".to_owned()),
+                    status: "waiting".to_owned(),
                 },
                 MenuAgent {
                     target: "reviewer@laptop-2".to_owned(),
                     name: "reviewer".to_owned(),
                     attachable: false,
                     on_wall: None,
+                    status: "ended".to_owned(),
                 },
             ],
         }
@@ -1338,7 +1409,10 @@ mod tests {
         assert!(window("t4", TerminalPart::Title).is_empty());
         let hidden = row("t4");
         let ids: Vec<&str> = hidden.iter().map(MenuItem::id).collect();
-        assert_eq!(ids, ["show", "rename", "leave", "s3", "close"]);
+        assert_eq!(
+            ids,
+            ["show", "rename", "leave", "s-agent", "agent-manage", "agent-cleanup", "s3", "close"]
+        );
         assert_eq!(verb_of(&hidden, "show"), ["wall.show", "t4"]);
         assert_eq!(verb_of(&hidden, "rename"), ["wall.rename", "t4"]);
         assert_eq!(verb_of(&hidden, "leave"), ["wall.group.remove", "t4"]);
@@ -1365,7 +1439,10 @@ mod tests {
         .iter()
         .map(|it| it.id().to_owned())
         .collect();
-        assert_eq!(ids, ["show", "rename", "s3", "close"]);
+        assert_eq!(
+            ids,
+            ["show", "rename", "s-agent", "agent-manage", "agent-cleanup", "s3", "close"]
+        );
 
         // A terminal that is not there has no rows.
         assert!(row("nope").is_empty());
@@ -1388,7 +1465,7 @@ mod tests {
         // One a terminal can attach to: attach it, alone or with its Agent View.
         let probe = agent("probe@laptop-2");
         let ids: Vec<&str> = probe.iter().map(MenuItem::id).collect();
-        assert_eq!(ids, ["attach", "attach-view"]);
+        assert_eq!(ids, ["attach", "attach-view", "s-agent", "agent-cleanup"]);
         assert_eq!(verb_of(&probe, "attach"), ["wall.attach", "probe@laptop-2"]);
         assert_eq!(
             verb_of(&probe, "attach-view"),
@@ -1399,13 +1476,80 @@ mod tests {
         // terminal, and its Agent View.
         let lead = agent("lead@laptop-2");
         let ids: Vec<&str> = lead.iter().map(MenuItem::id).collect();
-        assert_eq!(ids, ["frame", "agent-view"]);
+        assert_eq!(ids, ["frame", "agent-view", "s-agent", "agent-manage", "agent-cleanup"]);
         assert_eq!(verb_of(&lead, "frame"), ["wall.reveal", "t4"]);
         assert_eq!(verb_of(&lead, "agent-view"), ["wall.agent", "t4", "toggle"]);
 
-        // One with no session to attach to, and one that is not listed: no rows.
-        assert!(agent("reviewer@laptop-2").is_empty());
+        // One with no session to attach to (ended): managing it alone.
+        let reviewer = agent("reviewer@laptop-2");
+        let ids: Vec<&str> = reviewer.iter().map(MenuItem::id).collect();
+        assert_eq!(ids, ["agent-manage", "agent-cleanup"]);
+        // One that is not listed: no rows.
         assert!(agent("nobody@nowhere").is_empty());
+    }
+
+    /// Managing an agent offers what its status allows, each through
+    /// `wall.agent.manage`: a waiting one's prompt answered, an ended one
+    /// revived or resumed, and any one cleaned up, held like a close; a
+    /// terminal showing an agent offers the same in its own menu.
+    #[test]
+    fn an_agent_is_managed_by_what_its_status_allows() {
+        let state = snap_fixture();
+        let chips = |items: &[MenuItem]| -> Vec<Vec<String>> {
+            match items.iter().find(|it| it.id() == "agent-manage") {
+                Some(MenuItem::Choice { options, .. }) => {
+                    options.iter().map(|o| o.verb.clone().expect("a chip runs a verb")).collect()
+                }
+                None => Vec::new(),
+                other => panic!("not a choice row: {other:?}"),
+            }
+        };
+        let of = |target: &str| {
+            agent_manage_items(state.agents.iter().find(|a| a.target == target).expect("listed"))
+        };
+        let lead = of("lead@laptop-2");
+        assert_eq!(
+            chips(&lead),
+            [
+                strs(["wall.agent.manage", "approve", "lead@laptop-2"]),
+                strs(["wall.agent.manage", "deny", "lead@laptop-2"]),
+            ]
+        );
+        let reviewer = of("reviewer@laptop-2");
+        assert_eq!(
+            chips(&reviewer),
+            [
+                strs(["wall.agent.manage", "revive", "reviewer@laptop-2"]),
+                strs(["wall.agent.manage", "resume", "reviewer@laptop-2"]),
+            ]
+        );
+        assert!(chips(&of("probe@laptop-2")).is_empty(), "an idle agent has nothing to answer or bring back");
+        for items in [&lead, &reviewer] {
+            assert!(matches!(
+                items.last(),
+                Some(MenuItem::Hold { verb, .. }) if verb[..2] == ["wall.agent.manage", "cleanup"]
+            ));
+        }
+
+        // A terminal on the canvas that shows an agent offers it in its own menu.
+        let mut shown = snap_fixture();
+        shown.agents[1].on_wall = Some("t1".to_owned());
+        let t1 = menu_items(
+            &MenuTarget::Terminal { id: "t1".to_owned(), part: TerminalPart::Body },
+            &shown,
+            &shown.config,
+            Platform::Mac,
+        );
+        assert_eq!(verb_of(&t1, "agent-cleanup"), ["wall.agent.manage", "cleanup", "lead@laptop-2"]);
+        assert_eq!(chips(&t1).len(), 2);
+        // One that shows no agent offers none.
+        let t2 = menu_items(
+            &MenuTarget::Terminal { id: "t2".to_owned(), part: TerminalPart::Body },
+            &state,
+            &state.config,
+            Platform::Mac,
+        );
+        assert!(t2.iter().all(|it| !matches!(it.id(), "agent-manage" | "agent-cleanup" | "s-agent")));
     }
 
     fn non_sep_ids(items: &[MenuItem]) -> Vec<&str> {

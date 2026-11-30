@@ -628,9 +628,13 @@ impl Panels {
         // 6. Right-click / menu-key context menu (`WallFrame::menu`, topmost).
         if let (Some(open_menu), Some(snap)) = (&described.menu, &snapshot) {
             let mut menu_state = build_menu_state(wall, snap, described);
-            // The menu of an agent's row reads what the sidebar's list says
-            // of the agent, so the two agree on what can be attached.
-            if matches!(open_menu.target, wall_core::menu::MenuTarget::Agent { .. }) {
+            // The menu of an agent's row, and of a terminal (which manages the
+            // agent it shows), reads what the sidebar's list says of the
+            // agents, so the two agree on what can be attached or managed.
+            if matches!(
+                open_menu.target,
+                wall_core::menu::MenuTarget::Agent { .. } | wall_core::menu::MenuTarget::Terminal { .. }
+            ) {
                 let sb = &described.panels.sidebar;
                 let listed = build_sidebar(&build_core_sidebar_input(
                     wall,
@@ -2246,7 +2250,8 @@ mod tests {
             .map(String::as_str)
             .collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["attach", "attach-view"]);
+        // ...and manages it: cleaned up, held (an idle one has nothing to answer or revive).
+        assert_eq!(ids, ["agent-cleanup", "attach", "attach-view"]);
         // `app.where` names the menu's target as a row or an agent.
         let described = wall.frame();
         let report = crate::wall::script::format_where(
