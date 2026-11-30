@@ -878,7 +878,10 @@ fn session_worker_loop(
     let mut last_error: Option<(String, String)> = None;
     let mut meta_dirty = false;
     let mut grow_repaint_due: Option<Instant> = None;
-    let mut had_text_at_resize = false;
+    // The text the screen held when a resize was asked for (its weight, `vt_text_weight`),
+    // and whether the program has written since: the redraw hold compares against it.
+    let mut text_at_resize: usize = 0;
+    let mut output_since_resize_ask = false;
 
     loop {
         if let Some(next_theme) = inbox.take_theme() {
@@ -893,8 +896,9 @@ fn session_worker_loop(
         let alive = inbox.drain_batch(&mut batch, policy.feed_quantum_bytes);
         if shared.resize_asked.swap(false, Ordering::AcqRel) {
             coalescer.note_resize(Instant::now());
-            // Whether there is text to keep up: a screen that was blank before is not held.
-            had_text_at_resize = !vt_is_blank(&vt_mutex.lock().expect("vt mutex poisoned"));
+            // The text to keep up: a screen that was blank before is not held.
+            text_at_resize = vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
+            output_since_resize_ask = false;
         }
 
         if !batch.is_empty() {
@@ -908,6 +912,7 @@ fn session_worker_loop(
                             vt.feed(slice);
                         }
                         coalescer.note_output(Instant::now());
+                        output_since_resize_ask = true;
                     }
                     Event::Repaint { cols, rows, view, bytes, .. } => {
                         parsed_this_batch += bytes.len() as u64;
@@ -951,6 +956,12 @@ fn session_worker_loop(
                         view_offset_zeroed = true;
                         meta_dirty = true;
                         coalescer.note_resize(Instant::now());
+                        // Measure against the resized screen (a narrower one truncates its
+                        // lines), unless the program has already started its redraw.
+                        if !output_since_resize_ask {
+                            text_at_resize =
+                                vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
+                        }
                         // A primary-screen terminal that grows `cols` or `rows` pulls history
                         // rows out of the daemon's scrollback, and a raw subscriber needs a
                         // `REPAINT` to see them. A protocol 1.6 daemon (PROTOCOL.md `resize`,
@@ -1063,14 +1074,17 @@ fn session_worker_loop(
 
         let now = Instant::now();
         let decision = coalescer.poll(now, sync_active && !closed && exit_info.is_none());
-        // A program that redraws on SIGWINCH by clearing first: hold its blank screen, while the
-        // resize hold lasts, until it paints again (the last whole screen stays up meanwhile).
+        // A program that redraws on SIGWINCH by erasing first: while the resize hold lasts, a
+        // screen that has lost most of its text (under 40% of what it held at the resize) is
+        // held until the program paints again; the last whole screen stays up meanwhile. agy
+        // erases all but a line or two, so "blank" alone is not the test.
         let decision = match (decision, coalescer.resize_hold_until(now)) {
             (PublishDecision::PublishNow, Some(until))
-                if had_text_at_resize
+                if text_at_resize > 0
                     && !closed
                     && exit_info.is_none()
-                    && vt_is_blank(&vt_mutex.lock().expect("vt mutex poisoned")) =>
+                    && vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned")) * 5
+                        < text_at_resize * 2 =>
             {
                 PublishDecision::WaitUntil(until.min(now + policy.interval))
             }
@@ -1139,10 +1153,13 @@ fn session_worker_loop(
     }
 }
 
-/// Whether `vt`'s screen shows no text at all (a program has just cleared it).
-fn vt_is_blank(vt: &Vt) -> bool {
+/// How much text `vt`'s screen shows: its visible non-space characters.
+fn vt_text_weight(vt: &Vt) -> usize {
     let (cols, rows) = (vt.cols(), vt.rows());
-    cols == 0 || rows == 0 || vt.text(0, 0, cols - 1, rows - 1).trim().is_empty()
+    if cols == 0 || rows == 0 {
+        return 0;
+    }
+    vt.text(0, 0, cols - 1, rows - 1).chars().filter(|c| !c.is_whitespace()).count()
 }
 
 #[expect(

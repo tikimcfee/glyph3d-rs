@@ -169,8 +169,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
     resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
-    after a resize a program's redraw is published once quiet, and a screen it
-    has cleared is held until it paints again), lock-free window-owned `front_screen` swapped on
+    after a resize a program's redraw is published once quiet, and a screen that
+    has lost most of its text is held until it paints again), lock-free window-owned `front_screen` swapped on
     `Sessions::pump()`, and non-blocking IO writer. Depends on `termd-client`,
     `glyph-vt`, `term-cells`, `wall-core`, `log`, and `serde_json`: must not
     depend on winit or wgpu.
