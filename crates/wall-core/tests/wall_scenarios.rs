@@ -4664,3 +4664,65 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
     h.wall.set_focus_report(Some("agent focus --client wall --clear · ok".into()));
     assert!(h.wall.run("wall.focus.publish").text.ends_with("last: agent focus --client wall --clear · ok"));
 }
+
+/// termd answers a resize some frames after the wall asks. A fullscreen
+/// left before its answer came must still end at the canvas size: leaving
+/// asks for the canvas size again, and the late answer to the fullscreen
+/// ask is not taken over it. An answer naming a size nobody asked for
+/// (termd's own) is taken; so is the answer to the newest ask.
+#[test]
+fn a_late_resize_answer_does_not_undo_a_newer_ask() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let canvas = {
+        let t = h.wall.terminal(&t1).expect("t1");
+        (t.cols, t.rows)
+    };
+    // Step the clock with every effect but the resizes applied; those are held.
+    let mut held: Vec<(String, u32, u32)> = Vec::new();
+    let run = |h: &mut Harness, held: &mut Vec<(String, u32, u32)>| {
+        for _ in 0..30 {
+            h.now_ms += 16.0;
+            let _ = h.wall.tick(0.016, h.now_ms);
+            for e in h.wall.drain_effects() {
+                if let WallEffect::ResizeTerminal { id, cols, rows } = e {
+                    held.push((id, cols, rows));
+                }
+            }
+        }
+    };
+    let press = |h: &mut Harness| {
+        let ev = KeyEvent {
+            code: "Enter".into(),
+            key: "Enter".into(),
+            text: None,
+            mods: MODS_META,
+            repeat: false,
+            pressed: true,
+        };
+        let _ = h.wall.key(&ev, &h.screens);
+    };
+    press(&mut h);
+    run(&mut h, &mut held);
+    press(&mut h);
+    run(&mut h, &mut held);
+    assert!(!h.wall.fullscreen().active());
+    let asked: Vec<(u32, u32)> = held.iter().map(|(_, c, r)| (*c, *r)).collect();
+    assert_eq!(asked.len(), 2, "leaving asks for the canvas size again: {asked:?}");
+    assert_eq!(asked[1], canvas);
+    // The answers arrive late, in order: the first is stale, the second stands.
+    let (id, c, r) = held[0].clone();
+    h.wall.terminal_resized(&id, c, r);
+    let t = h.wall.terminal(&t1).expect("t1");
+    assert_eq!((t.cols, t.rows), canvas, "the stale answer is not taken");
+    let (id, c, r) = held[1].clone();
+    h.wall.terminal_resized(&id, c, r);
+    let t = h.wall.terminal(&t1).expect("t1");
+    assert_eq!((t.cols, t.rows), canvas);
+    // A size no ask named is termd's own, and it is the size.
+    h.wall.terminal_resized(&t1, 61, 17);
+    let t = h.wall.terminal(&t1).expect("t1");
+    assert_eq!((t.cols, t.rows), (61, 17));
+}

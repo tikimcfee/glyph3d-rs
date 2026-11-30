@@ -465,7 +465,14 @@ pub struct WallModel {
     generation: u64,
     dirty: bool,
     effects: Vec<WallEffect>,
+    /// Per terminal, the sizes asked of termd it has not answered yet, oldest
+    /// first ([`Self::push_effect`], [`Self::take_resize_answer`]).
+    resize_asks: HashMap<String, Vec<(u32, u32)>>,
 }
+
+/// How many unanswered resize asks a terminal keeps: an answer to one older
+/// than these is taken as termd's own size.
+const RESIZE_ASKS_KEPT: usize = 8;
 
 impl WallModel {
     /// Build a wall over `store`, `camera`, `born_config`, and `geometry`.
@@ -517,6 +524,7 @@ impl WallModel {
             generation: 1,
             dirty: false,
             effects: Vec::new(),
+            resize_asks: HashMap::new(),
         }
     }
 
@@ -623,8 +631,7 @@ impl WallModel {
 
         self.geometry = geometry;
         for (id, cols, rows) in resizes {
-            self.effects
-                .push(WallEffect::ResizeTerminal { id, cols, rows });
+            self.push_effect(WallEffect::ResizeTerminal { id, cols, rows });
         }
         self.relayout_all_groups();
         self.apply_z_order();
@@ -1035,8 +1042,53 @@ impl WallModel {
     }
 
     /// Push a host effect onto the unified outbox drained by [`Self::drain_effects`].
+    /// Queue `effect`. A [`WallEffect::ResizeTerminal`] is also the
+    /// terminal's size from now on, before termd answers it: whatever lays out
+    /// next (a fullscreen exit, a group's relayout) compares against the size
+    /// asked for, not the one termd last reported, and the ask is remembered
+    /// so a late answer to an older ask cannot undo it
+    /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
+        if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
+            self.note_resize_ask(id, *cols, *rows);
+            if let Some(entry) = self.terminals.get_mut(id) {
+                if (entry.cols, entry.rows) != (*cols, *rows) {
+                    entry.cols = *cols;
+                    entry.rows = *rows;
+                    self.dirty = true;
+                }
+            }
+        }
         self.effects.push(effect);
+    }
+
+    fn note_resize_ask(&mut self, id: &str, cols: u32, rows: u32) {
+        let asks = self.resize_asks.entry(id.to_owned()).or_default();
+        asks.push((cols, rows));
+        if asks.len() > RESIZE_ASKS_KEPT {
+            asks.remove(0);
+        }
+    }
+
+    /// termd reports terminal `id` at `cols` x `rows`: whether that is its size
+    /// now. An answer to the newest ask, or a size no ask named (termd's own:
+    /// clamped, or another client's), is; an answer to an older ask, with a
+    /// newer one still on its way, is not (it would put back the size the
+    /// newer ask replaced, and nothing would ask again).
+    pub fn take_resize_answer(&mut self, id: &str, cols: u32, rows: u32) -> bool {
+        let Some(asks) = self.resize_asks.get_mut(id) else {
+            return true;
+        };
+        match asks.iter().position(|&a| a == (cols, rows)) {
+            Some(i) if i + 1 < asks.len() => {
+                asks.drain(..=i);
+                false
+            }
+            _ => {
+                self.resize_asks.remove(id);
+                true
+            }
+        }
     }
 
     /// Bump generation, mark dirty, prune an invalid menu, and queue [`WallEffect::Redraw`].
@@ -1721,6 +1773,7 @@ impl WallModel {
 
     fn detach_in_memory(&mut self, id: &str, was_focused: bool, preferred_group: Option<&str>) {
         self.terminals.remove(id);
+        self.resize_asks.remove(id);
         if self.store.agent_view(id).is_none() {
             self.agent_views.forget_terminal(id);
         }
@@ -2813,8 +2866,7 @@ impl WallModel {
                     self.remember_position(id);
                 }
                 for (id, cols, rows) in resizes {
-                    self.effects
-                        .push(WallEffect::ResizeTerminal { id, cols, rows });
+                    self.push_effect(WallEffect::ResizeTerminal { id, cols, rows });
                 }
             }
         }

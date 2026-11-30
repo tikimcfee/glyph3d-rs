@@ -2368,6 +2368,11 @@ impl WallCore {
     }
 
     fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
+        // A late answer to an older ask: the newer ask is on its way, and
+        // taking this one would undo it with nothing left to ask again.
+        if !self.model.take_resize_answer(id, cols, rows) {
+            return;
+        }
         let prev = self.model.terminal(id).map(|t| (t.cols, t.rows));
         if !self.model.set_terminal_size_raw(id, cols, rows) {
             return;
