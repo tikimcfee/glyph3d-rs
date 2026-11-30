@@ -193,7 +193,7 @@ pub struct G3SessionsState {
     pub filter: String,
     /// `All`, then one per harness. Emits `SetSessionHarness(i)`.
     pub harness_tabs: Vec<G3Choice>,
-    /// `Scanning: <dirs>`, or why gomuxai could not say (`scanning_error`
+    /// `Scanning: <dirs>`, or why rmuxai could not say (`scanning_error`
     /// true: draw it in red).
     pub scanning_line: String,
     pub scanning_error: bool,
@@ -202,7 +202,7 @@ pub struct G3SessionsState {
     /// `Showing N of M sessions`; None when there is no list.
     pub count_line: Option<String>,
     /// What to say when no row shows: no sessions at all (where to point
-    /// gomuxai) or none matching.
+    /// rmuxai) or none matching.
     pub empty_line: Option<String>,
     pub rows: Vec<G3SessionEntry>,
 }

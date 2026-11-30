@@ -10,7 +10,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use term_cells::{Modes, MouseTracking as TermMouseTracking, Screen};
-use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+use wall_core::bus::{AgentRecord, AgentsSnapshot};
 use wall_core::config::GroupLayout;
 use wall_core::dock::DockSide;
 use wall_core::fullscreen::BACKDROP_OPACITY;
@@ -2044,7 +2044,7 @@ fn verbs_palette_focus_without_framing_and_agent_follow() {
 
 #[test]
 fn accessors_expose_bus_snapshot_and_platform() {
-    use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+    use wall_core::bus::{AgentRecord, AgentsSnapshot};
 
     let mut mac = Harness::with_platform(Platform::Mac);
     assert_eq!(mac.wall.platform(), Platform::Mac);
@@ -2053,11 +2053,11 @@ fn accessors_expose_bus_snapshot_and_platform() {
     let linux = Harness::with_platform(Platform::Other);
     assert_eq!(linux.wall.platform(), Platform::Other);
 
-    let snap = GomuxSnapshot {
+    let snap = AgentsSnapshot {
         gen: 7,
         host: Some("laptop-2".to_owned()),
-        dirs: vec!["/tmp/gomux".to_owned()],
-        agents: vec![GomuxAgent {
+        dirs: vec!["/tmp/agents".to_owned()],
+        agents: vec![AgentRecord {
             name: "wall-lead".to_owned(),
             host: Some("laptop-2".to_owned()),
             live: true,
@@ -2065,7 +2065,7 @@ fn accessors_expose_bus_snapshot_and_platform() {
             attached: Some(true),
             detail: Some("integrating".to_owned()),
             cwd: Some("/Users/user/localdev/glyph3d-rs".to_owned()),
-            ..GomuxAgent::default()
+            ..AgentRecord::default()
         }],
     };
     mac.wall.set_bus_snapshot(Some(snap.clone()), "");
@@ -2238,11 +2238,11 @@ fn frame_title_bar_and_map_label_expose_structured_agent_status() {
     assert_eq!(plain_bar.attached_agent, None);
     assert_eq!(plain_bar.agent_status, None);
 
-    // Populate a live gomuxai bus agent and attach a terminal to it.
-    let make_snap = |status: &str| GomuxSnapshot {
+    // Populate a live rmuxai bus agent and attach a terminal to it.
+    let make_snap = |status: &str| AgentsSnapshot {
         gen: 1,
         host: Some("local".to_owned()),
-        agents: vec![GomuxAgent {
+        agents: vec![AgentRecord {
             name: "build-bot".to_owned(),
             host: Some("local".to_owned()),
             live: true,
@@ -3899,20 +3899,20 @@ fn pointer_leave_clears_hover_and_link_without_canceling_active_drag() {
 /// arrived), where the attach program finds out and says so.
 #[test]
 fn attach_refuses_an_agent_the_fleet_holds_as_cleaned_up() {
-    use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+    use wall_core::bus::{AgentRecord, AgentsSnapshot};
 
     let mut h = Harness::new();
-    let agent = |name: &str, host: &str, live: bool| GomuxAgent {
+    let agent = |name: &str, host: &str, live: bool| AgentRecord {
         name: name.into(),
         host: Some(host.into()),
         live,
         attached: Some(live),
         status: Some(if live { "idle" } else { "ended" }.into()),
         end_reason: (!live).then(|| "quit".to_owned()),
-        ..GomuxAgent::default()
+        ..AgentRecord::default()
     };
     h.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".into()),
             dirs: Vec::new(),
@@ -3963,30 +3963,30 @@ fn attach_refuses_an_agent_the_fleet_holds_as_cleaned_up() {
 
 #[test]
 fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
-    use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+    use wall_core::bus::{AgentRecord, AgentsSnapshot};
 
     let mut h = Harness::new();
     h.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".into()),
             dirs: Vec::new(),
             agents: vec![
-                GomuxAgent {
+                AgentRecord {
                     name: "coder".into(),
                     host: Some("laptop-2".into()),
                     live: true,
                     attached: Some(true),
                     status: Some("processing".into()),
-                    ..GomuxAgent::default()
+                    ..AgentRecord::default()
                 },
-                GomuxAgent {
+                AgentRecord {
                     name: "linux-gate".into(),
                     host: Some("workstation".into()),
                     live: true,
                     attached: Some(false).map(|_| true),
                     status: Some("idle".into()),
-                    ..GomuxAgent::default()
+                    ..AgentRecord::default()
                 },
             ],
         }),
@@ -4009,26 +4009,26 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
     //    while remote `linux-gate@workstation` still uses the `SpawnTerminal` shell-wrapper path.
     let mut h2 = Harness::new();
     h2.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".into()),
             dirs: Vec::new(),
             agents: vec![
-                GomuxAgent {
+                AgentRecord {
                     name: "coder".into(),
                     host: Some("laptop-2".into()),
                     live: true,
                     attached: Some(true),
                     status: Some("processing".into()),
-                    ..GomuxAgent::default()
+                    ..AgentRecord::default()
                 },
-                GomuxAgent {
+                AgentRecord {
                     name: "linux-gate".into(),
                     host: Some("workstation".into()),
                     live: true,
                     attached: Some(true),
                     status: Some("idle".into()),
-                    ..GomuxAgent::default()
+                    ..AgentRecord::default()
                 },
             ],
         }),
@@ -4423,17 +4423,17 @@ fn a_rows_menu_opens_for_a_hidden_terminal_and_an_agents_attach_can_bring_its_vi
 
     // An agent's row: the agent must be one the wall knows of.
     h.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".into()),
             dirs: Vec::new(),
-            agents: vec![GomuxAgent {
+            agents: vec![AgentRecord {
                 name: "coder".into(),
                 host: Some("laptop-2".into()),
                 live: true,
                 attached: Some(true),
                 status: Some("idle".into()),
-                ..GomuxAgent::default()
+                ..AgentRecord::default()
             }],
         }),
         "",
@@ -4520,7 +4520,7 @@ fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
 fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     use wall_core::graph::{EdgeKind, PULSE_MS};
     let mut h = Harness::new();
-    let agent = |name: &str, host: &str, parent: &str| GomuxAgent {
+    let agent = |name: &str, host: &str, parent: &str| AgentRecord {
         name: name.to_owned(),
         host: Some(host.to_owned()),
         parent: parent.to_owned(),
@@ -4529,7 +4529,7 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
         ..Default::default()
     };
     h.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("m2".to_owned()),
             agents: vec![agent("lead", "m2", ""), agent("ui", "m2", "lead"), agent("far", "hub", "")],
@@ -4619,10 +4619,10 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
     use wall_core::focus_publish::{FocusTarget, focus_argv};
     let mut h = Harness::new();
     h.wall.set_bus_snapshot(
-        Some(GomuxSnapshot {
+        Some(AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".to_owned()),
-            agents: vec![GomuxAgent {
+            agents: vec![AgentRecord {
                 name: "helper".to_owned(),
                 host: Some("laptop-2".to_owned()),
                 live: true,

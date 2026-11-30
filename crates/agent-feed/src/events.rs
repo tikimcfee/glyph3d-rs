@@ -1,4 +1,4 @@
-//! gomuxai's `EVENTS.md` stream shapes and normalized [`EventRecord`] projection.
+//! rmuxai's `EVENTS.md` stream shapes and normalized [`EventRecord`] projection.
 //!
 //! Reuses the event model in `native/src/agent_transcript/events.rs` (without depending on the
 //! `native` crate) and extends it with the fields `wall/WallAgentViews.js` and
@@ -13,7 +13,7 @@ use std::io::BufRead;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A harness gomuxai reads, spelled as gomuxai spells it.
+/// A harness rmuxai reads, spelled as rmuxai spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HarnessKind {
@@ -25,7 +25,7 @@ pub enum HarnessKind {
 impl HarnessKind {
     pub const ALL: [HarnessKind; 3] = [HarnessKind::Claude, HarnessKind::Agy, HarnessKind::Kimi];
 
-    /// gomuxai's name for the harness (`SessionInfo::harness`).
+    /// rmuxai's name for the harness (`SessionInfo::harness`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -94,14 +94,14 @@ impl SessionInfo {
         HarnessKind::from_name(&self.harness)
     }
 
-    /// Whether gomuxai knows this session is currently live (`status` non-empty and not `"ended"`,
+    /// Whether rmuxai knows this session is currently live (`status` non-empty and not `"ended"`,
     /// matching `cli/agentevents.go`'s `agentSession.runs()`).
     pub fn runs(&self) -> bool {
         !self.status.is_empty() && self.status != "ended"
     }
 }
 
-/// The gomuxai workgroup agent that owns a session.
+/// The rmuxai workgroup agent that owns a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workgroup {
     pub name: String,
@@ -322,7 +322,7 @@ pub struct ToolEvent {
     pub terminal_line: Option<u64>,
 }
 
-/// gomuxai's `action` tag for bookkeeping tool calls (`TodoWrite`, `ToolSearch`, ...).
+/// rmuxai's `action` tag for bookkeeping tool calls (`TodoWrite`, `ToolSearch`, ...).
 pub const ACTION_NOISE: &str = "noise";
 
 impl ToolEvent {

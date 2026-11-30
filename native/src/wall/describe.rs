@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn describe_wires_group_hover_agent_three_span_map_hover_and_status_notice() {
-        use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+        use wall_core::bus::{AgentRecord, AgentsSnapshot};
         use wall_core::input::Mods;
         use wall_core::pointer::{Buttons, PointerEvent};
         use wall_core::wall::NoScreens;
@@ -703,10 +703,10 @@ mod tests {
         wall.terminal_appeared(TerminalAppeared::new("t2", 80, 24).with_title("two"));
         let _ = wall.run("wall.group t1 t2");
         wall.set_bus_snapshot(
-            Some(GomuxSnapshot {
+            Some(AgentsSnapshot {
                 gen: 1,
                 host: Some("local".to_owned()),
-                agents: vec![GomuxAgent {
+                agents: vec![AgentRecord {
                     name: "helper".to_owned(),
                     host: Some("local".to_owned()),
                     live: true,

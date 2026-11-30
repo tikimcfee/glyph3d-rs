@@ -73,7 +73,7 @@ pub enum SceneChoice {
     /// Agent Session: 3D Agent Carrel with Turn Deck and Workdesk.
     AgentSession {
         /// What `agent transcript` is given: a session id (or the start of
-        /// only one), a gomuxai agent's name, or a transcript's path.
+        /// only one), an rmuxai agent's name, or a transcript's path.
         session: String,
         agent: agent_transcript::AgentCli,
         emoji_sheet: PathBuf,

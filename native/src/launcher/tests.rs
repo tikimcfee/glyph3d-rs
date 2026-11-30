@@ -173,7 +173,7 @@ fn scene_keys_become_the_target_and_only_it_is_written() {
     assert_eq!(l.session_path, "/s.jsonl");
 
     // A session is a path, made absolute when it names a file, or anything
-    // gomuxai resolves (an id, a prefix, an agent's name), passed as typed.
+    // rmuxai resolves (an id, a prefix, an agent's name), passed as typed.
     l.target = Target::Agent;
     l.session_path = "3f34adff".into();
     assert_eq!(l.launch_config(Path::new("/cwd")).agent_session.as_deref(), Some("3f34adff"));

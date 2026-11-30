@@ -1,4 +1,4 @@
-//! Window-owned live `gomuxai` integration for the native terminal wall (`crates/agent-feed` +
+//! Window-owned live `rmuxai` integration for the native terminal wall (`crates/agent-feed` +
 //! `wall_core::agent_views::AgentViews`).
 //!
 //! Replaces the browser wall's Go relay (`cli/gomux.go` + `cli/agentevents.go`) and WebSocket RPC
@@ -47,7 +47,7 @@ use wall_core::agent_views::{
     AgentTerminalSnapshot, AgentViews, AgentViewsConfig, AgentViewsEffect, AgentViewsHost,
     BusAgentHint, ScrollTarget, TermdTerminalStatus,
 };
-use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+use wall_core::bus::{AgentRecord, AgentsSnapshot};
 use wall_core::sidebar::BusStale;
 use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
@@ -79,7 +79,7 @@ const MODEL_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// Options controlling how [`WallAgents`] locates `agent` and paces its background feeds.
 #[derive(Clone, Debug)]
 pub struct WallAgentsOptions {
-    /// How to invoke gomuxai's `agent` CLI (`PATH`, `~/.local/bin/agent`, or explicit binary +
+    /// How to invoke rmuxai's `agent` CLI (`PATH`, `~/.local/bin/agent`, or explicit binary +
     /// `--backend-config` session directory overrides).
     pub cli: AgentCli,
     /// Minimum interval between `agent sessions --json -q` polls while an Agent View is open
@@ -214,12 +214,12 @@ fn agent_side_str(side: AgentSide) -> &'static str {
     }
 }
 
-fn fleet_agent_to_gomux(
+fn fleet_agent_to_bus(
     a: &FleetAgent,
     snap_host: &str,
     model_by_agent: &HashMap<(String, String), String>,
     model_by_session: &HashMap<String, String>,
-) -> GomuxAgent {
+) -> AgentRecord {
     let resolved_model = a
         .model
         .clone()
@@ -237,7 +237,7 @@ fn fleet_agent_to_gomux(
                 .and_then(|sid| model_by_session.get(sid))
                 .cloned()
         });
-    GomuxAgent {
+    AgentRecord {
         name: a.name.clone(),
         host: a.host.clone(),
         parent: a.parent.clone(),
@@ -265,20 +265,20 @@ fn fleet_agent_to_gomux(
     }
 }
 
-fn fleet_snapshot_to_gomux(
+fn fleet_snapshot_to_bus(
     snap: &FleetSnapshot,
     model_by_agent: &HashMap<(String, String), String>,
     model_by_session: &HashMap<String, String>,
-) -> GomuxSnapshot {
+) -> AgentsSnapshot {
     let snap_host = snap.host.as_deref().unwrap_or("");
-    GomuxSnapshot {
+    AgentsSnapshot {
         gen: snap.gen,
         host: snap.host.clone(),
         dirs: snap.dirs.clone(),
         agents: snap
             .agents
             .iter()
-            .map(|a| fleet_agent_to_gomux(a, snap_host, model_by_agent, model_by_session))
+            .map(|a| fleet_agent_to_bus(a, snap_host, model_by_agent, model_by_session))
             .collect(),
     }
 }
@@ -626,7 +626,7 @@ impl WallAgents {
         self.last_notice.take()
     }
 
-    /// Explicitly request that the `gomuxai` fleet follower start (e.g. before headless `wall.bus`
+    /// Explicitly request that the `rmuxai` fleet follower start (e.g. before headless `wall.bus`
     /// or `wall.attach` when the Sidebar and Palette are closed).
     pub fn request_bus(&mut self) {
         self.bus_requested = true;
@@ -695,7 +695,7 @@ impl WallAgents {
         self.live_meta.insert(id, meta);
     }
 
-    /// Pump all pending `gomuxai` fleet, session-list, and transcript updates onto `wall` and
+    /// Pump all pending `rmuxai` fleet, session-list, and transcript updates onto `wall` and
     /// `self.views` on the window thread without blocking on I/O.
     ///
     /// Returns `true` iff the bus snapshot, session pairing, event rows, or terminal scrollback
@@ -785,9 +785,9 @@ impl WallAgents {
                 // last follower ended on and be taken for the fleet already shown.
                 let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
                 if fleet_changed || reason != self.last_bus_reason {
-                    let gomux =
-                        fleet_snapshot_to_gomux(&snap, &self.model_by_agent, &self.model_by_session);
-                    wall.set_bus_snapshot(Some(gomux), reason.clone());
+                    let snapshot =
+                        fleet_snapshot_to_bus(&snap, &self.model_by_agent, &self.model_by_session);
+                    wall.set_bus_snapshot(Some(snapshot), reason.clone());
                     self.last_fleet = Some(snap);
                     self.last_bus_reason = reason;
                     bus_changed = true;
@@ -833,12 +833,12 @@ impl WallAgents {
                     }
                     if models_updated {
                         if let Some(snap) = &self.last_fleet {
-                            let gomux = fleet_snapshot_to_gomux(
+                            let snapshot = fleet_snapshot_to_bus(
                                 snap,
                                 &self.model_by_agent,
                                 &self.model_by_session,
                             );
-                            wall.set_bus_snapshot(Some(gomux), self.last_bus_reason.clone());
+                            wall.set_bus_snapshot(Some(snapshot), self.last_bus_reason.clone());
                             bus_changed = true;
                         }
                     }
@@ -889,12 +889,12 @@ impl WallAgents {
                     }
                     if models_updated {
                         if let Some(snap) = &self.last_fleet {
-                            let gomux = fleet_snapshot_to_gomux(
+                            let snapshot = fleet_snapshot_to_bus(
                                 snap,
                                 &self.model_by_agent,
                                 &self.model_by_session,
                             );
-                            wall.set_bus_snapshot(Some(gomux), self.last_bus_reason.clone());
+                            wall.set_bus_snapshot(Some(snapshot), self.last_bus_reason.clone());
                             bus_changed = true;
                         }
                     }

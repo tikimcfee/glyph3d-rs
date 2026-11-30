@@ -394,7 +394,7 @@ pub struct TitleBarDesc<'a> {
     pub z: f32,
     /// Base title string (or pre-formatted title).
     pub title: &'a str,
-    /// Optional gomuxai agent status when attached (`Some(status)` renders `<name> · <status>` with coloured status word).
+    /// Optional rmuxai agent status when attached (`Some(status)` renders `<name> · <status>` with coloured status word).
     pub agent_status: Option<AgentStatus>,
     /// Whether this terminal holds keyboard focus.
     pub focused: bool,

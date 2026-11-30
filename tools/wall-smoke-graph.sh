@@ -3,7 +3,7 @@
 #
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `graph` under
 # /tmp/g3d-graph-$$, with a stub `agent` whose `export` serves a two-agent fleet (`lead`
-# spawned `ui`) and the messages between them as gomuxai records them (e438f1c): two in
+# spawned `ui`) and the messages between them as rmuxai records them (e438f1c): two in
 # the snapshot's `messages` (a backlog; one of them a held then delivered pair sharing
 # one msg id) and one appended as `message` lines after the wall has started (live, held
 # then delivered over the bus). It checks that the wall draws the spawn edge between the
@@ -57,7 +57,7 @@ with open(d + "/data/export.jsonl", "w") as fh:
                                       msg(3, 2, "ui", "lead", "typed", "ui: menus done")]}) + "\n")
 PY
 
-# Isolate the window from the host's live gomuxai fleet.
+# Isolate the window from the host's live rmuxai fleet.
 cat >"$D/bin/agent" <<EOF
 #!/bin/sh
 while [ \$# -gt 0 ]; do

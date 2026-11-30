@@ -1573,12 +1573,12 @@ mod tests {
 
         // 7. `wall.palette` passes through `wall.run`, and `sidebar_bus_snapshot` + `platform`
         //    feed the sidebar and palette directly from `Wall`.
-        use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+        use wall_core::bus::{AgentRecord, AgentsSnapshot};
         wall.set_bus_snapshot(
-            Some(GomuxSnapshot {
+            Some(AgentsSnapshot {
                 gen: 1,
                 host: Some("workstation".to_owned()),
-                agents: vec![GomuxAgent {
+                agents: vec![AgentRecord {
                     name: "coder".to_owned(),
                     host: Some("workstation".to_owned()),
                     live: true,
@@ -1606,7 +1606,7 @@ mod tests {
 
     #[test]
     fn sidebar_is_one_list_and_its_mode_switch_runs_the_verb_through_the_mount() {
-        use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+        use wall_core::bus::{AgentRecord, AgentsSnapshot};
 
         let ctx = egui::Context::default();
         configure_wall_context(&ctx, &crate::config::settings().wall);
@@ -1614,7 +1614,7 @@ mod tests {
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("zsh"));
         wall.terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("coder"));
         let mut panels = Panels::new();
-        let live = |name: &str, host: &str, status: &str| GomuxAgent {
+        let live = |name: &str, host: &str, status: &str| AgentRecord {
             name: name.to_owned(),
             host: Some(host.to_owned()),
             live: true,
@@ -1622,7 +1622,7 @@ mod tests {
             ..Default::default()
         };
         wall.set_bus_snapshot(
-            Some(GomuxSnapshot {
+            Some(AgentsSnapshot {
                 gen: 1,
                 host: Some("workstation".to_owned()),
                 agents: vec![
@@ -2113,7 +2113,7 @@ mod tests {
 
     #[test]
     fn a_right_click_on_a_sidebar_row_opens_the_terminals_own_menu_and_an_agents_its_own() {
-        use wall_core::bus::{GomuxAgent, GomuxSnapshot};
+        use wall_core::bus::{AgentRecord, AgentsSnapshot};
         use wall_core::menu::{MenuTarget, TerminalPart};
 
         let ctx = egui::Context::default();
@@ -2121,17 +2121,17 @@ mod tests {
         let mut wall = test_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("logs"));
         wall.set_bus_snapshot(
-            Some(GomuxSnapshot {
+            Some(AgentsSnapshot {
                 gen: 1,
                 host: Some("workstation".to_owned()),
                 dirs: Vec::new(),
-                agents: vec![GomuxAgent {
+                agents: vec![AgentRecord {
                     name: "probe".to_owned(),
                     host: Some("workstation".to_owned()),
                     live: true,
                     status: Some("idle".to_owned()),
                     attached: Some(true),
-                    ..GomuxAgent::default()
+                    ..AgentRecord::default()
                 }],
             }),
             "",

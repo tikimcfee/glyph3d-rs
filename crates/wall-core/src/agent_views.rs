@@ -489,7 +489,7 @@ impl SessionBinding {
     }
 }
 
-/// Session hint reported for an attached gomuxai agent on the wall bus (`wall.bus.find`).
+/// Session hint reported for an attached rmuxai agent on the wall bus (`wall.bus.find`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BusAgentHint {
     pub session_id: Option<String>,
@@ -562,12 +562,12 @@ pub trait AgentViewsHost {
         None
     }
 
-    /// Attached gomuxai agent target (`name` or `name@host`) from `WallStore`, if any.
+    /// Attached rmuxai agent target (`name` or `name@host`) from `WallStore`, if any.
     fn attached_target(&self, _id: &str) -> Option<String> {
         None
     }
 
-    /// Session/cwd hint from `WallBus` for an attached gomuxai agent target.
+    /// Session/cwd hint from `WallBus` for an attached rmuxai agent target.
     fn bus_agent(&self, _target: &str) -> Option<BusAgentHint> {
         None
     }

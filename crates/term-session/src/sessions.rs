@@ -114,7 +114,7 @@ struct ExtraNamespace {
 }
 
 /// Maps an extra namespace name and its raw `g3d-termd` terminal id onto a collision-free canvas
-/// terminal id (`gx-<name>` for `gomuxai` `agent-<name>` sessions in namespace `"agents"`, else
+/// terminal id (`gx-<name>` for `rmuxai` `agent-<name>` sessions in namespace `"agents"`, else
 /// `<ns>/<id>`).
 pub fn wall_id_for_extra(ns: &str, raw_id: &str) -> String {
     if ns == "agents" {
@@ -308,7 +308,7 @@ impl Sessions {
     }
 
     /// Initial display title for `id` when adopted onto the wall: its program's `OSC 0`/`2` title
-    /// if non-empty, else `<name>` for a `gomuxai` `gx-<name>` session from namespace `"agents"`,
+    /// if non-empty, else `<name>` for a `rmuxai` `gx-<name>` session from namespace `"agents"`,
     /// else `None` (so `Wall` falls back to `id`).
     pub fn default_title_for(&self, id: &str) -> Option<String> {
         if let Some(tracked) = self.live.get(id) {

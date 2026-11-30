@@ -4,7 +4,7 @@
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `probe`
 # (G3D_TERMD_DIR=/tmp/g3d-agv-$$; never touching `wall`, `agents`, `default`, or `rs-wall`)
 # with a deterministic stub `agent` CLI on PATH (never spawning, messaging, or touching the
-# host's live gomuxai fleet), and verifies:
+# host's live rmuxai fleet), and verifies:
 #   1. 10-second idle guarantee: zero `agent` invocations while no terminal is an agent
 #      and no Agent View, Sidebar, or Palette is open
 #   2. opening an Agent View with the keyboard chord (`cmd+a`) pairs `t1` (`gx-coder`),

@@ -1,4 +1,4 @@
-//! The reader held to gomuxai's conformance corpus (the event streams it
+//! The reader held to rmuxai's conformance corpus (the event streams it
 //! promises for every harness, vendored at a pinned commit under
 //! `tools/vendor/gomuxai/`), and the staging of what it reads.
 
@@ -297,7 +297,7 @@ fn an_edit_with_file_text_builds_its_revisions_without_disk() {
     }
 }
 
-/// agy's and Kimi's reads carry the lines they read (gomuxai 7238f18): the
+/// agy's and Kimi's reads carry the lines they read (rmuxai 7238f18): the
 /// read beats show that text, and the revision engine never goes to the disk
 /// for them. agy's reads are whole files (their revision); Kimi's says no
 /// file length, so it is a window, not a revision.
@@ -437,9 +437,9 @@ fn a_stream_off_the_contract_is_refused() {
     assert!(AgentSession::from_stream_str(&[session, "{not json".to_string()].join("\n")).unwrap_err().contains("line 2"));
 }
 
-/// `agent sessions --dirs --json` as gomuxai prints it, in one line.
+/// `agent sessions --dirs --json` as rmuxai prints it, in one line.
 #[test]
-fn the_dirs_report_reads_gomuxais_scan_list() {
+fn the_dirs_report_reads_rmuxais_scan_list() {
     let dirs: Vec<SessionDir> = serde_json::from_str(
         r#"[{"harness":"claude","path":"/nowhere/.claude/projects","origin":"default","exists":true},
             {"harness":"kimi","path":"/nowhere/k","origin":"config","exists":false}]"#,

@@ -1,11 +1,11 @@
-//! Live `gomuxai` data feeds for the native terminal wall, replacing the browser wall's Go relay
+//! Live `rmuxai` data feeds for the native terminal wall, replacing the browser wall's Go relay
 //! (`cli/gomux.go`, `cli/agentevents.go`, and the stream/window folding in `wall/WallAgentViews.js`).
 //!
 //! Built on `std`, `serde`, and `serde_json` alone so any host (`glyph3d-native`, `makepad`, or a
 //! headless harness) can drive it without pulling in GPU, windowing, or async-runtime crates:
 //!
 //! - [`cli`] locates `~/.local/bin/agent` (or `agent` on `PATH` / an explicit binary path) and
-//!   writes gomuxai's `--backend-config` JSON when session directories are configured.
+//!   writes rmuxai's `--backend-config` JSON when session directories are configured.
 //! - [`fleet`] follows `agent export --json --follow --all` on a background thread, folds its
 //!   `snapshot` / `spawned` / `changed` / `removed` / `store` / `host` stream into the exact
 //!   snapshot and host-grouped shapes `wall_core::bus` expects, invokes a `wake` callback only
@@ -16,7 +16,7 @@
 //! - [`sessions`] runs `agent sessions --json`, deduplicating poll notifications by canonical
 //!   session shape (ignoring `size`, `mtime`, `status_at`, and list order) and resolving queries
 //!   by exact `session_id`, transcript `path`, workgroup `name`, or unique `session_id` prefix.
-//! - [`events`] and [`transcript`] parse gomuxai's `EVENTS.md` JSONL stream and follow
+//! - [`events`] and [`transcript`] parse rmuxai's `EVENTS.md` JSONL stream and follow
 //!   `agent transcript <session> --follow` per Agent View with the 256 KiB tail window
 //!   ([`transcript::tail_from`]), `load_earlier` paging, `add`/`update` in-place folding, orphan
 //!   update adoption across history pages, uncommitted provisional-reply pruning before live

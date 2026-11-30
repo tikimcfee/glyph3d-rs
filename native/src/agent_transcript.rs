@@ -1,11 +1,11 @@
-//! Agent sessions, read from gomuxai's `agent` CLI and staged as an Agent Carrel.
+//! Agent sessions, read from rmuxai's `agent` CLI and staged as an Agent Carrel.
 //!
-//! gomuxai is the one reader of agent transcripts (Claude Code, agy, Kimi
+//! rmuxai is the one reader of agent transcripts (Claude Code, agy, Kimi
 //! Code); this renderer reads only what its `agent` CLI prints, and nothing
 //! here opens a harness's transcript or scans a harness's directories.
 //! - [`agent_cli`]: runs `agent sessions --json` (the session list) and
 //!   `agent transcript <session>` (one session's events).
-//! - [`events`]: the event stream (gomuxai's `docs/EVENTS.md`) folded into an
+//! - [`events`]: the event stream (rmuxai's `docs/EVENTS.md`) folded into an
 //!   [`AgentSession`]: events in stream order, updates applied in place.
 //! - [`types`]: beats, one per event (`AgentSession::linearize_events`).
 //! - [`staging`]: beats and file revisions staged as glyph records.

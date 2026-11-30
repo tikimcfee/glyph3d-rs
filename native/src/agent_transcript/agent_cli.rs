@@ -1,11 +1,11 @@
-//! Running gomuxai's `agent` CLI: the one way this renderer learns what
+//! Running rmuxai's `agent` CLI: the one way this renderer learns what
 //! agent sessions exist (`agent sessions --json`) and what one of them did
 //! (`agent transcript <session>`, read by [`super::events`]).
 //!
 //! The binary is `agent` on PATH unless the launch config names one
-//! (`agent_binary`). Where gomuxai looks for each harness's sessions is its
+//! (`agent_binary`). Where rmuxai looks for each harness's sessions is its
 //! own table; a launch config that sets `claude_projects_dir`,
-//! `agy_brain_dir` or `kimi_sessions_dir` has them written into a gomuxai
+//! `agy_brain_dir` or `kimi_sessions_dir` has them written into an rmuxai
 //! app config (JSON, the same three keys, `""` turning a harness off) that
 //! every call passes as `--backend-config`.
 //!
@@ -22,12 +22,12 @@ use std::time::{Duration, SystemTime};
 use super::events::{AgentSession, SessionInfo};
 use crate::launch_config::LaunchConfig;
 
-/// How to run gomuxai's `agent`.
+/// How to run rmuxai's `agent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCli {
     /// The binary: a bare name is looked up on PATH.
     pub program: PathBuf,
-    /// A gomuxai app config naming session directories, when the launch
+    /// An rmuxai app config naming session directories, when the launch
     /// config sets any.
     pub app_config: Option<PathBuf>,
 }
@@ -44,7 +44,7 @@ impl AgentCli {
     }
 
     /// The `agent` a launch config names (else `agent` on PATH), with its
-    /// session directories, if it sets any, written into a gomuxai app
+    /// session directories, if it sets any, written into an rmuxai app
     /// config in the temp dir, named by its content's hash so two
     /// renderers with different configs never share one.
     pub fn from_launch_config(cfg: &LaunchConfig) -> Result<Self, String> {
@@ -56,7 +56,7 @@ impl AgentCli {
             ("kimi_sessions_dir", &cfg.kimi_sessions_dir),
         ] {
             if let Some(dir) = dir {
-                // As written: gomuxai expands a leading `~` itself.
+                // As written: rmuxai expands a leading `~` itself.
                 dirs.insert(key.to_string(), serde_json::Value::String(dir.to_string_lossy().into_owned()));
             }
         }
@@ -73,7 +73,7 @@ impl AgentCli {
     }
 
     /// The command for `args`, with the app config when there is one
-    /// (gomuxai's global flags go before the subcommand).
+    /// (rmuxai's global flags go before the subcommand).
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.program);
         if let Some(cfg) = &self.app_config {
@@ -108,7 +108,7 @@ impl AgentCli {
         Ok(out.stdout)
     }
 
-    /// Every agent session gomuxai can see on this host, newest first.
+    /// Every agent session rmuxai can see on this host, newest first.
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
         let args = ["sessions", "--json"];
         let stdout = self.run(&args)?;
@@ -116,7 +116,7 @@ impl AgentCli {
             .map_err(|e| format!("`{}` printed something that is not a session list: {e}", self.describe(&args)))
     }
 
-    /// Where gomuxai looks for each harness's sessions, in its scan order.
+    /// Where rmuxai looks for each harness's sessions, in its scan order.
     pub fn dirs(&self) -> Result<Vec<SessionDir>, String> {
         let args = ["sessions", "--dirs", "--json"];
         let stdout = self.run(&args)?;
@@ -136,7 +136,7 @@ impl AgentCli {
     }
 }
 
-/// One directory gomuxai scans for one harness's sessions.
+/// One directory rmuxai scans for one harness's sessions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SessionDir {
     pub harness: String,
@@ -197,7 +197,7 @@ pub fn nest_subagents(sessions: &[SessionInfo]) -> Vec<(&SessionInfo, Vec<&Sessi
     out
 }
 
-/// An RFC 3339 time (gomuxai's `mtime`: `2026-10-26T16:38:34.551436199Z`,
+/// An RFC 3339 time (rmuxai's `mtime`: `2026-10-26T16:38:34.551436199Z`,
 /// or with a `+hh:mm` offset) as a SystemTime; None if it isn't one.
 pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     let b = s.as_bytes();

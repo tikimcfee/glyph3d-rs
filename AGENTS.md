@@ -87,12 +87,12 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   (the makepad port draws with no compute dispatch). `resolve-bench` (in the crate, run by hand) times the resolve;
   `out/DESIGN-VIEWS-AND-TRANSFORMS-2026-10-10.md` § "Step 1: as built" has
   the GPU form's figures.
-  Agent sessions come from gomuxai's `agent` CLI, the one reader of agent
+  Agent sessions come from rmuxai's `agent` CLI, the one reader of agent
   transcripts: `agent sessions --json` lists them (the F7 browser and the
   launcher), `agent transcript <session>` prints one session's events, and
-  `native/src/agent_transcript/` reads that stream (gomuxai's `docs/EVENTS.md`).
+  `native/src/agent_transcript/` reads that stream (rmuxai's `docs/EVENTS.md`).
   Nothing in this tree parses a harness's transcript or scans its directories;
-  where gomuxai looks is the launch config's `claude_projects_dir`,
+  where rmuxai looks is the launch config's `claude_projects_dir`,
   `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config
   (`launch_config.example.toml`).
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
@@ -158,7 +158,7 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     plus `wallctl [--ns NAME] wall.import <file>` live or offline). Its library
     modules use `std` alone and `wallctl` adds `wall-core` only for offline
     store import: must not depend on a window, GPU, emulator, or `termd-client`.
-  - `crates/agent-feed` — background `gomuxai` subprocess followers
+  - `crates/agent-feed` — background `rmuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over
     `agent transcript <id> --follow` with tail-window `load_earlier`; the
@@ -726,7 +726,7 @@ renderer's and each field-mode crate's), CLI parity, encase lane layout,
 `ItemParams` validation, the layout-seam suites, the fixture loader and its
 refusals, the fold unit suites (wrap, paginate and tab-stop
 rules), `text::reference_layout` bit-exact against every in-domain fixture's
-recorded answers, the agent event reader against gomuxai's vendored
+recorded answers, the agent event reader against rmuxai's vendored
 conformance corpus (`tools/vendor/gomuxai/`), the launcher, and the runner's own
 verdict logic. The count is deliberately not written here — `cargo glyph test`
 prints it next to the floor on every run, and a number in this paragraph would

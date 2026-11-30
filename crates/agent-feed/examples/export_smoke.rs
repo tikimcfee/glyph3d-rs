@@ -1,4 +1,4 @@
-//! Read-only smoke check against gomuxai's `agent export --json --all -q`.
+//! Read-only smoke check against rmuxai's `agent export --json --all -q`.
 //!
 //! Discovers `~/.local/bin/agent` (or `agent` on `PATH`), runs a single non-following snapshot via
 //! [`agent_feed::export_once`], and prints the parsed host, store count, total/live agent counts,

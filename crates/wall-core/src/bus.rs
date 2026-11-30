@@ -1,6 +1,6 @@
-//! Port of the pure helpers in `wall/WallBus.js`: gomuxai status ranks and colours
+//! Port of the pure helpers in `wall/WallBus.js`: rmuxai status ranks and colours
 //! ([`BUS_STATUSES`], [`bus_status`]), target syntax validation and formatting
-//! ([`is_bus_target`], [`bus_target`], [`local_bus_name`], [`gomux_screen_id`]),
+//! ([`is_bus_target`], [`bus_target`], [`local_bus_name`], [`agent_screen_id`]),
 //! attachability ([`bus_attachable`]), host/agent ordering and lookup ([`bus_hosts`],
 //! [`find_bus_agent`]), and the remote attach shell command ([`attach_argv`]).
 
@@ -17,7 +17,7 @@ pub struct BusStatusInfo {
     pub word: &'static str,
 }
 
-/// Known gomuxai agent statuses in display priority order (`WallBus.BUS_STATUSES`).
+/// Known rmuxai agent statuses in display priority order (`WallBus.BUS_STATUSES`).
 pub const BUS_STATUSES: &[(&str, BusStatusInfo)] = &[
     (
         "waiting",
@@ -92,7 +92,7 @@ fn is_valid_bus_name(part: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Whether `s` is a valid gomuxai attach target (`name` or `name@host`, matching
+/// Whether `s` is a valid rmuxai attach target (`name` or `name@host`, matching
 /// `^[A-Za-z0-9][A-Za-z0-9_-]*(@[A-Za-z0-9][A-Za-z0-9_-]*)?$`; `WallBus.isBusTarget`).
 pub fn is_bus_target(s: &str) -> bool {
     match s.split_once('@') {
@@ -101,10 +101,10 @@ pub fn is_bus_target(s: &str) -> bool {
     }
 }
 
-/// One agent entry in a [`GomuxSnapshot`] (`GomuxProvider.GomuxAgent`).
+/// One agent entry in an [`AgentsSnapshot`] (`GomuxProvider.GomuxAgent`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GomuxAgent {
+pub struct AgentRecord {
     pub name: String,
     #[serde(default)]
     pub host: Option<String>,
@@ -154,9 +154,9 @@ pub struct GomuxAgent {
     pub transcript_mtime: Option<u64>,
 }
 
-/// Snapshot of gomuxai agents across one or more hosts (`GomuxProvider.GomuxSnapshot`).
+/// Snapshot of rmuxai agents across one or more hosts (`GomuxProvider.GomuxSnapshot`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GomuxSnapshot {
+pub struct AgentsSnapshot {
     #[serde(default)]
     pub gen: u64,
     #[serde(default)]
@@ -164,12 +164,12 @@ pub struct GomuxSnapshot {
     #[serde(default)]
     pub dirs: Vec<String>,
     #[serde(default)]
-    pub agents: Vec<GomuxAgent>,
+    pub agents: Vec<AgentRecord>,
 }
 
 /// Format the target `agent attach` takes for `agent`: `name`, or `name@host` when `host` is
 /// non-empty (`WallBus.busTarget`).
-pub fn bus_target(agent: &GomuxAgent) -> String {
+pub fn bus_target(agent: &AgentRecord) -> String {
     match agent.host.as_deref().filter(|h| !h.is_empty()) {
         Some(host) => format!("{}@{host}", agent.name),
         None => agent.name.clone(),
@@ -179,7 +179,7 @@ pub fn bus_target(agent: &GomuxAgent) -> String {
 /// If `target` (`name` or `name@host`) names an agent on THIS machine (no `@host`, or
 /// `@<snap.host>` when `snap` names this machine), return its bare local `name`; otherwise
 /// `None` (`WallBus.localBusName`).
-pub fn local_bus_name<'a>(target: &'a str, snap: Option<&GomuxSnapshot>) -> Option<&'a str> {
+pub fn local_bus_name<'a>(target: &'a str, snap: Option<&AgentsSnapshot>) -> Option<&'a str> {
     if !is_bus_target(target) {
         return None;
     }
@@ -194,9 +194,9 @@ pub fn local_bus_name<'a>(target: &'a str, snap: Option<&GomuxSnapshot>) -> Opti
     }
 }
 
-/// Display terminal id for a local gomuxai agent's direct `termd` subscription
+/// Display terminal id for a local rmuxai agent's direct `termd` subscription
 /// (`gx-<sanitized>`, matching `WallBus.gomuxScreenId` and `cli/gomux.go`).
-pub fn gomux_screen_id(name: &str) -> String {
+pub fn agent_screen_id(name: &str) -> String {
     let sanitized: String = name
         .chars()
         .map(|c| {
@@ -215,19 +215,19 @@ pub fn gomux_screen_id(name: &str) -> String {
 ///
 /// An omitted `attached` (`None`, when a remote host could not report it) is treated as
 /// attachable; only an explicit `Some(false)` refuses.
-pub fn bus_attachable(agent: &GomuxAgent) -> bool {
+pub fn bus_attachable(agent: &AgentRecord) -> bool {
     agent.attached != Some(false)
 }
 
 /// Enriched agent entry returned inside [`BusHostGroup`], carrying its computed `target`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusAgent {
-    pub agent: GomuxAgent,
+    pub agent: AgentRecord,
     pub target: String,
 }
 
 impl std::ops::Deref for BusAgent {
-    type Target = GomuxAgent;
+    type Target = AgentRecord;
 
     fn deref(&self) -> &Self::Target {
         &self.agent
@@ -260,7 +260,7 @@ fn locale_like_cmp(a: &str, b: &str) -> Ordering {
 /// Group live agents by host: this machine's host first (`""` or `snap.host`), then remote
 /// hosts alphabetically; within each host, `waiting` first (`bus_status` rank), then by name
 /// (`WallBus.busHosts`).
-pub fn bus_hosts(snap: Option<&GomuxSnapshot>) -> Vec<BusHostGroup> {
+pub fn bus_hosts(snap: Option<&AgentsSnapshot>) -> Vec<BusHostGroup> {
     let Some(snap) = snap else {
         return Vec::new();
     };
@@ -313,7 +313,7 @@ pub fn bus_hosts(snap: Option<&GomuxSnapshot>) -> Vec<BusHostGroup> {
 /// Find the live agent named by `target` (`name` or `name@host`) in `snap` (`WallBus.find`).
 ///
 /// A bare `name` also matches `name@<snap.host>` when `snap.host` is populated.
-pub fn find_bus_agent(snap: Option<&GomuxSnapshot>, target: &str) -> Option<BusAgent> {
+pub fn find_bus_agent(snap: Option<&AgentsSnapshot>, target: &str) -> Option<BusAgent> {
     let hosts = bus_hosts(snap);
     for h in &hosts {
         for a in &h.agents {
@@ -346,9 +346,9 @@ pub fn find_bus_agent(snap: Option<&GomuxSnapshot>, target: &str) -> Option<BusA
 /// [`find_bus_agent`] matches a live one. `None` when the target is live, unknown to the
 /// snapshot, or there is no snapshot: only a record of its end says an agent is gone.
 pub fn find_departed_bus_agent<'a>(
-    snap: Option<&'a GomuxSnapshot>,
+    snap: Option<&'a AgentsSnapshot>,
     target: &str,
-) -> Option<&'a GomuxAgent> {
+) -> Option<&'a AgentRecord> {
     let snap = snap?;
     if target.is_empty() || find_bus_agent(Some(snap), target).is_some() {
         return None;
@@ -470,20 +470,20 @@ mod tests {
         }
     }
 
-    fn make_agent(name: &str) -> GomuxAgent {
-        GomuxAgent {
+    fn make_agent(name: &str) -> AgentRecord {
+        AgentRecord {
             name: name.to_string(),
             live: true,
             attached: Some(true),
             status: Some("idle".to_string()),
-            ..GomuxAgent::default()
+            ..AgentRecord::default()
         }
     }
 
     #[test]
     fn target_is_name_here_and_name_at_host_on_another_host() {
         assert_eq!(bus_target(&make_agent("helper")), "helper");
-        let remote = GomuxAgent {
+        let remote = AgentRecord {
             host: Some("workstation".to_string()),
             ..make_agent("helper")
         };
@@ -499,37 +499,37 @@ mod tests {
 
     #[test]
     fn hosts_live_agents_only_this_host_first_then_by_name_waiting_first_within_host() {
-        let snap = GomuxSnapshot {
+        let snap = AgentsSnapshot {
             gen: 1,
             host: None,
             dirs: Vec::new(),
             agents: vec![
-                GomuxAgent {
+                AgentRecord {
                     host: Some("workstation".into()),
                     status: Some("processing".into()),
                     ..make_agent("zeta")
                 },
-                GomuxAgent {
+                AgentRecord {
                     status: Some("idle".into()),
                     ..make_agent("b")
                 },
-                GomuxAgent {
+                AgentRecord {
                     status: Some("ended".into()),
                     ..make_agent("a")
                 },
-                GomuxAgent {
+                AgentRecord {
                     status: Some("waiting".into()),
                     ..make_agent("c")
                 },
-                GomuxAgent {
+                AgentRecord {
                     live: false,
                     ..make_agent("gone")
                 },
-                GomuxAgent {
+                AgentRecord {
                     host: Some("aardvark".into()),
                     ..make_agent("alpha")
                 },
-                GomuxAgent {
+                AgentRecord {
                     status: Some("idle".into()),
                     ..make_agent("d")
                 },
@@ -543,20 +543,20 @@ mod tests {
         assert_eq!(hosts[2].agents[0].target, "zeta@workstation");
         assert!(bus_hosts(None).is_empty());
 
-        let named_snap = GomuxSnapshot {
+        let named_snap = AgentsSnapshot {
             gen: 1,
             host: Some("workstation".into()),
             dirs: Vec::new(),
             agents: vec![
-                GomuxAgent {
+                AgentRecord {
                     host: Some("aardvark".into()),
                     ..make_agent("far")
                 },
-                GomuxAgent {
+                AgentRecord {
                     host: Some("workstation".into()),
                     ..make_agent("here")
                 },
-                GomuxAgent {
+                AgentRecord {
                     host: Some("laptop".into()),
                     attached: None,
                     ..make_agent("far")
@@ -576,11 +576,11 @@ mod tests {
     #[test]
     fn attachable_unless_host_says_session_is_gone_and_unknown_status_reads_as_unknown() {
         assert!(bus_attachable(&make_agent("a")));
-        assert!(bus_attachable(&GomuxAgent {
+        assert!(bus_attachable(&AgentRecord {
             attached: None,
             ..make_agent("a")
         }));
-        assert!(!bus_attachable(&GomuxAgent {
+        assert!(!bus_attachable(&AgentRecord {
             attached: Some(false),
             ..make_agent("a")
         }));
@@ -886,18 +886,18 @@ mod tests {
 
     #[test]
     fn local_bus_name_and_find_bus_agent_distinguish_local_and_remote_targets() {
-        let snap = GomuxSnapshot {
+        let snap = AgentsSnapshot {
             gen: 1,
             host: Some("laptop-2".into()),
             dirs: Vec::new(),
             agents: vec![
-                GomuxAgent {
+                AgentRecord {
                     host: Some("laptop-2".into()),
                     session: "agent-wall-m2-agy".into(),
                     namespace: Some("agents".into()),
                     ..make_agent("wall-m2-agy")
                 },
-                GomuxAgent {
+                AgentRecord {
                     host: Some("workstation".into()),
                     session: "agent-glyph3d-lead".into(),
                     ..make_agent("glyph3d-lead")
@@ -914,7 +914,7 @@ mod tests {
         );
         assert_eq!(local_bus_name("glyph3d-lead@workstation", Some(&snap)), None);
         assert_eq!(local_bus_name("glyph3d-lead@workstation", None), None);
-        assert_eq!(gomux_screen_id("wall-m2-agy"), "gx-wall-m2-agy");
+        assert_eq!(agent_screen_id("wall-m2-agy"), "gx-wall-m2-agy");
 
         assert_eq!(
             find_bus_agent(Some(&snap), "wall-m2-agy")

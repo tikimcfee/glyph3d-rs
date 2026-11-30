@@ -1,4 +1,4 @@
-//! Locating and invoking gomuxai's `agent` CLI (`~/.local/bin/agent` or `PATH`), writing optional
+//! Locating and invoking rmuxai's `agent` CLI (`~/.local/bin/agent` or `PATH`), writing optional
 //! `--backend-config` session-directory overrides, and parsing RFC 3339 timestamps.
 //!
 //! Mirrors `native/src/agent_transcript/agent_cli.rs` and `native/src/launch_config.rs` without
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// Launch-config-equivalent settings for locating `agent` and configuring its session scan dirs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCliConfig {
-    /// Explicit path to gomuxai's `agent` binary (`~` is expanded). When `None`, [`AgentCli`]
+    /// Explicit path to rmuxai's `agent` binary (`~` is expanded). When `None`, [`AgentCli`]
     /// searches `PATH` first and then `~/.local/bin/agent`.
     pub agent_binary: Option<PathBuf>,
     /// Override for Claude Code's projects directory (`""` disables the harness).
@@ -26,7 +26,7 @@ pub struct AgentCliConfig {
     pub kimi_sessions_dir: Option<PathBuf>,
 }
 
-/// How to run gomuxai's `agent` binary.
+/// How to run rmuxai's `agent` binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentCli {
     /// Resolved executable path or bare program name.
@@ -60,7 +60,7 @@ impl AgentCli {
     }
 
     /// Build an [`AgentCli`] from [`AgentCliConfig`], writing any configured session directories
-    /// into a content-hashed gomuxai `--backend-config` JSON file in the system temp dir.
+    /// into a content-hashed rmuxai `--backend-config` JSON file in the system temp dir.
     pub fn from_config(cfg: &AgentCliConfig) -> Result<Self, String> {
         let cli = match &cfg.agent_binary {
             Some(bin) => Self::new(bin),
@@ -75,8 +75,8 @@ impl AgentCli {
 
     /// Attach session-directory overrides as a content-hashed `--backend-config` file.
     ///
-    /// Empty paths (`""`) are preserved verbatim because gomuxai treats `""` as turning that
-    /// harness off, and leading `~` is kept as written so gomuxai expands it itself.
+    /// Empty paths (`""`) are preserved verbatim because rmuxai treats `""` as turning that
+    /// harness off, and leading `~` is kept as written so rmuxai expands it itself.
     pub fn with_session_dirs(
         mut self,
         claude_projects_dir: Option<&Path>,
@@ -152,7 +152,7 @@ impl AgentCli {
         Ok(out.stdout)
     }
 
-    /// Query `agent sessions --dirs --json` for the per-harness directories gomuxai scans.
+    /// Query `agent sessions --dirs --json` for the per-harness directories rmuxai scans.
     pub fn dirs(&self) -> Result<Vec<SessionDir>, String> {
         let args = ["sessions", "--dirs", "--json"];
         let stdout = self.run(&args)?;
@@ -193,7 +193,7 @@ fn output_command(cmd: &mut Command) -> std::io::Result<std::process::Output> {
     cmd.output()
 }
 
-/// One directory gomuxai scans for one harness's sessions (`agent sessions --dirs --json`).
+/// One directory rmuxai scans for one harness's sessions (`agent sessions --dirs --json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDir {
     pub harness: String,
@@ -273,7 +273,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Locate gomuxai's `agent` binary: first on `PATH`, then `~/.local/bin/agent`, else `"agent"`.
+/// Locate rmuxai's `agent` binary: first on `PATH`, then `~/.local/bin/agent`, else `"agent"`.
 pub fn find_agent_binary() -> PathBuf {
     resolve_agent_binary_with(std::env::var_os("PATH").as_deref(), home_dir().as_deref())
 }
@@ -472,13 +472,13 @@ mod tests {
     #[test]
     fn from_config_writes_backend_config_before_subcommand() {
         let cfg = AgentCliConfig {
-            agent_binary: Some(PathBuf::from("/opt/gomuxai/agent")),
+            agent_binary: Some(PathBuf::from("/opt/rmuxai/agent")),
             claude_projects_dir: Some(PathBuf::from("~/my_claude_projects")),
             agy_brain_dir: Some(PathBuf::from("~/my_agy_brain")),
             kimi_sessions_dir: Some(PathBuf::new()),
         };
         let cli = AgentCli::from_config(&cfg).unwrap();
-        assert_eq!(cli.program, PathBuf::from("/opt/gomuxai/agent"));
+        assert_eq!(cli.program, PathBuf::from("/opt/rmuxai/agent"));
         let cfg_path = cli.app_config.as_ref().expect("backend config path written");
         let written: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(cfg_path).unwrap()).unwrap();

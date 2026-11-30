@@ -290,7 +290,7 @@ pub struct FileSnapshot {
     pub total: Option<usize>,
 }
 
-/// Normalized event record produced from a gomuxai `EVENTS.md` frame (`agentEvents.eventRecord`).
+/// Normalized event record produced from an rmuxai `EVENTS.md` frame (`agentEvents.eventRecord`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRecord {

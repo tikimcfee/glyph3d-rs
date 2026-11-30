@@ -6,7 +6,7 @@
 //! Direct port of `glyph3d-js/cli/gomux.go` and the host/status
 //! ordering of `wall/WallBus.js` (`crates/wall-core/src/bus.rs`).
 //!
-//! It also passes on who sent whom a message (2026-11-28, gomuxai e438f1c): a
+//! It also passes on who sent whom a message (2026-11-28, rmuxai e438f1c): a
 //! `message` line per step of a message (held, typed, delivered, unsent), from
 //! this host's store and, with `--hosts`, every peer's over the bus, and the
 //! snapshot's `messages` (the newest 50 per host). Every step of one message
@@ -62,7 +62,7 @@ pub struct FleetMessage {
 const SEEN_MESSAGES: usize = 4096;
 
 /// One agent entry in a [`FleetSnapshot`] (`gomuxNode` in `cli/gomux.go`, matching
-/// `wall_core::bus::GomuxAgent` field-for-field and in camelCase JSON).
+/// `wall_core::bus::AgentRecord` field-for-field and in camelCase JSON).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetAgent {
@@ -174,7 +174,7 @@ pub struct FleetHostGroup {
 }
 
 /// Published fleet snapshot (`gomuxSnapshot` in `cli/gomux.go`, matching
-/// `wall_core::bus::GomuxSnapshot`).
+/// `wall_core::bus::AgentsSnapshot`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetSnapshot {
     #[serde(default)]
@@ -663,7 +663,7 @@ impl FleetState {
                 return Ok(false);
             }
             // Export gains line types and fields over time, and a reader skips what it
-            // does not know (gomuxai's Export docs, 2026-11-28): until then a new type
+            // does not know (rmuxai's Export docs, 2026-11-28): until then a new type
             // (`message`) put this feed in error on every line of it.
             _ => return Ok(false),
         }
@@ -726,7 +726,7 @@ impl FleetState {
 /// Options for [`FleetFollower`] and [`export_once`].
 #[derive(Clone, Debug)]
 pub struct FleetOptions {
-    /// Explicit `--store <dir>` flags; empty lets gomuxai discover every live store on the host.
+    /// Explicit `--store <dir>` flags; empty lets rmuxai discover every live store on the host.
     pub dirs: Vec<PathBuf>,
     /// Optional `--hosts <hosts>` flag (`all` or comma-separated SSH hosts).
     pub hosts: String,
@@ -767,7 +767,7 @@ fn build_export_args(opts: &FleetOptions, follow: bool) -> Vec<String> {
 
 /// Run a single non-following `agent export --json --all -q` snapshot and fold its output.
 ///
-/// Note that without `--follow`, gomuxai pretty-prints the snapshot across multiple lines rather
+/// Note that without `--follow`, rmuxai pretty-prints the snapshot across multiple lines rather
 /// than emitting compact JSONL; [`FleetState::apply_json_stream`] accepts both formats.
 pub fn export_once(cli: &AgentCli, opts: &FleetOptions) -> Result<FleetSnapshot, String> {
     let owned_args = build_export_args(opts, false);
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn fleet_state_folds_export_stream_porting_gomux_test() {
+    fn fleet_state_folds_export_stream_as_the_go_relay_did() {
         let mut st = FleetState::new();
         let apply = |st: &mut FleetState, line: &str| st.apply_line(line).unwrap();
 

@@ -37,7 +37,7 @@ glyph-vt = { path = "../crates/glyph-vt" }
 # The door a command line reaches the running wall by: `wallctl <verb ...>`.
 wall-control = { path = "../crates/wall-control" }
 term-session = { path = "../crates/term-session" }
-# The wall's live gomuxai fleet, session list, and transcript streams (`agent` CLI).
+# The wall's live rmuxai fleet, session list, and transcript streams (`agent` CLI).
 agent-feed = { path = "../crates/agent-feed" }
 # The wall's runtime Slug font encoder, sprites, clusters, and growable atlas.
 glyph-font = { path = "../crates/glyph-font" }

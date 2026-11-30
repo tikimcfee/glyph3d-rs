@@ -214,10 +214,10 @@ pub struct Launcher {
     /// A config that failed to load: shown, and launching is refused until
     /// it loads (`r`), because the launch would silently drop it.
     pub config_error: Option<String>,
-    /// Newest first, as gomuxai lists them; listed on first use, and again
+    /// Newest first, as rmuxai lists them; listed on first use, and again
     /// on reload.
     sessions: Option<Vec<SessionInfo>>,
-    /// Where gomuxai looked (`agent sessions --dirs`, one line), or why the
+    /// Where rmuxai looked (`agent sessions --dirs`, one line), or why the
     /// listing failed.
     session_dirs_report: String,
     /// The file the last launch wrote, kept so a launch can be repeated.
@@ -496,7 +496,7 @@ impl Launcher {
         }
     }
 
-    /// The recent sessions, listed once by gomuxai's `agent sessions`
+    /// The recent sessions, listed once by rmuxai's `agent sessions`
     /// (top-level sessions only: a subagent is opened by its id or path).
     /// A listing that fails says why in the status line and the sidebar.
     pub fn sessions(&mut self) -> &[SessionInfo] {
@@ -543,7 +543,7 @@ impl Launcher {
         self.session_path = paths[i as usize].clone();
     }
 
-    /// Where gomuxai looks for sessions, or why it couldn't list them.
+    /// Where rmuxai looks for sessions, or why it couldn't list them.
     pub fn session_dirs_report(&self) -> &str {
         match self.sessions {
             None => "not listed yet (◄/► on the session field lists them)",
@@ -652,7 +652,7 @@ fn dial(v: f64, dir: i32, step: f64, lo: f64, hi: f64) -> f64 {
 
 /// What a launch passes as `agent_session`: a path that names a file
 /// (relative to `cwd`) made absolute, as the other scene paths are; anything
-/// else (a session id, an agent's name) as typed, for gomuxai to resolve.
+/// else (a session id, an agent's name) as typed, for rmuxai to resolve.
 /// With no `cwd` (a save into the user's own file), as typed.
 fn session_arg(typed: &str, cwd: Option<&Path>) -> String {
     let typed = typed.trim();

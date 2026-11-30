@@ -1,4 +1,4 @@
-//! The agent sessions browser's state: the list gomuxai's `agent` CLI gives
+//! The agent sessions browser's state: the list rmuxai's `agent` CLI gives
 //! (`AgentCli::sessions`, read when the browser first opens and again on
 //! refresh), where it looked (`dirs`, `describe_dirs`), the search text and
 //! the harness tab, and the load that turns a row into a relayout. The F7
@@ -17,7 +17,7 @@ pub struct SessionBrowser {
     /// The last `agent sessions --json`, or why there is none; None until
     /// the browser first opens.
     list: Option<Result<Vec<SessionInfo>, String>>,
-    /// Where gomuxai looked (`agent sessions --dirs --json`), or why it
+    /// Where rmuxai looked (`agent sessions --dirs --json`), or why it
     /// couldn't say.
     dirs_report: Result<String, String>,
     filter: String,

@@ -1172,7 +1172,7 @@ impl WindowState {
                 }
 
                 if *session_browser_open {
-                    // Listed by gomuxai (`agent sessions --json`, and where it
+                    // Listed by rmuxai (`agent sessions --json`, and where it
                     // looked: `--dirs`), read again on ⟳.
                     let list_sessions = |report: &mut Result<String, String>| -> Result<Vec<crate::agent_transcript::SessionInfo>, String> {
                         let agent = crate::agent_transcript::AgentCli::from_launch_config(

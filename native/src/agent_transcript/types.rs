@@ -3,7 +3,7 @@
 //! [`AgentSession::linearize_events`] maps the session's events
 //! ([`super::events`]) to [`TranscriptEvent`]s 1:1, in the order the stream
 //! added them: a prompt, a thinking block, a reply, a harness record, and a
-//! tool call by the action gomuxai's tool table gave it (read, edit and
+//! tool call by the action rmuxai's tool table gave it (read, edit and
 //! write calls that returned become file beats, `bash` a command beat,
 //! anything else a tool beat, noise included). A tool whose result landed
 //! later is one beat, as its latest update left it.
@@ -18,7 +18,7 @@ use super::events::{
 
 impl AgentSession {
     /// The session's beats, one per event, in event order. A file beat's
-    /// shown text is the event's own `file` text where gomuxai carries it,
+    /// shown text is the event's own `file` text where rmuxai carries it,
     /// else the revision the engine holds for that beat.
     pub fn linearize_events(&self, revision_engine: Option<&RevisionEngine>) -> Vec<TranscriptEvent> {
         self.events
@@ -142,7 +142,7 @@ pub struct FileActionRecord {
     pub file_path: String,
     pub action: FileActionKind,
     pub summary: String,
-    /// The target's text as the call saw or left it, where gomuxai has it.
+    /// The target's text as the call saw or left it, where rmuxai has it.
     pub file: Option<FileText>,
     /// An edit's hunks: `meta.patch`, the result's own diff.
     pub hunks: Vec<DiffHunkRecord>,
@@ -187,7 +187,7 @@ impl FileActionRecord {
     }
 }
 
-/// `meta.patch`: the result's structuredPatch hunks, as gomuxai keeps them.
+/// `meta.patch`: the result's structuredPatch hunks, as rmuxai keeps them.
 fn patch_hunks(tool: &ToolEvent) -> Vec<DiffHunkRecord> {
     let Some(patch) = tool.meta.as_ref().and_then(|m| m.get("patch")).and_then(|p| p.as_array()) else {
         return Vec::new();
@@ -214,7 +214,7 @@ fn input_text(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| input.get(*k)?.as_str().map(str::to_string))
 }
 
-/// An edit's replacements, from its input, read by the keys gomuxai's tool
+/// An edit's replacements, from its input, read by the keys rmuxai's tool
 /// table reads them by (`countReplacements` in its `tools.go`): `edits[]`
 /// or the input itself; `old_string` / `new_string` / `replace_all`, else
 /// agy's `TargetContent` / `ReplacementContent` / `AllowMultiple`.

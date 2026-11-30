@@ -4,7 +4,7 @@
 # stub when a SIGKILL lands during its policy assessment (kernel log: "ASP: Sleep
 # interrupted ... signal 0x100", then "Security policy would not allow process"): the
 # process dies of SIGKILL having printed nothing. It hit tools/wall-smoke.sh's stub `agent`
-# on 2026-11-28, and gomuxai (rmuxai) met the same on its macOS work. The fix there, and
+# on 2026-11-28, and rmuxai met the same on its macOS work. The fix there, and
 # here: right after creating one, exec it once with a no-op, and retry only that no-op,
 # only when it died of SIGKILL having printed nothing, a bounded number of times. The
 # assessment then lands on the warm-up and no real step is ever retried.

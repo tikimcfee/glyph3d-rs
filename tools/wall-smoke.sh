@@ -31,7 +31,7 @@ mkdir -m 700 -p "$D/bin"
 export G3D_TERMD_DIR="$D"
 export GLYPH_WALL_CLIPBOARD="memory"
 
-# Isolate the smoke window from the host's live gomuxai fleet (same pattern as
+# Isolate the smoke window from the host's live rmuxai fleet (same pattern as
 # tools/wall-smoke-agents.sh): return an empty snapshot/session list on PATH.
 cat >"$D/bin/agent" <<'EOF'
 #!/bin/sh

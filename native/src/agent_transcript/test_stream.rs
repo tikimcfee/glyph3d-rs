@@ -1,5 +1,5 @@
 //! Event streams written in EVENTS.md's form, for tests that need a session
-//! of a particular shape (ten turns, two writes) that gomuxai's corpus
+//! of a particular shape (ten turns, two writes) that rmuxai's corpus
 //! doesn't hold. The corpus itself (`tools/vendor/gomuxai/`) is what holds
 //! the reader to the contract; these only build sessions to stage.
 

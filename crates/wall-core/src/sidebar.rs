@@ -2,10 +2,10 @@
 //!
 //! - **Bus model (`wall/WallBus.js`)**: [`AgentStatus`] (`BUS_STATUSES` /
 //!   `busStatus`), [`bus_target`], [`is_bus_target`], [`local_bus_name`],
-//!   [`gomux_screen_id`], [`bus_attachable`], [`bus_hosts`], and
+//!   [`agent_screen_id`], [`bus_attachable`], [`bus_hosts`], and
 //!   [`resolve_agent_on_wall`].
 //! - **Sidebar list**: [`build_sidebar`], turning the wall's terminals,
-//!   groups, folded-group set, focused terminal id, gomuxai bus snapshot and
+//!   groups, folded-group set, focused terminal id, rmuxai bus snapshot and
 //!   [`SidebarMode`] into ONE list of plain rows ([`SidebarRow`]): a terminal
 //!   and the agent it shows are one [`EntryRow`], an agent with no terminal on
 //!   the wall is a row of its own, and the list is sectioned by group or by
@@ -27,7 +27,7 @@ use crate::config::GroupLayout;
 // WallBus pure model (`wall/WallBus.js`)
 // ---------------------------------------------------------------------------
 
-/// Status of a gomuxai agent (`BUS_STATUSES` / `busStatus` in `wall/WallBus.js`),
+/// Status of an rmuxai agent (`BUS_STATUSES` / `busStatus` in `wall/WallBus.js`),
 /// ordered by urgency rank (`0` most urgent ..= `5` ended).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AgentStatus {
@@ -47,7 +47,7 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
-    /// Parse a raw status word from gomuxai (`busStatus` in `wall/WallBus.js`).
+    /// Parse a raw status word from rmuxai (`busStatus` in `wall/WallBus.js`).
     /// Unknown or empty strings map to [`AgentStatus::Unknown`].
     pub fn parse(status: &str) -> Self {
         match status {
@@ -141,11 +141,11 @@ pub fn local_bus_name<'a>(target: &'a str, snap_host: &str) -> Option<&'a str> {
     }
 }
 
-/// The `g3d-termd` terminal id `gomuxai`'s `termd` backend spawns an agent in:
+/// The `g3d-termd` terminal id `rmuxai`'s `termd` backend spawns an agent in:
 /// `"gx-"` followed by `name` sanitized (`[^A-Za-z0-9._-]` -> `'_'`) and
 /// truncated to 61 characters (`64` bytes total max; `gomuxScreenId` in
 /// `wall/WallBus.js`).
-pub fn gomux_screen_id(name: &str) -> String {
+pub fn agent_screen_id(name: &str) -> String {
     let mut out = String::with_capacity(3 + name.len().min(61));
     out.push_str("gx-");
     for ch in name.chars().take(61) {
@@ -166,7 +166,7 @@ pub const fn bus_attachable(attached: Option<bool>) -> bool {
     !matches!(attached, Some(false))
 }
 
-/// One raw agent record in a gomuxai fleet snapshot (`snap.agents[i]`).
+/// One raw agent record in an rmuxai fleet snapshot (`snap.agents[i]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BusAgentInput {
     pub name: String,
@@ -203,12 +203,12 @@ impl BusStale {
     }
 }
 
-/// Raw gomuxai fleet snapshot (`wall.busSnapshot()` / `/api/agents`).
+/// Raw rmuxai fleet snapshot (`wall.busSnapshot()` / `/api/agents`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BusSnapshot {
     /// Local host name reported by the daemon (`""` when unnamed).
     pub host: String,
-    /// Diagnostic reason when gomuxai is unavailable (e.g. `"agent CLI not found"`).
+    /// Diagnostic reason when rmuxai is unavailable (e.g. `"agent CLI not found"`).
     pub reason: String,
     /// Raw agent list (both live and ended).
     pub agents: Vec<BusAgentInput>,
@@ -298,7 +298,7 @@ pub fn bus_hosts(snap: &BusSnapshot) -> Vec<BusHost> {
 /// 1. A terminal whose `attached` target equals `agent.target`.
 /// 2. On the first host (`host_index == 0`, the local host when present):
 ///    a terminal whose `attached` target equals `agent.name`, else a terminal
-///    whose id equals `gomux_screen_id(&agent.name)`.
+///    whose id equals `agent_screen_id(&agent.name)`.
 pub fn resolve_agent_on_wall(
     agent: &BusAgent,
     host_index: usize,
@@ -312,7 +312,7 @@ pub fn resolve_agent_on_wall(
         if let Some(&tid) = attached_to.get(agent.name.as_str()) {
             return Some(tid.to_string());
         }
-        let gx = gomux_screen_id(&agent.name);
+        let gx = agent_screen_id(&agent.name);
         if terminal_ids.contains(gx.as_str()) {
             return Some(gx);
         }
@@ -1256,9 +1256,9 @@ mod tests {
         assert_eq!(local_bus_name("lead@box-a", ""), None);
         assert_eq!(local_bus_name("-bad", "box-a"), None);
 
-        assert_eq!(gomux_screen_id("wall-lead"), "gx-wall-lead");
-        assert_eq!(gomux_screen_id("a/b c"), "gx-a_b_c");
-        assert_eq!(gomux_screen_id(&"x".repeat(80)).len(), 64);
+        assert_eq!(agent_screen_id("wall-lead"), "gx-wall-lead");
+        assert_eq!(agent_screen_id("a/b c"), "gx-a_b_c");
+        assert_eq!(agent_screen_id(&"x".repeat(80)).len(), 64);
     }
 
     fn term(id: &str, name: &str, group: Option<&str>, attached: Option<&str>) -> SidebarTerminal {

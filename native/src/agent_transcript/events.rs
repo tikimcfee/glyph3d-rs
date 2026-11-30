@@ -1,9 +1,9 @@
-//! gomuxai's agent event stream, read into an [`AgentSession`].
+//! rmuxai's agent event stream, read into an [`AgentSession`].
 //!
-//! `agent transcript <session>` (gomuxai, the one reader of agent
+//! `agent transcript <session>` (rmuxai, the one reader of agent
 //! transcripts) prints one session as JSON lines: a `session` line, then an
 //! `event` line per prompt, thinking block, reply, tool call and harness
-//! record, in transcript order, never grouped. The contract is gomuxai's
+//! record, in transcript order, never grouped. The contract is rmuxai's
 //! `docs/EVENTS.md`; its conformance corpus is vendored under
 //! `tools/vendor/gomuxai/` and read by this module's tests. Nothing here reads
 //! a harness's transcript.
@@ -28,7 +28,7 @@ use std::io::BufRead;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// A harness gomuxai reads, spelled as gomuxai spells it.
+/// A harness rmuxai reads, spelled as rmuxai spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HarnessKind {
     Claude,
@@ -39,7 +39,7 @@ pub enum HarnessKind {
 impl HarnessKind {
     pub const ALL: [HarnessKind; 3] = [HarnessKind::Claude, HarnessKind::Agy, HarnessKind::Kimi];
 
-    /// gomuxai's name for the harness (a Session's `harness`).
+    /// rmuxai's name for the harness (a Session's `harness`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -64,7 +64,7 @@ impl HarnessKind {
 
 /// A Session as EVENTS.md describes it: the stream's `session` line, and
 /// each entry of `agent sessions --json`. An absent string is empty, as
-/// gomuxai omits empty fields.
+/// rmuxai omits empty fields.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
@@ -112,7 +112,7 @@ impl SessionInfo {
     }
 }
 
-/// The gomuxai workgroup agent that owns a session.
+/// The rmuxai workgroup agent that owns a session.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Workgroup {
     pub name: String,
@@ -155,7 +155,7 @@ pub enum PromptOrigin {
     Human,
     /// Sent while the agent was busy (mid-turn).
     Queued,
-    /// gomuxai's held-message delivery.
+    /// rmuxai's held-message delivery.
     Delivered,
     /// A background task reporting back.
     TaskNotification,
@@ -277,7 +277,7 @@ impl FileText {
 }
 
 /// A tool call (EVENTS.md, `tool`). `action`, `target`, `detail` and `meta`
-/// come from gomuxai's one tool table (`transcript.SummarizeTool`).
+/// come from rmuxai's one tool table (`transcript.SummarizeTool`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ToolEvent {
     pub name: String,
@@ -407,7 +407,7 @@ pub enum Applied {
     Updated(usize),
 }
 
-/// One agent session: what gomuxai says it is, and its events in the order
+/// One agent session: what rmuxai says it is, and its events in the order
 /// their adds arrived, each as its latest update left it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentSession {

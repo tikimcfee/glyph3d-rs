@@ -29,7 +29,7 @@ D="/tmp/g3d-menu-$$"
 mkdir -m 700 -p "$D/bin"
 export G3D_TERMD_DIR="$D"
 
-# Isolate the smoke window from the host's live gomuxai fleet.
+# Isolate the smoke window from the host's live rmuxai fleet.
 cat >"$D/bin/agent" <<'EOF'
 #!/bin/sh
 while [ $# -gt 0 ]; do

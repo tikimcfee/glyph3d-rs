@@ -39,8 +39,8 @@ use term_cells::{Modes, Screen};
 use crate::agent_view::{self, AgentViewDims};
 use crate::bus::{
     attach_argv, bus_attachable, bus_hosts, find_bus_agent, find_departed_bus_agent,
-    gomux_screen_id,
-    is_bus_target, local_bus_name, GomuxSnapshot,
+    agent_screen_id,
+    is_bus_target, local_bus_name, AgentsSnapshot,
 };
 use crate::camera::{CameraPose, ScreenBox, WallCamera};
 use crate::chord::{self, is_link_open_mods, is_paste_chord};
@@ -473,9 +473,9 @@ pub struct TitleBarFrame {
     pub name: String,
     /// Full display text (`name`, or `"<name> · <status>"` when `agent_status` is `Some`).
     pub text: String,
-    /// Attached gomuxai agent target (`name` or `name@host`) from the store, if any.
+    /// Attached rmuxai agent target (`name` or `name@host`) from the store, if any.
     pub attached_agent: Option<String>,
-    /// Live gomuxai agent status when attached and present in the bus snapshot.
+    /// Live rmuxai agent status when attached and present in the bus snapshot.
     pub agent_status: Option<AgentStatus>,
     /// `false` when the terminal's name has been handed off to its map label.
     pub text_visible: bool,
@@ -523,9 +523,9 @@ pub struct MapLabelFrame {
     pub name: String,
     /// Full display text (`name`, or `"<name> · <status>"` when `agent_status` is `Some`).
     pub text: String,
-    /// Attached gomuxai agent target (`name` or `name@host`) from the store, if any.
+    /// Attached rmuxai agent target (`name` or `name@host`) from the store, if any.
     pub attached_agent: Option<String>,
-    /// Live gomuxai agent status when attached and present in the bus snapshot.
+    /// Live rmuxai agent status when attached and present in the bus snapshot.
     pub agent_status: Option<AgentStatus>,
     pub focused: bool,
     pub hovered: bool,
@@ -664,7 +664,7 @@ struct WallCore {
     /// to `WallCore::now_ms` once `tick()` begins advancing, so real elapsed time drives
     /// grace escalation without sub-ms rounding drift or clamped-`dt_secs` lag.
     termd_epoch_anchor: Option<(u64, f64)>,
-    bus: Option<GomuxSnapshot>,
+    bus: Option<AgentsSnapshot>,
     bus_reason: String,
     /// `Some` while the host's fleet feed is down: `bus` is the fleet as it last was.
     bus_stale: Option<crate::sidebar::BusStale>,
@@ -4235,7 +4235,7 @@ impl WallApi for WallCore {
             .or_else(|| {
                 local_name
                     .as_deref()
-                    .map(gomux_screen_id)
+                    .map(agent_screen_id)
                     .filter(|gx| self.model.terminal(gx).is_some())
             });
         if let Some(id) = open {
@@ -4282,7 +4282,7 @@ impl WallApi for WallCore {
         });
         if self.agents_extra_connected {
             if let Some(ref ln) = local_name {
-                let gx_id = gomux_screen_id(ln);
+                let gx_id = agent_screen_id(ln);
                 self.model.push_effect(WallEffect::ReattachTerminal {
                     id: gx_id.clone(),
                     fallback_argv: argv,
@@ -4308,7 +4308,7 @@ impl WallApi for WallCore {
         Ok(AttachOutcome {
             id: local_name
                 .as_deref()
-                .map(gomux_screen_id)
+                .map(agent_screen_id)
                 .unwrap_or_else(|| "pending".to_owned()),
             existing: false,
         })
@@ -5981,10 +5981,10 @@ impl Wall {
         dismissed
     }
 
-    /// Update the gomuxai agent bus snapshot.
+    /// Update the rmuxai agent bus snapshot.
     pub fn set_bus_snapshot(
         &mut self,
-        snapshot: Option<GomuxSnapshot>,
+        snapshot: Option<AgentsSnapshot>,
         reason: impl Into<String>,
     ) {
         self.router.context.bus = snapshot;
@@ -6176,12 +6176,12 @@ impl Wall {
         self.router.context.platform
     }
 
-    /// Latest gomuxai agent bus snapshot set via [`Self::set_bus_snapshot`], if any.
-    pub fn bus_snapshot(&self) -> Option<&GomuxSnapshot> {
+    /// Latest rmuxai agent bus snapshot set via [`Self::set_bus_snapshot`], if any.
+    pub fn bus_snapshot(&self) -> Option<&AgentsSnapshot> {
         self.router.context.bus.as_ref()
     }
 
-    /// Diagnostic reason paired with [`Self::bus_snapshot`] when gomuxai is unavailable.
+    /// Diagnostic reason paired with [`Self::bus_snapshot`] when rmuxai is unavailable.
     pub fn bus_reason(&self) -> &str {
         &self.router.context.bus_reason
     }

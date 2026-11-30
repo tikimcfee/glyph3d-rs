@@ -1374,7 +1374,7 @@ mod tests {
     /// Build a realistic stub `agent` shell script that understands:
     ///   `agent transcript <path> [--until U] [--from F] [--follow] [-q]`
     /// Where `<path>` stores raw `EVENTS.md` JSONL lines whose `"at"` equals each line's byte
-    /// offset in `<path>` (matching real gomuxai transcripts!).
+    /// offset in `<path>` (matching real rmuxai transcripts!).
     fn install_transcript_stub(dir: &Path) -> (AgentCli, PathBuf, PathBuf) {
         let stub = dir.join("agent");
         let pid_file = dir.join("follow.pid");

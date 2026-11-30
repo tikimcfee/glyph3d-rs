@@ -75,16 +75,16 @@ pub struct LaunchConfig {
     pub field_mode: Option<GlyphFieldMode>,
     #[serde(default, with = "value_enum")]
     pub present_mode: Option<PresentMode>,
-    /// gomuxai's `agent`, which lists and reads agent sessions
+    /// rmuxai's `agent`, which lists and reads agent sessions
     /// (`agent_transcript::agent_cli`); unset is `agent` on PATH.
     pub agent_binary: Option<PathBuf>,
     /// The hosts whose agents the wall lists, passed to `agent export` as `--hosts`:
     /// `"all"` (every host on the bus), `"h1,h2"`, or `""` for this machine only. Unset is
     /// `"all"`, as the JS wall's relay ran (`serve --gomuxai-hosts all`).
     pub agent_hosts: Option<String>,
-    /// Where gomuxai looks for each harness's sessions: a path is the only
+    /// Where rmuxai looks for each harness's sessions: a path is the only
     /// place it looks, `""` turns the harness off, unset is the app's own
-    /// default locations that exist. Passed to gomuxai as its app config
+    /// default locations that exist. Passed to rmuxai as its app config
     /// (the same keys).
     pub claude_projects_dir: Option<PathBuf>,
     pub agy_brain_dir: Option<PathBuf>,
@@ -93,7 +93,7 @@ pub struct LaunchConfig {
     /// reads it.
     pub repo_presets: Option<Vec<String>>,
     /// `--agent-session`: a session id (or the start of only one), a
-    /// gomuxai agent's name, or a transcript's path.
+    /// rmuxai agent's name, or a transcript's path.
     pub agent_session: Option<String>,
     pub frames: Option<u32>,
     /// The file's `[section]` tables: runtime overrides for `config::Settings`,
@@ -253,7 +253,7 @@ mod tests {
             field_mode = "derived"
             claude_projects_dir = "~/my_claude_projects"
             agy_brain_dir = "~/my_antigravity_brain"
-            agent_binary = "/opt/gomuxai/agent"
+            agent_binary = "/opt/rmuxai/agent"
             kimi_sessions_dir = ""
             repo_presets = [".", "~/src/big-repo"]
             agent_session = "~/sessions/my_session.jsonl"
@@ -280,9 +280,9 @@ mod tests {
         assert_eq!(cfg.repo_presets, Some(vec![".".to_string(), "~/src/big-repo".to_string()]));
         assert_eq!(cfg.agent_session, Some("~/sessions/my_session.jsonl".to_string()));
 
-        // The dirs reach gomuxai as its app config, key for key, "" included.
+        // The dirs reach rmuxai as its app config, key for key, "" included.
         let agent = crate::agent_transcript::AgentCli::from_launch_config(&cfg).expect("the app config writes");
-        assert_eq!(agent.program, PathBuf::from("/opt/gomuxai/agent"));
+        assert_eq!(agent.program, PathBuf::from("/opt/rmuxai/agent"));
         let written = std::fs::read_to_string(agent.app_config.as_ref().expect("dirs are set")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(json, serde_json::json!({

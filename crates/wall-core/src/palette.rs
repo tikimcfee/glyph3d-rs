@@ -5,7 +5,7 @@
 //! - [`direct_token_input`] and [`is_bare_token_command`]: inline `wall.token`
 //!   and `#token=…` query shortcuts.
 //! - [`palette_items`]: builds the full list of terminals (hidden ones marked),
-//!   groups, gomuxai agents by host, and context-sensitive action verbs in tree
+//!   groups, rmuxai agents by host, and context-sensitive action verbs in tree
 //!   order (empty query) or gap-score rank order (non-empty query).
 //! - [`choose_item`] and [`Palette`]: mode transitions (`Find`, `Rename`,
 //!   `Token`), selection clamping, and what `Enter` runs.
@@ -140,7 +140,7 @@ pub struct PaletteTerminal {
     pub hidden: bool,
     /// Last non-empty screen line (`t.preview`).
     pub preview: String,
-    /// Attached gomuxai agent target, if any (`t.attached`).
+    /// Attached rmuxai agent target, if any (`t.attached`).
     pub attached: Option<String>,
 }
 

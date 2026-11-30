@@ -370,14 +370,14 @@ fn bus_status_word(status: Option<&str>) -> &'static str {
     }
 }
 
-/// Whether a listed gomuxai agent has a live session to attach to (`busAttachable` in `WallBus.js`).
+/// Whether a listed rmuxai agent has a live session to attach to (`busAttachable` in `WallBus.js`).
 pub fn bus_attachable(attached: Option<bool>) -> bool {
     attached != Some(false)
 }
 
-/// Display terminal id for a local gomuxai agent's direct `termd` subscription
+/// Display terminal id for a local rmuxai agent's direct `termd` subscription
 /// (`gomuxScreenId` in `WallBus.js`).
-pub fn gomux_screen_id(name: &str) -> String {
+pub fn agent_screen_id(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -586,7 +586,7 @@ pub struct ConfigSearchGroup {
     pub items: Vec<ConfigSearchItem>,
 }
 
-/// One gomuxai agent entry in [`BusHostGroup`] (`wall.bus`).
+/// One rmuxai agent entry in [`BusHostGroup`] (`wall.bus`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusAgentEntry {
     pub name: String,
@@ -597,7 +597,7 @@ pub struct BusAgentEntry {
     pub attached: Option<bool>,
 }
 
-/// Host group of live gomuxai agents (`WallBus.hosts()`).
+/// Host group of live rmuxai agents (`WallBus.hosts()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusHostGroup {
     pub host: String,
@@ -858,7 +858,7 @@ pub trait WallApi {
         None
     }
 
-    // ── gomuxai bus, Agent View & relay token ────────────────────────────
+    // ── rmuxai bus, Agent View & relay token ────────────────────────────
     fn bus_view(&self) -> BusView;
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String>;
@@ -2577,7 +2577,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                             out.push(id);
                         }
                     }
-                    let gx = gomux_screen_id(&a.name);
+                    let gx = agent_screen_id(&a.name);
                     if wall.has_terminal(&gx) && seen.insert(gx.clone()) {
                         out.push(gx);
                     }
@@ -3696,7 +3696,7 @@ mod tests {
             let id = if target.contains('@') {
                 "term-remote-1".to_string()
             } else {
-                gomux_screen_id(target)
+                agent_screen_id(target)
             };
             self.add_term(&id, false);
             self.attached_map.insert(id.clone(), target.to_string());

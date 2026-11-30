@@ -36,7 +36,7 @@ pub(super) struct EguiUi {
     /// the glyph field is and what it did this frame. Independent of the
     /// Debug window; closed by default.
     pub(super) hud_open: bool,
-    /// Where gomuxai looked (`agent sessions --dirs --json`, one line), or
+    /// Where rmuxai looked (`agent sessions --dirs --json`, one line), or
     /// why it couldn't say.
     pub(super) session_dirs_report: Result<String, String>,
     /// Why the last session the browser tried to load didn't load.

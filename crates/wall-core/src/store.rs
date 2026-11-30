@@ -1,7 +1,7 @@
 //! Port of `wall/WallStore.js`: the wall's durable state persisted as a JSON file on disk
 //! in place of browser `localStorage`.
 //!
-//! Stores terminal positions, custom names, attached gomuxai targets, hidden flags, groups
+//! Stores terminal positions, custom names, attached rmuxai targets, hidden flags, groups
 //! (including split trees), panel placements and sizes (`sidebar`, `status`, `settings`,
 //! `help`, and the palette's size), dialled configuration overrides, fullscreen state and per-terminal fullscreen text sizes,
 //! and Agent View entries. Each store instance is scoped by a name passed at construction
@@ -760,7 +760,7 @@ impl WallStore {
         self.persist();
     }
 
-    /// The gomuxai agent (`name` or `name@host`) terminal `id` was opened to attach to, if any.
+    /// The rmuxai agent (`name` or `name@host`) terminal `id` was opened to attach to, if any.
     pub fn attached(&self, id: &str) -> Option<&str> {
         self.attached
             .get(id)
@@ -768,7 +768,7 @@ impl WallStore {
             .filter(|s| !s.is_empty())
     }
 
-    /// Record or clear (`None` / empty) the gomuxai agent target attached by terminal `id`.
+    /// Record or clear (`None` / empty) the rmuxai agent target attached by terminal `id`.
     pub fn set_attached(&mut self, id: &str, target: Option<&str>) {
         match target.filter(|t| !t.is_empty()) {
             Some(t) => {
