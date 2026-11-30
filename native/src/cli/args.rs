@@ -126,9 +126,9 @@ pub struct Cli {
     /// Text file to stage (UTF-8); default: this crate's main.rs
     #[arg(long, value_name = "PATH")]
     pub render_file: Option<PathBuf>,
-    /// Load an agent session into an Agent Carrel: a session id (or the start of only one), a gomuxai
+    /// Load an agent session into an Agent Carrel: a session id (or the start of only one), an rmuxai
     /// agent's name, or a transcript's path (Claude Code, Antigravity or Kimi Code), read through
-    /// gomuxai's `agent transcript` (`agent sessions` lists them)
+    /// rmuxai's `agent transcript` (`agent sessions` lists them)
     #[arg(long, value_name = "SESSION")]
     pub agent_session: Option<String>,
     /// Sliding window limit for Agent Carrel turn/beat deck (default 20)
@@ -319,7 +319,7 @@ pub struct Cli {
     /// to the most recent pick.
     #[arg(skip)]
     pub ops: Vec<Op>,
-    /// How to run gomuxai's `agent` (the launch config's `agent_binary` and
+    /// How to run rmuxai's `agent` (the launch config's `agent_binary` and
     /// session dirs; else `agent` on PATH).
     #[arg(skip)]
     pub agent: crate::agent_transcript::AgentCli,
