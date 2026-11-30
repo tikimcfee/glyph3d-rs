@@ -148,6 +148,8 @@ pub enum ChordAction {
     HideFocused,
     /// Hold to close the focused terminal (starts the hold ring on non-repeat press).
     HoldCloseFocused,
+    /// Close the focused terminal at once (`⌘W`, as a tab closes).
+    CloseFocused,
     /// Split the focused terminal right or down.
     Split(SplitDir),
     /// Focus the pane (or canvas window) in `PaneDir`.
@@ -268,6 +270,24 @@ pub const KEYMAP: &[WallChord] = &[
         key: "\\",
         does: "open a new terminal",
         action: Some(ChordAction::Spawn),
+    },
+    WallChord {
+        section: SectionId::Terminals,
+        code: "KeyT",
+        shift: Some(false),
+        mode: None,
+        key: "T",
+        does: "open a new terminal",
+        action: Some(ChordAction::Spawn),
+    },
+    WallChord {
+        section: SectionId::Terminals,
+        code: "KeyW",
+        shift: Some(false),
+        mode: None,
+        key: "W",
+        does: "close the focused terminal (ends it)",
+        action: Some(ChordAction::CloseFocused),
     },
     WallChord {
         section: SectionId::Terminals,
@@ -1133,6 +1153,13 @@ pub fn resolve_chord_action(
                 ctx.focused_id.map(|id| WallCommand::HoldClose(id.to_string()))
             } else {
                 None
+            }
+        }
+        ChordAction::CloseFocused => {
+            if repeat {
+                None
+            } else {
+                ctx.focused_id.map(|id| verb(["wall.close", id]))
             }
         }
         ChordAction::Split(dir) => Some(verb(["wall.split", dir.as_str()])),

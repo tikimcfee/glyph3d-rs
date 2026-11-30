@@ -983,6 +983,24 @@ fn chord_d_splits_and_new_terminal_lands_as_pane() {
     assert!(h.wall.terminal(&t3).expect("t3").rows < orig_rows);
 }
 
+/// The native window's shortcuts are a terminal app's: ⌘T opens a new
+/// terminal and ⌘W closes the focused one at once, as a tab closes.
+#[test]
+fn cmd_t_opens_a_terminal_and_cmd_w_closes_the_focused_one() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.key_press("t", "KeyT", MODS_META);
+    h.settle();
+    let t2 = "t2".to_owned();
+    assert!(h.wall.terminal(&t2).is_some(), "Cmd+T must open t2");
+    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+
+    h.key_press("w", "KeyW", MODS_META);
+    h.settle();
+    assert!(h.wall.terminal(&t2).is_none(), "Cmd+W must close the focused t2");
+    assert!(h.wall.terminal(&t1).is_some(), "t1 was not focused and stays");
+}
+
 /// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
 /// new split group's, a group's takes the new pane in, and leaving restores
 /// the panes' canvas sizes (halves of the canvas size, not of the fullscreen one).
