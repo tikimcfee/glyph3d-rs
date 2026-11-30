@@ -994,7 +994,12 @@ fn draw_plain_row(
         ui.painter()
             .set(bg_idx, egui::Shape::rect_filled(full_rect, 0.0, ACTIVE_ROW_BG));
     }
-    ui.interact(full_rect, ui.next_auto_id(), egui::Sense::click())
+    // `next_auto_id` does not advance the counter: without the skip, the
+    // widget after this row (a separator, say) takes the same id, and its
+    // rect replaces the row's for hovering and clicks.
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    ui.interact(full_rect, id, egui::Sense::click())
 }
 
 #[expect(
