@@ -128,7 +128,7 @@ impl SessionBrowser {
         let nested = nest_subagents(all);
         if nested.is_empty() {
             state.empty_line = Some(
-                "gomuxai found no sessions. Point claude_projects_dir, agy_brain_dir or \
+                "rmuxai found no sessions. Point claude_projects_dir, agy_brain_dir or \
                  kimi_sessions_dir in launch_config.toml elsewhere, or set one to \"\" \
                  to skip that app."
                     .to_string(),

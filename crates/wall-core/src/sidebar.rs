@@ -730,7 +730,7 @@ pub struct AgentsStaleNotice {
 /// Empty-state row shown when no live agents are listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentsEmptyNotice {
-    /// `"no gomuxai on this relay"` when `reason` is present, else `"no live agents"`.
+    /// `"agents unavailable"` when `reason` is present, else `"no live agents"`.
     pub text: &'static str,
     /// Hover tooltip reason, if any.
     pub reason: Option<String>,
@@ -1163,7 +1163,7 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
         text: if input.bus.reason.is_empty() {
             "no live agents"
         } else {
-            "no gomuxai on this relay"
+            "agents unavailable"
         },
         reason: (!input.bus.reason.is_empty()).then(|| input.bus.reason.clone()),
     });
@@ -1756,7 +1756,7 @@ mod tests {
         assert_eq!(
             empty_missing_cli.agents_empty,
             Some(AgentsEmptyNotice {
-                text: "no gomuxai on this relay",
+                text: "agents unavailable",
                 reason: Some("agent not in PATH".to_string()),
             })
         );

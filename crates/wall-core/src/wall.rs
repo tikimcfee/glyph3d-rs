@@ -1462,7 +1462,7 @@ impl WallCore {
             termd_now_ms: None,
             termd_epoch_anchor: None,
             bus: None,
-            bus_reason: "no gomuxai snapshot yet".to_owned(),
+            bus_reason: "no agent snapshot yet".to_owned(),
             bus_stale: None,
             run_mode: crate::run_mode::RunModeState::default(),
             graph: crate::graph::AgentGraph::default(),

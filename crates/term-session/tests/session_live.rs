@@ -1825,7 +1825,7 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     assert_eq!(
         sessions.default_title_for("gx-planner").as_deref(),
         Some("planner"),
-        "gomuxai gx-<name> sessions default to <name> when OSC title is unset"
+        "agent gx-<name> sessions default to <name> when OSC title is unset"
     );
 
     assert!(

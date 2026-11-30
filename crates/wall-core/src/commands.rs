@@ -2557,11 +2557,11 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.bus",
         "",
-        "The gomuxai agents the relay sees, by host, with their status and the terminal attached to each",
+        "The agents the agent bus sees, by host, with their status and the terminal attached to each",
         |_args, wall| {
             let bus = wall.bus_view();
             let Some(local_host) = bus.snapshot_host else {
-                return Err(format!("no gomuxai agents: {}", bus.reason));
+                return Err(format!("no agents: {}", bus.reason));
             };
             let attached_terms = |a: &BusAgentEntry, is_local: bool| -> Vec<String> {
                 let mut seen = BTreeSet::new();
@@ -2651,7 +2651,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.attach",
         "<name[@host]> [view]",
-        "Attach to a gomuxai agent: reveal its terminal, else attach directly to its local termd session (or ssh on another host); `view` opens its Agent View too",
+        "Attach to an agent: reveal its terminal, else attach directly to its local termd session (or ssh on another host); `view` opens its Agent View too",
         |args, wall| {
             let Some(target) = args.first().filter(|s| !s.is_empty()) else {
                 return Err(
@@ -3100,7 +3100,7 @@ mod tests {
                 config,
                 bus: BusView {
                     snapshot_host: None,
-                    reason: "not connected to the relay".to_string(),
+                    reason: "not connected to the agent bus".to_string(),
                     hosts: Vec::new(),
                     stale: None,
                 },
@@ -4088,7 +4088,7 @@ mod tests {
         // wall.bus before snapshot refuses with reason, then lists hosts and agents once up.
         assert_eq!(
             r.execute(["wall.bus"]).text,
-            "ERR: no gomuxai agents: not connected to the relay"
+            "ERR: no agents: not connected to the agent bus"
         );
         r.context.bus = BusView {
             snapshot_host: Some("laptop-2".into()),

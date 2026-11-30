@@ -104,10 +104,10 @@ impl AgentCli {
         let hash = json.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
-        let path = std::env::temp_dir().join(format!("glyph3d-gomuxai-{hash:016x}.json"));
+        let path = std::env::temp_dir().join(format!("glyph3d-rmuxai-{hash:016x}.json"));
         std::fs::write(&path, json).map_err(|e| {
             format!(
-                "could not write the gomuxai app config {}: {e}",
+                "could not write the agent CLI's app config {}: {e}",
                 path.display()
             )
         })?;
@@ -142,7 +142,7 @@ impl AgentCli {
         let mut cmd = self.command(args);
         let out = output_command(&mut cmd).map_err(|e| {
             format!(
-                "could not run `{line}`: {e} (gomuxai's `agent` must be on PATH or at ~/.local/bin/agent, or set agent_binary)"
+                "could not run `{line}`: {e} (rmuxai's `agent` must be on PATH or at ~/.local/bin/agent, or set agent_binary)"
             )
         })?;
         if !out.status.success() {

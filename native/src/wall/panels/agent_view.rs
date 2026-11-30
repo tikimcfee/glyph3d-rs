@@ -4026,7 +4026,7 @@ mod tests {
 
         // 3. Stream error / unavailable state.
         let mut unavailable = sample_descriptor("t3");
-        unavailable.error = Some("gomuxai `agent` binary not found".to_string());
+        unavailable.error = Some("rmuxai `agent` binary not found".to_string());
         unavailable.rows.clear();
 
         let input = AgentViewPanelInput {

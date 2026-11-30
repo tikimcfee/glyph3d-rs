@@ -65,9 +65,9 @@ impl AgentCli {
         }
         let json = serde_json::to_string_pretty(&serde_json::Value::Object(dirs)).expect("a JSON map serializes");
         let hash = json.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
-        let path = std::env::temp_dir().join(format!("glyph3d-gomuxai-{hash:016x}.json"));
+        let path = std::env::temp_dir().join(format!("glyph3d-rmuxai-{hash:016x}.json"));
         std::fs::write(&path, json)
-            .map_err(|e| format!("could not write the gomuxai app config {}: {e}", path.display()))?;
+            .map_err(|e| format!("could not write the agent CLI's app config {}: {e}", path.display()))?;
         cli.app_config = Some(path);
         Ok(cli)
     }
@@ -99,7 +99,7 @@ impl AgentCli {
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let line = self.describe(args);
         let out = self.command(args).output().map_err(|e| {
-            format!("could not run `{line}`: {e} (gomuxai's `agent` must be on PATH, or set agent_binary in launch_config.toml)")
+            format!("could not run `{line}`: {e} (rmuxai's `agent` must be on PATH, or set agent_binary in launch_config.toml)")
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
