@@ -898,6 +898,15 @@ fn draw_entry_row(
             e,
             agent_fade,
         );
+        // In the fleet: the ship sits under the status dot, in the mark's
+        // own column, so it never moves as the status word changes.
+        if e.agent.is_some() {
+            paint_fleet_ship(
+                ui.painter(),
+                egui::pos2(row_rect.left() + 22.0, line2_y),
+                FG_FLEET.gamma_multiply(agent_fade),
+            );
+        }
 
         let name_x = row_rect.left() + NAME_X;
         // An agent with no terminal is all agent: its name dims with it.
@@ -946,16 +955,6 @@ fn draw_entry_row(
             }
             _ => None,
         };
-        // In the fleet: the ship stacks against the status word's left.
-        let ship = e.agent.is_some() && !tools_shown && {
-            let w = SHIP_W + 4.0 + 6.0;
-            if room - w >= name_need {
-                room -= w;
-                true
-            } else {
-                false
-            }
-        };
 
         let mut x = right_edge;
         if let Some((galley, color)) = status_galley {
@@ -964,15 +963,6 @@ fn draw_entry_row(
                 egui::pos2(x, line1_y - galley.size().y * 0.5),
                 galley,
                 color,
-            );
-            x -= if ship { 4.0 } else { 6.0 };
-        }
-        if ship {
-            x -= SHIP_W;
-            paint_fleet_ship(
-                ui.painter(),
-                egui::pos2(x + SHIP_W * 0.5, line1_y),
-                FG_FLEET.gamma_multiply(agent_fade),
             );
             x -= 6.0;
         }
