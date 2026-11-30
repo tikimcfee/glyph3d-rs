@@ -17,7 +17,7 @@
 //! ## Offscreen `Rgba8Unorm` UI layer & panel-rect compositing
 //! [`egui_wgpu::Renderer`] renders into a persistent offscreen `Rgba8Unorm`
 //! texture using its preferred perceptual sRGB gamma shader
-//! (`fs_main_gamma_framebuffer`, premultiplied alpha). [`UiCompositor`] then
+//! (`fs_main_gamma_framebuffer`, premultiplied alpha). `UiCompositor` then
 //! composites ONLY the disjoint bounding rects of active UI primitives onto
 //! the wall's surface (`wall_ui_composite.wgsl`), decoding premultiplied sRGB
 //! to linear with the exact IEC 61966-2-1 EOTF on sRGB targets.
