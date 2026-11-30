@@ -2297,7 +2297,27 @@ impl WallCore {
         {
             let at = at.clone();
             let dir = *dir;
+            // Split in fullscreen: the canvas sizes come back first (the split
+            // halves the pane's canvas size, not its fullscreen one), and
+            // fullscreen takes the whole group once the pane is in it. The
+            // camera eases from where it is, so the view never visits the canvas.
+            let in_fullscreen = self.fullscreen.active();
+            if in_fullscreen {
+                self.with_fullscreen(|fs, host| fs.exit(host));
+            }
             let inserted = self.with_groups(|g, host| g.insert_pane(host, &at, &id, dir));
+            if in_fullscreen {
+                let gid = inserted.as_ref().ok().cloned().or_else(|| self.groups.group_of(&at));
+                match gid {
+                    Some(gid) => {
+                        self.with_fullscreen(|fs, host| fs.enter_group(host, &gid));
+                    }
+                    None => {
+                        let owned = at.clone();
+                        self.with_fullscreen(|fs, host| fs.enter_default(host, &owned));
+                    }
+                }
+            }
             match inserted {
                 Ok(group_id) => {
                     self.apply_z_order();
@@ -3816,9 +3836,9 @@ impl WallApi for WallCore {
                 .can_split(&view, &target, split_dir)
                 .map_err(|e| e.to_string())?;
         }
-        if self.fullscreen.active() {
-            self.with_fullscreen(|fs, host| fs.exit(host));
-        }
+        // A split made in fullscreen stays in fullscreen: the new pane lands
+        // (in `add_terminal`'s split branch) and fullscreen re-forms around
+        // the group it made, rather than dropping back to the canvas.
         let zoom = self.model.camera().zoom();
         self.pending_spawns.push_back(PendingSpawn {
             window_top_left: None,

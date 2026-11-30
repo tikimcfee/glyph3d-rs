@@ -983,6 +983,47 @@ fn chord_d_splits_and_new_terminal_lands_as_pane() {
     assert!(h.wall.terminal(&t3).expect("t3").rows < orig_rows);
 }
 
+/// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
+/// new split group's, a group's takes the new pane in, and leaving restores
+/// the panes' canvas sizes (halves of the canvas size, not of the fullscreen one).
+#[test]
+fn a_split_in_fullscreen_stays_in_fullscreen() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let orig_cols = h.wall.terminal(&t1).expect("t1").cols;
+
+    h.key_press("Enter", "Enter", MODS_META);
+    h.settle();
+    assert!(h.wall.fullscreen().active());
+
+    // Solo fullscreen, split right: fullscreen is now the group's, both panes in it.
+    h.key_press("d", "KeyD", MODS_META);
+    h.settle();
+    let t2 = "t2".to_owned();
+    let gid = h.wall.groups().group_of(&t2).expect("split group");
+    let f = h.frame();
+    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.mode), Some(FullscreenMode::Group));
+    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()), Some(gid.as_str()));
+    assert!(f.terminals.iter().all(|t| t.fullscreen), "both panes are in fullscreen");
+    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+
+    // Group fullscreen, split down: still the same group's fullscreen, three panes.
+    h.run_ok("wall.split down");
+    h.settle();
+    let f = h.frame();
+    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()), Some(gid.as_str()));
+    assert_eq!(f.terminals.iter().filter(|t| t.fullscreen).count(), 3);
+
+    // Leaving restores canvas sizes: the right half of t1's canvas width, not of its fullscreen one.
+    h.key_press("Enter", "Enter", MODS_META);
+    h.settle();
+    assert!(!h.wall.fullscreen().active());
+    let cols1 = h.wall.terminal(&t1).expect("t1").cols;
+    assert!(cols1 < orig_cols, "t1 is a split half on the canvas: {cols1} of {orig_cols}");
+}
+
 #[test]
 fn divider_drag_resizes_split_panes() {
     let mut h = Harness::new();
