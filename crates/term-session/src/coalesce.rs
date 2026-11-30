@@ -9,6 +9,12 @@
 //! - While DEC mode 2026 (`CSI ? 2026 h`, synchronized output) is active, publication waits for
 //!   `CSI ? 2026 l` so partial mid-redraw frames never tear, bounded by `sync_timeout` (`1 s`)
 //!   so a program killed mid-frame cannot freeze its display.
+//! - After a resize, a program that redraws on `SIGWINCH` by clearing the screen in one write
+//!   and repainting in a later one would show its cleared screen until the repaint lands (the
+//!   wall's text "flashes"). For `resize_redraw_max` after a resize, output is published only
+//!   once it has been quiet for `resize_redraw_quiet`, and (the session's half,
+//!   [`Coalescer::resize_hold_until`]) never while the screen is blank when it was not before
+//!   the resize, so the last whole screen stays up until the redraw is done (2026-11-29).
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +33,15 @@ pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// `g3d-termd` for a single `REPAINT` to pull scrollback rows onto the enlarged screen (`35 ms`).
 pub const DEFAULT_GROW_REPAINT_SETTLE: Duration = Duration::from_millis(35);
 
+/// Quiet time after the last output, within [`DEFAULT_RESIZE_REDRAW_MAX`] of a resize, before a
+/// redraw is taken as done and published (`20 ms`).
+pub const DEFAULT_RESIZE_REDRAW_QUIET: Duration = Duration::from_millis(20);
+
+/// How long after a resize output is held for quiet ([`DEFAULT_RESIZE_REDRAW_QUIET`]) at most:
+/// past it, publication is the usual coalescing (`300 ms`: an agent's TUI can take that long to
+/// repaint after clearing).
+pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(300);
+
 /// Per-terminal unread event-queue ceiling before backpressure pushes back to the socket (2 MiB).
 pub const DEFAULT_INBOX_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -38,6 +53,10 @@ pub struct CoalescePolicy {
     pub sync_timeout: Duration,
     pub grow_repaint_settle: Duration,
     pub inbox_max_bytes: usize,
+    /// Quiet after output that ends a post-resize redraw hold (zero turns the hold off).
+    pub resize_redraw_quiet: Duration,
+    /// How long after a resize the redraw hold lasts at most.
+    pub resize_redraw_max: Duration,
 }
 
 impl Default for CoalescePolicy {
@@ -48,6 +67,8 @@ impl Default for CoalescePolicy {
             sync_timeout: DEFAULT_SYNC_TIMEOUT,
             grow_repaint_settle: DEFAULT_GROW_REPAINT_SETTLE,
             inbox_max_bytes: DEFAULT_INBOX_MAX_BYTES,
+            resize_redraw_quiet: DEFAULT_RESIZE_REDRAW_QUIET,
+            resize_redraw_max: DEFAULT_RESIZE_REDRAW_MAX,
         }
     }
 }
@@ -71,6 +92,10 @@ pub struct Coalescer {
     immediate: bool,
     last_publish: Option<Instant>,
     sync_deadline: Option<Instant>,
+    /// End of the redraw hold a resize started, while it lasts.
+    resize_hold_until: Option<Instant>,
+    /// The last output not yet published, inside the redraw hold.
+    held_output_at: Option<Instant>,
 }
 
 impl Coalescer {
@@ -81,6 +106,8 @@ impl Coalescer {
             immediate: false,
             last_publish: None,
             sync_deadline: None,
+            resize_hold_until: None,
+            held_output_at: None,
         }
     }
 
@@ -91,6 +118,29 @@ impl Coalescer {
     /// Marks that terminal bytes or metadata changed since the last publish.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    /// The terminal was resized at `now`: the program's redraw is held until it goes quiet.
+    pub fn note_resize(&mut self, now: Instant) {
+        self.dirty = true;
+        if !self.policy.resize_redraw_quiet.is_zero() {
+            self.resize_hold_until = Some(now + self.policy.resize_redraw_max);
+            self.held_output_at = None;
+        }
+    }
+
+    /// While a resize's redraw hold lasts, its end: the session holds a screen the program has
+    /// cleared (and not yet repainted) until then, whatever the quiet says.
+    pub fn resize_hold_until(&self, now: Instant) -> Option<Instant> {
+        self.resize_hold_until.filter(|&until| now < until)
+    }
+
+    /// The program wrote output at `now`.
+    pub fn note_output(&mut self, now: Instant) {
+        self.dirty = true;
+        if self.resize_hold_until.is_some_and(|until| now < until) {
+            self.held_output_at = Some(now);
+        }
     }
 
     /// Marks an urgent boundary (`Exit`, `Closed`, or explicit view `Repaint`) that bypasses the
@@ -110,6 +160,21 @@ impl Coalescer {
 
         if self.immediate {
             return PublishDecision::PublishNow;
+        }
+
+        // A redraw after a resize: publish once its output has gone quiet, not mid-way (where
+        // a program that clears first would show a blank screen).
+        if let Some(until) = self.resize_hold_until {
+            if now >= until {
+                self.resize_hold_until = None;
+                self.held_output_at = None;
+            } else if let Some(last) = self.held_output_at {
+                let quiet_at = last + self.policy.resize_redraw_quiet;
+                if now < quiet_at {
+                    return PublishDecision::WaitUntil(quiet_at.min(until));
+                }
+                return PublishDecision::PublishNow;
+            }
         }
 
         if sync_output && !self.policy.sync_timeout.is_zero() {
@@ -141,6 +206,7 @@ impl Coalescer {
         self.dirty = false;
         self.immediate = false;
         self.sync_deadline = None;
+        self.held_output_at = None;
         self.last_publish = Some(now);
     }
 }
@@ -178,6 +244,50 @@ mod tests {
         let t2 = t1 + Duration::from_millis(50);
         coalescer.mark_dirty();
         assert_eq!(coalescer.poll(t2, false), PublishDecision::PublishNow);
+    }
+
+    /// After a resize, a redraw that clears in one write and repaints in a later one is
+    /// published once its output goes quiet, not between the two; the resized screen itself
+    /// goes out at once, and past the hold window output coalesces as usual.
+    #[test]
+    fn a_redraw_after_a_resize_is_published_once_quiet_not_half_done() {
+        let policy = CoalescePolicy {
+            resize_redraw_max: Duration::from_millis(150),
+            ..CoalescePolicy::default()
+        };
+        let quiet = policy.resize_redraw_quiet;
+        let mut c = Coalescer::new(policy);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // The resize itself: the resized screen (still the old text) publishes at once.
+        c.note_resize(t0);
+        assert_eq!(c.poll(t0, false), PublishDecision::PublishNow);
+        c.record_published(t0);
+
+        // The program clears at 30 ms (past the usual 16 ms interval, so it would go out
+        // at once) and repaints at 40 ms: held until 20 ms after the repaint.
+        c.note_output(ms(30));
+        assert_eq!(c.poll(ms(30), false), PublishDecision::WaitUntil(ms(30) + quiet));
+        c.note_output(ms(40));
+        assert_eq!(c.poll(ms(45), false), PublishDecision::WaitUntil(ms(40) + quiet));
+        assert_eq!(c.poll(ms(40) + quiet, false), PublishDecision::PublishNow);
+        c.record_published(ms(60));
+
+        // Output that never goes quiet is published at the hold's end at the latest.
+        for n in (70..150).step_by(10) {
+            c.note_output(ms(n));
+        }
+        assert_eq!(
+            c.poll(ms(145), false),
+            PublishDecision::WaitUntil(ms(150))
+        );
+        assert_eq!(c.poll(ms(150), false), PublishDecision::PublishNow);
+        c.record_published(ms(150));
+
+        // Past the hold: a keystroke's echo after a quiet spell publishes at once again.
+        c.note_output(ms(300));
+        assert_eq!(c.poll(ms(300), false), PublishDecision::PublishNow);
     }
 
     #[test]

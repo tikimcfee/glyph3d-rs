@@ -232,6 +232,10 @@ pub(crate) struct SessionShared {
     publishes: AtomicU64,
     resizes_sent: AtomicU64,
     repaints_sent: AtomicU64,
+    /// Set when the window asks for a resize, taken by the session thread: the program's
+    /// redraw can reach the session before termd's `size` does, so the redraw hold
+    /// ([`crate::coalesce::Coalescer::note_resize`]) starts at the ask.
+    resize_asked: AtomicBool,
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
@@ -424,6 +428,7 @@ impl TerminalSession {
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
+            resize_asked: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -666,6 +671,7 @@ impl TerminalSession {
     /// Resizes the terminal in `g3d-termd` (requires [`Role::Own`]).
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
+        self.shared.resize_asked.store(true, Ordering::Release);
         self.hub.termd_handle().resize(self.handle, cols, rows)
     }
 
@@ -773,6 +779,7 @@ impl TerminalSession {
         if self.is_ended() {
             return;
         }
+        self.shared.resize_asked.store(true, Ordering::Release);
         self.hub.send_async(AsyncCmd::Resize {
             handle: self.handle,
             id: self.id.clone(),
@@ -871,6 +878,7 @@ fn session_worker_loop(
     let mut last_error: Option<(String, String)> = None;
     let mut meta_dirty = false;
     let mut grow_repaint_due: Option<Instant> = None;
+    let mut had_text_at_resize = false;
 
     loop {
         if let Some(next_theme) = inbox.take_theme() {
@@ -883,6 +891,11 @@ fn session_worker_loop(
         }
         batch.clear();
         let alive = inbox.drain_batch(&mut batch, policy.feed_quantum_bytes);
+        if shared.resize_asked.swap(false, Ordering::AcqRel) {
+            coalescer.note_resize(Instant::now());
+            // Whether there is text to keep up: a screen that was blank before is not held.
+            had_text_at_resize = !vt_is_blank(&vt_mutex.lock().expect("vt mutex poisoned"));
+        }
 
         if !batch.is_empty() {
             let mut parsed_this_batch = 0u64;
@@ -894,7 +907,7 @@ fn session_worker_loop(
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             vt.feed(slice);
                         }
-                        coalescer.mark_dirty();
+                        coalescer.note_output(Instant::now());
                     }
                     Event::Repaint { cols, rows, view, bytes, .. } => {
                         parsed_this_batch += bytes.len() as u64;
@@ -937,7 +950,7 @@ fn session_worker_loop(
                         viewing_scrollback = false;
                         view_offset_zeroed = true;
                         meta_dirty = true;
-                        coalescer.mark_dirty();
+                        coalescer.note_resize(Instant::now());
                         // A primary-screen terminal that grows `cols` or `rows` pulls history
                         // rows out of the daemon's scrollback, and a raw subscriber needs a
                         // `REPAINT` to see them. A protocol 1.6 daemon (PROTOCOL.md `resize`,
@@ -1049,7 +1062,21 @@ fn session_worker_loop(
         };
 
         let now = Instant::now();
-        match coalescer.poll(now, sync_active && !closed && exit_info.is_none()) {
+        let decision = coalescer.poll(now, sync_active && !closed && exit_info.is_none());
+        // A program that redraws on SIGWINCH by clearing first: hold its blank screen, while the
+        // resize hold lasts, until it paints again (the last whole screen stays up meanwhile).
+        let decision = match (decision, coalescer.resize_hold_until(now)) {
+            (PublishDecision::PublishNow, Some(until))
+                if had_text_at_resize
+                    && !closed
+                    && exit_info.is_none()
+                    && vt_is_blank(&vt_mutex.lock().expect("vt mutex poisoned")) =>
+            {
+                PublishDecision::WaitUntil(until.min(now + policy.interval))
+            }
+            (d, _) => d,
+        };
+        match decision {
             PublishDecision::PublishNow => {
                 publish_snapshot(
                     &vt_mutex,
@@ -1110,6 +1137,12 @@ fn session_worker_loop(
             }
         }
     }
+}
+
+/// Whether `vt`'s screen shows no text at all (a program has just cleared it).
+fn vt_is_blank(vt: &Vt) -> bool {
+    let (cols, rows) = (vt.cols(), vt.rows());
+    cols == 0 || rows == 0 || vt.text(0, 0, cols - 1, rows - 1).trim().is_empty()
 }
 
 #[expect(
@@ -1415,6 +1448,7 @@ mod tests {
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
+            resize_asked: AtomicBool::new(false),
         })
     }
 
