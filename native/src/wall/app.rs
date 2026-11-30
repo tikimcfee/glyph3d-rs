@@ -1625,6 +1625,7 @@ impl App {
                         | "app.perf"
                         | "app.where"
                         | "app.text"
+                        | "app.trace"
                 )
             ) {
                 self.ui_epoch += 1;
@@ -1720,6 +1721,26 @@ impl App {
                         }
                     }
                     ran = true;
+                    continue;
+                }
+                Some("app.trace") => {
+                    // What each terminal's session saw and published, for a flash only a
+                    // person's own session shows (`term_session::trace`).
+                    let reply = match argv.get(1).map(String::as_str) {
+                        Some("off") if argv.len() == 2 => {
+                            term_session::trace::set_dir(None);
+                            "OK: trace off".to_string()
+                        }
+                        Some(dir) if argv.len() == 2 => match std::fs::create_dir_all(dir) {
+                            Ok(()) => {
+                                term_session::trace::set_dir(Some(PathBuf::from(dir)));
+                                format!("OK: tracing every terminal into {dir}/<id>.trace")
+                            }
+                            Err(e) => format!("ERR: {dir}: {e}"),
+                        },
+                        _ => "ERR: usage: app.trace <dir> | off".to_string(),
+                    };
+                    responder.send(reply);
                     continue;
                 }
                 Some("app.text") => {

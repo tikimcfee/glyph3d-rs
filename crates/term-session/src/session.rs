@@ -882,6 +882,12 @@ fn session_worker_loop(
     // and whether the program has written since: the redraw hold compares against it.
     let mut text_at_resize: usize = 0;
     let mut output_since_resize_ask = false;
+    // A program that brackets its frames in synchronized output (DEC 2026) and clears the
+    // screen outside one (agy, ~170 ms after a resize: `ESC[2J ESC[3J`, then its repaint in a
+    // frame of its own) means the clear and the frame as one: hold from the clear until that
+    // frame ends, as if the clear were inside it ([`clear_opens_frame`]).
+    let mut uses_sync_frames = false;
+    let mut clear_awaits_frame = false;
 
     loop {
         if let Some(next_theme) = inbox.take_theme() {
@@ -895,6 +901,7 @@ fn session_worker_loop(
         batch.clear();
         let alive = inbox.drain_batch(&mut batch, policy.feed_quantum_bytes);
         if shared.resize_asked.swap(false, Ordering::AcqRel) {
+            crate::trace::note(&session_id, || "ask resize".to_string());
             coalescer.note_resize(Instant::now());
             // The text to keep up: a screen that was blank before is not held.
             text_at_resize = vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
@@ -906,15 +913,26 @@ fn session_worker_loop(
             for event in batch.drain(..) {
                 match event {
                     Event::Output { bytes, .. } => {
+                        crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
+                        // Whether this payload starts inside a frame (one can span payloads).
+                        let in_frame_before =
+                            vt_mutex.lock().expect("vt mutex poisoned").synchronized_output();
                         for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             vt.feed(slice);
                         }
                         coalescer.note_output(Instant::now());
                         output_since_resize_ask = true;
+                        clear_opens_frame(
+                            &bytes,
+                            in_frame_before,
+                            &mut uses_sync_frames,
+                            &mut clear_awaits_frame,
+                        );
                     }
                     Event::Repaint { cols, rows, view, bytes, .. } => {
+                        crate::trace::note(&session_id, || format!("repaint {cols}x{rows} view={view} {}B", bytes.len()));
                         parsed_this_batch += bytes.len() as u64;
                         {
                             // Rebuild a clean `Vt` on every `REPAINT` so no truncated escape
@@ -944,6 +962,7 @@ fn session_worker_loop(
                         coalescer.mark_immediate();
                     }
                     Event::Size { cols, rows, .. } => {
+                        crate::trace::note(&session_id, || format!("size {cols}x{rows}"));
                         let (grew_primary, on_alt) = {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             let prev_cols = vt.cols();
@@ -1026,6 +1045,7 @@ fn session_worker_loop(
                         coalescer.mark_immediate();
                     }
                     Event::Lagged { .. } => {
+                        crate::trace::note(&session_id, || "lagged".to_string());
                         // `termd-client` already triggers a repaint and `termd` pushes resync
                         // state; wait for the incoming `Repaint` to replace the screen cleanly.
                     }
@@ -1073,7 +1093,10 @@ fn session_worker_loop(
         };
 
         let now = Instant::now();
-        let decision = coalescer.poll(now, sync_active && !closed && exit_info.is_none());
+        let decision = coalescer.poll(
+            now,
+            (sync_active || clear_awaits_frame) && !closed && exit_info.is_none(),
+        );
         // A program that redraws on SIGWINCH by erasing first: while the resize hold lasts, a
         // screen that has lost most of its text (under 40% of what it held at the resize) is
         // held until the program paints again; the last whole screen stays up meanwhile. agy
@@ -1092,6 +1115,15 @@ fn session_worker_loop(
         };
         match decision {
             PublishDecision::PublishNow => {
+                crate::trace::note(&session_id, || {
+                    let vt = vt_mutex.lock().expect("vt mutex poisoned");
+                    format!(
+                        "publish text={} sync={} clear_hold={clear_awaits_frame} resize_hold={}",
+                        vt_text_weight(&vt),
+                        vt.synchronized_output(),
+                        coalescer.resize_hold_until(Instant::now()).is_some()
+                    )
+                });
                 publish_snapshot(
                     &vt_mutex,
                     &mut working_screen,
@@ -1149,6 +1181,52 @@ fn session_worker_loop(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Follows one `OUTPUT` payload for the synchronized-output clear hold: `uses_sync` once the
+/// program has begun a DEC 2026 frame, and `awaiting` from a clear (`ESC[2J`) outside a frame
+/// until the next frame's end (`ESC[?2026l`). `in_frame` is whether the payload starts inside
+/// a frame an earlier one began. Escapes split across payloads are missed; the
+/// coalescer's sync timeout bounds a hold that never sees its end.
+fn clear_opens_frame(bytes: &[u8], in_frame: bool, uses_sync: &mut bool, awaiting: &mut bool) {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    const CLEAR: &[u8] = b"\x1b[2J";
+    let find_all = |needle: &[u8]| -> Vec<usize> {
+        bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == needle).then_some(i))
+            .collect()
+    };
+    let (begins, ends, clears) = (find_all(BEGIN), find_all(END), find_all(CLEAR));
+    // Walk the three in order: a frame's begin and end bracket it, a clear outside one opens
+    // the hold, and an end closes it.
+    let mut events: Vec<(usize, u8)> = begins
+        .iter()
+        .map(|&i| (i, b'b'))
+        .chain(ends.iter().map(|&i| (i, b'e')))
+        .chain(clears.iter().map(|&i| (i, b'c')))
+        .collect();
+    events.sort_unstable();
+    let mut in_frame = in_frame;
+    if in_frame {
+        *uses_sync = true;
+    }
+    for (_, kind) in events {
+        match kind {
+            b'b' => {
+                *uses_sync = true;
+                in_frame = true;
+            }
+            b'e' => {
+                in_frame = false;
+                *awaiting = false;
+            }
+            _ if *uses_sync && !in_frame => *awaiting = true,
+            _ => {}
         }
     }
 }
@@ -1438,6 +1516,38 @@ fn apply_status_scrollback(
 
 #[cfg(test)]
 mod tests {
+
+    /// agy, after a resize: a clear outside any frame, then its repaint in a frame of its own,
+    /// arriving as separate payloads (the frame itself split across two). The clear holds from
+    /// its payload until the frame's end; a program that never used frames is not held; and a
+    /// clear inside a frame needs no hold of its own.
+    #[test]
+    fn a_clear_outside_a_sync_frame_holds_until_the_next_frame_ends() {
+        let (mut uses, mut awaiting) = (false, false);
+        // A frame seen: the program uses them.
+        clear_opens_frame(b"\x1b[?2026hhi\x1b[?2026l", false, &mut uses, &mut awaiting);
+        assert!(uses && !awaiting);
+        // The lone clear: the hold opens.
+        clear_opens_frame(b"\x1b[2J\x1b[3J", false, &mut uses, &mut awaiting);
+        assert!(awaiting);
+        // The repaint's first half begins a frame: still holding.
+        clear_opens_frame(b"\x1b[?2026h\x1b[Jrow one", false, &mut uses, &mut awaiting);
+        assert!(awaiting);
+        // Its second half ends the frame: the hold ends with it.
+        clear_opens_frame(b"row two\x1b[?2026l", true, &mut uses, &mut awaiting);
+        assert!(!awaiting);
+        // A clear inside a frame (one an earlier payload began) opens no hold.
+        clear_opens_frame(b"\x1b[2Jrepaint", true, &mut uses, &mut awaiting);
+        assert!(!awaiting);
+        // A clear and its whole frame in one payload: nothing left to hold.
+        clear_opens_frame(b"\x1b[2J\x1b[?2026hall\x1b[?2026l", false, &mut uses, &mut awaiting);
+        assert!(!awaiting);
+        // A program that never began a frame: its clear is just a clear.
+        let (mut plain_uses, mut plain_awaiting) = (false, false);
+        clear_opens_frame(b"\x1b[2J", false, &mut plain_uses, &mut plain_awaiting);
+        assert!(!plain_uses && !plain_awaiting);
+    }
+
     use super::*;
 
     fn dummy_shared() -> Arc<SessionShared> {

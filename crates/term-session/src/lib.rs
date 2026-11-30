@@ -17,6 +17,7 @@ mod hub;
 mod inbox;
 mod session;
 pub mod sessions;
+pub mod trace;
 
 pub use coalesce::{
     CoalescePolicy, DEFAULT_COALESCE_INTERVAL, DEFAULT_FEED_QUANTUM_BYTES,

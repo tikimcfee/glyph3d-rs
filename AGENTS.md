@@ -170,7 +170,11 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
     resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
     after a resize a program's redraw is published once quiet, and a screen that
-    has lost most of its text is held until it paints again), lock-free window-owned `front_screen` swapped on
+    has lost most of its text is held until it paints again; and for a program
+    that uses synchronized output, a clear outside a frame is held until its
+    next frame ends: agy's resize redraw), an opt-in per-terminal trace of what
+    each session saw and published (`term_session::trace`, `wallctl app.trace
+    <dir>|off` in a running wall), lock-free window-owned `front_screen` swapped on
     `Sessions::pump()`, and non-blocking IO writer. Depends on `termd-client`,
     `glyph-vt`, `term-cells`, `wall-core`, `log`, and `serde_json`: must not
     depend on winit or wgpu.
