@@ -719,7 +719,27 @@ fn draw_group_row(
         "{} · {}",
         g.name, g.count_label
     )));
-    if body_hit.clicked() && !tool_interacted {
+    // A right-click anywhere on the header (its tools too) opens the group's
+    // menu where the pointer is, as on the canvas: rename, layout, ungroup...
+    // On a Mac a Ctrl+click is a right-click here too.
+    let ctrl_click =
+        platform == Platform::Mac && body_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
+    let right_click = ui.rect_contains_pointer(row_rect)
+        && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
+    if ctrl_click || right_click {
+        if let Some(at) = ui.input(|i| i.pointer.interact_pos()) {
+            push_cmd(
+                out,
+                &[
+                    "wall.menu".to_string(),
+                    "group".to_string(),
+                    g.id.clone(),
+                    (at.x.round() as i64).to_string(),
+                    (at.y.round() as i64).to_string(),
+                ],
+            );
+        }
+    } else if body_hit.clicked() && !tool_interacted {
         push_cmd(out, &g.click_cmd);
     }
 }
@@ -749,6 +769,41 @@ fn draw_section_row(ui: &mut egui::Ui, panel_w: f32, s: &SectionRow) {
         _ => format!("{} · {}", s.label, s.count_label),
     };
     let _ = resp.on_hover_text(sanitize_egui_text(&tip));
+}
+
+/// How wide [`paint_fleet_ship`]'s mark is, in points.
+const SHIP_W: f32 = 11.0;
+
+/// The fleet mark drawn before an agent's status: a small ship, nose up and
+/// to the right, centred on `center`. A row without it is not in the fleet.
+fn paint_fleet_ship(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    // Drawn in a unit frame along the ship's axis, then turned 45° (nose to
+    // the upper right) and scaled to the mark's size.
+    let s = SHIP_W * 0.5;
+    let (sin, cos) = std::f32::consts::FRAC_PI_4.sin_cos();
+    let at = |x: f32, y: f32| {
+        // x along the ship (nose +), y across it.
+        let (wx, wy) = (x * cos - y * sin, -(x * sin + y * cos));
+        egui::pos2(center.x + wx * s, center.y + wy * s)
+    };
+    let hull = vec![
+        at(1.0, 0.0),
+        at(0.35, 0.32),
+        at(-0.55, 0.32),
+        at(-0.55, -0.32),
+        at(0.35, -0.32),
+    ];
+    painter.add(egui::Shape::convex_polygon(hull, color, egui::Stroke::NONE));
+    for side in [1.0f32, -1.0] {
+        let fin = vec![at(-0.15, 0.3 * side), at(-0.75, 0.75 * side), at(-0.6, 0.3 * side)];
+        let fin = if side > 0.0 { fin } else { fin.into_iter().rev().collect() };
+        painter.add(egui::Shape::convex_polygon(fin, color, egui::Stroke::NONE));
+    }
+    // The flame, faint.
+    painter.line_segment(
+        [at(-0.65, 0.0), at(-1.0, 0.0)],
+        egui::Stroke::new(1.2, color.gamma_multiply(0.55)),
+    );
 }
 
 /// The mark before a row's name. An agent's is a dot in its status colour,
@@ -891,6 +946,16 @@ fn draw_entry_row(
             }
             _ => None,
         };
+        // In the fleet: the ship stacks against the status word's left.
+        let ship = e.agent.is_some() && !tools_shown && {
+            let w = SHIP_W + 4.0 + 6.0;
+            if room - w >= name_need {
+                room -= w;
+                true
+            } else {
+                false
+            }
+        };
 
         let mut x = right_edge;
         if let Some((galley, color)) = status_galley {
@@ -899,6 +964,15 @@ fn draw_entry_row(
                 egui::pos2(x, line1_y - galley.size().y * 0.5),
                 galley,
                 color,
+            );
+            x -= if ship { 4.0 } else { 6.0 };
+        }
+        if ship {
+            x -= SHIP_W;
+            paint_fleet_ship(
+                ui.painter(),
+                egui::pos2(x + SHIP_W * 0.5, line1_y),
+                FG_FLEET.gamma_multiply(agent_fade),
             );
             x -= 6.0;
         }
@@ -986,74 +1060,29 @@ fn draw_entry_row(
             }
         }
 
-        // 3) Fleet membership + model on the left of the subtitle row.
-        let mut sub_x = name_x;
-        let sub_avail = (sub_right - sub_x).max(0.0);
-        if sub_avail >= 24.0 {
-            match &e.agent {
-                Some(a) => {
-                    let badge_color = FG_FLEET.gamma_multiply(agent_fade);
-                    let badge_galley = ui.painter().layout_no_wrap(
-                        "fleet".to_string(),
-                        sub_font.clone(),
-                        badge_color,
-                    );
-                    let pad = 3.5_f32;
-                    let badge_w = badge_galley.size().x + 2.0 * pad;
-                    if badge_w <= sub_avail {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(sub_x, line2_y - 6.5),
-                                egui::pos2(sub_x + badge_w, line2_y + 6.5),
-                            ),
-                            egui::CornerRadius::same(3),
-                            badge_color.gamma_multiply(0.14),
-                        );
-                        ui.painter().galley(
-                            egui::pos2(sub_x + pad, line2_y - badge_galley.size().y * 0.5),
-                            badge_galley,
-                            badge_color,
-                        );
-                        sub_x += badge_w + 5.0;
-                    }
-                    let model_avail = (sub_right - sub_x).max(0.0);
-                    if model_avail >= 16.0 {
-                        if let Some(model_label) = a.model_label() {
-                            let model_color = if !a.model.is_empty() {
-                                FG_MODEL.gamma_multiply(agent_fade)
-                            } else {
-                                FG_DIM.gamma_multiply(agent_fade)
-                            };
-                            let model_galley = layout_elided(
-                                ui.painter(),
-                                model_label,
-                                sub_font.clone(),
-                                model_color,
-                                model_avail,
-                            );
-                            ui.painter().galley(
-                                egui::pos2(sub_x, line2_y - model_galley.size().y * 0.5),
-                                model_galley,
-                                model_color,
-                            );
-                        }
-                    }
-                }
-                None => {
-                    let plain_color = FG_FAINT.gamma_multiply(fade);
-                    let plain_galley = layout_elided(
-                        ui.painter(),
-                        "not in fleet",
-                        sub_font,
-                        plain_color,
-                        sub_avail,
-                    );
-                    ui.painter().galley(
-                        egui::pos2(sub_x, line2_y - plain_galley.size().y * 0.5),
-                        plain_galley,
-                        plain_color,
-                    );
-                }
+        // 3) The model on the left of the subtitle row (fleet membership is
+        //    the ship on the line above; a row without one is not in the fleet).
+        let sub_x = name_x;
+        let model_avail = (sub_right - sub_x).max(0.0);
+        if let (Some(a), true) = (&e.agent, model_avail >= 16.0) {
+            if let Some(model_label) = a.model_label() {
+                let model_color = if !a.model.is_empty() {
+                    FG_MODEL.gamma_multiply(agent_fade)
+                } else {
+                    FG_DIM.gamma_multiply(agent_fade)
+                };
+                let model_galley = layout_elided(
+                    ui.painter(),
+                    model_label,
+                    sub_font.clone(),
+                    model_color,
+                    model_avail,
+                );
+                ui.painter().galley(
+                    egui::pos2(sub_x, line2_y - model_galley.size().y * 0.5),
+                    model_galley,
+                    model_color,
+                );
             }
         }
     }
@@ -1975,9 +2004,13 @@ mod tests {
             vec!["wall.reveal t1"]
         );
 
-        // A right-click on a header, or beside the panel, asks for nothing.
+        // A group's header: the group's menu (rename, layout, ungroup...), and
+        // on a Mac a Ctrl+click there too, rather than framing the group.
         let header = state.group_fold_rects["g1"].center() + egui::vec2(60.0, 0.0);
-        assert!(press_at(&ctx, header, right, plain, 10.0, &mut state, &input).is_empty());
+        let group_menu = vec![format!("wall.menu group g1 {} {}", header.x.round(), header.y.round())];
+        assert_eq!(press_at(&ctx, header, right, plain, 10.0, &mut state, &input), group_menu);
+        assert_eq!(press_at(&ctx, header, left, ctrl, 10.5, &mut state, &input), group_menu);
+        // Beside the panel, a right-click asks for nothing.
         let outside = egui::pos2(600.0, t1.y);
         assert!(press_at(&ctx, outside, right, plain, 11.0, &mut state, &input).is_empty());
     }
