@@ -70,6 +70,7 @@ pub struct Panels {
     last_size_error: Option<String>,
     last_key_frame: Option<u64>,
     cached_help: Option<(Platform, String, Vec<HelpGroup>)>,
+    cached_sidebar: Option<(u64, u64, SidebarMode, Vec<String>, wall_core::sidebar::SidebarModel)>,
 }
 
 impl Panels {
@@ -98,6 +99,11 @@ impl Panels {
     /// Whether a title bar's close hold is running (its ring fills over time).
     pub fn holding(&self) -> bool {
         self.bar_buttons.is_holding() || self.bar_buttons.hold_target().is_some()
+    }
+
+    /// Whether the command palette is currently open.
+    pub fn palette_open(&self) -> bool {
+        self.palette.open
     }
 
     /// Whether any mounted chrome strip, panel, title-bar hold, or `termd` notice
@@ -466,9 +472,16 @@ impl Panels {
         let status_window_or_notice =
             described.panels.status_window.open || described.status_notice.is_some();
 
+        let sidebar_cache_hit = described.panels.sidebar.open
+            && self.cached_sidebar.as_ref().is_some_and(|(mg, bg, mode, col, _)| {
+                *mg == wall.model().generation()
+                    && *bg == wall.bus_gen()
+                    && *mode == described.panels.sidebar.mode
+                    && *col == described.panels.sidebar.collapsed
+            });
         let needs_snapshot = self.palette.open
             || described.menu.is_some()
-            || described.panels.sidebar.open
+            || (described.panels.sidebar.open && !sidebar_cache_hit)
             || described.panels.status_window.open;
         let snapshot = needs_snapshot.then(|| wall.snapshot());
 
@@ -482,10 +495,22 @@ impl Panels {
                 self.sidebar.float_pos = egui::pos2(sb.float.x as f32, sb.float.y as f32);
                 self.last_sidebar_float = Some(sb.float);
             }
-            if let Some(snap) = &snapshot {
-                let core_input = build_core_sidebar_input(wall, snap, &sb.collapsed, sb.mode);
+            if !sidebar_cache_hit {
+                if let Some(snap) = &snapshot {
+                    let core_input = build_core_sidebar_input(wall, snap, &sb.collapsed, sb.mode);
+                    let model = build_sidebar(&core_input);
+                    self.cached_sidebar = Some((
+                        wall.model().generation(),
+                        wall.bus_gen(),
+                        sb.mode,
+                        sb.collapsed.clone(),
+                        model,
+                    ));
+                }
+            }
+            if let Some((_, _, _, _, model)) = &self.cached_sidebar {
                 let input = panels::sidebar::SidebarInput {
-                    model: build_sidebar(&core_input),
+                    model: model.clone(),
                     dock_rect: panels::sidebar::sidebar_dock_rect(viewport, sb.side, &dock),
                     platform,
                     close_hold_ms: wall.config().close_hold_ms.max(0.0).round() as u64,
@@ -505,15 +530,19 @@ impl Panels {
 
         // 2. `termd` status chip, window & trouble notice (`wall.status`).
         if chip_pos.is_some() || status_window_or_notice || self.status_was_active {
-            let wall_names: BTreeMap<String, String> = snapshot
-                .as_ref()
-                .map(|snap| {
-                    snap.terminals
-                        .iter()
-                        .map(|t| (t.id.clone(), t.name.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let wall_names: BTreeMap<String, String> = if described.panels.status_window.open {
+                snapshot
+                    .as_ref()
+                    .map(|snap| {
+                        snap.terminals
+                            .iter()
+                            .map(|t| (t.id.clone(), t.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             let mut st = described.panels.status_window.clone();
             if st.float.is_none() {
                 st.float = default_status_float;

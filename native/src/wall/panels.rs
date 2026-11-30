@@ -105,6 +105,26 @@ pub(crate) fn layout_elided(
     if full.size().x <= max_width || max_width <= 8.0 {
         return full;
     }
+    // O(1) monospace ASCII fast path: estimate exact prefix length from measured advance
+    // instead of running 5-7 binary-search `layout_no_wrap` shaping passes per label.
+    if font.family == egui::FontFamily::Monospace && clean.is_ascii() && !clean.is_empty() {
+        let char_w = (full.size().x / clean.len() as f32).max(1.0);
+        let mut keep = ((max_width / char_w).floor() as usize)
+            .saturating_sub(1)
+            .min(clean.len().saturating_sub(1));
+        loop {
+            let candidate = if keep == 0 {
+                "…".to_string()
+            } else {
+                format!("{}…", &clean[..keep])
+            };
+            let g = painter.layout_no_wrap(candidate, font.clone(), color);
+            if g.size().x <= max_width || keep == 0 {
+                return g;
+            }
+            keep -= 1;
+        }
+    }
     let chars: Vec<char> = clean.chars().collect();
     let mut lo = 0usize;
     let mut hi = chars.len();

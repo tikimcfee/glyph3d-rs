@@ -286,6 +286,7 @@ struct UiOffscreen {
 /// Persistent offscreen `Rgba8Unorm` UI texture and disjoint-rect compositor.
 pub(crate) struct UiCompositor {
     pipeline: wgpu::RenderPipeline,
+    pipeline_with_depth: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     offscreen: Option<UiOffscreen>,
@@ -339,38 +340,51 @@ impl UiCompositor {
             1 => Float32x4,
             2 => Float32x4,
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wall ui composite pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<UiQuadGpu>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &QUAD_ATTRS,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fs_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+        let make_pipeline = |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<UiQuadGpu>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &QUAD_ATTRS,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline("wall ui composite pipeline", None);
+        let pipeline_with_depth = make_pipeline(
+            "wall ui composite pipeline (depth)",
+            Some(wgpu::DepthStencilState {
+                format: super::renderer::WALL_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
             }),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wall ui composite sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -389,6 +403,7 @@ impl UiCompositor {
         });
         Self {
             pipeline,
+            pipeline_with_depth,
             bgl,
             sampler,
             offscreen: None,
@@ -499,6 +514,22 @@ impl UiCompositor {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &off.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+        pass.draw(0..6, 0..self.quad_count);
+    }
+
+    /// Record the cached UI quads directly into the caller's main wall render pass
+    /// (which has a [`WALL_DEPTH_FORMAT`] depth attachment), avoiding a second
+    /// swapchain `LoadOp::Load` pass on TBDR GPUs.
+    pub fn record_into_depth_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        let Some(off) = self.offscreen.as_ref().filter(|o| o.populated) else {
+            return;
+        };
+        if self.quad_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline_with_depth);
         pass.set_bind_group(0, &off.bind_group, &[]);
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
         pass.draw(0..6, 0..self.quad_count);
@@ -965,20 +996,16 @@ impl WallUi {
         }
     }
 
-    /// **Call 3 of 3:** paint a prepared [`PaintedUi`] over the wall's scene into
-    /// `color_view` (`LoadOp::Load`, no depth attachment).
-    ///
-    /// Skips the render pass completely when `painted.clipped` is empty (still
-    /// applying/deferring any texture deltas cleanly). Safe to call a second time
-    /// on the same `PaintedUi` (e.g. into a `GLYPH_WALL_SHOT` offscreen target).
-    pub fn paint(
+    /// Render `painted` into the persistent offscreen `Rgba8Unorm` UI texture and
+    /// upload its disjoint panel quads, without touching the swapchain color target.
+    /// Follow with [`Self::record_composite_into_pass`] inside the main wall pass.
+    pub fn prepare_offscreen(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
         painted: &mut PaintedUi,
-    ) {
+    ) -> bool {
         // Free textures deferred from the previous submitted frame.
         for id in self.pending_free.drain(..) {
             self.renderer.free_texture(&id);
@@ -993,7 +1020,7 @@ impl WallUi {
 
         if painted.clipped.is_empty() {
             self.compositor.mark_populated(false);
-            return;
+            return false;
         }
 
         let quads = extract_ui_quads(
@@ -1004,7 +1031,7 @@ impl WallUi {
         );
         if quads.is_empty() {
             self.compositor.mark_populated(false);
-            return;
+            return false;
         }
 
         let user_cmds = self.renderer.update_buffers(
@@ -1042,7 +1069,32 @@ impl WallUi {
 
         self.compositor.upload_quads(device, queue, &quads);
         self.compositor.mark_populated(true);
-        self.compositor.composite(encoder, color_view);
+        true
+    }
+
+    /// Composite the cached offscreen UI quads directly into the main wall render
+    /// pass (single swapchain pass, zero `LoadOp::Load` on TBDR GPUs).
+    pub fn record_composite_into_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        self.compositor.record_into_depth_pass(pass);
+    }
+
+    /// **Call 3 of 3:** paint a prepared [`PaintedUi`] over the wall's scene into
+    /// `color_view` (`LoadOp::Load`, no depth attachment).
+    ///
+    /// Skips the render pass completely when `painted.clipped` is empty (still
+    /// applying/deferring any texture deltas cleanly). Safe to call a second time
+    /// on the same `PaintedUi` (e.g. into a `GLYPH_WALL_SHOT` offscreen target).
+    pub fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        painted: &mut PaintedUi,
+    ) {
+        if self.prepare_offscreen(device, queue, encoder, painted) {
+            self.compositor.composite(encoder, color_view);
+        }
     }
 }
 

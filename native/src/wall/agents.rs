@@ -509,6 +509,9 @@ pub struct WallAgents {
     scrolled_rows: HashMap<String, u64>,
     live_meta: HashMap<String, LiveTerminalMeta>,
     last_fleet: Option<FleetSnapshot>,
+    /// `(follower_ptr, change_seq)` of the last snapshot/error pulled from `fleet_slot`,
+    /// avoiding per-frame mutex + full `FleetSnapshot` deep-clones while unchanged.
+    last_fleet_seq: Option<(usize, u64)>,
     /// The last pump at which a running feed had printed a snapshot and was up: when the
     /// fleet in `last_fleet` was last known to be current.
     fleet_seen_at: Option<std::time::SystemTime>,
@@ -569,6 +572,7 @@ impl WallAgents {
             scrolled_rows: HashMap::new(),
             live_meta: HashMap::new(),
             last_fleet: None,
+            last_fleet_seq: None,
             fleet_seen_at: None,
             last_bus_reason: String::new(),
             feed_requested: false,
@@ -753,19 +757,41 @@ impl WallAgents {
         self.sync_store_into_views(wall);
 
         // 4. Pull the latest fleet snapshot / error from `FleetFollower` (if running).
-        let fleet_obs = self
-            .fleet_slot
-            .lock()
-            .expect("fleet slot mutex poisoned")
-            .as_ref()
-            .map(|f| (f.snapshot(), f.last_error(), f.down_since()));
+        // Fast path: check `(Arc::as_ptr, change_seq)` atomically before cloning `FleetSnapshot`.
+        enum FleetPoll {
+            None,
+            Unchanged,
+            Updated(FleetSnapshot, Option<String>, Option<std::time::SystemTime>),
+        }
+        let fleet_poll = {
+            let slot = self.fleet_slot.lock().expect("fleet slot mutex poisoned");
+            match slot.as_ref() {
+                None => {
+                    self.last_fleet_seq = None;
+                    FleetPoll::None
+                }
+                Some(f) => {
+                    let key = (Arc::as_ptr(f) as usize, f.change_seq());
+                    if self.last_fleet_seq == Some(key) {
+                        FleetPoll::Unchanged
+                    } else {
+                        self.last_fleet_seq = Some(key);
+                        FleetPoll::Updated(f.snapshot(), f.last_error(), f.down_since())
+                    }
+                }
+            }
+        };
 
         // No feed has printed this fleet yet: none is running (the sidebar closed) or
         // one was started anew and has not read its first snapshot (the sidebar
         // reopened, ~100 ms). The wall still holds the fleet the last feed printed,
         // which must not read as live, so it says when that was. An outage already
         // marked keeps its own moment.
-        let unconfirmed = fleet_obs.as_ref().is_none_or(|(snap, _, _)| snap.gen == 0);
+        let unconfirmed = match &fleet_poll {
+            FleetPoll::None => true,
+            FleetPoll::Unchanged => self.last_fleet.as_ref().is_none_or(|s| s.gen == 0),
+            FleetPoll::Updated(snap, _, _) => snap.gen == 0,
+        };
         if unconfirmed && self.last_fleet.is_some() && wall.bus_stale().is_none() {
             let at = self.fleet_seen_at.unwrap_or_else(std::time::SystemTime::now);
             if wall.set_bus_stale(Some(bus_stale_at(at))) {
@@ -773,7 +799,7 @@ impl WallAgents {
             }
         }
 
-        if let Some((snap, err, down_since)) = fleet_obs {
+        if let FleetPoll::Updated(snap, err, down_since) = fleet_poll {
             let reason = err.unwrap_or_default();
             if snap.gen > 0 {
                 if down_since.is_none() {
@@ -1192,7 +1218,6 @@ impl WallAgents {
 
     /// Whether any mounted, unhidden terminal currently has an open Agent View card to draw (when
     /// single/group fullscreen is not active).
-    #[cfg(feature = "egui-ui")]
     pub fn has_open_views(&self, wall: &Wall) -> bool {
         if wall.fullscreen().active() {
             return false;

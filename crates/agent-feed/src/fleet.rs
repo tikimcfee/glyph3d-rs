@@ -848,6 +848,7 @@ struct FollowerShared {
 /// child process with exponential backoff if it exits while the follower is still active.
 pub struct FleetFollower {
     shared: Arc<(Mutex<FollowerShared>, Condvar)>,
+    change_seq: Arc<std::sync::atomic::AtomicU64>,
     child: Arc<Mutex<Option<Child>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -869,22 +870,32 @@ impl FleetFollower {
             }),
             Condvar::new(),
         ));
+        let change_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
         let shared_bg = Arc::clone(&shared);
+        let seq_bg = Arc::clone(&change_seq);
         let child_bg = Arc::clone(&child_slot);
         let wake = Arc::new(wake);
 
         let handle = thread::Builder::new()
             .name("agent-feed-fleet".to_string())
-            .spawn(move || run_fleet_loop(cli, opts, shared_bg, child_bg, wake))
+            .spawn(move || run_fleet_loop(cli, opts, shared_bg, seq_bg, child_bg, wake))
             .expect("spawning agent-feed-fleet thread must succeed");
 
         Self {
             shared,
+            change_seq,
             child: child_slot,
             thread: Mutex::new(Some(handle)),
         }
+    }
+
+    /// Lock-free monotonic sequence number bumped whenever the snapshot, error,
+    /// or `down_since` state changes. Callers can compare this before calling
+    /// [`Self::snapshot`] to avoid deep-cloning the fleet on every frame.
+    pub fn change_seq(&self) -> u64 {
+        self.change_seq.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The messages seen for the first time since the last call, oldest first,
@@ -982,6 +993,7 @@ fn run_fleet_loop(
     cli: AgentCli,
     opts: FleetOptions,
     shared: Arc<(Mutex<FollowerShared>, Condvar)>,
+    change_seq: Arc<std::sync::atomic::AtomicU64>,
     child_slot: Arc<Mutex<Option<Child>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -1066,6 +1078,7 @@ fn run_fleet_loop(
                                         guard.snap = snap;
                                         guard.last_error = None;
                                         guard.down_since = None;
+                                        change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                                     }
                                     wake();
                                 }
@@ -1082,7 +1095,11 @@ fn run_fleet_loop(
                                             .lock()
                                             .expect("fleet follower mutex poisoned");
                                         let was_down = guard.down_since.take().is_some();
-                                        guard.last_error.take().is_some() || was_down
+                                        let changed = guard.last_error.take().is_some() || was_down;
+                                        if changed {
+                                            change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                        }
+                                        changed
                                     };
                                     if cleared {
                                         wake();
@@ -1095,6 +1112,7 @@ fn run_fleet_loop(
                                         .lock()
                                         .expect("fleet follower mutex poisoned")
                                         .last_error = Some(e);
+                                    change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 }
                             }
                             let fresh = state.take_messages();
@@ -1158,6 +1176,7 @@ fn run_fleet_loop(
             guard.last_error = Some(err);
             // Down from the first failure, however many restarts fail after it.
             guard.down_since.get_or_insert_with(SystemTime::now);
+            change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
             // The error is news for whoever draws the fleet: say so, as a change is said.
             drop(guard);
             wake();

@@ -237,14 +237,21 @@ impl AgentGraph {
 
     /// Join what is recorded with the fleet and the wall's terminals.
     pub fn view(&self, fleet: &[FleetNode], terminals: &[WallTerminal]) -> GraphView {
-        let mut nodes: Vec<GraphNode> = Vec::new();
-        let mut agent_terminal: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut nodes: Vec<GraphNode> = Vec::with_capacity(fleet.len() + terminals.len());
+        let mut agent_terminal: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(terminals.len());
+        let mut direct_terminals: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(terminals.len());
         for t in terminals {
+            direct_terminals.insert(t.id.as_str());
             if let Some(a) = t.agent.as_deref() {
                 agent_terminal.entry(a).or_insert(t.id.as_str());
             }
         }
+        let mut node_seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(fleet.len() + terminals.len());
         for a in fleet {
+            node_seen.insert(a.target.as_str());
             nodes.push(GraphNode {
                 id: a.target.clone(),
                 terminal: agent_terminal.get(a.target.as_str()).map(|t| (*t).to_string()),
@@ -256,13 +263,16 @@ impl AgentGraph {
         // host's feed is down) is still that terminal's agent.
         for t in terminals {
             match t.agent.as_deref() {
-                Some(a) if nodes.iter().any(|n| n.id == a) => {}
-                Some(a) => nodes.push(GraphNode {
-                    id: a.to_string(),
-                    terminal: Some(t.id.clone()),
-                    status: None,
-                    agent: true,
-                }),
+                Some(a) if node_seen.contains(a) => {}
+                Some(a) => {
+                    node_seen.insert(a);
+                    nodes.push(GraphNode {
+                        id: a.to_string(),
+                        terminal: Some(t.id.clone()),
+                        status: None,
+                        agent: true,
+                    });
+                }
                 None => nodes.push(GraphNode {
                     id: t.id.clone(),
                     terminal: Some(t.id.clone()),
@@ -272,12 +282,11 @@ impl AgentGraph {
             }
         }
         let terminal_of = |id: &str| -> Option<String> {
-            nodes
-                .iter()
-                .find(|n| n.id == id)
-                .and_then(|n| n.terminal.clone())
-                // A terminal named directly, an agent's or not.
-                .or_else(|| terminals.iter().find(|t| t.id == id).map(|t| t.id.clone()))
+            agent_terminal
+                .get(id)
+                .copied()
+                .or_else(|| direct_terminals.get(id).copied())
+                .map(str::to_owned)
         };
 
         let mut edges = Vec::new();

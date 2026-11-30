@@ -101,8 +101,8 @@ fn vs_shape(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let s = shapes[ii];
     let c = quad_corner(vi);
     out.extra = s.extra;
-    out.fill_color = s.fill_color;
-    out.stroke_color = s.stroke_color;
+    out.fill_color = vec4<f32>(srgb_to_output(s.fill_color.rgb), s.fill_color.a);
+    out.stroke_color = vec4<f32>(srgb_to_output(s.stroke_color.rgb), s.stroke_color.a);
     out.kind = s.kind;
     out.corners = s.corners;
 
@@ -218,8 +218,8 @@ fn fs_shape(in: ShapeVsOut) -> @location(0) vec4<f32> {
 
         let fill_a = in.fill_color.a * outer;
         let stroke_a = in.stroke_color.a * border * outer;
-        let fill_pre = srgb_to_output(in.fill_color.rgb) * fill_a;
-        let stroke_pre = srgb_to_output(in.stroke_color.rgb) * stroke_a;
+        let fill_pre = in.fill_color.rgb * fill_a;
+        let stroke_pre = in.stroke_color.rgb * stroke_a;
         let out_pre = stroke_pre + fill_pre * (1.0 - stroke_a);
         let out_a = stroke_a + fill_a * (1.0 - stroke_a);
         if out_a <= 0.0 {
@@ -246,7 +246,7 @@ fn fs_shape(in: ShapeVsOut) -> @location(0) vec4<f32> {
         if a <= 0.0 {
             discard;
         }
-        return vec4<f32>(srgb_to_output(in.stroke_color.rgb) * a, a);
+        return vec4<f32>(in.stroke_color.rgb * a, a);
     }
 
     if in.kind == SHAPE_DOT {
@@ -256,7 +256,7 @@ fn fs_shape(in: ShapeVsOut) -> @location(0) vec4<f32> {
         if a <= 0.0 {
             discard;
         }
-        return vec4<f32>(srgb_to_output(in.fill_color.rgb) * a, a);
+        return vec4<f32>(in.fill_color.rgb * a, a);
     }
 
     // SHAPE_TRI
@@ -264,5 +264,5 @@ fn fs_shape(in: ShapeVsOut) -> @location(0) vec4<f32> {
     if a <= 0.0 {
         discard;
     }
-    return vec4<f32>(srgb_to_output(in.fill_color.rgb) * a, a);
+    return vec4<f32>(in.fill_color.rgb * a, a);
 }

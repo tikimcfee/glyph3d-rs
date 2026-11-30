@@ -463,6 +463,7 @@ pub struct WallModel {
     flow: Option<FlowAnchor>,
     pub(crate) agent_views: crate::agent_views::AgentViews,
     generation: u64,
+    preview_generation: u64,
     dirty: bool,
     effects: Vec<WallEffect>,
     /// Per terminal, the sizes asked of termd it has not answered yet, oldest
@@ -522,6 +523,7 @@ impl WallModel {
             flow: None,
             agent_views,
             generation: 1,
+            preview_generation: 0,
             dirty: false,
             effects: Vec::new(),
             resize_asks: HashMap::new(),
@@ -533,6 +535,13 @@ impl WallModel {
     /// Monotonic counter incremented on every state change that affects rendering or chrome.
     pub const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Monotonic counter bumped only when a terminal's preview line changes
+    /// (used solely by the Command Palette so typing/streaming doesn't invalidate
+    /// sidebar/topbar UI caches).
+    pub const fn preview_generation(&self) -> u64 {
+        self.preview_generation
     }
 
     /// Return and clear whether state changed since the last call.
@@ -874,6 +883,10 @@ impl WallModel {
     }
 
     /// Update terminal `id`'s visible preview line.
+    ///
+    /// Preview lines are only displayed in the Command Palette, so this bumps
+    /// [`Self::preview_generation`] without bumping [`Self::generation`] (which
+    /// invalidates the cached sidebar/topbar UI frame on every keystroke/stream line).
     pub fn set_terminal_preview(&mut self, id: &str, preview: impl Into<String>) -> bool {
         let Some(entry) = self.terminals.get_mut(id) else {
             return false;
@@ -883,7 +896,7 @@ impl WallModel {
             return false;
         }
         entry.preview = preview;
-        self.emit_change();
+        self.preview_generation += 1;
         true
     }
 

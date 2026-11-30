@@ -51,33 +51,41 @@ fn on_line(u: vec2<f32>, h: f32, step: f32) -> bool {
     return a.x != b.x || a.y != b.y;
 }
 
+struct PaperVsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) minor_out: vec4<f32>,
+    @location(1) @interpolate(flat) major_out: vec4<f32>,
+};
+
 @vertex
-fn vs_paper(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+fn vs_paper(@builtin(vertex_index) vi: u32) -> PaperVsOut {
     var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0),
     );
-    return vec4<f32>(pos[vi], 0.0, 1.0);
+    var out: PaperVsOut;
+    out.clip = vec4<f32>(pos[vi], 0.0, 1.0);
+    let minor_rgb = srgb_to_output(paper.minor_color.rgb);
+    let major_rgb = srgb_to_output(paper.major_color.rgb);
+    out.minor_out = vec4<f32>(minor_rgb * paper.minor_color.a, paper.minor_color.a);
+    out.major_out = vec4<f32>(major_rgb * paper.major_color.a, paper.major_color.a);
+    return out;
 }
 
 @fragment
-fn fs_paper(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_paper(in: PaperVsOut) -> @location(0) vec4<f32> {
     // WebGPU frag_coord has origin at top-left (+Y down); wall world space is +Y up.
-    let dx = (frag_coord.x - paper.half_buf.x) / paper.zoom;
-    let dy = (paper.half_buf.y - frag_coord.y) / paper.zoom;
+    let dx = (in.clip.x - paper.half_buf.x) / paper.zoom;
+    let dy = (paper.half_buf.y - in.clip.y) / paper.zoom;
     let u = paper.origin + vec2<f32>(dx, dy);
     let h = paper.half_line / paper.zoom;
 
-    var col: vec4<f32>;
     if on_line(u, h, paper.major_step) {
-        col = paper.major_color;
+        return in.major_out;
     } else if on_line(u, h, paper.minor_step) {
-        col = paper.minor_color;
+        return in.minor_out;
     } else {
         discard;
     }
-
-    let rgb = srgb_to_output(col.rgb);
-    return vec4<f32>(rgb * col.a, col.a);
 }

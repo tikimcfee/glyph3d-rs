@@ -51,6 +51,10 @@ pub const PHASES: [&str; 8] = ["frame", "prep", "acquire", "chrome", "render", "
 pub struct KeyLatency {
     /// Per presented frame, each of [`PHASES`] in ms (the last `KEEP`).
     phase_ms: Vec<[f32; 8]>,
+    /// Consecutive presented frame intervals (< 100 ms, so idle pauses don't skew it).
+    dt_ms: Vec<f32>,
+    last_present: Option<Instant>,
+    jank_20ms: u64,
     /// Frames that painted the kept egui frame again, and frames that ran it.
     ui_reused: u64,
     ui_ran: u64,
@@ -115,6 +119,18 @@ impl KeyLatency {
             self.counts.offscreen += u64::from(self.probe.is_some());
             return;
         }
+        if let Some(prev) = self.last_present.replace(now) {
+            let dt = now.saturating_duration_since(prev).as_secs_f32() * 1e3;
+            if dt < 100.0 {
+                if self.dt_ms.len() == KEEP {
+                    self.dt_ms.remove(0);
+                }
+                self.dt_ms.push(dt);
+                if dt > 20.0 {
+                    self.jank_20ms += 1;
+                }
+            }
+        }
         let Some(p) = &mut self.probe else { return };
         let (Some(echoed), Some(started)) = (p.echoed, started) else {
             p.stale += 1;
@@ -149,6 +165,11 @@ impl KeyLatency {
         for (i, m) in ms.iter_mut().enumerate() {
             *m = at[i + 1].saturating_duration_since(at[i]).as_secs_f32() * 1e3;
         }
+        self.phases_ms(ms);
+    }
+
+    /// Record explicit per-phase durations in milliseconds matching [`PHASES`].
+    pub fn phases_ms(&mut self, ms: [f32; 8]) {
         if self.phase_ms.len() == KEEP {
             self.phase_ms.remove(0);
         }
@@ -177,12 +198,28 @@ impl KeyLatency {
             let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
             out.push_str(&format!(" {name}={:.2}/{:.2}/{:.2}", at(0.5), at(0.95), v[n - 1]));
         }
+        if !self.dt_ms.is_empty() {
+            let mut dt = self.dt_ms.clone();
+            dt.sort_by(f32::total_cmp);
+            let dn = dt.len();
+            let at = |q: f32| dt[((dn - 1) as f32 * q).round() as usize];
+            out.push_str(&format!(
+                " dt={:.2}/{:.2}/{:.2} jank20={}",
+                at(0.5),
+                at(0.95),
+                dt[dn - 1],
+                self.jank_20ms
+            ));
+        }
         out
     }
 
     /// Forget every sample.
     pub fn reset(&mut self) {
         self.phase_ms.clear();
+        self.dt_ms.clear();
+        self.last_present = None;
+        self.jank_20ms = 0;
         self.ui_reused = 0;
         self.ui_ran = 0;
         self.samples.clear();

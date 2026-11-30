@@ -549,8 +549,11 @@ impl WallPerf {
             .saturating_duration_since(t_acquire)
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
+        // Handle both orderings: acquire before draw (`t_draw_start >= t_post_acquire`)
+        // and acquire mid-draw (`t_post_acquire > t_draw_start`).
+        let post_start = t_draw_start.max(t_post_acquire);
         let post_render_ns = t_before_submit
-            .saturating_duration_since(t_post_acquire)
+            .saturating_duration_since(post_start)
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
         let submit_ns = t_cpu_done

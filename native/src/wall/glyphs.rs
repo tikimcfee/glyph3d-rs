@@ -866,6 +866,7 @@ pub struct GlyphSource {
     curves_view: wgpu::TextureView,
     glyphmap_tex: wgpu::Texture,
     glyphmap_view: wgpu::TextureView,
+    banded: BandedSlugGpu,
     emoji: SparseEmojiGpu,
 }
 
@@ -980,6 +981,7 @@ impl GlyphSource {
             map_backing.width,
             map_backing.height,
         );
+        let banded = BandedSlugGpu::new(device, curve_rows, map_rows);
         let emoji = SparseEmojiGpu::new(
             device,
             sparse_source,
@@ -1000,6 +1002,7 @@ impl GlyphSource {
             curves_view,
             glyphmap_tex,
             glyphmap_view,
+            banded,
             emoji,
         })
     }
@@ -1085,6 +1088,7 @@ impl GlyphSource {
         self.curves_view = curves_view;
         self.glyphmap_tex = glyphmap_tex;
         self.glyphmap_view = glyphmap_view;
+        self.banded = BandedSlugGpu::new(device, self.curve_rows_cfg, self.map_rows_cfg);
         Ok(true)
     }
 
@@ -1183,14 +1187,24 @@ impl GlyphSource {
         }
     }
 
-    /// GPU `glyphmap` texture view (drop-in for `wall_cells.wgsl` group 0 binding 1).
+    /// GPU `glyphmap` texture view (un-banded `FORMAT.md` layout).
     pub fn glyphmap_view(&self) -> &wgpu::TextureView {
         &self.glyphmap_view
     }
 
-    /// GPU `curves` texture view (drop-in for `wall_cells.wgsl` group 0 binding 2).
+    /// GPU `curves` texture view (un-banded `FORMAT.md` layout).
     pub fn curves_view(&self) -> &wgpu::TextureView {
         &self.curves_view
+    }
+
+    /// GPU banded `glyphmap` texture view (drop-in for `wall_cells.wgsl` with `banded_slug = 1`).
+    pub fn banded_glyphmap_view(&self) -> &wgpu::TextureView {
+        &self.banded.glyphmap_view
+    }
+
+    /// GPU banded 16-byte-per-curve `curves` texture view (drop-in for `wall_cells.wgsl` with `banded_slug = 1`).
+    pub fn banded_curves_view(&self) -> &wgpu::TextureView {
+        &self.banded.curves_view
     }
 
     /// GPU sparse `emoji` `D2Array` texture view (drop-in for `wall_cells.wgsl` group 0 binding 3).
@@ -1253,11 +1267,325 @@ impl GlyphSource {
                 &mut self.glyphmap_view,
                 &mut stats,
             );
+            if let Some(range) = dirty.glyphmap.texel_range.clone() {
+                self.banded.sync_slots(&self.atlas, range, device, queue, &mut stats);
+            }
         }
         self.emoji.sync(device, queue, &mut stats);
 
         stats
     }
+}
+
+/// Packed 16-byte (1 RGBA32Uint texel) 4×4 banded Slug representation for `wall_cells.wgsl`.
+///
+/// For each outline (`mode == 0`) or sprite (`mode == 3`) glyph with `curve_count > 0`:
+/// - `glyphmap[slot] = [base_texel, curve_count, mode, arg_or_bbox]` where for `mode == 0`
+///   `arg_or_bbox` packs `[bx0_u8 | (by0_u8 << 8) | (bx1_u8 << 16) | (by1_u8 << 24)]`
+///   (conservative outward-rounded `[0..=255]` bounding box), and for `mode == 3` keeps the
+///   sprite alpha in `arg` (using full `[0, 1]^2` band domain).
+/// - `curves[base_texel + 0]`: 4 horizontal band headers `(offset_u16 | (count_u16 << 16))`
+///   relative to `base_texel + 2`, each sorted descending by `max_x` with purely horizontal
+///   curves omitted.
+/// - `curves[base_texel + 1]`: 4 vertical band headers `(offset_u16 | (count_u16 << 16))`
+///   relative to `base_texel + 2`, each sorted descending by `max_y` with purely vertical
+///   curves omitted.
+/// - `curves[base_texel + 2 ..]`: 1 texel per band-curve entry:
+///   `[p0x | (p0y << 16), p1x | (p1y << 16), p2x | (p2y << 16), max_x | (max_y << 16)]`.
+#[cfg(feature = "wgpu")]
+struct BandedSlugGpu {
+    curve_data: Vec<u32>,
+    curve_rows: u32,
+    curve_texels: u32,
+    curve_gen: u64,
+    curves_tex: wgpu::Texture,
+    curves_view: wgpu::TextureView,
+
+    map_data: Vec<u32>,
+    map_rows: u32,
+    map_gen: u64,
+    glyphmap_tex: wgpu::Texture,
+    glyphmap_view: wgpu::TextureView,
+}
+
+#[cfg(feature = "wgpu")]
+impl BandedSlugGpu {
+    fn new(device: &wgpu::Device, curve_rows: u32, map_rows: u32) -> Self {
+        let curve_rows = curve_rows.max(1);
+        let map_rows = map_rows.max(1);
+        let curve_len = (TEXTURE_WIDTH as usize) * (curve_rows as usize) * (U32S_PER_TEXEL as usize);
+        let map_len = (TEXTURE_WIDTH as usize) * (map_rows as usize) * (U32S_PER_TEXEL as usize);
+        let (curves_tex, curves_view) = create_uint_texture(
+            device,
+            "wall banded slug curves",
+            TEXTURE_WIDTH,
+            curve_rows,
+        );
+        let (glyphmap_tex, glyphmap_view) = create_uint_texture(
+            device,
+            "wall banded slug glyphmap",
+            TEXTURE_WIDTH,
+            map_rows,
+        );
+        Self {
+            curve_data: vec![0u32; curve_len],
+            curve_rows,
+            curve_texels: 0,
+            curve_gen: 0,
+            curves_tex,
+            curves_view,
+            map_data: vec![0u32; map_len],
+            map_rows,
+            map_gen: 0,
+            glyphmap_tex,
+            glyphmap_view,
+        }
+    }
+
+    fn sync_slots(
+        &mut self,
+        atlas: &FontAtlas,
+        slot_range: std::ops::Range<u32>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        stats: &mut GlyphSyncStats,
+    ) {
+        if slot_range.is_empty() {
+            return;
+        }
+        let raw_curves = atlas.curve_texture().data;
+        let curve_lo = self.curve_texels;
+        let mut curve_grew = false;
+        let mut map_grew = false;
+
+        let need_map_texels = slot_range.end as usize;
+        let cur_map_cap = (TEXTURE_WIDTH as usize) * (self.map_rows as usize);
+        if need_map_texels > cur_map_cap {
+            let mut next_rows = self.map_rows;
+            while (TEXTURE_WIDTH as usize) * (next_rows as usize) < need_map_texels {
+                next_rows *= 2;
+            }
+            self.map_rows = next_rows;
+            self.map_data
+                .resize((TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize), 0);
+            self.map_gen += 1;
+            map_grew = true;
+        }
+
+        for slot in slot_range.clone() {
+            let entry = atlas.map_entry(slot);
+            let [curve_start, curve_count, mode, arg] = entry;
+            let mapped = if (mode == 0 || mode == 3) && curve_count > 0 {
+                let (bbox_u32, texels) = encode_banded_glyph_texels(raw_curves, curve_start, curve_count, mode == 3);
+                let n_texels = (texels.len() / 4) as u32;
+                let base_texel = self.curve_texels;
+                let end_texel = base_texel + n_texels;
+                let cur_curve_cap = TEXTURE_WIDTH * self.curve_rows;
+                if end_texel > cur_curve_cap {
+                    let mut next_rows = self.curve_rows;
+                    while TEXTURE_WIDTH * next_rows < end_texel {
+                        next_rows *= 2;
+                    }
+                    self.curve_rows = next_rows;
+                    self.curve_data.resize(
+                        (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
+                        0,
+                    );
+                    self.curve_gen += 1;
+                    curve_grew = true;
+                }
+                let dst_word = (base_texel as usize) * 4;
+                self.curve_data[dst_word..dst_word + texels.len()].copy_from_slice(&texels);
+                self.curve_texels = end_texel;
+                [base_texel, curve_count, mode, if mode == 0 { bbox_u32 } else { arg }]
+            } else {
+                entry
+            };
+            let dst = (slot as usize) * 4;
+            self.map_data[dst..dst + 4].copy_from_slice(&mapped);
+        }
+
+        let curve_hi = self.curve_texels;
+        if curve_grew || curve_hi > curve_lo {
+            let dirty = TextureDirty {
+                texel_range: (curve_hi > curve_lo).then_some(curve_lo..curve_hi),
+                generation: self.curve_gen,
+                grew: curve_grew,
+            };
+            let backing = TextureBacking {
+                data: &self.curve_data,
+                width: TEXTURE_WIDTH,
+                height: self.curve_rows,
+                generation: self.curve_gen,
+            };
+            sync_one_texture(
+                device,
+                queue,
+                "wall banded slug curves",
+                &dirty,
+                backing,
+                &mut self.curves_tex,
+                &mut self.curves_view,
+                stats,
+            );
+        }
+
+        let map_dirty = TextureDirty {
+            texel_range: Some(slot_range),
+            generation: self.map_gen,
+            grew: map_grew,
+        };
+        let map_backing = TextureBacking {
+            data: &self.map_data,
+            width: TEXTURE_WIDTH,
+            height: self.map_rows,
+            generation: self.map_gen,
+        };
+        sync_one_texture(
+            device,
+            queue,
+            "wall banded slug glyphmap",
+            &map_dirty,
+            map_backing,
+            &mut self.glyphmap_tex,
+            &mut self.glyphmap_view,
+            stats,
+        );
+    }
+}
+
+/// Encode one glyph's un-banded curves (`raw_curves`, 8 `u32` words per curve) into
+/// a packed `u8` bounding box `[bx0, by0, bx1, by1]` and flat `Rgba32Uint` texel words
+/// (`2` header texels + `4` H-bands + `4` V-bands, 1 texel / 16 B per curve entry).
+#[cfg(feature = "wgpu")]
+pub(crate) fn encode_banded_glyph_texels(
+    raw_curves: &[u32],
+    curve_start: u32,
+    curve_count: u32,
+    full_cell_domain: bool,
+) -> (u32, Vec<u32>) {
+    #[derive(Clone, Copy)]
+    struct C {
+        p0x: u32,
+        p0y: u32,
+        p1x: u32,
+        p1y: u32,
+        p2x: u32,
+        p2y: u32,
+        min_x: u32,
+        max_x: u32,
+        min_y: u32,
+        max_y: u32,
+    }
+    let n = (curve_count.min(512)) as usize;
+    let mut curves = Vec::with_capacity(n);
+    let mut gx0 = 65535u32;
+    let mut gy0 = 65535u32;
+    let mut gx1 = 0u32;
+    let mut gy1 = 0u32;
+    for i in 0..n {
+        let base = ((curve_start as usize) + i) * 8;
+        if base + 6 > raw_curves.len() {
+            break;
+        }
+        let p0x = raw_curves[base] & 0xFFFF;
+        let p0y = raw_curves[base + 1] & 0xFFFF;
+        let p1x = raw_curves[base + 2] & 0xFFFF;
+        let p1y = raw_curves[base + 3] & 0xFFFF;
+        let p2x = raw_curves[base + 4] & 0xFFFF;
+        let p2y = raw_curves[base + 5] & 0xFFFF;
+        let min_x = p0x.min(p1x).min(p2x);
+        let max_x = p0x.max(p1x).max(p2x);
+        let min_y = p0y.min(p1y).min(p2y);
+        let max_y = p0y.max(p1y).max(p2y);
+        gx0 = gx0.min(min_x);
+        gy0 = gy0.min(min_y);
+        gx1 = gx1.max(max_x);
+        gy1 = gy1.max(max_y);
+        curves.push(C { p0x, p0y, p1x, p1y, p2x, p2y, min_x, max_x, min_y, max_y });
+    }
+    let (bx0_u8, by0_u8, bx1_u8, by1_u8) = if full_cell_domain || curves.is_empty() {
+        (0u32, 0u32, 255u32, 255u32)
+    } else {
+        // Outward-rounded u8 bbox (`u8 * 257 <= u16` for min, `u8 * 257 >= u16` for max).
+        let x0 = (gx0 / 257).min(255);
+        let y0 = (gy0 / 257).min(255);
+        let x1 = gx1.div_ceil(257).min(255).max(x0);
+        let y1 = gy1.div_ceil(257).min(255).max(y0);
+        (x0, y0, x1, y1)
+    };
+    let bbox_u32 = bx0_u8 | (by0_u8 << 8) | (bx1_u8 << 16) | (by1_u8 << 24);
+
+    let bx0 = bx0_u8 as f32 / 255.0;
+    let by0 = by0_u8 as f32 / 255.0;
+    let bx1 = bx1_u8 as f32 / 255.0;
+    let by1 = by1_u8 as f32 / 255.0;
+    let bw = (bx1 - bx0).max(1.0 / 255.0);
+    let bh = (by1 - by0).max(1.0 / 255.0);
+    const EPS: f32 = 2e-4;
+
+    let mut h_bands: [Vec<C>; 4] = Default::default();
+    let mut v_bands: [Vec<C>; 4] = Default::default();
+
+    for &c in &curves {
+        // Purely horizontal curves never cross a horizontal ray; purely vertical never cross vertical.
+        if !(c.p0y == c.p1y && c.p1y == c.p2y) {
+            let cy0 = c.min_y as f32 / 65535.0;
+            let cy1 = c.max_y as f32 / 65535.0;
+            for (b, band) in h_bands.iter_mut().enumerate() {
+                let lo = if b == 0 { f32::NEG_INFINITY } else { by0 + (b as f32) * 0.25 * bh - EPS };
+                let hi = if b == 3 { f32::INFINITY } else { by0 + ((b + 1) as f32) * 0.25 * bh + EPS };
+                if cy1 >= lo && cy0 <= hi {
+                    band.push(c);
+                }
+            }
+        }
+        if !(c.p0x == c.p1x && c.p1x == c.p2x) {
+            let cx0 = c.min_x as f32 / 65535.0;
+            let cx1 = c.max_x as f32 / 65535.0;
+            for (b, band) in v_bands.iter_mut().enumerate() {
+                let lo = if b == 0 { f32::NEG_INFINITY } else { bx0 + (b as f32) * 0.25 * bw - EPS };
+                let hi = if b == 3 { f32::INFINITY } else { bx0 + ((b + 1) as f32) * 0.25 * bw + EPS };
+                if cx1 >= lo && cx0 <= hi {
+                    band.push(c);
+                }
+            }
+        }
+    }
+
+    for band in &mut h_bands {
+        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_x));
+    }
+    for band in &mut v_bands {
+        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_y));
+    }
+
+    let total_entries: usize = h_bands.iter().chain(&v_bands).map(Vec::len).sum();
+    let mut out = Vec::with_capacity((2 + total_entries) * 4);
+    let mut h_hdr = [0u32; 4];
+    let mut v_hdr = [0u32; 4];
+    let mut cursor = 0u32;
+    for (i, band) in h_bands.iter().enumerate() {
+        let cnt = band.len() as u32;
+        h_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
+        cursor += cnt;
+    }
+    for (i, band) in v_bands.iter().enumerate() {
+        let cnt = band.len() as u32;
+        v_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
+        cursor += cnt;
+    }
+    out.extend_from_slice(&h_hdr);
+    out.extend_from_slice(&v_hdr);
+    for band in h_bands.iter().chain(&v_bands) {
+        for c in band {
+            out.push(c.p0x | (c.p0y << 16));
+            out.push(c.p1x | (c.p1y << 16));
+            out.push(c.p2x | (c.p2y << 16));
+            out.push(c.max_x | (c.max_y << 16));
+        }
+    }
+    (bbox_u32, out)
 }
 
 #[cfg(feature = "wgpu")]
@@ -2102,5 +2430,159 @@ mod tests {
         let layout = glyphs.emoji_layout();
         assert!(layout.cell_w > 0 && layout.cell_h > 0 && layout.allocated_cells == 1);
         assert_emoji_cell_matches_archive(&ctx.device, &ctx.queue, &glyphs, 0);
+    }
+
+    #[test]
+    fn banded_slug_coverage_matches_unbanded_across_ascii_and_sprites() {
+        fn compute_cov(lo: f32, inv_w: f32, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> f32 {
+            if (p0[1] > 0.0 && p1[1] > 0.0 && p2[1] > 0.0)
+                || (p0[1] < 0.0 && p1[1] < 0.0 && p2[1] < 0.0)
+                || (p0[0] <= lo && p1[0] <= lo && p2[0] <= lo)
+            {
+                return 0.0;
+            }
+            let a = [p0[0] - 2.0 * p1[0] + p2[0], p0[1] - 2.0 * p1[1] + p2[1]];
+            let b = [p0[0] - p1[0], p0[1] - p1[1]];
+            let c = p0;
+            let (mut t0, mut t1, mut solvable) = (-1.0f32, -1.0f32, true);
+            if a[1].abs() >= 1e-5 {
+                let rad = b[1] * b[1] - a[1] * c[1];
+                if rad > 0.0 {
+                    let s = rad.sqrt();
+                    let q = b[1] + if b[1] >= 0.0 { s } else { -s };
+                    if b[1] >= 0.0 {
+                        t0 = c[1] / q;
+                        t1 = q / a[1];
+                    } else {
+                        t0 = q / a[1];
+                        t1 = c[1] / q;
+                    }
+                } else {
+                    solvable = false;
+                }
+            } else {
+                let denom = p0[1] - p2[1];
+                if denom.abs() >= 1e-6 {
+                    let t = p0[1] / denom;
+                    if p0[1] < p2[1] {
+                        t1 = t;
+                    } else {
+                        t0 = t;
+                    }
+                } else {
+                    solvable = false;
+                }
+            }
+            let mut res = 0.0f32;
+            if solvable {
+                if (0.0..1.0).contains(&t0) {
+                    let x = (a[0] * t0 - 2.0 * b[0]) * t0 + c[0];
+                    res += ((x - lo) * inv_w).clamp(0.0, 1.0);
+                }
+                if (0.0..1.0).contains(&t1) {
+                    let x = (a[0] * t1 - 2.0 * b[0]) * t1 + c[0];
+                    res -= ((x - lo) * inv_w).clamp(0.0, 1.0);
+                }
+            }
+            res
+        }
+        let rot90 = |v: [f32; 2]| [v[1], -v[0]];
+
+        let fonts_dir = default_fonts_dir();
+        let specs = glyph_font::default_font_chain_lazy(&fonts_dir, MONASPACE_NEON_FAMILY);
+        let mut atlas = glyph_font::FontAtlas::load(&specs).expect("load default font chain");
+        let fam = atlas.default_family();
+        let test_chars: Vec<char> = ('!'..='~')
+            .chain("─│┌┐└┘├┤┬┴┼█▀▄░▒▓".chars())
+            .collect();
+
+        let fw = [1.0f32 / 16.0, 1.0f32 / 32.0];
+        let mut checked = 0usize;
+        for ch in test_chars {
+            let slot = atlas.glyph(fam, glyph_font::Face::Regular, ch);
+            if slot == 0 {
+                continue;
+            }
+            let [curve_start, curve_count, mode, _arg] = atlas.map_entry(slot);
+            if (mode != 0 && mode != 3) || curve_count == 0 {
+                continue;
+            }
+            let raw = atlas.curve_texture().data;
+            let (bbox_u32, texels) = encode_banded_glyph_texels(raw, curve_start, curve_count, mode == 3);
+            let bx0 = (bbox_u32 & 0xFF) as f32 / 255.0;
+            let by0 = ((bbox_u32 >> 8) & 0xFF) as f32 / 255.0;
+            let bx1 = ((bbox_u32 >> 16) & 0xFF) as f32 / 255.0;
+            let by1 = ((bbox_u32 >> 24) & 0xFF) as f32 / 255.0;
+            let h_hdr = [texels[0], texels[1], texels[2], texels[3]];
+            let v_hdr = [texels[4], texels[5], texels[6], texels[7]];
+
+            for gy in 0..12 {
+                for gx in 0..12 {
+                    let mut at = [(gx as f32 + 0.5) / 12.0, (gy as f32 + 0.5) / 12.0];
+                    let mut lo = [at[0] - 0.5 * fw[0], at[1] - 0.5 * fw[1]];
+                    let mut hi = [at[0] + 0.5 * fw[0], at[1] + 0.5 * fw[1]];
+                    if mode == 3 {
+                        lo = [lo[0].max(0.0), lo[1].max(0.0)];
+                        hi = [hi[0].min(1.0), hi[1].min(1.0)];
+                        at = [at[0].clamp(1e-4, 1.0 - 1e-4), at[1].clamp(1e-4, 1.0 - 1e-4)];
+                    }
+                    let inv_w = [1.0 / (hi[0] - lo[0]).max(1e-6), 1.0 / (hi[1] - lo[1]).max(1e-6)];
+                    let lo_abs = lo;
+                    let lo_rel = [lo[0] - at[0], lo[1] - at[1]];
+
+                    let mut ref_cov = 0.0f32;
+                    for i in 0..curve_count.min(512) {
+                        let base = ((curve_start + i) as usize) * 8;
+                        let p0 = [raw[base] as f32 / 65535.0 - at[0], raw[base + 1] as f32 / 65535.0 - at[1]];
+                        let p1 = [raw[base + 2] as f32 / 65535.0 - at[0], raw[base + 3] as f32 / 65535.0 - at[1]];
+                        let p2 = [raw[base + 4] as f32 / 65535.0 - at[0], raw[base + 5] as f32 / 65535.0 - at[1]];
+                        ref_cov += compute_cov(lo_rel[0], inv_w[0], p0, p1, p2);
+                        ref_cov += compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
+                    }
+                    let ref_final = (ref_cov.abs() * 0.5).clamp(0.0, 1.0);
+
+                    let mut ban_cov = 0.0f32;
+                    if hi[0] >= bx0 && lo_abs[0] <= bx1 && hi[1] >= by0 && lo_abs[1] <= by1 {
+                        let bh = (by1 - by0).max(1.0 / 255.0);
+                        let hb = (((at[1] - by0) / bh * 4.0).floor().clamp(0.0, 3.0)) as usize;
+                        let h_off = (h_hdr[hb] & 0xFFFF) as usize;
+                        let h_cnt = (h_hdr[hb] >> 16) as usize;
+                        for i in 0..h_cnt {
+                            let w = (2 + h_off + i) * 4;
+                            let max_x = (texels[w + 3] & 0xFFFF) as f32 / 65535.0;
+                            if max_x <= lo_abs[0] {
+                                break;
+                            }
+                            let p0 = [(texels[w] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w] >> 16) as f32 / 65535.0 - at[1]];
+                            let p1 = [(texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 1] >> 16) as f32 / 65535.0 - at[1]];
+                            let p2 = [(texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 2] >> 16) as f32 / 65535.0 - at[1]];
+                            ban_cov += compute_cov(lo_rel[0], inv_w[0], p0, p1, p2);
+                        }
+                        let bw = (bx1 - bx0).max(1.0 / 255.0);
+                        let vb = (((at[0] - bx0) / bw * 4.0).floor().clamp(0.0, 3.0)) as usize;
+                        let v_off = (v_hdr[vb] & 0xFFFF) as usize;
+                        let v_cnt = (v_hdr[vb] >> 16) as usize;
+                        for i in 0..v_cnt {
+                            let w = (2 + v_off + i) * 4;
+                            let max_y = (texels[w + 3] >> 16) as f32 / 65535.0;
+                            if max_y <= lo_abs[1] {
+                                break;
+                            }
+                            let p0 = [(texels[w] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w] >> 16) as f32 / 65535.0 - at[1]];
+                            let p1 = [(texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 1] >> 16) as f32 / 65535.0 - at[1]];
+                            let p2 = [(texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 2] >> 16) as f32 / 65535.0 - at[1]];
+                            ban_cov += compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
+                        }
+                    }
+                    let ban_final = (ban_cov.abs() * 0.5).clamp(0.0, 1.0);
+                    assert!(
+                        (ref_final - ban_final).abs() < 1e-4,
+                        "banded mismatch on {ch:?} (mode={mode}) at ({gx},{gy}): ref={ref_final} ban={ban_final}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 90, "expected >=90 glyphs checked, got {checked}");
     }
 }

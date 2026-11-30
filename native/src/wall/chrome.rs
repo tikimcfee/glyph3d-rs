@@ -998,8 +998,15 @@ pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEd
     let Some(&end) = pts.last() else {
         return;
     };
+    let pulse_at = (pulse > 0.0).then(|| {
+        // `1.0` at `from`, travelling to `to` as the pulse runs down.
+        let along = (1.0 - pulse) * SEGMENTS as f32;
+        let i = (along.floor() as usize).min(SEGMENTS - 1);
+        let f = along - i as f32;
+        pts[i] + (pts[i + 1] - pts[i]) * f
+    });
     shapes.push(Shape::Path(PathShape {
-        points: pts.clone(),
+        points: pts,
         z: desc.z,
         color,
         width_px: view.phys_px(width),
@@ -1011,15 +1018,10 @@ pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEd
         color: [color[0], color[1], color[2], 0.9],
         radius_px: view.phys_px(3.0),
     }));
-    if pulse > 0.0 {
-        // `1.0` at `from`, travelling to `to` as the pulse runs down.
-        let along = (1.0 - pulse) * SEGMENTS as f32;
-        let i = (along.floor() as usize).min(SEGMENTS - 1);
-        let f = along - i as f32;
-        let at = pts[i] + (pts[i + 1] - pts[i]) * f;
+    if let Some(at) = pulse_at {
         shapes.push(Shape::Dot(DotShape {
             center: at,
-            z: desc.z,
+            z: desc.z + 0.005,
             color: [0.75, 1.0, 0.85, 0.35 + 0.6 * pulse],
             radius_px: view.phys_px(5.0),
         }));

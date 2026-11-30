@@ -258,6 +258,8 @@ pub struct FontAtlas {
     composite_by_parts: HashMap<Vec<CompositePart>, Slot>,
     /// `(family_idx, face_bits, codepoint) -> Slot` fast cache (including `BLANK_SLOT` misses).
     lookup_cache: HashMap<(usize, u8, u32), Slot>,
+    /// Direct-indexed ASCII LUT per `(family_idx * 4 + face_idx)` (`u32::MAX` = uncached).
+    ascii_cache: Vec<[Slot; 128]>,
     /// `(family_idx, face_bits, cluster_text) -> Slot` fast cache for multi-codepoint clusters.
     cluster_cache: HashMap<(usize, u8, String), Slot>,
     /// Per-slot provenance tables.
@@ -406,6 +408,7 @@ impl FontAtlas {
             families.push(make_family(i, Some(id.clone()), &fonts)?);
         }
 
+        let ascii_cache = vec![[u32::MAX; 128]; families.len().saturating_mul(4)];
         Ok(Self {
             fonts,
             families,
@@ -417,6 +420,7 @@ impl FontAtlas {
             bitmap_by_cell: HashMap::new(),
             composite_by_parts: HashMap::new(),
             lookup_cache: HashMap::new(),
+            ascii_cache,
             cluster_cache: HashMap::new(),
             slot_sources: HashMap::new(),
             sprite_sources: HashMap::new(),
@@ -438,6 +442,9 @@ impl FontAtlas {
     pub fn set_emoji_source(&mut self, source: Option<Arc<dyn EmojiSource>>) {
         self.emoji_source = source;
         self.lookup_cache.clear();
+        for table in &mut self.ascii_cache {
+            table.fill(u32::MAX);
+        }
         self.cluster_cache.clear();
     }
 
@@ -601,7 +608,17 @@ impl FontAtlas {
     /// Same as [`Self::glyph`], taking a Unicode scalar value as `u32`.
     pub fn glyph_u32(&mut self, family: FamilyId, face: Face, codepoint: u32) -> Slot {
         let fam_idx = family.0;
-        let key = (fam_idx, face as u8, codepoint);
+        let face_bits = face as u8;
+        if codepoint < 128 {
+            let table_idx = fam_idx.saturating_mul(4).saturating_add(usize::from(face_bits));
+            if let Some(table) = self.ascii_cache.get(table_idx) {
+                let cached = table[codepoint as usize];
+                if cached != u32::MAX {
+                    return cached;
+                }
+            }
+        }
+        let key = (fam_idx, face_bits, codepoint);
         if let Some(&slot) = self.lookup_cache.get(&key) {
             return slot;
         }
@@ -629,6 +646,12 @@ impl FontAtlas {
             resolved
         };
         self.lookup_cache.insert(key, slot);
+        if codepoint < 128 {
+            let table_idx = fam_idx.saturating_mul(4).saturating_add(usize::from(face_bits));
+            if let Some(table) = self.ascii_cache.get_mut(table_idx) {
+                table[codepoint as usize] = slot;
+            }
+        }
         slot
     }
 

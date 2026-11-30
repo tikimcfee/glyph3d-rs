@@ -127,6 +127,19 @@ pub fn resolve_str_glyphs(
     text: &str,
     mut emit: impl FnMut(u32, u8),
 ) {
+    // Zero-allocation ASCII fast path: no combining marks, wide scalars, or emoji.
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            if b == b' ' {
+                emit(0, 1);
+            } else {
+                let slot = atlas.glyph_u32(family, Face::Regular, u32::from(b));
+                emit(slot, 1);
+            }
+        }
+        return;
+    }
+
     let mut chars: Vec<(usize, char)> = text.char_indices().collect();
     let end_byte = text.len();
     // Sentinel for easy slice-end lookup.

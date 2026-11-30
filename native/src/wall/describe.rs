@@ -61,15 +61,34 @@ const Z_OVERLAY: f32 = 900.0;
 /// Parse `#rrggbb` or `#rgb` into normalized sRGB RGBA (`0.0..=1.0`), falling
 /// back to loud magenta on invalid input.
 pub fn css_color(s: &str, alpha: f32) -> [f32; 4] {
-    let h = s.trim().trim_start_matches('#');
-    let full = match h.len() {
-        3 => h.chars().flat_map(|c| [c, c]).collect::<String>(),
-        6 => h.to_string(),
-        _ => String::new(),
+    let h = s.trim().trim_start_matches('#').as_bytes();
+    let hex_digit = |b: u8| -> Option<u32> {
+        match b {
+            b'0'..=b'9' => Some(u32::from(b - b'0')),
+            b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+            b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+            _ => None,
+        }
     };
-    match u32::from_str_radix(&full, 16) {
-        Ok(v) if full.len() == 6 => srgb_hex(v, alpha),
-        _ => [1.0, 0.0, 1.0, alpha],
+    let parsed = match h.len() {
+        3 => (|| {
+            let r = hex_digit(h[0])?;
+            let g = hex_digit(h[1])?;
+            let b = hex_digit(h[2])?;
+            Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+        })(),
+        6 => (|| {
+            let mut v = 0u32;
+            for &b in h {
+                v = (v << 4) | hex_digit(b)?;
+            }
+            Some(v)
+        })(),
+        _ => None,
+    };
+    match parsed {
+        Some(v) => srgb_hex(v, alpha),
+        None => [1.0, 0.0, 1.0, alpha],
     }
 }
 

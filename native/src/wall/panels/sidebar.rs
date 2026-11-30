@@ -918,10 +918,10 @@ fn draw_entry_row(
             FG_TEXT
         };
         let small = egui::FontId::monospace(10.5);
-        let name_full =
-            ui.painter()
-                .layout_no_wrap(sanitize_egui_text(&e.name), egui::FontId::monospace(12.5), name_fg);
-        let name_need = name_full.size().x.min(NAME_MIN_W);
+        let name_font = egui::FontId::monospace(12.5);
+        // Approximate monospace name width in O(1) without shaping a throwaway galley per row
+        // (`Monospace(12.5)` is ~7.5 px/char; clamped to NAME_MIN_W = 48 px anyway).
+        let name_need = (e.name.chars().count() as f32 * 7.5).min(NAME_MIN_W);
 
         // Primary line (top): name on the left; `hidden` and agent status on the
         // right (yielding to hover tools while the pointer is on the row).
@@ -978,7 +978,7 @@ fn draw_entry_row(
         let name_galley = layout_elided(
             ui.painter(),
             &e.name,
-            egui::FontId::monospace(12.5),
+            name_font,
             name_fg,
             room.max(20.0),
         );

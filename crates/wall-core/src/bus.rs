@@ -310,36 +310,58 @@ pub fn bus_hosts(snap: Option<&AgentsSnapshot>) -> Vec<BusHostGroup> {
         .collect()
 }
 
+/// Find the live agent named by `target` (`name` or `name@host`) in `snap` without
+/// cloning or sorting the fleet. Matches `name@<snap.host>` for a bare `name`.
+pub fn find_bus_agent_ref<'a>(
+    snap: Option<&'a AgentsSnapshot>,
+    target: &str,
+) -> Option<&'a AgentRecord> {
+    let snap = snap?;
+    if target.is_empty() {
+        return None;
+    }
+    let has_at = target.contains('@');
+    let local_host = snap.host.as_deref().unwrap_or("");
+    let mut local_bare_match: Option<&'a AgentRecord> = None;
+
+    for a in &snap.agents {
+        if !a.live || a.name.is_empty() {
+            continue;
+        }
+        let host = a.host.as_deref().unwrap_or("");
+        let exact = if host.is_empty() {
+            !has_at && a.name == target
+        } else {
+            has_at
+                && target.len() == a.name.len() + 1 + host.len()
+                && target.starts_with(a.name.as_str())
+                && target.as_bytes()[a.name.len()] == b'@'
+                && target.ends_with(host)
+        };
+        if exact {
+            return Some(a);
+        }
+        if !has_at
+            && !local_host.is_empty()
+            && host == local_host
+            && a.name == target
+            && local_bare_match.is_none()
+        {
+            local_bare_match = Some(a);
+        }
+    }
+    local_bare_match
+}
+
 /// Find the live agent named by `target` (`name` or `name@host`) in `snap` (`WallBus.find`).
 ///
 /// A bare `name` also matches `name@<snap.host>` when `snap.host` is populated.
 pub fn find_bus_agent(snap: Option<&AgentsSnapshot>, target: &str) -> Option<BusAgent> {
-    let hosts = bus_hosts(snap);
-    for h in &hosts {
-        for a in &h.agents {
-            if a.target == target {
-                return Some(a.clone());
-            }
-        }
-    }
-    if !target.is_empty() && !target.contains('@') {
-        if let Some(local_host) = snap
-            .and_then(|s| s.host.as_deref())
-            .filter(|h| !h.is_empty())
-        {
-            for h in hosts {
-                if h.host != local_host {
-                    continue;
-                }
-                for a in h.agents {
-                    if a.name == target {
-                        return Some(a);
-                    }
-                }
-            }
-        }
-    }
-    None
+    let a = find_bus_agent_ref(snap, target)?;
+    Some(BusAgent {
+        target: bus_target(a),
+        agent: a.clone(),
+    })
 }
 
 /// Find the DEPARTED agent (cleaned up: `live: false`) `target` names in `snap`, matched as

@@ -71,7 +71,7 @@ struct WallFrameUniform {
     cursor_border_px: f32,
     target_is_srgb: u32,
     panel_corner_radius_px: f32,
-    _pad1: u32,
+    banded_slug: u32,
 };
 
 struct TerminalUniform {
@@ -190,7 +190,8 @@ fn rot90(v: vec2<f32>) -> vec2<f32> {
 fn compute_coverage(lo: f32, inv_w: f32, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
     let all_above = p0.y > 0.0 && p1.y > 0.0 && p2.y > 0.0;
     let all_below = p0.y < 0.0 && p1.y < 0.0 && p2.y < 0.0;
-    if all_above || all_below {
+    let all_left = p0.x <= lo && p1.x <= lo && p2.x <= lo;
+    if all_above || all_below || all_left {
         return 0.0;
     }
 
@@ -286,10 +287,9 @@ struct PanelVsOut {
     @location(4) @interpolate(flat) foot_p0: vec3<f32>,
     @location(5) @interpolate(flat) foot_pu: vec3<f32>,
     @location(6) @interpolate(flat) foot_pv: vec3<f32>,
-    @location(7) @interpolate(flat) far_tint: vec4<f32>,
     // The text inset as a fraction of the panel's width and height.
-    @location(8) @interpolate(flat) pad_uv: vec2<f32>,
-    @location(9) @interpolate(flat) square_top: u32,
+    @location(7) @interpolate(flat) pad_uv: vec2<f32>,
+    @location(8) @interpolate(flat) square_top: u32,
 };
 
 @vertex
@@ -317,6 +317,13 @@ fn vs_panel(@builtin(vertex_index) vi: u32) -> PanelVsOut {
     let foot_scale = vec3<f32>(frame.viewport.x * 0.5, -frame.viewport.y * 0.5, 1.0);
 
     let bg = unpack_rgba8(term.default_bg);
+    let fill_rgb = srgb_to_output(bg.rgb);
+    let far_tint = unpack_rgba8(term.far_tint);
+    let tinted_rgb = select(
+        fill_rgb,
+        mix(fill_rgb, srgb_to_output(far_tint.rgb), far_tint.a),
+        far_tint.a > 0.0,
+    );
     let is_focused = term.focused != 0u;
     var border_col = select(frame.border_unfocused_color, frame.border_focused_color, is_focused);
     if term.border_override != 0u {
@@ -327,13 +334,12 @@ fn vs_panel(@builtin(vertex_index) vi: u32) -> PanelVsOut {
     var out: PanelVsOut;
     out.clip = clip;
     out.uv = c;
-    out.fill_color = vec4<f32>(bg.rgb, term.panel_opacity);
-    out.border_color = border_col;
+    out.fill_color = vec4<f32>(tinted_rgb, term.panel_opacity);
+    out.border_color = vec4<f32>(srgb_to_output(border_col.rgb), border_col.a);
     out.border_width_px = border_w;
     out.foot_p0 = foot_c0.xyw * foot_scale;
     out.foot_pu = foot_cu.xyw * foot_scale;
     out.foot_pv = foot_cv.xyw * foot_scale;
-    out.far_tint = unpack_rgba8(term.far_tint);
     out.pad_uv = vec2<f32>(pad / max(x1 - x0, 1e-6), pad / max(y1 - y0, 1e-6));
     out.square_top = term.square_top;
     return out;
@@ -363,14 +369,7 @@ fn fs_panel(in: PanelVsOut) -> @location(0) vec4<f32> {
     let band = select(0.0, 1.0 - smoothstep(w - 0.5, w + 0.5, dist_px), w > 0.0);
     let rim = band * in.border_color.a;
 
-    let fill_rgb = srgb_to_output(in.fill_color.rgb);
-    let tinted_rgb = select(
-        fill_rgb,
-        mix(fill_rgb, srgb_to_output(in.far_tint.rgb), in.far_tint.a),
-        in.far_tint.a > 0.0,
-    );
-    let border_rgb = srgb_to_output(in.border_color.rgb);
-    let final_rgb = mix(tinted_rgb, border_rgb, rim);
+    let final_rgb = mix(in.fill_color.rgb, in.border_color.rgb, rim);
     let final_alpha = max(in.fill_color.a, rim) * cover;
     return vec4<f32>(final_rgb * final_alpha, final_alpha);
 }
@@ -379,7 +378,7 @@ fn fs_panel(in: PanelVsOut) -> @location(0) vec4<f32> {
 
 struct FillVsOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(flat) fill_color: vec4<f32>,
+    @location(0) @interpolate(flat) fill_pre: vec4<f32>,
 };
 
 @vertex
@@ -389,7 +388,7 @@ fn vs_fill(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let bg = unpack_rgba8(cell.bg);
     if bg.a <= 0.0 {
         out.clip = OFFSCREEN;
-        out.fill_color = vec4<f32>(0.0);
+        out.fill_pre = vec4<f32>(0.0);
         return out;
     }
     let col = ii % term.cols;
@@ -408,14 +407,13 @@ fn vs_fill(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     );
     let z = term.z + Z_OFFSET_FILL;
     out.clip = frame.view_proj * vec4<f32>(x, y, z, 1.0);
-    out.fill_color = bg;
+    out.fill_pre = vec4<f32>(srgb_to_output(bg.rgb) * bg.a, bg.a);
     return out;
 }
 
 @fragment
 fn fs_fill(in: FillVsOut) -> @location(0) vec4<f32> {
-    let rgb = srgb_to_output(in.fill_color.rgb);
-    return vec4<f32>(rgb * in.fill_color.a, in.fill_color.a);
+    return in.fill_pre;
 }
 
 // ── Pass 3: Cell ink (Slug outlines, sprites, colour emoji) + style lines ───
@@ -423,20 +421,16 @@ fn fs_fill(in: FillVsOut) -> @location(0) vec4<f32> {
 struct InkVsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) glyph_uv: vec2<f32>,
-    @location(1) @interpolate(flat) fg_srgb: vec4<f32>,
-    @location(2) @interpolate(flat) decor_srgb: vec3<f32>,
-    @location(3) @interpolate(flat) curve_start: u32,
-    @location(4) @interpolate(flat) curve_count: u32,
-    @location(5) @interpolate(flat) mode: u32,
-    @location(6) @interpolate(flat) glyph_arg: u32,
-    @location(7) @interpolate(flat) style: u32,
+    @location(1) @interpolate(flat) fg_out: vec4<f32>,
+    @location(2) @interpolate(flat) decor_out: vec3<f32>,
+    // x: curve_start, y: curve_count, z: mode | (glyph_arg << 8) | (style << 16), w: emoji_layer
+    @location(3) @interpolate(flat) glyph_meta: vec4<u32>,
     // x: quad_w / cell_w, y: cell_w / cell_h (cell aspect), z: span_cols, w: quad_w / cell_h (emoji aspect)
-    @location(8) @interpolate(flat) cell_info: vec4<f32>,
-    @location(9) @interpolate(flat) emoji_cell_xy: vec2<f32>,
-    @location(10) @interpolate(flat) emoji_layer: u32,
-    @location(11) @interpolate(flat) foot_p0: vec3<f32>,
-    @location(12) @interpolate(flat) foot_pu: vec3<f32>,
-    @location(13) @interpolate(flat) foot_pv: vec3<f32>,
+    @location(4) @interpolate(flat) cell_info: vec4<f32>,
+    @location(5) @interpolate(flat) emoji_cell_xy: vec2<f32>,
+    @location(6) @interpolate(flat) foot_p0: vec3<f32>,
+    @location(7) @interpolate(flat) foot_pu: vec3<f32>,
+    @location(8) @interpolate(flat) foot_pv: vec3<f32>,
 };
 
 @vertex
@@ -491,19 +485,39 @@ fn vs_ink(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> I
     let raw_x1 = select(x0 + quad_w, exact_span_right, quad_w == span_w);
     let grid_right = term.origin.x + f32(term.cols) * cell_size.x;
     let clipped = raw_x1 > grid_right;
-    let x1 = select(raw_x1, grid_right, clipped);
     let uv_x_hi = select(1.0, clamp((grid_right - x0) / max(raw_x1 - x0, 1e-6), 0.0, 1.0), clipped);
-    let uv = vec2<f32>(select(0.0, uv_x_hi, c.x > 0.5), c.y);
 
     let y0 = term.origin.y - f32(row + 1u) * cell_size.y;
     let y1 = term.origin.y - f32(row) * cell_size.y;
-    let x = select(x0, x1, c.x > 0.5);
-    let y = select(y0, y1, c.y > 0.5);
     let z = term.z + Z_OFFSET_INK;
 
-    let clip = frame.view_proj * vec4<f32>(x, y, z, 1.0);
     let foot_cu = frame.view_proj * vec4<f32>(raw_x1 - x0, 0.0, 0.0, 0.0);
     let foot_cv = frame.view_proj * vec4<f32>(0.0, y1 - y0, 0.0, 0.0);
+
+    var u0 = 0.0;
+    var u1 = uv_x_hi;
+    var v0 = 0.0;
+    var v1 = 1.0;
+    if frame.banded_slug != 0u && mode == 0u && curve_count > 0u && !has_lines {
+        let base_clip = frame.view_proj * vec4<f32>(x0, y0, z, 1.0);
+        let row_px_est = length(foot_cv.xy * frame.viewport * 0.5) / max(abs(base_clip.w), 1e-4);
+        if frame.greek_px <= 0.0 || row_px_est > frame.greek_px * 1.5 {
+            let bx0 = f32(glyph_arg & 0xFFu) / 255.0;
+            let by0 = f32((glyph_arg >> 8u) & 0xFFu) / 255.0;
+            let bx1 = f32((glyph_arg >> 16u) & 0xFFu) / 255.0;
+            let by1 = f32((glyph_arg >> 24u) & 0xFFu) / 255.0;
+            let pad = max(0.04, 2.0 / max(row_px_est, 1.0));
+            u0 = clamp(bx0 - pad, 0.0, uv_x_hi);
+            u1 = clamp(bx1 + pad, u0, uv_x_hi);
+            v0 = clamp(by0 - pad, 0.0, 1.0);
+            v1 = clamp(by1 + pad, v0, 1.0);
+        }
+    }
+    let uv = vec2<f32>(mix(u0, u1, c.x), mix(v0, v1, c.y));
+    let x = mix(x0, raw_x1, uv.x);
+    let y = mix(y0, y1, uv.y);
+
+    let clip = frame.view_proj * vec4<f32>(x, y, z, 1.0);
     let foot_c0 = clip - uv.x * foot_cu - uv.y * foot_cv;
     let foot_scale = vec3<f32>(frame.viewport.x * 0.5, -frame.viewport.y * 0.5, 1.0);
 
@@ -568,15 +582,23 @@ fn vs_ink(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> I
 
     let visible_span_cols = min(span_cols, term.cols - col);
 
+    // For `mode == 1` (emoji), `meta_w` is `emoji_layer`; for `mode == 0` (outline),
+    // it carries the packed u8 bbox from `glyphmap.w`; for `mode == 3` (sprite), full cell `[0,1]^2`.
+    let meta_w = select(
+        select(0xFFFF0000u, glyph_arg, mode == 0u),
+        emoji_layer,
+        mode == 1u,
+    );
     out.clip = clip;
     out.glyph_uv = uv;
-    out.fg_srgb = fg_srgb;
-    out.decor_srgb = decor_srgb;
-    out.curve_start = curve_start;
-    out.curve_count = curve_count;
-    out.mode = mode;
-    out.glyph_arg = sprite_arg;
-    out.style = cell_style;
+    out.fg_out = vec4<f32>(srgb_to_output(fg_srgb.rgb), fg_srgb.a);
+    out.decor_out = srgb_to_output(decor_srgb);
+    out.glyph_meta = vec4<u32>(
+        curve_start,
+        curve_count,
+        (mode & 0xFFu) | ((sprite_arg & 0xFFu) << 8u) | ((cell_style & 0xFFu) << 16u),
+        meta_w,
+    );
     out.cell_info = vec4<f32>(
         quad_w / max(cell_size.x, 1e-6),
         cell_size.x / max(cell_size.y, 1e-6),
@@ -584,7 +606,6 @@ fn vs_ink(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> I
         quad_w / max(cell_size.y, 1e-6),
     );
     out.emoji_cell_xy = emoji_cell_xy;
-    out.emoji_layer = emoji_layer;
     out.foot_p0 = foot_c0.xyw * foot_scale;
     out.foot_pu = foot_cu.xyw * foot_scale;
     out.foot_pv = foot_cv.xyw * foot_scale;
@@ -653,15 +674,22 @@ fn vs_label(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let quad_h = max(y1 - y0, 1e-6);
     let fg_srgb = unpack_rgba8(g.fg_rgba);
 
+    let meta_w = select(
+        select(0xFFFF0000u, glyph_arg, mode == 0u),
+        emoji_layer,
+        mode == 1u,
+    );
+    let fg_rgb_out = srgb_to_output(fg_srgb.rgb);
     out.clip = clip;
     out.glyph_uv = uv;
-    out.fg_srgb = fg_srgb;
-    out.decor_srgb = fg_srgb.rgb;
-    out.curve_start = curve_start;
-    out.curve_count = curve_count;
-    out.mode = mode;
-    out.glyph_arg = glyph_arg;
-    out.style = 0u;
+    out.fg_out = vec4<f32>(fg_rgb_out, fg_srgb.a);
+    out.decor_out = fg_rgb_out;
+    out.glyph_meta = vec4<u32>(
+        curve_start,
+        curve_count,
+        (mode & 0xFFu) | ((glyph_arg & 0xFFu) << 8u),
+        meta_w,
+    );
     out.cell_info = vec4<f32>(
         f32(max(g.span_cols, 1u)),
         quad_w / (f32(max(g.span_cols, 1u)) * quad_h),
@@ -669,7 +697,6 @@ fn vs_label(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
         quad_w / quad_h,
     );
     out.emoji_cell_xy = emoji_cell_xy;
-    out.emoji_layer = emoji_layer;
     out.foot_p0 = foot_c0.xyw * foot_scale;
     out.foot_pu = foot_cu.xyw * foot_scale;
     out.foot_pv = foot_cv.xyw * foot_scale;
@@ -681,13 +708,20 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
     let j = foot_jacobian(in.foot_p0, in.foot_pu, in.foot_pv, in.glyph_uv);
     let fw = max(abs(j[0]) + abs(j[1]), vec2<f32>(1e-6));
 
-    let fg = srgb_to_output(in.fg_srgb.rgb);
+    let curve_start = in.glyph_meta.x;
+    let curve_count = in.glyph_meta.y;
+    let mode = in.glyph_meta.z & 0xFFu;
+    let glyph_arg = (in.glyph_meta.z >> 8u) & 0xFFu;
+    let style = (in.glyph_meta.z >> 16u) & 0xFFu;
+    let emoji_layer = in.glyph_meta.w;
+
+    let fg = in.fg_out.rgb;
     var ink = fg;
     var cov = 0.0;
 
     let greek = frame.greek_px > 0.0 && (1.0 / fw.y) < frame.greek_px;
 
-    if in.mode == 1u {
+    if mode == 1u {
         // Bitmap colour emoji, centred vertically and horizontally at its native
         // bitmap aspect ratio (136x128 = 1.0625) with ~8% top/bottom breathing room
         // (matching `EmojiRasterWorker.js`'s 0.82*cellPx centred rasterization so
@@ -717,15 +751,15 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
                 emoji_tex,
                 emoji_samp,
                 emoji_uv,
-                in.emoji_layer,
+                emoji_layer,
                 j[0] * grad_scale,
                 j[1] * grad_scale,
             );
             ink = linear_to_output(texel.rgb);
             cov = texel.a;
         }
-    } else if in.mode != 2u && in.curve_count > 0u {
-        let is_sprite = in.mode == 3u;
+    } else if mode != 2u && curve_count > 0u {
+        let is_sprite = mode == 3u;
         if greek && !is_sprite {
             let y_cov = clamp((in.glyph_uv.y - GREEK_BAR_LO) / fw.y + 0.5, 0.0, 1.0)
                 - clamp((in.glyph_uv.y - GREEK_BAR_HI) / fw.y + 0.5, 0.0, 1.0);
@@ -742,26 +776,92 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
                 at = clamp(at, vec2<f32>(1e-4), vec2<f32>(1.0 - 1e-4));
             }
             let inv_w = vec2<f32>(1.0) / max(hi - lo, vec2<f32>(1e-6));
+            let lo_abs = lo;
             lo = lo - at;
 
             var coverage = 0.0;
-            let n = min(in.curve_count, MAX_CURVES);
-            for (var i = 0u; i < n; i = i + 1u) {
-                let ci = (in.curve_start + i) * 2u;
-                let t0 = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
-                let t1 = textureLoad(curves, vec2<i32>(i32((ci + 1u) % TEX_W), i32((ci + 1u) / TEX_W)), 0);
+            if frame.banded_slug != 0u {
+                let bbox_packed = in.glyph_meta.w;
+                let bx0 = f32(bbox_packed & 0xFFu) / 255.0;
+                let by0 = f32((bbox_packed >> 8u) & 0xFFu) / 255.0;
+                let bx1 = f32((bbox_packed >> 16u) & 0xFFu) / 255.0;
+                let by1 = f32((bbox_packed >> 24u) & 0xFFu) / 255.0;
+                if hi.x >= bx0 && lo_abs.x <= bx1 && hi.y >= by0 && lo_abs.y <= by1 {
+                    let h_hdr = textureLoad(
+                        curves,
+                        vec2<i32>(i32(curve_start % TEX_W), i32(curve_start / TEX_W)),
+                        0,
+                    );
+                    let v_hdr = textureLoad(
+                        curves,
+                        vec2<i32>(i32((curve_start + 1u) % TEX_W), i32((curve_start + 1u) / TEX_W)),
+                        0,
+                    );
+                    let data_base = curve_start + 2u;
 
-                let p0 = vec2<f32>(f32(t0.x), f32(t0.y)) / 65535.0 - at;
-                let p1 = vec2<f32>(f32(t0.z), f32(t0.w)) / 65535.0 - at;
-                let p2 = vec2<f32>(f32(t1.x), f32(t1.y)) / 65535.0 - at;
+                    let bh = max(by1 - by0, 1.0 / 255.0);
+                    let hb = u32(clamp(floor((at.y - by0) / bh * 4.0), 0.0, 3.0));
+                    let h_entry = select(
+                        select(h_hdr.x, h_hdr.y, hb == 1u),
+                        select(h_hdr.z, h_hdr.w, hb == 3u),
+                        hb >= 2u,
+                    );
+                    let h_start = data_base + (h_entry & 0xFFFFu);
+                    let h_cnt = min(h_entry >> 16u, MAX_CURVES);
+                    for (var i = 0u; i < h_cnt; i = i + 1u) {
+                        let ci = h_start + i;
+                        let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
+                        let max_x = f32(t.w & 0xFFFFu) / 65535.0;
+                        if max_x <= lo_abs.x {
+                            break;
+                        }
+                        let p0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0 - at;
+                        let p1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0 - at;
+                        let p2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0 - at;
+                        coverage += compute_coverage(lo.x, inv_w.x, p0, p1, p2);
+                    }
 
-                coverage += compute_coverage(lo.x, inv_w.x, p0, p1, p2);
-                coverage += compute_coverage(lo.y, inv_w.y, rot90(p0), rot90(p1), rot90(p2));
+                    let bw = max(bx1 - bx0, 1.0 / 255.0);
+                    let vb = u32(clamp(floor((at.x - bx0) / bw * 4.0), 0.0, 3.0));
+                    let v_entry = select(
+                        select(v_hdr.x, v_hdr.y, vb == 1u),
+                        select(v_hdr.z, v_hdr.w, vb == 3u),
+                        vb >= 2u,
+                    );
+                    let v_start = data_base + (v_entry & 0xFFFFu);
+                    let v_cnt = min(v_entry >> 16u, MAX_CURVES);
+                    for (var i = 0u; i < v_cnt; i = i + 1u) {
+                        let ci = v_start + i;
+                        let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
+                        let max_y = f32(t.w >> 16u) / 65535.0;
+                        if max_y <= lo_abs.y {
+                            break;
+                        }
+                        let p0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0 - at;
+                        let p1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0 - at;
+                        let p2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0 - at;
+                        coverage += compute_coverage(lo.y, inv_w.y, rot90(p0), rot90(p1), rot90(p2));
+                    }
+                }
+            } else {
+                let n = min(curve_count, MAX_CURVES);
+                for (var i = 0u; i < n; i = i + 1u) {
+                    let ci = (curve_start + i) * 2u;
+                    let t0 = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
+                    let t1 = textureLoad(curves, vec2<i32>(i32((ci + 1u) % TEX_W), i32((ci + 1u) / TEX_W)), 0);
+
+                    let p0 = vec2<f32>(f32(t0.x), f32(t0.y)) / 65535.0 - at;
+                    let p1 = vec2<f32>(f32(t0.z), f32(t0.w)) / 65535.0 - at;
+                    let p2 = vec2<f32>(f32(t1.x), f32(t1.y)) / 65535.0 - at;
+
+                    coverage += compute_coverage(lo.x, inv_w.x, p0, p1, p2);
+                    coverage += compute_coverage(lo.y, inv_w.y, rot90(p0), rot90(p1), rot90(p2));
+                }
             }
             // Non-zero winding rule in either contour orientation (review-carbon Risk 4).
             cov = clamp(abs(coverage) * 0.5, 0.0, 1.0);
             if is_sprite {
-                cov *= f32(in.glyph_arg) / 255.0;
+                cov *= f32(glyph_arg) / 255.0;
             }
         }
     }
@@ -770,7 +870,7 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
     var pre = vec3<f32>(0.0);
     var alpha = 0.0;
 
-    if !greek && (in.style & STYLE_LINES) != 0u {
+    if !greek && (style & STYLE_LINES) != 0u {
         let x = in.glyph_uv.x * in.cell_info.x;
         let dx = fw.x * in.cell_info.x;
         let in_cell = step(x, in.cell_info.z + 0.5 * dx);
@@ -780,7 +880,7 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
         let t = max(frame.line_a.y, fw.y);
         let h = 0.5 * t;
 
-        let ul = (in.style >> STYLE_UNDERLINE_SHIFT) & 7u;
+        let ul = (style >> STYLE_UNDERLINE_SHIFT) & 7u;
         var ul_cov = 0.0;
         if ul == UNDERLINE_SINGLE || ul == UNDERLINE_DOTTED || ul == UNDERLINE_DASHED {
             let c = max(frame.line_a.x, h);
@@ -805,14 +905,14 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
             ul_cov = clamp(0.5 + h / fw.y - dist, 0.0, 1.0);
         }
         ul_cov = clamp(ul_cov, 0.0, 1.0) * in_cell;
-        pre = srgb_to_output(in.decor_srgb) * ul_cov;
+        pre = in.decor_out * ul_cov;
         alpha = ul_cov;
 
         var line_cov = 0.0;
-        if (in.style & STYLE_STRIKE) != 0u {
+        if (style & STYLE_STRIKE) != 0u {
             line_cov = band_coverage(frame.line_a.z - h, frame.line_a.z + h, lo, inv);
         }
-        if (in.style & STYLE_OVERLINE) != 0u {
+        if (style & STYLE_OVERLINE) != 0u {
             line_cov = max(line_cov, band_coverage(1.0 - t, 1.0, lo, inv));
         }
         line_cov *= in_cell;
@@ -823,7 +923,7 @@ fn fs_ink(in: InkVsOut) -> @location(0) vec4<f32> {
     pre = ink * cov + pre * (1.0 - cov);
     alpha = cov + alpha * (1.0 - cov);
 
-    let keep = in.fg_srgb.a * select(1.0, frame.dim_alpha, (in.style & STYLE_DIM) != 0u);
+    let keep = in.fg_out.a * select(1.0, frame.dim_alpha, (style & STYLE_DIM) != 0u);
     alpha *= keep;
     if alpha <= 0.0 {
         discard;
@@ -839,6 +939,7 @@ struct CursorVsOut {
     @location(1) @interpolate(flat) foot_p0: vec3<f32>,
     @location(2) @interpolate(flat) foot_pu: vec3<f32>,
     @location(3) @interpolate(flat) foot_pv: vec3<f32>,
+    @location(4) @interpolate(flat) cursor_out: vec4<f32>,
 };
 
 @vertex
@@ -865,12 +966,14 @@ fn vs_cursor(@builtin(vertex_index) vi: u32) -> CursorVsOut {
     let foot_cv = frame.view_proj * vec4<f32>(0.0, y1 - y0, 0.0, 0.0);
     let foot_c0 = clip - c.x * foot_cu - c.y * foot_cv;
     let foot_scale = vec3<f32>(frame.viewport.x * 0.5, -frame.viewport.y * 0.5, 1.0);
+    let cursor_col = resolved_cursor_color();
 
     out.clip = clip;
     out.uv = c;
     out.foot_p0 = foot_c0.xyw * foot_scale;
     out.foot_pu = foot_cu.xyw * foot_scale;
     out.foot_pv = foot_cv.xyw * foot_scale;
+    out.cursor_out = vec4<f32>(srgb_to_output(cursor_col.rgb), cursor_col.a);
     return out;
 }
 
@@ -904,11 +1007,9 @@ fn fs_cursor(in: CursorVsOut) -> @location(0) vec4<f32> {
         cov = frame.cursor_fill_alpha;
     }
 
-    let cursor_col = resolved_cursor_color();
-    let alpha = cov * cursor_col.a;
+    let alpha = cov * in.cursor_out.a;
     if alpha <= 0.0 {
         discard;
     }
-    let rgb = srgb_to_output(cursor_col.rgb);
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(in.cursor_out.rgb * alpha, alpha);
 }

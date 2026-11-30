@@ -665,6 +665,10 @@ struct WallCore {
     /// grace escalation without sub-ms rounding drift or clamped-`dt_secs` lag.
     termd_epoch_anchor: Option<(u64, f64)>,
     bus: Option<AgentsSnapshot>,
+    /// O(1) lookup from `bus_target(a)` (and bare local `name`) -> index in `bus.agents`.
+    bus_index: HashMap<String, usize>,
+    /// Monotonic counter bumped whenever `bus` or `bus_stale` changes.
+    bus_gen: u64,
     bus_reason: String,
     /// `Some` while the host's fleet feed is down: `bus` is the fleet as it last was.
     bus_stale: Option<crate::sidebar::BusStale>,
@@ -672,6 +676,11 @@ struct WallCore {
     run_mode: crate::run_mode::RunModeState,
     /// Who is related to whom: recorded messages and drawn links (`wall.graph`).
     graph: crate::graph::AgentGraph,
+    /// Monotonic counter bumped whenever `graph` edges/links/visibility change.
+    graph_gen: u64,
+    /// Cached surviving wall-to-wall graph edges keyed by `(model_gen, bus_gen, graph_gen)`
+    /// so camera pan/zoom frames skip rebuilding `AgentGraph::view()`.
+    cached_graph_edges: Option<(u64, u64, u64, Vec<crate::graph::GraphEdge>)>,
     /// What the host last published of the focus, and how it went (`wall.focus.publish`).
     focus_report: Option<String>,
     /// Bumped whenever `focusPublish` or `focusForBot` is set, from anywhere: the host
@@ -1462,10 +1471,14 @@ impl WallCore {
             termd_now_ms: None,
             termd_epoch_anchor: None,
             bus: None,
+            bus_index: HashMap::new(),
+            bus_gen: 0,
             bus_reason: "no agent snapshot yet".to_owned(),
             bus_stale: None,
             run_mode: crate::run_mode::RunModeState::default(),
             graph: crate::graph::AgentGraph::default(),
+            graph_gen: 0,
+            cached_graph_edges: None,
             focus_report: None,
             focus_epoch: 0,
             agents_extra_connected: false,
@@ -1697,6 +1710,39 @@ impl WallCore {
         }
     }
 
+    fn rebuild_bus_index(&mut self) {
+        self.bus_index.clear();
+        let Some(snap) = &self.bus else {
+            return;
+        };
+        let local_host = snap.host.as_deref().unwrap_or("");
+        self.bus_index.reserve(snap.agents.len() * 2);
+        // First pass: exact `bus_target(a)` entries.
+        for (idx, a) in snap.agents.iter().enumerate() {
+            if !a.live || a.name.is_empty() {
+                continue;
+            }
+            self.bus_index.entry(crate::bus::bus_target(a)).or_insert(idx);
+        }
+        // Second pass: bare `name` aliases for agents on `snap.host` (never overwrite exact).
+        if !local_host.is_empty() {
+            for (idx, a) in snap.agents.iter().enumerate() {
+                if !a.live || a.name.is_empty() {
+                    continue;
+                }
+                if a.host.as_deref() == Some(local_host) {
+                    self.bus_index.entry(a.name.clone()).or_insert(idx);
+                }
+            }
+        }
+    }
+
+    fn find_bus_agent_fast(&self, target: &str) -> Option<&crate::bus::AgentRecord> {
+        let snap = self.bus.as_ref()?;
+        let &idx = self.bus_index.get(target)?;
+        snap.agents.get(idx)
+    }
+
     fn title_parts(&self, id: &str) -> (String, Option<String>, Option<AgentStatus>, String) {
         let name = self.model.name_of(id);
         let attached_agent = self
@@ -1707,7 +1753,7 @@ impl WallCore {
             .or_else(|| id.strip_prefix("gx-").filter(|s| !s.is_empty()).map(str::to_owned));
         let agent_status = attached_agent
             .as_deref()
-            .and_then(|target| find_bus_agent(self.bus.as_ref(), target))
+            .and_then(|target| self.find_bus_agent_fast(target))
             .map(|a| AgentStatus::parse(a.status.as_deref().unwrap_or("")));
         let text = names::bar_title(&name, agent_status.map(AgentStatus::word));
         (name, attached_agent, agent_status, text)
@@ -1720,14 +1766,14 @@ impl WallCore {
     fn set_hovered_group(&mut self, group_id: Option<&str>) {
         if self.hovered_group_id.as_deref() != group_id {
             self.hovered_group_id = group_id.map(str::to_owned);
-            self.model.notify_changed();
+            self.model.notify_view_changed();
         }
     }
 
     fn set_hovered_label(&mut self, label_id: Option<&str>) {
         if self.hovered_label_id.as_deref() != label_id {
             self.hovered_label_id = label_id.map(str::to_owned);
-            self.model.notify_changed();
+            self.model.notify_view_changed();
         }
     }
 
@@ -2434,6 +2480,7 @@ impl WallCore {
             .model
             .terminal(id)
             .is_some_and(|t| t.preview.is_empty());
+        let mut preview_changed = false;
         if cells_changed || cur_preview_empty {
             extract_preview_into(screen, &mut self.preview_scratch);
             let unchanged = self
@@ -2442,7 +2489,7 @@ impl WallCore {
                 .is_some_and(|t| t.preview == self.preview_scratch);
             if !unchanged {
                 let next = self.preview_scratch.clone();
-                changed |= self.model.set_terminal_preview(id, next);
+                preview_changed = self.model.set_terminal_preview(id, next);
             }
         }
 
@@ -2463,18 +2510,19 @@ impl WallCore {
             changed |= self.model.set_terminal_title(id, next_title);
         }
 
-        if changed {
-            if self
+        if (changed || preview_changed)
+            && self
                 .hovered_link
                 .as_ref()
                 .is_some_and(|(tid, _)| tid == id)
-                && (delta.resized || delta.scrolled_top > 0 || !delta.rewritten_cols.is_empty())
-            {
-                self.set_hovered_link(None);
-            }
+            && (delta.resized || delta.scrolled_top > 0 || !delta.rewritten_cols.is_empty())
+        {
+            self.set_hovered_link(None);
+        }
+        if changed {
             self.model.notify_changed();
         }
-        changed
+        changed || preview_changed
     }
 
     fn terminal_ended(&mut self, id: &str) {
@@ -2732,7 +2780,7 @@ impl WallCore {
         if self.hovered_link != next {
             self.hovered_link = next;
             self.sync_effective_cursor();
-            self.model.notify_changed();
+            self.model.notify_view_changed();
         }
     }
 
@@ -2915,7 +2963,6 @@ impl WallCore {
         let (vw, vh) = self.model.camera().view();
         let zoom = camera.zoom.max(1e-9);
         let geom = self.model.geometry();
-        let cfg = self.model.config().clone();
         let fs_view_elevated = self.fullscreen.elevated_ids(&self.read_fs_view());
         let elevated_set: HashSet<&str> = fs_view_elevated.iter().map(String::as_str).collect();
 
@@ -2968,14 +3015,17 @@ impl WallCore {
                 let focused = focused_id.as_deref() == Some(id.as_str());
                 let hovered = hovered_id.as_deref() == Some(id.as_str());
                 let text_selection = self.selections.get(id).and_then(|sel| {
-                    (!sel.is_empty()).then(|| TextSelectionFrame {
-                        r0: sel.r0,
-                        c0: sel.c0,
-                        r1: sel.r1,
-                        c1: sel.c1,
-                        block: sel.block,
-                        background: cfg.selection_color.clone(),
-                        foreground: cfg.selection_foreground.clone(),
+                    (!sel.is_empty()).then(|| {
+                        let cfg = self.model.config();
+                        TextSelectionFrame {
+                            r0: sel.r0,
+                            c0: sel.c0,
+                            r1: sel.r1,
+                            c1: sel.c1,
+                            block: sel.block,
+                            background: cfg.selection_color.clone(),
+                            foreground: cfg.selection_foreground.clone(),
+                        }
                     })
                 });
                 let close_hold_progress = self
@@ -2983,7 +3033,7 @@ impl WallCore {
                     .as_ref()
                     .filter(|h| h.terminal_id == *id)
                     .map(|h| {
-                        let dur = cfg.close_hold_ms.max(1e-6);
+                        let dur = self.model.config().close_hold_ms.max(1e-6);
                         ((self.now_ms - h.started_ms) / dur).clamp(0.0, 1.0)
                     });
                 Some(TerminalFrame {
@@ -3220,7 +3270,7 @@ impl WallCore {
                 mode,
                 target,
                 area,
-                background: cfg.background.clone(),
+                background: self.model.config().background.clone(),
                 opacity: BACKDROP_OPACITY,
                 cutouts,
                 z: FULLSCREEN_BACKDROP_Z,
@@ -3231,6 +3281,7 @@ impl WallCore {
 
         // Paper & grid levels.
         let grid = self.grid_spec();
+        let cfg = self.model.config();
         let paper = PaperFrame {
             background: cfg.background.clone(),
             grid_show: cfg.grid_show,
@@ -3294,8 +3345,8 @@ impl WallCore {
                 _ => name.to_string(),
             };
         }
-        if let Some(a) = find_bus_agent(self.bus.as_ref(), name) {
-            return a.target;
+        if let Some(a) = self.find_bus_agent_fast(name) {
+            return crate::bus::bus_target(a);
         }
         match self.bus.as_ref().and_then(|s| s.host.as_deref()).filter(|h| !h.is_empty()) {
             Some(host) if !name.contains('@') => format!("{name}@{host}"),
@@ -3346,14 +3397,38 @@ impl WallCore {
 
     /// The edges to draw this frame, and whether a message is still pulsing.
     fn graph_edge_frames(
-        &self,
+        &mut self,
         terminals: &[TerminalFrame],
         title_bars: &[TitleBarFrame],
     ) -> (Vec<GraphEdgeFrame>, bool) {
         if !self.graph.shown || self.fullscreen.active() {
             return (Vec::new(), false);
         }
-        let view = self.graph_view();
+        let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
+        let hit = self
+            .cached_graph_edges
+            .as_ref()
+            .is_some_and(|(mg, bg, gg, _)| (*mg, *bg, *gg) == cache_key);
+        if !hit {
+            let view = self.graph_view();
+            let wall_edges: Vec<crate::graph::GraphEdge> = view
+                .edges
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
+                        (Some(ft), Some(tt)) if ft != tt
+                    )
+                })
+                .collect();
+            self.cached_graph_edges = Some((cache_key.0, cache_key.1, cache_key.2, wall_edges));
+        }
+        let Some((_, _, _, cached)) = &self.cached_graph_edges else {
+            return (Vec::new(), false);
+        };
+        if cached.is_empty() {
+            return (Vec::new(), false);
+        }
         let window = |id: &str| -> Option<(Rect, f64)> {
             let t = terminals.iter().find(|t| t.id == id)?;
             let mut r = t.body_rect;
@@ -3366,14 +3441,11 @@ impl WallCore {
             Some((r, t.z))
         };
         let mut pulsing = false;
-        let mut out = Vec::new();
-        for e in &view.edges {
+        let mut out = Vec::with_capacity(cached.len());
+        for e in cached {
             let (Some(ft), Some(tt)) = (e.from_terminal.as_deref(), e.to_terminal.as_deref()) else {
                 continue;
             };
-            if ft == tt {
-                continue;
-            }
             let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
                 continue;
             };
@@ -4142,6 +4214,7 @@ impl WallApi for WallCore {
 
     fn set_graph_shown(&mut self, on: bool) -> Result<(), String> {
         self.graph.shown = on;
+        self.graph_gen += 1;
         self.model.notify_changed();
         Ok(())
     }
@@ -4149,6 +4222,7 @@ impl WallApi for WallCore {
     fn graph_message(&mut self, from: &str, to: &str, text: &str) -> Result<(String, String, u32), String> {
         let (f, t) = self.graph_ends(from, to)?;
         let n = self.graph.note_message(&f, &t, text, None, Some(self.now_ms));
+        self.graph_gen += 1;
         self.model.notify_changed();
         Ok((f, t, n))
     }
@@ -4156,6 +4230,7 @@ impl WallApi for WallCore {
     fn graph_link(&mut self, from: &str, to: &str, label: &str) -> Result<(String, String, bool), String> {
         let (f, t) = self.graph_ends(from, to)?;
         let new = self.graph.link(&f, &t, label);
+        self.graph_gen += 1;
         self.model.notify_changed();
         Ok((f, t, new))
     }
@@ -4164,6 +4239,7 @@ impl WallApi for WallCore {
         let (f, t) = self.graph_ends(from, to)?;
         let had = self.graph.unlink(&f, &t);
         if had {
+            self.graph_gen += 1;
             self.model.notify_changed();
         }
         Ok(had)
@@ -4172,6 +4248,7 @@ impl WallApi for WallCore {
     fn graph_clear(&mut self, messages: bool, links: bool) -> usize {
         let n = self.graph.clear(messages, links);
         if n > 0 {
+            self.graph_gen += 1;
             self.model.notify_changed();
         }
         n
@@ -4554,7 +4631,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
             if args.get(1).map(String::as_str) == Some("live") {
                 core.model
                     .push_effect(WallEffect::ScrollTerminalLive { id: id.clone() });
-                core.model.notify_changed();
+                core.model.notify_view_changed();
                 return Ok(CommandReply::ok(
                     format!("terminal '{id}' scroll live"),
                     Some(json!({ "id": id, "live": true, "offset": 0 })),
@@ -4571,7 +4648,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 lines,
                 cell: Point::new(cx, cy),
             });
-            core.model.notify_changed();
+            core.model.notify_view_changed();
             Ok(CommandReply::ok(
                 format!("scrolled {id} by {lines}"),
                 Some(json!({ "id": id, "lines": lines, "cell": { "x": cx, "y": cy } })),
@@ -4891,12 +4968,12 @@ impl PointerHost for PointerBridge<'_, '_> {
 
     fn camera_move_to(&mut self, x: f64, y: f64) {
         self.router.context.model.camera_mut().move_to(x, y);
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed();
     }
 
     fn camera_pan_by(&mut self, dx_px: f64, dy_px: f64) {
         self.router.context.model.camera_mut().pan_by(dx_px, dy_px);
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed();
     }
 
     fn camera_zoom_at(&mut self, screen_x: f64, screen_y: f64, factor: f64) {
@@ -4905,7 +4982,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             .model
             .camera_mut()
             .zoom_at(Point::new(screen_x, screen_y), factor);
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed();
     }
 
     fn camera_wheel_zoom_at(&mut self, screen_x: f64, screen_y: f64, dy_px: f64) {
@@ -4914,7 +4991,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             .model
             .camera_mut()
             .wheel_zoom_at(Point::new(screen_x, screen_y), dy_px);
-        self.router.context.model.notify_changed();
+        self.router.context.model.notify_view_changed();
     }
 
     fn fit_all(&mut self) {
@@ -5141,8 +5218,12 @@ impl Wall {
     pub fn new(store: WallStore, opts: WallOptions) -> Self {
         let core = WallCore::new(store, opts);
         let mut router = CommandRouter::new(core);
-        router.use_middleware(|_name, _args, core, _meta| {
-            core.model.notify_changed();
+        router.use_middleware(|name, _args, core, _meta| {
+            if name == "terminal.scroll" {
+                core.model.notify_view_changed();
+            } else {
+                core.model.notify_changed();
+            }
         });
         register_terminal_commands(&mut router);
         commands::register_wall_commands(&mut router);
@@ -5988,8 +6069,15 @@ impl Wall {
         reason: impl Into<String>,
     ) {
         self.router.context.bus = snapshot;
+        self.router.context.rebuild_bus_index();
+        self.router.context.bus_gen += 1;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
+    }
+
+    /// Monotonic counter bumped whenever the bus snapshot or stale state changes.
+    pub fn bus_gen(&self) -> u64 {
+        self.router.context.bus_gen
     }
 
     /// Record a message `from` sent `to` (agents or terminals, as `wall.graph.message`
@@ -6004,7 +6092,8 @@ impl Wall {
         }
         let arrived = live.then_some(c.now_ms);
         let n = c.graph.note_message(&f, &t, text, at, arrived);
-        c.model.notify_changed();
+        c.graph_gen += 1;
+        c.model.notify_view_changed();
         n
     }
 
@@ -6063,6 +6152,7 @@ impl Wall {
             return false;
         }
         self.router.context.bus_stale = stale;
+        self.router.context.bus_gen += 1;
         self.router.context.model.notify_changed();
         true
     }

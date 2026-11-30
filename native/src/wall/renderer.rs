@@ -198,7 +198,7 @@ struct WallFrameUniform {
     cursor_border_px: f32,
     target_is_srgb: u32,
     panel_corner_radius_px: f32,
-    _pad1: u32,
+    banded_slug: u32,
 }
 
 /// Per-terminal uniform block (`TerminalUniform` in `wall_cells.wgsl`, 80 B).
@@ -236,6 +236,7 @@ struct TerminalGpu {
     far_tint_gen: Option<u64>,
     row_has_bg: Vec<bool>,
     has_any_bg: bool,
+    last_uniform: Option<[u8; std::mem::size_of::<TerminalUniform>()]>,
     uniform_buf: wgpu::Buffer,
     cells_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -260,6 +261,8 @@ enum DrawRun {
     Terminal {
         idx: usize,
         far_lod: bool,
+        /// Visible cell row range `[r0..r1)` within `0..rows` for sub-terminal frustum culling.
+        row_range: Range<u32>,
         /// The panel on screen (`x, y, w, h` px) the text is clipped to, and the
         /// whole target to restore after; `None` draws unclipped.
         clip: Option<([u32; 4], [u32; 2])>,
@@ -895,11 +898,11 @@ fn make_shared_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(glyphs.glyphmap_view()),
+                resource: wgpu::BindingResource::TextureView(glyphs.banded_glyphmap_view()),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(glyphs.curves_view()),
+                resource: wgpu::BindingResource::TextureView(glyphs.banded_curves_view()),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -975,7 +978,7 @@ impl WallRenderer {
             label: Some("wall paper bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -1775,6 +1778,7 @@ impl WallRenderer {
                     far_tint_gen: None,
                     row_has_bg: vec![false; usize::from(rows)],
                     has_any_bg: false,
+                    last_uniform: None,
                     uniform_buf,
                     cells_buf,
                     bind_group,
@@ -1817,7 +1821,11 @@ impl WallRenderer {
             panel_size: draw.frame_size.map_or([0.0; 2], |s| [s.x.max(0.0), s.y.max(0.0)]),
             _pad3: [0; 2],
         };
-        queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&term_uniform));
+        let uniform_bytes: [u8; std::mem::size_of::<TerminalUniform>()] = bytemuck::cast(term_uniform);
+        if gpu.last_uniform != Some(uniform_bytes) {
+            queue.write_buffer(&gpu.uniform_buf, 0, &uniform_bytes);
+            gpu.last_uniform = Some(uniform_bytes);
+        }
 
         if far_lod {
             return;
@@ -2068,7 +2076,7 @@ impl WallRenderer {
             cursor_border_px: self.style.cursor_border_px,
             target_is_srgb: u32::from(target_is_srgb),
             panel_corner_radius_px: self.style.panel_corner_radius_px,
-            _pad1: 0,
+            banded_slug: 1,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_uniform));
         pending.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -2102,11 +2110,43 @@ impl WallRenderer {
                     }
                 }
                 Pending::Terminal { idx, far_lod } => {
-                    let clip = terminals[idx].frame_size.map(|_| {
-                        let r = self.panel_world_rect(&terminals[idx]);
-                        (screen_clip(camera, viewport, r), [viewport.0.max(1), viewport.1.max(1)])
+                    let draw = &terminals[idx];
+                    let screen_rect = self.metrics.terminal_panel_rect(
+                        draw.position,
+                        draw.screen.cols,
+                        draw.screen.rows,
+                        self.style.panel_padding,
+                        draw.scale,
+                    );
+                    let clip = draw.frame_size.and_then(|size| {
+                        let sw = screen_rect.max.x - screen_rect.min.x;
+                        let sh = screen_rect.max.y - screen_rect.min.y;
+                        // Only scissor when the wall's frame actually clips the screen grid
+                        // (e.g. mid-resize before reflow), avoiding redundant scissor changes.
+                        if size.x + 1e-3 >= sw && size.y + 1e-3 >= sh {
+                            return None;
+                        }
+                        let r = WorldRect::new(
+                            Vec2::new(screen_rect.min.x, screen_rect.max.y - size.y.max(0.0)),
+                            Vec2::new(screen_rect.min.x + size.x.max(0.0), screen_rect.max.y),
+                        );
+                        Some((screen_clip(camera, viewport, r), [viewport.0.max(1), viewport.1.max(1)]))
                     });
-                    self.draw_runs.push(DrawRun::Terminal { idx, far_lod, clip });
+                    // Sub-terminal row culling against the visible world rect.
+                    let rows = u32::from(draw.screen.rows);
+                    let row_range = if far_lod || rows == 0 {
+                        0..rows
+                    } else {
+                        let cell_h = (self.metrics.cell_height * sanitize_scale(draw.scale)).max(1e-6);
+                        let top_y = draw.position.y;
+                        // Row r spans [top_y - (r+1)*cell_h, top_y - r*cell_h].
+                        let r0 = ((top_y - visible_world.max.y) / cell_h).floor().max(0.0) as u32;
+                        let r1 = ((top_y - visible_world.min.y) / cell_h).ceil().max(0.0) as u32;
+                        let r0 = r0.min(rows);
+                        let r1 = r1.clamp(r0, rows);
+                        r0..r1
+                    };
+                    self.draw_runs.push(DrawRun::Terminal { idx, far_lod, row_range, clip });
                 }
                 Pending::Label(raw_idx) => {
                     let gpu_idx = self.label_scratch.len() as u32;
@@ -2229,6 +2269,7 @@ impl WallRenderer {
         pass.set_index_buffer(self.quad_index_buf.slice(..), wgpu::IndexFormat::Uint16);
 
         let terminals = frame.terminals;
+        let mut shared_bound = false;
         for run in &self.draw_runs {
             match run {
                 DrawRun::ShapesOpaque(range) => {
@@ -2238,6 +2279,7 @@ impl WallRenderer {
                     pass.set_pipeline(&sp.opaque);
                     pass.set_bind_group(0, &self.shapes_bg, &[]);
                     pass.draw_indexed(0..6, 0, range.clone());
+                    shared_bound = false;
                 }
                 DrawRun::ShapesBlend(range) => {
                     let Some(sp) = &self.shape_pipelines else {
@@ -2246,8 +2288,9 @@ impl WallRenderer {
                     pass.set_pipeline(&sp.blend);
                     pass.set_bind_group(0, &self.shapes_bg, &[]);
                     pass.draw_indexed(0..6, 0, range.clone());
+                    shared_bound = false;
                 }
-                DrawRun::Terminal { idx, far_lod, clip } => {
+                DrawRun::Terminal { idx, far_lod, row_range, clip } => {
                     let Some(cp) = &self.cell_pipelines else {
                         continue;
                     };
@@ -2255,8 +2298,15 @@ impl WallRenderer {
                     let Some(gpu) = self.terminals.get(&draw.id) else {
                         continue;
                     };
-                    let cell_count = u32::from(gpu.cols) * u32::from(gpu.rows);
-                    pass.set_bind_group(0, &self.shared_bg, &[]);
+                    let cols = u32::from(gpu.cols);
+                    let r0 = row_range.start.min(u32::from(gpu.rows));
+                    let r1 = row_range.end.min(u32::from(gpu.rows));
+                    let cell_start = r0 * cols;
+                    let cell_end = r1 * cols;
+                    if !shared_bound {
+                        pass.set_bind_group(0, &self.shared_bg, &[]);
+                        shared_bound = true;
+                    }
                     pass.set_bind_group(1, &gpu.bind_group, &[]);
 
                     pass.set_pipeline(&cp.panel);
@@ -2275,9 +2325,16 @@ impl WallRenderer {
                     let cursor_drawn = cursor_drawn_now(draw, self.cursor_blink.visible);
                     let cursor_solid = cursor_is_solid_block(draw, self.cursor_blink.visible);
 
-                    if cell_count > 0 && gpu.has_any_bg {
-                        pass.set_pipeline(&cp.fill);
-                        pass.draw_indexed(0..6, 0, 0..cell_count);
+                    if cell_start < cell_end && gpu.has_any_bg {
+                        // Narrow fill dispatch to only visible rows that actually have a bg fill.
+                        let vis_rows = &gpu.row_has_bg[r0 as usize..r1 as usize];
+                        if let Some(first_rel) = vis_rows.iter().position(|&b| b) {
+                            let last_rel = vis_rows.iter().rposition(|&b| b).unwrap_or(first_rel);
+                            let fill_start = (r0 + first_rel as u32) * cols;
+                            let fill_end = (r0 + last_rel as u32 + 1) * cols;
+                            pass.set_pipeline(&cp.fill);
+                            pass.draw_indexed(0..6, 0, fill_start..fill_end);
+                        }
                     }
 
                     // Focused block cursor draws solid behind ink so the glyph renders
@@ -2287,9 +2344,9 @@ impl WallRenderer {
                         pass.draw_indexed(0..6, 0, 0..1);
                     }
 
-                    if cell_count > 0 {
+                    if cell_start < cell_end {
                         pass.set_pipeline(&cp.ink);
-                        pass.draw_indexed(0..6, 0, 0..cell_count);
+                        pass.draw_indexed(0..6, 0, cell_start..cell_end);
                     }
 
                     // Hollow unfocused, bar, and underline cursors draw above ink
@@ -2307,7 +2364,10 @@ impl WallRenderer {
                         continue;
                     };
                     pass.set_pipeline(&cp.label);
-                    pass.set_bind_group(0, &self.shared_bg, &[]);
+                    if !shared_bound {
+                        pass.set_bind_group(0, &self.shared_bg, &[]);
+                        shared_bound = true;
+                    }
                     pass.set_bind_group(1, &self.labels_bg, &[]);
                     pass.draw_indexed(0..6, 0, range.clone());
                 }
@@ -2349,6 +2409,49 @@ impl WallRenderer {
         self.render_pass_impl(device, queue, encoder, target, camera, frame, None)
     }
 
+    /// Record a previously-[`Self::prepare`]'d frame into a single clear-and-draw
+    /// pass (discarding depth at pass end to avoid TBDR tile-to-DRAM writes),
+    /// then invoke `overlay` in the **same** render pass (e.g. UI composite) so
+    /// the swapchain never needs a second `LoadOp::Load` pass.
+    pub fn record_prepared_with_overlay<'a, 'e>(
+        &'a self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        target: &WallTarget<'e>,
+        frame: &WallFrame<'_>,
+        overlay: impl FnOnce(&mut wgpu::RenderPass<'e>),
+    ) where
+        'a: 'e,
+    {
+        let clear_rgba = frame
+            .paper
+            .map(|p| p.background)
+            .unwrap_or(self.style.clear_color);
+        let clear = srgb_to_wgpu_clear_color(clear_rgba, self.color_format.is_srgb());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wall cells pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.record_into_pass(&mut pass, frame);
+        overlay(&mut pass);
+    }
+
     #[expect(clippy::too_many_arguments, reason = "internal pass helper shared by render and render_over")]
     fn render_pass_impl(
         &mut self,
@@ -2361,9 +2464,9 @@ impl WallRenderer {
         clear: Option<wgpu::Color>,
     ) -> UploadStats {
         let stats = self.prepare(device, queue, (target.width, target.height), camera, frame);
-        let (color_load, depth_load) = match clear {
-            Some(c) => (wgpu::LoadOp::Clear(c), wgpu::LoadOp::Clear(0.0)),
-            None => (wgpu::LoadOp::Load, wgpu::LoadOp::Load),
+        let (color_load, depth_load, depth_store) = match clear {
+            Some(c) => (wgpu::LoadOp::Clear(c), wgpu::LoadOp::Clear(0.0), wgpu::StoreOp::Discard),
+            None => (wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("wall cells pass"),
@@ -2380,7 +2483,7 @@ impl WallRenderer {
                 view: target.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: depth_load,
-                    store: wgpu::StoreOp::Store,
+                    store: depth_store,
                 }),
                 stencil_ops: None,
             }),
@@ -4176,11 +4279,11 @@ mod tests {
 
         // 1. Valid edit: force panel fragment output to bright green (0.0, 0.8, 0.2).
         let green_src = cells_src.replacen(
-            "let fill_rgb = srgb_to_output(in.fill_color.rgb);",
-            "let fill_rgb = srgb_to_output(vec3<f32>(0.0, 0.8, 0.2));",
+            "let final_rgb = mix(in.fill_color.rgb, in.border_color.rgb, rim);",
+            "let final_rgb = mix(srgb_to_output(vec3<f32>(0.0, 0.8, 0.2)), in.border_color.rgb, rim);",
             1,
         );
-        assert_ne!(green_src, cells_src, "expected fill_rgb line in wall_cells.wgsl");
+        assert_ne!(green_src, cells_src, "expected final_rgb line in wall_cells.wgsl");
         std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
         let (dirty, next) = renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL);
         assert!(dirty, "valid edit must trigger reload");
