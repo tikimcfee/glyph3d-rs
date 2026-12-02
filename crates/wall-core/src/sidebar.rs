@@ -143,8 +143,8 @@ pub fn local_bus_name<'a>(target: &'a str, snap_host: &str) -> Option<&'a str> {
 
 /// The `g3d-termd` terminal id `rmuxai`'s `termd` backend spawns an agent in:
 /// `"gx-"` followed by `name` sanitized (`[^A-Za-z0-9._-]` -> `'_'`) and
-/// truncated to 61 characters (`64` bytes total max; `gomuxScreenId` in
-/// `wall/WallBus.js`).
+/// truncated to 61 characters (`64` bytes total max; the JS wall's screen id
+/// in `wall/WallBus.js`).
 pub fn agent_screen_id(name: &str) -> String {
     let mut out = String::with_capacity(3 + name.len().min(61));
     out.push_str("gx-");

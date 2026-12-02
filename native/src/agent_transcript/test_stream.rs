@@ -1,6 +1,6 @@
 //! Event streams written in EVENTS.md's form, for tests that need a session
 //! of a particular shape (ten turns, two writes) that rmuxai's corpus
-//! doesn't hold. The corpus itself (`tools/vendor/gomuxai/`) is what holds
+//! doesn't hold. The corpus itself (`tools/vendor/rmuxai/`) is what holds
 //! the reader to the contract; these only build sessions to stage.
 
 use serde_json::{json, Value};

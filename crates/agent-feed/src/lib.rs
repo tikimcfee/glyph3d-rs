@@ -1,5 +1,6 @@
-//! Live `rmuxai` data feeds for the native terminal wall, replacing the browser wall's Go relay
-//! (`cli/gomux.go`, `cli/agentevents.go`, and the stream/window folding in `wall/WallAgentViews.js`).
+//! Live `rmuxai` data feeds for the native terminal wall, driving `agent export`,
+//! `agent sessions`, and `agent transcript` directly (with stream/window folding matching
+//! `wall/WallAgentViews.js`).
 //!
 //! Built on `std`, `serde`, and `serde_json` alone so any host (`glyph3d-native`, `makepad`, or a
 //! headless harness) can drive it without pulling in GPU, windowing, or async-runtime crates:

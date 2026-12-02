@@ -101,7 +101,8 @@ pub fn is_bus_target(s: &str) -> bool {
     }
 }
 
-/// One agent entry in an [`AgentsSnapshot`] (`GomuxProvider.GomuxAgent`).
+/// One agent entry in an [`AgentsSnapshot`] (folded from `Agent` in rmuxai's
+/// `crates/agent-export/src/export.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRecord {
@@ -154,7 +155,8 @@ pub struct AgentRecord {
     pub transcript_mtime: Option<u64>,
 }
 
-/// Snapshot of rmuxai agents across one or more hosts (`GomuxProvider.GomuxSnapshot`).
+/// Snapshot of rmuxai agents across one or more hosts (folded from `Snapshot`
+/// in rmuxai's `crates/agent-export/src/export.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsSnapshot {
     #[serde(default)]
@@ -195,7 +197,7 @@ pub fn local_bus_name<'a>(target: &'a str, snap: Option<&AgentsSnapshot>) -> Opt
 }
 
 /// Display terminal id for a local rmuxai agent's direct `termd` subscription
-/// (`gx-<sanitized>`, matching `WallBus.gomuxScreenId` and `cli/gomux.go`).
+/// (`gx-<sanitized>`, matching the JS wall's screen id in `WallBus.js`).
 pub fn agent_screen_id(name: &str) -> String {
     let sanitized: String = name
         .chars()

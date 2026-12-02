@@ -1065,7 +1065,7 @@ impl AgentViews {
         self.emit_effect(AgentViewsEffect::ListSessions);
     }
 
-    /// Record that `agentSessions/*` / `agent` CLI is unavailable (e.g. `--no-gomuxai`).
+    /// Record that the `agent` CLI session feed is unavailable (e.g. `agent` not installed or disabled).
     pub fn set_unavailable(&mut self, reason: Option<String>) {
         self.unavailable_reason = reason;
         self.bump_and_redraw();

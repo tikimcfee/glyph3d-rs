@@ -80,7 +80,7 @@ pub struct LaunchConfig {
     pub agent_binary: Option<PathBuf>,
     /// The hosts whose agents the wall lists, passed to `agent export` as `--hosts`:
     /// `"all"` (every host on the bus), `"h1,h2"`, or `""` for this machine only. Unset is
-    /// `"all"`, as the JS wall's relay ran (`serve --gomuxai-hosts all`).
+    /// `"all"` (`agent export --hosts all` in rmuxai's `crates/agent/src/cli/export.rs`).
     pub agent_hosts: Option<String>,
     /// Where rmuxai looks for each harness's sessions: a path is the only
     /// place it looks, `""` turns the harness off, unset is the app's own

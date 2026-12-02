@@ -3,8 +3,8 @@
 //! only when the published fleet changes, and restarts a departed child process with exponential
 //! backoff.
 //!
-//! Direct port of `glyph3d-js/cli/gomux.go` and the host/status
-//! ordering of `wall/WallBus.js` (`crates/wall-core/src/bus.rs`).
+//! Consumes rmuxai's `agent export` stream (`crates/agent-export/src/export.rs`)
+//! and applies the host/status ordering of `wall/WallBus.js` (`crates/wall-core/src/bus.rs`).
 //!
 //! It also passes on who sent whom a message (2026-11-28, rmuxai e438f1c): a
 //! `message` line per step of a message (held, typed, delivered, unsent), from
@@ -61,8 +61,9 @@ pub struct FleetMessage {
 /// How many message ids a fold remembers, to hand each message on once.
 const SEEN_MESSAGES: usize = 4096;
 
-/// One agent entry in a [`FleetSnapshot`] (`gomuxNode` in `cli/gomux.go`, matching
-/// `wall_core::bus::AgentRecord` field-for-field and in camelCase JSON).
+/// One agent entry in a [`FleetSnapshot`] (folded from `Agent` in rmuxai's
+/// `crates/agent-export/src/export.rs`, matching `wall_core::bus::AgentRecord`
+/// field-for-field and in camelCase JSON).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetAgent {
@@ -124,7 +125,7 @@ impl FleetAgent {
         self.attached != Some(false)
     }
 
-    /// Whether this agent has a confirmed live local `termd` session (`gomuxNode.hasSession`).
+    /// Whether this agent has a confirmed live local `termd` session (`attached == Some(true)`).
     pub fn has_session(&self) -> bool {
         self.attached == Some(true)
     }
@@ -173,7 +174,7 @@ pub struct FleetHostGroup {
     pub agents: Vec<FleetHostAgent>,
 }
 
-/// Published fleet snapshot (`gomuxSnapshot` in `cli/gomux.go`, matching
+/// Published fleet snapshot folded from rmuxai's `agent export` stream (matching
 /// `wall_core::bus::AgentsSnapshot`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetSnapshot {
@@ -253,8 +254,7 @@ impl FleetSnapshot {
             .collect()
     }
 
-    /// Look up an agent on THIS machine by bare `name` (`gomuxProvider.Agent` in `cli/gomux.go`),
-    /// never matching a remote namesake.
+    /// Look up an agent on THIS machine by bare `name`, never matching a remote namesake.
     pub fn local_agent(&self, name: &str) -> Option<&FleetAgent> {
         let local_host = self.host.as_deref().unwrap_or("");
         self.agents
@@ -498,7 +498,8 @@ fn to_fleet_agent(a: &ExportAgent, snap_host: &str) -> FleetAgent {
     }
 }
 
-/// Pure folding state machine for `agent export --json [--follow] --all` (`gomuxState` in `cli/gomux.go`).
+/// Pure folding state machine for rmuxai's `agent export --json [--follow] --all` stream
+/// (`crates/agent-export/src/export.rs`).
 #[derive(Clone, Debug, Default)]
 pub struct FleetState {
     host: String,

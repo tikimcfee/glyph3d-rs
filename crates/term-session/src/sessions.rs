@@ -1024,7 +1024,7 @@ impl Sessions {
 
     /// Ends a primary-namespace terminal `id` (and its process tree) in `g3d-termd`, or — when
     /// `id` belongs to an extra namespace (`agents`, etc.) — detaches the wall's subscription
-    /// without killing the running process (`--detach-on-kill` parity with `cli/gomux.go`).
+    /// without killing the running agent process.
     pub fn kill(&mut self, id: &str) {
         if let Some((idx, raw_id)) = self
             .live

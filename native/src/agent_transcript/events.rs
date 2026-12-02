@@ -5,7 +5,7 @@
 //! `event` line per prompt, thinking block, reply, tool call and harness
 //! record, in transcript order, never grouped. The contract is rmuxai's
 //! `docs/EVENTS.md`; its conformance corpus is vendored under
-//! `tools/vendor/gomuxai/` and read by this module's tests. Nothing here reads
+//! `tools/vendor/rmuxai/` and read by this module's tests. Nothing here reads
 //! a harness's transcript.
 //!
 //! Folding the stream: an event that changes later (a tool's result lands, a

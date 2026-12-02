@@ -4,7 +4,7 @@
 //! Ports `wall/wallCommands.js` onto [`crate::router::CommandRouter`], together
 //! with the small pure helpers it imports from `WebSocketBridge.js`
 //! (`normalizeRelayHost`, `parseRelayEndpoint`, `parseRelayTokenInput`) and
-//! `WallBus.js` (`busStatus`, `busAttachable`, `gomuxScreenId`), plus a private
+//! `WallBus.js` (`busStatus`, `busAttachable`, and the JS wall's screen id), plus a private
 //! knob-schema helper standing in while `config.rs` and `settings.rs` are still
 //! unbuilt stubs.
 
@@ -376,7 +376,7 @@ pub fn bus_attachable(attached: Option<bool>) -> bool {
 }
 
 /// Display terminal id for a local rmuxai agent's direct `termd` subscription
-/// (`gomuxScreenId` in `WallBus.js`).
+/// (`gx-<sanitized>`, matching the JS wall's screen id in `WallBus.js`).
 pub fn agent_screen_id(name: &str) -> String {
     let cleaned: String = name
         .chars()

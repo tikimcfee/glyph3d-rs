@@ -733,7 +733,7 @@ renderer's and each field-mode crate's), CLI parity, encase lane layout,
 refusals, the fold unit suites (wrap, paginate and tab-stop
 rules), `text::reference_layout` bit-exact against every in-domain fixture's
 recorded answers, the agent event reader against rmuxai's vendored
-conformance corpus (`tools/vendor/gomuxai/`), the launcher, and the runner's own
+conformance corpus (`tools/vendor/rmuxai/`), the launcher, and the runner's own
 verdict logic. The count is deliberately not written here — `cargo glyph test`
 prints it next to the floor on every run, and a number in this paragraph would
 be one more thing to forget. Red when a test fails, when a whole test binary

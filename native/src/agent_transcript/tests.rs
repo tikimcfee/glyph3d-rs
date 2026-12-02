@@ -1,6 +1,6 @@
 //! The reader held to rmuxai's conformance corpus (the event streams it
 //! promises for every harness, vendored at a pinned commit under
-//! `tools/vendor/gomuxai/`), and the staging of what it reads.
+//! `tools/vendor/rmuxai/`), and the staging of what it reads.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,13 +14,13 @@ use crate::revision::RevisionEngine;
 
 macro_rules! corpus {
     ($($case:literal),* $(,)?) => {
-        [$(($case, include_str!(concat!("../../../tools/vendor/gomuxai/internal/transcript/testdata/corpus/", $case, ".events.jsonl")))),*]
+        [$(($case, include_str!(concat!("../../../tools/vendor/rmuxai/crates/agent-transcript/testdata/corpus/", $case, ".events.jsonl")))),*]
     };
 }
 
 /// Every expected stream in the vendored corpus. Pinned by count below, so
 /// a stream dropped from the vendor dir (or this list) is seen.
-const CORPUS: [(&str, &str); 13] = corpus![
+const CORPUS: [(&str, &str); 14] = corpus![
     "agy/conversation",
     "claude/basic-turn",
     "claude/derived-turns",
@@ -28,6 +28,7 @@ const CORPUS: [(&str, &str); 13] = corpus![
     "claude/mid-turn-queued",
     "claude/notification-and-commands",
     "claude/requests",
+    "claude/rewind",
     "claude/session-meta",
     "claude/subagent",
     "claude/subagent/subagents/agent-a3f9c2e17b4d5e608",
@@ -73,7 +74,7 @@ fn event_lines(case: &str) -> Vec<Value> {
 /// event's LAST line: for every stream of the corpus.
 #[test]
 fn every_corpus_stream_folds_to_one_beat_per_event() {
-    assert_eq!(CORPUS.len(), 13, "the vendored corpus is 13 streams");
+    assert_eq!(CORPUS.len(), 14, "the vendored corpus is 14 streams");
     for (case, text) in CORPUS {
         let session = read(case);
         let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -207,11 +208,11 @@ fn turns_come_from_the_events() {
 
     let session = read("claude/notification-and-commands");
     let beats = session.linearize_events(None);
-    assert_eq!(session.turn_count(), 4);
-    let labels: Vec<String> = (0..4)
+    assert_eq!(session.turn_count(), 5);
+    let labels: Vec<String> = (0..5)
         .map(|t| beats.iter().find(|b| b.turn_index == t).unwrap().turn_label())
         .collect();
-    assert_eq!(labels, ["Turn 1", "Turn 1", "Turn 1", "Turn 2"]);
+    assert_eq!(labels, ["Turn 1", "Turn 1", "Turn 1", "Turn 2", "Turn 3"]);
     let bash = beats.iter().find(|b| b.id.starts_with("toolu_01AnWev7")).unwrap();
     assert_eq!(bash.turn_index, 0, "completed by a notification in turn 1, it stays in turn 0");
     assert!(matches!(bash.kind, TranscriptEventKind::Command { status: ToolStatus::Ok, .. }));

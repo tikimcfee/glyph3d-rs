@@ -1,9 +1,8 @@
 //! Window-owned live `rmuxai` integration for the native terminal wall (`crates/agent-feed` +
 //! `wall_core::agent_views::AgentViews`).
 //!
-//! Replaces the browser wall's Go relay (`cli/gomux.go` + `cli/agentevents.go`) and WebSocket RPC
-//! bridge (`WallBus.js` + `WallAgentViews.js`) without blocking the window thread and without ever
-//! reading a harness transcript directly (`agent` CLI via `crates/agent-feed` is the sole reader):
+//! Drives rmuxai's `agent` CLI directly via `crates/agent-feed` without blocking the window thread
+//! and without ever reading a harness transcript directly (`agent` is the sole reader):
 //!
 //! 1. **Off-thread worker (`wall-agents-worker`)**: owns [`SessionStore`], an on-demand
 //!    [`FleetFollower`] (`agent export --json --follow --all -q`), and per-session
@@ -15,12 +14,10 @@
 //!      Palette is open, **zero** subprocesses run and the worker blocks indefinitely on its
 //!      [`Condvar`] (`0` timers, `0` polls, `0` CPU).
 //!    - Session-list polling (`agent sessions --json -q`) runs **only** while at least one Agent
-//!      View is open, at [`SESSION_POLL_INTERVAL`] (`10s`, matching `--sessions-interval` default
-//!      `10 * time.Second` in `cli/main.go:218` and `AgentEvents.poll` in `cli/agentevents.go`).
+//!      View is open, every [`SESSION_POLL_INTERVAL`] (`10s`).
 //!    - Fleet updates (`agent export --json --follow --all -q`) use a single push stream (`0`
-//!      polling while alive) with [`FLEET_INITIAL_BACKOFF`] (`5s`, matching `gomuxRestartDelay =
-//!      5 * time.Second` in `cli/gomux.go:47`) up to [`FLEET_MAX_BACKOFF`] (`30s`) if the child
-//!      exits unexpectedly.
+//!      polling while alive) with exponential restart backoff from [`FLEET_INITIAL_BACKOFF`]
+//!      (`5s`) up to [`FLEET_MAX_BACKOFF`] (`30s`) if the child exits unexpectedly.
 //! 3. **Window-thread [`WallAgents::pump`]**: non-blockingly syncs `WallStore`'s Agent View flags
 //!    and `termd` terminal metadata into [`AgentViews`], feeds the latest fleet snapshot to
 //!    [`Wall::set_bus_snapshot`], folds queued session lists and transcript pages/lines into
@@ -63,11 +60,10 @@ use wall_core::wall::{ScreenLookup, Wall};
 use super::panels::agent_view::{AgentViewPanelInput, AgentViewPanelState};
 
 /// Interval between background `agent sessions --json -q` polls while at least one Agent View is
-/// open (`10s`, matching `--sessions-interval` default `10 * time.Second` in `cli/main.go:218`).
+/// open (`10s`).
 pub const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Initial restart delay if `agent export --json --follow --all -q` exits unexpectedly (`5s`,
-/// matching `gomuxRestartDelay = 5 * time.Second` in `cli/gomux.go:47`).
+/// Initial restart delay if `agent export --json --follow --all -q` exits unexpectedly (`5s`).
 pub const FLEET_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Upper cap on exponential restart backoff for `agent export --follow` (`30s`).
