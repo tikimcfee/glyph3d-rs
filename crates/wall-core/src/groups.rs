@@ -1816,6 +1816,16 @@ impl Groups {
                         return old_group;
                     }
                 }
+                // The shape to give back no longer fits (a gap or font changed
+                // while a view was open). With no view left to close it never
+                // will: forget it, or a tile keeps the fit's ratios for good.
+                let viewing = group.members.iter().any(|id| {
+                    let inset = wall.agent_inset(id);
+                    inset.left + inset.right + inset.top + inset.bottom > 0.0
+                });
+                if !viewing {
+                    self.fit_memo.remove(gid);
+                }
             } else {
                 self.fit_memo.remove(gid);
             }

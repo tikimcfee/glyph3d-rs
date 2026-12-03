@@ -3789,6 +3789,50 @@ mod tests {
         assert!(a.abs_diff(b) <= 1, "even again: {a} and {b}");
     }
 
+    /// The reviewer's case: a gap change while a view is open leaves the fit's
+    /// memo a shape that no longer fits; closing the view still evens the cells.
+    #[test]
+    fn a_tile_goes_even_after_its_view_closes_though_the_gap_changed_meanwhile() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 22, 6), ("b", 22, 6)], sx, sy);
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
+        let mut views = AgentViews::new();
+        let gid = canvas.create_group(
+            &views,
+            &["a", "b"],
+            CreateGroupOptions {
+                layout: Some(GroupLayout::Tile),
+                columns: Some(2),
+                gap: Some(4.0),
+                ..CreateGroupOptions::default()
+            },
+        );
+        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        {
+            let mut bridge = GroupsBridge {
+                terminals: &mut canvas.terminals,
+                order: &canvas.order,
+                av_config: canvas.av_config,
+                group_config: canvas.group_config,
+                views: &views,
+            };
+            canvas.groups.set_gap(&mut bridge, &gid, 7.0).unwrap();
+        }
+        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
+        for _ in 0..3 {
+            let mut bridge = GroupsBridge {
+                terminals: &mut canvas.terminals,
+                order: &canvas.order,
+                av_config: canvas.av_config,
+                group_config: canvas.group_config,
+                views: &views,
+            };
+            canvas.groups.relayout(&mut bridge, &gid).unwrap();
+        }
+        let (a, b) = (canvas.terminals["a"].cols, canvas.terminals["b"].cols);
+        assert!(a.abs_diff(b) <= 1, "even again: {a} and {b}");
+    }
+
     /// A tile made around a terminal whose view is already open seeds its rect
     /// with the view in it: nothing overlaps and the view is in its cell.
     #[test]
