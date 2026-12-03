@@ -1255,14 +1255,19 @@ impl Groups {
         })
     }
 
-    /// Pose the dragged group at `(dx, dy)` from where `drag` started.
-    pub fn drag_to<W: WallHost>(&self, wall: &mut W, drag: &mut GroupDrag, dx: f64, dy: f64) {
+    /// Pose the dragged group at `(dx, dy)` from where `drag` started. The
+    /// origin moves with the members at every step, since a split's backdrop
+    /// and header are drawn from it ([`Groups::frame_rect`]).
+    pub fn drag_to<W: WallHost>(&mut self, wall: &mut W, drag: &mut GroupDrag, dx: f64, dy: f64) {
         for (id, start_pos) in &drag.members {
             if wall.terminal(id).is_some() {
                 wall.place_body(id, Point::new(start_pos.x + dx, start_pos.y + dy));
             }
         }
         drag.delta = Some(Point::new(dx, dy));
+        if let (Some(orig), Some(group)) = (drag.origin, self.groups.get_mut(&drag.gid)) {
+            group.origin = Some(Point::new(orig.x + dx, orig.y + dy));
+        }
     }
 
     /// Commit a completed header drag: remember member positions and shift the
@@ -3053,6 +3058,32 @@ mod tests {
             before_tree
         );
         assert_filled(&wall, &groups, &gid);
+    }
+
+    #[test]
+    fn a_split_backdrop_follows_its_panes_through_a_header_drag() {
+        // The split's backdrop is drawn from its origin: a drag that moved only
+        // the panes left the background behind until the button came up.
+        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 120, 40, 0.0, 0.0)]);
+        wall.add("b", 80, 24);
+        let gid = groups
+            .insert_pane(&mut wall, "a", "b", SplitInsertDir::Right)
+            .unwrap();
+        let frame0 = groups.frame_rect(&wall, &gid, 1.0, None).unwrap().unwrap();
+        let a0 = wall.terminals["a"].position;
+
+        let mut drag = groups.drag_start(&wall, &gid).unwrap();
+        groups.drag_to(&mut wall, &mut drag, 12.0, -7.0);
+        let mid = groups.frame_rect(&wall, &gid, 1.0, None).unwrap().unwrap();
+        assert_eq!(wall.terminals["a"].position, Point::new(a0.x + 12.0, a0.y - 7.0));
+        assert_eq!((mid.min_x, mid.min_y), (frame0.min_x + 12.0, frame0.min_y - 7.0));
+        assert_eq!((mid.max_x, mid.max_y), (frame0.max_x + 12.0, frame0.max_y - 7.0));
+
+        // A second step is measured from where the drag started, not stacked.
+        groups.drag_to(&mut wall, &mut drag, 20.0, 0.0);
+        groups.drag_end(&mut wall, &drag);
+        let end = groups.frame_rect(&wall, &gid, 1.0, None).unwrap().unwrap();
+        assert_eq!((end.min_x, end.min_y), (frame0.min_x + 20.0, frame0.min_y));
     }
 
     #[test]
