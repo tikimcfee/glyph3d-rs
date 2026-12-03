@@ -857,8 +857,8 @@ impl WallFullscreen {
     /// line-height change restores each terminal's world panel footprint rather than
     /// snapping back to pre-font-change `(cols, rows)`.
     ///
-    /// Split-group members are left untouched because `relayout_group` re-wraps them
-    /// against the split rectangle on fullscreen exit.
+    /// Split and tile members are left untouched because `relayout_group` re-wraps
+    /// them against their group's rectangle on fullscreen exit.
     pub fn rescale_saved_canvas_for_geometry(
         &mut self,
         host: &mut impl FullscreenHost,
@@ -874,7 +874,7 @@ impl WallFullscreen {
         let is_split_member = |id: &str| {
             host.group_of(id)
                 .and_then(|gid| host.group(gid))
-                .is_some_and(|g| g.layout == GroupLayout::Split)
+                .is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
         };
         let rescale = |pane: &mut SavedCanvasPane| {
             let panel_w = f64::from(pane.cols) * old.stride.x + 2.0 * old.padding.x;

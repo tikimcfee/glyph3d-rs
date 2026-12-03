@@ -1549,7 +1549,7 @@ impl WallCore {
     /// border, with a corner reaching three bands along each edge so it is
     /// easy to take. `None` off the frame and for any other layout.
     fn split_frame_edges(&self, view: &ReadGroupsView<'_>, gid: &str, point: Point, zoom: f64, tol: f64) -> Option<Edges> {
-        if self.groups.get(gid).ok()?.layout != GroupLayout::Split {
+        if !matches!(self.groups.get(gid).ok()?.layout, GroupLayout::Split | GroupLayout::Tile) {
             return None;
         }
         let frame = self.groups.frame_rect(view, gid, zoom, None).ok()??;
@@ -5053,6 +5053,11 @@ impl PointerHost for PointerBridge<'_, '_> {
 
     fn is_split_member(&self, id: &str) -> bool {
         self.router.context.groups.splits(id)
+    }
+
+    fn resizes_with_group(&self, id: &str) -> bool {
+        let groups = &self.router.context.groups;
+        groups.splits(id) || groups.tiles(id)
     }
 
     fn shown_group_members(&self, group_id: &str) -> Vec<String> {

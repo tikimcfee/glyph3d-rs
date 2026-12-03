@@ -3561,17 +3561,6 @@ mod tests {
                 .unwrap()
         }
 
-        fn box_rect(&self, views: &AgentViews, gid: &str, zoom: f64) -> Rect {
-            let bridge = ReadGroupsBridge {
-                canvas: self,
-                views,
-            };
-            self.groups
-                .box_rect(&bridge, gid, zoom, None)
-                .unwrap()
-                .unwrap()
-        }
-
         fn pane_rects(&self, views: &AgentViews, gid: &str) -> crate::split::PaneMap {
             let bridge = ReadGroupsBridge {
                 canvas: self,
@@ -3584,28 +3573,15 @@ mod tests {
     // ── Ported from tools/wall-agent-view.test.mjs ───────────────────────────
 
     #[test]
-    fn tiled_group_with_four_agent_views_on_all_four_sides_never_overlaps() {
-        let mut canvas = HeadlessCanvas::new_fixed(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 100.0, 50.0, 200.0, 0.0),
-            ("c", 100.0, 50.0, 0.0, -120.0),
-            ("d", 100.0, 50.0, 200.0, -120.0),
-        ]);
+    fn tiled_group_with_agent_views_on_all_four_sides_keeps_each_inside_its_cell() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(
+            &[("a", 80, 24), ("b", 80, 24), ("c", 80, 24), ("d", 80, 24)],
+            sx,
+            sy,
+        );
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
         let mut views = AgentViews::new();
-
-        views
-            .set_side_on_canvas(&mut canvas, None, "a", "right")
-            .unwrap();
-        views
-            .set_side_on_canvas(&mut canvas, None, "b", "left")
-            .unwrap();
-        views
-            .set_side_on_canvas(&mut canvas, None, "c", "top")
-            .unwrap();
-        views
-            .set_side_on_canvas(&mut canvas, None, "d", "bottom")
-            .unwrap();
-
         let gid = canvas.create_group(
             &views,
             &["a", "b", "c", "d"],
@@ -3616,30 +3592,34 @@ mod tests {
                 ..CreateGroupOptions::default()
             },
         );
+        let ids = ["a", "b", "c", "d"];
+        for (id, side) in ids.iter().zip(AGENT_SIDES) {
+            views.set_side_on_canvas(&mut canvas, None, id, side.as_str()).unwrap();
+        }
 
-        let footprints: Vec<Rect> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|id| canvas.footprint_rect(&views, id, 4.0))
-            .collect();
-        for i in 0..footprints.len() {
-            for j in (i + 1)..footprints.len() {
+        let room = canvas.group_config.split_bar_rows * sy;
+        let panes = canvas.pane_rects(&views, &gid);
+        for (id, &side) in ids.iter().zip(AGENT_SIDES) {
+            let pr = *panes.get(id).unwrap();
+            let body = canvas.terminals[*id].body_rect();
+            let view = agent_view_rect(body, room, side, canvas.av_config.dims);
+            let win = Rect { max_y: body.max_y + room, ..body };
+            for r in [view, win] {
                 assert!(
-                    !overlaps(footprints[i], footprints[j]),
-                    "footprints {i} and {j} overlapped: {:?} vs {:?}",
-                    footprints[i],
-                    footprints[j]
+                    r.min_x >= pr.min_x - 1e-9 && r.max_x <= pr.max_x + 1e-9 && r.min_y >= pr.min_y - 1e-9 && r.max_y <= pr.max_y + 1e-9,
+                    "{id}'s {side:?} view or window leaves its cell: {r:?} in {pr:?}"
                 );
             }
         }
-
-        // Group backdrop encloses every terminal window AND every attached Agent View.
+        let footprints: Vec<Rect> = ids.iter().map(|id| canvas.footprint_rect(&views, id, 4.0)).collect();
+        for i in 0..footprints.len() {
+            for j in (i + 1)..footprints.len() {
+                assert!(!overlaps(footprints[i], footprints[j]), "{i} and {j} overlap");
+            }
+        }
         let frame = canvas.frame_rect(&views, &gid, 4.0);
-        let all_union = union_rect(&footprints).unwrap();
-        let pad = canvas.group_config.group_pad;
-        assert!(frame.min_x <= all_union.min_x - pad + 1e-6);
-        assert!(frame.max_x >= all_union.max_x + pad - 1e-6);
-        assert!(frame.min_y <= all_union.min_y - pad + 1e-6);
-        assert!(frame.max_y >= all_union.max_y + pad - 1e-6);
+        let all = union_rect(&footprints).unwrap();
+        assert!(frame.min_x <= all.min_x && frame.max_x >= all.max_x && frame.min_y <= all.min_y && frame.max_y >= all.max_y);
     }
 
     #[test]
@@ -3730,14 +3710,10 @@ mod tests {
     }
 
     #[test]
-    fn tiled_group_growing_for_agent_view_shoves_canvas_and_gives_room_back_on_close() {
-        let mut canvas = HeadlessCanvas::new_fixed(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 100.0, 50.0, 110.0, 0.0),
-            ("c", 60.0, 40.0, 260.0, 0.0),
-            ("far", 60.0, 40.0, 0.0, -300.0),
-        ]);
-        canvas.av_config.snap = false;
+    fn an_agent_view_in_a_tiled_group_takes_its_cells_share_and_gives_it_back_on_close() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 80, 24), ("b", 80, 24)], sx, sy);
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
         let mut views = AgentViews::new();
         let gid = canvas.create_group(
             &views,
@@ -3749,30 +3725,17 @@ mod tests {
                 ..CreateGroupOptions::default()
             },
         );
-        let zoom = canvas.zoom();
-        assert!(!overlaps(
-            canvas.box_rect(&views, &gid, zoom),
-            canvas.footprint_rect(&views, "c", zoom)
-        ));
-        let c0 = canvas.at("c");
-        let far0 = canvas.at("far");
+        let w0 = canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w;
+        let b0 = (canvas.terminals["b"].cols, canvas.terminals["b"].rows);
+        let a0 = canvas.terminals["a"].body_rect();
 
-        views
-            .set_open_on_canvas(&mut canvas, None, "b", "right", None)
-            .unwrap();
-        let box_after = canvas.box_rect(&views, &gid, zoom);
-        assert!(!overlaps(
-            box_after,
-            canvas.footprint_rect(&views, "c", zoom)
-        ));
-        assert!(canvas.at("c").x > c0.x);
-        assert_eq!(canvas.at("c").y, c0.y);
-        assert_eq!(canvas.at("far"), far0);
+        views.set_open_on_canvas(&mut canvas, None, "b", "right", None).unwrap();
+        assert!(canvas.terminals["b"].cols < b0.0, "b gives the view part of its cell");
+        assert_eq!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w, w0, "the tile keeps its rect");
+        assert_eq!(canvas.terminals["a"].body_rect(), a0, "a is untouched");
 
-        views
-            .set_open_on_canvas(&mut canvas, None, "b", "close", None)
-            .unwrap();
-        assert_eq!(canvas.at("c"), c0);
+        views.set_open_on_canvas(&mut canvas, None, "b", "close", None).unwrap();
+        assert_eq!((canvas.terminals["b"].cols, canvas.terminals["b"].rows), b0);
     }
 
     #[test]

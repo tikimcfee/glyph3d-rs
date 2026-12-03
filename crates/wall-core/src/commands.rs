@@ -3090,7 +3090,7 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
             let by = args.get(1).map(String::as_str);
             let entries = wall.history_log(n, by)?;
             let (u, r) = wall.history_depth();
-            let mut text = format!("{} step(s) · undo {u} · redo {r}", entries.len());
+            let mut text = format!("{} entries · undo {u} · redo {r}", entries.len());
             for e in &entries {
                 text.push_str(&format!("\n{} {} {} {}", e.id, e.at, e.by, e.what));
             }

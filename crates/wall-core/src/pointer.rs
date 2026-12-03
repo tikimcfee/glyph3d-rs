@@ -633,6 +633,11 @@ pub trait PointerHost {
     fn is_split_member(&self, _id: &str) -> bool {
         false
     }
+    /// Whether terminal `id`'s borders resize its group, not itself (a split's
+    /// or a tile's member).
+    fn resizes_with_group(&self, id: &str) -> bool {
+        self.is_split_member(id)
+    }
 
     /// Shown member IDs of `group_id` in tiling order.
     fn shown_group_members(&self, _group_id: &str) -> Vec<String> {
@@ -1444,7 +1449,7 @@ impl WallPointer {
                         },
                     );
                 } else if let HitPart::Edge(edges) = *part {
-                    if host.is_split_member(id) {
+                    if host.resizes_with_group(id) {
                         if let Some(split_edge) = host.split_edge(id, edges) {
                             match split_edge {
                                 SplitEdge::Divider { group, path, axis } => {
@@ -2612,7 +2617,7 @@ impl WallPointer {
     }
 
     fn edge_cursor_for(&self, host: &impl PointerHost, id: &str, edges: Edges) -> CursorIcon {
-        if !host.is_split_member(id) {
+        if !host.resizes_with_group(id) {
             return CursorIcon::Resize(edge_cursor(edges));
         }
         match host.split_edge(id, edges) {
@@ -2621,7 +2626,8 @@ impl WallPointer {
                 Axis::Y => CursorIcon::RowResize,
             },
             Some(SplitEdge::Outer { edges: outer, .. }) => CursorIcon::Resize(edge_cursor(outer)),
-            None => CursorIcon::Resize(edge_cursor(edges)),
+            // An inner edge between a tile's even cells grabs nothing.
+            None => CursorIcon::Text,
         }
     }
 

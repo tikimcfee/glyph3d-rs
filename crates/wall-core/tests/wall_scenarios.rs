@@ -1127,6 +1127,53 @@ fn a_split_resizes_from_its_frame_edges_and_corners() {
     assert!(h.wall.terminal(&t2).unwrap().cols > cols2);
 }
 
+/// A tile group fills its rect like a split: members of different sizes come
+/// out the same size, an inner edge between cells grabs nothing, and the
+/// frame's corner resizes every cell.
+#[test]
+fn a_tile_fills_its_group_and_resizes_from_its_frame() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("terminal.resize {t2} 60 12"));
+    h.settle();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok("wall.fit");
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).expect("tile group");
+    let size = |h: &Harness, id: &str| {
+        let t = h.wall.terminal(id).unwrap();
+        (t.cols, t.rows)
+    };
+    assert_eq!(size(&h, &t1), size(&h, &t2), "both fill an even cell");
+    let (r1, r2) = (h.wall.terminal_rect(&t1).unwrap(), h.wall.terminal_rect(&t2).unwrap());
+    assert!(r2.min_x > r1.max_x && (r1.max_y - r2.max_y).abs() < 1e-6, "one row: {r1:?} {r2:?}");
+
+    let hover = |h: &mut Harness, world: Point| {
+        let s = h.screen_pt(world);
+        h.now_ms += 16.0;
+        h.wall.pointer_move(
+            &PointerEvent { x: s.x, y: s.y, buttons: Buttons::NONE, time_ms: h.now_ms, ..Default::default() },
+            &h.screens,
+        );
+        h.wall.cursor()
+    };
+    let inner = Point::new(r1.max_x, (r1.min_y + r1.max_y) * 0.5);
+    assert_eq!(hover(&mut h, inner), CursorIcon::Text, "no divider between a tile's cells");
+
+    let frame = h.frame().groups.iter().find(|g| g.id == gid).expect("group frame").frame_rect;
+    let pad = (frame.max_x - r2.max_x).max(0.5);
+    let corner = Point::new(frame.max_x - pad * 0.5, frame.min_y + pad * 0.5);
+    assert_eq!(hover(&mut h, corner), CursorIcon::Resize(ResizeCursor::NwseResize));
+    let before = size(&h, &t1);
+    let grow = r1.width() * 0.5;
+    h.drag_world(corner, Point::new(corner.x + grow, corner.y - grow), MODS_NONE);
+    let after = size(&h, &t1);
+    assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
+    assert_eq!(size(&h, &t1), size(&h, &t2), "still even");
+}
+
 #[test]
 fn pane_swap_and_dock_by_title_bar_drag() {
     let mut h = Harness::new();
@@ -3216,17 +3263,20 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
 
     h.run_ok("wall.fullscreen off");
     h.settle();
+    // A tile keeps its world rect across the font change and its members fill
+    // it again: the same width in the old font's cells, and the row the
+    // halved title-bar room gives back (2.5 rows of the old font, 1.25 now).
     let t1_back = h.wall.terminal(&t1).expect("t1 after group exit");
     let t2_back = h.wall.terminal(&t2).expect("t2 after group exit");
     assert_eq!(
         (t1_back.cols, t1_back.rows),
-        (100, 30),
-        "leaving group fullscreen after font change must restore rescaled grid for t1"
+        (100, 31),
+        "leaving group fullscreen after a font change refills t1's cell of the tile"
     );
     assert_eq!(
         (t2_back.cols, t2_back.rows),
-        (100, 30),
-        "leaving group fullscreen after font change must restore rescaled grid for t2"
+        (100, 31),
+        "leaving group fullscreen after a font change refills t2's cell of the tile"
     );
 }
 

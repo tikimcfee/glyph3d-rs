@@ -4,9 +4,13 @@
 //!
 //! A group gathers terminals under an optional name, an ordered member list,
 //! and one of three layouts:
-//! - [`GroupLayout::Tile`]: packs shown members row-major into `columns`
-//!   columns separated by `gap` world units starting at `origin`
-//!   ([`crate::layout::tile_layout`]).
+//! - [`GroupLayout::Tile`]: fills one world-space rectangle with an even grid
+//!   of shown members, rows of `columns` cells `gap` apart (the last row's
+//!   cells spread across its width), each member re-wrapped in whole cells to
+//!   fill its own (2026-12-03; before, members packed at their own sizes and
+//!   left holes). A tile is a split whose tree is that grid
+//!   ([`crate::split::from_members`]), made again on every layout: its rect,
+//!   its frame resize and its fill are a split's, and it has no dividers.
 //! - [`GroupLayout::Freeform`]: leaves each member at its own canvas spot while
 //!   moving them together when the group's header is dragged.
 //! - [`GroupLayout::Split`]: partitions one world-space rectangle into binary
@@ -395,10 +399,11 @@ impl Groups {
     }
 
     /// Hydrate `Groups` from persisted `WallStore` group entries, normalizing
-    /// any legacy non-split entry's `split` field to `None`.
+    /// a freeform entry's `split` field to `None` (a split and a tile keep
+    /// their rect).
     pub fn from_map(mut groups: HashMap<String, Group>) -> Groups {
         for group in groups.values_mut() {
-            if group.layout != GroupLayout::Split {
+            if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) {
                 group.split = None;
             }
         }
@@ -713,7 +718,8 @@ impl Groups {
             layout,
             columns: options.columns.unwrap_or(current.columns),
             gap: options.gap.unwrap_or(current.gap),
-            split: if layout == GroupLayout::Split {
+            // A tile keeps a split's rect, and a split a tile's.
+            split: if matches!(layout, GroupLayout::Split | GroupLayout::Tile) {
                 current.split.clone()
             } else {
                 None
@@ -730,8 +736,8 @@ impl Groups {
             )?;
         }
         Self::check_group(&next)?;
-        if layout == GroupLayout::Tile && current.layout != GroupLayout::Tile {
-            next.origin = self.origin_of(wall, &current.members);
+        if layout == GroupLayout::Tile && next.split.is_none() {
+            next.origin = None;
         }
         self.commit(wall, gid, next, &[])?;
         self.sync_bars(wall);
@@ -905,6 +911,10 @@ impl Groups {
                 outer: Some(outer),
                 divider: None,
             });
+        }
+        if group.layout == GroupLayout::Tile {
+            // A tile's cells are even: no divider between them to drag.
+            return Ok(SplitEdgeTarget { gid, outer: None, divider: None });
         }
 
         let gap = wall.group_config().split_gap;
@@ -1102,7 +1112,7 @@ impl Groups {
         let origin = group
             .origin
             .ok_or_else(|| GroupError::new("a split needs its rect"))?;
-        let min = split::min_size(&split.tree, |id| self.min_pane_size(wall, &group, id), wall.group_config().split_gap);
+        let min = split::min_size(&split.tree, |id| self.min_pane_size(wall, &group, id), Self::pane_gap(wall, &group));
         let w = min.w.max(rect.max_x - rect.min_x);
         let h = min.h.max(rect.max_y - rect.min_y);
         let old = self
@@ -1166,8 +1176,8 @@ impl Groups {
     /// World-space rectangle of each pane in split group `gid`, in reading order.
     pub fn pane_rects<W: WallHost>(&self, wall: &W, gid: &str) -> Result<PaneMap, GroupError> {
         let group = self.get(gid)?;
-        if group.layout != GroupLayout::Split {
-            return Err(GroupError::new(format!("group '{gid}' is not a split")));
+        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) {
+            return Err(GroupError::new(format!("group '{gid}' is not a split or a tile")));
         }
         Ok(self.pane_rects_of(wall, group))
     }
@@ -1297,19 +1307,8 @@ impl Groups {
             return None;
         }
         let shown = self.shown_members(wall, &gid).ok()?;
-        let (places, metrics) = self.tiling(wall, group, &shown)?;
-        let mut rects = Vec::with_capacity(shown.len());
-        for (idx, member_id) in shown.iter().enumerate() {
-            let term = wall.terminal(member_id)?;
-            let x = places[idx].x + metrics[idx].shift_x;
-            let y = places[idx].y - metrics[idx].shift_y;
-            rects.push(Rect::from_top_left(
-                x,
-                y,
-                term.rect.width(),
-                term.rect.height(),
-            ));
-        }
+        let panes = self.pane_rects_of(wall, group);
+        let rects: Vec<Rect> = shown.iter().map(|m| panes.get(m).copied()).collect::<Option<_>>()?;
         let dragged_rect = wall.terminal(id)?.rect;
         let centres: Vec<Point> = rects.iter().map(Rect::centre).collect();
         let to = layout::nearest_place(&centres, dragged_rect.centre())?;
@@ -1366,26 +1365,12 @@ impl Groups {
         if shown.is_empty() {
             return Ok(());
         }
-        let origin = group.origin.or_else(|| self.origin_of(wall, &shown));
-        let group_with_origin = Group {
-            origin,
-            ..group.clone()
-        };
-        if let Some((places, metrics)) = self.tiling(wall, &group_with_origin, &shown) {
-            for (idx, id) in shown.iter().enumerate() {
-                wall.place_body(
-                    id,
-                    Point::new(
-                        places[idx].x + metrics[idx].shift_x,
-                        places[idx].y - metrics[idx].shift_y,
-                    ),
-                );
-                wall.remember_position(id);
-            }
+        let gridded = self.tile_grid(wall, group.clone(), &shown)?;
+        if gridded != group {
+            self.set_group_in_store(gid, gridded.clone());
         }
-        if group.origin.is_none() {
-            self.set_group_in_store(gid, group_with_origin);
-        }
+        let fitted = self.fitted_split(wall, gid, gridded);
+        self.layout_split(wall, &fitted);
         Ok(())
     }
 
@@ -1423,7 +1408,9 @@ impl Groups {
         }
         let group = self.get(gid)?;
         let pad = wall.group_config().group_pad;
-        if group.layout == GroupLayout::Split {
+        if group.layout == GroupLayout::Split
+            || (group.layout == GroupLayout::Tile && group.split.is_some())
+        {
             let (Some(origin), Some(split)) = (group.origin, group.split.as_ref()) else {
                 return Ok(None);
             };
@@ -1674,33 +1661,6 @@ impl Groups {
         Some(Point::new(u.min_x, u.max_y))
     }
 
-    fn tiling<W: WallHost>(
-        &self,
-        wall: &W,
-        group: &Group,
-        shown: &[String],
-    ) -> Option<(Vec<Point>, Vec<TileMetrics>)> {
-        let mut metrics = Vec::with_capacity(shown.len());
-        let mut sizes = Vec::with_capacity(shown.len());
-        for id in shown {
-            let m = self.metrics_of(wall, id)?;
-            sizes.push(Size::new(m.w, m.h));
-            metrics.push(m);
-        }
-        let origin = group.origin.or_else(|| self.origin_of(wall, shown))?;
-        let laid = layout::tile_layout(
-            &sizes,
-            TileOptions {
-                origin,
-                columns: group.columns,
-                gap: group.gap,
-                bar_room: BAR_ROOM,
-            },
-        )
-        .ok()?;
-        Some((laid.places, metrics))
-    }
-
     fn commit<W: WallHost>(
         &mut self,
         wall: &mut W,
@@ -1735,7 +1695,7 @@ impl Groups {
         else {
             return PaneMap::new();
         };
-        split::panes(&split.tree, rect, wall.group_config().split_gap)
+        split::panes(&split.tree, rect, Self::pane_gap(wall, group))
     }
 
     fn cell_stride_of<W: WallHost>(&self, wall: &W, group: &Group) -> Point {
@@ -1783,11 +1743,21 @@ impl Groups {
         )
     }
 
+    /// The gap between a group's panes: a tile's own `gap`, a split's the
+    /// wall's `splitGap`.
+    fn pane_gap<W: WallHost>(wall: &W, group: &Group) -> f64 {
+        if group.layout == GroupLayout::Tile {
+            group.gap
+        } else {
+            wall.group_config().split_gap
+        }
+    }
+
     fn fitted_split<W: WallHost>(&mut self, wall: &W, gid: &str, group: Group) -> Group {
         let Some(split) = group.split.as_ref().cloned() else {
             return group;
         };
-        let split_gap = wall.group_config().split_gap;
+        let split_gap = Self::pane_gap(wall, &group);
         let current_shape = SplitShape {
             tree: split.tree.clone(),
             w: split.w,
@@ -1898,7 +1868,7 @@ impl Groups {
         let min = split::min_size(
             &split.tree,
             |id| self.min_pane_size(wall, group, id),
-            wall.group_config().split_gap,
+            Self::pane_gap(wall, group),
         );
         if min.w > split.w + EDGE_EPS || min.h > split.h + EDGE_EPS {
             return Err(GroupError::new(format!(
@@ -2029,6 +1999,48 @@ impl Groups {
         })
     }
 
+    /// Tile group `group` as an even grid over its shown members: its rect
+    /// (its members' union, the first time), rows of `columns` cells filling
+    /// it, the last row's cells spread across its width. Tile is a split whose
+    /// tree is this grid, made again on every layout.
+    fn tile_grid<W: WallHost>(&self, wall: &W, group: Group, shown: &[String]) -> Result<Group, GroupError> {
+        let columns = group.columns.min(shown.len()).max(1);
+        let tree = split::from_members(shown, columns).map_err(|err| GroupError::new(err.to_string()))?;
+        if let Some(split) = group.split.as_ref() {
+            return Ok(Group { split: Some(GroupSplit { tree, ..split.clone() }), ..group });
+        }
+        // The first time: the rect the members packed at their own sizes
+        // took, open agent views and title bars included.
+        let rect = self
+            .packed_extent(wall, &group, shown)
+            .ok_or_else(|| GroupError::new("a tile needs its terminals on the wall"))?;
+        Ok(Group {
+            origin: Some(Point::new(rect.min_x, rect.max_y)),
+            split: Some(GroupSplit {
+                w: rect.width(),
+                h: rect.height(),
+                bars: wall.group_config().split_bars,
+                tree,
+            }),
+            ..group
+        })
+    }
+
+    /// The rect `shown` take packed row-major at their own sizes (each row as
+    /// tall as its tallest, each column as wide as its widest), with the
+    /// title-bar room the tile's cells keep, so grouping resizes no one.
+    fn packed_extent<W: WallHost>(&self, wall: &W, group: &Group, shown: &[String]) -> Option<Rect> {
+        let sizes: Vec<Size> = shown
+            .iter()
+            .map(|id| self.metrics_of(wall, id).map(|m| Size::new(m.w, m.h)))
+            .collect::<Option<_>>()?;
+        let config = wall.group_config();
+        let bar_room = if config.split_bars { config.split_bar_rows * self.cell_stride_of(wall, group).y } else { 0.0 };
+        let origin = group.origin.or_else(|| self.origin_of(wall, shown))?;
+        let options = TileOptions { origin, columns: group.columns.max(1), gap: group.gap, bar_room };
+        layout::tile_layout(&sizes, options).ok()?.extent
+    }
+
     fn layout_split<W: WallHost>(&self, wall: &mut W, group: &Group) {
         if let Some(fs_id) = wall.fullscreen_terminal_id() {
             if group.members.iter().any(|m| m == fs_id) {
@@ -2066,7 +2078,7 @@ impl Groups {
 
     fn sync_bars<W: WallHost>(&self, wall: &mut W) {
         for id in wall.terminal_ids() {
-            if !self.splits(&id) {
+            if !self.splits(&id) && !self.tiles(&id) {
                 wall.set_bar_room(&id, None);
             }
         }
@@ -2345,41 +2357,37 @@ mod tests {
     // ── All 8 test blocks from tools/wall-groups.test.mjs ────────────────────
 
     #[test]
-    fn new_group_tiles_members_in_ceil_sqrt_n_columns_and_remembers_spots() {
-        let (mut wall, mut groups) = FakeTileWall::new(&[
-            ("a", 100.0, 50.0, 300.0, -40.0),
-            ("b", 100.0, 50.0, 500.0, -90.0),
-            ("c", 100.0, 50.0, 310.0, -200.0),
-            ("d", 100.0, 50.0, 50.0, -60.0),
+    fn new_group_tiles_members_in_ceil_sqrt_n_columns_filling_its_rect() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 300.0, -40.0),
+            ("b", 80, 24, 500.0, -90.0),
+            ("c", 80, 24, 310.0, -200.0),
+            ("d", 80, 24, 50.0, -60.0),
         ]);
         let gid = groups
             .create(&mut wall, &["a", "b", "c", "d"], CreateGroupOptions::default())
             .unwrap();
         assert_eq!(gid, "g-1");
-
         let g = groups.get(&gid).unwrap().clone();
         assert_eq!(g.columns, 2);
-        assert_eq!(g.origin, Some(Point::new(50.0, -40.0 + BAR_ROOM)));
-
-        let places = layout::tile_layout(
-            &[Size::new(100.0, 50.0); 4],
-            TileOptions::new(g.origin.unwrap(), 2, 2.0),
-        )
-        .unwrap()
-        .places;
-        let actual: Vec<Point> = ["a", "b", "c", "d"].iter().map(|id| wall.at(id)).collect();
-        assert_eq!(actual, places);
-        assert_eq!(wall.remembered.get("d").copied(), Some(places[3]));
+        assert_eq!(g.split.as_ref().unwrap().tree, split::from_members(&["a", "b", "c", "d"], 2).unwrap());
+        assert_filled(&wall, &groups, &gid);
+        let pr = groups.pane_rects(&wall, &gid).unwrap();
+        assert_eq!(split::neighbor(&pr, "a", Direction::Right), Some("b".to_string()));
+        assert_eq!(split::neighbor(&pr, "a", Direction::Down), Some("c".to_string()));
+        let size = |id: &str| (wall.terminals[id].cols, wall.terminals[id].rows);
+        assert!(["b", "c", "d"].iter().all(|id| size(id) == size("a")), "even cells");
+        assert_eq!(wall.remembered.get("d").copied(), Some(wall.terminals["d"].position));
         assert_eq!(groups.name_of(&gid).unwrap(), "group 1");
         assert!(groups.tiles("a"));
     }
 
     #[test]
-    fn columns_hiding_and_showing_retile_and_restored_member_reclaims_tile() {
-        let (mut wall, mut groups) = FakeTileWall::new(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 100.0, 50.0, 0.0, 0.0),
-            ("c", 100.0, 50.0, 0.0, 0.0),
+    fn columns_hiding_and_showing_regrid_and_restored_member_reclaims_its_cell() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 0.0, 0.0),
+            ("b", 80, 24, 0.0, 0.0),
+            ("c", 80, 24, 0.0, 0.0),
         ]);
         let gid = groups
             .create(
@@ -2391,21 +2399,27 @@ mod tests {
                 },
             )
             .unwrap();
-        let before: Vec<Point> = ["a", "b", "c"].iter().map(|id| wall.at(id)).collect();
+        let at = |wall: &FakeSplitWall, id: &str| wall.terminals[id].position;
+        let before: Vec<Point> = ["a", "b", "c"].iter().map(|id| at(&wall, id)).collect();
         assert_eq!(before[1].y, before[0].y); // one row
 
         groups.set_columns(&mut wall, &gid, 1).unwrap();
-        assert_eq!(wall.at("b").x, wall.at("a").x); // one column
+        assert_eq!(at(&wall, "b").x, at(&wall, "a").x); // one column
+        assert_filled(&wall, &groups, &gid);
 
         groups.set_columns(&mut wall, &gid, 3).unwrap();
-        wall.set_hidden("b", true);
+        let third = wall.terminals["c"].cols;
+        wall.hidden.insert("b".into());
         groups.relayout_of(&mut wall, "b").unwrap();
-        assert_eq!(wall.at("c"), before[1]); // c closes the gap
+        assert_eq!(at(&wall, "c").y, before[0].y);
+        assert!(wall.terminals["c"].cols > third, "a and c share the row b left");
+        assert_filled(&wall, &groups, &gid);
 
-        wall.set_hidden("b", false);
+        wall.hidden.remove("b");
         groups.relayout_of(&mut wall, "b").unwrap();
-        let restored: Vec<Point> = ["a", "b", "c"].iter().map(|id| wall.at(id)).collect();
+        let restored: Vec<Point> = ["a", "b", "c"].iter().map(|id| at(&wall, id)).collect();
         assert_eq!(restored, before);
+        assert_eq!(wall.terminals["c"].cols, third);
     }
 
     #[test]
@@ -2433,11 +2447,11 @@ mod tests {
     }
 
     #[test]
-    fn tiled_member_dropped_elsewhere_takes_nearest_tile_and_others_shift() {
-        let (mut wall, mut groups) = FakeTileWall::new(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 100.0, 50.0, 0.0, 0.0),
-            ("c", 100.0, 50.0, 0.0, 0.0),
+    fn tiled_member_dropped_elsewhere_takes_nearest_cell_and_others_shift() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 0.0, 0.0),
+            ("b", 80, 24, 0.0, 0.0),
+            ("c", 80, 24, 0.0, 0.0),
         ]);
         let gid = groups
             .create(
@@ -2449,26 +2463,16 @@ mod tests {
                 },
             )
             .unwrap();
-        let places: Vec<Point> = ["a", "b", "c"].iter().map(|id| wall.at(id)).collect();
+        let places: Vec<Point> = ["a", "b", "c"].iter().map(|id| wall.terminals[*id].position).collect();
+        let third_cell = *groups.pane_rects(&wall, &gid).unwrap().get("c").unwrap();
 
-        // Dragged over the third tile.
+        // Dragged over the third cell.
         wall.place_body("a", Point::new(places[2].x + 10.0, places[2].y - 5.0));
-        assert_eq!(
-            groups.tile_drop(&wall, "a"),
-            Some(TileDrop {
-                to: 2,
-                rect: Rect {
-                    min_x: places[2].x,
-                    max_x: places[2].x + 100.0,
-                    min_y: places[2].y - 50.0,
-                    max_y: places[2].y,
-                }
-            })
-        );
+        assert_eq!(groups.tile_drop(&wall, "a"), Some(TileDrop { to: 2, rect: third_cell }));
 
         groups.drop_member(&mut wall, "a").unwrap();
         assert_eq!(groups.get(&gid).unwrap().members, vec!["b", "c", "a"]);
-        let after: Vec<Point> = ["b", "c", "a"].iter().map(|id| wall.at(id)).collect();
+        let after: Vec<Point> = ["b", "c", "a"].iter().map(|id| wall.terminals[*id].position).collect();
         assert_eq!(after, places);
     }
 
@@ -2589,10 +2593,10 @@ mod tests {
     }
 
     #[test]
-    fn freeform_leaves_members_in_place_and_switching_to_tile_starts_at_top_left() {
-        let (mut wall, mut groups) = FakeTileWall::new(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 80.0, 40.0, 400.0, -300.0),
+    fn freeform_leaves_members_in_place_and_switching_to_tile_fills_from_their_top_left() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 0.0, 0.0),
+            ("b", 60, 20, 400.0, -300.0),
         ]);
         let gid = groups
             .create(
@@ -2604,7 +2608,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(wall.at("b"), Point::new(400.0, -300.0));
+        assert_eq!(wall.terminals["b"].position, Point::new(400.0, -300.0));
         assert!(!groups.tiles("b"));
 
         groups
@@ -2618,13 +2622,18 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(wall.at("a"), Point::new(0.0, 0.0));
-        assert_eq!(wall.at("b"), Point::new(102.0, 0.0));
+        let (a, b) = (wall.terminal_rect("a"), wall.terminal_rect("b"));
+        assert_eq!(a.min_x, 0.0, "the tile starts at the members' left");
+        assert_eq!(a.max_y, b.max_y, "one row");
+        assert!(b.min_x > a.max_x);
+        assert_eq!(wall.terminals["a"].rows, wall.terminals["b"].rows, "b fills a cell as tall as a's");
+        assert_filled(&wall, &groups, &gid);
 
         groups
             .set_layout(&mut wall, &gid, GroupLayout::Freeform, SetLayoutOptions::default())
             .unwrap();
-        assert_eq!(wall.at("b"), Point::new(102.0, 0.0));
+        assert_eq!(groups.get(&gid).unwrap().split, None);
+        assert_eq!(wall.terminal_rect("b"), b, "freeform leaves them where they are");
     }
 
     #[test]
@@ -2880,7 +2889,7 @@ mod tests {
     }
 
     #[test]
-    fn tiled_group_converts_to_even_split_and_back_restoring_title_bars() {
+    fn tiled_group_converts_to_even_split_and_back_keeping_its_rect() {
         let (mut wall, mut groups) = FakeSplitWall::new(&[
             ("a", 80, 24, 0.0, 0.0),
             ("b", 80, 24, 90.0, 0.0),
@@ -2912,13 +2921,14 @@ mod tests {
         assert_eq!(split::neighbor(&pr, "a", Direction::Right), Some("b".to_string()));
         assert_eq!(split::neighbor(&pr, "a", Direction::Down), Some("c".to_string()));
 
-        let size = (wall.terminals["a"].cols, wall.terminals["a"].rows);
+        let rect = groups.split_rect(&wall, &gid).unwrap();
         groups
             .set_layout(&mut wall, &gid, GroupLayout::Tile, SetLayoutOptions::default())
             .unwrap();
-        assert_eq!(groups.get(&gid).unwrap().split, None);
-        assert_eq!((wall.terminals["a"].cols, wall.terminals["a"].rows), size);
-        assert!(!wall.bars.contains_key("a"));
+        assert!(groups.tiles("a"));
+        assert_eq!(groups.split_rect(&wall, &gid).unwrap(), rect, "a tile keeps the split's rect");
+        assert_filled(&wall, &groups, &gid);
+        assert!(wall.bars.contains_key("a"), "a tile's members keep their title bars");
     }
 
     #[test]
