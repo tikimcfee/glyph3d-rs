@@ -219,3 +219,42 @@ fn an_undo_mid_burst_leaves_the_agents_group_open() {
     ok(&mut wall, "wall.undo");
     assert_eq!(at(&wall, "t1"), start);
 }
+
+#[test]
+fn undo_passes_over_a_closed_terminals_step_after_another_terminal_appeared() {
+    // The reviewer's case: move t1, move t2, t2 closes, t3 appears.
+    let mut wall = wall_with(&["t1", "t2"]);
+    let t1_start = at(&wall, "t1");
+    ok(&mut wall, "terminal.move t1 40 0");
+    ok(&mut wall, "terminal.move t2 50 0");
+    wall.terminal_ended("t2");
+    wall.terminal_appeared(TerminalAppeared::adopted("t3", 80, 24));
+    let reply = wall.run("wall.undo");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert!(reply.text.contains("terminal.move t1"), "{}", reply.text);
+    assert_eq!(at(&wall, "t1"), t1_start);
+}
+
+#[test]
+fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "wall.rename t1 build");
+    ok(&mut wall, "wall.split right t1");
+    // termd answers the split's spawn: the new pane joins t1's split.
+    let spawned = wall
+        .drain_effects()
+        .into_iter()
+        .any(|e| matches!(e, WallEffect::SpawnTerminal { .. }));
+    assert!(spawned);
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+    let gid = wall.groups().group_of("t2").expect("t2 joined the split");
+    let t2_at = at(&wall, "t2");
+    asked(&mut wall);
+
+    ok(&mut wall, "wall.undo"); // the rename
+    assert_eq!(wall.store().name("t1"), None);
+    let g = wall.groups().group(&gid).expect("the split is still there");
+    assert!(g.members.contains(&"t1".to_string()) && g.members.contains(&"t2".to_string()), "{g:?}");
+    assert_eq!(at(&wall, "t2"), t2_at, "the new pane stays where it is");
+    assert!(asked(&mut wall).is_empty(), "nothing in the split is resized back");
+}

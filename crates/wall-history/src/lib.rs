@@ -66,6 +66,9 @@ struct Step {
     burst: Option<(usize, Vec<String>)>,
     /// About how much memory `after` holds (`before` is the step below's).
     bytes: usize,
+    /// The burst open when the step was made, if any: the steps `end` folds
+    /// are the newest ones carrying its id, whatever was undone and redone.
+    burst_id: Option<u64>,
 }
 
 /// About how much memory a snapshot holds.
@@ -116,8 +119,9 @@ pub struct LoroHistory {
     /// The layout as last recorded, `sys:` changes included: the next step's
     /// before. Steps next to each other share it.
     last: Arc<LayoutProjection>,
-    /// The open burst: its maker, and where in `undo` it began.
-    open: Option<(String, usize)>,
+    /// The open burst: its maker and id.
+    open: Option<(String, u64)>,
+    next_burst: u64,
 }
 
 impl Default for LoroHistory {
@@ -145,6 +149,7 @@ impl LoroHistory {
             redo: Vec::new(),
             last: Arc::new(LayoutProjection::default()),
             open: None,
+            next_burst: 0,
         }
     }
 
@@ -294,8 +299,9 @@ impl LoroHistory {
     /// the layout now, the other makers' steps made during it included.
     /// `ended_by` names the maker whose begin cut it short, for the log.
     fn fold(&mut self, ended_by: Option<&str>) {
-        let Some((owner, mark)) = self.open.take() else { return };
-        let mark = mark.min(self.undo.len());
+        let Some((owner, id)) = self.open.take() else { return };
+        let mark = self.undo.len()
+            - self.undo.iter().rev().take_while(|s| s.burst_id == Some(id)).count();
         if let Some(by) = ended_by {
             self.note(&format!("{owner}'s burst ended by {by}'s begin"));
         }
@@ -322,6 +328,7 @@ impl LoroHistory {
             after,
             burst: Some((own, others)),
             bytes,
+            burst_id: None,
         };
         self.undo.push(folded);
     }
@@ -416,24 +423,19 @@ impl LayoutHistory for LoroHistory {
             after: after.clone(),
             burst: None,
             bytes: snapshot_bytes(&after),
+            burst_id: self.open.as_ref().map(|(_, id)| *id),
         });
         self.last = after;
         self.redo.clear();
         let mut total: usize = self.undo.iter().map(|s| s.bytes).sum();
         while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || total > MAX_BYTES) {
             total -= self.undo.remove(0).bytes;
-            if let Some((_, mark)) = self.open.as_mut() {
-                *mark = mark.saturating_sub(1);
-            }
         }
         true
     }
 
     fn undo(&mut self) -> Result<Option<Undone>, String> {
         let Some(step) = self.undo.pop() else { return Ok(None) };
-        if let Some((_, mark)) = self.open.as_mut() {
-            *mark = (*mark).min(self.undo.len());
-        }
         let said = step.said();
         self.go_to(step.before.clone(), "undo", &said);
         let layout = (*step.before).clone();
@@ -453,7 +455,8 @@ impl LayoutHistory for LoroHistory {
     fn begin(&mut self, by: &Actor) -> Result<(), String> {
         let label = by.label();
         self.fold(Some(&label));
-        self.open = Some((label, self.undo.len()));
+        self.open = Some((label, self.next_burst));
+        self.next_burst += 1;
         Ok(())
     }
 

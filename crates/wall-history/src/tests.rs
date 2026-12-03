@@ -233,3 +233,21 @@ fn the_steps_kept_are_capped_by_their_snapshots_memory() {
     assert!(kept < 500 && kept > 50, "kept {kept}");
     assert_eq!(undo(&mut h).unwrap().terminals["t0"].x, 499.0, "the newest steps are the ones kept");
 }
+
+#[test]
+fn a_step_redone_inside_a_burst_is_not_folded_into_it() {
+    // The reviewer's case: P0 moves t2; begin; undo; redo; the agent moves t1; end.
+    let two = |t1: f64, t2: f64| layout(&[("t1", term(t1, 80)), ("t2", term(t2, 80))]);
+    let mut h = LoroHistory::new();
+    h.record(&two(0.0, 0.0), "start", &Actor::System("start".into()));
+    h.record(&two(0.0, 7.0), "P0", &ivan());
+    h.begin(&bot()).unwrap();
+    undo(&mut h);
+    redo(&mut h);
+    h.record(&two(9.0, 7.0), "A1", &bot());
+    h.end();
+    assert_eq!(h.depth(), (2, 0));
+    let undone = h.undo().unwrap().unwrap();
+    assert_eq!(undone.layout, two(0.0, 7.0), "t2 keeps P0's move");
+    assert_eq!(undone.said, "agent:wall-agent's burst (1 change(s))");
+}

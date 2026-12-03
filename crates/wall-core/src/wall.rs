@@ -5402,10 +5402,25 @@ impl WallCore {
     /// the wall no longer has is skipped and a group keeps only members it has;
     /// a terminal `to` does not know stays as it is.
     fn apply_layout(&mut self, to: &LayoutProjection) {
-        let mut groups: HashMap<String, Group> = HashMap::new();
+        // A group holding a terminal `to` does not know (one that appeared
+        // since: a split's new pane) stays exactly as it is now, members,
+        // tree and places: `to` cannot say where that terminal belongs.
+        let kept: HashMap<String, Group> = self
+            .groups
+            .as_map()
+            .iter()
+            .filter(|(_, g)| g.members.iter().any(|m| !to.terminals.contains_key(m)))
+            .map(|(gid, g)| (gid.clone(), g.clone()))
+            .collect();
+        let held: HashSet<String> = kept.values().flat_map(|g| g.members.iter().cloned()).collect();
+        let mut groups: HashMap<String, Group> = kept.clone();
         for (gid, g) in &to.groups {
+            if kept.contains_key(gid) {
+                continue;
+            }
             let mut g = g.clone();
-            g.members.retain(|id| self.model.terminal(id).is_some());
+            g.members
+                .retain(|id| self.model.terminal(id).is_some() && !held.contains(id));
             if !g.members.is_empty() {
                 groups.insert(gid.clone(), g);
             }
@@ -5427,11 +5442,14 @@ impl WallCore {
             let (cols, rows) = self.durable_size(id);
             let in_fullscreen =
                 self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
-            if pos.x != t.x || pos.y != t.y {
+            // A kept group's member keeps its place and size; its name and
+            // visibility still go back.
+            let held = held.contains(id);
+            if !held && (pos.x != t.x || pos.y != t.y) {
                 self.model.place_body(id, Point::new(t.x, t.y));
                 self.model.remember_position(id);
             }
-            if !in_fullscreen && (cols != t.cols || rows != t.rows) {
+            if !held && !in_fullscreen && (cols != t.cols || rows != t.rows) {
                 self.model.push_effect(WallEffect::ResizeTerminal {
                     id: id.clone(),
                     cols: t.cols,
@@ -5473,12 +5491,73 @@ impl WallCore {
             let Some(to) = to else {
                 return Err(format!("nothing to {label}"));
             };
-            if self.live_part(&to.layout) != now {
+            if self.step_part(&to.layout, &now) != Self::known_part(&now, &to.layout) {
                 self.apply_layout(&to.layout);
                 return Ok(to.said);
             }
         }
         Err(format!("nothing to {label}"))
+    }
+
+    /// `now` less what `step` does not know: terminals that appeared since,
+    /// and the groups holding them (those [`Self::apply_layout`] keeps).
+    fn known_part(now: &LayoutProjection, step: &LayoutProjection) -> LayoutProjection {
+        let (terminals, groups) = Self::known_split(now, step);
+        LayoutProjection { terminals, groups }
+    }
+
+    /// The step's view of what it can change: its terminals still here, its
+    /// groups less those (and the members of those) [`Self::apply_layout`]
+    /// keeps as they are.
+    fn step_part(&self, step: &LayoutProjection, now: &LayoutProjection) -> LayoutProjection {
+        let mut part = self.live_part(step);
+        let held: HashSet<&String> = now
+            .groups
+            .values()
+            .filter(|g| g.members.iter().any(|m| !step.terminals.contains_key(m)))
+            .flat_map(|g| g.members.iter())
+            .collect();
+        let kept_gids: HashSet<&String> = now
+            .groups
+            .iter()
+            .filter(|(_, g)| g.members.iter().any(|m| !step.terminals.contains_key(m)))
+            .map(|(gid, _)| gid)
+            .collect();
+        part.groups.retain(|gid, g| {
+            g.members.retain(|m| !held.contains(m));
+            !kept_gids.contains(gid) && !g.members.is_empty()
+        });
+        for (id, t) in part.terminals.iter_mut() {
+            if held.contains(id) {
+                *t = names_only(t);
+            }
+        }
+        part
+    }
+
+    fn known_split(
+        now: &LayoutProjection,
+        step: &LayoutProjection,
+    ) -> (BTreeMap<String, TermLayout>, BTreeMap<String, Group>) {
+        let held: HashSet<&String> = now
+            .groups
+            .values()
+            .filter(|g| g.members.iter().any(|m| !step.terminals.contains_key(m)))
+            .flat_map(|g| g.members.iter())
+            .collect();
+        let terminals = now
+            .terminals
+            .iter()
+            .filter(|(id, _)| step.terminals.contains_key(*id))
+            .map(|(id, t)| (id.clone(), if held.contains(id) { names_only(t) } else { t.clone() }))
+            .collect();
+        let groups = now
+            .groups
+            .iter()
+            .filter(|(_, g)| g.members.iter().all(|m| step.terminals.contains_key(m)))
+            .map(|(gid, g)| (gid.clone(), g.clone()))
+            .collect();
+        (terminals, groups)
     }
 
     /// `layout` less what the wall no longer has: closed terminals, and
@@ -5502,6 +5581,11 @@ impl WallCore {
             .collect();
         LayoutProjection { terminals, groups }
     }
+}
+
+/// `t` with only what undo changes on a kept group's member: name, hidden.
+fn names_only(t: &TermLayout) -> TermLayout {
+    TermLayout { x: 0.0, y: 0.0, cols: 0, rows: 0, name: t.name.clone(), hidden: t.hidden }
 }
 
 /// Who a layout change is from, for [`WallCore::record_layout`].
