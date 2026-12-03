@@ -3313,8 +3313,16 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
     h.pump();
     h.settle();
 
+    h.resizes.clear();
     h.run_ok("wall.fullscreen off");
     h.settle();
+    // Leaving asks termd for the refilled cell straight away: the saved
+    // canvas grid of a tile's member is not rescaled and put back first.
+    assert!(
+        h.resizes.iter().all(|(id, cols, rows)| id != &t1 || (*cols, *rows) == (100, 31)),
+        "t1 went through another size on the way: {:?}",
+        h.resizes
+    );
     // A tile keeps its world rect across the font change and its members fill
     // it again: the same width in the old font's cells, and the row the
     // halved title-bar room gives back (2.5 rows of the old font, 1.25 now).

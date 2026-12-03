@@ -804,7 +804,7 @@ fn terminal_items(
         Some(chord_label(platform, &["D"], true)),
     ));
 
-    let size_owned_elsewhere = group.is_some_and(|g| g.layout == GroupLayout::Split)
+    let size_owned_elsewhere = group.is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
         || is_solo_fs
         || (is_group_fs && group.is_some_and(|g| g.layout != GroupLayout::Freeform));
     if size_owned_elsewhere {
@@ -2487,5 +2487,17 @@ mod tests {
         let bar_pairs: Vec<(&str, bool)> =
             bar_opts.iter().map(|o| (o.id.as_str(), o.on)).collect();
         assert_eq!(bar_pairs, vec![("on", true), ("off", false)]);
+    }
+
+    #[test]
+    fn a_tile_members_size_is_its_groups_so_its_menu_offers_no_size_row() {
+        let state = snap_fixture();
+        let cfg = MenuConfig::default();
+        let menu = |id: &str| {
+            let target = MenuTarget::Terminal { id: id.to_owned(), part: TerminalPart::Body };
+            by_id(&menu_items(&target, &state, &cfg, Platform::Mac)).contains_key("size")
+        };
+        assert!(!menu("t3"), "t3 fills its tile's cell");
+        assert!(menu("t1"), "a loose terminal keeps its size row");
     }
 }

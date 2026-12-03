@@ -307,3 +307,17 @@ fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
     assert_eq!(wall.store().group_of("t1"), Some(g2.as_str()));
     assert_eq!(wall.store().group(&g2).unwrap().split, moved[&g2].split);
 }
+
+#[test]
+fn undo_past_a_tile_members_close_keeps_the_tile() {
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    ok(&mut wall, "wall.group t1 t2 t3");
+    let gid = wall.store().group_of("t1").unwrap().to_owned();
+    ok(&mut wall, &format!("wall.group.columns {gid} 1"));
+    wall.terminal_ended("t3");
+    ok(&mut wall, "wall.undo");
+    let g = wall.store().group(&gid).expect("the tile is still there");
+    assert_eq!(g.members, ["t1", "t2"]);
+    assert_eq!(g.columns, 2, "the columns change was undone");
+    assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), ["t1", "t2"]);
+}

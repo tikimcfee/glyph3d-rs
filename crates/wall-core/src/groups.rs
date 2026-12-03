@@ -672,9 +672,14 @@ impl Groups {
                 self.delete_group_from_store(&gid);
                 continue;
             }
+            let tile_tree = (group.layout == GroupLayout::Tile)
+                .then(|| split::from_members(&members, group.columns.min(members.len()).max(1)).ok())
+                .flatten();
             let next_split = group.split.map(|split| {
-                let next_tree = out.iter().fold(split.tree, |tree, id| {
-                    split::remove(&tree, id).unwrap_or(tree)
+                // A tile's tree is its grid, made from who is left (taking
+                // leaves out one by one left the last one in).
+                let next_tree = tile_tree.unwrap_or_else(|| {
+                    out.iter().fold(split.tree, |tree, id| split::remove(&tree, id).unwrap_or(tree))
                 });
                 GroupSplit {
                     tree: next_tree,
@@ -727,13 +732,18 @@ impl Groups {
             ..current.clone()
         };
         if layout == GroupLayout::Split && current.layout != GroupLayout::Split {
-            next = self.as_split(
-                wall,
-                Group {
-                    layout: GroupLayout::Tile,
-                    ..next
-                },
-            )?;
+            next = match next.split.clone() {
+                // A tile's rect carries over whole (rebuilding it from the
+                // bodies dropped agent-view insets and cell slack, so each
+                // tile -> split -> tile round shrank it).
+                Some(rect) => {
+                    let columns = next.columns.min(next.members.len()).max(1);
+                    let tree = split::from_members(&next.members, columns)
+                        .map_err(|err| GroupError::new(err.to_string()))?;
+                    Group { split: Some(GroupSplit { tree, ..rect }), ..next }
+                }
+                None => self.as_split(wall, Group { layout: GroupLayout::Tile, ..next })?,
+            };
         }
         Self::check_group(&next)?;
         if layout == GroupLayout::Tile && next.split.is_none() {
@@ -1156,8 +1166,8 @@ impl Groups {
         on: bool,
     ) -> Result<(), GroupError> {
         let group = self.get(gid)?.clone();
-        if group.layout != GroupLayout::Split {
-            return Err(GroupError::new(format!("group '{gid}' is not a split")));
+        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) {
+            return Err(GroupError::new(format!("group '{gid}' is not a split or a tile")));
         }
         let split = group
             .split
@@ -1538,10 +1548,20 @@ impl Groups {
             return;
         };
         group.members.retain(|id| !drop_ids.contains(id));
+        let tile = group.layout == GroupLayout::Tile;
+        let columns = group.columns.min(group.members.len()).max(1);
         if let Some(split) = group.split.as_mut() {
-            for id in drop_ids {
-                if let Some(next_tree) = split::remove(&split.tree, id) {
-                    split.tree = next_tree;
+            if tile {
+                // A tile's tree is its grid, made again from who is left
+                // (removing leaves one by one could leave the last one in).
+                if let Ok(tree) = split::from_members(&group.members, columns) {
+                    split.tree = tree;
+                }
+            } else {
+                for id in drop_ids {
+                    if let Some(next_tree) = split::remove(&split.tree, id) {
+                        split.tree = next_tree;
+                    }
                 }
             }
         }
@@ -2007,6 +2027,11 @@ impl Groups {
         let columns = group.columns.min(shown.len()).max(1);
         let tree = split::from_members(shown, columns).map_err(|err| GroupError::new(err.to_string()))?;
         if let Some(split) = group.split.as_ref() {
+            // The same cells as before keep the ratios a fit gave them (room
+            // for an agent view); new members or columns start even.
+            if split::same_shape(&split.tree, &tree) {
+                return Ok(group);
+            }
             return Ok(Group { split: Some(GroupSplit { tree, ..split.clone() }), ..group });
         }
         // The first time: the rect the members packed at their own sizes
@@ -2036,7 +2061,11 @@ impl Groups {
             .collect::<Option<_>>()?;
         let config = wall.group_config();
         let bar_room = if config.split_bars { config.split_bar_rows * self.cell_stride_of(wall, group).y } else { 0.0 };
-        let origin = group.origin.or_else(|| self.origin_of(wall, shown))?;
+        // Where the members are now, with the cells' bar room above them in
+        // place of the packing's BAR_ROOM, so no one moves (an old store's
+        // tile origin, made with BAR_ROOM, is not used).
+        let boxes = self.origin_of(wall, shown)?;
+        let origin = Point::new(boxes.x, boxes.y - BAR_ROOM + bar_room);
         let options = TileOptions { origin, columns: group.columns.max(1), gap: group.gap, bar_room };
         layout::tile_layout(&sizes, options).ok()?.extent
     }
@@ -3164,5 +3193,55 @@ mod tests {
         }
         assert_eq!(wall.terminals["a"].cols, wall.terminals["b"].cols);
         assert_filled(&wall, &groups, &gid);
+    }
+
+    #[test]
+    fn a_tile_split_round_trip_keeps_its_rect_with_an_agent_view_inset() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        wall.insets.insert("b".into(), PaneInset { right: 12.0, ..PaneInset::default() });
+        let gid = groups
+            .create(
+                &mut wall,
+                &["a", "b"],
+                CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() },
+            )
+            .unwrap();
+        let rect = groups.split_rect(&wall, &gid).unwrap();
+        for round in 0..4 {
+            for layout in [GroupLayout::Split, GroupLayout::Tile] {
+                groups.set_layout(&mut wall, &gid, layout, SetLayoutOptions::default()).unwrap();
+                assert_eq!(groups.split_rect(&wall, &gid).unwrap(), rect, "round {round}, {layout:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_tile_member_while_the_rest_are_hidden_leaves_no_stale_cell() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        let gid = groups
+            .create(&mut wall, &["a", "b"], CreateGroupOptions { layout: Some(GroupLayout::Tile), ..CreateGroupOptions::default() })
+            .unwrap();
+        wall.hidden.insert("b".into());
+        groups.relayout(&mut wall, &gid).unwrap();
+        groups.remove(&mut wall, &["a"]).unwrap();
+        let g = groups.get(&gid).unwrap();
+        assert_eq!(g.members, ["b"]);
+        assert_eq!(split::leaves(&g.split.as_ref().unwrap().tree), ["b"]);
+    }
+
+    #[test]
+    fn tiling_equal_terminals_side_by_side_moves_and_resizes_no_one_and_its_bars_toggle() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        let gid = groups
+            .create(
+                &mut wall,
+                &["a", "b"],
+                CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() },
+            )
+            .unwrap();
+        assert_eq!(wall.terminals["a"].position, Point::new(0.0, 0.0));
+        assert_eq!((wall.terminals["a"].cols, wall.terminals["a"].rows), (80, 24));
+        groups.set_bars(&mut wall, &gid, false).unwrap();
+        assert!(wall.terminals["a"].rows > 24, "the bar's room goes to the cell");
     }
 }

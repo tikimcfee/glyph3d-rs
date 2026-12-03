@@ -804,8 +804,12 @@ where
     let size_b = min_size_inner(b, min_pane, gap);
     let lo = (if is_row { size_a.w } else { size_a.h }) / room;
     let hi = 1.0 - (if is_row { size_b.w } else { size_b.h }) / room;
-    let next_ratio = if lo > hi {
+    // At exactly the minimum, `lo` can pass `hi` by float error alone: that
+    // is a fit, at `lo`, not a refusal.
+    let next_ratio = if lo > hi + 1e-9 {
         *ratio
+    } else if lo > hi {
+        lo
     } else {
         hi.min(lo.max(*ratio))
     };
@@ -813,6 +817,18 @@ where
     let fitted_a = fit_ratios_inner(a, rect_a, gap, min_pane);
     let fitted_b = fit_ratios_inner(b, rect_b, gap, min_pane);
     SplitNode::branch(*dir, next_ratio, fitted_a, fitted_b)
+}
+
+/// Whether `a` and `b` are the same tree but for their ratios.
+pub fn same_shape(a: &SplitNode, b: &SplitNode) -> bool {
+    match (a, b) {
+        (SplitNode::Leaf { id: x }, SplitNode::Leaf { id: y }) => x == y,
+        (
+            SplitNode::Branch { dir: da, a: aa, b: ab, .. },
+            SplitNode::Branch { dir: db, a: ba, b: bb, .. },
+        ) => da == db && same_shape(aa, ba) && same_shape(ab, bb),
+        _ => false,
+    }
 }
 
 /// Find the pane adjacent to `id` in `dir`: the nearest pane beyond that edge

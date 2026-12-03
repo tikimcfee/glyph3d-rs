@@ -5491,6 +5491,18 @@ impl WallCore {
                 groups.insert(gid.clone(), g);
             }
         }
+        // A tile's tree is its grid: made again from the members it keeps.
+        for g in groups.values_mut() {
+            if g.layout != GroupLayout::Tile || g.members.is_empty() {
+                continue;
+            }
+            let columns = g.columns.min(g.members.len()).max(1);
+            if let (Some(sp), Ok(tree)) = (g.split.as_mut(), crate::split::from_members(&g.members, columns)) {
+                if !crate::split::leaves(&sp.tree).iter().all(|id| g.members.contains(id)) {
+                    sp.tree = tree;
+                }
+            }
+        }
         // A split's tree names its panes; one whose pane went is not put back.
         groups.retain(|_, g| {
             g.split.as_ref().is_none_or(|sp| {

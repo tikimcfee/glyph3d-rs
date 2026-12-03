@@ -841,7 +841,14 @@ impl WallFullscreen {
 
         host.set_saved_fullscreen(None);
         host.quench_wheel();
-        restore_state(host, &s, None);
+        // A split's or tile's members are sized by the relayout below: giving
+        // each its saved grid first would ask termd for a size it leaves at
+        // once (a flash, and after a font change the wrong one).
+        let relaid = gid.as_deref().filter(|g| {
+            host.group(g)
+                .is_some_and(|grp| grp.split.is_some() && matches!(grp.layout, GroupLayout::Split | GroupLayout::Tile))
+        });
+        restore_state_sized_by(host, &s, None, relaid);
         host.apply_canvas(&[]);
         if let Some(ref g) = gid {
             if host.group(g).is_some() {
@@ -920,7 +927,7 @@ impl WallFullscreen {
             .as_mut()
             .and_then(|s| s.saved.as_mut()?.remove(id));
         if let Some(sv) = removed {
-            give_back_one(host, id, sv);
+            give_back_one(host, id, sv, true);
         }
     }
 
@@ -1613,25 +1620,38 @@ fn center_rect_in_area(
 }
 
 fn restore_state(host: &mut impl FullscreenHost, state: &FullscreenState, except_id: Option<&str>) {
+    restore_state_sized_by(host, state, except_id, None);
+}
+
+/// [`restore_state`], leaving the size of group `sized_by`'s members to that
+/// group's relayout.
+fn restore_state_sized_by(
+    host: &mut impl FullscreenHost,
+    state: &FullscreenState,
+    except_id: Option<&str>,
+    sized_by: Option<&str>,
+) {
     if let Some(ref map) = state.saved {
         for (id, sv) in map {
             if except_id == Some(id.as_str()) {
                 continue;
             }
-            give_back_one(host, id, *sv);
+            let resize = sized_by.is_none_or(|g| host.group_of(id) != Some(g));
+            give_back_one(host, id, *sv, resize);
         }
     } else if let (Some(ref id), Some(sv)) = (&state.id, state.canvas) {
         if except_id != Some(id.as_str()) {
-            give_back_one(host, id, sv);
+            let resize = sized_by.is_none_or(|g| host.group_of(id) != Some(g));
+            give_back_one(host, id, sv, resize);
         }
     }
 }
 
-fn give_back_one(host: &mut impl FullscreenHost, id: &str, sv: SavedCanvasPane) {
+fn give_back_one(host: &mut impl FullscreenHost, id: &str, sv: SavedCanvasPane, resize: bool) {
     let Some(grid) = host.terminal(id) else {
         return;
     };
-    if grid.cols != sv.cols || grid.rows != sv.rows {
+    if resize && (grid.cols != sv.cols || grid.rows != sv.rows) {
         host.resize_terminal(id, sv.cols, sv.rows);
     }
     host.set_terminal_position(id, Point::new(sv.x, sv.y));

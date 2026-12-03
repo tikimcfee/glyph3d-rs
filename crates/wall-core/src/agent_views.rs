@@ -3709,6 +3709,69 @@ mod tests {
         assert_eq!(canvas.at("c"), start_c);
     }
 
+    /// A tile too small for an agent view grows for it, keeps the view off
+    /// the next cell, and gives the room back on close (the reviewer's case:
+    /// 22x6 cells, a 12-unit view, exactly at the minimum width).
+    #[test]
+    fn a_tile_too_small_for_an_agent_view_grows_for_it_and_gives_the_room_back() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 22, 6), ("b", 22, 6)], sx, sy);
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
+        let mut views = AgentViews::new();
+        let gid = canvas.create_group(
+            &views,
+            &["a", "b"],
+            CreateGroupOptions {
+                layout: Some(GroupLayout::Tile),
+                columns: Some(2),
+                gap: Some(4.0),
+                ..CreateGroupOptions::default()
+            },
+        );
+        let w0 = canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w;
+        let sizes0 = [canvas.terminals["a"].cols, canvas.terminals["b"].cols];
+
+        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        assert!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w > w0, "the tile grew");
+        let room = canvas.group_config.split_bar_rows * sy;
+        let body = canvas.terminals["a"].body_rect();
+        let view = agent_view_rect(body, room, AgentSide::Right, canvas.av_config.dims);
+        let pa = *canvas.pane_rects(&views, &gid).get("a").unwrap();
+        assert!(view.max_x <= pa.max_x + 1e-9, "a's view stays in a's cell: {view:?} in {pa:?}");
+        assert!(!overlaps(view, canvas.window_rect("b", 4.0)), "and off b");
+
+        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
+        assert_eq!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w, w0);
+        assert_eq!([canvas.terminals["a"].cols, canvas.terminals["b"].cols], sizes0);
+    }
+
+    /// A tile made around a terminal whose view is already open seeds its rect
+    /// with the view in it: nothing overlaps and the view is in its cell.
+    #[test]
+    fn a_tile_made_with_an_agent_view_open_holds_the_view_in_its_cell() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 80, 24), ("b", 80, 24)], sx, sy);
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
+        let mut views = AgentViews::new();
+        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        let gid = canvas.create_group(
+            &views,
+            &["a", "b"],
+            CreateGroupOptions {
+                layout: Some(GroupLayout::Tile),
+                columns: Some(2),
+                gap: Some(4.0),
+                ..CreateGroupOptions::default()
+            },
+        );
+        let room = canvas.group_config.split_bar_rows * sy;
+        let body = canvas.terminals["a"].body_rect();
+        let view = agent_view_rect(body, room, AgentSide::Right, canvas.av_config.dims);
+        let pa = *canvas.pane_rects(&views, &gid).get("a").unwrap();
+        assert!(view.max_x <= pa.max_x + 1e-9 && view.min_x >= pa.min_x - 1e-9, "{view:?} in {pa:?}");
+        assert!(!overlaps(canvas.footprint_rect(&views, "a", 4.0), canvas.footprint_rect(&views, "b", 4.0)));
+    }
+
     #[test]
     fn an_agent_view_in_a_tiled_group_takes_its_cells_share_and_gives_it_back_on_close() {
         let (sx, sy) = (0.6, 1.2);
