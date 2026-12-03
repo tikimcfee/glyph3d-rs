@@ -746,10 +746,9 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a paste in FIFO order behind any preceding keys/inputs/views. Small pastes run
-    /// inline on the IO worker (preserving order with following keys such as `Enter`); large
-    /// pastes spawn a chunked `term-paste` worker once prior queued commands have been sent so
-    /// a multi-megabyte paste into a slow reader never stalls subsequent keys.
+    /// Queues a paste in strict FIFO order with preceding and following keys/inputs/views
+    /// without blocking the window thread; `termd.paste` streams large payloads in chunks
+    /// on the IO worker thread so later keys never overtake the paste.
     pub fn send_paste(&self, text: String) {
         if self.is_ended() || text.is_empty() {
             return;
@@ -1463,18 +1462,8 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
             }
             AsyncCmd::Paste { handle, id, text } => {
-                const SMALL_PASTE_INLINE_BYTES: usize = 4096;
-                if text.len() <= SMALL_PASTE_INLINE_BYTES {
-                    if let Err(e) = termd.paste(handle, &text) {
-                        log::warn!("terminal {id}: paste was not sent: {e}");
-                    }
-                } else {
-                    let termd_bg = termd.clone();
-                    let _ = thread::Builder::new().name("term-paste".into()).spawn(move || {
-                        if let Err(e) = termd_bg.paste(handle, &text) {
-                            log::warn!("terminal {id}: paste was not sent: {e}");
-                        }
-                    });
+                if let Err(e) = termd.paste(handle, &text) {
+                    log::warn!("terminal {id}: paste was not sent: {e}");
                 }
             }
             AsyncCmd::View { handle, id, view, shared, wake } => match termd.view(handle, view) {

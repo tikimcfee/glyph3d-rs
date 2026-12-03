@@ -2297,3 +2297,92 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
     assert!(sessions.session(&id).is_some());
 }
 
+#[test]
+fn key_after_large_paste_stays_in_order() {
+    let scratch = ScratchDaemon::new("bigpaste");
+    let wake = Arc::new(WakeSignal::default());
+    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
+
+    let ready_flag = scratch.dir.join("ready");
+    let out_file = scratch.dir.join("captured");
+    let done_flag = scratch.dir.join("done");
+
+    // 16 KiB paste (> 4 KiB) immediately followed by a single key `!`.
+    // In raw mode every byte written to the PTY arrives verbatim with no canonical line limit.
+    let mut paste = String::with_capacity(16 * 1024 + 16);
+    paste.push_str("BEGIN:");
+    for _ in 0..16_384 {
+        paste.push('x');
+    }
+    paste.push_str(":ENDPASTE");
+    let total_bytes = paste.len() + 1; // paste + trailing '!' key
+
+    let script = format!(
+        "stty raw -echo; \
+         printf r > \"$1\"; \
+         head -c {total_bytes} > \"$2\"; \
+         printf d > \"$3\"; \
+         exec sleep 30"
+    );
+
+    let mut session = hub
+        .spawn(&SpawnOptions {
+            id: "bigpaste1".into(),
+            argv: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script,
+                "sh".into(),
+                ready_flag.to_string_lossy().into_owned(),
+                out_file.to_string_lossy().into_owned(),
+                done_flag.to_string_lossy().into_owned(),
+            ]),
+            cols: 80,
+            rows: 24,
+            env_base: Some(base_env()),
+            ..SpawnOptions::shell("bigpaste1", 80, 24)
+        })
+        .expect("spawn bigpaste1");
+
+    let mut seen = wake.current();
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            session.pump();
+            ready_flag.exists()
+        }),
+        "raw reader never reached ready state"
+    );
+
+    // Queue the >4 KiB paste and immediately queue a key right behind it.
+    session.send_paste(paste.clone());
+    session.send_key(Key {
+        code: "Digit1".into(),
+        key: "!".into(),
+        text: "!".into(),
+        action: Some(KeyAction::Press),
+        ..Key::default()
+    });
+
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            session.pump();
+            done_flag.exists()
+        }),
+        "reader did not receive all {total_bytes} bytes in time (got {:?})",
+        fs::read(&out_file).map(|b| b.len())
+    );
+
+    let captured = fs::read_to_string(&out_file).expect("read captured bytes");
+    assert_eq!(captured.len(), total_bytes, "expected exact byte count");
+    assert!(
+        captured.starts_with("BEGIN:") && captured.ends_with(":ENDPASTE!"),
+        "key overtook large paste: head={:?} tail={:?}",
+        &captured[..captured.len().min(32)],
+        &captured[captured.len().saturating_sub(32)..]
+    );
+    let expected = format!("{paste}!");
+    assert_eq!(captured, expected, "captured bytes did not match paste + trailing key");
+}
+
+
