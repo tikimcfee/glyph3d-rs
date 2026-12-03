@@ -683,6 +683,9 @@ fn value_display(v: &Value) -> String {
 /// Implementing this single trait on the real wall (or a headless test double)
 /// wires all 54 `wall.*` verbs with identical argument validation, error refusal
 /// text, and structured replies.
+/// What a history verb says on a wall that keeps none.
+const NO_HISTORY: &str = "this wall keeps no layout history";
+
 pub trait WallApi {
     // ── Terminals, visibility, focus & framing ───────────────────────────
     fn snapshot(&self) -> WallSnapshot;
@@ -693,6 +696,37 @@ pub trait WallApi {
 
     fn hide(&mut self, id: &str) -> Result<(), String>;
     fn show(&mut self, id: &str) -> Result<(), String>;
+
+    // ── Layout history (`wall.undo`, `wall.redo`, `wall.history`) ─────────
+    /// Undo this device's last layout step; what was undone.
+    fn history_undo(&mut self) -> Result<String, String> {
+        Err(NO_HISTORY.into())
+    }
+    /// Redo the last undone layout step.
+    fn history_redo(&mut self) -> Result<String, String> {
+        Err(NO_HISTORY.into())
+    }
+    /// The newest `n` steps, newest first, only `by`'s when given.
+    fn history_log(
+        &self,
+        _n: usize,
+        _by: Option<&str>,
+    ) -> Result<Vec<crate::history::HistoryEntry>, String> {
+        Err(NO_HISTORY.into())
+    }
+    /// Steps undo and redo can take.
+    fn history_depth(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    /// Open a group: every step until [`WallApi::history_end`] is one, made by `actor`.
+    fn history_begin(&mut self, _actor: crate::history::Actor) -> Result<(), String> {
+        Err(NO_HISTORY.into())
+    }
+    /// Close the group [`WallApi::history_begin`] opened; `actor`, when given,
+    /// must be the one that opened it.
+    fn history_end(&mut self, _actor: Option<crate::history::Actor>) -> Result<(), String> {
+        Err(NO_HISTORY.into())
+    }
     /// Focus terminal `id` without moving or easing the camera (`wall.focus`).
     /// Defaults to [`Self::focus_and_frame`] for minimal test doubles.
     fn focus(&mut self, id: &str) -> Result<(), String> {
@@ -1115,6 +1149,7 @@ fn reg<W, F>(
 
 /// Register all 54 `wall.*` verbs from `wall/wallCommands.js` on `router`.
 pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
+    register_history_commands(router);
     reg(
         router,
         "wall.list",
@@ -3010,6 +3045,94 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     );
 }
 
+/// The layout history's verbs (2026-12-02, `crate::history`).
+fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
+    reg(
+        router,
+        "wall.undo",
+        "",
+        "Undo this device's last layout change (a move, resize, name, hide or group change; an agent's burst is one)",
+        |_args, wall| {
+            let said = wall.history_undo()?;
+            let (u, r) = wall.history_depth();
+            Ok(CommandReply::ok(
+                format!("undone: {said} · undo {u} · redo {r}"),
+                Some(json!({ "undone": said, "undo": u, "redo": r })),
+            ))
+        },
+    );
+    reg(
+        router,
+        "wall.redo",
+        "",
+        "Redo the last undone layout change",
+        |_args, wall| {
+            let said = wall.history_redo()?;
+            let (u, r) = wall.history_depth();
+            Ok(CommandReply::ok(
+                format!("redone: {said} · undo {u} · redo {r}"),
+                Some(json!({ "redone": said, "undo": u, "redo": r })),
+            ))
+        },
+    );
+    reg(
+        router,
+        "wall.history",
+        "[n] [by]",
+        "The newest layout changes, newest first (default 20): who made each (person, agent:NAME, sys:WHAT) and what was run; `by` keeps those whose maker starts with it",
+        |args, wall| {
+            let n = match args.first() {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("n is a count, not '{raw}'"))?,
+                None => 20,
+            };
+            let by = args.get(1).map(String::as_str);
+            let entries = wall.history_log(n, by)?;
+            let (u, r) = wall.history_depth();
+            let mut text = format!("{} step(s) · undo {u} · redo {r}", entries.len());
+            for e in &entries {
+                text.push_str(&format!("\n{} {} {} {}", e.id, e.at, e.by, e.what));
+            }
+            Ok(CommandReply::ok(
+                text,
+                Some(json!({ "entries": entries, "undo": u, "redo": r })),
+            ))
+        },
+    );
+    reg(
+        router,
+        "wall.history.begin",
+        "<actor> | agent <name>",
+        "Open a history burst for `agent NAME` (or a person `actor`): from here to wall.history.end undoes as one step, changes others make meanwhile included; verbs from wallctl until then are its maker's. Ends any open burst",
+        |args, wall| {
+            let actor = match args {
+                [kind, name, ..] if kind == "agent" => crate::history::Actor::Agent(name.clone()),
+                [who, ..] => crate::history::Actor::Person(who.clone()),
+                [] => crate::history::Actor::Person(String::new()),
+            };
+            let label = actor.label();
+            wall.history_begin(actor)?;
+            Ok(CommandReply::ok(format!("history group open for {label}"), None))
+        },
+    );
+    reg(
+        router,
+        "wall.history.end",
+        "[<actor> | agent <name>]",
+        "End the open history burst, folding it into one step (refused when it names someone else's)",
+        |args, wall| {
+            let actor = match args {
+                [kind, name, ..] if kind == "agent" => Some(crate::history::Actor::Agent(name.clone())),
+                [who, ..] => Some(crate::history::Actor::Person(who.clone())),
+                [] => None,
+            };
+            wall.history_end(actor)?;
+            Ok(CommandReply::ok("history group closed", None))
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -3847,8 +3970,9 @@ mod tests {
         let r = wall_router();
         let cmds = r.list_commands();
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
-        // + the five wall.graph verbs + wall.focus.publish + call + help.
-        assert_eq!(cmds.len(), 66);
+        // + the five wall.graph verbs + wall.focus.publish + the five history
+        // verbs (wall.undo, wall.redo, wall.history, .begin, .end) + call + help.
+        assert_eq!(cmds.len(), 71);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()
@@ -4539,3 +4663,4 @@ mod tests {
         );
     }
 }
+

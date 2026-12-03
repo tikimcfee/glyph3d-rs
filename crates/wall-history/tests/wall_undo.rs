@@ -1,0 +1,282 @@
+//! The history on a whole wall: verbs, termd's answers, barriers and agent bursts.
+
+use wall_core::model::WallEffect;
+use wall_core::wall::{TerminalAppeared, Wall, WallOptions};
+use wall_history::LoroHistory;
+
+fn wall_with(ids: &[&str]) -> Wall {
+    let mut wall = Wall::in_memory(WallOptions::default());
+    for id in ids {
+        wall.terminal_appeared(TerminalAppeared::adopted(*id, 80, 24));
+    }
+    wall.set_history(Box::new(LoroHistory::new()));
+    wall
+}
+
+fn at(wall: &Wall, id: &str) -> (f64, f64) {
+    let p = wall.model().terminal(id).unwrap().position;
+    (p.x, p.y)
+}
+
+fn size(wall: &Wall, id: &str) -> (u32, u32) {
+    let t = wall.model().terminal(id).unwrap();
+    (t.cols, t.rows)
+}
+
+/// The resizes the wall asked of termd since last drained.
+fn asked(wall: &mut Wall) -> Vec<(String, u32, u32)> {
+    wall.drain_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, rows } => Some((id, cols, rows)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ok(wall: &mut Wall, line: &str) {
+    let reply = wall.run(line);
+    assert!(!reply.is_err(), "{line}: {}", reply.text);
+}
+
+#[test]
+fn a_move_a_name_and_a_hide_undo_and_redo_one_verb_at_a_time() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    let start = at(&wall, "t1");
+    ok(&mut wall, "terminal.move t1 40 -10");
+    ok(&mut wall, "wall.rename t1 build");
+    ok(&mut wall, "wall.hide t2");
+    ok(&mut wall, "wall.list"); // reads only: no step
+
+    ok(&mut wall, "wall.undo");
+    assert!(wall.model().is_shown("t2"));
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().name("t1"), None);
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start);
+    assert!(wall.run("wall.undo").is_err(), "nothing older than the wall as it was");
+
+    ok(&mut wall, "wall.redo");
+    assert_eq!(at(&wall, "t1"), (40.0, -10.0));
+    ok(&mut wall, "wall.redo");
+    assert_eq!(wall.store().name("t1"), Some("build"));
+}
+
+#[test]
+fn undoing_a_resize_asks_termd_for_the_old_size_whatever_termd_rounded_to() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    ok(&mut wall, "terminal.resize t1 100 30");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
+    // termd rounds the ask: the wall takes its answer, and that is no step.
+    wall.terminal_resized("t1", 99, 30);
+    assert_eq!(size(&wall, "t1"), (99, 30));
+
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
+    wall.terminal_resized("t1", 80, 24);
+    assert_eq!(size(&wall, "t1"), (80, 24));
+    let redo = wall.run("wall.redo");
+    assert!(!redo.is_err(), "settling termd answer leaves redo: {}", redo.text);
+    let again = asked(&mut wall);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].1 == 99 || again[0].1 == 100, "{again:?}");
+}
+
+#[test]
+fn a_closed_terminal_is_a_barrier_undo_steps_over() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "terminal.move t2 70 0");
+    wall.terminal_ended("t1");
+    assert!(wall.model().terminal("t1").is_none());
+    ok(&mut wall, "wall.undo");
+    assert_ne!(at(&wall, "t2"), (70.0, 0.0));
+    assert!(wall.model().terminal("t1").is_none(), "a closed terminal does not come back");
+}
+
+#[test]
+fn an_agents_burst_undoes_as_one_and_the_history_says_whose_it_was() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "terminal.move t1 5 0");
+    ok(&mut wall, "wall.history.begin agent wall-agent");
+    ok(&mut wall, "terminal.move t1 10 0");
+    ok(&mut wall, "terminal.move t2 20 0");
+    ok(&mut wall, "wall.rename t2 logs");
+    ok(&mut wall, "wall.history.end");
+
+    let log = wall.run("wall.history 10 agent");
+    assert!(!log.is_err(), "{}", log.text);
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert_eq!(whats, ["wall.rename t2 logs", "terminal.move t2 20 0", "terminal.move t1 10 0"]);
+
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), (5.0, 0.0));
+    assert_eq!(wall.store().name("t2"), None);
+    let t2 = at(&wall, "t2");
+    assert_ne!(t2, (20.0, 0.0));
+}
+
+#[test]
+fn another_viewers_take_never_reaches_the_history() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    // A phone takes the terminal at 48x28: termd says so, nobody on the wall asked.
+    wall.terminal_resized("t1", 48, 28);
+    assert_eq!(size(&wall, "t1"), (48, 28));
+    let log = wall.run("wall.history 50");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    assert!(
+        entries.iter().all(|e| e["what"] != "termd answered a size"),
+        "an unasked size is not recorded: {entries:?}"
+    );
+    // A person's move after it undoes without asking termd for any size.
+    ok(&mut wall, "terminal.move t1 9 9");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), []);
+}
+
+#[test]
+fn a_take_arriving_before_termds_answer_never_becomes_the_durable_size() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    ok(&mut wall, "terminal.resize t1 100 30");
+    asked(&mut wall);
+    // A phone's take lands before termd answers the wall's ask...
+    wall.terminal_resized("t1", 48, 28);
+    // ...then a person's move, undone: nothing of the phone's is asked for.
+    ok(&mut wall, "terminal.move t1 9 9");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), []);
+    // Undoing the resize asks for the size before it, and redo for the wall's ask.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
+    wall.terminal_resized("t1", 80, 24);
+    ok(&mut wall, "wall.redo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
+}
+
+#[test]
+fn undo_steps_over_a_move_of_a_terminal_since_closed() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    let t2_start = at(&wall, "t2");
+    ok(&mut wall, "terminal.move t2 50 0");
+    ok(&mut wall, "terminal.move t1 90 0");
+    wall.terminal_ended("t1");
+    let reply = wall.run("wall.undo");
+    assert!(!reply.is_err(), "one undo reaches the t2 move: {}", reply.text);
+    assert_eq!(at(&wall, "t2"), t2_start);
+}
+
+#[test]
+fn a_close_as_a_verb_is_a_barrier_not_the_persons_step() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "terminal.move t2 50 0");
+    ok(&mut wall, "wall.close t1");
+    // termd confirms; nothing more for the person to undo than the move.
+    wall.terminal_ended("t1");
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert!(!whats.contains(&"wall.close t1"), "{whats:?}");
+}
+
+#[test]
+fn a_font_change_is_no_ones_step() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    let mut g = wall.model().geometry();
+    g.stride.y *= 1.25;
+    wall.set_geometry_preserving_panels(g);
+    let rewrapped = asked(&mut wall);
+    assert!(!rewrapped.is_empty(), "the font change re-wraps t1");
+    // A person's move lands before termd has answered the re-wrap.
+    ok(&mut wall, "terminal.move t1 5 5");
+    for (id, c, r) in &rewrapped {
+        wall.terminal_resized(id, *c, *r);
+    }
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
+    assert!(wall.run("wall.undo").is_err(), "the font change is not undoable");
+}
+
+#[test]
+fn an_undo_mid_burst_leaves_the_agents_group_open() {
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "wall.history.begin agent x");
+    ok(&mut wall, "terminal.move t1 10 0");
+    ok(&mut wall, "wall.undo");
+    ok(&mut wall, "terminal.move t1 20 0");
+    ok(&mut wall, "terminal.move t1 30 0");
+    ok(&mut wall, "wall.history.end agent x");
+    let log = wall.run("wall.history 10 agent");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert_eq!(whats, ["terminal.move t1 30 0", "terminal.move t1 20 0", "terminal.move t1 10 0"]);
+    // What the agent did after the undo is one step.
+    let start = at(&wall_with(&["t1"]), "t1");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start);
+}
+
+#[test]
+fn undo_passes_over_a_closed_terminals_step_after_another_terminal_appeared() {
+    // The reviewer's case: move t1, move t2, t2 closes, t3 appears.
+    let mut wall = wall_with(&["t1", "t2"]);
+    let t1_start = at(&wall, "t1");
+    ok(&mut wall, "terminal.move t1 40 0");
+    ok(&mut wall, "terminal.move t2 50 0");
+    wall.terminal_ended("t2");
+    wall.terminal_appeared(TerminalAppeared::adopted("t3", 80, 24));
+    let reply = wall.run("wall.undo");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert!(reply.text.contains("terminal.move t1"), "{}", reply.text);
+    assert_eq!(at(&wall, "t1"), t1_start);
+}
+
+#[test]
+fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "wall.rename t1 build");
+    ok(&mut wall, "wall.split right t1");
+    // termd answers the split's spawn: the new pane joins t1's split.
+    let spawned = wall
+        .drain_effects()
+        .into_iter()
+        .any(|e| matches!(e, WallEffect::SpawnTerminal { .. }));
+    assert!(spawned);
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+    let gid = wall.groups().group_of("t2").expect("t2 joined the split");
+    let t2_at = at(&wall, "t2");
+    asked(&mut wall);
+
+    ok(&mut wall, "wall.undo"); // the rename
+    assert_eq!(wall.store().name("t1"), None);
+    let g = wall.groups().group(&gid).expect("the split is still there");
+    assert!(g.members.contains(&"t1".to_string()) && g.members.contains(&"t2".to_string()), "{g:?}");
+    assert_eq!(at(&wall, "t2"), t2_at, "the new pane stays where it is");
+    assert!(asked(&mut wall).is_empty(), "nothing in the split is resized back");
+}
+
+#[test]
+fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is() {
+    // The reviewer's probe: move t1, split t1 (t2 appears), undo.
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "terminal.move t1 40 0");
+    ok(&mut wall, "wall.split right t1");
+    wall.drain_effects();
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+    let t1_now = at(&wall, "t1");
+    let reply = wall.run("wall.undo");
+    assert!(reply.is_err(), "{}", reply.text);
+    assert!(reply.text.contains("passed over: person: terminal.move t1 40 0"), "{}", reply.text);
+    assert!(reply.text.contains("nothing else to undo"), "{}", reply.text);
+    assert_eq!(at(&wall, "t1"), t1_now);
+    // The next step starts from the wall as it is, not the passed-over state.
+    ok(&mut wall, "wall.rename t1 build");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), t1_now, "undoing the rename moves nothing");
+    let log = wall.run("wall.history 5 sys:resync");
+    assert!(!log.data.unwrap()["entries"].as_array().unwrap().is_empty());
+}
