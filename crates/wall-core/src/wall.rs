@@ -6657,10 +6657,12 @@ impl Wall {
         self.run(cmd)
     }
 
-    /// While on, verbs run are a person's (the host's palette, menus and
-    /// panels), even during an agent's history burst; off again after.
-    pub fn set_person_input(&mut self, on: bool) {
-        self.router.context.person_input = on;
+    /// The wall, with the verbs run through it a person's (the host's
+    /// palette, menus and panels), even during an agent's history burst.
+    /// Dropping it ends that, a panic's unwind included.
+    pub fn as_person(&mut self) -> AsPerson<'_> {
+        self.router.context.person_input = true;
+        AsPerson { wall: self }
     }
 
     /// Keep a layout history ([`crate::history`]): from now on each verb,
@@ -6918,4 +6920,28 @@ pub fn help_sections(
         })
         .collect();
     keymap::help_sections(platform, zoom_keys, &help_verbs)
+}
+
+/// [`Wall::as_person`]'s guard: the wall, its verbs a person's until dropped.
+pub struct AsPerson<'a> {
+    wall: &'a mut Wall,
+}
+
+impl std::ops::Deref for AsPerson<'_> {
+    type Target = Wall;
+    fn deref(&self) -> &Wall {
+        self.wall
+    }
+}
+
+impl std::ops::DerefMut for AsPerson<'_> {
+    fn deref_mut(&mut self) -> &mut Wall {
+        self.wall
+    }
+}
+
+impl Drop for AsPerson<'_> {
+    fn drop(&mut self) {
+        self.wall.router.context.person_input = false;
+    }
 }

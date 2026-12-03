@@ -4816,9 +4816,28 @@ fn a_persons_panel_verbs_during_an_agents_burst_are_the_persons() {
     let t1 = h.spawn();
     let log = with_history_log(&mut h);
     h.run_ok("wall.history.begin agent x");
-    h.wall.set_person_input(true);
-    h.run_ok(&format!("wall.rename {t1} mine"));
-    h.wall.set_person_input(false);
+    assert!(!h.wall.as_person().run(format!("wall.rename {t1} mine").as_str()).is_err());
+    h.run_ok(&format!("terminal.move {t1} 3 3"));
+    let lines = log.lines();
+    assert!(lines.iter().any(|l| l.starts_with("person | wall.rename")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("agent:x | terminal.move")), "{lines:?}");
+}
+
+/// A panel verb that panics still hands the wall back as nobody's in
+/// particular: the agent's next step is the agent's.
+#[test]
+fn a_panicking_panel_verb_leaves_later_steps_to_whoever_makes_them() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let log = with_history_log(&mut h);
+    h.run_ok("wall.history.begin agent x");
+    let wall = &mut h.wall;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut p = wall.as_person();
+        p.run(format!("wall.rename {t1} mine").as_str());
+        panic!("a panel verb panics");
+    }));
+    assert!(unwound.is_err());
     h.run_ok(&format!("terminal.move {t1} 3 3"));
     let lines = log.lines();
     assert!(lines.iter().any(|l| l.starts_with("person | wall.rename")), "{lines:?}");

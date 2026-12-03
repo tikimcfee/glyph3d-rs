@@ -2650,18 +2650,18 @@ impl App {
                 if !panel_verbs.is_empty() {
                     let lookup = screen_lookup(|id| terms.screen(id));
                     // The palette, menus and panels are a person's hands.
-                    wall.set_person_input(true);
+                    let mut wall = wall.as_person();
                     for verb in &panel_verbs {
                         if verb.starts_with("wall.status") {
                             status_opened = true;
                         }
                         let reply = match &mut self.agents {
-                            Some(agents) => agents.run_verb_with_screens(wall, verb.as_str(), &lookup),
+                            Some(agents) => agents.run_verb_with_screens(&mut wall, verb.as_str(), &lookup),
                             None => wall.run_with_screens(verb.as_str(), &lookup),
                         };
                         self.panels.record_verb_reply(verb, &reply.text);
                     }
-                    wall.set_person_input(false);
+                    drop(wall);
                     changed = true;
                 }
                 if let Some(agents) = &mut self.agents {
