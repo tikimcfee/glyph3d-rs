@@ -467,8 +467,17 @@ pub struct WallModel {
     dirty: bool,
     effects: Vec<WallEffect>,
     /// Per terminal, the sizes asked of termd it has not answered yet, oldest
-    /// first ([`Self::push_effect`], [`Self::take_resize_answer`]).
-    resize_asks: HashMap<String, Vec<(u32, u32)>>,
+    /// first ([`Self::push_effect`], [`Self::push_fullscreen_resize`], [`Self::take_resize_answer`]).
+    resize_asks: HashMap<String, Vec<ResizeAsk>>,
+}
+
+/// One unanswered resize ask sent to termd; fullscreen-machinery resizes
+/// (refit and restore) never become durable canvas sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizeAsk {
+    cols: u32,
+    rows: u32,
+    fullscreen: bool,
 }
 
 /// How many unanswered resize asks a terminal keeps: an answer to one older
@@ -1063,7 +1072,7 @@ impl WallModel {
     /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
         if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
-            self.note_resize_ask(id, *cols, *rows);
+            self.note_resize_ask(id, *cols, *rows, false);
             if let Some(entry) = self.terminals.get_mut(id) {
                 if (entry.cols, entry.rows) != (*cols, *rows) {
                     entry.cols = *cols;
@@ -1075,9 +1084,33 @@ impl WallModel {
         self.effects.push(effect);
     }
 
-    fn note_resize_ask(&mut self, id: &str, cols: u32, rows: u32) {
+    /// Queue a [`WallEffect::ResizeTerminal`] on behalf of fullscreen (refit or
+    /// restore): updates the live grid and guards against stale answers like
+    /// [`Self::push_effect`], but tags the ask so it never becomes a durable
+    /// canvas size in the layout history.
+    pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
+        self.note_resize_ask(id, cols, rows, true);
+        if let Some(entry) = self.terminals.get_mut(id) {
+            if (entry.cols, entry.rows) != (cols, rows) {
+                entry.cols = cols;
+                entry.rows = rows;
+                self.dirty = true;
+            }
+        }
+        self.effects.push(WallEffect::ResizeTerminal {
+            id: id.to_owned(),
+            cols,
+            rows,
+        });
+    }
+
+    fn note_resize_ask(&mut self, id: &str, cols: u32, rows: u32, fullscreen: bool) {
         let asks = self.resize_asks.entry(id.to_owned()).or_default();
-        asks.push((cols, rows));
+        asks.push(ResizeAsk {
+            cols,
+            rows,
+            fullscreen,
+        });
         if asks.len() > RESIZE_ASKS_KEPT {
             asks.remove(0);
         }
@@ -1088,13 +1121,34 @@ impl WallModel {
     pub fn resize_asked(&self, id: &str, cols: u32, rows: u32) -> bool {
         self.resize_asks
             .get(id)
-            .is_some_and(|asks| asks.contains(&(cols, rows)))
+            .is_some_and(|asks| asks.iter().any(|a| (a.cols, a.rows) == (cols, rows)))
+    }
+
+    /// Whether the wall has an unanswered non-fullscreen (canvas) resize ask
+    /// for exactly `cols`x`rows` on `id`.
+    pub fn canvas_resize_asked(&self, id: &str, cols: u32, rows: u32) -> bool {
+        self.resize_asks.get(id).is_some_and(|asks| {
+            asks.iter()
+                .any(|a| !a.fullscreen && (a.cols, a.rows) == (cols, rows))
+        })
     }
 
     /// The newest size the wall asked of termd for `id` and has had no answer
     /// to, if any.
     pub fn pending_resize(&self, id: &str) -> Option<(u32, u32)> {
-        self.resize_asks.get(id).and_then(|asks| asks.last().copied())
+        self.resize_asks
+            .get(id)
+            .and_then(|asks| asks.last().map(|a| (a.cols, a.rows)))
+    }
+
+    /// The newest unanswered resize ask for `id` when it is a canvas resize
+    /// (not a fullscreen refit or restore).
+    pub fn pending_canvas_resize(&self, id: &str) -> Option<(u32, u32)> {
+        self.resize_asks
+            .get(id)
+            .and_then(|asks| asks.last())
+            .filter(|a| !a.fullscreen)
+            .map(|a| (a.cols, a.rows))
     }
 
     /// termd reports terminal `id` at `cols` x `rows`: whether that is its size
@@ -1106,7 +1160,7 @@ impl WallModel {
         let Some(asks) = self.resize_asks.get_mut(id) else {
             return true;
         };
-        match asks.iter().position(|&a| a == (cols, rows)) {
+        match asks.iter().position(|a| (a.cols, a.rows) == (cols, rows)) {
             Some(i) if i + 1 < asks.len() => {
                 asks.drain(..=i);
                 false

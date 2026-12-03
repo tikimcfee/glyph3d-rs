@@ -289,3 +289,45 @@ fn a_step_redone_inside_a_burst_is_not_folded_into_it() {
     assert_eq!(undone.layout, two(0.0, 7.0), "t2 keeps P0's move");
     assert_eq!(undone.said, "agent:wall-agent's burst (1 change(s))");
 }
+
+#[test]
+fn ending_a_burst_after_all_its_steps_were_undone_keeps_them_one_step_in_redo() {
+    let one = |x: f64| layout(&[("t1", term(x, 80))]);
+    let mut h = LinearHistory::new();
+    h.record(&one(0.0), "start", &Actor::System("start".into()));
+    h.begin(&bot()).unwrap();
+    h.record(&one(10.0), "m1", &bot());
+    h.record(&one(20.0), "m2", &bot());
+    h.record(&one(30.0), "m3", &bot());
+    assert_eq!(undo(&mut h).unwrap().terminals["t1"].x, 20.0);
+    assert_eq!(undo(&mut h).unwrap().terminals["t1"].x, 10.0);
+    assert_eq!(undo(&mut h).unwrap().terminals["t1"].x, 0.0);
+    h.end();
+
+    assert_eq!(h.depth(), (0, 1), "undone burst folds into one redo step");
+    let redone = h.redo().unwrap().unwrap();
+    assert_eq!(redone.layout, one(30.0));
+    assert_eq!(redone.said, "agent:wall-agent's burst (3 change(s))");
+    assert_eq!(h.depth(), (1, 0));
+    assert_eq!(undo(&mut h).unwrap(), one(0.0));
+
+    // Also when an earlier step before the burst was undone too (so the burst
+    // sits below it in the redo stack when end runs).
+    let mut h2 = LinearHistory::new();
+    h2.record(&one(0.0), "start", &Actor::System("start".into()));
+    h2.record(&one(5.0), "P0", &ivan());
+    h2.begin(&bot()).unwrap();
+    h2.record(&one(15.0), "m1", &bot());
+    h2.record(&one(25.0), "m2", &bot());
+    assert_eq!(undo(&mut h2).unwrap(), one(15.0));
+    assert_eq!(undo(&mut h2).unwrap(), one(5.0));
+    assert_eq!(undo(&mut h2).unwrap(), one(0.0));
+    h2.end();
+
+    assert_eq!(h2.depth(), (0, 2), "P0 plus one folded burst in redo");
+    assert_eq!(redo(&mut h2).unwrap(), one(5.0));
+    let burst = h2.redo().unwrap().unwrap();
+    assert_eq!(burst.layout, one(25.0));
+    assert_eq!(burst.said, "agent:wall-agent's burst (2 change(s))");
+    assert_eq!(h2.depth(), (2, 0));
+}

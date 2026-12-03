@@ -321,3 +321,127 @@ fn undo_past_a_tile_members_close_keeps_the_tile() {
     assert_eq!(g.columns, 2, "the columns change was undone");
     assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), ["t1", "t2"]);
 }
+
+#[test]
+fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+
+    // Resize t1 on the canvas, but enter fullscreen BEFORE termd answers.
+    ok(&mut wall, "terminal.resize t1 100 30");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
+
+    ok(&mut wall, "wall.fullscreen on t1");
+    let fs_asks = asked(&mut wall);
+    assert_eq!(fs_asks.len(), 1, "entering fullscreen resizes t1: {fs_asks:?}");
+    let (_, fs_cols, fs_rows) = fs_asks[0];
+    assert_ne!((fs_cols, fs_rows), (100, 30));
+
+    // A step while in fullscreen must keep the pending 100x30 canvas size.
+    ok(&mut wall, "wall.rename t1 focus");
+    // termd answers the fullscreen size while still in fullscreen.
+    wall.terminal_resized("t1", fs_cols, fs_rows);
+
+    ok(&mut wall, "wall.fullscreen off");
+    let exit_asks = asked(&mut wall);
+    assert_eq!(exit_asks, [("t1".to_string(), 100, 30)]);
+    // A late rounded fullscreen answer before 100x30 lands must not become durable.
+    wall.terminal_resized("t1", fs_cols.saturating_sub(1), fs_rows);
+    wall.terminal_resized("t1", 100, 30);
+
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert_eq!(
+        whats,
+        ["wall.rename t1 focus", "terminal.resize t1 100 30"],
+        "entering/exiting fullscreen must not record layout steps: {whats:?}"
+    );
+
+    // First undo undoes the rename and asks for no resize.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().name("t1"), None);
+    assert_eq!(asked(&mut wall), []);
+
+    // Second undo undoes the 100x30 canvas resize back to 80x24.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
+    wall.terminal_resized("t1", 80, 24);
+    assert!(wall.run("wall.undo").is_err(), "no fullscreen step left to undo");
+
+    // Redo asks for 100x30, never the fullscreen size.
+    ok(&mut wall, "wall.redo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
+}
+
+#[test]
+fn leaving_fullscreen_group_with_pending_fullscreen_resize_never_records_fullscreen_size() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "wall.group t1 t2");
+    let gid = wall.groups().group_of("t1").expect("t1 in group");
+    asked(&mut wall);
+
+    ok(&mut wall, &format!("wall.fullscreen on {gid}"));
+    let fs_asks = asked(&mut wall);
+    assert!(!fs_asks.is_empty(), "group fullscreen resizes its members");
+    let (_, fs_cols, fs_rows) = fs_asks[0];
+    assert_ne!((fs_cols, fs_rows), (80, 24));
+
+    // Dissolve the group while the fullscreen resize is still pending.
+    ok(&mut wall, &format!("wall.ungroup {gid}"));
+    // termd answers the stale fullscreen resize after t1 is no longer in fullscreen.
+    wall.terminal_resized("t1", fs_cols, fs_rows);
+
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert_eq!(
+        whats,
+        [format!("wall.ungroup {gid}"), "wall.group t1 t2".to_string()],
+        "entering group fullscreen must not record a step: {whats:?}"
+    );
+
+    // Move t1 and undo: must not ask termd for the fullscreen size.
+    ok(&mut wall, "terminal.move t1 15 15");
+    asked(&mut wall);
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [], "undoing move must not re-ask fullscreen size");
+
+    // Undoing ungroup must not ask termd for the fullscreen size either.
+    ok(&mut wall, "wall.undo");
+    let undo_asks = asked(&mut wall);
+    assert!(
+        undo_asks.iter().all(|(_, c, r)| (*c, *r) != (fs_cols, fs_rows)),
+        "undo asked for fullscreen size: {undo_asks:?}"
+    );
+}
+
+#[test]
+fn ending_an_agents_burst_after_undoing_all_its_steps_redoes_as_one_step() {
+    let mut wall = wall_with(&["t1"]);
+    let start = at(&wall, "t1");
+
+    ok(&mut wall, "wall.history.begin agent wall-agent");
+    ok(&mut wall, "terminal.move t1 10 0");
+    ok(&mut wall, "terminal.move t1 20 0");
+    ok(&mut wall, "terminal.move t1 30 0");
+    ok(&mut wall, "wall.undo");
+    ok(&mut wall, "wall.undo");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start);
+
+    ok(&mut wall, "wall.history.end");
+
+    // One redo must replay the entire burst at once.
+    let redone = wall.run("wall.redo");
+    assert!(!redone.is_err(), "{}", redone.text);
+    assert_eq!(at(&wall, "t1"), (30.0, 0.0));
+    assert!(
+        wall.run("wall.redo").is_err(),
+        "undone burst must be a single redo step, not separate steps"
+    );
+
+    // And one undo reverts it back to start.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start);
+}

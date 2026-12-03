@@ -91,6 +91,42 @@ impl Step {
     }
 }
 
+/// Fold a non-empty chronological run of burst steps into one step owned by
+/// `owner`. If none of the steps belong to `owner`, clears their `burst_id`
+/// and returns them unfolded in `Err`.
+fn fold_chronological_run(mut steps: Vec<Step>, owner: &str) -> Result<Step, Vec<Step>> {
+    let own = steps.iter().filter(|s| s.by == owner).count();
+    if own == 0 {
+        for s in &mut steps {
+            s.burst_id = None;
+        }
+        return Err(steps);
+    }
+    let before = steps.first().expect("non-empty run").before.clone();
+    let after = steps.last().expect("non-empty run").after.clone();
+    let others: Vec<String> = steps
+        .iter()
+        .filter(|s| s.by != owner)
+        .map(|s| s.by.clone())
+        .collect();
+    let what = steps
+        .iter()
+        .filter(|s| s.by == owner)
+        .map(|s| s.what.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let bytes = snapshot_bytes(&after);
+    Ok(Step {
+        by: owner.to_owned(),
+        what,
+        before,
+        after,
+        burst: Some((own, others)),
+        bytes,
+        burst_id: None,
+    })
+}
+
 /// A layout history kept in memory.
 #[derive(Default)]
 pub struct LinearHistory {
@@ -116,11 +152,19 @@ impl LinearHistory {
 
     /// Fold the open burst into one step: from the layout at its begin to
     /// the layout now, the other makers' steps made during it included.
+    /// Steps of the burst that were already undone sit in `self.redo` (in
+    /// reverse chronological order) and are folded there as well so a redo
+    /// replays the burst as one step rather than step by step.
     /// `ended_by` names the maker whose begin cut it short, for the log.
     fn fold(&mut self, ended_by: Option<&str>) {
         let Some((owner, id)) = self.open.take() else {
             return;
         };
+        if let Some(by) = ended_by {
+            self.note(&format!("{owner}'s burst ended by {by}'s begin"));
+        }
+
+        // Fold any trailing steps of this burst still on the undo stack.
         let mark = self.undo.len()
             - self
                 .undo
@@ -128,44 +172,35 @@ impl LinearHistory {
                 .rev()
                 .take_while(|s| s.burst_id == Some(id))
                 .count();
-        if let Some(by) = ended_by {
-            self.note(&format!("{owner}'s burst ended by {by}'s begin"));
+        if mark < self.undo.len() {
+            let steps: Vec<Step> = self.undo.drain(mark..).collect();
+            match fold_chronological_run(steps, &owner) {
+                Ok(folded) => self.undo.push(folded),
+                Err(steps) => self.undo.extend(steps),
+            }
         }
-        let steps: Vec<Step> = self.undo.drain(mark..).collect();
-        let (Some(before), Some(after)) = (
-            steps.first().map(|s| s.before.clone()),
-            steps.last().map(|s| s.after.clone()),
-        ) else {
-            return;
-        };
-        let own = steps.iter().filter(|s| s.by == owner).count();
-        let others: Vec<String> = steps
-            .iter()
-            .filter(|s| s.by != owner)
-            .map(|s| s.by.clone())
-            .collect();
-        if own == 0 {
-            // Nothing of the agent's: the steps stay as they were.
-            self.undo.extend(steps);
-            return;
+
+        // Fold any steps of this burst already undone onto the redo stack.
+        // Because `record` clears `redo` and `undo`/`redo` move steps one by one,
+        // all steps tagged with `id` in `self.redo` form one contiguous slice
+        // stored in reverse chronological order.
+        if let Some(lo) = self.redo.iter().position(|s| s.burst_id == Some(id)) {
+            let hi = self
+                .redo
+                .iter()
+                .rposition(|s| s.burst_id == Some(id))
+                .expect("lo found above")
+                + 1;
+            let mut steps: Vec<Step> = self.redo.drain(lo..hi).collect();
+            steps.reverse();
+            match fold_chronological_run(steps, &owner) {
+                Ok(folded) => self.redo.insert(lo, folded),
+                Err(mut steps) => {
+                    steps.reverse();
+                    self.redo.splice(lo..lo, steps);
+                }
+            }
         }
-        let what = steps
-            .iter()
-            .filter(|s| s.by == owner)
-            .map(|s| s.what.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let bytes = snapshot_bytes(&after);
-        let folded = Step {
-            by: owner,
-            what,
-            before,
-            after,
-            burst: Some((own, others)),
-            bytes,
-            burst_id: None,
-        };
-        self.undo.push(folded);
     }
 
     /// Log one line.

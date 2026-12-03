@@ -982,11 +982,7 @@ impl FullscreenHost for FullscreenBridge<'_> {
     }
 
     fn resize_terminal(&mut self, id: &str, cols: u32, rows: u32) {
-        self.model.push_effect(WallEffect::ResizeTerminal {
-            id: id.to_owned(),
-            cols,
-            rows,
-        });
+        self.model.push_fullscreen_resize(id, cols, rows);
     }
 
     fn set_terminal_position(&mut self, id: &str, pos: Point) {
@@ -1599,6 +1595,25 @@ impl WallCore {
         &mut self,
         f: impl FnOnce(&mut WallFullscreen, &mut FullscreenBridge<'_>) -> R,
     ) -> R {
+        let was_in_fs: HashSet<String> = if self.fullscreen.active() {
+            self.fullscreen
+                .elevated_ids(&self.read_fs_view())
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let pre_pending: HashMap<String, (u32, u32)> = self
+            .model
+            .order()
+            .iter()
+            .filter(|id| !was_in_fs.contains(id.as_str()))
+            .filter_map(|id| {
+                self.model
+                    .pending_canvas_resize(id)
+                    .map(|size| (id.clone(), size))
+            })
+            .collect();
         let mut bridge = FullscreenBridge {
             model: &mut self.model,
             groups: &mut self.groups,
@@ -1611,6 +1626,19 @@ impl WallCore {
         };
         let out = f(&mut self.fullscreen, &mut bridge);
         let relayout_gids = bridge.relayout_gids;
+        // Carry any unanswered canvas resize ask into `durable_sizes` for
+        // terminals that just entered fullscreen, so fullscreen's refit resize
+        // neither drops the pending canvas ask nor replaces it.
+        if self.fullscreen.active() && !pre_pending.is_empty() {
+            let now_in_fs = self.fullscreen.elevated_ids(&self.read_fs_view());
+            for id in now_in_fs {
+                if !was_in_fs.contains(&id) {
+                    if let Some(size) = pre_pending.get(&id).copied() {
+                        self.durable_sizes.insert(id, size);
+                    }
+                }
+            }
+        }
         if !relayout_gids.is_empty() {
             self.flush_cross_effects(false, relayout_gids);
         }
@@ -2471,14 +2499,15 @@ impl WallCore {
     }
 
     fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
-        // Only an answer to the wall's own ask moves the durable size the
-        // history keeps; another viewer's take does not (multiview SPEC §3.2).
-        // termd may round or clamp an ask, so a size within a cell or two of
-        // the newest ask answers it; any other size while an ask is out is
-        // another viewer's, and the wall's ask stays the durable size.
-        let newest_ask = self.model.pending_resize(id);
+        // Only an answer to the wall's own canvas ask moves the durable size the
+        // history keeps; another viewer's take and fullscreen refits do not
+        // (multiview SPEC §3.2). termd may round or clamp an ask, so a size
+        // within a cell or two of the newest canvas ask answers it; any other
+        // size while a canvas ask is out is another viewer's, and the wall's
+        // ask stays the durable size.
+        let newest_ask = self.model.pending_canvas_resize(id);
         let answers_an_ask = newest_ask.is_some_and(|(c, r)| {
-            self.model.resize_asked(id, cols, rows)
+            self.model.canvas_resize_asked(id, cols, rows)
                 || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
         });
         let in_fullscreen =
@@ -5378,11 +5407,14 @@ impl WallCore {
             .filter_map(|id| {
                 let t = self.model.terminal(id)?;
                 let (cols, rows) = self.durable_size(id);
+                let (x, y) = self
+                    .saved_fullscreen_canvas(id)
+                    .map_or((t.position.x, t.position.y), |sv| (sv.x, sv.y));
                 Some((
                     id.clone(),
                     TermLayout {
-                        x: t.position.x,
-                        y: t.position.y,
+                        x,
+                        y,
                         cols,
                         rows,
                         name: store.name(id).map(str::to_owned),
@@ -5400,16 +5432,34 @@ impl WallCore {
         LayoutProjection { terminals, groups }
     }
 
-    /// The size the history keeps for `id`: the wall's newest unanswered ask,
-    /// else the size termd last gave the wall's own ask, else what it shows.
-    /// A fullscreen member keeps the size it had on the canvas (its fullscreen
-    /// size is the fullscreen's, not a layout step).
+    /// The pre-fullscreen canvas geometry saved for `id` while `id` is
+    /// actively shown in fullscreen, so group fullscreen refits never record
+    /// fullscreen positions into the layout history.
+    fn saved_fullscreen_canvas(&self, id: &str) -> Option<crate::store::SavedCanvasPane> {
+        if !(self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id)) {
+            return None;
+        }
+        self.fullscreen
+            .state()
+            .and_then(|s| s.saved.as_ref().and_then(|m| m.get(id)).copied())
+            .or_else(|| {
+                self.fullscreen
+                    .state()
+                    .filter(|s| s.id.as_deref() == Some(id))
+                    .and_then(|s| s.canvas)
+            })
+    }
+
+    /// The size the history keeps for `id`: the wall's newest unanswered canvas
+    /// ask, else the size termd last gave the wall's own ask, else what it
+    /// shows. A fullscreen member keeps the size it had on the canvas (its
+    /// fullscreen size is the fullscreen's, not a layout step).
     fn durable_size(&self, id: &str) -> (u32, u32) {
         let shown = self.model.terminal(id).map_or((0, 0), |t| (t.cols, t.rows));
         let in_fullscreen =
             self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
         let pending = (!in_fullscreen)
-            .then(|| self.model.pending_resize(id))
+            .then(|| self.model.pending_canvas_resize(id))
             .flatten();
         pending
             .or_else(|| self.durable_sizes.get(id).copied())
