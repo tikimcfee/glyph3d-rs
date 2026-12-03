@@ -717,10 +717,12 @@ struct WallCore {
     closing_group: Option<String>,
     /// The layout history, when the host keeps one (`wall.undo`, `crate::history`).
     history: Option<Box<dyn LayoutHistory>>,
-    /// The open history group (`wall.history.begin`): who makes its steps,
-    /// and whether that agent has been seen live on the bus since (so its
-    /// record going ended or gone closes the group). No timer closes it.
-    history_group: Option<(Actor, bool)>,
+    /// The open burst (`wall.history.begin`): who makes the verbs' steps
+    /// until it ends. No timer or bus closes it; another begin ends it.
+    history_group: Option<Actor>,
+    /// Set while the host runs a person's verbs (palette, menus, panels):
+    /// they are the person's even during an agent's burst.
+    person_input: bool,
     /// The layout last handed to `history`, so an unchanged one costs a comparison.
     history_last: Option<LayoutProjection>,
     /// Each terminal's durable size: what it appeared at or termd answered to
@@ -1519,6 +1521,7 @@ impl WallCore {
             closing_group: None,
             history: None,
             history_group: None,
+            person_input: false,
             history_last: None,
             durable_sizes: HashMap::new(),
         }
@@ -3589,21 +3592,13 @@ impl WallApi for WallCore {
     }
 
     fn history_begin(&mut self, actor: Actor) -> Result<(), String> {
-        if let Some((owner, _)) = &self.history_group {
-            // The same maker beginning again ends its last group.
-            if *owner != actor {
-                return Err(format!(
-                    "a history group is open for {}; it closes when that maker ends it, begins again or leaves the bus",
-                    owner.label()
-                ));
-            }
-        }
         let Some(h) = self.history.as_mut() else {
             return Err("this wall keeps no layout history".into());
         };
+        // An open burst, anyone's, ends here (the history logs whose begin
+        // ended it).
         h.begin(&actor)?;
-        self.history_group = Some((actor, false));
-        self.check_history_group_on_bus();
+        self.history_group = Some(actor);
         Ok(())
     }
 
@@ -3612,9 +3607,9 @@ impl WallApi for WallCore {
             return Err("this wall keeps no layout history".into());
         }
         match (&self.history_group, actor) {
-            (None, _) => Err("no history group is open".into()),
-            (Some((owner, _)), Some(who)) if *owner != who => Err(format!(
-                "the open history group is {}'s, not {}'s",
+            (None, _) => Err("no history burst is open".into()),
+            (Some(owner), Some(who)) if *owner != who => Err(format!(
+                "the open history burst is {}'s, not {}'s",
                 owner.label(),
                 who.label()
             )),
@@ -5378,10 +5373,11 @@ impl WallCore {
             // A gesture or chord is a person's, open group or not: the
             // history keeps it apart from the agent's step.
             Source::Input => Actor::Person(String::new()),
+            Source::Verb if self.person_input => Actor::Person(String::new()),
             Source::Verb => self
                 .history_group
-                .as_ref()
-                .map_or(Actor::Person(String::new()), |(a, _)| a.clone()),
+                .clone()
+                .unwrap_or(Actor::Person(String::new())),
         };
         self.commit_layout(layout, what, &actor);
     }
@@ -5398,31 +5394,6 @@ impl WallCore {
             if let Some(h) = self.history.as_mut() {
                 h.end();
             }
-        }
-    }
-
-    /// The open group's agent, on a new bus snapshot: seen live, it is
-    /// watched; once seen, its record ended or gone closes the group. An
-    /// agent the bus never shows (a local model) keeps its group until it
-    /// ends it. With no snapshot nothing is known, and nothing changes.
-    fn check_history_group_on_bus(&mut self) {
-        let Some((Actor::Agent(name), seen)) = self.history_group.as_ref() else {
-            return;
-        };
-        if self.bus.is_none() {
-            return;
-        }
-        let live = self
-            .find_bus_agent_fast(name)
-            .is_some_and(|a| a.live && a.status.as_deref() != Some("ended"));
-        match (live, *seen) {
-            (true, _) => {
-                if let Some((_, seen)) = self.history_group.as_mut() {
-                    *seen = true;
-                }
-            }
-            (false, true) => self.close_history_group(),
-            (false, false) => {}
         }
     }
 
@@ -5487,18 +5458,49 @@ impl WallCore {
     }
 
     fn history_move(&mut self, redo: bool) -> Result<String, String> {
-        let Some(h) = self.history.as_mut() else {
+        if self.history.is_none() {
             return Err("this wall keeps no layout history".into());
-        };
-        // An open group stays open: undoing its step so far leaves the
-        // agent's next change to start a new one.
+        }
+        // An open burst stays open: undo inside it is a plain linear undo.
         let label = if redo { "redo" } else { "undo" };
-        let to = if redo { h.redo()? } else { h.undo()? };
-        let Some(to) = to else {
-            return Err(format!("nothing to {label}"));
-        };
-        self.apply_layout(&to);
-        Ok(label.to_string())
+        // A step that only touched terminals since closed would change
+        // nothing here: pass over it. Judged on the step's own layout against
+        // the wall's before anything is applied, so a relayout cannot make
+        // an unrelated step look empty.
+        let now = self.layout_projection();
+        while let Some(h) = self.history.as_mut() {
+            let to = if redo { h.redo()? } else { h.undo()? };
+            let Some(to) = to else {
+                return Err(format!("nothing to {label}"));
+            };
+            if self.live_part(&to.layout) != now {
+                self.apply_layout(&to.layout);
+                return Ok(to.said);
+            }
+        }
+        Err(format!("nothing to {label}"))
+    }
+
+    /// `layout` less what the wall no longer has: closed terminals, and
+    /// groups' closed members (a group left empty goes).
+    fn live_part(&self, layout: &LayoutProjection) -> LayoutProjection {
+        let live = |id: &str| self.model.terminal(id).is_some();
+        let terminals = layout
+            .terminals
+            .iter()
+            .filter(|(id, _)| live(id))
+            .map(|(id, t)| (id.clone(), t.clone()))
+            .collect();
+        let groups = layout
+            .groups
+            .iter()
+            .filter_map(|(gid, g)| {
+                let mut g = g.clone();
+                g.members.retain(|m| live(m));
+                (!g.members.is_empty()).then(|| (gid.clone(), g))
+            })
+            .collect();
+        LayoutProjection { terminals, groups }
     }
 }
 
@@ -6190,8 +6192,11 @@ impl Wall {
             self.router.context.update_hovered_link(event.mods, screens);
         }
         self.sync_pointer_flags();
-        // A chord that moved, closed or regrouped is one step.
-        self.router.context.record_layout("key chord", Source::Input);
+        // A chord that moved, closed or regrouped is one step. A key a
+        // terminal takes (typing) changes no layout: not even compared.
+        if matches!(decision, KeyDecision::Chord { command: Some(_), .. }) {
+            self.router.context.record_layout("key chord", Source::Input);
+        }
         decision
     }
 
@@ -6399,7 +6404,6 @@ impl Wall {
     ) {
         self.router.context.bus = snapshot;
         self.router.context.rebuild_bus_index();
-        self.router.context.check_history_group_on_bus();
         self.router.context.bus_gen += 1;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
@@ -6549,6 +6553,12 @@ impl Wall {
     ) -> CommandReply {
         self.router.context.refresh_all_selection_texts(screens);
         self.run(cmd)
+    }
+
+    /// While on, verbs run are a person's (the host's palette, menus and
+    /// panels), even during an agent's history burst; off again after.
+    pub fn set_person_input(&mut self, on: bool) {
+        self.router.context.person_input = on;
     }
 
     /// Keep a layout history ([`crate::history`]): from now on each verb,

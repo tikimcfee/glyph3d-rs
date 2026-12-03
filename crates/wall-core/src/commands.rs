@@ -3053,11 +3053,11 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
         "",
         "Undo this device's last layout change (a move, resize, name, hide or group change; an agent's burst is one)",
         |_args, wall| {
-            wall.history_undo()?;
+            let said = wall.history_undo()?;
             let (u, r) = wall.history_depth();
             Ok(CommandReply::ok(
-                format!("undone · undo {u} · redo {r}"),
-                Some(json!({ "undo": u, "redo": r })),
+                format!("undone: {said} · undo {u} · redo {r}"),
+                Some(json!({ "undone": said, "undo": u, "redo": r })),
             ))
         },
     );
@@ -3067,11 +3067,11 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
         "",
         "Redo the last undone layout change",
         |_args, wall| {
-            wall.history_redo()?;
+            let said = wall.history_redo()?;
             let (u, r) = wall.history_depth();
             Ok(CommandReply::ok(
-                format!("redone · undo {u} · redo {r}"),
-                Some(json!({ "undo": u, "redo": r })),
+                format!("redone: {said} · undo {u} · redo {r}"),
+                Some(json!({ "redone": said, "undo": u, "redo": r })),
             ))
         },
     );
@@ -3104,7 +3104,7 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
         router,
         "wall.history.begin",
         "<actor> | agent <name>",
-        "Open a history group: every change until wall.history.end undoes as one step, made by `agent NAME` or a person `actor`",
+        "Open a history burst for `agent NAME` (or a person `actor`): from here to wall.history.end undoes as one step, changes others make meanwhile included; verbs from wallctl until then are its maker's. Ends any open burst",
         |args, wall| {
             let actor = match args {
                 [kind, name, ..] if kind == "agent" => crate::history::Actor::Agent(name.clone()),
@@ -3120,7 +3120,7 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
         router,
         "wall.history.end",
         "[<actor> | agent <name>]",
-        "Close the history group wall.history.begin opened (refused when it names someone else's); an idle group closes itself after 30 s",
+        "End the open history burst, folding it into one step (refused when it names someone else's)",
         |args, wall| {
             let actor = match args {
                 [kind, name, ..] if kind == "agent" => Some(crate::history::Actor::Agent(name.clone())),

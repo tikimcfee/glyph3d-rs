@@ -78,20 +78,29 @@ pub struct HistoryEntry {
     pub at: i64,
 }
 
+/// What an undo or redo hands back: the layout to put the wall in, and what
+/// it took back or replayed, in words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Undone {
+    pub layout: LayoutProjection,
+    pub said: String,
+}
+
 /// A layout history the wall records into and undoes from.
 pub trait LayoutHistory {
     /// Record `layout` as the state after `what`, by `by`. Returns whether it
     /// differed from the last recorded state (and so made a step).
     fn record(&mut self, layout: &LayoutProjection, what: &str, by: &Actor) -> bool;
-    /// Undo the last step of this device; the layout to return to, or `None`
-    /// when there is nothing to undo.
-    fn undo(&mut self) -> Result<Option<LayoutProjection>, String>;
+    /// Undo the newest step: the layout to return to and what was undone, or
+    /// `None` when there is nothing to undo.
+    fn undo(&mut self) -> Result<Option<Undone>, String>;
     /// Redo the last undone step.
-    fn redo(&mut self) -> Result<Option<LayoutProjection>, String>;
-    /// Open a group for `by`: every change `by` makes until
-    /// [`LayoutHistory::end`] is one step, whatever else happens in between.
+    fn redo(&mut self) -> Result<Option<Undone>, String>;
+    /// Open a burst for `by`: from here to [`LayoutHistory::end`] is one step,
+    /// whoever else changes the layout in between. An open burst, anyone's,
+    /// is ended first.
     fn begin(&mut self, by: &Actor) -> Result<(), String>;
-    /// End the group [`LayoutHistory::begin`] started.
+    /// End the open burst, folding it into one step.
     fn end(&mut self);
     /// How many steps undo and redo can take.
     fn depth(&self) -> (usize, usize);

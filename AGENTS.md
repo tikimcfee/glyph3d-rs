@@ -168,12 +168,13 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     `<host>/<ns>/<id>` and cols/rows are the durable size (another viewer's take
     never reaches it), per the multiview spec draft. Terminals coming and going
     and termd's answers are `sys:` commits, kept but never undone. Loro is the
-    document, change log and sync; undo is the crate's own field-level steps
-    (2026-12-03: Loro's `UndoManager` split an agent's group around a person's
-    commit and put back fields others had changed since,
-    `tests/loro_two_managers.rs`). An agent's group has no timer: it closes
-    when the agent ends it or begins again, or when its rmuxai record, once
-    seen, goes ended or gone. Depends on `wall-core`, `loro` and `serde_json`.
+    document, change log and sync; undo is linear and exact (2026-12-03): a
+    step is the whole layout before and after, an agent's burst folds into one
+    step from its begin to its end (a person's steps during it included, and
+    undo says so), no timer or bus closes a burst, and another begin ends it.
+    Loro's `UndoManager` is not used (`tests/loro_two_managers.rs` says why).
+    Snapshots are capped at 8 MB (~32 KB each at 200 terminals).
+    Depends on `wall-core`, `loro` and `serde_json`.
   - `crates/agent-feed` — background `rmuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over

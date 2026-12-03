@@ -2649,6 +2649,8 @@ impl App {
                 changed |= self.panels.sync_after_pass(wall, panel_egui_keys);
                 if !panel_verbs.is_empty() {
                     let lookup = screen_lookup(|id| terms.screen(id));
+                    // The palette, menus and panels are a person's hands.
+                    wall.set_person_input(true);
                     for verb in &panel_verbs {
                         if verb.starts_with("wall.status") {
                             status_opened = true;
@@ -2659,6 +2661,7 @@ impl App {
                         };
                         self.panels.record_verb_reply(verb, &reply.text);
                     }
+                    wall.set_person_input(false);
                     changed = true;
                 }
                 if let Some(agents) = &mut self.agents {

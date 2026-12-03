@@ -4763,10 +4763,10 @@ impl wall_core::history::LayoutHistory for HistoryLog {
             .push(format!("{} | {what} | {}", by.label(), sizes.join(",")));
         true
     }
-    fn undo(&mut self) -> Result<Option<wall_core::history::LayoutProjection>, String> {
+    fn undo(&mut self) -> Result<Option<wall_core::history::Undone>, String> {
         Ok(None)
     }
-    fn redo(&mut self) -> Result<Option<wall_core::history::LayoutProjection>, String> {
+    fn redo(&mut self) -> Result<Option<wall_core::history::Undone>, String> {
         Ok(None)
     }
     fn begin(&mut self, _by: &wall_core::history::Actor) -> Result<(), String> {
@@ -4804,43 +4804,25 @@ fn an_agents_group_waits_for_the_agent_however_long_it_thinks() {
     h.wall.tick(0.016, h.now_ms);
     h.run_ok(&format!("terminal.move {t1} 20 10"));
     assert_eq!(log.steps_by("agent:x").len(), 2, "{:?}", log.lines());
-    let refused = h.wall.run("wall.history.begin agent y");
-    assert!(refused.is_err() && refused.text.contains("agent:x"), "{}", refused.text);
+    assert!(h.wall.run("wall.history.end agent y").is_err(), "not y's burst");
     h.run_ok("wall.history.end agent x");
 }
 
-/// An agent seen on the bus that then ends closes its group; the person's
-/// next move is the person's. An agent the bus never shows keeps its group.
+/// The palette's, menus' and panels' verbs are a person's hands, even during
+/// an agent's burst.
 #[test]
-fn an_agents_group_closes_when_its_agent_leaves_the_bus() {
+fn a_persons_panel_verbs_during_an_agents_burst_are_the_persons() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     let log = with_history_log(&mut h);
-    let snap = |status: &str| AgentsSnapshot {
-        host: Some("laptop-2".into()),
-        agents: vec![AgentRecord {
-            name: "x".into(),
-            host: Some("laptop-2".into()),
-            live: true,
-            status: Some(status.into()),
-            ..AgentRecord::default()
-        }],
-        ..AgentsSnapshot::default()
-    };
-    h.run_ok("wall.history.begin agent local-model");
-    h.wall.set_bus_snapshot(Some(snap("idle")), "");
-    h.run_ok(&format!("terminal.move {t1} 5 5"));
-    assert_eq!(log.steps_by("agent:local-model").len(), 1, "never on the bus: still open");
-    h.run_ok("wall.history.end agent local-model");
-
     h.run_ok("wall.history.begin agent x");
-    h.wall.set_bus_snapshot(Some(snap("processing")), "");
-    h.run_ok(&format!("terminal.move {t1} 10 10"));
-    h.wall.set_bus_snapshot(Some(snap("ended")), "");
-    h.run_ok(&format!("terminal.move {t1} 20 20"));
+    h.wall.set_person_input(true);
+    h.run_ok(&format!("wall.rename {t1} mine"));
+    h.wall.set_person_input(false);
+    h.run_ok(&format!("terminal.move {t1} 3 3"));
     let lines = log.lines();
-    assert!(lines.last().unwrap().starts_with("person | terminal.move"), "{lines:?}");
-    h.run_ok("wall.history.begin agent y");
+    assert!(lines.iter().any(|l| l.starts_with("person | wall.rename")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("agent:x | terminal.move")), "{lines:?}");
 }
 
 /// A person's drag in the middle of an agent's burst is the person's own step:
@@ -4865,7 +4847,7 @@ fn a_persons_drag_during_an_agent_group_is_the_persons_own_step() {
         "the drag is the person's: {lines:?}"
     );
     assert!(log.steps_by("agent:x").is_empty(), "{lines:?}");
-    assert!(!lines.contains(&"end".to_string()), "the agent's group stays open: {lines:?}");
+    assert!(!lines.contains(&"end".to_string()), "the agent's burst stays open: {lines:?}");
 }
 
 /// Only the group's maker closes it by name; a second end is refused.

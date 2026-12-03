@@ -10,37 +10,41 @@
 //! change is one Loro commit whose message is `BY\tWHAT` ([`Actor::label`] and
 //! the verb line): the log `wall.history` reads, and what devices sync.
 //!
-//! Undo is this history's own, not Loro's `UndoManager` (2026-12-03): Loro's
-//! groups split whenever another commit lands between two of a group's (an
-//! agent's burst interrupted by a person's drag became two undo items), and
-//! its map undo puts a field back even after someone else changed it since
-//! (measured: `tests/loro_two_managers.rs`). Here a step is the fields one
-//! change set, each with its value before and after, and an agent's whole
-//! burst is one step however many changes interleave with it. Undoing a step
-//! puts back only the fields that still hold its value: a field another
-//! actor, a device or termd has changed since stays as it is. A step none of
-//! whose fields can be put back (its terminals closed) is passed over. Steps
-//! are this device's: another device's changes reach here as imports and are
-//! never undone from here.
+//! Undo is linear and exact (2026-12-03). A step is the whole layout
+//! before and after one change; undo puts back the newest step's before,
+//! redo its after, and nothing else: the wall only ever returns to a state
+//! it was in (less terminals since closed). An agent's burst
+//! (`wall.history.begin` ... `.end`) is folded into one step from the layout
+//! at its begin to the layout at its end, a person's steps made during it
+//! included, and undoing it says how many of those it took back. Loro's own
+//! `UndoManager` is not used: its groups split around any commit landing
+//! inside them, and its map undo puts a field back over someone else's later
+//! change (`tests/loro_two_managers.rs`); merging field by field above it
+//! made states the wall was never in (a terminal in two groups). Undo that
+//! leaves another device's changes alone comes back with sync.
 //!
 //! A `sys:` change (a terminal appearing or going, termd answering a resize,
 //! the wall settling after an undo) is kept in the document and the log and
-//! is no step; a field it changes becomes the value the step that last set it
-//! came to, so termd rounding an ask does not stop that ask being undone. An
-//! undo or redo is logged by `undo` / `redo`, with the step's maker in what.
+//! is no step: it is part of the next step's before. Undo and redo are logged
+//! by `undo` / `redo`.
 
-use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 use serde_json::Value;
-use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, TermLayout};
+use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, TermLayout, Undone};
 use wall_core::store::WallGroup;
 
 const TERMINALS: &str = "terminals";
 const GROUPS: &str = "groups";
-/// How many steps undo keeps.
+/// A root map whose one key a log note writes, so the note is a commit.
+const NOTES: &str = "notes";
+/// How many steps undo keeps, at most.
 const MAX_STEPS: usize = 500;
+/// And how much memory their snapshots may take (2026-12-03: a 200-terminal
+/// wall's snapshot is ~32 KB, so ~250 steps there, all 500 at 100 or fewer).
+const MAX_BYTES: usize = 8 << 20;
 
 /// One field of the layout: a terminal's `x`, `y`, `cols`, `rows`, `name` or
 /// `hidden`, or a whole group.
@@ -50,17 +54,55 @@ enum Field {
     Group(String),
 }
 
-/// What one step changed: each field's value before and after. `Null` for a
-/// group means it did not exist.
-type Changes = BTreeMap<Field, (Value, Value)>;
-
-/// One undoable step: one person's change, or an agent's whole burst.
+/// One undoable step: the whole layout before and after it.
 #[derive(Clone, Debug)]
 struct Step {
-    serial: u64,
     by: String,
     what: String,
-    changes: Changes,
+    before: Arc<LayoutProjection>,
+    after: Arc<LayoutProjection>,
+    /// For an agent's folded burst: how many of its own changes it holds,
+    /// and the makers of the other steps folded into it.
+    burst: Option<(usize, Vec<String>)>,
+    /// About how much memory `after` holds (`before` is the step below's).
+    bytes: usize,
+}
+
+/// About how much memory a snapshot holds.
+fn snapshot_bytes(p: &LayoutProjection) -> usize {
+    let terms: usize = p
+        .terminals
+        .iter()
+        .map(|(id, t)| id.len() + t.name.as_ref().map_or(0, String::len) + 96)
+        .sum();
+    let groups: usize = p
+        .groups
+        .iter()
+        .map(|(gid, g)| gid.len() + g.name.len() + 160 + g.members.iter().map(|m| m.len() + 88).sum::<usize>())
+        .sum();
+    terms + groups
+}
+
+impl Step {
+    fn said(&self) -> String {
+        match &self.burst {
+            None => format!("{}: {}", self.by, self.what),
+            Some((own, others)) => {
+                let mut said = format!("{}'s burst ({own} change(s))", self.by);
+                if !others.is_empty() {
+                    let mut makers: Vec<&str> = others.iter().map(String::as_str).collect();
+                    makers.sort_unstable();
+                    makers.dedup();
+                    said.push_str(&format!(
+                        ", and {} change(s) by {} made during it",
+                        others.len(),
+                        makers.join(", ")
+                    ));
+                }
+                said
+            }
+        }
+    }
 }
 
 /// A layout history kept in a Loro document.
@@ -71,10 +113,11 @@ pub struct LoroHistory {
     prefix: String,
     undo: Vec<Step>,
     redo: Vec<Step>,
-    /// The open group: its maker, and the serial of the step its changes go
-    /// into (none until its first change, or after that step is undone).
-    open: Option<(String, Option<u64>)>,
-    next_serial: u64,
+    /// The layout as last recorded, `sys:` changes included: the next step's
+    /// before. Steps next to each other share it.
+    last: Arc<LayoutProjection>,
+    /// The open burst: its maker, and where in `undo` it began.
+    open: Option<(String, usize)>,
 }
 
 impl Default for LoroHistory {
@@ -100,8 +143,8 @@ impl LoroHistory {
             prefix: format!("{host}/{ns}/"),
             undo: Vec::new(),
             redo: Vec::new(),
+            last: Arc::new(LayoutProjection::default()),
             open: None,
-            next_serial: 0,
         }
     }
 
@@ -177,7 +220,7 @@ impl LoroHistory {
     /// Write `layout` into the document and commit it as `by`'s; the fields
     /// it changed. Terminals appearing and going are committed apart, as a
     /// system change, and are never in a step.
-    fn write(&self, layout: &LayoutProjection, what: &str, by: &Actor) -> Changes {
+    fn write(&self, layout: &LayoutProjection, what: &str, by: &str) -> bool {
         let terms = self.doc.get_map(TERMINALS);
         let mut barrier = false;
         let present: Vec<String> = terms
@@ -205,13 +248,13 @@ impl LoroHistory {
             self.commit(&Actor::System("terminals".into()).label(), what);
         }
 
-        let mut changes = Changes::new();
+        let mut changed = false;
         for (id, t) in &layout.terminals {
             for (name, after) in term_values(t) {
                 let f = Field::Term(id.clone(), name);
                 let Some(before) = self.get(&f) else { continue };
                 if before != after && self.set(&f, &after) {
-                    changes.insert(f, (before, after));
+                    changed = true;
                 }
             }
         }
@@ -233,13 +276,13 @@ impl LoroHistory {
             let f = Field::Group(gid);
             let before = self.get(&f).unwrap_or(Value::Null);
             if before != after && self.set(&f, &after) {
-                changes.insert(f, (before, after));
+                changed = true;
             }
         }
-        if !changes.is_empty() {
-            self.commit(&by.label(), what);
+        if changed {
+            self.commit(by, what);
         }
-        changes
+        changed
     }
 
     fn commit(&self, by: &str, what: &str) {
@@ -247,22 +290,52 @@ impl LoroHistory {
         self.doc.commit();
     }
 
-    /// Put back each field of `step` that still holds its `from` value
-    /// (`before` when redoing, `after` when undoing) to its other value; how
-    /// many were put back.
-    fn replay(&self, step: &Step, undoing: bool) -> usize {
-        let mut put = 0;
-        for (f, (before, after)) in &step.changes {
-            let (from, to) = if undoing { (after, before) } else { (before, after) };
-            if self.get(f).as_ref() == Some(from) && self.set(f, to) {
-                put += 1;
-            }
+    /// Fold the open burst into one step: from the layout at its begin to
+    /// the layout now, the other makers' steps made during it included.
+    /// `ended_by` names the maker whose begin cut it short, for the log.
+    fn fold(&mut self, ended_by: Option<&str>) {
+        let Some((owner, mark)) = self.open.take() else { return };
+        let mark = mark.min(self.undo.len());
+        if let Some(by) = ended_by {
+            self.note(&format!("{owner}'s burst ended by {by}'s begin"));
         }
-        if put > 0 {
-            let verb = if undoing { "undo" } else { "redo" };
-            self.commit(verb, &format!("{}: {}", step.by, step.what));
+        let steps: Vec<Step> = self.undo.drain(mark..).collect();
+        let (Some(before), Some(after)) = (
+            steps.first().map(|s| s.before.clone()),
+            steps.last().map(|s| s.after.clone()),
+        ) else {
+            return;
+        };
+        let own = steps.iter().filter(|s| s.by == owner).count();
+        let others: Vec<String> = steps.iter().filter(|s| s.by != owner).map(|s| s.by.clone()).collect();
+        if own == 0 {
+            // Nothing of the agent's: the steps stay as they were.
+            self.undo.extend(steps);
+            return;
         }
-        put
+        let what = steps.iter().filter(|s| s.by == owner).map(|s| s.what.as_str()).collect::<Vec<_>>().join("; ");
+        let bytes = snapshot_bytes(&after);
+        let folded = Step {
+            by: owner,
+            what,
+            before,
+            after,
+            burst: Some((own, others)),
+            bytes,
+        };
+        self.undo.push(folded);
+    }
+
+    /// A line in the log that changes no layout.
+    fn note(&self, text: &str) {
+        let _ = self.doc.get_map(NOTES).insert("last", text);
+        self.commit("sys:history", text);
+    }
+
+    /// Put `to` in the document as an undo or redo, and make it the last.
+    fn go_to(&mut self, to: Arc<LayoutProjection>, verb: &str, said: &str) {
+        self.write(&to, said, verb);
+        self.last = to;
     }
 }
 
@@ -327,96 +400,65 @@ fn read_term(m: &LoroMap) -> Option<TermLayout> {
 
 impl LayoutHistory for LoroHistory {
     fn record(&mut self, layout: &LayoutProjection, what: &str, by: &Actor) -> bool {
-        let changes = self.write(layout, what, by);
-        if changes.is_empty() {
+        self.write(layout, what, &by.label());
+        if *self.last == *layout {
             return false;
         }
+        let after = Arc::new(layout.clone());
         if matches!(by, Actor::System(_)) {
-            // termd answering an ask, or the wall settling an undo: the field
-            // is now what the step that set it came to, so undo still finds
-            // it the step's, and redo the undo's.
-            for (f, (before, after)) in &changes {
-                if let Some(s) = self.undo.iter_mut().rev().find(|s| s.changes.contains_key(f)) {
-                    if let Some(e) = s.changes.get_mut(f) {
-                        if e.1 == *before {
-                            e.1 = after.clone();
-                        }
-                    }
-                }
-                if let Some(s) = self.redo.iter_mut().rev().find(|s| s.changes.contains_key(f)) {
-                    if let Some(e) = s.changes.get_mut(f) {
-                        if e.0 == *before {
-                            e.0 = after.clone();
-                        }
-                    }
-                }
-            }
+            self.last = after;
             return false;
         }
-        let label = by.label();
-        // An open group's maker adds to its step, wherever it sits now, and
-        // the step moves to the top: its last change is the newest.
-        if let Some((owner, step)) = self.open.as_mut() {
-            if *owner == label {
-                let at = step.and_then(|serial| self.undo.iter().position(|s| s.serial == serial));
-                if let Some(at) = at {
-                    let mut s = self.undo.remove(at);
-                    for (f, (before, after)) in changes {
-                        s.changes
-                            .entry(f)
-                            .and_modify(|e| e.1 = after.clone())
-                            .or_insert((before, after));
-                    }
-                    s.what = what.to_string();
-                    self.undo.push(s);
-                    self.redo.clear();
-                    return true;
-                }
-                *step = Some(self.next_serial);
-            }
-        }
-        self.undo.push(Step { serial: self.next_serial, by: label, what: what.to_string(), changes });
-        self.next_serial += 1;
+        self.undo.push(Step {
+            by: by.label(),
+            what: what.to_string(),
+            before: self.last.clone(),
+            after: after.clone(),
+            burst: None,
+            bytes: snapshot_bytes(&after),
+        });
+        self.last = after;
         self.redo.clear();
-        if self.undo.len() > MAX_STEPS {
-            self.undo.remove(0);
+        let mut total: usize = self.undo.iter().map(|s| s.bytes).sum();
+        while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || total > MAX_BYTES) {
+            total -= self.undo.remove(0).bytes;
+            if let Some((_, mark)) = self.open.as_mut() {
+                *mark = mark.saturating_sub(1);
+            }
         }
         true
     }
 
-    fn undo(&mut self) -> Result<Option<LayoutProjection>, String> {
-        while let Some(step) = self.undo.pop() {
-            if let Some((_, open)) = self.open.as_mut() {
-                if *open == Some(step.serial) {
-                    // The group stays open; its next change starts a new step.
-                    *open = None;
-                }
-            }
-            if self.replay(&step, true) > 0 {
-                self.redo.push(step);
-                return Ok(Some(self.layout()));
-            }
+    fn undo(&mut self) -> Result<Option<Undone>, String> {
+        let Some(step) = self.undo.pop() else { return Ok(None) };
+        if let Some((_, mark)) = self.open.as_mut() {
+            *mark = (*mark).min(self.undo.len());
         }
-        Ok(None)
+        let said = step.said();
+        self.go_to(step.before.clone(), "undo", &said);
+        let layout = (*step.before).clone();
+        self.redo.push(step);
+        Ok(Some(Undone { layout, said }))
     }
 
-    fn redo(&mut self) -> Result<Option<LayoutProjection>, String> {
-        while let Some(step) = self.redo.pop() {
-            if self.replay(&step, false) > 0 {
-                self.undo.push(step);
-                return Ok(Some(self.layout()));
-            }
-        }
-        Ok(None)
+    fn redo(&mut self) -> Result<Option<Undone>, String> {
+        let Some(step) = self.redo.pop() else { return Ok(None) };
+        let said = step.said();
+        self.go_to(step.after.clone(), "redo", &said);
+        let layout = (*step.after).clone();
+        self.undo.push(step);
+        Ok(Some(Undone { layout, said }))
     }
 
     fn begin(&mut self, by: &Actor) -> Result<(), String> {
-        self.open = Some((by.label(), None));
+        let label = by.label();
+        self.fold(Some(&label));
+        self.open = Some((label, self.undo.len()));
         Ok(())
     }
 
     fn end(&mut self) {
-        self.open = None;
+        self.fold(None);
     }
 
     fn depth(&self) -> (usize, usize) {
