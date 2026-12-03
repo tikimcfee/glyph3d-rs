@@ -1,5 +1,6 @@
 use super::*;
-use loro::ExportMode;
+use wall_core::history::TermLayout;
+use wall_core::store::WallGroup;
 use wall_core::config::GroupLayout;
 
 fn term(x: f64, cols: u32) -> TermLayout {
@@ -21,17 +22,17 @@ fn bot() -> Actor {
     Actor::Agent("wall-agent".into())
 }
 
-fn undo(h: &mut LoroHistory) -> Option<LayoutProjection> {
+fn undo(h: &mut LinearHistory) -> Option<LayoutProjection> {
     h.undo().unwrap().map(|u| u.layout)
 }
 
-fn redo(h: &mut LoroHistory) -> Option<LayoutProjection> {
+fn redo(h: &mut LinearHistory) -> Option<LayoutProjection> {
     h.redo().unwrap().map(|u| u.layout)
 }
 
 #[test]
 fn a_move_undoes_and_redoes_and_an_unchanged_layout_makes_no_step() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     let a = layout(&[("t1", term(0.0, 80))]);
     assert!(!h.record(&a, "start", &Actor::System("start".into())));
     let b = layout(&[("t1", term(10.0, 80))]);
@@ -47,7 +48,7 @@ fn a_move_undoes_and_redoes_and_an_unchanged_layout_makes_no_step() {
 
 #[test]
 fn termds_rounded_answer_is_part_of_the_next_steps_before_and_undo_returns_to_the_ask_before() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
     h.record(&layout(&[("t1", term(0.0, 100))]), "wall.resize t1 100 24", &ivan());
     assert!(!h.record(&layout(&[("t1", term(0.0, 99))]), "termd answered", &Actor::System("termd".into())));
@@ -60,7 +61,7 @@ fn termds_rounded_answer_is_part_of_the_next_steps_before_and_undo_returns_to_th
 
 #[test]
 fn an_agents_burst_is_one_step_and_the_log_says_who_did_what() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
     h.record(&layout(&[("t1", term(5.0, 80))]), "wall.move t1 5 0", &ivan());
     h.begin(&bot()).unwrap();
@@ -81,7 +82,7 @@ fn an_agents_burst_is_one_step_and_the_log_says_who_did_what() {
 
 #[test]
 fn undoing_a_burst_takes_back_the_persons_steps_made_during_it_and_says_so() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     let two = |a: f64, b: f64| layout(&[("t1", term(a, 80)), ("t2", term(b, 80))]);
     h.record(&two(0.0, 0.0), "start", &Actor::System("start".into()));
     h.begin(&bot()).unwrap();
@@ -120,7 +121,7 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
         l.groups.insert("g2".into(), group(g2));
         l
     };
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&with(&["a", "b"], &["c"], 0.0), "start", &Actor::System("start".into()));
     h.begin(&bot()).unwrap();
     h.record(&with(&["a"], &["c", "b"], 0.0), "move b to g2", &bot());
@@ -142,7 +143,7 @@ fn every_undo_reverts_exactly_the_newest_step_and_redo_keeps_them_all() {
     // The reviewer's case: P0 moves t2; the agent moves t1 to 1; a person
     // moves t1 to 5 (P1); the agent moves t1 to 8. No step is dropped.
     let two = |t1: f64, t2: f64| layout(&[("t1", term(t1, 80)), ("t2", term(t2, 80))]);
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&two(0.0, 0.0), "start", &Actor::System("start".into()));
     h.record(&two(0.0, 3.0), "P0", &ivan());
     h.record(&two(1.0, 3.0), "A1", &bot());
@@ -159,7 +160,7 @@ fn every_undo_reverts_exactly_the_newest_step_and_redo_keeps_them_all() {
 
 #[test]
 fn undo_inside_an_open_burst_is_a_plain_undo_and_the_burst_folds_what_remains() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
     h.begin(&bot()).unwrap();
     h.record(&layout(&[("t1", term(10.0, 80))]), "m1", &bot());
@@ -174,7 +175,7 @@ fn undo_inside_an_open_burst_is_a_plain_undo_and_the_burst_folds_what_remains() 
 
 #[test]
 fn another_begin_ends_an_open_burst_and_the_log_says_whose() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
     h.begin(&Actor::Agent("x".into())).unwrap();
     h.record(&layout(&[("t1", term(10.0, 80))]), "m1", &Actor::Agent("x".into()));
@@ -190,7 +191,7 @@ fn another_begin_ends_an_open_burst_and_the_log_says_whose() {
 
 #[test]
 fn a_closed_terminal_is_a_barrier_and_undo_steps_over_it() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&layout(&[("t1", term(0.0, 80)), ("t2", term(50.0, 80))]), "start", &Actor::System("start".into()));
     h.record(&layout(&[("t1", term(0.0, 80)), ("t2", term(70.0, 80))]), "move t2", &ivan());
     assert!(!h.record(&layout(&[("t2", term(70.0, 80))]), "t1 ended", &Actor::System("terminals".into())));
@@ -199,28 +200,65 @@ fn a_closed_terminal_is_a_barrier_and_undo_steps_over_it() {
 }
 
 #[test]
-fn each_wall_keeps_to_its_own_host_and_namespace_keys_in_a_shared_doc() {
-    let mut mac = LoroHistory::for_wall("IL-Air-M2", "rs-wall");
-    let mut hub = LoroHistory::for_wall("monolith1", "rs-wall");
-    mac.record(&layout(&[("t1", term(0.0, 80))]), "start", &ivan());
-    hub.record(&layout(&[("t1", term(99.0, 120))]), "start", &ivan());
-    hub.doc().import(&mac.doc().export(ExportMode::all_updates()).unwrap()).unwrap();
-    mac.doc().import(&hub.doc().export(ExportMode::all_updates()).unwrap()).unwrap();
+fn the_log_keeps_the_newest_entries_up_to_its_bound() {
+    let mut h = LinearHistory::new();
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    for i in 1..=(MAX_LOG + 10) {
+        h.record(
+            &layout(&[("t1", term(i as f64, 80))]),
+            &format!("move {i}"),
+            &ivan(),
+        );
+    }
+    let all = h.log(usize::MAX, None);
+    assert_eq!(all.len(), MAX_LOG);
+    assert_eq!(
+        all[0].what,
+        format!("move {}", MAX_LOG + 10),
+        "newest first"
+    );
+    assert_eq!(all[MAX_LOG - 1].what, "move 11", "the oldest went first");
+    assert!(all
+        .windows(2)
+        .all(|w| w[0].id.parse::<u64>().unwrap() > w[1].id.parse::<u64>().unwrap()));
+    assert_eq!(h.log(3, Some("person")).len(), 3);
+}
 
-    assert_eq!(mac.layout().terminals["t1"].x, 0.0);
-    assert_eq!(hub.layout().terminals["t1"].x, 99.0);
-    let keys: Vec<String> = mac.doc().get_map(TERMINALS).keys().map(|k| k.to_string()).collect();
-    assert!(keys.contains(&"IL-Air-M2/rs-wall/t1".to_string()), "{keys:?}");
-    assert!(keys.contains(&"monolith1/rs-wall/t1".to_string()), "{keys:?}");
-    mac.record(&layout(&[("t1", term(1.0, 80))]), "move", &ivan());
-    hub.doc().import(&mac.doc().export(ExportMode::all_updates()).unwrap()).unwrap();
-    assert_eq!(hub.layout().terminals["t1"].x, 99.0);
-    assert_eq!(hub.doc().get_map(TERMINALS).len(), 2);
+#[test]
+fn terminals_coming_and_going_are_logged_apart_from_the_change_they_came_with() {
+    let mut h = LinearHistory::new();
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    h.record(
+        &layout(&[("t1", term(5.0, 80)), ("t2", term(0.0, 80))]),
+        "spawn and move",
+        &ivan(),
+    );
+    let log: Vec<(String, String)> = h
+        .log(10, None)
+        .into_iter()
+        .map(|e| (e.by, e.what))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            ("person".to_string(), "spawn and move".to_string()),
+            ("sys:terminals".to_string(), "spawn and move".to_string()),
+            ("sys:terminals".to_string(), "start".to_string()),
+        ]
+    );
 }
 
 #[test]
 fn the_steps_kept_are_capped_by_their_snapshots_memory() {
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     let big = |x: f64| {
         let terms: Vec<(String, TermLayout)> = (0..400).map(|i| (format!("t{i}"), term(x, 80))).collect();
         LayoutProjection { terminals: terms.into_iter().collect(), groups: Default::default() }
@@ -238,7 +276,7 @@ fn the_steps_kept_are_capped_by_their_snapshots_memory() {
 fn a_step_redone_inside_a_burst_is_not_folded_into_it() {
     // The reviewer's case: P0 moves t2; begin; undo; redo; the agent moves t1; end.
     let two = |t1: f64, t2: f64| layout(&[("t1", term(t1, 80)), ("t2", term(t2, 80))]);
-    let mut h = LoroHistory::new();
+    let mut h = LinearHistory::new();
     h.record(&two(0.0, 0.0), "start", &Actor::System("start".into()));
     h.record(&two(0.0, 7.0), "P0", &ivan());
     h.begin(&bot()).unwrap();

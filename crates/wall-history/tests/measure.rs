@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use wall_core::wall::{TerminalAppeared, Wall, WallOptions};
-use wall_history::LoroHistory;
+use wall_history::LinearHistory;
 
 fn big_wall(history: bool) -> Wall {
     let mut wall = Wall::in_memory(WallOptions::default());
@@ -17,7 +17,7 @@ fn big_wall(history: bool) -> Wall {
         wall.run(format!("wall.group {}", ids.join(" ")).as_str());
     }
     if history {
-        wall.set_history(Box::new(LoroHistory::new()));
+        wall.set_history(Box::new(LinearHistory::new()));
     }
     wall
 }

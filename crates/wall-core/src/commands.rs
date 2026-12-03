@@ -698,7 +698,7 @@ pub trait WallApi {
     fn show(&mut self, id: &str) -> Result<(), String>;
 
     // ── Layout history (`wall.undo`, `wall.redo`, `wall.history`) ─────────
-    /// Undo this device's last layout step; what was undone.
+    /// Undo the last layout step; what was undone.
     fn history_undo(&mut self) -> Result<String, String> {
         Err(NO_HISTORY.into())
     }
@@ -3051,7 +3051,7 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
         router,
         "wall.undo",
         "",
-        "Undo this device's last layout change (a move, resize, name, hide or group change; an agent's burst is one)",
+        "Undo the last layout change (a move, resize, name, hide or group change; an agent's burst is one)",
         |_args, wall| {
             let said = wall.history_undo()?;
             let (u, r) = wall.history_depth();

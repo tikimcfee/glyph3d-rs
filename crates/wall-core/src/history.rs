@@ -10,8 +10,9 @@
 //! wall applies through its own setters (positions, resizes asked of termd,
 //! hidden, names, groups).
 //!
-//! The history itself is another crate's (`wall-history`, over a Loro
-//! document), so this crate keeps to `serde` and `term-cells`. Spawning and
+//! The history itself is another crate's (`wall-history`, linear and in
+//! memory), so this crate keeps to `serde` and `term-cells`; a history that
+//! syncs, if one comes, goes behind the same trait. Spawning and
 //! closing a terminal are not undoable (a closed program does not come back):
 //! a terminal the wall no longer has is skipped when a step is applied, and one
 //! the step does not know is left where it is.
@@ -42,7 +43,7 @@ pub struct LayoutProjection {
     pub groups: BTreeMap<String, WallGroup>,
 }
 
-/// Who made a step: a person (and the device), an agent, or the system
+/// Who made a step: a person (and, when named, where), an agent, or the system
 /// settling what it was asked (termd answering a resize, an undo applied).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Actor {
@@ -68,7 +69,7 @@ impl Actor {
 /// One recorded step, as `wall.history` lists it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
-    /// Opaque, stable step id (`peer:counter`).
+    /// Opaque entry id, rising with each entry.
     pub id: String,
     /// Who made it ([`Actor::label`]).
     pub by: String,

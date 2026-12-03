@@ -2,14 +2,14 @@
 
 use wall_core::model::WallEffect;
 use wall_core::wall::{TerminalAppeared, Wall, WallOptions};
-use wall_history::LoroHistory;
+use wall_history::LinearHistory;
 
 fn wall_with(ids: &[&str]) -> Wall {
     let mut wall = Wall::in_memory(WallOptions::default());
     for id in ids {
         wall.terminal_appeared(TerminalAppeared::adopted(*id, 80, 24));
     }
-    wall.set_history(Box::new(LoroHistory::new()));
+    wall.set_history(Box::new(LinearHistory::new()));
     wall
 }
 

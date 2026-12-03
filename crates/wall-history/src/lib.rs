@@ -1,14 +1,7 @@
-//! The wall's layout history over a Loro document (2026-12-02): undo, redo and
-//! a log a person or the wall agent can read, and the document other devices
-//! will sync.
-//!
-//! The document mirrors [`LayoutProjection`], each wall's entries keyed
-//! `<host>/<ns>/<id>` (multiview SPEC §3.1): a root map `terminals` of one map
-//! per terminal (`x`, `y`, `cols`, `rows`, `name`, `hidden`), so two devices
-//! changing different fields of one terminal both keep theirs, and a root map
-//! `groups` of each group as its JSON (a group changes as one value). Every
-//! change is one Loro commit whose message is `BY\tWHAT` ([`Actor::label`] and
-//! the verb line): the log `wall.history` reads, and what devices sync.
+//! The wall's layout history (2026-12-02): undo, redo and a log a person or
+//! the wall agent can read. Kept in memory, for one wall: nothing syncs or
+//! persists. Sync, when it comes, comes back behind
+//! [`wall_core::history::LayoutHistory`].
 //!
 //! Undo is linear and exact (2026-12-03). A step is the whole layout
 //! before and after one change; undo puts back the newest step's before,
@@ -16,43 +9,31 @@
 //! it was in (less terminals since closed). An agent's burst
 //! (`wall.history.begin` ... `.end`) is folded into one step from the layout
 //! at its begin to the layout at its end, a person's steps made during it
-//! included, and undoing it says how many of those it took back. Loro's own
-//! `UndoManager` is not used: its groups split around any commit landing
-//! inside them, and its map undo puts a field back over someone else's later
-//! change (`tests/loro_two_managers.rs`); merging field by field above it
-//! made states the wall was never in (a terminal in two groups). Undo that
-//! leaves another device's changes alone comes back with sync.
+//! included, and undoing it says how many of those it took back. Merging
+//! field by field instead made states the wall was never in (a terminal in
+//! two groups).
 //!
-//! A `sys:` change (a terminal appearing or going, termd answering a resize,
-//! the wall settling after an undo) is kept in the document and the log and
-//! is no step: it is part of the next step's before. Undo and redo are logged
-//! by `undo` / `redo`.
+//! The log is a bounded list of who changed the layout and with what
+//! ([`Actor::label`] and the verb line), newest last. A `sys:` change (a
+//! terminal appearing or going, termd answering a resize, the wall settling
+//! after an undo) is logged and is no step: it is part of the next step's
+//! before. Undo and redo are logged by `undo` / `redo`, and terminals
+//! appearing or going by `sys:terminals`, apart from the change they came
+//! with.
 
-use std::ops::ControlFlow;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
-use serde_json::Value;
-use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, TermLayout, Undone};
-use wall_core::store::WallGroup;
+use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
 
-const TERMINALS: &str = "terminals";
-const GROUPS: &str = "groups";
-/// A root map whose one key a log note writes, so the note is a commit.
-const NOTES: &str = "notes";
 /// How many steps undo keeps, at most.
 const MAX_STEPS: usize = 500;
 /// And how much memory their snapshots may take (2026-12-03: a 200-terminal
 /// wall's snapshot is ~32 KB, so ~250 steps there, all 500 at 100 or fewer).
 const MAX_BYTES: usize = 8 << 20;
-
-/// One field of the layout: a terminal's `x`, `y`, `cols`, `rows`, `name` or
-/// `hidden`, or a whole group.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Field {
-    Term(String, &'static str),
-    Group(String),
-}
+/// How many log entries are kept, at most; the oldest go first.
+const MAX_LOG: usize = 2000;
 
 /// One undoable step: the whole layout before and after it.
 #[derive(Clone, Debug)]
@@ -81,7 +62,9 @@ fn snapshot_bytes(p: &LayoutProjection) -> usize {
     let groups: usize = p
         .groups
         .iter()
-        .map(|(gid, g)| gid.len() + g.name.len() + 160 + g.members.iter().map(|m| m.len() + 88).sum::<usize>())
+        .map(|(gid, g)| {
+            gid.len() + g.name.len() + 160 + g.members.iter().map(|m| m.len() + 88).sum::<usize>()
+        })
         .sum();
     terms + groups
 }
@@ -108,12 +91,9 @@ impl Step {
     }
 }
 
-/// A layout history kept in a Loro document.
-pub struct LoroHistory {
-    doc: LoroDoc,
-    /// `<host>/<ns>/`: this wall's keys in the shared document (multiview SPEC
-    /// §3.1), so walls of several hosts and namespaces can share one doc.
-    prefix: String,
+/// A layout history kept in memory.
+#[derive(Default)]
+pub struct LinearHistory {
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// The layout as last recorded, `sys:` changes included: the next step's
@@ -122,186 +102,32 @@ pub struct LoroHistory {
     /// The open burst: its maker and id.
     open: Option<(String, u64)>,
     next_burst: u64,
+    /// Who changed what, newest last, at most [`MAX_LOG`].
+    log: VecDeque<HistoryEntry>,
+    /// The next log entry's id.
+    next_entry: u64,
 }
 
-impl Default for LoroHistory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LoroHistory {
-    /// An empty history for a wall with no host or namespace (tests, a
-    /// scratch wall): its keys are `local/-/<id>`.
+impl LinearHistory {
+    /// An empty history; the wall's first record takes its layout.
     pub fn new() -> Self {
-        Self::for_wall("local", "-")
-    }
-
-    /// An empty history for the wall of termd namespace `ns` on `host`
-    /// (rmuxai's bus host name); the wall's first record takes its layout.
-    pub fn for_wall(host: &str, ns: &str) -> Self {
-        let doc = LoroDoc::new();
-        doc.set_record_timestamp(true);
-        Self {
-            doc,
-            prefix: format!("{host}/{ns}/"),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            last: Arc::new(LayoutProjection::default()),
-            open: None,
-            next_burst: 0,
-        }
-    }
-
-    /// The document, for syncing it with other devices.
-    pub fn doc(&self) -> &LoroDoc {
-        &self.doc
-    }
-
-    /// The layout the document holds now.
-    pub fn layout(&self) -> LayoutProjection {
-        let mut out = LayoutProjection::default();
-        let terms = self.doc.get_map(TERMINALS);
-        for key in terms.keys() {
-            let Some(id) = key.strip_prefix(self.prefix.as_str()) else { continue };
-            if let Some(m) = child_map(&terms, &key) {
-                if let Some(t) = read_term(&m) {
-                    out.terminals.insert(id.to_string(), t);
-                }
-            }
-        }
-        let groups = self.doc.get_map(GROUPS);
-        for key in groups.keys() {
-            let Some(gid) = key.strip_prefix(self.prefix.as_str()) else { continue };
-            if let Some(ValueOrContainer::Value(LoroValue::String(s))) = groups.get(&key) {
-                if let Ok(g) = serde_json::from_str::<WallGroup>(&s) {
-                    out.groups.insert(gid.to_string(), g);
-                }
-            }
-        }
-        out
-    }
-
-    fn key(&self, id: &str) -> String {
-        format!("{}{id}", self.prefix)
-    }
-
-    /// A field's value in the document now; `None` when its terminal is gone.
-    fn get(&self, f: &Field) -> Option<Value> {
-        match f {
-            Field::Term(id, name) => {
-                let m = child_map(&self.doc.get_map(TERMINALS), &self.key(id))?;
-                Some(match m.get(name) {
-                    Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
-                    _ => Value::Null,
-                })
-            }
-            Field::Group(gid) => Some(match self.doc.get_map(GROUPS).get(&self.key(gid)) {
-                Some(ValueOrContainer::Value(LoroValue::String(s))) => Value::String(s.to_string()),
-                _ => Value::Null,
-            }),
-        }
-    }
-
-    /// Set a field; false when its terminal is gone.
-    fn set(&self, f: &Field, v: &Value) -> bool {
-        match f {
-            Field::Term(id, name) => {
-                let Some(m) = child_map(&self.doc.get_map(TERMINALS), &self.key(id)) else {
-                    return false;
-                };
-                m.insert(name, json_to_loro(v)).is_ok()
-            }
-            Field::Group(gid) => {
-                let groups = self.doc.get_map(GROUPS);
-                match v {
-                    Value::String(s) => groups.insert(&self.key(gid), s.as_str()).is_ok(),
-                    _ => groups.delete(&self.key(gid)).is_ok(),
-                }
-            }
-        }
-    }
-
-    /// Write `layout` into the document and commit it as `by`'s; the fields
-    /// it changed. Terminals appearing and going are committed apart, as a
-    /// system change, and are never in a step.
-    fn write(&self, layout: &LayoutProjection, what: &str, by: &str) -> bool {
-        let terms = self.doc.get_map(TERMINALS);
-        let mut barrier = false;
-        let present: Vec<String> = terms
-            .keys()
-            .filter(|k| k.starts_with(self.prefix.as_str()))
-            .map(|k| k.to_string())
-            .collect();
-        for key in &present {
-            if !layout.terminals.contains_key(&key[self.prefix.len()..]) {
-                let _ = terms.delete(key);
-                barrier = true;
-            }
-        }
-        for (id, t) in &layout.terminals {
-            if terms.get(&self.key(id)).is_none() {
-                if let Ok(m) = terms.insert_container(&self.key(id), LoroMap::new()) {
-                    for (name, v) in term_values(t) {
-                        let _ = m.insert(name, json_to_loro(&v));
-                    }
-                    barrier = true;
-                }
-            }
-        }
-        if barrier {
-            self.commit(&Actor::System("terminals".into()).label(), what);
-        }
-
-        let mut changed = false;
-        for (id, t) in &layout.terminals {
-            for (name, after) in term_values(t) {
-                let f = Field::Term(id.clone(), name);
-                let Some(before) = self.get(&f) else { continue };
-                if before != after && self.set(&f, &after) {
-                    changed = true;
-                }
-            }
-        }
-        let had: Vec<String> = self
-            .doc
-            .get_map(GROUPS)
-            .keys()
-            .filter(|k| k.starts_with(self.prefix.as_str()))
-            .map(|k| k[self.prefix.len()..].to_string())
-            .collect();
-        let mut gids: Vec<String> = layout.groups.keys().cloned().collect();
-        gids.extend(had.into_iter().filter(|g| !layout.groups.contains_key(g)));
-        for gid in gids {
-            let after = layout
-                .groups
-                .get(&gid)
-                .and_then(|g| serde_json::to_string(g).ok())
-                .map_or(Value::Null, Value::String);
-            let f = Field::Group(gid);
-            let before = self.get(&f).unwrap_or(Value::Null);
-            if before != after && self.set(&f, &after) {
-                changed = true;
-            }
-        }
-        if changed {
-            self.commit(by, what);
-        }
-        changed
-    }
-
-    fn commit(&self, by: &str, what: &str) {
-        self.doc.set_next_commit_message(&format!("{by}\t{what}"));
-        self.doc.commit();
+        Self::default()
     }
 
     /// Fold the open burst into one step: from the layout at its begin to
     /// the layout now, the other makers' steps made during it included.
     /// `ended_by` names the maker whose begin cut it short, for the log.
     fn fold(&mut self, ended_by: Option<&str>) {
-        let Some((owner, id)) = self.open.take() else { return };
+        let Some((owner, id)) = self.open.take() else {
+            return;
+        };
         let mark = self.undo.len()
-            - self.undo.iter().rev().take_while(|s| s.burst_id == Some(id)).count();
+            - self
+                .undo
+                .iter()
+                .rev()
+                .take_while(|s| s.burst_id == Some(id))
+                .count();
         if let Some(by) = ended_by {
             self.note(&format!("{owner}'s burst ended by {by}'s begin"));
         }
@@ -313,13 +139,22 @@ impl LoroHistory {
             return;
         };
         let own = steps.iter().filter(|s| s.by == owner).count();
-        let others: Vec<String> = steps.iter().filter(|s| s.by != owner).map(|s| s.by.clone()).collect();
+        let others: Vec<String> = steps
+            .iter()
+            .filter(|s| s.by != owner)
+            .map(|s| s.by.clone())
+            .collect();
         if own == 0 {
             // Nothing of the agent's: the steps stay as they were.
             self.undo.extend(steps);
             return;
         }
-        let what = steps.iter().filter(|s| s.by == owner).map(|s| s.what.as_str()).collect::<Vec<_>>().join("; ");
+        let what = steps
+            .iter()
+            .filter(|s| s.by == owner)
+            .map(|s| s.what.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         let bytes = snapshot_bytes(&after);
         let folded = Step {
             by: owner,
@@ -333,84 +168,57 @@ impl LoroHistory {
         self.undo.push(folded);
     }
 
-    /// A line in the log that changes no layout.
-    fn note(&self, text: &str) {
-        let _ = self.doc.get_map(NOTES).insert("last", text);
-        self.commit("sys:history", text);
+    /// Log one line.
+    fn note_as(&mut self, by: &str, what: &str) {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.log.push_back(HistoryEntry {
+            id: self.next_entry.to_string(),
+            by: by.to_string(),
+            what: what.to_string(),
+            at,
+        });
+        self.next_entry += 1;
+        if self.log.len() > MAX_LOG {
+            self.log.pop_front();
+        }
     }
 
-    /// Put `to` in the document as an undo or redo, and make it the last.
+    /// A line in the log that changes no layout.
+    fn note(&mut self, text: &str) {
+        self.note_as("sys:history", text);
+    }
+
+    /// Log the change from the last layout to `to` as `by`'s: terminals
+    /// appearing or going first, as `sys:terminals`, then the rest of it.
+    fn log_change(&mut self, to: &LayoutProjection, what: &str, by: &str) {
+        let from = self.last.clone();
+        if !from.terminals.keys().eq(to.terminals.keys()) {
+            self.note_as(&Actor::System("terminals".into()).label(), what);
+        }
+        let moved = to
+            .terminals
+            .iter()
+            .any(|(id, t)| from.terminals.get(id).is_some_and(|was| was != t));
+        if moved || from.groups != to.groups {
+            self.note_as(by, what);
+        }
+    }
+
+    /// Make `to` the last layout, as an undo or redo.
     fn go_to(&mut self, to: Arc<LayoutProjection>, verb: &str, said: &str) {
-        self.write(&to, said, verb);
+        self.log_change(&to, said, verb);
         self.last = to;
     }
 }
 
-fn term_values(t: &TermLayout) -> [(&'static str, Value); 6] {
-    [
-        ("x", serde_json::json!(t.x)),
-        ("y", serde_json::json!(t.y)),
-        ("cols", serde_json::json!(i64::from(t.cols))),
-        ("rows", serde_json::json!(i64::from(t.rows))),
-        ("name", t.name.clone().map_or(Value::Null, Value::String)),
-        ("hidden", Value::Bool(t.hidden)),
-    ]
-}
-
-fn loro_to_json(v: &LoroValue) -> Value {
-    match v {
-        LoroValue::Double(d) => serde_json::json!(*d),
-        LoroValue::I64(i) => serde_json::json!(*i),
-        LoroValue::Bool(b) => Value::Bool(*b),
-        LoroValue::String(s) => Value::String(s.to_string()),
-        _ => Value::Null,
-    }
-}
-
-fn json_to_loro(v: &Value) -> LoroValue {
-    match v {
-        Value::Bool(b) => LoroValue::Bool(*b),
-        Value::Number(n) if n.is_i64() => LoroValue::I64(n.as_i64().unwrap_or(0)),
-        Value::Number(n) => LoroValue::Double(n.as_f64().unwrap_or(0.0)),
-        Value::String(s) => LoroValue::from(s.as_str()),
-        _ => LoroValue::Null,
-    }
-}
-
-fn child_map(parent: &LoroMap, key: &str) -> Option<LoroMap> {
-    match parent.get(key) {
-        Some(ValueOrContainer::Container(c)) => c.into_map().ok(),
-        _ => None,
-    }
-}
-
-fn read_term(m: &LoroMap) -> Option<TermLayout> {
-    let num = |k: &str| match m.get(k) {
-        Some(ValueOrContainer::Value(LoroValue::Double(v))) => Some(v),
-        Some(ValueOrContainer::Value(LoroValue::I64(v))) => Some(v as f64),
-        _ => None,
-    };
-    let name = match m.get("name") {
-        Some(ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
-        _ => None,
-    };
-    let hidden = matches!(m.get("hidden"), Some(ValueOrContainer::Value(LoroValue::Bool(true))));
-    Some(TermLayout {
-        x: num("x")?,
-        y: num("y")?,
-        cols: num("cols")? as u32,
-        rows: num("rows")? as u32,
-        name,
-        hidden,
-    })
-}
-
-impl LayoutHistory for LoroHistory {
+impl LayoutHistory for LinearHistory {
     fn record(&mut self, layout: &LayoutProjection, what: &str, by: &Actor) -> bool {
-        self.write(layout, what, &by.label());
         if *self.last == *layout {
             return false;
         }
+        self.log_change(layout, what, &by.label());
         let after = Arc::new(layout.clone());
         if matches!(by, Actor::System(_)) {
             self.last = after;
@@ -435,7 +243,9 @@ impl LayoutHistory for LoroHistory {
     }
 
     fn undo(&mut self) -> Result<Option<Undone>, String> {
-        let Some(step) = self.undo.pop() else { return Ok(None) };
+        let Some(step) = self.undo.pop() else {
+            return Ok(None);
+        };
         let said = step.said();
         self.go_to(step.before.clone(), "undo", &said);
         let layout = (*step.before).clone();
@@ -444,7 +254,9 @@ impl LayoutHistory for LoroHistory {
     }
 
     fn redo(&mut self) -> Result<Option<Undone>, String> {
-        let Some(step) = self.redo.pop() else { return Ok(None) };
+        let Some(step) = self.redo.pop() else {
+            return Ok(None);
+        };
         let said = step.said();
         self.go_to(step.after.clone(), "redo", &said);
         let layout = (*step.after).clone();
@@ -469,29 +281,13 @@ impl LayoutHistory for LoroHistory {
     }
 
     fn log(&self, n: usize, by: Option<&str>) -> Vec<HistoryEntry> {
-        let mut out = Vec::new();
-        let heads: Vec<_> = self.doc.oplog_frontiers().iter().collect();
-        if n == 0 || heads.is_empty() {
-            return out;
-        }
-        let _ = self.doc.travel_change_ancestors(&heads, &mut |change| {
-            let msg = change.message.as_deref().unwrap_or("");
-            let (who, what) = msg.split_once('\t').unwrap_or(("", msg));
-            if by.is_none_or(|p| who.starts_with(p)) {
-                out.push(HistoryEntry {
-                    id: format!("{}:{}", change.id.peer, change.id.counter),
-                    by: who.to_string(),
-                    what: what.to_string(),
-                    at: change.timestamp,
-                });
-            }
-            if out.len() >= n {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
-        out
+        self.log
+            .iter()
+            .rev()
+            .filter(|e| by.is_none_or(|p| e.by.starts_with(p)))
+            .take(n)
+            .cloned()
+            .collect()
     }
 }
 

@@ -158,23 +158,24 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     plus `wallctl [--ns NAME] wall.import <file>` live or offline). Its library
     modules use `std` alone and `wallctl` adds `wall-core` only for offline
     store import: must not depend on a window, GPU, emulator, or `termd-client`.
-  - `crates/wall-history` (2026-12-02, spike) — the wall's layout history over
-    a Loro CRDT document (`loro` 1.x): `wall.undo`, `wall.redo`, `wall.history
+  - `crates/wall-history` (2026-12-02) — the wall's layout history, kept in
+    memory for one wall (nothing syncs or persists): `wall.undo`, `wall.redo`, `wall.history
     [n] [by]` and `wall.history.begin agent NAME` / `.end` (an agent's burst is
     one step). `wall_core::history` is the seam (`LayoutProjection`, the
     `LayoutHistory` trait), so `wall-core` keeps its dependencies: after each
     verb, gesture and chord the wall hands the history its layout, and a change
-    is one step labelled with the verb and who ran it. Keys are
-    `<host>/<ns>/<id>` and cols/rows are the durable size (another viewer's take
-    never reaches it), per the multiview spec draft. Terminals coming and going
-    and termd's answers are `sys:` commits, kept but never undone. Loro is the
-    document, change log and sync; undo is linear and exact (2026-12-03): a
+    is one step labelled with the verb and who ran it. Cols/rows are the
+    durable size (another viewer's take never reaches it), per the multiview
+    spec draft. Terminals coming and going and termd's answers are `sys:`
+    entries, logged but never undone. The log is a bounded list of who changed
+    what; undo is linear and exact (2026-12-03): a
     step is the whole layout before and after, an agent's burst folds into one
     step from its begin to its end (a person's steps during it included, and
     undo says so), no timer or bus closes a burst, and another begin ends it.
-    Loro's `UndoManager` is not used (`tests/loro_two_managers.rs` says why).
-    Snapshots are capped at 8 MB (~32 KB each at 200 terminals).
-    Depends on `wall-core`, `loro` and `serde_json`.
+    Snapshots are capped at 8 MB (~32 KB each at 200 terminals). It ran over
+    a Loro document until 2026-12-03, which only mirrored the layout and held
+    the log; sync, when it comes, goes behind `LayoutHistory`. Depends on
+    `wall-core` alone.
   - `crates/agent-feed` — background `rmuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over
