@@ -745,6 +745,12 @@ pub trait PointerHost {
 
     /// Drop tiled member `id` into its nearest tile and re-tile (`WallGroups.dropMember`).
     fn drop_tiled_member(&mut self, _id: &str) {}
+    /// The frontmost group whose frame holds `world`, other than `except`.
+    fn group_frame_at(&self, _world: Point, _except: Option<&str>) -> Option<String> {
+        None
+    }
+    /// Move terminal `id` into group `group_id`, out of any group it was in.
+    fn move_into_group(&mut self, _id: &str, _group_id: &str) {}
 
     /// Re-apply `id`'s group layout after a cancelled pane drag or tiled resize (`WallGroups.relayoutOf`).
     fn relayout_member_group(&mut self, _id: &str) {}
@@ -1141,6 +1147,9 @@ struct ActiveDrag {
     start_pos: Option<Point>,
     moved: bool,
     drop: Option<DropPreview>,
+    /// Another group a dragged terminal's title bar is over: releasing there
+    /// moves the terminal into it.
+    into_group: Option<String>,
     payload: DragPayload,
 }
 
@@ -1901,6 +1910,7 @@ impl WallPointer {
                 if let Some(drag) = self.drag.as_mut() {
                     drag.drop = drop;
                 }
+                self.track_group_drop(host, &term_id, world);
             }
             GestureKind::Press => {
                 let moved = self.drag.as_ref().is_some_and(|d| d.moved);
@@ -1931,6 +1941,7 @@ impl WallPointer {
                         drag.drop = drop;
                     }
                 }
+                self.track_group_drop(host, &term_id, world);
             }
             GestureKind::Resize => {
                 let step = self.snap_step_for_terminal(host, Some(&term_id), event.mods);
@@ -2064,6 +2075,14 @@ impl WallPointer {
                     host.selection_made(&id);
                 }
             }
+            DragPayload::Pane { id, .. } | DragPayload::Press { id, .. }
+                if drag.moved && drag.into_group.is_some() && host.has_terminal(&id) =>
+            {
+                host.set_hovered_group(None);
+                if let Some(gid) = drag.into_group.as_deref() {
+                    host.move_into_group(&id, gid);
+                }
+            }
             DragPayload::Pane { id, .. } => {
                 if !host.has_terminal(&id) {
                     return;
@@ -2122,6 +2141,9 @@ impl WallPointer {
         let Some(drag) = self.end_drag(host) else {
             return;
         };
+        if drag.into_group.is_some() {
+            host.set_hovered_group(None);
+        }
         match drag.payload {
             DragPayload::Program => self.mouse.cancel(host),
             DragPayload::Press { id, .. } if drag.moved && host.has_terminal(&id) => {
@@ -2320,6 +2342,7 @@ impl WallPointer {
             start_pos,
             moved: false,
             drop: None,
+            into_group: None,
             payload,
         });
     }
@@ -2431,6 +2454,21 @@ impl WallPointer {
         }
         if let Some(at) = host.cell_at(&id, screen_x, screen_y) {
             host.select_extend(&id, at.x, at.y);
+        }
+    }
+
+    /// While a terminal is dragged by its title bar: whether the pointer is
+    /// over another group's frame, lit as its hovered header, in which case
+    /// the in-group drop preview gives way to it.
+    fn track_group_drop(&mut self, host: &mut impl PointerHost, id: &str, world: Point) {
+        let own = host.group_of(id);
+        let into = host.group_frame_at(world, own.as_deref());
+        host.set_hovered_group(into.as_deref());
+        if let Some(drag) = self.drag.as_mut() {
+            if into.is_some() {
+                drag.drop = None;
+            }
+            drag.into_group = into;
         }
     }
 

@@ -1703,7 +1703,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.group.add",
         "<gid> <id…>",
-        "Add terminals to a group",
+        "Add terminals to a group, moving them out of any other (one undo step)",
         |args, wall| {
             let gid = args.first().map_or("", String::as_str);
             let rest = args.get(1..).unwrap_or(&[]);

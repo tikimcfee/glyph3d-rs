@@ -280,3 +280,30 @@ fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is()
     let log = wall.run("wall.history 5 sys:resync");
     assert!(!log.data.unwrap()["entries"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
+    let mut wall = wall_with(&["t1", "t2", "t3", "t4"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "wall.group t3 t4");
+    let g1 = wall.store().group_of("t1").unwrap().to_owned();
+    let g2 = wall.store().group_of("t3").unwrap().to_owned();
+    ok(&mut wall, &format!("wall.group.layout {g2} split"));
+    ok(&mut wall, &format!("wall.group.move {g2} 300 0"));
+    let before = wall.store().groups().clone();
+
+    ok(&mut wall, &format!("wall.group.add {g2} t1"));
+    assert_eq!(wall.store().group_of("t1"), Some(g2.as_str()));
+    let moved = wall.store().groups().clone();
+
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().group_of("t1"), Some(g1.as_str()));
+    assert_eq!(wall.store().group(&g2).unwrap().members, before[&g2].members);
+    assert_eq!(
+        wall_core::split::leaves(&wall.store().group(&g2).unwrap().split.as_ref().unwrap().tree),
+        ["t3", "t4"]
+    );
+    ok(&mut wall, "wall.redo");
+    assert_eq!(wall.store().group_of("t1"), Some(g2.as_str()));
+    assert_eq!(wall.store().group(&g2).unwrap().split, moved[&g2].split);
+}

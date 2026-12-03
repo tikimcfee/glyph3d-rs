@@ -23,7 +23,7 @@ use wall_core::menu::Verdict;
 use wall_core::model::{CellGeometry, WallEffect};
 use wall_core::names::MAP_LABEL_PAD_X_PX;
 use wall_core::pointer::{
-    Buttons, CursorIcon, MouseAction, PointerEvent, ProgramMouseButton, TerminalMouseEvent,
+    Buttons, CursorIcon, GestureKind, MouseAction, PointerEvent, ProgramMouseButton, TerminalMouseEvent,
     WheelEvent,
 };
 use wall_core::scroll::DeltaMode;
@@ -1172,6 +1172,58 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
     let after = size(&h, &t1);
     assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
     assert_eq!(size(&h, &t1), size(&h, &t2), "still even");
+}
+
+/// A terminal moves from one group to another by its title bar dropped on the
+/// other group's frame (the target's header lit while over it), or by
+/// `wall.group.add`; the drag is the person's one step.
+#[test]
+fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
+    let mut h = Harness::new();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let (t1, t2, t3, t4) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.group {t3} {t4}"));
+    let g1 = h.wall.groups().group_of(t1).expect("g1");
+    let g2 = h.wall.groups().group_of(t3).expect("g2");
+    assert_ne!(g1, g2);
+    h.run_ok(&format!("wall.group.layout {g2} split"));
+    h.run_ok(&format!("wall.group.move {g2} 300 0"));
+    // Close enough that a title bar is taller than the edge-grab band.
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    let log = with_history_log(&mut h);
+
+    // Drag t1's title bar onto g2's frame.
+    let f = h.frame();
+    let bar1 = f.title_bars.iter().find(|b| &b.terminal_id == t1).expect("t1 bar").rect;
+    let g2_frame = f.groups.iter().find(|g| g.id == g2).expect("g2 frame").frame_rect;
+    let from = h.screen_pt(rect_center(bar1));
+    let to = h.screen_pt(rect_center(g2_frame));
+    let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mid = h.ptr(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mid, &h.screens);
+    let over = h.ptr(to, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert_eq!(h.wall.pointer().active_gesture(), Some(GestureKind::Press));
+    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "the target group's header is lit");
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(h.wall.hovered_group_id(), None);
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
+    let g2_members = &h.wall.store().group(&g2).unwrap().members;
+    assert!(g2_members.contains(t1) && g2_members.len() == 3, "{g2_members:?}");
+    assert_eq!(h.wall.store().group(&g1).unwrap().members, vec![t2.clone()]);
+    assert!(log.lines().iter().any(|l| l.starts_with("person | pointer")), "{:?}", log.lines());
+
+    // The verb: t3 out of the split into the tile (its undo is in
+    // wall-history's tests/wall_undo.rs, over the real history).
+    h.run_ok(&format!("wall.group.add {g1} {t3}"));
+    assert_eq!(h.wall.groups().group_of(t3).as_deref(), Some(g1.as_str()));
+    let split = h.wall.store().group(&g2).unwrap().split.clone().unwrap();
+    assert!(!wall_core::split::leaves(&split.tree).contains(t3), "t3 left g2's tree");
 }
 
 #[test]
