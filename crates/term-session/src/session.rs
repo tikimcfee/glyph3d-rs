@@ -5,7 +5,7 @@ use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
 use crate::hub::HubInner;
 use crate::inbox::SessionInbox;
 use glyph_vt::{Theme, Vt};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -252,6 +252,9 @@ pub(crate) enum AsyncCmd {
     },
     Input { handle: u32, id: String, bytes: Vec<u8> },
     Paste { handle: u32, id: String, text: String },
+    /// Posted by a per-paste worker thread when `termd.paste` finishes for `handle` so the IO
+    /// worker can release any held input commands queued behind that paste for the same terminal.
+    PasteDone { handle: u32, gen: u64 },
     View {
         handle: u32,
         id: String,
@@ -746,9 +749,11 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a paste in strict FIFO order with preceding and following keys/inputs/views
-    /// without blocking the window thread; `termd.paste` streams large payloads in chunks
-    /// on the IO worker thread so later keys never overtake the paste.
+    /// Queues a paste in strict per-terminal FIFO order with preceding and following keys/inputs
+    /// without blocking the window thread or other terminals. The paste runs on its own worker
+    /// thread (because `termd.paste` blocks if a PTY stops reading), while the IO worker holds
+    /// only this terminal's subsequent input commands until the paste completes; other terminals
+    /// and lifecycle commands such as `Kill` continue uninterrupted.
     pub fn send_paste(&self, text: String) {
         if self.is_ended() || text.is_empty() {
             return;
@@ -1431,17 +1436,121 @@ fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bo
     true
 }
 
+struct ActivePaste {
+    gen: u64,
+    held: VecDeque<AsyncCmd>,
+}
+
+fn send_immediate_input(termd: &TermdHandle, cmd: AsyncCmd) {
+    match cmd {
+        AsyncCmd::Key { handle, id, key } => {
+            if let Err(e) = termd.key(handle, &key) {
+                log::warn!("terminal {id}: key {:?} was not sent: {e}", key.code);
+            }
+        }
+        AsyncCmd::Mouse { handle, id, mouse } => {
+            if let Err(e) = termd.mouse(handle, &mouse) {
+                log::warn!("terminal {id}: mouse event was not sent: {e}");
+            }
+        }
+        AsyncCmd::Input { handle, id, bytes } => {
+            if let Err(e) = termd.input(handle, &bytes) {
+                log::warn!("terminal {id}: input was not sent: {e}");
+            }
+        }
+        _ => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper spawning per-terminal paste worker and tracking held per-handle input"
+)]
+fn start_paste(
+    termd: &TermdHandle,
+    queue: &Arc<AsyncCmdQueue>,
+    active_pastes: &mut HashMap<u32, ActivePaste>,
+    next_paste_gen: &mut u64,
+    handle: u32,
+    id: String,
+    text: String,
+    held: VecDeque<AsyncCmd>,
+) {
+    let gen = *next_paste_gen;
+    *next_paste_gen = next_paste_gen.wrapping_add(1);
+    let termd_bg = termd.clone();
+    let queue_bg = Arc::clone(queue);
+    let id_for_log = id.clone();
+    match thread::Builder::new().name("term-paste".into()).spawn(move || {
+        if let Err(e) = termd_bg.paste(handle, &text) {
+            log::warn!("terminal {id}: paste was not sent: {e}");
+        }
+        queue_bg.push(AsyncCmd::PasteDone { handle, gen });
+    }) {
+        Ok(_) => {
+            active_pastes.insert(handle, ActivePaste { gen, held });
+        }
+        Err(e) => {
+            log::warn!("terminal {id_for_log}: could not spawn paste worker: {e}");
+            for pending in held {
+                send_immediate_input(termd, pending);
+            }
+        }
+    }
+}
+
 pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>) {
+    let mut active_pastes: HashMap<u32, ActivePaste> = HashMap::new();
+    let mut next_paste_gen: u64 = 1;
+
     while let Some(cmd) = queue.pop() {
         match cmd {
-            AsyncCmd::Key { handle, id, key } => {
-                if let Err(e) = termd.key(handle, &key) {
-                    log::warn!("terminal {id}: key {:?} was not sent: {e}", key.code);
+            AsyncCmd::Key { handle, .. }
+            | AsyncCmd::Mouse { handle, .. }
+            | AsyncCmd::Input { handle, .. } => {
+                if let Some(ap) = active_pastes.get_mut(&handle) {
+                    ap.held.push_back(cmd);
+                } else {
+                    send_immediate_input(&termd, cmd);
                 }
             }
-            AsyncCmd::Mouse { handle, id, mouse } => {
-                if let Err(e) = termd.mouse(handle, &mouse) {
-                    log::warn!("terminal {id}: mouse event was not sent: {e}");
+            AsyncCmd::Paste { handle, id, text } => {
+                if let Some(ap) = active_pastes.get_mut(&handle) {
+                    ap.held.push_back(AsyncCmd::Paste { handle, id, text });
+                } else {
+                    start_paste(
+                        &termd,
+                        &queue,
+                        &mut active_pastes,
+                        &mut next_paste_gen,
+                        handle,
+                        id,
+                        text,
+                        VecDeque::new(),
+                    );
+                }
+            }
+            AsyncCmd::PasteDone { handle, gen } => {
+                if active_pastes.get(&handle).is_some_and(|ap| ap.gen == gen) {
+                    let mut ap = active_pastes.remove(&handle).expect("checked above");
+                    while let Some(next) = ap.held.pop_front() {
+                        match next {
+                            AsyncCmd::Paste { handle, id, text } => {
+                                start_paste(
+                                    &termd,
+                                    &queue,
+                                    &mut active_pastes,
+                                    &mut next_paste_gen,
+                                    handle,
+                                    id,
+                                    text,
+                                    ap.held,
+                                );
+                                break;
+                            }
+                            other => send_immediate_input(&termd, other),
+                        }
+                    }
                 }
             }
             AsyncCmd::Resize {
@@ -1454,16 +1563,6 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.resize(handle, cols, rows) {
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
-                }
-            }
-            AsyncCmd::Input { handle, id, bytes } => {
-                if let Err(e) = termd.input(handle, &bytes) {
-                    log::warn!("terminal {id}: input was not sent: {e}");
-                }
-            }
-            AsyncCmd::Paste { handle, id, text } => {
-                if let Err(e) = termd.paste(handle, &text) {
-                    log::warn!("terminal {id}: paste was not sent: {e}");
                 }
             }
             AsyncCmd::View { handle, id, view, shared, wake } => match termd.view(handle, view) {
@@ -1497,6 +1596,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
             }
             AsyncCmd::Unsubscribe { handle } => {
+                active_pastes.remove(&handle);
                 let _ = termd.unsubscribe(handle);
             }
         }

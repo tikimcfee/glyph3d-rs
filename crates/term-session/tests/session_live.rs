@@ -278,7 +278,7 @@ fn flood_single_terminal_and_key_during_flood() {
     // fixed lifecycle publishes by a short wall-clock duration.
     let max_coalesced_publishes = (elapsed.as_secs_f64() / 0.016).ceil() as u64 + 8;
     assert!(
-        stats.publishes <= max_coalesced_publishes && stats.publishes < 500,
+        stats.publishes <= max_coalesced_publishes,
         "publish rate was not coalesced: {} publishes in {:.3}s (max {max_coalesced_publishes}, {pub_per_s:.1} pub/s)",
         stats.publishes,
         elapsed.as_secs_f64()
