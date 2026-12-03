@@ -17,7 +17,7 @@ use wall_core::fullscreen::BACKDROP_OPACITY;
 use wall_core::geom::{Point, Rect};
 use wall_core::input::{Button, KeyEvent, Mods, Platform};
 use wall_core::keymap::{KeyDecision, TerminalKey};
-use wall_core::layout::{union_rect, FULLSCREEN_Z};
+use wall_core::layout::{union_rect, ResizeCursor, FULLSCREEN_Z};
 use wall_core::links::{HoveredLink, LinkKind, ScreenView};
 use wall_core::menu::Verdict;
 use wall_core::model::{CellGeometry, WallEffect};
@@ -1080,6 +1080,51 @@ fn divider_drag_resizes_split_panes() {
         cols1_after > cols1_before && cols2_after < cols2_before,
         "dragging divider right must widen t1 ({cols1_before}->{cols1_after}) and narrow t2 ({cols2_before}->{cols2_after})"
     );
+}
+
+/// A split group's frame, the padding around its panes, resizes the whole
+/// split: its edges and corners show a resize cursor, and dragging the
+/// bottom-right corner grows every pane that touches it.
+#[test]
+fn a_split_resizes_from_its_frame_edges_and_corners() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.run_ok("wall.snap off");
+    h.key_press("d", "KeyD", MODS_META);
+    let t2 = "t2".to_owned();
+    h.run_ok("wall.fit");
+    h.settle();
+    let gid = h.wall.groups().group_of(&t2).expect("split group");
+    let frame = h.frame().groups.iter().find(|g| g.id == gid).expect("group frame").frame_rect;
+    let r1 = h.wall.terminal_rect(&t1).expect("r1");
+    let r2 = h.wall.terminal_rect(&t2).expect("r2");
+    let (rows1, cols2) = (h.wall.terminal(&t1).unwrap().rows, h.wall.terminal(&t2).unwrap().cols);
+
+    let hover = |h: &mut Harness, world: Point| {
+        let s = h.screen_pt(world);
+        h.now_ms += 16.0;
+        h.wall.pointer_move(
+            &PointerEvent { x: s.x, y: s.y, buttons: Buttons::NONE, time_ms: h.now_ms, ..Default::default() },
+            &h.screens,
+        );
+        h.wall.cursor()
+    };
+    let pad = (frame.max_x - r2.max_x).max(0.5);
+    let corner = Point::new(frame.max_x - pad * 0.5, frame.min_y + pad * 0.5);
+    let bottom = Point::new((r1.min_x + r1.max_x) * 0.5, frame.min_y + pad * 0.5);
+    assert_eq!(hover(&mut h, corner), CursorIcon::Resize(ResizeCursor::NwseResize));
+    assert_eq!(hover(&mut h, bottom), CursorIcon::Resize(ResizeCursor::NsResize));
+
+    let grow = (r2.max_x - r2.min_x) * 0.5;
+    h.resizes.clear();
+    h.drag_world(corner, Point::new(corner.x + grow, corner.y - grow), MODS_NONE);
+    assert!(!h.resizes.is_empty(), "a frame drag must resize the panes");
+    let (r1b, r2b) = (h.wall.terminal_rect(&t1).unwrap(), h.wall.terminal_rect(&t2).unwrap());
+    assert!(r2b.max_x > r2.max_x + grow * 0.5, "the right edge followed: {r2:?} -> {r2b:?}");
+    assert!(r1b.min_y < r1.min_y - grow * 0.5, "the bottom edge followed: {r1:?} -> {r1b:?}");
+    assert!((r1b.min_x - r1.min_x).abs() < 1e-6 && (r1b.max_y - r1.max_y).abs() < 1e-6, "the top-left stays");
+    assert!(h.wall.terminal(&t1).unwrap().rows > rows1);
+    assert!(h.wall.terminal(&t2).unwrap().cols > cols2);
 }
 
 #[test]

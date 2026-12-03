@@ -1544,6 +1544,41 @@ impl WallCore {
         }
     }
 
+    /// Which edges of split group `gid`'s frame `point` grabs: the padding
+    /// between its panes and the frame's border, `tol` either side of the
+    /// border, with a corner reaching three bands along each edge so it is
+    /// easy to take. `None` off the frame and for any other layout.
+    fn split_frame_edges(&self, view: &ReadGroupsView<'_>, gid: &str, point: Point, zoom: f64, tol: f64) -> Option<Edges> {
+        if self.groups.get(gid).ok()?.layout != GroupLayout::Split {
+            return None;
+        }
+        let frame = self.groups.frame_rect(view, gid, zoom, None).ok()??;
+        let band = tol.max(view.group_config().group_pad);
+        let outer = crate::layout::pad_rect(frame, tol);
+        let inner = crate::layout::pad_rect(frame, -band);
+        if !outer.contains(point) || inner.contains(point) {
+            return None;
+        }
+        let corner = band * 3.0;
+        let mut edges = Edges {
+            left: point.x < frame.min_x + band,
+            right: point.x > frame.max_x - band,
+            top: point.y > frame.max_y - band,
+            bottom: point.y < frame.min_y + band,
+        };
+        if edges.left || edges.right {
+            edges.top |= point.y > frame.max_y - corner;
+            edges.bottom |= point.y < frame.min_y + corner;
+        }
+        if edges.top || edges.bottom {
+            edges.left |= point.x < frame.min_x + corner;
+            edges.right |= point.x > frame.max_x - corner;
+        }
+        edges.right &= !edges.left;
+        edges.bottom &= !edges.top;
+        Some(edges)
+    }
+
     fn with_groups<R>(&mut self, f: impl FnOnce(&mut Groups, &mut GroupsBridge<'_>) -> R) -> R {
         let mut bridge = GroupsBridge {
             model: &mut self.model,
@@ -2000,6 +2035,9 @@ impl WallCore {
                         if header.contains(point) {
                             return Some(CanvasHit::GroupHeader { group: gid });
                         }
+                    }
+                    if let Some(edges) = self.split_frame_edges(&groups_view, &gid, point, zoom, tol) {
+                        return Some(CanvasHit::GroupFrame { group: gid, edges });
                     }
                 }
             }
@@ -6099,7 +6137,7 @@ impl Wall {
                     false,
                     false,
                 ),
-                Some(CanvasHit::Divider { group, .. }) => (
+                Some(CanvasHit::Divider { group, .. } | CanvasHit::GroupFrame { group, .. }) => (
                     Some(MenuTarget::Group { id: group.clone() }),
                     false,
                     false,

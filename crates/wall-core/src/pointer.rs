@@ -16,7 +16,8 @@
 //!   `Shift`-drag on a body selects text; title-bar drag, `Alt`-drag, and map-label drag
 //!   move terminals (dropping into tiles when tiled); border drag resizes in whole cells;
 //!   group headers (and `Alt`-drag on split panes) move whole groups; split dividers,
-//!   outer split borders, and split-pane title bars rearrange splits.
+//!   outer split borders, a split's frame (edges and corners), and split-pane title
+//!   bars rearrange or resize splits.
 //! - **Text selection**: body presses focus the terminal and count clicks within
 //!   `click_repeat_ms` and [`DRAG_SLOP_PX`] (`1` = cell stream, `2` = word, `3` = line,
 //!   `4` wraps to `1`), supporting platform block-selection modifiers (`⌘⌥` on macOS,
@@ -423,6 +424,9 @@ pub enum CanvasHit {
         path: SplitPath,
         axis: Axis,
     },
+    /// A split group's frame, the padding around its panes: dragging it
+    /// resizes the whole split from `edges` (two of them at a corner).
+    GroupFrame { group: String, edges: Edges },
 }
 
 impl From<Hit> for CanvasHit {
@@ -1369,6 +1373,20 @@ impl WallPointer {
                     },
                 );
             }
+            CanvasHit::GroupFrame { group, edges } => {
+                if let Some(start_rect) = host.split_rect(group) {
+                    self.start_drag(
+                        host,
+                        event,
+                        None,
+                        DragPayload::SplitResize {
+                            group: group.clone(),
+                            edges: *edges,
+                            start_rect,
+                        },
+                    );
+                }
+            }
             CanvasHit::GroupHeader { group } => {
                 host.group_drag_start(group);
                 self.start_drag(
@@ -1558,7 +1576,7 @@ impl WallPointer {
                         );
                         self.capture_current(host);
                     }
-                    CanvasHit::GroupHeader { .. } => {}
+                    CanvasHit::GroupHeader { .. } | CanvasHit::GroupFrame { .. } => {}
                     CanvasHit::Terminal { id, part } => {
                         let freeform = group_layout == GroupLayoutKind::Freeform;
                         if freeform {
@@ -2577,6 +2595,7 @@ impl WallPointer {
                 Axis::Y => CursorIcon::RowResize,
             },
             Some(CanvasHit::GroupHeader { .. }) => CursorIcon::Move,
+            Some(CanvasHit::GroupFrame { edges, .. }) => CursorIcon::Resize(edge_cursor(*edges)),
             Some(_) if mods.shift => CursorIcon::Copy,
             Some(CanvasHit::Terminal { part, .. })
                 if (mods.alt && !is_block) || *part == HitPart::Title =>
