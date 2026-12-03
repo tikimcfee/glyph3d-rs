@@ -1056,6 +1056,7 @@ impl App {
             let _s = super::startup::span("wall_store_load");
             if opts.namespace.is_some() { Wall::open(store, namespace.clone(), rules) } else { Wall::in_memory(rules) }
         };
+        wall.set_history(Box::new(wall_history::LoroHistory::for_wall(&history_host(), &namespace)));
         if let Some(info) = &self.run_mode_info {
             wall.set_run_mode(info.clone());
         }
@@ -1923,7 +1924,8 @@ impl App {
                 namespace: ns.clone(),
                 ..RulesOptions::default()
             };
-            let mut wall = Wall::open(dir, ns, rules);
+            let mut wall = Wall::open(dir, ns.clone(), rules);
+            wall.set_history(Box::new(wall_history::LoroHistory::for_wall(&history_host(), &ns)));
             if let Some(info) = &self.run_mode_info {
                 wall.set_run_mode(info.clone());
             }
@@ -4850,4 +4852,20 @@ fn ui_frame_matches(a: &Described, b: &Described, camera_matters: bool, canvas_m
                 x.terminal_id == y.terminal_id && (canvas_moving || x.hovered == y.hovered)
             })
     }
+}
+
+/// This host's name in the layout history's keys (`<host>/<ns>/<id>`):
+/// `G3D_HOST`, else `hostname -s`, the name rmuxai's bus knows it by.
+fn history_host() -> String {
+    if let Some(h) = std::env::var("G3D_HOST").ok().filter(|h| !h.is_empty()) {
+        return h;
+    }
+    std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|h| !h.is_empty() && !h.contains('/'))
+        .unwrap_or_else(|| "local".to_string())
 }

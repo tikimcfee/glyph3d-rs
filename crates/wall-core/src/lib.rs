@@ -24,6 +24,7 @@ pub mod dock;
 pub mod focus_publish;
 pub mod fullscreen;
 pub mod graph;
+pub mod history;
 pub mod groups;
 pub mod import;
 pub mod keymap;

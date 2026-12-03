@@ -158,6 +158,18 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     plus `wallctl [--ns NAME] wall.import <file>` live or offline). Its library
     modules use `std` alone and `wallctl` adds `wall-core` only for offline
     store import: must not depend on a window, GPU, emulator, or `termd-client`.
+  - `crates/wall-history` (2026-12-02, spike) — the wall's layout history over
+    a Loro CRDT document (`loro` 1.x): `wall.undo`, `wall.redo`, `wall.history
+    [n] [by]` and `wall.history.begin agent NAME` / `.end` (an agent's burst is
+    one step). `wall_core::history` is the seam (`LayoutProjection`, the
+    `LayoutHistory` trait), so `wall-core` keeps its dependencies: after each
+    verb, gesture and chord the wall hands the history its layout, and a change
+    is one step labelled with the verb and who ran it. Keys are
+    `<host>/<ns>/<id>` and cols/rows are the durable size (another viewer's take
+    never reaches it), per the multiview spec draft. Terminals coming and going
+    and termd's answers are `sys:` commits, kept but never undone. Undo is per
+    Loro peer, so a device undoes only its own steps. Depends on `wall-core`,
+    `loro` and `serde_json`.
   - `crates/agent-feed` — background `rmuxai` subprocess followers
     (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
     over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over

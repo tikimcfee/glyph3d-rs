@@ -1083,6 +1083,12 @@ impl WallModel {
         }
     }
 
+    /// The newest size the wall asked of termd for `id` and has had no answer
+    /// to, if any.
+    pub fn pending_resize(&self, id: &str) -> Option<(u32, u32)> {
+        self.resize_asks.get(id).and_then(|asks| asks.last().copied())
+    }
+
     /// termd reports terminal `id` at `cols` x `rows`: whether that is its size
     /// now. An answer to the newest ask, or a size no ask named (termd's own:
     /// clamped, or another client's), is; an answer to an older ask, with a
