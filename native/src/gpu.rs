@@ -179,12 +179,6 @@ pub struct GpuProfile {
     pub target_arch: &'static str,
     pub multi_draw_indirect_count: bool,
     pub timestamp_query: bool,
-    /// MAP_WRITE on storage-class buffers (unified-memory direct upload). On
-    /// Metal this is strictly a win (shared storage IS the same DRAM the GPU
-    /// reads); on discrete adapters wgpu still advertises it but a host-visible
-    /// storage buffer trades the one fast upload for slower per-frame shader
-    /// reads, so the upload path reads `backend` as well, not just this flag.
-    pub mappable_primary_buffers: bool,
     pub max_storage_buffer_binding_size: u64,
     pub max_buffer_size: u64,
 }
@@ -238,7 +232,6 @@ impl GpuProfile {
             target_arch: std::env::consts::ARCH,
             multi_draw_indirect_count: feats.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
             timestamp_query: feats.contains(wgpu::Features::TIMESTAMP_QUERY),
-            mappable_primary_buffers: feats.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
             max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size,
             max_buffer_size: lim.max_buffer_size,
         }
@@ -376,7 +369,6 @@ impl GpuProfile {
             target_arch: "test",
             multi_draw_indirect_count: false,
             timestamp_query: false,
-            mappable_primary_buffers: false,
             max_storage_buffer_binding_size: 0,
             max_buffer_size: 0,
         }
@@ -479,10 +471,40 @@ pub fn take_cpu_scope_summary(ctx: &GpuContext) -> String {
         .join(", ")
 }
 
+/// Features `gpu::init` requests from an adapter.
+///
+/// `MAPPABLE_PRIMARY_BUFFERS` is deliberately NOT requested (C25, 2026-12-02):
+/// the direct-mapped upload paths that created `STORAGE | MAP_WRITE` buffers
+/// (`device_alloc.rs`, `glyph-field/src/upload.rs`, `cubecl_chain`) were
+/// retired in October 2026. Every remaining buffer uses standard WebGPU usages
+/// (`COPY_DST | MAP_READ` readbacks, `COPY_SRC` staging, or `queue.write_buffer*`),
+/// and requesting `MAPPABLE_PRIMARY_BUFFERS` on a discrete GPU only triggers
+/// wgpu's performance-footgun warning while relaxing usage validation for no
+/// caller. Any future UMA direct-mapped buffer path must gate requesting it on
+/// `MemoryArchitecture::Unified` / `wgpu::DeviceType::IntegratedGpu`.
+fn required_device_features(
+    adapter_features: wgpu::Features,
+    profile_wanted: bool,
+) -> wgpu::Features {
+    let mut required = wgpu::Features::empty();
+    if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+        required |= wgpu::Features::TIMESTAMP_QUERY;
+    }
+    if profile_wanted && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+        required |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    }
+    // Persistent GPU pipeline cache (Vulkan `VkPipelineCache`; wgpu 30's Metal
+    // backend stubs `create_pipeline_cache` and does not advertise this feature).
+    if adapter_features.contains(wgpu::Features::PIPELINE_CACHE) {
+        required |= wgpu::Features::PIPELINE_CACHE;
+    }
+    required
+}
+
 /// Create the instance/adapter/device/queue. Requests the adapter's FULL
 /// storage-buffer/buffer-size headroom (repo-scale arenas need it) and, only
-/// under GLYPH_PROFILE=1, TIMESTAMP_QUERY. Panics when no adapter is found —
-/// there is no CPU fallback to recover to.
+/// under GLYPH_PROFILE=1, TIMESTAMP_QUERY_INSIDE_PASSES. Panics when no adapter
+/// is found — there is no CPU fallback to recover to.
 pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext {
     // A unit test that made its own device would tear it down beside the
     // others (`test_device`): refused, so no new GPU test can forget the lock.
@@ -554,29 +576,14 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
     // must never break a render.
     let profile_wanted = std::env::var_os("GLYPH_PROFILE").is_some();
     let adapter_features = adapter.features();
-    let mut required_features = wgpu::Features::empty();
-    if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
-        required_features |= wgpu::Features::TIMESTAMP_QUERY;
-    } else {
+    let required_features = required_device_features(adapter_features, profile_wanted);
+    if !required_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
         log::warn!("timestamp queries unavailable: GPU-side timing falls back to the system clock");
     }
-    if profile_wanted && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
-        required_features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
-    }
-    // MAP_WRITE on storage buffers lets the instance upload write the device
-    // buffer directly instead of wgpu's zero-fill-then-stage-then-blit path
-    // (~22% of the repo-load profile). Requested wherever the adapter offers
-    // it; the upload path still picks by backend (see GpuProfile's flag).
-    if adapter_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
-        required_features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
-    }
-    // Persistent GPU pipeline cache (Vulkan `VkPipelineCache`; wgpu 30's Metal
-    // backend stubs `create_pipeline_cache` and does not advertise this feature).
-    let has_pipeline_cache = adapter_features.contains(wgpu::Features::PIPELINE_CACHE);
-    if has_pipeline_cache {
-        required_features |= wgpu::Features::PIPELINE_CACHE;
-    }
-    log::info!("adapter features: PIPELINE_CACHE={has_pipeline_cache}");
+    log::info!(
+        "adapter features: PIPELINE_CACHE={}",
+        required_features.contains(wgpu::Features::PIPELINE_CACHE)
+    );
 
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -877,6 +884,41 @@ mod profile_tests {
         let p = GpuProfile::synthetic(wgpu::Backend::Dx12, 0x8086);
         assert!(p.key().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
         assert!(p.render_text().starts_with(&format!("key: {}\n", p.key())));
+    }
+
+    /// C25: MAPPABLE_PRIMARY_BUFFERS has no callers in the codebase; requesting
+    /// it on a discrete GPU only triggers wgpu's performance-footgun warning.
+    #[test]
+    fn mappable_primary_buffers_is_never_requested() {
+        let advertised = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+            | wgpu::Features::PIPELINE_CACHE;
+
+        let plain = required_device_features(advertised, false);
+        assert!(!plain.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
+        assert!(plain.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(plain.contains(wgpu::Features::PIPELINE_CACHE));
+        assert!(!plain.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+
+        let profiled = required_device_features(advertised, true);
+        assert!(!profiled.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
+        assert!(profiled.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+    }
+
+    /// Live-device half of C25: `gpu::init` opens a device without
+    /// `MAPPABLE_PRIMARY_BUFFERS` even when the adapter advertises it.
+    #[test]
+    fn init_does_not_enable_mappable_primary_buffers() {
+        let ctx = crate::gpu::test_device::context();
+        assert!(
+            !ctx.device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
+            "device must not enable MAPPABLE_PRIMARY_BUFFERS (adapter={:?}, device_type={:?})",
+            ctx.profile.device_name,
+            ctx.profile.device_type,
+        );
     }
 }
 
