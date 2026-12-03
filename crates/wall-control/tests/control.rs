@@ -239,19 +239,113 @@ fn two_clients_at_once_interleave_cleanly_without_head_of_line_blocking() {
     assert_eq!(final_idle.text, "OK: still-alive");
 }
 
+/// Create a genuine `S_IFSOCK` stream socket inode on disk with no listener attached,
+/// simulating a stale socket left behind by a SIGKILLed server.
+///
+/// Unlike `UnixListener::bind` + `drop`, this never calls `listen(2)`. That avoids a
+/// cross-thread race where a concurrent `Command::new(wallctl)` in the same test process
+/// inherits a listening fd during `fork()`-to-`exec()` (Linux) or `socket()`-to-`FIOCLEX`
+/// (macOS), which would otherwise keep the socket accepting connections (`AlreadyRunning`)
+/// after `drop(orphan)`.
+#[cfg(unix)]
+fn create_dead_stream_socket(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    const AF_UNIX: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const SOCK_TYPE: i32 = 1 | 0x80000; // SOCK_STREAM | SOCK_CLOEXEC
+    #[cfg(not(target_os = "linux"))]
+    const SOCK_TYPE: i32 = 1; // SOCK_STREAM
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_len: u8,
+        sun_family: u8,
+        sun_path: [u8; 104],
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_family: u16,
+        sun_path: [u8; 108],
+    }
+
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrUn, len: u32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr = SockAddrUn {
+        #[cfg(not(target_os = "linux"))]
+        sun_len: 0,
+        #[cfg(not(target_os = "linux"))]
+        sun_family: AF_UNIX as u8,
+        #[cfg(target_os = "linux")]
+        sun_family: AF_UNIX as u16,
+        #[cfg(not(target_os = "linux"))]
+        sun_path: [0u8; 104],
+        #[cfg(target_os = "linux")]
+        sun_path: [0u8; 108],
+    };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path exceeds sun_path capacity",
+        ));
+    }
+    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    let addr_len = (2 + bytes.len() + 1) as u32;
+    #[cfg(not(target_os = "linux"))]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+
+    // SAFETY: `socket` is a standard POSIX syscall taking scalar constants.
+    let fd = unsafe { socket(AF_UNIX, SOCK_TYPE, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid open socket descriptor and `addr` is a properly aligned,
+    // NUL-terminated `sockaddr_un` whose byte length is `addr_len`.
+    let rc = unsafe { bind(fd, &addr, addr_len) };
+    let bind_err = if rc < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `fd` is owned exclusively by this function and closed exactly once.
+    unsafe { close(fd) };
+    match bind_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 #[test]
 fn dead_socket_takeover_succeeds_and_live_second_server_is_refused() {
     let dir = ScratchDir::new();
     let target = dir.target("takeover");
     let sock_path = target.resolve_socket().unwrap();
 
-    // Simulate a stale socket file left behind by a SIGKILLed process: bind a raw
-    // UnixListener and drop its fd WITHOUT unlinking the socket path on disk.
-    {
-        let orphan = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        drop(orphan);
-    }
+    // Simulate a stale socket file left behind by a SIGKILLed process without calling
+    // `listen()`, so concurrent child spawns in other tests cannot keep it alive.
+    create_dead_stream_socket(&sock_path).unwrap();
     assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+    assert_eq!(
+        UnixStream::connect(&sock_path).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
 
     // First server takes over the dead stale socket cleanly.
     let app1 = StandInApp::start(&target).unwrap();

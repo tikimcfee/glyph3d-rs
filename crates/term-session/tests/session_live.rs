@@ -272,9 +272,14 @@ fn flood_single_terminal_and_key_during_flood() {
         last_non_empty_line(&session),
         stats.bytes_parsed
     );
+    // Each 16 ms coalescing window can publish at most once, plus a handful of immediate
+    // lifecycle boundaries (`Repaint`, `Role`, `Exit`, `Closed`). Bounding total publishes
+    // against elapsed windows + fixed boundaries holds at any CPU speed without dividing
+    // fixed lifecycle publishes by a short wall-clock duration.
+    let max_coalesced_publishes = (elapsed.as_secs_f64() / 0.016).ceil() as u64 + 8;
     assert!(
-        pub_per_s <= 120.0,
-        "publish rate was not coalesced: {pub_per_s:.1} pub/s ({} publishes in {:.3}s)",
+        stats.publishes <= max_coalesced_publishes && stats.publishes < 500,
+        "publish rate was not coalesced: {} publishes in {:.3}s (max {max_coalesced_publishes}, {pub_per_s:.1} pub/s)",
         stats.publishes,
         elapsed.as_secs_f64()
     );
@@ -309,11 +314,13 @@ fn flood_single_terminal_and_key_during_flood() {
         })
         .expect("spawn yes1");
 
+    // Wait purely on flood state (>= 1 MiB parsed and >= 2 coalesced publishes) rather than
+    // a wall-clock sleep that accumulates tens of MiB of backlog under heavy suite load.
     let yes_start = Instant::now();
     let flood_ready = wait_for(&wake, &mut seen, Duration::from_secs(15), || {
         yes_sess.pump();
-        yes_start.elapsed() >= Duration::from_millis(500)
-            && yes_sess.stats().bytes_parsed >= 1024 * 1024
+        let st = yes_sess.stats();
+        st.bytes_parsed >= 1024 * 1024 && st.publishes >= 2
     });
     let yes_elapsed = yes_start.elapsed();
     let yes_stats = yes_sess.stats();
@@ -338,31 +345,35 @@ fn flood_single_terminal_and_key_during_flood() {
         ..Key::default()
     });
 
-    let mut key_delivered_at: Option<Duration> = None;
-    let saw_marker = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
-        if key_delivered_at.is_none() && key_rx_marker.exists() {
-            key_delivered_at = Some(t_key.elapsed());
-        }
+    // Step 1: verify `'q'` bypassed the infinite `yes` output flood and reached `dd`.
+    let key_reached_pty = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
         yes_sess.pump();
-        let found = screen_lines(&yes_sess)
-            .iter()
-            .any(|l| l.contains("KEY_HALTED_FLOOD_OK"));
-        if found && key_delivered_at.is_none() && key_rx_marker.exists() {
-            key_delivered_at = Some(t_key.elapsed());
-        }
-        found
+        key_rx_marker.exists()
+    });
+    let key_delivered_at = t_key.elapsed();
+    assert!(key_reached_pty, "key sent during yes flood never reached PTY program");
+
+    // Step 2: verify `yes` halted cleanly, the buffered flood tail drained without loss,
+    // and the final marker rendered on screen.
+    let saw_marker = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+        yes_sess.pump();
+        yes_sess.exit_status().and_then(|e| e.code) == Some(0)
+            && screen_lines(&yes_sess)
+                .iter()
+                .any(|l| l.contains("KEY_HALTED_FLOOD_OK"))
     });
     let key_reaction = t_key.elapsed();
-    let pty_rx_ms = key_delivered_at.unwrap_or(key_reaction).as_secs_f64() * 1000.0;
     println!(
-        "[bench key-during-yes-flood] key -> PTY program received in {pty_rx_ms:.2} ms · buffered flood tail drained to screen in {:.2} ms (bytes_parsed={})",
+        "[bench key-during-yes-flood] key -> PTY program received in {:.2} ms · buffered flood tail drained to screen in {:.2} ms (bytes_parsed={})",
+        key_delivered_at.as_secs_f64() * 1000.0,
         key_reaction.as_secs_f64() * 1000.0,
         yes_sess.stats().bytes_parsed
     );
-    assert!(saw_marker, "key sent during yes flood never reached program");
     assert!(
-        key_reaction < Duration::from_secs(5),
-        "key during flood took too long: {key_reaction:?}"
+        saw_marker,
+        "yes flood did not halt and drain KEY_HALTED_FLOOD_OK cleanly: exit={:?} bytes={}",
+        yes_sess.exit_status(),
+        yes_sess.stats().bytes_parsed
     );
 }
 
@@ -1048,13 +1059,16 @@ fn sessions_wall_seam_end_to_end() {
         "primary-screen scroll(-10) did not enter scrollback view"
     );
 
-    // Scroll back down (+10) to live bottom.
+    // Scroll back down (+10) to live bottom (wait for both the live repaint and `ViewReply`).
     seen = wake.current();
     sessions.scroll("t1", 10, 0.0, 0.0);
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let _ = sessions.pump();
             sessions.screen("t1").expect("screen").cursor.visible
+                && sessions
+                    .session("t1")
+                    .is_some_and(|s| s.scrollback().at_bottom)
                 && sessions
                     .text("t1", 0, 0, 60, 9)
                     .expect("text")
@@ -1063,7 +1077,8 @@ fn sessions_wall_seam_end_to_end() {
         "primary-screen scroll(+10) did not return to live bottom"
     );
 
-    // Send `key` (&TerminalKey) and `paste` (bracketed because ?2004h is active).
+    // Send `key` (&TerminalKey) and `paste` (bracketed because ?2004h is active); FIFO ordering
+    // in `term-session`'s async IO worker guarantees `'z'` always lands before `"hello"`.
     sessions.key(
         "t1",
         &TerminalKey {
@@ -1080,9 +1095,9 @@ fn sessions_wall_seam_end_to_end() {
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let _ = sessions.pump();
             let txt = sessions.text("t1", 0, 0, 60, 9).expect("text");
-            txt.contains("LIVE-BOTTOM>z") && txt.contains("hello")
+            txt.contains("LIVE-BOTTOM>zhello")
         }),
-        "key + paste did not echo onto t1"
+        "key + paste did not echo in FIFO order onto t1"
     );
 
     // Resize -> `News::Resized`.

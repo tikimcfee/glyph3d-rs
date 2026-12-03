@@ -251,6 +251,7 @@ pub(crate) enum AsyncCmd {
         shared: Arc<SessionShared>,
     },
     Input { handle: u32, id: String, bytes: Vec<u8> },
+    Paste { handle: u32, id: String, text: String },
     View {
         handle: u32,
         id: String,
@@ -745,19 +746,18 @@ impl TerminalSession {
         });
     }
 
-    /// Spawns a background paste (chunked with `more: true` at the program's pace) so even a
-    /// multi-megabyte paste into a slow reader never stalls the window thread or subsequent keys.
+    /// Queues a paste in FIFO order behind any preceding keys/inputs/views. Small pastes run
+    /// inline on the IO worker (preserving order with following keys such as `Enter`); large
+    /// pastes spawn a chunked `term-paste` worker once prior queued commands have been sent so
+    /// a multi-megabyte paste into a slow reader never stalls subsequent keys.
     pub fn send_paste(&self, text: String) {
         if self.is_ended() || text.is_empty() {
             return;
         }
-        let termd = self.hub.termd_handle();
-        let handle = self.handle;
-        let id = self.id.clone();
-        let _ = thread::Builder::new().name("term-paste".into()).spawn(move || {
-            if let Err(e) = termd.paste(handle, &text) {
-                log::warn!("terminal {id}: paste was not sent: {e}");
-            }
+        self.hub.send_async(AsyncCmd::Paste {
+            handle: self.handle,
+            id: self.id.clone(),
+            text,
         });
     }
 
@@ -1460,6 +1460,21 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             AsyncCmd::Input { handle, id, bytes } => {
                 if let Err(e) = termd.input(handle, &bytes) {
                     log::warn!("terminal {id}: input was not sent: {e}");
+                }
+            }
+            AsyncCmd::Paste { handle, id, text } => {
+                const SMALL_PASTE_INLINE_BYTES: usize = 4096;
+                if text.len() <= SMALL_PASTE_INLINE_BYTES {
+                    if let Err(e) = termd.paste(handle, &text) {
+                        log::warn!("terminal {id}: paste was not sent: {e}");
+                    }
+                } else {
+                    let termd_bg = termd.clone();
+                    let _ = thread::Builder::new().name("term-paste".into()).spawn(move || {
+                        if let Err(e) = termd_bg.paste(handle, &text) {
+                            log::warn!("terminal {id}: paste was not sent: {e}");
+                        }
+                    });
                 }
             }
             AsyncCmd::View { handle, id, view, shared, wake } => match termd.view(handle, view) {
