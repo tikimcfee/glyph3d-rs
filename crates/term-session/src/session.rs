@@ -1493,7 +1493,15 @@ fn start_paste(
         Err(e) => {
             log::warn!("terminal {id_for_log}: could not spawn paste worker: {e}");
             for pending in held {
-                send_immediate_input(termd, pending);
+                match pending {
+                    AsyncCmd::Paste { id: dropped_id, text: dropped_text, .. } => {
+                        log::warn!(
+                            "terminal {dropped_id}: dropping queued paste ({} bytes) after paste worker spawn failure",
+                            dropped_text.len()
+                        );
+                    }
+                    other => send_immediate_input(termd, other),
+                }
             }
         }
     }
