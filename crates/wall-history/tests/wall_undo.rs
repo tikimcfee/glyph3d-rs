@@ -200,3 +200,22 @@ fn a_font_change_is_no_ones_step() {
     assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
     assert!(wall.run("wall.undo").is_err(), "the font change is not undoable");
 }
+
+#[test]
+fn an_undo_mid_burst_leaves_the_agents_group_open() {
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "wall.history.begin agent x");
+    ok(&mut wall, "terminal.move t1 10 0");
+    ok(&mut wall, "wall.undo");
+    ok(&mut wall, "terminal.move t1 20 0");
+    ok(&mut wall, "terminal.move t1 30 0");
+    ok(&mut wall, "wall.history.end agent x");
+    let log = wall.run("wall.history 10 agent");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert_eq!(whats, ["terminal.move t1 30 0", "terminal.move t1 20 0", "terminal.move t1 10 0"]);
+    // What the agent did after the undo is one step.
+    let start = at(&wall_with(&["t1"]), "t1");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start);
+}

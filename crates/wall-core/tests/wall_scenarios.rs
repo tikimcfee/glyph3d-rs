@@ -4769,7 +4769,7 @@ impl wall_core::history::LayoutHistory for HistoryLog {
     fn redo(&mut self) -> Result<Option<wall_core::history::LayoutProjection>, String> {
         Ok(None)
     }
-    fn begin(&mut self) -> Result<(), String> {
+    fn begin(&mut self, _by: &wall_core::history::Actor) -> Result<(), String> {
         self.0.lock().unwrap().push("begin".into());
         Ok(())
     }
@@ -4790,27 +4790,56 @@ fn with_history_log(h: &mut Harness) -> HistoryLog {
     log
 }
 
-/// An agent that begins a burst and dies keeps no one's steps: the group
-/// closes itself once idle, the person's later move is the person's, and the
-/// next agent can begin.
+/// No timer closes a group: an agent thinking for minutes, between reads,
+/// still makes its own steps, and its end finds its group open.
 #[test]
-fn an_agent_group_left_open_closes_itself_and_the_person_is_not_folded_in() {
+fn an_agents_group_waits_for_the_agent_however_long_it_thinks() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     let log = with_history_log(&mut h);
     h.run_ok("wall.history.begin agent x");
     h.run_ok(&format!("terminal.move {t1} 10 10"));
-    assert_eq!(log.steps_by("agent:x").len(), 1);
+    h.run_ok("wall.list");
+    h.now_ms += 10.0 * 60_000.0;
+    h.wall.tick(0.016, h.now_ms);
+    h.run_ok(&format!("terminal.move {t1} 20 10"));
+    assert_eq!(log.steps_by("agent:x").len(), 2, "{:?}", log.lines());
     let refused = h.wall.run("wall.history.begin agent y");
     assert!(refused.is_err() && refused.text.contains("agent:x"), "{}", refused.text);
+    h.run_ok("wall.history.end agent x");
+}
 
-    // The agent goes quiet past the idle limit.
-    h.now_ms += 31_000.0;
-    h.wall.tick(0.016, h.now_ms);
+/// An agent seen on the bus that then ends closes its group; the person's
+/// next move is the person's. An agent the bus never shows keeps its group.
+#[test]
+fn an_agents_group_closes_when_its_agent_leaves_the_bus() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let log = with_history_log(&mut h);
+    let snap = |status: &str| AgentsSnapshot {
+        host: Some("laptop-2".into()),
+        agents: vec![AgentRecord {
+            name: "x".into(),
+            host: Some("laptop-2".into()),
+            live: true,
+            status: Some(status.into()),
+            ..AgentRecord::default()
+        }],
+        ..AgentsSnapshot::default()
+    };
+    h.run_ok("wall.history.begin agent local-model");
+    h.wall.set_bus_snapshot(Some(snap("idle")), "");
+    h.run_ok(&format!("terminal.move {t1} 5 5"));
+    assert_eq!(log.steps_by("agent:local-model").len(), 1, "never on the bus: still open");
+    h.run_ok("wall.history.end agent local-model");
+
+    h.run_ok("wall.history.begin agent x");
+    h.wall.set_bus_snapshot(Some(snap("processing")), "");
+    h.run_ok(&format!("terminal.move {t1} 10 10"));
+    h.wall.set_bus_snapshot(Some(snap("ended")), "");
     h.run_ok(&format!("terminal.move {t1} 20 20"));
     let lines = log.lines();
     assert!(lines.last().unwrap().starts_with("person | terminal.move"), "{lines:?}");
-    assert_eq!(lines.iter().filter(|l| *l == "end").count(), 1, "{lines:?}");
     h.run_ok("wall.history.begin agent y");
 }
 
@@ -4831,13 +4860,12 @@ fn a_persons_drag_during_an_agent_group_is_the_persons_own_step() {
     let from = rect_center(bar.rect);
     h.drag_world(from, Point::new(from.x + 6.0, from.y - 3.0), MODS_NONE);
     let lines = log.lines();
-    let at = lines
-        .iter()
-        .position(|l| l.starts_with("person | pointer gesture"))
-        .unwrap_or_else(|| panic!("the drag is the person's: {lines:?}"));
-    assert_eq!(&lines[at - 1], "end", "{lines:?}");
-    assert_eq!(&lines[at + 1], "begin", "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("person | pointer gesture")),
+        "the drag is the person's: {lines:?}"
+    );
     assert!(log.steps_by("agent:x").is_empty(), "{lines:?}");
+    assert!(!lines.contains(&"end".to_string()), "the agent's group stays open: {lines:?}");
 }
 
 /// Only the group's maker closes it by name; a second end is refused.

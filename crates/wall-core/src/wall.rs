@@ -718,8 +718,9 @@ struct WallCore {
     /// The layout history, when the host keeps one (`wall.undo`, `crate::history`).
     history: Option<Box<dyn LayoutHistory>>,
     /// The open history group (`wall.history.begin`): who makes its steps,
-    /// and the `now_ms` past which, idle, it closes itself.
-    history_group: Option<(Actor, f64)>,
+    /// and whether that agent has been seen live on the bus since (so its
+    /// record going ended or gone closes the group). No timer closes it.
+    history_group: Option<(Actor, bool)>,
     /// The layout last handed to `history`, so an unchanged one costs a comparison.
     history_last: Option<LayoutProjection>,
     /// Each terminal's durable size: what it appeared at or termd answered to
@@ -3588,19 +3589,21 @@ impl WallApi for WallCore {
     }
 
     fn history_begin(&mut self, actor: Actor) -> Result<(), String> {
-        self.expire_history_group();
         if let Some((owner, _)) = &self.history_group {
-            return Err(format!(
-                "a history group is open for {}; it closes with wall.history.end or after {} s idle",
-                owner.label(),
-                HISTORY_GROUP_IDLE_MS / 1000.0
-            ));
+            // The same maker beginning again ends its last group.
+            if *owner != actor {
+                return Err(format!(
+                    "a history group is open for {}; it closes when that maker ends it, begins again or leaves the bus",
+                    owner.label()
+                ));
+            }
         }
         let Some(h) = self.history.as_mut() else {
             return Err("this wall keeps no layout history".into());
         };
-        h.begin()?;
-        self.history_group = Some((actor, self.now_ms + HISTORY_GROUP_IDLE_MS));
+        h.begin(&actor)?;
+        self.history_group = Some((actor, false));
+        self.check_history_group_on_bus();
         Ok(())
     }
 
@@ -5355,7 +5358,6 @@ impl WallCore {
         if self.history.is_none() {
             return;
         }
-        self.expire_history_group();
         let layout = self.layout_projection();
         // Most calls (a key typed into a terminal, a click) change nothing:
         // that is one comparison, and the history is not asked.
@@ -5373,26 +5375,13 @@ impl WallCore {
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
             _ if !same_terminals => Actor::System("terminals".into()),
-            Source::Input if self.history_group.is_some() => {
-                // A person's gesture or chord during an agent's group is the
-                // person's own step: close the group around it and reopen it.
-                if let Some(h) = self.history.as_mut() {
-                    h.end();
-                }
-                self.commit_layout(layout, what, &Actor::Person(String::new()));
-                if let Some(h) = self.history.as_mut() {
-                    let _ = h.begin();
-                }
-                return;
-            }
+            // A gesture or chord is a person's, open group or not: the
+            // history keeps it apart from the agent's step.
             Source::Input => Actor::Person(String::new()),
-            Source::Verb => match self.history_group.as_mut() {
-                Some((actor, deadline)) => {
-                    *deadline = self.now_ms + HISTORY_GROUP_IDLE_MS;
-                    actor.clone()
-                }
-                None => Actor::Person(String::new()),
-            },
+            Source::Verb => self
+                .history_group
+                .as_ref()
+                .map_or(Actor::Person(String::new()), |(a, _)| a.clone()),
         };
         self.commit_layout(layout, what, &actor);
     }
@@ -5404,23 +5393,36 @@ impl WallCore {
         self.history_last = Some(layout);
     }
 
-    /// Close an open history group nothing has added to for
-    /// [`HISTORY_GROUP_IDLE_MS`]: its agent went quiet or died mid-burst.
-    fn expire_history_group(&mut self) {
-        if self
-            .history_group
-            .as_ref()
-            .is_some_and(|(_, deadline)| self.now_ms > *deadline)
-        {
-            self.close_history_group();
-        }
-    }
-
     fn close_history_group(&mut self) {
         if self.history_group.take().is_some() {
             if let Some(h) = self.history.as_mut() {
                 h.end();
             }
+        }
+    }
+
+    /// The open group's agent, on a new bus snapshot: seen live, it is
+    /// watched; once seen, its record ended or gone closes the group. An
+    /// agent the bus never shows (a local model) keeps its group until it
+    /// ends it. With no snapshot nothing is known, and nothing changes.
+    fn check_history_group_on_bus(&mut self) {
+        let Some((Actor::Agent(name), seen)) = self.history_group.as_ref() else {
+            return;
+        };
+        if self.bus.is_none() {
+            return;
+        }
+        let live = self
+            .find_bus_agent_fast(name)
+            .is_some_and(|a| a.live && a.status.as_deref() != Some("ended"));
+        match (live, *seen) {
+            (true, _) => {
+                if let Some((_, seen)) = self.history_group.as_mut() {
+                    *seen = true;
+                }
+            }
+            (false, true) => self.close_history_group(),
+            (false, false) => {}
         }
     }
 
@@ -5485,27 +5487,18 @@ impl WallCore {
     }
 
     fn history_move(&mut self, redo: bool) -> Result<String, String> {
-        if self.history.is_none() {
+        let Some(h) = self.history.as_mut() else {
             return Err("this wall keeps no layout history".into());
-        }
-        // Undo inside an open group would undo half of it: close it first.
-        self.close_history_group();
+        };
+        // An open group stays open: undoing its step so far leaves the
+        // agent's next change to start a new one.
         let label = if redo { "redo" } else { "undo" };
-        let before = self.layout_projection();
-        // A step that only touched terminals since closed changes nothing the
-        // wall has: step over it to one that does.
-        for _ in 0..MAX_EMPTY_STEPS {
-            let Some(h) = self.history.as_mut() else { break };
-            let to = if redo { h.redo()? } else { h.undo()? };
-            let Some(to) = to else {
-                return Err(format!("nothing to {label}"));
-            };
-            self.apply_layout(&to);
-            if self.layout_projection() != before {
-                return Ok(label.to_string());
-            }
-        }
-        Err(format!("nothing to {label} on terminals still here"))
+        let to = if redo { h.redo()? } else { h.undo()? };
+        let Some(to) = to else {
+            return Err(format!("nothing to {label}"));
+        };
+        self.apply_layout(&to);
+        Ok(label.to_string())
     }
 }
 
@@ -5523,10 +5516,6 @@ enum Source<'a> {
 /// How far termd's answer may be from the wall's ask and still answer it
 /// (rounding, a minimum or maximum size).
 const ASK_ROUNDING_CELLS: u32 = 2;
-/// How long an open history group may sit idle before it closes itself.
-const HISTORY_GROUP_IDLE_MS: f64 = 30_000.0;
-/// How many steps over closed terminals one undo or redo may take.
-const MAX_EMPTY_STEPS: usize = 64;
 
 // ── Public Wall composition root ─────────────────────────────────────────────
 
@@ -6410,6 +6399,7 @@ impl Wall {
     ) {
         self.router.context.bus = snapshot;
         self.router.context.rebuild_bus_index();
+        self.router.context.check_history_group_on_bus();
         self.router.context.bus_gen += 1;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();

@@ -88,8 +88,9 @@ pub trait LayoutHistory {
     fn undo(&mut self) -> Result<Option<LayoutProjection>, String>;
     /// Redo the last undone step.
     fn redo(&mut self) -> Result<Option<LayoutProjection>, String>;
-    /// Start a group: every step until [`LayoutHistory::end`] undoes as one.
-    fn begin(&mut self) -> Result<(), String>;
+    /// Open a group for `by`: every change `by` makes until
+    /// [`LayoutHistory::end`] is one step, whatever else happens in between.
+    fn begin(&mut self, by: &Actor) -> Result<(), String>;
     /// End the group [`LayoutHistory::begin`] started.
     fn end(&mut self);
     /// How many steps undo and redo can take.
