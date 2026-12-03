@@ -331,3 +331,46 @@ fn ending_a_burst_after_all_its_steps_were_undone_keeps_them_one_step_in_redo() 
     assert_eq!(burst.said, "agent:wall-agent's burst (2 change(s))");
     assert_eq!(h2.depth(), (2, 0));
 }
+
+#[test]
+fn a_step_that_both_closes_and_moves_restores_survivors_and_notes_the_close() {
+    let mut h = LinearHistory::new();
+    h.record(
+        &layout(&[("t1", term(0.0, 80)), ("t2", term(10.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    assert!(h.record(
+        &layout(&[("t2", term(50.0, 80))]),
+        "close t1 and move t2",
+        &ivan(),
+    ));
+    let log_after_record: Vec<(String, String)> = h
+        .log(10, None)
+        .into_iter()
+        .map(|e| (e.by, e.what))
+        .collect();
+    assert_eq!(
+        log_after_record,
+        [
+            ("person".to_string(), "close t1 and move t2".to_string()),
+            ("sys:terminals".to_string(), "close t1 and move t2".to_string()),
+            ("sys:terminals".to_string(), "start".to_string()),
+        ]
+    );
+
+    let undone = h.undo().unwrap().expect("step is undoable");
+    assert_eq!(undone.layout.terminals["t2"].x, 10.0);
+    assert!(
+        undone.said.contains("closed terminal(s) not restored: t1"),
+        "undo reply should note the unrestored close: {:?}",
+        undone.said
+    );
+    // Undoing must not emit a bogus sys:terminals entry pretending t1 respawned.
+    let newest = h.log(1, None);
+    assert_eq!(newest[0].by, "undo");
+    assert_eq!(h.log(10, Some("sys:terminals")).len(), 2);
+
+    let redone = h.redo().unwrap().expect("step is redoable");
+    assert_eq!(redone.layout.terminals["t2"].x, 50.0);
+}

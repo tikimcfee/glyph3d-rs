@@ -445,3 +445,86 @@ fn ending_an_agents_burst_after_undoing_all_its_steps_redoes_as_one_step() {
     ok(&mut wall, "wall.undo");
     assert_eq!(at(&wall, "t1"), start);
 }
+
+#[test]
+fn a_verb_that_closes_and_moves_undoes_the_move_and_notes_the_unrestored_close() {
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    let t2_start = at(&wall, "t2");
+    let t3_start = at(&wall, "t3");
+
+    // 1. Compound verb that closes t1 AND moves t2 in one step.
+    let replies = wall.run_batch("close t1 and move t2", &["wall.close t1", "terminal.move t2 50 0"]);
+    assert!(replies.iter().all(|r| !r.is_err()), "{replies:?}");
+    assert!(wall.model().terminal("t1").is_none());
+    assert_eq!(at(&wall, "t2"), (50.0, 0.0));
+    // termd confirms t1 ended; that must not block undoing the move.
+    wall.terminal_ended("t1");
+
+    // The close is logged as sys:terminals AND the survivor move as person.
+    let sys_log = wall.run("wall.history 20 sys:terminals");
+    let sys_whats: Vec<String> = sys_log.data.unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["what"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        sys_whats.iter().any(|w| w == "close t1 and move t2"),
+        "{sys_whats:?}"
+    );
+
+    // Undo restores t2's position, leaves t1 closed, and notes the unrestored close.
+    let undo_reply = wall.run("wall.undo");
+    assert!(!undo_reply.is_err(), "{}", undo_reply.text);
+    assert_eq!(at(&wall, "t2"), t2_start, "survivor t2 must move back");
+    assert!(wall.model().terminal("t1").is_none(), "closed terminal t1 must stay closed");
+    assert!(
+        undo_reply.text.contains("closed terminal(s) not restored: t1"),
+        "undo should report that t1 was not restored: {}",
+        undo_reply.text
+    );
+
+    // Redo re-applies the survivor move cleanly.
+    ok(&mut wall, "wall.redo");
+    assert_eq!(at(&wall, "t2"), (50.0, 0.0));
+    assert!(wall.model().terminal("t1").is_none());
+
+    // 2. Also works in reverse order (move first, then close) inside an agent burst.
+    ok(&mut wall, "wall.history.begin agent tidy");
+    let replies2 = wall.run_batch(
+        "move t3 and close t2",
+        &["terminal.move t3 90 10", "wall.close t2"],
+    );
+    assert!(replies2.iter().all(|r| !r.is_err()), "{replies2:?}");
+    ok(&mut wall, "wall.history.end");
+    assert!(wall.model().terminal("t2").is_none());
+    assert_eq!(at(&wall, "t3"), (90.0, 10.0));
+
+    let burst_undo = wall.run("wall.undo");
+    assert!(!burst_undo.is_err(), "{}", burst_undo.text);
+    assert_eq!(at(&wall, "t3"), t3_start, "survivor t3 must move back");
+    assert!(wall.model().terminal("t2").is_none(), "closed terminal t2 must stay closed");
+    assert!(
+        burst_undo.text.contains("closed terminal(s) not restored: t2"),
+        "burst undo should report unrestored t2: {}",
+        burst_undo.text
+    );
+}
+
+#[test]
+fn pure_wall_close_in_a_three_member_group_stays_a_barrier() {
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    ok(&mut wall, "wall.group t1 t2 t3");
+    ok(&mut wall, "wall.rename t2 build");
+    ok(&mut wall, "wall.close t1");
+    wall.terminal_ended("t1");
+
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert!(!whats.contains(&"wall.close t1"), "pure close must stay a barrier: {whats:?}");
+
+    // Undo reaches the rename directly instead of a no-op close step.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().name("t2"), None);
+}

@@ -241,11 +241,34 @@ impl LinearHistory {
         }
     }
 
-    /// Make `to` the last layout, as an undo or redo.
-    fn go_to(&mut self, to: Arc<LayoutProjection>, verb: &str, said: &str) {
-        self.log_change(&to, said, verb);
-        self.last = to;
+    /// Make `to` the last layout, as an undo or redo, keeping `self.last`
+    /// restricted to terminals still live (undo/redo never resurrects or kills
+    /// terminals, so it must not log bogus `sys:terminals` entries).
+    fn go_to(&mut self, to: &LayoutProjection, verb: &str, said: &str) {
+        self.note_as(verb, said);
+        self.last = Arc::new(project_to_live(to, &self.last));
     }
+}
+
+/// Project `target` onto the terminals currently live in `live` so `self.last`
+/// after an undo/redo reflects only surviving terminals.
+fn project_to_live(target: &LayoutProjection, live: &LayoutProjection) -> LayoutProjection {
+    let terminals = target
+        .terminals
+        .iter()
+        .filter(|(id, _)| live.terminals.contains_key(*id))
+        .map(|(id, t)| (id.clone(), t.clone()))
+        .collect();
+    let groups = target
+        .groups
+        .iter()
+        .filter_map(|(gid, g)| {
+            let mut g = g.clone();
+            g.members.retain(|m| live.terminals.contains_key(m));
+            (!g.members.is_empty()).then(|| (gid.clone(), g))
+        })
+        .collect();
+    LayoutProjection { terminals, groups }
 }
 
 impl LayoutHistory for LinearHistory {
@@ -281,8 +304,21 @@ impl LayoutHistory for LinearHistory {
         let Some(step) = self.undo.pop() else {
             return Ok(None);
         };
-        let said = step.said();
-        self.go_to(step.before.clone(), "undo", &said);
+        let closed: Vec<&str> = step
+            .before
+            .terminals
+            .keys()
+            .filter(|id| !step.after.terminals.contains_key(*id))
+            .map(String::as_str)
+            .collect();
+        let mut said = step.said();
+        if !closed.is_empty() {
+            said.push_str(&format!(
+                " (closed terminal(s) not restored: {})",
+                closed.join(", ")
+            ));
+        }
+        self.go_to(&step.before, "undo", &said);
         let layout = (*step.before).clone();
         self.redo.push(step);
         Ok(Some(Undone { layout, said }))
@@ -293,7 +329,7 @@ impl LayoutHistory for LinearHistory {
             return Ok(None);
         };
         let said = step.said();
-        self.go_to(step.after.clone(), "redo", &said);
+        self.go_to(&step.after, "redo", &said);
         let layout = (*step.after).clone();
         self.undo.push(step);
         Ok(Some(Undone { layout, said }))

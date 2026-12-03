@@ -5483,13 +5483,19 @@ impl WallCore {
         if *last == layout {
             return;
         }
-        // A terminal came or went: whatever the wall did about it (a group
-        // losing a member, a split closing up) is that barrier's, not a step.
+        // A terminal came or went: if the surviving terminals' layout did not
+        // change beyond closing up the closed terminal's own group, this is a
+        // pure barrier (`sys:terminals`), never undone on its own. When a verb
+        // both closes a terminal and moves/changes survivors, keep it as one
+        // undoable step under the verb's maker; undo restores the survivors
+        // while the close stays logged under `sys:terminals` as not undoable.
         let same_terminals = last.terminals.len() == layout.terminals.len()
             && last.terminals.keys().all(|k| layout.terminals.contains_key(k));
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
-            _ if !same_terminals => Actor::System("terminals".into()),
+            _ if !same_terminals && !survivor_layout_changed(last, &layout) => {
+                Actor::System("terminals".into())
+            }
             // A gesture or chord is a person's, open group or not: the
             // history keeps it apart from the agent's step.
             Source::Input => Actor::Person(String::new()),
@@ -5736,6 +5742,85 @@ impl WallCore {
 /// `t` with only what undo changes on a kept group's member: name, hidden.
 fn names_only(t: &TermLayout) -> TermLayout {
     TermLayout { x: 0.0, y: 0.0, cols: 0, rows: 0, name: t.name.clone(), hidden: t.hidden }
+}
+
+/// Whether `layout` changed surviving terminals or surviving groups beyond the
+/// automatic group cleanup/relayout triggered by closing terminal(s).
+fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) -> bool {
+    let mut auto_relayout_members: HashSet<&str> = HashSet::new();
+
+    for (gid, g_before) in &before.groups {
+        let had_closed = g_before
+            .members
+            .iter()
+            .any(|m| !after.terminals.contains_key(m));
+        let surv_members: Vec<&String> = g_before
+            .members
+            .iter()
+            .filter(|m| after.terminals.contains_key(*m))
+            .collect();
+        if had_closed && surv_members.is_empty() {
+            // Losing its last member dissolved the group automatically.
+            if after.groups.contains_key(gid) {
+                return true;
+            }
+            continue;
+        }
+        let Some(g_after) = after.groups.get(gid) else {
+            return true;
+        };
+        let after_surv: Vec<&String> = g_after
+            .members
+            .iter()
+            .filter(|m| before.terminals.contains_key(*m))
+            .collect();
+        let split_dims_before = g_before.split.as_ref().map(|s| (s.w, s.h, s.bars));
+        let split_dims_after = g_after.split.as_ref().map(|s| (s.w, s.h, s.bars));
+        let unchanged = g_after.name == g_before.name
+            && g_after.layout == g_before.layout
+            && g_after.columns == g_before.columns
+            && g_after.gap == g_before.gap
+            && g_after.origin == g_before.origin
+            && split_dims_before == split_dims_after
+            && after_surv == surv_members
+            && (had_closed || g_after.split == g_before.split);
+        if !unchanged {
+            return true;
+        }
+        if had_closed && g_after.layout != GroupLayout::Freeform {
+            for m in surv_members {
+                auto_relayout_members.insert(m.as_str());
+            }
+        }
+    }
+
+    // Any brand-new group that pulls in surviving terminals is a layout change.
+    for (gid, g_after) in &after.groups {
+        if !before.groups.contains_key(gid)
+            && g_after
+                .members
+                .iter()
+                .any(|m| before.terminals.contains_key(m))
+        {
+            return true;
+        }
+    }
+
+    for (id, t_after) in &after.terminals {
+        let Some(t_before) = before.terminals.get(id) else {
+            continue;
+        };
+        if auto_relayout_members.contains(id.as_str()) {
+            // A non-freeform group closing up around a closed member shifts its
+            // own cells automatically; name/visibility edits are still steps.
+            if t_before.name != t_after.name || t_before.hidden != t_after.hidden {
+                return true;
+            }
+        } else if t_before != t_after {
+            return true;
+        }
+    }
+    false
 }
 
 /// Who a layout change is from, for [`WallCore::record_layout`].
@@ -6776,6 +6861,23 @@ impl Wall {
             self.router.context.record_layout(&what, Source::Verb);
         }
         reply
+    }
+
+    /// Execute a compound sequence of verb lines as one logical verb labelled
+    /// `what`, recording the combined layout delta once at the end.
+    pub fn run_batch(&mut self, what: &str, cmds: &[&str]) -> Vec<CommandReply> {
+        let mut replies = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            replies.push(self.router.execute(CommandInput::Line(cmd)));
+        }
+        self.sync_pointer_flags();
+        if !(what.starts_with("wall.undo")
+            || what.starts_with("wall.redo")
+            || what.starts_with("wall.history"))
+        {
+            self.router.context.record_layout(what, Source::Verb);
+        }
+        replies
     }
 
     /// Execute a verb line or argv with live screen access (refreshing active
