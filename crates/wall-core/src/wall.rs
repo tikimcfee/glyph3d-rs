@@ -5486,17 +5486,35 @@ impl WallCore {
         // the wall's before anything is applied, so a relayout cannot make
         // an unrelated step look empty.
         let now = self.layout_projection();
+        let mut passed: Vec<String> = Vec::new();
+        let passed_note = |passed: &[String]| {
+            passed
+                .iter()
+                .map(|said| format!("passed over: {said} (nothing it changed is on the wall as it was)"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
         while let Some(h) = self.history.as_mut() {
             let to = if redo { h.redo()? } else { h.undo()? };
-            let Some(to) = to else {
-                return Err(format!("nothing to {label}"));
-            };
+            let Some(to) = to else { break };
             if self.step_part(&to.layout, &now) != Self::known_part(&now, &to.layout) {
                 self.apply_layout(&to.layout);
-                return Ok(to.said);
+                return Ok(if passed.is_empty() {
+                    to.said
+                } else {
+                    format!("{}; then {}", passed_note(&passed), to.said)
+                });
             }
+            passed.push(to.said);
         }
-        Err(format!("nothing to {label}"))
+        if passed.is_empty() {
+            return Err(format!("nothing to {label}"));
+        }
+        // The history moved its record to each passed-over step's layout, but
+        // the wall did not move: put the record back to the wall as it is.
+        let layout = self.layout_projection();
+        self.commit_layout(layout, "resync after passing over", &Actor::System("resync".into()));
+        Err(format!("{}; nothing else to {label}", passed_note(&passed)))
     }
 
     /// `now` less what `step` does not know: terminals that appeared since,

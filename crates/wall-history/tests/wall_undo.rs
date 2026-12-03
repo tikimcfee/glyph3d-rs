@@ -258,3 +258,25 @@ fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
     assert_eq!(at(&wall, "t2"), t2_at, "the new pane stays where it is");
     assert!(asked(&mut wall).is_empty(), "nothing in the split is resized back");
 }
+
+#[test]
+fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is() {
+    // The reviewer's probe: move t1, split t1 (t2 appears), undo.
+    let mut wall = wall_with(&["t1"]);
+    ok(&mut wall, "terminal.move t1 40 0");
+    ok(&mut wall, "wall.split right t1");
+    wall.drain_effects();
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+    let t1_now = at(&wall, "t1");
+    let reply = wall.run("wall.undo");
+    assert!(reply.is_err(), "{}", reply.text);
+    assert!(reply.text.contains("passed over: person: terminal.move t1 40 0"), "{}", reply.text);
+    assert!(reply.text.contains("nothing else to undo"), "{}", reply.text);
+    assert_eq!(at(&wall, "t1"), t1_now);
+    // The next step starts from the wall as it is, not the passed-over state.
+    ok(&mut wall, "wall.rename t1 build");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), t1_now, "undoing the rename moves nothing");
+    let log = wall.run("wall.history 5 sys:resync");
+    assert!(!log.data.unwrap()["entries"].as_array().unwrap().is_empty());
+}
