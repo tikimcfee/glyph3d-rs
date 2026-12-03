@@ -1083,6 +1083,14 @@ impl WallModel {
         }
     }
 
+    /// Whether the wall asked termd for exactly `cols`x`rows` for `id` and has
+    /// had no answer yet.
+    pub fn resize_asked(&self, id: &str, cols: u32, rows: u32) -> bool {
+        self.resize_asks
+            .get(id)
+            .is_some_and(|asks| asks.contains(&(cols, rows)))
+    }
+
     /// The newest size the wall asked of termd for `id` and has had no answer
     /// to, if any.
     pub fn pending_resize(&self, id: &str) -> Option<(u32, u32)> {

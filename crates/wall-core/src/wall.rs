@@ -717,8 +717,9 @@ struct WallCore {
     closing_group: Option<String>,
     /// The layout history, when the host keeps one (`wall.undo`, `crate::history`).
     history: Option<Box<dyn LayoutHistory>>,
-    /// Who makes the steps of an open history group (`wall.history.begin`).
-    history_actor: Option<Actor>,
+    /// The open history group (`wall.history.begin`): who makes its steps,
+    /// and the `now_ms` past which, idle, it closes itself.
+    history_group: Option<(Actor, f64)>,
     /// The layout last handed to `history`, so an unchanged one costs a comparison.
     history_last: Option<LayoutProjection>,
     /// Each terminal's durable size: what it appeared at or termd answered to
@@ -1516,7 +1517,7 @@ impl WallCore {
             pending_cancel_scroll: false,
             closing_group: None,
             history: None,
-            history_actor: None,
+            history_group: None,
             history_last: None,
             durable_sizes: HashMap::new(),
         }
@@ -2430,7 +2431,16 @@ impl WallCore {
     fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
         // Only an answer to the wall's own ask moves the durable size the
         // history keeps; another viewer's take does not (multiview SPEC §3.2).
-        let answers_an_ask = self.model.pending_resize(id).is_some();
+        // termd may round or clamp an ask, so a size within a cell or two of
+        // the newest ask answers it; any other size while an ask is out is
+        // another viewer's, and the wall's ask stays the durable size.
+        let newest_ask = self.model.pending_resize(id);
+        let answers_an_ask = newest_ask.is_some_and(|(c, r)| {
+            self.model.resize_asked(id, cols, rows)
+                || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
+        });
+        let in_fullscreen =
+            self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
         // A late answer to an older ask: the newer ask is on its way, and
         // taking this one would undo it with nothing left to ask again.
         if !self.model.take_resize_answer(id, cols, rows) {
@@ -2440,8 +2450,12 @@ impl WallCore {
         if !self.model.set_terminal_size_raw(id, cols, rows) {
             return;
         }
-        if answers_an_ask {
-            self.durable_sizes.insert(id.to_owned(), (cols, rows));
+        if !in_fullscreen {
+            if answers_an_ask {
+                self.durable_sizes.insert(id.to_owned(), (cols, rows));
+            } else if let Some(ask) = newest_ask {
+                self.durable_sizes.insert(id.to_owned(), ask);
+            }
         }
         if prev != Some((cols, rows)) {
             self.clear_text_selection(id);
@@ -3574,21 +3588,38 @@ impl WallApi for WallCore {
     }
 
     fn history_begin(&mut self, actor: Actor) -> Result<(), String> {
+        self.expire_history_group();
+        if let Some((owner, _)) = &self.history_group {
+            return Err(format!(
+                "a history group is open for {}; it closes with wall.history.end or after {} s idle",
+                owner.label(),
+                HISTORY_GROUP_IDLE_MS / 1000.0
+            ));
+        }
         let Some(h) = self.history.as_mut() else {
             return Err("this wall keeps no layout history".into());
         };
         h.begin()?;
-        self.history_actor = Some(actor);
+        self.history_group = Some((actor, self.now_ms + HISTORY_GROUP_IDLE_MS));
         Ok(())
     }
 
-    fn history_end(&mut self) -> Result<(), String> {
-        let Some(h) = self.history.as_mut() else {
+    fn history_end(&mut self, actor: Option<Actor>) -> Result<(), String> {
+        if self.history.is_none() {
             return Err("this wall keeps no layout history".into());
-        };
-        h.end();
-        self.history_actor = None;
-        Ok(())
+        }
+        match (&self.history_group, actor) {
+            (None, _) => Err("no history group is open".into()),
+            (Some((owner, _)), Some(who)) if *owner != who => Err(format!(
+                "the open history group is {}'s, not {}'s",
+                owner.label(),
+                who.label()
+            )),
+            _ => {
+                self.close_history_group();
+                Ok(())
+            }
+        }
     }
 
     fn snapshot(&self) -> CmdWallSnapshot {
@@ -5278,11 +5309,7 @@ impl WallCore {
             .iter()
             .filter_map(|id| {
                 let t = self.model.terminal(id)?;
-                let (cols, rows) = self
-                    .model
-                    .pending_resize(id)
-                    .or_else(|| self.durable_sizes.get(id).copied())
-                    .unwrap_or((t.cols, t.rows));
+                let (cols, rows) = self.durable_size(id);
                 Some((
                     id.clone(),
                     TermLayout {
@@ -5305,30 +5332,96 @@ impl WallCore {
         LayoutProjection { terminals, groups }
     }
 
-    /// Hand the layout to the history as the state after `what`. `system` names
-    /// a change no one made (termd answering, a terminal coming or going, an
-    /// undo settling): kept, never undone on its own.
-    fn record_layout(&mut self, what: &str, system: Option<&str>) {
+    /// The size the history keeps for `id`: the wall's newest unanswered ask,
+    /// else the size termd last gave the wall's own ask, else what it shows.
+    /// A fullscreen member keeps the size it had on the canvas (its fullscreen
+    /// size is the fullscreen's, not a layout step).
+    fn durable_size(&self, id: &str) -> (u32, u32) {
+        let shown = self.model.terminal(id).map_or((0, 0), |t| (t.cols, t.rows));
+        let in_fullscreen =
+            self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
+        let pending = (!in_fullscreen)
+            .then(|| self.model.pending_resize(id))
+            .flatten();
+        pending
+            .or_else(|| self.durable_sizes.get(id).copied())
+            .unwrap_or(shown)
+    }
+
+    /// Hand the layout to the history as the state after `what`, made by
+    /// `source`'s maker; a change no one made (termd answering, a terminal
+    /// coming or going, an undo settling) is kept, never undone on its own.
+    fn record_layout(&mut self, what: &str, source: Source<'_>) {
         if self.history.is_none() {
             return;
         }
+        self.expire_history_group();
         let layout = self.layout_projection();
         // Most calls (a key typed into a terminal, a click) change nothing:
         // that is one comparison, and the history is not asked.
-        if self.history_last.as_ref() == Some(&layout) {
+        let Some(last) = self.history_last.as_ref() else {
+            self.commit_layout(layout, what, &Actor::System("start".into()));
+            return;
+        };
+        if *last == layout {
             return;
         }
-        let actor = match system {
-            Some(why) => Actor::System(why.to_owned()),
-            None => self
-                .history_actor
-                .clone()
-                .unwrap_or(Actor::Person(String::new())),
+        // A terminal came or went: whatever the wall did about it (a group
+        // losing a member, a split closing up) is that barrier's, not a step.
+        let same_terminals = last.terminals.len() == layout.terminals.len()
+            && last.terminals.keys().all(|k| layout.terminals.contains_key(k));
+        let actor = match source {
+            Source::System(why) => Actor::System(why.to_owned()),
+            _ if !same_terminals => Actor::System("terminals".into()),
+            Source::Input if self.history_group.is_some() => {
+                // A person's gesture or chord during an agent's group is the
+                // person's own step: close the group around it and reopen it.
+                if let Some(h) = self.history.as_mut() {
+                    h.end();
+                }
+                self.commit_layout(layout, what, &Actor::Person(String::new()));
+                if let Some(h) = self.history.as_mut() {
+                    let _ = h.begin();
+                }
+                return;
+            }
+            Source::Input => Actor::Person(String::new()),
+            Source::Verb => match self.history_group.as_mut() {
+                Some((actor, deadline)) => {
+                    *deadline = self.now_ms + HISTORY_GROUP_IDLE_MS;
+                    actor.clone()
+                }
+                None => Actor::Person(String::new()),
+            },
         };
+        self.commit_layout(layout, what, &actor);
+    }
+
+    fn commit_layout(&mut self, layout: LayoutProjection, what: &str, actor: &Actor) {
         if let Some(h) = self.history.as_mut() {
-            h.record(&layout, what, &actor);
+            h.record(&layout, what, actor);
         }
         self.history_last = Some(layout);
+    }
+
+    /// Close an open history group nothing has added to for
+    /// [`HISTORY_GROUP_IDLE_MS`]: its agent went quiet or died mid-burst.
+    fn expire_history_group(&mut self) {
+        if self
+            .history_group
+            .as_ref()
+            .is_some_and(|(_, deadline)| self.now_ms > *deadline)
+        {
+            self.close_history_group();
+        }
+    }
+
+    fn close_history_group(&mut self) {
+        if self.history_group.take().is_some() {
+            if let Some(h) = self.history.as_mut() {
+                h.end();
+            }
+        }
     }
 
     /// Put the wall back to `to`, through its own setters: groups, then each
@@ -5357,17 +5450,15 @@ impl WallCore {
             let Some(now) = self.model.terminal(id) else { continue };
             // Compared with the durable size, not what is shown: another
             // viewer's take is theirs, and undo must not ask it back.
-            let (cols, rows) = self
-                .model
-                .pending_resize(id)
-                .or_else(|| self.durable_sizes.get(id).copied())
-                .unwrap_or((now.cols, now.rows));
             let pos = now.position;
+            let (cols, rows) = self.durable_size(id);
+            let in_fullscreen =
+                self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
             if pos.x != t.x || pos.y != t.y {
                 self.model.place_body(id, Point::new(t.x, t.y));
                 self.model.remember_position(id);
             }
-            if cols != t.cols || rows != t.rows {
+            if !in_fullscreen && (cols != t.cols || rows != t.rows) {
                 self.model.push_effect(WallEffect::ResizeTerminal {
                     id: id.clone(),
                     cols: t.cols,
@@ -5390,22 +5481,52 @@ impl WallCore {
         self.model.notify_changed();
         // Whatever the wall made of it (a relayout, a size not yet answered) is
         // settled into the history without a step, so redo stays.
-        self.record_layout("undo applied", Some("apply"));
+        self.record_layout("undo applied", Source::System("apply"));
     }
 
     fn history_move(&mut self, redo: bool) -> Result<String, String> {
-        let Some(h) = self.history.as_mut() else {
+        if self.history.is_none() {
             return Err("this wall keeps no layout history".into());
-        };
+        }
+        // Undo inside an open group would undo half of it: close it first.
+        self.close_history_group();
         let label = if redo { "redo" } else { "undo" };
-        let to = if redo { h.redo()? } else { h.undo()? };
-        let Some(to) = to else {
-            return Err(format!("nothing to {label}"));
-        };
-        self.apply_layout(&to);
-        Ok(label.to_string())
+        let before = self.layout_projection();
+        // A step that only touched terminals since closed changes nothing the
+        // wall has: step over it to one that does.
+        for _ in 0..MAX_EMPTY_STEPS {
+            let Some(h) = self.history.as_mut() else { break };
+            let to = if redo { h.redo()? } else { h.undo()? };
+            let Some(to) = to else {
+                return Err(format!("nothing to {label}"));
+            };
+            self.apply_layout(&to);
+            if self.layout_projection() != before {
+                return Ok(label.to_string());
+            }
+        }
+        Err(format!("nothing to {label} on terminals still here"))
     }
 }
+
+/// Who a layout change is from, for [`WallCore::record_layout`].
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// A verb: the open group's maker's, else a person's.
+    Verb,
+    /// A pointer gesture or key chord: always a person's.
+    Input,
+    /// No one's: kept, never undone on its own.
+    System(&'a str),
+}
+
+/// How far termd's answer may be from the wall's ask and still answer it
+/// (rounding, a minimum or maximum size).
+const ASK_ROUNDING_CELLS: u32 = 2;
+/// How long an open history group may sit idle before it closes itself.
+const HISTORY_GROUP_IDLE_MS: f64 = 30_000.0;
+/// How many steps over closed terminals one undo or redo may take.
+const MAX_EMPTY_STEPS: usize = 64;
 
 // ── Public Wall composition root ─────────────────────────────────────────────
 
@@ -5499,6 +5620,9 @@ impl Wall {
                 fs.refit(host);
             });
         }
+        // Every terminal re-wraps to keep its panel under the new font: the
+        // font's doing, not a step anyone would undo.
+        core.record_layout("the font changed", Source::System("font"));
     }
 
     /// Advance the wall's monotonic clock (`now_ms`) before out-of-band actions
@@ -5658,7 +5782,7 @@ impl Wall {
         self.sync_pointer_flags();
         self.router.context.model.notify_changed();
         // A gesture that moved, resized or regrouped is one step.
-        self.router.context.record_layout("pointer gesture", None);
+        self.router.context.record_layout("pointer gesture", Source::Input);
     }
 
     /// Re-evaluate hovered link underline and cursor when modifier keys change
@@ -6078,7 +6202,7 @@ impl Wall {
         }
         self.sync_pointer_flags();
         // A chord that moved, closed or regrouped is one step.
-        self.router.context.record_layout("key chord", None);
+        self.router.context.record_layout("key chord", Source::Input);
         decision
     }
 
@@ -6123,7 +6247,7 @@ impl Wall {
         let landed = self.router.context.terminal_appeared(info);
         self.router.context.durable_sizes.entry(id).or_insert(size);
         self.sync_pointer_flags();
-        self.router.context.record_layout("a terminal appeared", Some("terminals"));
+        self.router.context.record_layout("a terminal appeared", Source::System("terminals"));
         landed
     }
 
@@ -6131,7 +6255,7 @@ impl Wall {
     pub fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
         self.router.context.terminal_resized(id, cols, rows);
         self.sync_pointer_flags();
-        self.router.context.record_layout("termd answered a size", Some("termd"));
+        self.router.context.record_layout("termd answered a size", Source::System("termd"));
     }
 
     /// Notify the wall that terminal `id`'s OSC window title changed.
@@ -6175,7 +6299,7 @@ impl Wall {
         self.router.context.terminal_ended(id);
         self.router.context.durable_sizes.remove(id);
         self.sync_pointer_flags();
-        self.router.context.record_layout("a terminal ended", Some("terminals"));
+        self.router.context.record_layout("a terminal ended", Source::System("terminals"));
     }
 
     /// Reconcile durable store entries against the daemon's live terminal list on connect.
@@ -6183,8 +6307,11 @@ impl Wall {
     /// group members are pruned before surviving groups lay out. Returns the forgotten ids.
     pub fn set_live_terminals<S: AsRef<str>>(&mut self, live_ids: &[S]) -> Vec<String> {
         let gone = self.router.context.set_live_terminals(live_ids);
+        for id in &gone {
+            self.router.context.durable_sizes.remove(id);
+        }
         self.sync_pointer_flags();
-        self.router.context.record_layout("termd's terminals", Some("terminals"));
+        self.router.context.record_layout("termd's terminals", Source::System("terminals"));
         gone
     }
 
@@ -6418,7 +6545,7 @@ impl Wall {
             || what.starts_with("wall.redo")
             || what.starts_with("wall.history"))
         {
-            self.router.context.record_layout(&what, None);
+            self.router.context.record_layout(&what, Source::Verb);
         }
         reply
     }
@@ -6440,7 +6567,7 @@ impl Wall {
     pub fn set_history(&mut self, history: Box<dyn LayoutHistory>) {
         let core = &mut self.router.context;
         core.history = Some(history);
-        core.record_layout("the wall as it was", Some("start"));
+        core.record_layout("the wall as it was", Source::System("start"));
     }
 
     /// All registered verbs and their metadata (feeds the Help panel).

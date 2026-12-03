@@ -722,8 +722,9 @@ pub trait WallApi {
     fn history_begin(&mut self, _actor: crate::history::Actor) -> Result<(), String> {
         Err(NO_HISTORY.into())
     }
-    /// Close the group [`WallApi::history_begin`] opened.
-    fn history_end(&mut self) -> Result<(), String> {
+    /// Close the group [`WallApi::history_begin`] opened; `actor`, when given,
+    /// must be the one that opened it.
+    fn history_end(&mut self, _actor: Option<crate::history::Actor>) -> Result<(), String> {
         Err(NO_HISTORY.into())
     }
     /// Focus terminal `id` without moving or easing the camera (`wall.focus`).
@@ -3118,10 +3119,15 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
     reg(
         router,
         "wall.history.end",
-        "",
-        "Close the history group wall.history.begin opened",
-        |_args, wall| {
-            wall.history_end()?;
+        "[<actor> | agent <name>]",
+        "Close the history group wall.history.begin opened (refused when it names someone else's); an idle group closes itself after 30 s",
+        |args, wall| {
+            let actor = match args {
+                [kind, name, ..] if kind == "agent" => Some(crate::history::Actor::Agent(name.clone())),
+                [who, ..] => Some(crate::history::Actor::Person(who.clone())),
+                [] => None,
+            };
+            wall.history_end(actor)?;
             Ok(CommandReply::ok("history group closed", None))
         },
     );

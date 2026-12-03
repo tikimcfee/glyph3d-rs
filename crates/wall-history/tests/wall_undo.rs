@@ -135,3 +135,68 @@ fn another_viewers_take_never_reaches_the_history() {
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), []);
 }
+
+#[test]
+fn a_take_arriving_before_termds_answer_never_becomes_the_durable_size() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    ok(&mut wall, "terminal.resize t1 100 30");
+    asked(&mut wall);
+    // A phone's take lands before termd answers the wall's ask...
+    wall.terminal_resized("t1", 48, 28);
+    // ...then a person's move, undone: nothing of the phone's is asked for.
+    ok(&mut wall, "terminal.move t1 9 9");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), []);
+    // Undoing the resize asks for the size before it, and redo for the wall's ask.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
+    wall.terminal_resized("t1", 80, 24);
+    ok(&mut wall, "wall.redo");
+    assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
+}
+
+#[test]
+fn undo_steps_over_a_move_of_a_terminal_since_closed() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    let t2_start = at(&wall, "t2");
+    ok(&mut wall, "terminal.move t2 50 0");
+    ok(&mut wall, "terminal.move t1 90 0");
+    wall.terminal_ended("t1");
+    let reply = wall.run("wall.undo");
+    assert!(!reply.is_err(), "one undo reaches the t2 move: {}", reply.text);
+    assert_eq!(at(&wall, "t2"), t2_start);
+}
+
+#[test]
+fn a_close_as_a_verb_is_a_barrier_not_the_persons_step() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "terminal.move t2 50 0");
+    ok(&mut wall, "wall.close t1");
+    // termd confirms; nothing more for the person to undo than the move.
+    wall.terminal_ended("t1");
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    assert!(!whats.contains(&"wall.close t1"), "{whats:?}");
+}
+
+#[test]
+fn a_font_change_is_no_ones_step() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+    let mut g = wall.model().geometry();
+    g.stride.y *= 1.25;
+    wall.set_geometry_preserving_panels(g);
+    let rewrapped = asked(&mut wall);
+    assert!(!rewrapped.is_empty(), "the font change re-wraps t1");
+    // A person's move lands before termd has answered the re-wrap.
+    ok(&mut wall, "terminal.move t1 5 5");
+    for (id, c, r) in &rewrapped {
+        wall.terminal_resized(id, *c, *r);
+    }
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
+    assert!(wall.run("wall.undo").is_err(), "the font change is not undoable");
+}

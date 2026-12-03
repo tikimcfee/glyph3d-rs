@@ -4726,3 +4726,150 @@ fn a_late_resize_answer_does_not_undo_a_newer_ask() {
     let t = h.wall.terminal(&t1).expect("t1");
     assert_eq!((t.cols, t.rows), (61, 17));
 }
+
+// ── Layout history: who a step is from, and the open group's lifetime ───────
+
+/// A history that only writes down what the wall told it.
+#[derive(Clone, Default)]
+struct HistoryLog(Arc<Mutex<Vec<String>>>);
+
+impl HistoryLog {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn steps_by(&self, prefix: &str) -> Vec<String> {
+        self.lines()
+            .into_iter()
+            .filter(|l| l.starts_with(prefix))
+            .collect()
+    }
+}
+
+impl wall_core::history::LayoutHistory for HistoryLog {
+    fn record(
+        &mut self,
+        layout: &wall_core::history::LayoutProjection,
+        what: &str,
+        by: &wall_core::history::Actor,
+    ) -> bool {
+        let sizes: Vec<String> = layout
+            .terminals
+            .iter()
+            .map(|(id, t)| format!("{id}={}x{}", t.cols, t.rows))
+            .collect();
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} | {what} | {}", by.label(), sizes.join(",")));
+        true
+    }
+    fn undo(&mut self) -> Result<Option<wall_core::history::LayoutProjection>, String> {
+        Ok(None)
+    }
+    fn redo(&mut self) -> Result<Option<wall_core::history::LayoutProjection>, String> {
+        Ok(None)
+    }
+    fn begin(&mut self) -> Result<(), String> {
+        self.0.lock().unwrap().push("begin".into());
+        Ok(())
+    }
+    fn end(&mut self) {
+        self.0.lock().unwrap().push("end".into());
+    }
+    fn depth(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    fn log(&self, _n: usize, _by: Option<&str>) -> Vec<wall_core::history::HistoryEntry> {
+        Vec::new()
+    }
+}
+
+fn with_history_log(h: &mut Harness) -> HistoryLog {
+    let log = HistoryLog::default();
+    h.wall.set_history(Box::new(log.clone()));
+    log
+}
+
+/// An agent that begins a burst and dies keeps no one's steps: the group
+/// closes itself once idle, the person's later move is the person's, and the
+/// next agent can begin.
+#[test]
+fn an_agent_group_left_open_closes_itself_and_the_person_is_not_folded_in() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let log = with_history_log(&mut h);
+    h.run_ok("wall.history.begin agent x");
+    h.run_ok(&format!("terminal.move {t1} 10 10"));
+    assert_eq!(log.steps_by("agent:x").len(), 1);
+    let refused = h.wall.run("wall.history.begin agent y");
+    assert!(refused.is_err() && refused.text.contains("agent:x"), "{}", refused.text);
+
+    // The agent goes quiet past the idle limit.
+    h.now_ms += 31_000.0;
+    h.wall.tick(0.016, h.now_ms);
+    h.run_ok(&format!("terminal.move {t1} 20 20"));
+    let lines = log.lines();
+    assert!(lines.last().unwrap().starts_with("person | terminal.move"), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| *l == "end").count(), 1, "{lines:?}");
+    h.run_ok("wall.history.begin agent y");
+}
+
+/// A person's drag in the middle of an agent's burst is the person's own step:
+/// the group closes around it and opens again.
+#[test]
+fn a_persons_drag_during_an_agent_group_is_the_persons_own_step() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let log = with_history_log(&mut h);
+    h.run_ok("wall.history.begin agent x");
+    let frame = h.frame();
+    let bar = frame
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .expect("title bar");
+    let from = rect_center(bar.rect);
+    h.drag_world(from, Point::new(from.x + 6.0, from.y - 3.0), MODS_NONE);
+    let lines = log.lines();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("person | pointer gesture"))
+        .unwrap_or_else(|| panic!("the drag is the person's: {lines:?}"));
+    assert_eq!(&lines[at - 1], "end", "{lines:?}");
+    assert_eq!(&lines[at + 1], "begin", "{lines:?}");
+    assert!(log.steps_by("agent:x").is_empty(), "{lines:?}");
+}
+
+/// Only the group's maker closes it by name; a second end is refused.
+#[test]
+fn a_history_group_is_closed_by_its_maker() {
+    let mut h = Harness::new();
+    h.spawn();
+    let _log = with_history_log(&mut h);
+    h.run_ok("wall.history.begin agent x");
+    assert!(h.wall.run("wall.history.end agent y").is_err());
+    h.run_ok("wall.history.end agent x");
+    assert!(h.wall.run("wall.history.end").is_err());
+}
+
+/// Fullscreen sizes are the fullscreen's: the history keeps the canvas size
+/// through going fullscreen and back.
+#[test]
+fn fullscreen_sizes_never_reach_the_history() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let canvas = {
+        let t = h.wall.terminal(&t1).expect("t1");
+        format!("{t1}={}x{}", t.cols, t.rows)
+    };
+    let log = with_history_log(&mut h);
+    h.run_ok(&format!("wall.fullscreen on {t1}"));
+    h.settle();
+    let fs_cols = h.wall.terminal(&t1).expect("t1").cols;
+    assert!(!canvas.ends_with(&format!("={fs_cols}x{}", h.wall.terminal(&t1).unwrap().rows)));
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    for line in log.lines().iter().filter(|l| l.contains(" | ")) {
+        assert!(line.ends_with(&canvas), "a recorded size is the fullscreen's: {line} (canvas {canvas})");
+    }
+}

@@ -227,13 +227,23 @@ impl LayoutHistory for LoroHistory {
     }
 
     fn undo(&mut self) -> Result<Option<LayoutProjection>, String> {
-        let done = self.undo.undo().map_err(|e| format!("undo: {e}"))?;
-        Ok(done.then(|| self.layout()))
+        // An item whose every op touched a terminal since closed applies
+        // nothing (Loro answers false and spends it): go on to the next.
+        while self.undo.can_undo() {
+            if self.undo.undo().map_err(|e| format!("undo: {e}"))? {
+                return Ok(Some(self.layout()));
+            }
+        }
+        Ok(None)
     }
 
     fn redo(&mut self) -> Result<Option<LayoutProjection>, String> {
-        let done = self.undo.redo().map_err(|e| format!("redo: {e}"))?;
-        Ok(done.then(|| self.layout()))
+        while self.undo.can_redo() {
+            if self.undo.redo().map_err(|e| format!("redo: {e}"))? {
+                return Ok(Some(self.layout()));
+            }
+        }
+        Ok(None)
     }
 
     fn begin(&mut self) -> Result<(), String> {
