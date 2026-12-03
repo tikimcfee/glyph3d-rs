@@ -1226,6 +1226,108 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     assert!(!wall_core::split::leaves(&split.tree).contains(t3), "t3 left g2's tree");
 }
 
+/// Drag `id`'s title bar to `to` (world), pressing at the bar's centre.
+fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
+    let bar = h.frame().title_bars.iter().find(|b| b.terminal_id == id).expect("title bar").rect;
+    let from = h.screen_pt(rect_center(bar));
+    let to = h.screen_pt(to);
+    let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    for k in 1..=3 {
+        let f = f64::from(k) / 3.0;
+        let mv = h.ptr(Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f), None, Buttons::LEFT, MODS_NONE);
+        h.wall.pointer_move(&mv, &h.screens);
+    }
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    h.settle();
+}
+
+/// Two groups of two, side by side: a tile (t1, t2) and g2 in `g2_layout`
+/// (t3, t4), framed close enough that a title bar is taller than the edge
+/// grip. Returns the ids and the two gids.
+fn two_groups(h: &mut Harness, g2_layout: &str, g2_sizes: Option<(u32, u32)>) -> (Vec<String>, String, String) {
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    if let Some((c, r)) = g2_sizes {
+        h.run_ok(&format!("terminal.resize {} {c} {r}", ids[2]));
+        h.run_ok(&format!("terminal.resize {} {c} {r}", ids[3]));
+        h.settle();
+    }
+    h.run_ok(&format!("wall.group {} {}", ids[0], ids[1]));
+    h.run_ok(&format!("wall.group {} {}", ids[2], ids[3]));
+    let g1 = h.wall.groups().group_of(&ids[0]).unwrap();
+    let g2 = h.wall.groups().group_of(&ids[2]).unwrap();
+    h.run_ok(&format!("wall.group.layout {g2} {g2_layout}"));
+    h.run_ok(&format!("wall.group.move {g2} 300 0"));
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    (ids, g1, g2)
+}
+
+/// A move a target refuses (a split with no room) puts the terminal back in
+/// its own group's cells, and says why.
+#[test]
+fn a_refused_move_into_a_full_split_settles_the_terminal_back_in_its_tile() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "split", Some((20, 5)));
+    let t1 = &ids[0];
+    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    drag_title_bar(&mut h, t1, rect_center(g2_frame));
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "refused: still in its tile");
+    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't move")), "{:?}", h.wall.notice());
+    let r1 = h.wall.terminal_rect(t1).unwrap();
+    let frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    assert!(frame.contains(Point::new(r1.min_x, r1.max_y)) && frame.contains(Point::new(r1.max_x, r1.min_y)), "back inside its tile: {r1:?} in {frame:?}");
+}
+
+/// A terminal dropped into a freeform group stays where it was dropped,
+/// across a reload of the wall's store.
+#[test]
+fn a_drop_into_a_freeform_group_keeps_the_spot() {
+    let mut h = Harness::new();
+    let (ids, _g1, g2) = two_groups(&mut h, "freeform", None);
+    let t1 = &ids[0];
+    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    drag_title_bar(&mut h, t1, rect_center(g2_frame));
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
+    let at = h.wall.model().terminal(t1).unwrap().position;
+    assert_eq!(h.wall.store().position(t1), Some(at), "the drop spot is remembered");
+}
+
+/// A short drag inside its own group's frame moves a terminal into no group
+/// behind that frame.
+#[test]
+fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "freeform", None);
+    let t1 = &ids[0];
+    // Put g2 under the lower right of g1's frame, clear of g1's header and
+    // t1, then raise g1 over it by its header.
+    let f = h.frame();
+    let (f1, f2) = (
+        f.groups.iter().find(|g| g.id == g1).unwrap().frame_rect,
+        f.groups.iter().find(|g| g.id == g2).unwrap().frame_rect,
+    );
+    let to = Point::new((f1.min_x + f1.max_x) * 0.5, (f1.min_y + f1.max_y) * 0.5);
+    h.run_ok(&format!("wall.group.move {g2} {} {}", to.x - f2.min_x, to.y - f2.max_y));
+    let f = h.frame();
+    let header = f.groups.iter().find(|g| g.id == g1).unwrap().header_rect;
+    h.click_world(rect_center(header), MODS_NONE);
+    h.settle();
+    let f = h.frame();
+    let (z1, z2) = (
+        f.groups.iter().find(|g| g.id == g1).unwrap().z,
+        f.groups.iter().find(|g| g.id == g2).unwrap().z,
+    );
+    assert!(z1 > z2, "g1 is in front: {z1} over {z2}");
+    let f2 = f.groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let drop = Point::new(f1.max_x - 4.0, f1.min_y + 4.0);
+    assert!(f1.contains(drop) && f2.contains(drop), "the drop is where g2 lies behind g1");
+    drag_title_bar(&mut h, t1, drop);
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "still g1's");
+}
+
 #[test]
 fn pane_swap_and_dock_by_title_bar_drag() {
     let mut h = Harness::new();

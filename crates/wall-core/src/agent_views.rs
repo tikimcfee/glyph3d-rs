@@ -3550,6 +3550,17 @@ mod tests {
             self.groups.insert_pane(&mut bridge, at, id, dir).unwrap()
         }
 
+        fn resize_split(&mut self, views: &AgentViews, gid: &str, rect: Rect) {
+            let mut bridge = GroupsBridge {
+                terminals: &mut self.terminals,
+                order: &self.order,
+                av_config: self.av_config,
+                group_config: self.group_config,
+                views,
+            };
+            self.groups.resize_split(&mut bridge, gid, rect).unwrap();
+        }
+
         fn frame_rect(&self, views: &AgentViews, gid: &str, zoom: f64) -> Rect {
             let bridge = ReadGroupsBridge {
                 canvas: self,
@@ -3743,6 +3754,39 @@ mod tests {
         views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
         assert_eq!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w, w0);
         assert_eq!([canvas.terminals["a"].cols, canvas.terminals["b"].cols], sizes0);
+    }
+
+    /// The reviewer's case: a tile's cells go even again when the view that
+    /// made them uneven closes, even after a frame resize dropped the fit's
+    /// memo of the even ratios.
+    #[test]
+    fn a_tiles_cells_go_even_again_when_the_agent_view_closes_after_a_resize() {
+        let (sx, sy) = (0.6, 1.2);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 22, 6), ("b", 22, 6)], sx, sy);
+        canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
+        let mut views = AgentViews::new();
+        let gid = canvas.create_group(
+            &views,
+            &["a", "b"],
+            CreateGroupOptions {
+                layout: Some(GroupLayout::Tile),
+                columns: Some(2),
+                gap: Some(4.0),
+                ..CreateGroupOptions::default()
+            },
+        );
+        let rect = |canvas: &HeadlessCanvas| canvas.groups.split_rect(&ReadGroupsBridge { canvas, views: &AgentViews::new() }, &gid).unwrap();
+        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        let fitted = match &canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().tree {
+            SplitNode::Branch { ratio, .. } => *ratio,
+            SplitNode::Leaf { .. } => panic!("two cells"),
+        };
+        assert!(fitted > 0.5, "the view's cell was fitted wider: {fitted}");
+        let r = rect(&canvas);
+        canvas.resize_split(&views, &gid, Rect { max_x: r.max_x + 4.0, ..r });
+        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
+        let (a, b) = (canvas.terminals["a"].cols, canvas.terminals["b"].cols);
+        assert!(a.abs_diff(b) <= 1, "even again: {a} and {b}");
     }
 
     /// A tile made around a terminal whose view is already open seeds its rect

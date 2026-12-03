@@ -5347,16 +5347,20 @@ impl PointerHost for PointerBridge<'_, '_> {
         core.groups
             .ids()
             .into_iter()
-            .filter(|gid| Some(gid.as_str()) != except)
             .filter(|gid| core.groups.frame_rect(&view, gid, zoom, None).ok().flatten().is_some_and(|r| r.contains(world)))
             .max_by(|a, b| core.groups.depth_of(a).total_cmp(&core.groups.depth_of(b)))
+            .filter(|gid| Some(gid.as_str()) != except)
     }
 
-    fn move_into_group(&mut self, id: &str, group_id: &str) {
+    fn move_into_group(&mut self, id: &str, group_id: &str) -> bool {
         let (id, gid) = (id.to_owned(), group_id.to_owned());
         let core = &mut self.router.context;
-        if let Err(err) = core.with_groups(|g, host| g.add(host, &gid, &[id.as_str()])) {
-            core.notify(&format!("couldn't move {id} into {gid}: {}", err.message()));
+        match core.with_groups(|g, host| g.add(host, &gid, &[id.as_str()])) {
+            Ok(()) => true,
+            Err(err) => {
+                core.notify(&format!("couldn't move {id} into {gid}: {}", err.message()));
+                false
+            }
         }
     }
 }

@@ -745,12 +745,16 @@ pub trait PointerHost {
 
     /// Drop tiled member `id` into its nearest tile and re-tile (`WallGroups.dropMember`).
     fn drop_tiled_member(&mut self, _id: &str) {}
-    /// The frontmost group whose frame holds `world`, other than `except`.
+    /// The frontmost group whose frame holds `world`, unless that is `except`
+    /// (a drag still over its own group's frame drops into no other).
     fn group_frame_at(&self, _world: Point, _except: Option<&str>) -> Option<String> {
         None
     }
-    /// Move terminal `id` into group `group_id`, out of any group it was in.
-    fn move_into_group(&mut self, _id: &str, _group_id: &str) {}
+    /// Move terminal `id` into group `group_id`, out of any group it was in;
+    /// whether it moved.
+    fn move_into_group(&mut self, _id: &str, _group_id: &str) -> bool {
+        false
+    }
 
     /// Re-apply `id`'s group layout after a cancelled pane drag or tiled resize (`WallGroups.relayoutOf`).
     fn relayout_member_group(&mut self, _id: &str) {}
@@ -2075,12 +2079,20 @@ impl WallPointer {
                     host.selection_made(&id);
                 }
             }
-            DragPayload::Pane { id, .. } | DragPayload::Press { id, .. }
-                if drag.moved && drag.into_group.is_some() && host.has_terminal(&id) =>
+            DragPayload::Pane { ref id, .. } | DragPayload::Press { ref id, .. }
+                if drag.moved && drag.into_group.is_some() && host.has_terminal(id) =>
             {
                 host.set_hovered_group(None);
-                if let Some(gid) = drag.into_group.as_deref() {
-                    host.move_into_group(&id, gid);
+                let moved = drag.into_group.as_deref().is_some_and(|gid| host.move_into_group(id, gid));
+                if moved {
+                    // Kept where it was dropped in a freeform group (a tile or
+                    // split places it anew).
+                    host.remember_position(id);
+                } else if matches!(drag.payload, DragPayload::Pane { .. }) {
+                    // Refused (no room): back where it came from.
+                    host.relayout_member_group(id);
+                } else {
+                    self.settle_terminal(host, id, GestureKind::Press);
                 }
             }
             DragPayload::Pane { id, .. } => {

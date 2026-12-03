@@ -1375,7 +1375,7 @@ impl Groups {
         if shown.is_empty() {
             return Ok(());
         }
-        let gridded = self.tile_grid(wall, group.clone(), &shown)?;
+        let gridded = self.tile_grid(wall, gid, group.clone(), &shown)?;
         if gridded != group {
             self.set_group_in_store(gid, gridded.clone());
         }
@@ -2023,13 +2023,21 @@ impl Groups {
     /// (its members' union, the first time), rows of `columns` cells filling
     /// it, the last row's cells spread across its width. Tile is a split whose
     /// tree is this grid, made again on every layout.
-    fn tile_grid<W: WallHost>(&self, wall: &W, group: Group, shown: &[String]) -> Result<Group, GroupError> {
+    fn tile_grid<W: WallHost>(&self, wall: &W, gid: &str, group: Group, shown: &[String]) -> Result<Group, GroupError> {
         let columns = group.columns.min(shown.len()).max(1);
         let tree = split::from_members(shown, columns).map_err(|err| GroupError::new(err.to_string()))?;
         if let Some(split) = group.split.as_ref() {
-            // The same cells as before keep the ratios a fit gave them (room
-            // for an agent view); new members or columns start even.
-            if split::same_shape(&split.tree, &tree) {
+            // The same cells keep the ratios a fit gave them while a member
+            // has an agent view to make room for, or while the fit's memo
+            // still holds the shape to give back (it restores rect and ratios
+            // together). Otherwise, and for new members or columns, they are
+            // even again: a fit's ratios outlived the view, uneven for good,
+            // when they were kept regardless.
+            let viewing = shown.iter().any(|id| {
+                let inset = wall.agent_inset(id);
+                inset.left + inset.right + inset.top + inset.bottom > 0.0
+            });
+            if (viewing || self.fit_memo.contains_key(gid)) && split::same_shape(&split.tree, &tree) {
                 return Ok(group);
             }
             return Ok(Group { split: Some(GroupSplit { tree, ..split.clone() }), ..group });
