@@ -120,7 +120,7 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     inverse, conceal, and `boldIsBright` already resolved), `Cursor`, `Modes`,
     and SGR `attrs` bits. Zero dependencies: must not depend on an emulator,
     socket, window, or GPU.
-  - `crates/termd-client` — protocol 1.5 Unix-socket client (`Termd`,
+  - `crates/termd-client` — Unix-socket client for the protocol `msg::PROTO` names (`Termd`,
     `TermdHandle`, `Target`, `Event`), frame codec, same-UID peer check
     (`getpeereid` / `SO_PEERCRED`), `connect_or_start`, and brain-restart
     reconnect. Depends on `std` and `serde`/`serde_json` alone: must not depend

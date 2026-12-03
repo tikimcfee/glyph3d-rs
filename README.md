@@ -19,21 +19,34 @@ Requirements: a recent Rust toolchain (MSRV 1.95); macOS/Apple Silicon or
 Linux x86_64 with a Vulkan driver.
 
 ```sh
-cargo glyph run                     # build if stale, then open the launcher
+cargo glyph run                     # build if stale, then open the terminal wall
+cargo glyph run --launcher          # the scene launcher instead
 cargo glyph run --load-repo <dir>   # straight to a repo (any renderer flag works)
 ```
 
-The launcher is a terminal menu: pick a scene (repo, file, agent session,
-demo) and its options, press Enter, and the window opens; close it and you
-are back in the menu. What you change there is saved to your
-`launch_config.toml` (gitignored; `launch_config.example.toml` documents
-every key), and repos you launch join its presets.
+With no arguments the window is **the terminal wall**: an infinite flat
+canvas of live terminals held by `g3d-termd` (its own repository; the wall
+finds its `g3d-termd` beside itself, on `PATH` or in `~/.local/bin`). Pan, zoom,
+type, split and group terminals, and open the fleet's agents from the
+sidebar. `wallctl` drives a running wall from a shell (`wallctl wall.spawn`).
+`tools/wall-install.sh` installs it where a person opens it from: an app
+bundle on macOS, a desktop entry on Linux, and `g3d-wall` plus `wallctl` in
+`~/.local/bin`. The wall's crates are `crates/wall-core` (the model and its
+verbs), `crates/wall-control` (the control socket and `wallctl`),
+`crates/term-session` (terminals and their screens) and
+`crates/termd-client`; root `AGENTS.md` has the full account.
+
+The launcher (`--launcher`) is a terminal menu: pick a scene (repo, file,
+agent session, demo) and its options, press Enter, and the window opens;
+close it and you are back in the menu. What you change there is saved to
+your `launch_config.toml` (gitignored; `launch_config.example.toml`
+documents every key), and repos you launch join its presets.
 
 `cargo glyph` is a repo-scoped cargo alias (`.cargo/config.toml`) for the
 project's build tool. Outside the repo, run the binary directly:
 `<repo>/target/release/glyph3d-native --load-repo .`
 
-### In the window
+### In a scene window
 
 | Key | Does |
 |---|---|
@@ -67,18 +80,15 @@ or live from the Debug panel):
 | Mode | Per glyph | What it means |
 |---|---|---|
 | `derived` (default) | 20 B record | compact; the vertex stage derives Y/Z from per-file tables |
-| `instanced` | 32 B record | every glyph's full placement, read as-is; being retired |
 
-Both render the same pixels on every golden view. No mode guesses
-colour at load: the lexical syntax colouring was retired on 2026-10-11, and
-colour arrives as byte spans from AST/LSP analysis (`--highlight` takes a
-sidecar of such spans today). `--render-file` is a one-item repo load and
-runs in both. Derived became the default on 2026-10-11, with no pixel
-moving; `instanced` is being retired. Every glyph stays individually
-editable in every mode (recolour, background, transform), keyed by slot. A
-third mode, `visible` (no slot per glyph: the GPU laid out only the lines
-on screen each frame), was deleted on 2026-10-26; its design log is
-`out/history/VISIBLE-MODE.md`.
+No mode guesses colour at load: the lexical syntax colouring was retired on
+2026-10-11, and colour arrives as byte spans from AST/LSP analysis
+(`--highlight` takes a sidecar of such spans today). `--render-file` is a
+one-item repo load. Every glyph stays individually editable (recolour,
+background, transform), keyed by slot. Two other modes were deleted:
+`instanced` (a 32 B record of every glyph's full placement) on 2026-10-31,
+and `visible` (no slot per glyph: the GPU laid out only the lines on screen
+each frame) on 2026-10-26; its design log is `out/history/VISIBLE-MODE.md`.
 
 ## Verification
 
