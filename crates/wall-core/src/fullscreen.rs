@@ -1980,6 +1980,7 @@ mod tests {
                     .map_or(2.0, |g| g.scale_z)
             };
             let group_fn = |id: &str| self.store.group_of(id).map(str::to_owned);
+            let parent_fn = |gid: &str| self.store.group(gid).and_then(|g| g.parent.clone());
             let stack = z_stack_layout(
                 &self.z_order,
                 ZStackOptions {
@@ -1987,6 +1988,7 @@ mod tests {
                     fullscreen_ids: Some(elevated_ids.to_vec()),
                     scale_of: Some(&scale_fn),
                     group_of: Some(&group_fn),
+                    parent_of: Some(&parent_fn),
                 },
             );
             self.z_order = stack.order;
@@ -2324,6 +2326,7 @@ mod tests {
         wall.store.set_group(
             g_split,
             WallGroup {
+                parent: None,
                 name: String::new(),
                 layout: GroupLayout::Split,
                 columns: 2,
@@ -2424,6 +2427,7 @@ mod tests {
         wall.store.set_group(
             g_tile,
             WallGroup {
+                parent: None,
                 name: String::new(),
                 layout: GroupLayout::Tile,
                 columns: 3,
@@ -2458,6 +2462,7 @@ mod tests {
         wall.store.set_group(
             g_free,
             WallGroup {
+                parent: None,
                 name: String::new(),
                 layout: GroupLayout::Freeform,
                 columns: 2,
@@ -2488,6 +2493,7 @@ mod tests {
         wall.store.set_group(
             "g-1",
             WallGroup {
+                parent: None,
                 name: "ops".to_owned(),
                 layout: GroupLayout::Tile,
                 columns: 2,

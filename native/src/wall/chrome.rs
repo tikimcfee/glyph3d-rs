@@ -639,7 +639,13 @@ pub struct GroupFrameDesc<'a> {
     pub focused: bool,
     /// True when the pointer hovers the group's header strip.
     pub hovered: bool,
+    /// How many groups hold this one (0 when it is not nested): each level's
+    /// backdrop is a shade lighter than the one it sits in.
+    pub level: usize,
 }
+
+/// How much lighter, per sRGB channel, each nested level's backdrop is.
+const NEST_LIFT: f32 = 0.035;
 
 /// Geometry returned by [`push_group_frame`] / [`build_group_frame`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -663,7 +669,11 @@ pub fn push_group_frame(
     shapes.push(Shape::Rect(RectShape {
         rect: desc.backdrop_rect,
         z: desc.z,
-        fill: Some(style.group_backdrop_fill),
+        fill: Some({
+            let [r, g, b, a] = style.group_backdrop_fill;
+            let lift = NEST_LIFT * desc.level.min(8) as f32;
+            [(r + lift).min(1.0), (g + lift).min(1.0), (b + lift).min(1.0), a]
+        }),
         stroke: Some(style.group_border_color),
         stroke_px: border_px,
         dash: DashStyle::SOLID,
@@ -2256,6 +2266,7 @@ pub fn build_chrome_pattern_scene(
                 name: "group: core-checks (focused)",
                 focused: true,
                 hovered: false,
+                level: 0,
             },
         );
         include(g.full_rect);
@@ -2274,6 +2285,7 @@ pub fn build_chrome_pattern_scene(
                 name: "group: background-jobs (idle)",
                 focused: false,
                 hovered: false,
+                level: 0,
             },
         );
         include(g.full_rect);
@@ -2292,6 +2304,7 @@ pub fn build_chrome_pattern_scene(
                 name: "group: staging (hovered)",
                 focused: false,
                 hovered: true,
+                level: 0,
             },
         );
         include(g.full_rect);
@@ -2637,6 +2650,7 @@ mod tests {
                 name: "fleet",
                 focused: true,
                 hovered: false,
+                level: 0,
             },
         );
         assert!(gf.header_rect.min.y >= gf.backdrop_rect.max.y - 1e-5);

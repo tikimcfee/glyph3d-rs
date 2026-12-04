@@ -455,6 +455,9 @@ pub struct GroupSummary {
     pub gap: f64,
     pub bars: Option<bool>,
     pub members: Vec<String>,
+    /// The group it is nested in (`wall.group.nest`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Snapshot of terminals, groups, and selection for `wall.list`.
@@ -777,6 +780,10 @@ pub trait WallApi {
     fn group_add(&mut self, gid: &str, ids: &[String]) -> Result<(), String>;
     fn group_remove(&mut self, ids: &[String]) -> Result<(), String>;
     fn group_ungroup(&mut self, gid: &str) -> Result<(), String>;
+    /// Nest group `child` in group `parent`, where it takes one cell.
+    fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String>;
+    /// Take group `child` out of the group holding it, one level up.
+    fn group_unnest(&mut self, child: &str) -> Result<(), String>;
     fn group_set_layout(
         &mut self,
         gid: &str,
@@ -1703,17 +1710,63 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.group.add",
         "<gid> <id…>",
-        "Add terminals to a group, moving them out of any other (one undo step)",
+        "Add terminals to a group, moving them out of any other; a group named instead is nested in it (one undo step)",
         |args, wall| {
             let gid = args.first().map_or("", String::as_str);
             let rest = args.get(1..).unwrap_or(&[]);
-            let ids = terminal_ids(wall, rest, 1)?;
-            wall.group_add(gid, &ids)?;
+            let (nested, terms): (Vec<String>, Vec<String>) =
+                rest.iter().cloned().partition(|a| wall.has_group(a));
+            if !terms.is_empty() || nested.is_empty() {
+                let ids = terminal_ids(wall, &terms, 1)?;
+                wall.group_add(gid, &ids)?;
+            }
+            for child in &nested {
+                wall.group_nest(child, gid)?;
+            }
             let g = wall.group_info(gid)?;
+            let mut said = format!("{gid} has {}", g.members.len());
+            if !nested.is_empty() {
+                said.push_str(&format!(" and holds {}", nested.join(", ")));
+            }
+            Ok(CommandReply::ok(said, Some(json!({ "gid": gid, "nested": nested }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.group.nest",
+        "<gid> <in-gid>",
+        "Nest a group in another, where it takes one cell after its terminals (one undo step; groupNestDepth levels at most)",
+        |args, wall| {
+            let (Some(child), Some(parent)) = (args.first(), args.get(1)) else {
+                return Err("name the group to nest and the group to nest it in".into());
+            };
+            wall.group_nest(child, parent)?;
             Ok(CommandReply::ok(
-                format!("{gid} has {}", g.members.len()),
-                Some(json!({ "gid": gid })),
+                format!("{child} is in {parent}"),
+                Some(json!({ "gid": child, "parent": parent })),
             ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.group.unnest",
+        "<gid>",
+        "Take a nested group out, one level up; out of the outermost it is set beside it",
+        |args, wall| {
+            let Some(child) = args.first().filter(|s| !s.is_empty()) else {
+                return Err("name a nested group".into());
+            };
+            let was = wall.group_info(child)?.parent;
+            wall.group_unnest(child)?;
+            let now = wall.group_info(child)?.parent;
+            let said = match (was, now) {
+                (Some(was), Some(now)) => format!("{child} left {was} for {now}"),
+                (Some(was), None) => format!("{child} left {was}"),
+                _ => format!("{child} is not nested"),
+            };
+            Ok(CommandReply::ok(said, Some(json!({ "gid": child }))))
         },
     );
 
@@ -3545,6 +3598,7 @@ mod tests {
                     gap: 2.0,
                     bars: None,
                     members: ids.to_vec(),
+                    parent: None,
                 },
             );
             Ok(gid)
@@ -3574,6 +3628,26 @@ mod tests {
             self.groups
                 .remove(gid)
                 .ok_or_else(|| format!("no group '{gid}'"))?;
+            Ok(())
+        }
+
+        fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String> {
+            if !self.groups.contains_key(parent) {
+                return Err(format!("no group '{parent}'"));
+            }
+            self.groups
+                .get_mut(child)
+                .ok_or_else(|| format!("no group '{child}'"))?
+                .parent = Some(parent.to_string());
+            Ok(())
+        }
+
+        fn group_unnest(&mut self, child: &str) -> Result<(), String> {
+            let g = self
+                .groups
+                .get_mut(child)
+                .ok_or_else(|| format!("no group '{child}'"))?;
+            g.parent.take().ok_or_else(|| format!("'{child}' is not nested"))?;
             Ok(())
         }
 
@@ -3971,8 +4045,9 @@ mod tests {
         let cmds = r.list_commands();
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
         // + the five wall.graph verbs + wall.focus.publish + the five history
-        // verbs (wall.undo, wall.redo, wall.history, .begin, .end) + call + help.
-        assert_eq!(cmds.len(), 71);
+        // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
+        // wall.group.nest and .unnest + call + help.
+        assert_eq!(cmds.len(), 73);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

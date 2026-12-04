@@ -247,6 +247,11 @@ pub struct WallGroup {
     pub members: Vec<String>,
     #[serde(default)]
     pub split: Option<WallSplit>,
+    /// The group this one is nested in, taking one of its cells
+    /// (`wall.group.nest`, 2026-12-03). A store written before reads as
+    /// unnested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Edge docking or floating mode shared by the wall's panels (unified with [`crate::dock::DockSide`]).
@@ -1390,6 +1395,7 @@ mod tests {
 
     fn make_group(members: &[&str]) -> WallGroup {
         WallGroup {
+            parent: None,
             name: String::new(),
             layout: GroupLayout::Tile,
             columns: 2,
@@ -1674,6 +1680,7 @@ mod tests {
         s.set_group(
             "g-1",
             WallGroup {
+                parent: None,
                 name: "pair".to_string(),
                 layout: GroupLayout::Split,
                 columns: 2,

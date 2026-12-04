@@ -262,6 +262,7 @@ pub fn describe_frame_chrome_with_options(
                 name: &group.name,
                 focused: group.focused,
                 hovered: group.hovered,
+                level: group.level,
             },
         );
     }

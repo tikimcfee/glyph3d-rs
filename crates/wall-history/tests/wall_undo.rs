@@ -309,6 +309,37 @@ fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
 }
 
 #[test]
+fn nesting_a_group_undoes_and_redoes_whole() {
+    let mut wall = wall_with(&["t1", "t2", "t3", "t4"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "wall.group t3 t4");
+    let (g1, g2) = ("g-1", "g-2");
+    ok(&mut wall, &format!("wall.group.move {g2} 300 0"));
+    let before = wall.store().groups().clone();
+    let t3_before = wall.terminal("t3").unwrap().position;
+
+    ok(&mut wall, &format!("wall.group.nest {g2} {g1}"));
+    let nested = wall.store().groups().clone();
+    assert_eq!(nested[g2].parent.as_deref(), Some(g1));
+    assert_ne!(wall.terminal("t3").unwrap().position, t3_before, "t3 moved into g1's cell");
+
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().groups(), &before, "one step takes the nest back whole");
+    assert_eq!(wall.terminal("t3").unwrap().position, t3_before);
+
+    ok(&mut wall, "wall.redo");
+    assert_eq!(wall.store().groups(), &nested);
+
+    // A group holding only groups comes back with what it holds.
+    ok(&mut wall, "wall.group.remove t1 t2");
+    assert!(wall.store().group(g1).unwrap().members.is_empty());
+    ok(&mut wall, "wall.undo");
+    ok(&mut wall, "wall.redo");
+    assert!(wall.store().group(g1).is_some(), "the container is restored");
+    assert_eq!(wall.store().group(g2).unwrap().parent.as_deref(), Some(g1));
+}
+
+#[test]
 fn undo_past_a_tile_members_close_keeps_the_tile() {
     let mut wall = wall_with(&["t1", "t2", "t3"]);
     ok(&mut wall, "wall.group t1 t2 t3");

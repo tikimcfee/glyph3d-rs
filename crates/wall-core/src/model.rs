@@ -1043,6 +1043,7 @@ impl WallModel {
         let scale_fn = |_: &str| scale_z;
         let store_ref = &self.store;
         let group_fn = |id: &str| store_ref.group_of(id).map(str::to_owned);
+        let parent_fn = |gid: &str| store_ref.group(gid).and_then(|g| g.parent.clone());
 
         let stack = z_stack_layout(
             &self.z_order,
@@ -1051,6 +1052,7 @@ impl WallModel {
                 fullscreen_ids: Some(elevated_ids.to_vec()),
                 scale_of: Some(&scale_fn),
                 group_of: Some(&group_fn),
+                parent_of: Some(&parent_fn),
             },
         );
         self.z_order = stack.order;
@@ -2505,6 +2507,19 @@ impl WallModel {
         }
     }
 
+    /// Whether group `gid`, or a group nested in it, has a shown member.
+    fn group_shows(&self, gid: &str, depth: usize) -> bool {
+        if depth > self.store.groups().len() {
+            return false;
+        }
+        !self.shown_group_members(gid).is_empty()
+            || self
+                .store
+                .groups()
+                .iter()
+                .any(|(child, g)| g.parent.as_deref() == Some(gid) && self.group_shows(child, depth + 1))
+    }
+
     /// Shown live members of group `gid` in member order.
     pub fn shown_group_members(&self, gid: &str) -> Vec<String> {
         let Some(group) = self.store.group(gid) else {
@@ -2568,6 +2583,7 @@ impl WallModel {
         } else {
             let origin = self.origin_of_members(&members);
             WallGroup {
+                parent: None,
                 name: name.trim().to_owned(),
                 layout: chosen_layout,
                 columns: chosen_cols as usize,
@@ -2780,6 +2796,7 @@ impl WallModel {
         let cols = (columns as usize).clamp(1, members.len());
         let tree = split::from_members(members, cols).map_err(|e| e.to_string())?;
         Ok(WallGroup {
+            parent: None,
             name: name.to_owned(),
             layout: GroupLayout::Split,
             columns: columns as usize,
@@ -2984,11 +3001,14 @@ impl WallModel {
     /// Padded backdrop frame rectangle of group `gid` at `zoom` (`None` when no member is shown).
     pub fn group_frame_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
         let shown = self.shown_group_members(gid);
-        if shown.is_empty() {
+        if !self.group_shows(gid, 0) {
             return None;
         }
         let group = self.store.group(gid)?;
-        if group.layout == GroupLayout::Split {
+        // A split's and a tile's frame is their rect (`Groups::frame_rect`).
+        if group.layout == GroupLayout::Split
+            || (group.layout == GroupLayout::Tile && group.split.is_some())
+        {
             let origin = group.origin?;
             let sp = group.split.as_ref()?;
             let raw = Rect::from_top_left(origin.x, origin.y, sp.w, sp.h);
