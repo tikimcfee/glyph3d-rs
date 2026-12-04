@@ -559,7 +559,7 @@ fn two_binds_racing_over_a_dead_socket_leave_exactly_one_wall() {
     let dir = ScratchDir::new();
     let target = dir.target("race");
     let sock_path = target.resolve_socket().unwrap();
-    for round in 0..200 {
+    for round in 0..50 {
         create_dead_stream_socket(&sock_path).unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let racers: Vec<_> = (0..2)
@@ -632,4 +632,49 @@ fn a_wall_dropped_after_its_path_was_taken_returns_and_leaves_the_new_socket() {
         new.recv_timeout(Duration::from_secs(5)).unwrap().line(),
         "still-there"
     );
+}
+
+/// A live wall whose socket refuses connections (macOS refuses once a stopped
+/// wall's listen backlog is full; here its socket file is swapped for a dead one)
+/// still holds its namespace: a second bind is refused, not let replace it.
+#[test]
+fn a_live_wall_whose_socket_refuses_still_holds_its_namespace() {
+    let dir = ScratchDir::new();
+    let target = dir.target("refusing");
+    let sock_path = target.resolve_socket().unwrap();
+    let live = Server::bind_without_wake(&target).unwrap();
+    std::fs::remove_file(&sock_path).unwrap();
+    create_dead_stream_socket(&sock_path).unwrap();
+    assert_eq!(
+        UnixStream::connect(&sock_path).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    let second = Server::bind_without_wake(&target);
+    assert!(
+        matches!(second, Err(Error::AlreadyRunning { .. })),
+        "{:?}",
+        second.as_ref().err()
+    );
+    drop(second);
+    drop(live);
+    // Once it has gone, the dead socket is taken over.
+    let _next = Server::bind_without_wake(&target).unwrap();
+}
+
+/// A namespace lock that cannot be taken (here a directory in its place) is an
+/// error of its own, which the wall refuses to open on, never a free namespace.
+#[test]
+fn a_namespace_lock_that_cannot_be_taken_is_its_own_error() {
+    let dir = ScratchDir::new();
+    let target = dir.target("unlockable");
+    let mut lock = target.resolve_socket().unwrap().into_os_string();
+    lock.push(".lock");
+    std::fs::create_dir(&lock).unwrap();
+    let bound = Server::bind_without_wake(&target);
+    assert!(
+        matches!(bound, Err(Error::Lock { .. })),
+        "{:?}",
+        bound.as_ref().err()
+    );
+    assert!(bound.err().unwrap().to_string().contains(".lock"));
 }

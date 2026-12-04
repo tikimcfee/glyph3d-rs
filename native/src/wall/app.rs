@@ -974,6 +974,12 @@ impl App {
                     );
                     std::process::exit(1);
                 }
+                // Without the lock this wall could not tell a live wall on its
+                // namespace from none, and would open beside it.
+                Err(e @ wall_control::Error::Lock { .. }) => {
+                    eprintln!("error: namespace `{ns}`: {e}");
+                    std::process::exit(1);
+                }
                 Err(e) => log::warn!("the wall's control socket is not open, so wallctl cannot reach this window: {e}"),
             }
         }

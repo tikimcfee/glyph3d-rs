@@ -1,6 +1,7 @@
 //! Control socket server owned by the native wall window.
 
 use std::fs::File;
+use std::fs::TryLockError;
 use std::io::{self, BufReader};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -94,12 +95,10 @@ impl ServerBuilder {
         let owner_uid = current_uid();
         ensure_socket_parent(&socket_path, owner_uid)?;
 
-        let (listener, bound_ino) = {
-            let _lock = lock_socket_path(&socket_path)?;
-            let listener = bind_or_replace_stale(&socket_path, self.target.namespace_name())?;
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-            (listener, std::fs::symlink_metadata(&socket_path)?.ino())
-        };
+        let namespace_lock = lock_namespace(&socket_path, self.target.namespace_name())?;
+        let listener = bind_or_replace_stale(&socket_path, self.target.namespace_name())?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        let bound_ino = std::fs::symlink_metadata(&socket_path)?.ino();
 
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -118,28 +117,100 @@ impl ServerBuilder {
             req_rx,
             shutdown,
             accept_thread: Some(accept_thread),
+            _namespace_lock: namespace_lock,
         })
     }
 }
 
-/// Takes the exclusive lock beside `socket_path` (`<socket>.lock`, `0600`, never
-/// removed) that every bind and every drop of a socket at that path holds while it
-/// probes, removes or binds. Without it two walls finding one dead socket could both
-/// remove and bind it, and a dropping wall's close-then-unlink left a gap in which
-/// another wall's fresh socket could be taken for its stale one.
-fn lock_socket_path(socket_path: &Path) -> io::Result<File> {
+/// Takes the lock beside `socket_path` (`<socket>.lock`, `0600`, never removed) that a
+/// wall holds for as long as its [`Server`] lives: held by another process, that
+/// process holds the namespace ([`Error::AlreadyRunning`]), whether or not it answers
+/// (stopped, starved, its listen backlog full); free, no live wall does, as the kernel
+/// releases it with the process. It is taken without waiting, so two walls binding at
+/// once get one each way, and no bind waits on another's probe.
+fn lock_namespace(socket_path: &Path, namespace: Option<&str>) -> Result<File, Error> {
     let mut lock_path = socket_path.as_os_str().to_owned();
     lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(lock_path)?;
-    file.lock()?;
-    Ok(file)
+        .open(&lock_path)
+        .map_err(|source| Error::Lock {
+            path: lock_path.clone(),
+            source,
+        })?;
+    // A process this one or the wall holding the lock forks shares the lock until it
+    // execs (descriptors close on exec), so a lock held only that long is waited out.
+    let until = Instant::now() + Duration::from_millis(100);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::AlreadyRunning {
+                    path: socket_path.to_path_buf(),
+                    namespace: namespace.map(str::to_string),
+                })
+            }
+            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(source)) => {
+                return Err(Error::Lock {
+                    path: lock_path,
+                    source,
+                })
+            }
+        }
+    }
 }
 
+/// What a connect to an existing socket file says about it.
+enum Probe {
+    /// Something accepted: a wall from a build before the namespace lock.
+    Live,
+    /// Refused or gone: no listener, a socket left by a wall that died.
+    Dead,
+    /// No answer in time: something holds it, so it is not taken for dead.
+    Unanswered,
+    Failed(io::Error),
+}
+
+/// Connects to `socket_path` on a thread of its own, waiting at most `wait`: a full
+/// listen backlog blocks a connect on Linux, and the namespace lock is held meanwhile.
+fn probe(socket_path: &Path, wait: Duration) -> Probe {
+    let (tx, rx) = mpsc::channel();
+    let path = socket_path.to_path_buf();
+    let spawned = thread::Builder::new()
+        .name("wall-control-probe".into())
+        .spawn(move || {
+            let _ = tx.send(UnixStream::connect(path));
+        });
+    if spawned.is_err() {
+        return Probe::Unanswered;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(Ok(_live)) => Probe::Live,
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            Probe::Dead
+        }
+        Ok(Err(err)) => Probe::Failed(err),
+        Err(_) => Probe::Unanswered,
+    }
+}
+
+/// Binds `socket_path` with the namespace lock held. A socket file already there is
+/// one a dead wall left, unless a wall from a build before the lock (which holds
+/// none) still answers on it: that one is probed for, and anything that answers or
+/// does not answer in time is left alone.
 fn bind_or_replace_stale(
     socket_path: &Path,
     namespace: Option<&str>,
@@ -161,20 +232,12 @@ fn bind_or_replace_stale(
         return Err(Error::NotASocket(socket_path.to_path_buf()));
     }
 
-    match UnixStream::connect(socket_path) {
-        Ok(live_probe) => {
-            drop(live_probe);
-            Err(Error::AlreadyRunning {
-                path: socket_path.to_path_buf(),
-                namespace: namespace.map(str::to_string),
-            })
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
+    match probe(socket_path, Duration::from_secs(1)) {
+        Probe::Live | Probe::Unanswered => Err(Error::AlreadyRunning {
+            path: socket_path.to_path_buf(),
+            namespace: namespace.map(str::to_string),
+        }),
+        Probe::Dead => {
             match std::fs::remove_file(socket_path) {
                 Ok(()) => {}
                 Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
@@ -182,7 +245,7 @@ fn bind_or_replace_stale(
             }
             UnixListener::bind(socket_path).map_err(Error::Io)
         }
-        Err(err) => Err(Error::Io(err)),
+        Probe::Failed(err) => Err(Error::Io(err)),
     }
 }
 
@@ -276,16 +339,19 @@ fn handle_client(
 
 /// Local Unix-socket control server owned by the wall application.
 ///
-/// Dropping [`Server`] signals its accept loop to stop and, under the path's lock,
-/// while the path is still its own socket (by inode), wakes `accept()` through it
-/// and unlinks it, then joins the accept thread. A path another wall has taken is
-/// left alone, and the accept thread is detached rather than waited on.
+/// It holds its namespace by the lock beside the socket for as long as it lives.
+/// Dropping it signals its accept loop to stop and, while the path is still its own
+/// socket (by inode), wakes `accept()` through it and unlinks it, then joins the
+/// accept thread and releases the lock. A path another wall has taken is left alone,
+/// and the accept thread is detached rather than waited on.
 pub struct Server {
     socket_path: PathBuf,
     bound_ino: u64,
     req_rx: Receiver<Request>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Released after `drop` has unlinked the socket.
+    _namespace_lock: File,
 }
 
 impl Server {
@@ -335,17 +401,13 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let mut wake = None;
-        {
-            let _lock = lock_socket_path(&self.socket_path).ok();
-            let ours = std::fs::symlink_metadata(&self.socket_path)
-                .is_ok_and(|meta| meta.ino() == self.bound_ino);
-            if ours {
-                // Our own listener is still open, so this lands in its backlog and
-                // unblocks its `accept()`. Unlinking before the listener closes leaves
-                // no moment in which the path refuses as a stale socket would.
-                wake = UnixStream::connect(&self.socket_path).ok();
-                let _ = std::fs::remove_file(&self.socket_path);
-            }
+        let ours = std::fs::symlink_metadata(&self.socket_path)
+            .is_ok_and(|meta| meta.ino() == self.bound_ino);
+        if ours {
+            // Our own listener is still open, so this lands in its backlog and
+            // unblocks its `accept()`.
+            wake = UnixStream::connect(&self.socket_path).ok();
+            let _ = std::fs::remove_file(&self.socket_path);
         }
         // Wait for the accept thread only when it was woken, and not for good.
         if let (Some(handle), Some(_wake)) = (self.accept_thread.take(), wake) {

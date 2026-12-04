@@ -22,6 +22,9 @@ pub enum Error {
     },
     /// Existing path at the socket address is not a Unix domain socket.
     NotASocket(PathBuf),
+    /// The lock file beside the socket (`<socket>.lock`), by which a live wall holds its
+    /// namespace, could not be opened or locked.
+    Lock { path: PathBuf, source: io::Error },
     /// Malformed or oversized wire frame.
     Protocol(String),
     /// Underlying socket or filesystem I/O error.
@@ -49,6 +52,11 @@ impl fmt::Display for Error {
                 "refusing to replace existing non-socket file at {}",
                 path.display()
             ),
+            Error::Lock { path, source } => write!(
+                f,
+                "cannot lock {} ({source}); a wall holds its namespace by this lock, so none can open without it",
+                path.display()
+            ),
             Error::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Error::Io(err) => fmt::Display::fmt(err, f),
         }
@@ -58,7 +66,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(err) => Some(err),
+            Error::Io(err) | Error::Lock { source: err, .. } => Some(err),
             _ => None,
         }
     }
