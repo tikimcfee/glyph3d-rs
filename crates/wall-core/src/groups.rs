@@ -406,6 +406,9 @@ pub struct Groups {
     groups: HashMap<String, Group>,
     group_z: HashMap<String, f64>,
     fit_memo: HashMap<String, FitMemo>,
+    /// Groups that held a group since deleted, whose cells are laid out again
+    /// at the end of the change ([`Groups::relayout_stale`]).
+    stale: Vec<String>,
 }
 
 impl Groups {
@@ -448,6 +451,7 @@ impl Groups {
             groups,
             group_z: HashMap::new(),
             fit_memo: HashMap::new(),
+            stale: Vec::new(),
         }
     }
 
@@ -836,6 +840,7 @@ impl Groups {
                 &[],
             )?;
         }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -846,12 +851,13 @@ impl Groups {
     /// parent, which fills the cell with them.
     pub fn ungroup<W: WallHost>(&mut self, wall: &mut W, gid: &str) -> Result<(), GroupError> {
         let group = self.get(gid)?.clone();
-        self.delete_group_from_store(gid);
-        if let Some(parent) = group.parent.as_deref().filter(|p| self.groups.contains_key(*p)) {
-            let mut up = self.get(parent)?.clone();
+        // Its terminals go up first, so a parent holding nothing else is
+        // not pruned with it.
+        if let Some(up) = group.parent.as_deref().and_then(|p| self.groups.get_mut(p)) {
             up.members.extend(group.members.iter().cloned());
-            self.commit(wall, parent, up, &[])?;
         }
+        self.delete_group_from_store(gid);
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -912,6 +918,7 @@ impl Groups {
             self.prune_empty(&was);
         }
         self.relayout(wall, parent)?;
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -945,6 +952,7 @@ impl Groups {
                 self.move_group(wall, child, outer.max_x + gap - own.min_x, outer.max_y - own.max_y)?;
             }
         }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -1882,8 +1890,20 @@ impl Groups {
             }
         }
         if let Some(parent) = parent {
+            self.stale.push(parent.clone());
             self.prune_empty(&parent);
         }
+    }
+
+    /// Lay out again each group that lost a nested group during the change
+    /// just made (its cell would stay empty), if it is still there.
+    pub fn relayout_stale<W: WallHost>(&mut self, wall: &mut W) -> Result<(), GroupError> {
+        for gid in std::mem::take(&mut self.stale) {
+            if self.groups.contains_key(&gid) {
+                self.relayout(wall, &gid)?;
+            }
+        }
+        Ok(())
     }
 
     /// Delete `gid` if it holds no terminal and no group.
@@ -2046,6 +2066,7 @@ impl Groups {
                 self.relayout(wall, other)?;
             }
         }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -3848,6 +3869,67 @@ mod tests {
         wall.forget(&mut groups, "d");
         assert!(groups.group("g-2").is_none());
         assert!(groups.group("g-1").is_none());
+    }
+
+    /// The leaves of `gid`'s grid.
+    fn cells_of(groups: &Groups, gid: &str) -> Vec<String> {
+        split::leaves(&groups.get(gid).unwrap().split.as_ref().unwrap().tree)
+    }
+
+    #[test]
+    fn a_nested_group_emptied_out_gives_its_cell_back_at_once() {
+        // Its terminals taken out.
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.remove(&mut wall, &["c", "d"]).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+        // Gathered into a new group.
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.create(&mut wall, &["c", "d"], CreateGroupOptions::default()).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        // Moved one by one into another group (a title-bar drop).
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.add(&mut wall, &g3, &["c"]).unwrap();
+        groups.add(&mut wall, &g3, &["d"]).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+    }
+
+    #[test]
+    fn unnesting_from_a_nested_container_that_empties_relays_out_the_outer_group() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        groups.remove(&mut wall, &["c", "d"]).unwrap();
+        assert!(groups.group("g-2").is_some(), "g-2 holds g-3");
+        groups.unnest(&mut wall, &g3).unwrap();
+        // g-2 held nothing more and went; g-3 now takes g-1's cell.
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(groups.parent_of(&g3), Some("g-1"));
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b", g3.as_str()]);
+        assert_nested_in_cell(&wall, &groups, &g3);
+    }
+
+    #[test]
+    fn ungrouping_the_only_thing_a_container_holds_gives_it_the_terminals() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.remove(&mut wall, &["a", "b"]).unwrap();
+        groups.ungroup(&mut wall, "g-2").unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(groups.get("g-1").unwrap().members, ["c", "d"], "c and d went up");
+        assert_eq!(cells_of(&groups, "g-1"), ["c", "d"]);
+        assert_filled(&wall, &groups, "g-1");
     }
 
     #[test]

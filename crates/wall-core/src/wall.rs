@@ -2336,6 +2336,8 @@ impl WallCore {
                 let _ = self.with_groups(|grps, host| grps.relayout(host, g));
             }
         }
+        // A nested group its last terminal closed out of leaves a cell.
+        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
         if was_focused {
             let pref = self.closing_group.clone().or(gid);
             self.restore_focus_after(id, pref.as_deref());

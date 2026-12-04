@@ -1335,6 +1335,20 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
 }
 
+/// Closing a nested group's last terminals gives its cell back to the group
+/// that held it at once.
+#[test]
+fn closing_a_nested_groups_terminals_gives_its_cell_back() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
+    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
+    h.run_ok(&format!("wall.close {}", ids[2]));
+    h.run_ok(&format!("wall.close {}", ids[3]));
+    assert!(h.wall.groups().group(&g2).is_none());
+    let g = h.wall.groups().group(&g1).unwrap();
+    assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), [ids[0].clone(), ids[1].clone()]);
+}
+
 /// A move a target refuses (a split with no room) puts the terminal back in
 /// its own group's cells, and says why.
 #[test]
