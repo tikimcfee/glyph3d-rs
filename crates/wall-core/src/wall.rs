@@ -713,6 +713,9 @@ struct WallCore {
     /// How far the last finished header drag moved its group: a refused
     /// nest moves it back ([`Groups::drop_group`]).
     ended_group_drag: Option<Point>,
+    /// Agent teams have something new to read (the fleet, a terminal, the
+    /// knob): [`WallCore::form_teams`] runs at the end of the change.
+    teams_due: bool,
     pending_spawns: VecDeque<PendingSpawn>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
@@ -1514,6 +1517,7 @@ impl WallCore {
             lasso_screen: None,
             active_group_drag: None,
             ended_group_drag: None,
+            teams_due: false,
             pending_spawns: VecDeque::new(),
             close_hold: None,
             palette_open: false,
@@ -3003,6 +3007,9 @@ impl WallCore {
     }
 
     fn apply_config_side_effects(&mut self, key: &str) {
+        if key == "agentTeams" {
+            self.teams_due = true;
+        }
         if matches!(key, "focusPublish" | "focusForBot") {
             self.focus_epoch += 1;
         }
@@ -3119,6 +3126,13 @@ impl WallCore {
                 continue;
             };
             let name = self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone());
+            // A team whose lead the fleet no longer lists keeps its group.
+            let name = match group.team.as_deref() {
+                Some(lead) if self.bus.is_some() && self.find_bus_agent_fast(lead).is_none() => {
+                    format!("{name} · ended")
+                }
+                _ => name,
+            };
             let focused = focused_id
                 .as_deref()
                 .is_some_and(|f| group.members.iter().any(|m| m == f));
@@ -3532,6 +3546,103 @@ impl WallCore {
         self.graph.view(&fleet, &terminals)
     }
 
+    /// Form agent teams (`agentTeams` on) when what they read changed: each
+    /// team's change one step, its lead's ([`crate::teams`]).
+    fn form_teams(&mut self) {
+        if !std::mem::take(&mut self.teams_due) || !self.model.config().agent_teams {
+            return;
+        }
+        let view = self.graph_view();
+        let depth = GroupConfig::from(self.model.config()).nest_depth;
+        let plans = crate::teams::plan(&view, depth);
+        let leads: std::collections::BTreeSet<String> = plans.iter().map(|p| p.lead.clone()).collect();
+        self.model.store_mut().mark_teamed::<&str>(&[], Some(&leads));
+        for p in &plans {
+            if let Some(what) = self.form_team(p) {
+                self.apply_z_order();
+                self.model.notify_changed();
+                self.record_layout(&what, Source::Agent(&p.lead));
+            }
+        }
+    }
+
+    /// Form or grow one team: its terminals in no group and its sub-teams'
+    /// groups at the top level, each only if no team placed it before. A new
+    /// team needs two cells to place, one a terminal. What it did, if anything.
+    fn form_team(&mut self, plan: &crate::teams::TeamPlan) -> Option<String> {
+        use crate::teams::TeamCell;
+        let lead = plan.lead.clone();
+        let lead_terminal = match plan.cells.first() {
+            Some(TeamCell::Terminal(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let (mut place, mut nest, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        for cell in &plan.cells {
+            match cell {
+                TeamCell::Terminal(t) if self.model.store().teamed(t) => {}
+                TeamCell::Terminal(t) if self.groups.group_of(t).is_none() => place.push(t.clone()),
+                TeamCell::Terminal(t) => seen.push(t.clone()),
+                TeamCell::Team(sub) => {
+                    let key = format!("team:{sub}");
+                    let Some(sub_gid) = self.groups.team_of(sub) else {
+                        continue;
+                    };
+                    if self.model.store().teamed(&key) {
+                        continue;
+                    }
+                    if self.groups.parent_of(&sub_gid).is_none() {
+                        nest.push((key, sub_gid));
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+        }
+        let existing = self.groups.team_of(&lead);
+        if existing.is_none() && (place.is_empty() || place.len() + nest.len() < 2) {
+            return None;
+        }
+        let mut marks = seen;
+        let acted = !place.is_empty() || !nest.is_empty();
+        let gid = match existing {
+            Some(gid) => gid,
+            None => {
+                let name = lead.split('@').next().unwrap_or(&lead).to_owned();
+                let options = CreateGroupOptions {
+                    name: Some(name),
+                    layout: Some(GroupLayout::Tile),
+                    ..CreateGroupOptions::default()
+                };
+                let first = place.clone();
+                let made = self.with_groups(|g, host| {
+                    let gid = g.create(host, &first, options)?;
+                    g.set_team(&gid, Some(&lead))?;
+                    Ok::<_, crate::groups::GroupError>(gid)
+                });
+                let gid = made.ok()?;
+                marks.append(&mut place);
+                gid
+            }
+        };
+        let (more, subs) = (place.clone(), nest.clone());
+        self.with_groups(|g, host| {
+            if !more.is_empty() {
+                let _ = g.add(host, &gid, &more);
+            }
+            if let Some(t) = lead_terminal.as_ref().filter(|t| more.contains(t)) {
+                let _ = g.put_first(host, &gid, t);
+            }
+            for (_, sub_gid) in &subs {
+                let _ = g.nest(host, sub_gid, &gid);
+            }
+            let _ = g.relayout_stale(host);
+        });
+        marks.extend(place);
+        marks.extend(nest.into_iter().map(|(key, _)| key));
+        self.model.store_mut().mark_teamed(&marks, None);
+        acted.then(|| format!("agent teams: {lead}'s team ({gid})"))
+    }
+
     /// The edges to draw this frame, and whether a message is still pulsing.
     fn graph_edge_frames(
         &mut self,
@@ -3751,6 +3862,7 @@ impl WallApi for WallCore {
                         .cloned()
                         .collect(),
                     parent: g.parent.clone(),
+                    team: g.team.clone(),
                 })
             })
             .collect();
@@ -3978,6 +4090,7 @@ impl WallApi for WallCore {
             bars: g.split.as_ref().map(|s| s.bars),
             members: g.members.clone(),
             parent: g.parent.clone(),
+            team: g.team.clone(),
         })
     }
 
@@ -5577,6 +5690,7 @@ impl WallCore {
             && last.terminals.keys().all(|k| layout.terminals.contains_key(k));
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
+            Source::Agent(who) => Actor::Agent(who.to_owned()),
             _ if !same_terminals && !survivor_layout_changed(last, &layout) => {
                 Actor::System("terminals".into())
             }
@@ -5937,6 +6051,8 @@ enum Source<'a> {
     Input,
     /// No one's: kept, never undone on its own.
     System(&'a str),
+    /// An agent's, made for it by the wall (agent teams placing its own).
+    Agent(&'a str),
 }
 
 /// How far termd's answer may be from the wall's ask and still answer it
@@ -6666,6 +6782,8 @@ impl Wall {
         self.router.context.durable_sizes.entry(id).or_insert(size);
         self.sync_pointer_flags();
         self.router.context.record_layout("a terminal appeared", Source::System("terminals"));
+        self.router.context.teams_due = true;
+        self.router.context.form_teams();
         landed
     }
 
@@ -6831,6 +6949,8 @@ impl Wall {
         self.router.context.bus_gen += 1;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
+        self.router.context.teams_due = true;
+        self.router.context.form_teams();
     }
 
     /// Monotonic counter bumped whenever the bus snapshot or stale state changes.
@@ -6965,6 +7085,7 @@ impl Wall {
         {
             self.router.context.record_layout(&what, Source::Verb);
         }
+        self.router.context.form_teams();
         reply
     }
 
@@ -6982,6 +7103,7 @@ impl Wall {
         {
             self.router.context.record_layout(what, Source::Verb);
         }
+        self.router.context.form_teams();
         replies
     }
 

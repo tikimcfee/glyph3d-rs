@@ -2327,6 +2327,7 @@ mod tests {
             g_split,
             WallGroup {
                 parent: None,
+                team: None,
                 name: String::new(),
                 layout: GroupLayout::Split,
                 columns: 2,
@@ -2428,6 +2429,7 @@ mod tests {
             g_tile,
             WallGroup {
                 parent: None,
+                team: None,
                 name: String::new(),
                 layout: GroupLayout::Tile,
                 columns: 3,
@@ -2463,6 +2465,7 @@ mod tests {
             g_free,
             WallGroup {
                 parent: None,
+                team: None,
                 name: String::new(),
                 layout: GroupLayout::Freeform,
                 columns: 2,
@@ -2494,6 +2497,7 @@ mod tests {
             "g-1",
             WallGroup {
                 parent: None,
+                team: None,
                 name: "ops".to_owned(),
                 layout: GroupLayout::Tile,
                 columns: 2,

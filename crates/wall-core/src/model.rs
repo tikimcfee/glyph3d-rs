@@ -2584,6 +2584,7 @@ impl WallModel {
             let origin = self.origin_of_members(&members);
             WallGroup {
                 parent: None,
+                team: None,
                 name: name.trim().to_owned(),
                 layout: chosen_layout,
                 columns: chosen_cols as usize,
@@ -2797,6 +2798,7 @@ impl WallModel {
         let tree = split::from_members(members, cols).map_err(|e| e.to_string())?;
         Ok(WallGroup {
             parent: None,
+            team: None,
             name: name.to_owned(),
             layout: GroupLayout::Split,
             columns: columns as usize,

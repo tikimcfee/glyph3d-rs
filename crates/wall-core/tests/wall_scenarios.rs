@@ -5589,3 +5589,98 @@ fn map_labels_in_dense_3x2_group_never_overlap_group_header() {
         }
     }
 }
+
+// ── Agent teams ─────────────────────────────────────────────────────────────
+
+fn team_agent(name: &str, parent: &str) -> AgentRecord {
+    AgentRecord {
+        name: name.to_owned(),
+        host: Some("host-a".to_owned()),
+        parent: parent.to_owned(),
+        live: true,
+        status: Some("idle".to_owned()),
+        ..AgentRecord::default()
+    }
+}
+
+fn team_fleet(agents: &[(&str, &str)]) -> AgentsSnapshot {
+    AgentsSnapshot {
+        gen: 1,
+        host: Some("host-a".to_owned()),
+        dirs: Vec::new(),
+        agents: agents.iter().map(|(n, p)| team_agent(n, p)).collect(),
+    }
+}
+
+fn appear_agent(h: &mut Harness, name: &str) -> String {
+    let id = format!("gx-{name}");
+    h.screens.insert(id.clone(), Screen::new(80, 24));
+    h.wall.terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_title(name));
+    h.pump();
+    id
+}
+
+fn team_group(h: &Harness, lead: &str) -> Option<String> {
+    h.wall.groups().team_of(&format!("{lead}@host-a"))
+}
+
+/// Agent teams (Ivan, 2026-12-04): turned on, the agents already running are
+/// grouped by who spawned whom, the lead's terminal first and a sub-team one
+/// nested cell, each placing the lead's step. A newly spawned agent joins its
+/// team; a person's move out of a team sticks; a team whose lead ended keeps
+/// its group and its header says so.
+#[test]
+fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
+    let mut h = Harness::new();
+    let log = HistoryLog::default();
+    h.wall.set_history(Box::new(log.clone()));
+    for name in ["lead", "ui", "ui-helper", "solo"] {
+        appear_agent(&mut h, name);
+    }
+    let fleet = [("lead", ""), ("ui", "lead"), ("ui-helper", "ui"), ("db", "lead"), ("solo", "")];
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    assert!(h.wall.groups().ids().is_empty(), "no teams while the knob is off");
+
+    h.run_ok("wall.agents.teams on");
+    let lead_g = team_group(&h, "lead").expect("lead's team");
+    let ui_g = team_group(&h, "ui").expect("ui's team");
+    let groups = h.wall.groups();
+    assert_eq!(groups.group(&ui_g).unwrap().members, ["gx-ui", "gx-ui-helper"]);
+    assert_eq!(groups.group(&lead_g).unwrap().members, ["gx-lead"]);
+    assert_eq!(groups.parent_of(&ui_g), Some(lead_g.as_str()), "the sub-team nests in its lead's");
+    assert_eq!(groups.group_of("gx-solo"), None, "an agent that spawned none is no team");
+    assert_eq!(log.steps_by("agent:ui@host-a").len(), 1, "{:#?}", log.lines());
+    assert_eq!(log.steps_by("agent:lead@host-a").len(), 1, "{:#?}", log.lines());
+    let reply = h.wall.run("wall.agents.teams");
+    assert!(reply.text.contains("agent teams on · 2 team(s)"), "{}", reply.text);
+
+    // A newly spawned agent joins its lead's team.
+    appear_agent(&mut h, "db");
+    assert_eq!(h.wall.groups().group(&lead_g).unwrap().members, ["gx-lead", "gx-db"]);
+
+    // A person takes it out: the next fleet read leaves it out.
+    h.run_ok("wall.group.remove gx-db");
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    assert_eq!(h.wall.groups().group_of("gx-db"), None, "a person's move out sticks");
+
+    // The lead ends: its team keeps its group, the header says so.
+    let without_lead: Vec<(&str, &str)> = fleet.iter().copied().filter(|(n, _)| *n != "lead").collect();
+    h.wall.set_bus_snapshot(Some(team_fleet(&without_lead)), "");
+    h.pump();
+    assert_eq!(team_group(&h, "lead"), Some(lead_g.clone()));
+    let header = h.frame().groups.into_iter().find(|g| g.id == lead_g).unwrap().name;
+    assert!(header.ends_with("· ended"), "{header}");
+
+    // A lead whose terminal comes after its team formed takes the first cell.
+    let mut fleet2 = without_lead.clone();
+    fleet2.extend([("boss", ""), ("k1", "boss"), ("k2", "boss")]);
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet2)), "");
+    appear_agent(&mut h, "k1");
+    appear_agent(&mut h, "k2");
+    let boss_g = team_group(&h, "boss").expect("a team of two spawned agents");
+    assert_eq!(h.wall.groups().group(&boss_g).unwrap().members, ["gx-k1", "gx-k2"]);
+    appear_agent(&mut h, "boss");
+    assert_eq!(h.wall.groups().group(&boss_g).unwrap().members, ["gx-boss", "gx-k1", "gx-k2"]);
+}

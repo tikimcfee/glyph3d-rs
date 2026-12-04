@@ -668,6 +668,43 @@ impl Groups {
         }
     }
 
+    /// The group agent `lead`'s team is (`wall.agents.teams`), if any.
+    pub fn team_of(&self, lead: &str) -> Option<String> {
+        self.ids()
+            .into_iter()
+            .find(|g| self.groups.get(g).is_some_and(|x| x.team.as_deref() == Some(lead)))
+    }
+
+    /// Mark group `gid` as agent `lead`'s team, or as no team's.
+    pub fn set_team(&mut self, gid: &str, lead: Option<&str>) -> Result<(), GroupError> {
+        let group = self
+            .groups
+            .get_mut(gid)
+            .ok_or_else(|| GroupError::new(format!("no group '{gid}'")))?;
+        group.team = lead.map(str::to_owned);
+        Ok(())
+    }
+
+    /// Put member `id` of tile group `gid` in its first cell (a team's lead
+    /// whose terminal came after its team formed). Other layouts are left.
+    pub fn put_first<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+        id: &str,
+    ) -> Result<(), GroupError> {
+        let mut group = self.get(gid)?.clone();
+        if group.layout != GroupLayout::Tile || group.members.first().map(String::as_str) == Some(id) {
+            return Ok(());
+        }
+        let Some(at) = group.members.iter().position(|m| m == id) else {
+            return Ok(());
+        };
+        let member = group.members.remove(at);
+        group.members.insert(0, member);
+        self.commit(wall, gid, group, &[])
+    }
+
     // ── changing ─────────────────────────────────────────────────────────────
 
     /// Gather terminals `ids` into a new group (moving them out of any existing
@@ -697,6 +734,7 @@ impl Groups {
 
         let mut group = Group {
             parent: None,
+            team: None,
             name,
             layout,
             columns,
@@ -2416,6 +2454,7 @@ impl Groups {
                 let new_gid = self.new_group_id();
                 let seed = Group {
                     parent: None,
+                    team: None,
                     name: String::new(),
                     layout: GroupLayout::Tile,
                     columns: 1,
