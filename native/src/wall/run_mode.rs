@@ -277,6 +277,23 @@ fn take_over_within(
             // app.quit is written giving up leaves the namespace with no wall: keep
             // trying until the same deadlines.
             Err(e) => {
+                // Nothing will change these, so once no wall is left to wait for (none
+                // asked yet, or the one asked has gone), say so now rather than in 600 s.
+                let permanent = match &e {
+                    wall_control::Error::NotASocket(_) | wall_control::Error::InvalidTarget(_) => {
+                        true
+                    }
+                    wall_control::Error::Lock { source, .. } => {
+                        source.kind() == std::io::ErrorKind::PermissionDenied
+                    }
+                    _ => false,
+                };
+                let asked_gone = asked.as_ref().is_some_and(|(_, _, id)| {
+                    id.is_some() && target.resolve_socket().ok().and_then(|p| socket_id(&p)) != *id
+                });
+                if permanent && (asked.is_none() || asked_gone) {
+                    return Err(format!("could not take the namespace over: {e}"));
+                }
                 match &asked {
                     None if started.elapsed() >= ask_wait => {
                         return Err(format!("could not take the namespace over: {e}"));
@@ -390,7 +407,7 @@ mod tests {
     }
 
     /// A bind that fails for another reason after app.quit (here the namespace
-    /// lock briefly unusable) is tried again, never given up on at once: the
+    /// lock briefly unopenable) is tried again, never given up on at once: the
     /// wall asked is leaving, and giving up would leave the namespace no wall.
     #[test]
     fn a_takeover_keeps_trying_through_a_bind_error_after_asking() {
@@ -404,16 +421,17 @@ mod tests {
         let target = wall_control::Target::socket(&path);
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
         let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        // The lock path unusable from before the ask (a symlink to itself; the old
+        // wall keeps its lock on the file it opened), so every bind after it fails.
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&lock, &lock).unwrap();
         let leaving = std::thread::spawn(move || {
             let asked = old
                 .recv_timeout(Duration::from_secs(5))
                 .map(|r| r.line().to_string());
-            // Leave with the lock file unusable for a while: a directory.
-            std::fs::remove_file(&lock).unwrap();
-            std::fs::create_dir(&lock).unwrap();
             drop(old);
             std::thread::sleep(Duration::from_millis(600));
-            std::fs::remove_dir(&lock).unwrap();
+            std::fs::remove_file(&lock).unwrap();
             asked
         });
         let took = take_over_within(
@@ -426,6 +444,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(asked.as_deref(), Ok("app.quit"));
         assert!(took.is_ok(), "{:?}", took.err());
+    }
+
+    /// A bind error nothing will change (here a plain file where the socket
+    /// goes) ends the takeover once the wall asked has gone, not at QUIT_WAIT.
+    #[test]
+    fn a_takeover_gives_up_at_once_on_a_lasting_bind_error_once_the_old_wall_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/g3d-tkp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("wall-tkp.sock");
+        let target = wall_control::Target::socket(&path);
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        let path2 = path.clone();
+        let leaving = std::thread::spawn(move || {
+            let asked = old
+                .recv_timeout(Duration::from_secs(5))
+                .map(|r| r.line().to_string());
+            drop(old);
+            std::fs::write(&path2, b"not a socket").unwrap();
+            asked
+        });
+        let started = Instant::now();
+        let took = take_over_within(
+            &target,
+            wake,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        );
+        let took_for = started.elapsed();
+        let asked = leaving.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(asked.as_deref(), Ok("app.quit"));
+        let err = took.err().expect("took the namespace over a plain file");
+        assert!(err.contains("non-socket"), "{err}");
+        assert!(
+            took_for < Duration::from_secs(5),
+            "gave up after {took_for:?}"
+        );
     }
 
     #[test]
