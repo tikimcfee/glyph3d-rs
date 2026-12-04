@@ -710,6 +710,9 @@ struct WallCore {
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
     active_group_drag: Option<GroupDrag>,
+    /// How far the last finished header drag moved its group: a refused
+    /// nest moves it back ([`Groups::drop_group`]).
+    ended_group_drag: Option<Point>,
     pending_spawns: VecDeque<PendingSpawn>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
@@ -1510,6 +1513,7 @@ impl WallCore {
             last_map_labels: Vec::new(),
             lasso_screen: None,
             active_group_drag: None,
+            ended_group_drag: None,
             pending_spawns: VecDeque::new(),
             close_hold: None,
             palette_open: false,
@@ -5344,6 +5348,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let core = &mut self.router.context;
         if let Some(drag) = core.active_group_drag.take() {
             if drag.gid == group_id {
+                core.ended_group_drag = drag.delta;
                 core.with_groups(|g, host| g.drag_end(host, &drag));
             }
         }
@@ -5440,7 +5445,8 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn drop_group(&mut self, group_id: &str, into: Option<&str>) {
         let (gid, into) = (group_id.to_owned(), into.map(str::to_owned));
         let core = &mut self.router.context;
-        if let Err(err) = core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref())) {
+        let moved_by = core.ended_group_drag.take();
+        if let Err(err) = core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref(), moved_by)) {
             core.notify(&format!("couldn't nest {gid}: {}", err.message()));
         }
         core.apply_z_order();

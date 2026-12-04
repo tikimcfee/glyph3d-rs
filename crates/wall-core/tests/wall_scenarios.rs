@@ -1365,6 +1365,25 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
 }
 
+/// A group dragged by its header onto a group that refuses it (a split)
+/// goes back where it was, and the wall says why.
+#[test]
+fn a_header_drop_a_split_refuses_puts_the_group_back() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "split", None);
+    h.run_ok("wall.snap off");
+    let frames = h.frame().groups;
+    let header = frames.iter().find(|g| g.id == g1).unwrap().header_rect;
+    let target = frames.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let before = h.wall.terminal_rect(&ids[0]).unwrap();
+    let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
+    h.drag_world(grab, rect_center(target), MODS_NONE);
+    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't nest")), "{:?}", h.wall.notice());
+    assert_eq!(h.wall.groups().parent_of(&g1), None);
+    let after = h.wall.terminal_rect(&ids[0]).unwrap();
+    assert!((after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
 /// Closing a nested group's last terminals gives its cell back to the group
 /// that held it at once.
 #[test]
