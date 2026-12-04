@@ -5,7 +5,7 @@
 //! depending on the `native` crate, while also falling back to `~/.local/bin/agent` when a GUI
 //! process is launched without `~/.local/bin` on `PATH`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -31,6 +31,8 @@ pub struct AgentCliConfig {
 pub struct AgentCli {
     /// Resolved executable path or bare program name.
     pub program: PathBuf,
+    /// Leading arguments passed to `program` before `--backend-config` and subcommand arguments.
+    prefix_args: Vec<OsString>,
     /// Optional `--backend-config` JSON file naming session directories.
     pub app_config: Option<PathBuf>,
 }
@@ -46,6 +48,21 @@ impl AgentCli {
     pub fn new(program: impl AsRef<Path>) -> Self {
         Self {
             program: expand_home(program.as_ref()),
+            prefix_args: Vec::new(),
+            app_config: None,
+        }
+    }
+
+    /// Construct an [`AgentCli`] that runs a POSIX shell script via `/bin/sh <script>`.
+    ///
+    /// Running a freshly written test stub through `/bin/sh` avoids `execve` on a brand-new
+    /// temporary file, which on macOS enters `syspolicyd`'s global provenance/Gatekeeper queue
+    /// (stalling for minutes behind parallel `cargo-test` binaries under load) and on Linux
+    /// avoids `ETXTBSY` races across parallel test threads.
+    pub fn shell_script(script: impl AsRef<Path>) -> Self {
+        Self {
+            program: PathBuf::from("/bin/sh"),
+            prefix_args: vec![expand_home(script.as_ref()).into_os_string()],
             app_config: None,
         }
     }
@@ -55,6 +72,7 @@ impl AgentCli {
     pub fn discover() -> Self {
         Self {
             program: find_agent_binary(),
+            prefix_args: Vec::new(),
             app_config: None,
         }
     }
@@ -118,6 +136,7 @@ impl AgentCli {
     /// Build a [`Command`] for `args`, placing `--backend-config <file>` before the subcommand.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix_args);
         if let Some(cfg) = &self.app_config {
             cmd.arg("--backend-config").arg(cfg);
         }
@@ -128,6 +147,11 @@ impl AgentCli {
     /// Render the command line as a person would type it, for error messages.
     pub fn describe(&self, args: &[&str]) -> String {
         let mut words = vec![self.program.display().to_string()];
+        words.extend(
+            self.prefix_args
+                .iter()
+                .map(|a| Path::new(a).display().to_string()),
+        );
         if let Some(cfg) = &self.app_config {
             words.push("--backend-config".to_string());
             words.push(cfg.display().to_string());
@@ -499,18 +523,36 @@ mod tests {
     #[test]
     fn dirs_command_and_formatting_work_against_stub() {
         let scratch = Scratch::new("dirs");
-        let stub = scratch.0.join("agent");
-        write_exec(
+        let stub = scratch.0.join("agent.sh");
+        fs::write(
             &stub,
-            "#!/bin/sh\nif [ \"$1\" = \"sessions\" ] && [ \"$2\" = \"--dirs\" ] && [ \"$3\" = \"--json\" ]; then\n  printf '[{\"harness\":\"claude\",\"path\":\"/tmp/c\",\"origin\":\"config\",\"exists\":true},{\"harness\":\"kimi\",\"path\":\"/tmp/k\",\"origin\":\"config\",\"exists\":false}]\\n'\n  exit 0\nfi\nexit 1\n",
-        );
-        let cli = AgentCli::new(&stub);
+            "if [ \"$1\" = \"sessions\" ] && [ \"$2\" = \"--dirs\" ] && [ \"$3\" = \"--json\" ]; then\n  printf '[{\"harness\":\"claude\",\"path\":\"/tmp/c\",\"origin\":\"config\",\"exists\":true},{\"harness\":\"kimi\",\"path\":\"/tmp/k\",\"origin\":\"config\",\"exists\":false}]\\n'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        let cli = AgentCli::shell_script(&stub);
         let dirs = cli.dirs().unwrap();
         assert_eq!(dirs.len(), 2);
         assert_eq!(
             describe_dirs(&dirs),
             "claude /tmp/c (config); kimi /tmp/k (config, missing)"
         );
+    }
+
+    #[test]
+    fn shell_script_runs_non_executable_script_through_bin_sh() {
+        let scratch = Scratch::new("shell-script");
+        let script = scratch.0.join("stub.sh");
+        fs::write(&script, "printf '%s|%s\\n' \"$1\" \"$2\"\n").unwrap();
+        // Explicitly non-executable: must be opened by `/bin/sh`, never `execve`d directly.
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cli = AgentCli::shell_script(&script);
+        assert_eq!(cli.program, PathBuf::from("/bin/sh"));
+        let desc = cli.describe(&["export", "--json"]);
+        assert_eq!(desc, format!("/bin/sh {} export --json", script.display()));
+
+        let out = cli.run(&["alpha", "beta"]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "alpha|beta\n");
     }
 
     #[test]

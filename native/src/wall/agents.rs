@@ -2024,7 +2024,6 @@ fn handle_worker_cmd(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -2057,7 +2056,6 @@ mod tests {
 
     fn write_stub(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// How long a test waits for the stub `agent` CLI to be run and read. It returns as soon
@@ -2110,7 +2108,7 @@ mod tests {
 
     fn fast_fleet_options(stub: &Path) -> WallAgentsOptions {
         WallAgentsOptions {
-            cli: AgentCli::new(stub),
+            cli: AgentCli::shell_script(stub),
             session_poll_interval: Duration::from_secs(10),
             fleet_options: FleetOptions {
                 initial_backoff: Duration::from_millis(40),
@@ -2302,7 +2300,7 @@ mod tests {
         let mut wall = Wall::in_memory(RulesOptions::default());
         let mut agents = WallAgents::with_options(
             WallAgentsOptions {
-                cli: AgentCli::new(&stub),
+                cli: AgentCli::shell_script(&stub),
                 ..WallAgentsOptions::default()
             },
             Arc::new(|| {}),
@@ -2360,7 +2358,7 @@ mod tests {
         let wakes_cb = Arc::clone(&wakes);
         let mut agents = WallAgents::with_options(
             WallAgentsOptions {
-                cli: AgentCli::new(&stub),
+                cli: AgentCli::shell_script(&stub),
                 // Even with a tight 25ms poll interval, an idle wall must never invoke `agent`.
                 session_poll_interval: Duration::from_millis(25),
                 fleet_options: FleetOptions {
@@ -2590,7 +2588,7 @@ mod tests {
         let wakes_cb = Arc::clone(&wakes);
         let mut agents = WallAgents::with_options(
             WallAgentsOptions {
-                cli: AgentCli::new(&stub),
+                cli: AgentCli::shell_script(&stub),
                 session_poll_interval: Duration::from_secs(10),
                 fleet_options: FleetOptions {
                     initial_backoff: Duration::from_millis(50),
@@ -2897,7 +2895,7 @@ mod tests {
 
         let mut agents = WallAgents::with_options(
             WallAgentsOptions {
-                cli: AgentCli::new(&stub),
+                cli: AgentCli::shell_script(&stub),
                 session_poll_interval: Duration::from_secs(10),
                 ..WallAgentsOptions::default()
             },

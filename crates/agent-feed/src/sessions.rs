@@ -469,7 +469,6 @@ impl Drop for SessionPoller {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
@@ -500,7 +499,6 @@ mod tests {
 
     fn write_stub(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -563,7 +561,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = SessionStore::new(AgentCli::new(&stub));
+        let store = SessionStore::new(AgentCli::shell_script(&stub));
 
         // Exact session_id, transcript path, workgroup name (skipping subagent!), unique prefix.
         assert_eq!(store.resolve("aaaa2222-0000").unwrap().path, p_lead);
@@ -641,7 +639,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = SessionStore::new(AgentCli::new(&stub));
+        let store = SessionStore::new(AgentCli::shell_script(&stub));
         assert!(store.refresh().unwrap());
         assert_eq!(store.snapshot().gen, 1);
 
@@ -705,7 +703,7 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
         let poller = SessionPoller::start(
-            AgentCli::new(&stub),
+            AgentCli::shell_script(&stub),
             Duration::from_millis(20),
             move || {
                 wakes_cb.fetch_add(1, Ordering::SeqCst);
