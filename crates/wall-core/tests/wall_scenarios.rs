@@ -1180,9 +1180,10 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
     assert_eq!(size(&h, &t1), size(&h, &t2), "still even");
 }
 
-/// A terminal moves from one group to another by its title bar dropped on the
-/// other group's frame (the target's header lit while over it), or by
-/// `wall.group.add`; the drag is the person's one step.
+/// A terminal moves from one group to another only when the grouping key
+/// (`⌃⌥` / `Ctrl+Alt`) is held at release (the target's header lights only
+/// while held; a plain drop over another group never changes membership), or
+/// by `wall.group.add`; the drag is the person's one step.
 #[test]
 fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     let mut h = Harness::new();
@@ -1200,21 +1201,44 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     h.settle();
     let log = with_history_log(&mut h);
 
-    // Drag t1's title bar onto g2's frame.
     let f = h.frame();
     let bar1 = f.title_bars.iter().find(|b| &b.terminal_id == t1).expect("t1 bar").rect;
     let g2_frame = f.groups.iter().find(|g| g.id == g2).expect("g2 frame").frame_rect;
     let from = h.screen_pt(rect_center(bar1));
     let to = h.screen_pt(rect_center(g2_frame));
+
+    // Plain drag over g2: header stays unlit, key pressed & released while
+    // stationary lights then unlights it, and a plain release keeps t1 in g1.
     let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
-    let mid = h.ptr(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5), None, Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_move(&mid, &h.screens);
     let over = h.ptr(to, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&over, &h.screens);
     assert_eq!(h.wall.pointer().active_gesture(), Some(GestureKind::Press));
-    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "the target group's header is lit");
+    assert_eq!(h.wall.hovered_group_id(), None, "no target header lit without the grouping key");
+    h.key_press("Control", "ControlLeft", MODS_CTRL);
+    h.key_press("Alt", "AltLeft", MODS_NEST);
+    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "target header lights once key is held");
+    h.key_release("Alt", "AltLeft", MODS_CTRL);
+    assert_eq!(h.wall.hovered_group_id(), None, "target header unlights when key is released");
+    h.key_release("Control", "ControlLeft", MODS_NONE);
     let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "plain drop over g2 keeps t1 in g1");
+
+    // Drag t1's title bar onto g2's frame with the grouping key held at release.
+    let f = h.frame();
+    let bar1 = f.title_bars.iter().find(|b| &b.terminal_id == t1).expect("t1 bar").rect;
+    let from = h.screen_pt(rect_center(bar1));
+    let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mid = h.ptr(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5), None, Buttons::LEFT, MODS_NEST);
+    h.wall.pointer_move(&mid, &h.screens);
+    let over = h.ptr(to, None, Buttons::LEFT, MODS_NEST);
+    h.wall.pointer_move(&over, &h.screens);
+    assert_eq!(h.wall.pointer().active_gesture(), Some(GestureKind::Press));
+    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "the target group's header is lit");
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NEST);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     assert_eq!(h.wall.hovered_group_id(), None);
@@ -1232,8 +1256,9 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     assert!(!wall_core::split::leaves(&split.tree).contains(t3), "t3 left g2's tree");
 }
 
-/// Drag `id`'s title bar to `to` (world), pressing at the bar's centre.
-fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
+/// Drag `id`'s title bar to `to` (world), pressing at the bar's centre plainly
+/// and holding `move_mods` during the drag and release.
+fn drag_title_bar_mods(h: &mut Harness, id: &str, to: Point, move_mods: Mods) {
     let bar = h.frame().title_bars.iter().find(|b| b.terminal_id == id).expect("title bar").rect;
     let from = h.screen_pt(rect_center(bar));
     let to = h.screen_pt(to);
@@ -1241,13 +1266,18 @@ fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
     h.wall.pointer_down(&down, &h.screens);
     for k in 1..=3 {
         let f = f64::from(k) / 3.0;
-        let mv = h.ptr(Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f), None, Buttons::LEFT, MODS_NONE);
+        let mv = h.ptr(Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f), None, Buttons::LEFT, move_mods);
         h.wall.pointer_move(&mv, &h.screens);
     }
-    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, move_mods);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     h.settle();
+}
+
+/// Drag `id`'s title bar to `to` (world) plainly, with no modifiers.
+fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
+    drag_title_bar_mods(h, id, to, MODS_NONE);
 }
 
 /// Two groups of two, side by side: a tile (t1, t2) and g2 in `g2_layout`
@@ -1525,7 +1555,7 @@ fn a_refused_move_into_a_full_split_settles_the_terminal_back_in_its_tile() {
     let (ids, g1, g2) = two_groups(&mut h, "split", Some((20, 5)));
     let t1 = &ids[0];
     let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
-    drag_title_bar(&mut h, t1, rect_center(g2_frame));
+    drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
     assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "refused: still in its tile");
     assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't move")), "{:?}", h.wall.notice());
     let r1 = h.wall.terminal_rect(t1).unwrap();
@@ -1533,22 +1563,31 @@ fn a_refused_move_into_a_full_split_settles_the_terminal_back_in_its_tile() {
     assert!(frame.contains(Point::new(r1.min_x, r1.max_y)) && frame.contains(Point::new(r1.max_x, r1.min_y)), "back inside its tile: {r1:?} in {frame:?}");
 }
 
-/// A terminal dropped into a freeform group stays where it was dropped,
-/// across a reload of the wall's store.
+/// An ungrouped terminal dropped plainly over a group stays ungrouped where
+/// dropped; a terminal dropped into a freeform group with the grouping key
+/// held joins it and keeps its drop spot across a store reload.
 #[test]
 fn a_drop_into_a_freeform_group_keeps_the_spot() {
     let mut h = Harness::new();
     let (ids, _g1, g2) = two_groups(&mut h, "freeform", None);
+    let loose = h.spawn();
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.frame {g2}"));
+    h.settle();
+    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    drag_title_bar(&mut h, &loose, rect_center(g2_frame));
+    assert_eq!(h.wall.groups().group_of(&loose), None, "plain drop over g2 keeps loose terminal ungrouped");
+
     let t1 = &ids[0];
     let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
-    drag_title_bar(&mut h, t1, rect_center(g2_frame));
+    drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
     assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
     let at = h.wall.model().terminal(t1).unwrap().position;
     assert_eq!(h.wall.store().position(t1), Some(at), "the drop spot is remembered");
 }
 
 /// A short drag inside its own group's frame moves a terminal into no group
-/// behind that frame.
+/// behind that frame, even with the grouping key held.
 #[test]
 fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
     let mut h = Harness::new();
@@ -1576,8 +1615,284 @@ fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
     let f2 = f.groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
     let drop = Point::new(f1.max_x - 4.0, f1.min_y + 4.0);
     assert!(f1.contains(drop) && f2.contains(drop), "the drop is where g2 lies behind g1");
-    drag_title_bar(&mut h, t1, drop);
+    drag_title_bar_mods(&mut h, t1, drop, MODS_NEST);
     assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "still g1's");
+}
+
+/// Ungroup P1: a plain drag of a tiled terminal outside its frame never
+/// removes it (it snaps back into its tile); holding the grouping key at
+/// release (by title bar or Alt+body) clears the in-group drop preview,
+/// removes it where it lands, relays out the group, and records one step.
+#[test]
+fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let bar1 = h.frame().title_bars.iter().find(|b| b.terminal_id == t1).unwrap().rect;
+    let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
+
+    // Plain drag outside own frame keeps drop preview and snaps back into g1.
+    let (s0, s1) = (h.screen_pt(rect_center(bar1)), h.screen_pt(outside));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mv_plain = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv_plain, &h.screens);
+    assert!(
+        h.frame().drop_preview.is_some(),
+        "plain drag outside own tile frame keeps the in-group drop preview"
+    );
+    let up_plain = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up_plain, &h.screens);
+    h.pump();
+    h.settle();
+    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag never leaves g1");
+
+    // Drag with the grouping key held clears the drop preview and removes t1 in one step.
+    let log = with_history_log(&mut h);
+    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let bar1 = h.frame().title_bars.iter().find(|b| b.terminal_id == t1).unwrap().rect;
+    let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
+    let (s0, s1) = (h.screen_pt(rect_center(bar1)), h.screen_pt(outside));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
+    h.wall.pointer_move(&mv, &h.screens);
+    assert!(
+        h.frame().drop_preview.is_none(),
+        "dragging outside own tile frame with grouping key must clear the in-group drop preview"
+    );
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    h.settle();
+
+    assert_eq!(h.wall.groups().group_of(&t1), None, "t1 left g1 on bare canvas");
+    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
+    let r1 = h.wall.terminal_rect(&t1).unwrap();
+    assert!(r1.min_x > g1_frame.max_x, "t1 stayed where dropped: {r1:?} vs {g1_frame:?}");
+    let pos1 = h.wall.model().terminal(&t1).unwrap().position;
+    assert_eq!(h.wall.store().position(&t1), Some(pos1), "drop spot remembered");
+    let g1_now = h.wall.groups().group(&g1).unwrap();
+    assert_eq!(g1_now.members, vec![t2.clone()]);
+    assert_eq!(
+        wall_core::split::leaves(&g1_now.split.as_ref().unwrap().tree),
+        vec![t2.clone()],
+        "g1 relayed out around t2"
+    );
+    assert_eq!(log.steps_by("person").len(), 1, "one undo step: {:?}", log.lines());
+
+    // Put t1 back: Alt+body alone never leaves; adding Ctrl (⌃⌥) at release removes it.
+    h.run_ok(&format!("wall.group.add {g1} {t1}"));
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    let g1_frame2 = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let body1 = h.wall.terminal_rect(&t1).unwrap();
+    let outside2 = Point::new(g1_frame2.max_x + 120.0, rect_center(body1).y);
+    let mods_alt = Mods { alt: true, ..MODS_NONE };
+    h.drag_world(rect_center(body1), outside2, mods_alt);
+    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain Alt+body never leaves g1");
+
+    let body1 = h.wall.terminal_rect(&t1).unwrap();
+    h.drag_world_with_move_mods(rect_center(body1), outside2, mods_alt, MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(&t1), None, "Alt+body drag with ⌃⌥ at release removes t1");
+    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
+    assert!(h.wall.terminal_rect(&t1).unwrap().min_x > g1_frame2.max_x);
+}
+
+/// Ungroup P1: a plain drag of a split pane outside its frame snaps back into
+/// the split; holding the grouping key at release takes it out where dropped
+/// while the split relays out its remaining pane.
+#[test]
+fn dragging_a_split_pane_outside_every_frame_removes_it() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.group.layout {g1} split"));
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let r1_before = h.wall.terminal_rect(&t1).unwrap();
+    let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
+    drag_title_bar(&mut h, &t1, outside);
+    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag never leaves split");
+    let r1_snapped = h.wall.terminal_rect(&t1).unwrap();
+    assert!((r1_snapped.min_x - r1_before.min_x).abs() < 1e-6, "pane snapped back: {r1_before:?} -> {r1_snapped:?}");
+
+    let log = with_history_log(&mut h);
+    let r2_before = h.wall.terminal_rect(&t2).unwrap();
+    drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
+
+    assert_eq!(h.wall.groups().group_of(&t1), None, "split pane left its group with ⌃⌥");
+    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
+    let r1 = h.wall.terminal_rect(&t1).unwrap();
+    let r2_after = h.wall.terminal_rect(&t2).unwrap();
+    assert!(r1.min_x > g1_frame.max_x, "t1 stayed where dropped: {r1:?}");
+    assert!(
+        r2_after.width() > r2_before.width(),
+        "remaining split pane expanded to fill the split: {r2_before:?} -> {r2_after:?}"
+    );
+    assert_eq!(log.steps_by("person").len(), 1, "one undo step: {:?}", log.lines());
+}
+
+/// Ungroup P1: a plain drag of a freeform member past the edge widens the
+/// group and keeps it a member; holding the grouping key inside keeps it,
+/// while holding the grouping key outside takes it out.
+#[test]
+fn dragging_a_freeform_member_outside_its_frame_removes_it_while_inside_keeps_it() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.group.layout {g1} freeform"));
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    // Plain drag past the edge widens the freeform group and keeps t1 a member.
+    let f1_before = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let past_edge = Point::new(f1_before.max_x + 120.0, rect_center(f1_before).y);
+    drag_title_bar(&mut h, &t1, past_edge);
+    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag past edge keeps freeform member");
+    let f1_widened = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    assert!(
+        f1_widened.max_x > f1_before.max_x + 50.0,
+        "freeform frame widened around the moved member: {f1_before:?} -> {f1_widened:?}"
+    );
+
+    // Drag inside g1's frame with the grouping key held still keeps t1 in g1.
+    let inside = Point::new((f1_widened.min_x + f1_widened.max_x) * 0.5, rect_center(f1_widened).y);
+    assert!(f1_widened.contains(inside));
+    drag_title_bar_mods(&mut h, &t1, inside, MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "⌃⌥ drag inside frame keeps member");
+
+    // Drag outside g1's frame with the grouping key held leaves g1.
+    let f1_now = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let outside = Point::new(f1_now.max_x + 140.0, rect_center(f1_now).y);
+    drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(&t1), None, "⌃⌥ drag outside freeform frame removes member");
+    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
+    assert!(h.wall.terminal_rect(&t1).unwrap().min_x > f1_now.max_x);
+}
+
+/// Ungroup P1 with nested groups: plain drags never leave a nested group;
+/// with the grouping key held, dropping in the outer frame moves the terminal
+/// one level up and dropping outside every frame leaves all groups, pruning
+/// the emptied nested group and relaying out the outer group via
+/// `relayout_stale`.
+#[test]
+fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.group {t3}"));
+    let g1 = h.wall.groups().group_of(&t1).unwrap();
+    let g2 = h.wall.groups().group_of(&t3).unwrap();
+    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    // Plain drags into the outer frame and outside every frame keep t3 in g2.
+    let t1_center = rect_center(h.wall.terminal_rect(&t1).unwrap());
+    let outer_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
+    drag_title_bar(&mut h, &t3, t1_center);
+    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g2.as_str()), "plain drag into outer stays in g2");
+    drag_title_bar(&mut h, &t3, outside);
+    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g2.as_str()), "plain drag outside stays in g2");
+
+    // ⌃⌥ drop inside the outer frame (outside g2) moves t3 one level up into g1 and prunes g2.
+    drag_title_bar_mods(&mut h, &t3, t1_center, MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g1.as_str()), "⌃⌥ drop in outer moves one level up");
+    assert!(h.wall.groups().group(&g2).is_none(), "emptied nested group g2 was pruned");
+
+    // Re-nest t3 in a new child group, then ⌃⌥ drop outside every frame leaves all groups.
+    h.run_ok(&format!("wall.group.remove {t3}"));
+    h.run_ok(&format!("wall.group {t3}"));
+    let g3 = h.wall.groups().group_of(&t3).unwrap();
+    h.run_ok(&format!("wall.group.nest {g3} {g1}"));
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    let outer_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
+    drag_title_bar_mods(&mut h, &t3, outside, MODS_NEST);
+
+    assert_eq!(h.wall.groups().group_of(&t3), None, "t3 is now ungrouped");
+    assert!(h.wall.groups().group(&g3).is_none(), "emptied nested group g3 was pruned");
+    let outer = h.wall.groups().group(&g1).unwrap();
+    assert_eq!(
+        wall_core::split::leaves(&outer.split.as_ref().unwrap().tree),
+        vec![t1.clone(), t2.clone()],
+        "outer group relayed out to reclaim g3's cell"
+    );
+    assert!(h.wall.terminal_rect(&t3).unwrap().min_x > outer_frame.max_x);
+}
+
+/// Ungroup P3: `wall.ungroup` keeps the dissolved group's shown old members
+/// selected (flat, with hidden members filtered, nested inner, and outer
+/// holding a nested group).
+#[test]
+fn ungroup_keeps_the_dissolved_groups_shown_members_selected() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    let t4 = h.spawn();
+
+    // 1. Flat group: ungrouping selects all its shown old members, replacing any prior selection.
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+    let g1 = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.select {t4}"));
+    h.run_ok(&format!("wall.ungroup {g1}"));
+    assert!(h.wall.groups().group(&g1).is_none());
+    assert_eq!(
+        h.wall.model().selection(),
+        &[t1.clone(), t2.clone(), t3.clone()],
+        "old members stay selected after wall.ungroup"
+    );
+
+    // 2. Hidden member is excluded from selection.
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+    let g2 = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.hide {t2}"));
+    h.run_ok("wall.select none");
+    h.run_ok(&format!("wall.ungroup {g2}"));
+    assert_eq!(h.wall.model().selection(), &[t1.clone(), t3.clone()]);
+    h.run_ok(&format!("wall.show {t2}"));
+
+    // 3. Nested groups: ungrouping outer selects its own direct old members (not the lifted child's),
+    //    and ungrouping inner selects inner's old members.
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.group {t3} {t4}"));
+    let outer = h.wall.groups().group_of(&t1).unwrap();
+    let inner = h.wall.groups().group_of(&t3).unwrap();
+    h.run_ok(&format!("wall.group.nest {inner} {outer}"));
+    h.run_ok("wall.select none");
+    h.run_ok(&format!("wall.ungroup {outer}"));
+    assert_eq!(
+        h.wall.model().selection(),
+        &[t1.clone(), t2.clone()],
+        "outer's direct old members stay selected while nested child stays its own group"
+    );
+    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(inner.as_str()));
+
+    h.run_ok(&format!("wall.ungroup {inner}"));
+    assert_eq!(h.wall.model().selection(), &[t3, t4]);
 }
 
 #[test]

@@ -312,8 +312,9 @@ pub const fn block_select_label(platform: Platform) -> &'static str {
 /// Whether `mods` are the grouping key (Ivan, 2026-12-04): `⌃⌥` on macOS,
 /// `Ctrl+Alt` elsewhere. Held as a drop lands (read at release only, so a
 /// drag started at a header or by `⌥` drops the same way), it is the only
-/// drop that changes what holds what: nest a group, unnest one, take a
-/// terminal out of its group. A plain drag only moves or rearranges.
+/// drop that changes what holds what: nest a group, unnest one, move a
+/// terminal into a group, or take a terminal out of its group. A plain drag
+/// only moves or rearranges.
 ///
 /// `⇧` alone is the lasso and `⌥` alone drags a split's whole group, so both
 /// are taken. Pressed mid-drag, `⌃` trips no secondary click (that is read

@@ -4124,8 +4124,15 @@ impl WallApi for WallCore {
     }
 
     fn group_ungroup(&mut self, gid: &str) -> Result<(), String> {
+        let members = {
+            let view = self.read_groups_view();
+            self.groups.shown_members(&view, gid).unwrap_or_default()
+        };
         self.with_groups(|g, host| g.ungroup(host, gid))
             .map_err(|e| e.to_string())?;
+        if !members.is_empty() {
+            self.model.select(&members);
+        }
         self.apply_z_order();
         self.model.notify_changed();
         Ok(())
@@ -5541,7 +5548,20 @@ impl PointerHost for PointerBridge<'_, '_> {
             .with_groups(|g, host| g.resize_split(host, &gid, rect));
     }
 
-    fn group_frame_at(&self, world: Point, except: Option<&str>) -> Option<String> {
+    fn group_frame_rect(&self, group_id: &str) -> Option<Rect> {
+        let core = &self.router.context;
+        if core.fullscreen.active() {
+            return None;
+        }
+        let zoom = core.model.camera().zoom().max(1e-9);
+        let view = core.read_groups_view();
+        core.groups
+            .frame_rect(&view, group_id, zoom, None)
+            .ok()
+            .flatten()
+    }
+
+    fn group_frame_at(&self, world: Point, except: Option<&str>, skip_except: bool) -> Option<String> {
         let core = &self.router.context;
         if core.fullscreen.active() {
             return None;
@@ -5551,6 +5571,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         core.groups
             .ids()
             .into_iter()
+            .filter(|gid| !skip_except || Some(gid.as_str()) != except)
             .filter(|gid| core.groups.frame_rect(&view, gid, zoom, None).ok().flatten().is_some_and(|r| r.contains(world)))
             .max_by(|a, b| core.groups.depth_of(a).total_cmp(&core.groups.depth_of(b)))
             .filter(|gid| Some(gid.as_str()) != except)
@@ -5588,6 +5609,18 @@ impl PointerHost for PointerBridge<'_, '_> {
                 false
             }
         }
+    }
+
+    fn leave_group(&mut self, id: &str) {
+        let owned = id.to_owned();
+        let core = &mut self.router.context;
+        if let Err(err) = core.with_groups(|g, host| g.remove(host, &[owned.as_str()])) {
+            core.notify(&format!("couldn't remove {owned}: {}", err.message()));
+            return;
+        }
+        core.model.remember_position(&owned);
+        core.apply_z_order();
+        core.model.notify_changed();
     }
 }
 

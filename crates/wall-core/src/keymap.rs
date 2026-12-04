@@ -667,6 +667,11 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
         ),
         g(
             SectionId::Groups,
+            format!("{nest}+drop a terminal on a group"),
+            "move the terminal into that group (its header lights while the key is held)".into(),
+        ),
+        g(
+            SectionId::Groups,
             format!("{nest}+drop a terminal outside its group"),
             "take it out of its group (tile, split or freeform)".into(),
         ),
@@ -1424,7 +1429,7 @@ mod tests {
     fn the_help_lists_the_nest_combo_for_each_platform() {
         for (platform, combo) in [(Platform::Mac, "⌃⌥"), (Platform::Other, "Ctrl+Alt")] {
             let listed = gestures(platform, DEFAULT_ZOOM_KEYS).unwrap();
-            for does in ["the grouping key", "nest the group", "unnest it", "take it out of its group"] {
+            for does in ["the grouping key", "nest the group", "unnest it", "move the terminal into that group", "take it out of its group"] {
                 let line = listed
                     .iter()
                     .find(|g| g.section == SectionId::Groups && g.does.starts_with(does))
