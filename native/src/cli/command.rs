@@ -52,6 +52,13 @@ pub enum CliCommand {
         frames: u32,
         zoom: f32,
     },
+    /// Render a deterministic wall golden layout scene offscreen.
+    WallGolden {
+        scene: String,
+        emoji_sheet: PathBuf,
+        screenshot: Option<PathBuf>,
+        frames: u32,
+    },
     /// Replay a recorded terminal byte stream on the wall renderer offscreen.
     WallReplay {
         file: PathBuf,
@@ -197,6 +204,14 @@ impl Cli {
                 screenshot: self.screenshot.clone(),
                 frames: self.frames.unwrap_or(1),
                 zoom: self.zoom,
+            };
+        }
+        if let Some(scene) = &self.wall_golden {
+            return CliCommand::WallGolden {
+                scene: scene.clone(),
+                emoji_sheet,
+                screenshot: self.screenshot.clone(),
+                frames: self.frames.unwrap_or(2),
             };
         }
         if let Some(file) = &self.wall_replay {

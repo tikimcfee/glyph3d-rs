@@ -285,8 +285,12 @@ outputs = [
   "out/tooling-ab/baseline/{gpu}/emoji-cluster.png",
   "out/tooling-ab/baseline/{gpu}/repo-cluster.png",
   "out/tooling-ab/baseline/{gpu}/repo-highlight.png",
+  "out/tooling-ab/baseline/{gpu}/wall-split.png",
+  "out/tooling-ab/baseline/{gpu}/wall-tile.png",
+  "out/tooling-ab/baseline/{gpu}/wall-fullscreen.png",
+  "out/tooling-ab/baseline/{gpu}/wall-mixed.png",
 ]
-inputs = ["target/release/glyph3d-native", "native/fixtures/baseline-view.txt", "native/fixtures/emoji-view.txt", "native/fixtures/emoji-cluster-view.txt", "native/fixtures/g-pick-repo/**/*", "native/fixtures/g-cluster-repo/**/*", "native/fixtures/highlight-alpha.tsv", "assets/atlas/emoji-sheet.bin"]
+inputs = ["target/release/glyph3d-native", "native/fixtures/baseline-view.txt", "native/fixtures/emoji-view.txt", "native/fixtures/emoji-cluster-view.txt", "native/fixtures/g-pick-repo/**/*", "native/fixtures/g-cluster-repo/**/*", "native/fixtures/highlight-alpha.tsv", "native/fixtures/wall-replay/*.vt", "assets/atlas/emoji-sheet.bin", "assets/fonts/**/*"]
 note = "Blind to everything outside these frames, and cannot distinguish a regression from an intentional change. One set per rasterizer ({gpu}); a set only ever proves the renderer on the hardware that made it. empty.rs in g-pick-repo is zero bytes ON PURPOSE (the only input reaching the page-extent origin seed)."
 
 # Per-view render commands (run from native/, screenshot into {scratch}).
@@ -365,6 +369,22 @@ cmd = "--load-repo fixtures/g-cluster-repo --frames 2 --cluster-mode cluster"
 [[golden_view]]
 name = "repo-highlight"
 cmd = "--load-repo fixtures/g-pick-repo --frames 2 --focus-file alpha.rs --zoom 1 --highlight fixtures/highlight-alpha.tsv"
+# The terminal wall pixel baselines (2026-12-03): four fixed layouts driven
+# end-to-end through wall-core's Wall::in_memory, describe::describe_frame_chrome,
+# and WallRenderer offscreen from native/fixtures/wall-replay/*.vt (no daemon,
+# no window, deterministic bundled fonts and cursor_blink_ms = 0).
+[[golden_view]]
+name = "wall-split"
+cmd = "--wall-golden split --frames 2"
+[[golden_view]]
+name = "wall-tile"
+cmd = "--wall-golden tile --frames 2"
+[[golden_view]]
+name = "wall-fullscreen"
+cmd = "--wall-golden fullscreen --frames 2"
+[[golden_view]]
+name = "wall-mixed"
+cmd = "--wall-golden mixed --frames 2"
 
 # ── Gates ────────────────────────────────────────────────────────────────
 # `scope` answers "I changed X, what should I run" — the question the CLI is

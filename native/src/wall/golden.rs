@@ -1,0 +1,538 @@
+//! Deterministic offscreen golden scenes for the terminal wall (`--wall-golden <SCENE>`).
+//!
+//! Unlike `--wall-test-pattern` and `--wall-chrome-pattern` (which construct standalone
+//! `TerminalDraw` structs), these scenes drive a real [`wall_core::wall::Wall`] through
+//! real `wall.*` / `terminal.*` verbs, settle `ResizeTerminal` effects against fixed
+//! `native/fixtures/wall-replay/*.vt` streams fed through [`glyph_vt::Vt`], build chrome
+//! through [`super::describe::describe_frame_chrome_with_options`], and render offscreen
+//! via [`super::renderer::render_wall_to_png`]. No daemon, window, or wall-clock timer is
+//! involved, so repeated renders on the same GPU are byte-identical.
+
+#[cfg(feature = "wgpu")]
+use std::collections::{HashMap, HashSet};
+#[cfg(any(feature = "wgpu", test))]
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "wgpu")]
+use glam::Vec2;
+#[cfg(feature = "wgpu")]
+use term_cells::Screen;
+#[cfg(any(feature = "wgpu", test))]
+use wall_core::input::Platform;
+#[cfg(any(feature = "wgpu", test))]
+use wall_core::layout::Size;
+#[cfg(any(feature = "wgpu", test))]
+use wall_core::model::{CellGeometry, WallEffect};
+#[cfg(any(feature = "wgpu", test))]
+use wall_core::wall::{CharWidths, TerminalAppeared, Wall, WallOptions};
+
+#[cfg(feature = "wgpu")]
+use crate::gpu::GpuContext;
+
+#[cfg(feature = "wgpu")]
+use super::camera::WallCamera;
+#[cfg(feature = "wgpu")]
+use super::cell::{CellLinkHover, CellSelection};
+#[cfg(feature = "wgpu")]
+use super::chrome::ChromeFonts;
+#[cfg(feature = "wgpu")]
+use super::describe::{TerminalScrollback, describe_frame_chrome_with_options};
+#[cfg(feature = "wgpu")]
+use super::labels::Label;
+#[cfg(feature = "wgpu")]
+use super::renderer::{
+    TerminalDraw, WallFrame, WallRenderer, WallStyle, render_wall_to_png,
+};
+#[cfg(any(feature = "wgpu", test))]
+use super::replay::replay_screen;
+#[cfg(feature = "wgpu")]
+use super::shapes::Shape;
+
+/// Cell height in world units, matching `native/src/wall/app.rs` (`WORLD_CELL_HEIGHT`).
+#[cfg(feature = "wgpu")]
+const WORLD_CELL_HEIGHT: f32 = 2.4;
+
+/// Named deterministic wall golden scenes accepted by `--wall-golden <SCENE>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallGoldenScene {
+    /// 3-pane split group with named panes and SGR/syntax content.
+    Split,
+    /// 4-pane 2×2 tile group with tile fill, group header, and title bars.
+    Tile,
+    /// Single terminal elevated into fullscreen over a canvas backdrop.
+    Fullscreen,
+    /// Nested-free mixed canvas: one tile group, one split group, and one standalone terminal.
+    Mixed,
+}
+
+impl WallGoldenScene {
+    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "split" => Ok(Self::Split),
+            "tile" => Ok(Self::Tile),
+            "fullscreen" => Ok(Self::Fullscreen),
+            "mixed" => Ok(Self::Mixed),
+            other => Err(format!(
+                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed)"
+            )),
+        }
+    }
+
+    /// Canonical CLI name of this scene.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Tile => "tile",
+            Self::Fullscreen => "fullscreen",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// Text inset in world units matching `wall::app::panel_pad`.
+#[cfg(feature = "wgpu")]
+fn panel_pad(inset_px: f64) -> f32 {
+    (inset_px.max(0.0) * f64::from(WORLD_CELL_HEIGHT) / wall_core::config::FONT_SIZE_DEFAULT) as f32
+}
+
+/// Resolve a fixture under `native/fixtures/wall-replay/` whether invoked from `native/`
+/// (as `glyph`'s `pixel-ab` gate does) or from the repository root.
+#[cfg(any(feature = "wgpu", test))]
+fn resolve_replay_fixture(filename: &str) -> PathBuf {
+    let rel_native = Path::new("fixtures/wall-replay").join(filename);
+    if rel_native.is_file() {
+        return rel_native;
+    }
+    let rel_root = Path::new("native/fixtures/wall-replay").join(filename);
+    if rel_root.is_file() {
+        return rel_root;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/wall-replay")
+        .join(filename)
+}
+
+#[cfg(any(feature = "wgpu", test))]
+struct TermFixture {
+    id: &'static str,
+    name: &'static str,
+    bytes: Vec<u8>,
+    cols: u16,
+    rows: u16,
+    #[cfg(feature = "wgpu")]
+    screen: Screen,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl TermFixture {
+    fn load(id: &'static str, name: &'static str, fixture_file: &str, cols: u16, rows: u16) -> Self {
+        let path = resolve_replay_fixture(fixture_file);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("--wall-golden fixture '{}' unreadable: {e}", path.display());
+        });
+        let screen = replay_screen(&bytes, cols, rows);
+        #[cfg(not(feature = "wgpu"))]
+        let _ = screen;
+        Self {
+            id,
+            name,
+            bytes,
+            cols,
+            rows,
+            #[cfg(feature = "wgpu")]
+            screen,
+        }
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        if self.cols == cols && self.rows == rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        let screen = replay_screen(&self.bytes, cols, rows);
+        #[cfg(feature = "wgpu")]
+        {
+            self.screen = screen;
+        }
+        #[cfg(not(feature = "wgpu"))]
+        let _ = screen;
+    }
+}
+
+/// Drain every `ResizeTerminal` effect queued on `wall`, re-render each resized fixture
+/// through `Vt` at the requested `(cols, rows)`, and feed `wall.terminal_resized` back
+/// synchronously until the layout settles.
+#[cfg(any(feature = "wgpu", test))]
+fn settle_resizes(wall: &mut Wall, fixtures: &mut [TermFixture]) {
+    for _ in 0..8 {
+        let resizes: Vec<(String, u32, u32)> = wall
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                WallEffect::ResizeTerminal { id, cols, rows } => Some((id, cols, rows)),
+                _ => None,
+            })
+            .collect();
+        if resizes.is_empty() {
+            break;
+        }
+        for (id, cols, rows) in resizes {
+            let c = u16::try_from(cols.clamp(2, u32::from(u16::MAX))).unwrap_or(80);
+            let r = u16::try_from(rows.clamp(2, u32::from(u16::MAX))).unwrap_or(24);
+            if let Some(f) = fixtures.iter_mut().find(|f| f.id == id) {
+                f.resize(c, r);
+            }
+            wall.terminal_resized(&id, u32::from(c), u32::from(r));
+        }
+    }
+    let _ = wall.drain_effects();
+}
+
+/// Advance camera easing deterministically until settled (no mid-ease capture drift).
+#[cfg(any(feature = "wgpu", test))]
+fn settle_camera(wall: &mut Wall) {
+    let mut now_ms = 0.0;
+    for _ in 0..64 {
+        now_ms += 250.0;
+        if !wall.tick(0.25, now_ms) {
+            break;
+        }
+    }
+}
+
+#[cfg(any(feature = "wgpu", test))]
+fn run_ok(wall: &mut Wall, cmd: &str) {
+    let reply = wall.run(cmd);
+    assert!(
+        !reply.is_err(),
+        "--wall-golden verb '{cmd}' failed: {}",
+        reply.text
+    );
+}
+
+/// Bounding box of all terminals currently in `gid`, in world coordinates.
+#[cfg(any(feature = "wgpu", test))]
+fn group_union_rect(wall: &Wall, gid: &str) -> Option<wall_core::geom::Rect> {
+    let g = wall.groups().group(gid)?;
+    let rects: Vec<wall_core::geom::Rect> = g
+        .members
+        .iter()
+        .filter_map(|id| wall.model().terminal_rect(id))
+        .collect();
+    wall_core::layout::union_rect(&rects)
+}
+
+/// Build the `Wall` and deterministic terminal screens for `scene`.
+#[cfg(any(feature = "wgpu", test))]
+fn build_scene(
+    scene: WallGoldenScene,
+    geometry: CellGeometry,
+    char_widths: CharWidths,
+    viewport: (u32, u32),
+) -> (Wall, Vec<TermFixture>) {
+    let opts = WallOptions {
+        geometry,
+        char_widths,
+        // Pin platform so golden state is identical across macOS and Linux.
+        platform: Platform::Mac,
+        viewport: Size::new(f64::from(viewport.0), f64::from(viewport.1)),
+        scale_factor: 1.0,
+        namespace: format!("golden-{}", scene.as_str()),
+        ..WallOptions::default()
+    };
+    let mut wall = Wall::in_memory(opts);
+    wall.set_connected(true);
+
+    let mut fixtures: Vec<TermFixture> = match scene {
+        WallGoldenScene::Split => vec![
+            TermFixture::load("t1", "diff", "git-diff.vt", 80, 24),
+            TermFixture::load("t2", "rust", "vim-rust.vt", 80, 24),
+            TermFixture::load("t3", "shell", "zsh-prompt.vt", 80, 24),
+        ],
+        WallGoldenScene::Tile => vec![
+            TermFixture::load("t1", "files", "ls-color.vt", 80, 24),
+            TermFixture::load("t2", "graph", "git-log-graph.vt", 80, 24),
+            TermFixture::load("t3", "editor", "vim-screen.vt", 80, 24),
+            TermFixture::load("t4", "prompt", "zsh-prompt.vt", 80, 24),
+        ],
+        WallGoldenScene::Fullscreen => vec![
+            TermFixture::load("t1", "agent", "claude-tui.vt", 80, 24),
+            TermFixture::load("t2", "shell", "zsh-prompt.vt", 80, 24),
+        ],
+        WallGoldenScene::Mixed => vec![
+            TermFixture::load("t1", "files", "ls-color.vt", 52, 16),
+            TermFixture::load("t2", "graph", "git-log-graph.vt", 52, 16),
+            TermFixture::load("t3", "diff", "git-diff.vt", 52, 16),
+            TermFixture::load("t4", "rust", "vim-rust.vt", 52, 16),
+            TermFixture::load("t5", "prompt", "zsh-prompt.vt", 56, 22),
+        ],
+    };
+
+    for f in &fixtures {
+        let info = TerminalAppeared::adopted(f.id, u32::from(f.cols), u32::from(f.rows))
+            .with_title(f.name);
+        wall.terminal_appeared(info);
+        run_ok(&mut wall, &format!("wall.rename {} {}", f.id, f.name));
+    }
+    settle_resizes(&mut wall, &mut fixtures);
+
+    match scene {
+        WallGoldenScene::Split => {
+            run_ok(&mut wall, "wall.group t1 t2 t3");
+            run_ok(&mut wall, "wall.group.rename g-1 workspace");
+            run_ok(&mut wall, "wall.group.layout g-1 split");
+            settle_resizes(&mut wall, &mut fixtures);
+            run_ok(&mut wall, "wall.focus t2");
+            run_ok(&mut wall, "wall.fit");
+        }
+        WallGoldenScene::Tile => {
+            run_ok(&mut wall, "wall.group t1 t2 t3 t4");
+            run_ok(&mut wall, "wall.group.rename g-1 build-grid");
+            run_ok(&mut wall, "wall.group.columns g-1 2");
+            settle_resizes(&mut wall, &mut fixtures);
+            run_ok(&mut wall, "wall.focus t2");
+            run_ok(&mut wall, "wall.fit");
+        }
+        WallGoldenScene::Fullscreen => {
+            run_ok(&mut wall, "terminal.move t2 140 0");
+            run_ok(&mut wall, "wall.fullscreen on t1");
+            // Step fullscreen text size down three times so the 1600x1000 viewport fits >= 80 cols
+            // cleanly without wrapping claude-tui.vt's 80-col horizontal rules.
+            run_ok(&mut wall, "wall.fullscreen.text smaller");
+            run_ok(&mut wall, "wall.fullscreen.text smaller");
+            run_ok(&mut wall, "wall.fullscreen.text smaller");
+            settle_resizes(&mut wall, &mut fixtures);
+        }
+        WallGoldenScene::Mixed => {
+            // Top-left: 2-pane horizontal tile group.
+            run_ok(&mut wall, "wall.group t1 t2");
+            run_ok(&mut wall, "wall.group.rename g-1 logs");
+            run_ok(&mut wall, "wall.group.columns g-1 2");
+            // Bottom-left: 2-pane split group directly below g-1.
+            run_ok(&mut wall, "wall.group t3 t4");
+            run_ok(&mut wall, "wall.group.rename g-2 code");
+            run_ok(&mut wall, "wall.group.layout g-2 split");
+            settle_resizes(&mut wall, &mut fixtures);
+
+            let g1_bounds = group_union_rect(&wall, "g-1");
+            let g2_bounds = group_union_rect(&wall, "g-2");
+            if let (Some(b1), Some(b2)) = (g1_bounds, g2_bounds) {
+                let dx = b1.min_x - b2.min_x;
+                let dy = (b1.min_y - 14.0) - b2.max_y;
+                run_ok(&mut wall, &format!("wall.group.move g-2 {dx:.3} {dy:.3}"));
+            }
+            // Right column: standalone focused terminal centered beside the two groups.
+            if let (Some(b1), Some(b2)) = (
+                group_union_rect(&wall, "g-1"),
+                group_union_rect(&wall, "g-2"),
+            ) {
+                let tx = b1.max_x.max(b2.max_x) + 12.0;
+                let ty = b1.max_y - 10.0;
+                run_ok(&mut wall, &format!("terminal.move t5 {tx:.3} {ty:.3}"));
+            }
+            settle_resizes(&mut wall, &mut fixtures);
+            run_ok(&mut wall, "wall.focus t5");
+            run_ok(&mut wall, "wall.fit");
+        }
+    }
+
+    settle_camera(&mut wall);
+    // Refit once more after any resize/move settlement (except fullscreen, whose camera
+    // is owned by WallFullscreen::refit).
+    if scene != WallGoldenScene::Fullscreen {
+        run_ok(&mut wall, "wall.fit");
+        settle_camera(&mut wall);
+    }
+
+    (wall, fixtures)
+}
+
+#[cfg(feature = "wgpu")]
+fn css_rgb_u32(s: &str) -> u32 {
+    let rgba = super::describe::css_color(s, 1.0);
+    let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// CLI driver for `--wall-golden <SCENE> --screenshot OUT.png`.
+#[cfg(feature = "wgpu")]
+pub fn render_wall_golden_offscreen(
+    ctx: &GpuContext,
+    scene: WallGoldenScene,
+    emoji_sheet: &Path,
+    path: &Path,
+    frames: u32,
+) {
+    let vp = (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT);
+    let style = WallStyle {
+        cursor_blink_ms: 0,
+        ..WallStyle::default()
+    };
+    let mut renderer = WallRenderer::new(
+        &ctx.device,
+        &ctx.queue,
+        emoji_sheet,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        style,
+    );
+    let metrics = renderer.metrics();
+    let cell_scale = WORLD_CELL_HEIGHT / metrics.cell_height;
+    let pad = panel_pad(wall_core::config::TERMINAL_INSET_DEFAULT);
+    renderer.style_mut().panel_padding = pad / cell_scale;
+
+    let geometry = CellGeometry::with_padding(
+        f64::from(metrics.cell_width * cell_scale),
+        f64::from(metrics.cell_height * cell_scale),
+        f64::from(pad),
+        f64::from(pad),
+    );
+    let char_widths = CharWidths::from_unit_width(f64::from(metrics.cell_width / metrics.cell_height));
+
+    let (mut wall, fixtures) = build_scene(scene, geometry, char_widths, vp);
+    let described = wall.frame();
+
+    let screens: HashMap<&str, (u64, &Screen)> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id, (i as u64 + 1, &f.screen)))
+        .collect();
+
+    let camera = WallCamera::new(
+        Vec2::new(described.camera.x as f32, described.camera.y as f32),
+        described.camera.zoom as f32,
+    );
+
+    let barred: HashSet<&str> = described
+        .title_bars
+        .iter()
+        .filter(|b| b.rect.height() > 0.0)
+        .map(|b| b.terminal_id.as_str())
+        .collect();
+    renderer.style_mut().panel_corner_radius_px = described.corner_radius as f32;
+
+    let mut draws: Vec<TerminalDraw<'_>> = Vec::with_capacity(described.terminals.len());
+    for t in &described.terminals {
+        let Some(&(render_id, screen)) = screens.get(t.id.as_str()) else {
+            continue;
+        };
+        draws.push(TerminalDraw {
+            id: render_id,
+            screen,
+            position: Vec2::new(t.cell_origin.x as f32, t.cell_origin.y as f32),
+            z: t.z as f32,
+            scale: cell_scale * t.scale as f32,
+            focused: t.focused,
+            panel_opacity: None,
+            border_color: None,
+            selection: t.text_selection.as_ref().map(|sel| {
+                let fg = (!sel.foreground.trim().eq_ignore_ascii_case("keep"))
+                    .then(|| css_rgb_u32(&sel.foreground));
+                CellSelection {
+                    start_row: sel.r0.min(usize::from(u16::MAX)) as u16,
+                    start_col: sel.c0.min(usize::from(u16::MAX)) as u16,
+                    end_row: sel.r1.min(usize::from(u16::MAX)) as u16,
+                    end_col: sel.c1.min(usize::from(u16::MAX)) as u16,
+                    block: sel.block,
+                    background: css_rgb_u32(&sel.background),
+                    foreground: fg,
+                }
+            }),
+            hover_link: t.hovered_link.as_ref().map(|link| {
+                CellLinkHover::new(
+                    link.start_row.min(usize::from(u16::MAX)) as u16,
+                    link.start_col.min(usize::from(u16::MAX)) as u16,
+                    link.end_row.min(usize::from(u16::MAX)) as u16,
+                    link.end_col.min(usize::from(u16::MAX)) as u16,
+                )
+            }),
+            square_top: barred.contains(t.id.as_str()),
+            frame_size: Some(Vec2::new(
+                t.body_rect.width() as f32,
+                t.body_rect.height() as f32,
+            )),
+        });
+    }
+
+    let mut shapes: Vec<Shape> = Vec::new();
+    let mut labels: Vec<Label<'static>> = Vec::new();
+    let mut pill_hits = Vec::new();
+    let paper = {
+        let metrics = renderer.metrics();
+        let family = renderer.font_family();
+        let mut fonts = ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        describe_frame_chrome_with_options(
+            &described,
+            &camera,
+            vp,
+            1.0,
+            &mut fonts,
+            &mut shapes,
+            &mut labels,
+            |_| Some(TerminalScrollback::default()),
+            None,
+            &mut pill_hits,
+            false,
+        )
+    };
+
+    let frame = WallFrame {
+        paper: Some(&paper),
+        terminals: &draws,
+        shapes: &shapes,
+        labels: &labels,
+    };
+    render_wall_to_png(ctx, &mut renderer, &camera, &frame, vp, frames, path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_golden_scene_names_parse_and_round_trip() {
+        for (name, want) in [
+            ("split", WallGoldenScene::Split),
+            ("tile", WallGoldenScene::Tile),
+            ("fullscreen", WallGoldenScene::Fullscreen),
+            ("mixed", WallGoldenScene::Mixed),
+        ] {
+            assert_eq!(WallGoldenScene::parse(name), Ok(want));
+            assert_eq!(want.as_str(), name);
+        }
+        assert!(WallGoldenScene::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn all_four_wall_golden_scenes_build_and_settle_cleanly() {
+        let geom = CellGeometry::with_padding(1.2, 2.4, 0.3, 0.3);
+        let widths = CharWidths::from_unit_width(0.5);
+        for scene in [
+            WallGoldenScene::Split,
+            WallGoldenScene::Tile,
+            WallGoldenScene::Fullscreen,
+            WallGoldenScene::Mixed,
+        ] {
+            let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
+            let frame = wall.frame();
+            assert_eq!(
+                frame.terminals.len(),
+                fixtures.len(),
+                "scene {} dropped terminals",
+                scene.as_str()
+            );
+            assert!(
+                frame.camera.zoom > 0.0 && frame.camera.zoom.is_finite(),
+                "scene {} invalid camera zoom {}",
+                scene.as_str(),
+                frame.camera.zoom
+            );
+            if scene == WallGoldenScene::Fullscreen {
+                assert!(frame.fullscreen_backdrop.is_some(), "fullscreen scene must have backdrop");
+            }
+        }
+    }
+}

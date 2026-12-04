@@ -881,6 +881,16 @@ fn wall_test_pattern_and_replay_flags_parse_and_validate() {
         other => panic!("expected WallChromePattern, got {other:?}"),
     }
 
+    let cli = parse(&["--wall-golden", "split", "--screenshot", "split.png"]);
+    match cli.action() {
+        CliCommand::WallGolden { scene, screenshot, frames, .. } => {
+            assert_eq!(scene, "split");
+            assert_eq!(screenshot, Some(PathBuf::from("split.png")));
+            assert_eq!(frames, 2);
+        }
+        other => panic!("expected WallGolden, got {other:?}"),
+    }
+
     let cli = parse(&["--wall-replay", "session.vt"]);
     match cli.action() {
         CliCommand::WallReplay { file, cols, rows, .. } => {
