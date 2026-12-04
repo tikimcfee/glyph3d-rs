@@ -5298,3 +5298,147 @@ fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
     h.settle();
     assert_eq!(count_resizes(&mut h, &t2), 1, "g-2 exit should restore t2 once");
 }
+
+/// At medium/overview zoom where member terminals hand off to map labels, no
+/// placed map-label pill may ever overlap any visible group's header bar.
+#[test]
+fn map_labels_never_overlap_group_headers_at_medium_zoom() {
+    use wall_core::labels::boxes_overlap;
+
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    let t4 = h.spawn();
+    let t5 = h.spawn();
+    h.run_ok(&format!("wall.rename {t1} files"));
+    h.run_ok(&format!("wall.rename {t2} graph"));
+    h.run_ok(&format!("wall.rename {t3} diff"));
+    h.run_ok(&format!("wall.rename {t4} rust"));
+    h.run_ok(&format!("wall.rename {t5} prompt"));
+
+    // Left: 1-col tile group `logs` (files over graph).
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok("wall.group.rename g-1 logs");
+    h.run_ok("wall.group.columns g-1 1");
+
+    // Right: 2-pane horizontal split group `code` (diff | rust).
+    h.run_ok(&format!("wall.group {t3} {t4}"));
+    h.run_ok("wall.group.rename g-2 code");
+    h.run_ok("wall.group.layout g-2 split");
+    h.pump();
+
+    // Place `code` to the right of `logs` and `prompt` below `code`.
+    let g1_box = h.wall.model().terminal_rect(&t1).expect("t1 rect");
+    let g1_bot = h.wall.model().terminal_rect(&t2).expect("t2 rect");
+    let right_x = g1_box.max_x + 28.0;
+    h.run_ok(&format!("wall.group.move g-2 {:.1} {:.1}", right_x, g1_box.max_y));
+    h.run_ok(&format!(
+        "terminal.move {t5} {:.1} {:.1}",
+        right_x + 12.0,
+        g1_bot.max_y
+    ));
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.run_ok("wall.fit");
+    h.settle();
+
+    // Sweep across zoom levels where map labels are active (including the exact
+    // medium-zoom band where group_pad * zoom + header_h exceeds standard Above2).
+    let (vw, vh) = h.wall.camera().view();
+    for target_zoom in [2.5, 2.2, 1.8, 1.4, 1.0, 0.6] {
+        let cur = h.wall.camera().zoom();
+        h.wall.pinch(vw * 0.5, vh * 0.5, target_zoom / cur);
+        let frame = h.frame();
+        assert_eq!(frame.groups.len(), 2, "expected logs and code groups");
+        assert!(
+            !frame.map_labels.is_empty(),
+            "expected map labels active at zoom={target_zoom:.3}"
+        );
+
+        let pose = h.wall.camera().pose();
+        for ml in &frame.map_labels {
+            for g in &frame.groups {
+                let header_box = pose.to_screen_box(g.header_rect, vw, vh);
+                assert!(
+                    !boxes_overlap(ml.label_box, header_box),
+                    "map label '{}' ({:?}) overlaps group '{}' header ({:?}) at zoom={target_zoom:.3}",
+                    ml.text,
+                    ml.label_box,
+                    g.name,
+                    header_box,
+                );
+            }
+        }
+        // Pairwise map-label non-overlap still holds.
+        for i in 0..frame.map_labels.len() {
+            for j in (i + 1)..frame.map_labels.len() {
+                assert!(
+                    !boxes_overlap(
+                        frame.map_labels[i].label_box,
+                        frame.map_labels[j].label_box
+                    ),
+                    "map labels '{}' and '{}' overlap at zoom={target_zoom:.3}",
+                    frame.map_labels[i].text,
+                    frame.map_labels[j].text,
+                );
+            }
+        }
+    }
+}
+
+/// Even in a dense 3x2 tile group where the top-middle pane is surrounded on
+/// left, right, and below by sibling terminals, its map label must never cover
+/// the group header bar.
+#[test]
+fn map_labels_in_dense_3x2_group_never_overlap_group_header() {
+    use wall_core::labels::boxes_overlap;
+
+    let mut h = Harness::new();
+    let ids: Vec<String> = (0..6).map(|_| h.spawn()).collect();
+    for (i, id) in ids.iter().enumerate() {
+        h.run_ok(&format!("wall.rename {id} pane-{}", i + 1));
+    }
+    h.run_ok(&format!("wall.group {}", ids.join(" ")));
+    h.run_ok("wall.group.rename g-1 cluster");
+    h.run_ok("wall.group.columns g-1 3");
+    h.run_ok(&format!("wall.focus {}", ids[1])); // top-middle pane highest priority
+    h.run_ok("wall.fit");
+    h.settle();
+
+    // Zoom to medium overview where width_px < 140 px AND group_pad*zoom + header_h > 26 px.
+    let (vw, vh) = h.wall.camera().view();
+    let cur = h.wall.camera().zoom();
+    h.wall.pinch(vw * 0.5, vh * 0.5, 2.3 / cur);
+    let frame = h.frame();
+    assert_eq!(frame.groups.len(), 1);
+    assert_eq!(
+        frame.map_labels.len(),
+        6,
+        "all 6 panes should still place map labels"
+    );
+
+    let pose = h.wall.camera().pose();
+    let header_box = pose.to_screen_box(frame.groups[0].header_rect, vw, vh);
+    for ml in &frame.map_labels {
+        assert!(
+            !boxes_overlap(ml.label_box, header_box),
+            "map label '{}' ({:?}) overlaps group header ({:?})",
+            ml.text,
+            ml.label_box,
+            header_box,
+        );
+    }
+    for i in 0..frame.map_labels.len() {
+        for j in (i + 1)..frame.map_labels.len() {
+            assert!(
+                !boxes_overlap(
+                    frame.map_labels[i].label_box,
+                    frame.map_labels[j].label_box
+                ),
+                "map labels '{}' and '{}' overlap",
+                frame.map_labels[i].text,
+                frame.map_labels[j].text,
+            );
+        }
+    }
+}

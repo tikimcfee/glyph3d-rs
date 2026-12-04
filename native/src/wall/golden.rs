@@ -63,18 +63,21 @@ pub enum WallGoldenScene {
     Fullscreen,
     /// Nested-free mixed canvas: one tile group, one split group, and one standalone terminal.
     Mixed,
+    /// Medium/overview-zoom mixed canvas where map-label pills activate alongside group headers.
+    Labels,
 }
 
 impl WallGoldenScene {
-    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`).
+    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`).
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
             "split" => Ok(Self::Split),
             "tile" => Ok(Self::Tile),
             "fullscreen" => Ok(Self::Fullscreen),
             "mixed" => Ok(Self::Mixed),
+            "labels" => Ok(Self::Labels),
             other => Err(format!(
-                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed)"
+                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels)"
             )),
         }
     }
@@ -86,6 +89,7 @@ impl WallGoldenScene {
             Self::Tile => "tile",
             Self::Fullscreen => "fullscreen",
             Self::Mixed => "mixed",
+            Self::Labels => "labels",
         }
     }
 }
@@ -268,6 +272,13 @@ fn build_scene(
             TermFixture::load("t4", "rust", "vim-rust.vt", 52, 16),
             TermFixture::load("t5", "prompt", "zsh-prompt.vt", 56, 22),
         ],
+        WallGoldenScene::Labels => vec![
+            TermFixture::load("t1", "files", "ls-color.vt", 50, 16),
+            TermFixture::load("t2", "graph", "git-log-graph.vt", 50, 16),
+            TermFixture::load("t3", "diff", "git-diff.vt", 50, 16),
+            TermFixture::load("t4", "rust", "vim-rust.vt", 50, 16),
+            TermFixture::load("t5", "prompt", "zsh-prompt.vt", 50, 16),
+        ],
     };
 
     for f in &fixtures {
@@ -336,6 +347,41 @@ fn build_scene(
             run_ok(&mut wall, "wall.focus t5");
             run_ok(&mut wall, "wall.fit");
         }
+        WallGoldenScene::Labels => {
+            // Exact zoomed-out mixed composition that previously caused map-label
+            // pills (`files`, `diff`, `rust`) to overlap the `logs` / `code` group
+            // headers: 1-column tile group `logs` on the left, 2-pane split group
+            // `code` on the right, standalone `prompt` below `code`, zoomed to
+            // medium overview so every terminal activates its map label.
+            run_ok(&mut wall, "wall.group t1 t2");
+            run_ok(&mut wall, "wall.group.rename g-1 logs");
+            run_ok(&mut wall, "wall.group.columns g-1 1");
+
+            run_ok(&mut wall, "wall.group t3 t4");
+            run_ok(&mut wall, "wall.group.rename g-2 code");
+            run_ok(&mut wall, "wall.group.layout g-2 split");
+            settle_resizes(&mut wall, &mut fixtures);
+
+            if let (Some(b1), Some(b2)) = (
+                group_union_rect(&wall, "g-1"),
+                group_union_rect(&wall, "g-2"),
+            ) {
+                let dx = (b1.max_x + 12.0) - b2.min_x;
+                let dy = b1.max_y - b2.max_y;
+                run_ok(&mut wall, &format!("wall.group.move g-2 {dx:.3} {dy:.3}"));
+            }
+            if let Some(b2) = group_union_rect(&wall, "g-2") {
+                // Place standalone `prompt` cleanly below `code` (no overlap with `code`'s
+                // backdrop frame, close enough that `diff` exercises lifted `Above2` with a
+                // leader line cleanly above `code`'s header bar).
+                let tx = b2.min_x;
+                let ty = b2.min_y - 10.0;
+                run_ok(&mut wall, &format!("terminal.move t5 {tx:.3} {ty:.3}"));
+            }
+            settle_resizes(&mut wall, &mut fixtures);
+            run_ok(&mut wall, "wall.focus t3");
+            run_ok(&mut wall, "wall.fit");
+        }
     }
 
     settle_camera(&mut wall);
@@ -344,6 +390,18 @@ fn build_scene(
     if scene != WallGoldenScene::Fullscreen {
         run_ok(&mut wall, "wall.fit");
         settle_camera(&mut wall);
+    }
+    if scene == WallGoldenScene::Labels {
+        // Zoom to medium overview where every 50-col terminal is ~130 px wide
+        // (< MAP_LABEL_ON_PX = 140 px) so all 5 map labels activate while group
+        // header titles (`logs`, `code`) remain legible and `group_pad*zoom + header_h`
+        // exceeds standard Above2 (exercising lifted Above2 clearance).
+        let (vw, vh) = wall.camera().view();
+        let cur = wall.camera().zoom();
+        let target_zoom = cur.min(2.15);
+        if target_zoom < cur {
+            wall.pinch(vw * 0.5, vh * 0.5, target_zoom / cur);
+        }
     }
 
     (wall, fixtures)
@@ -499,6 +557,7 @@ mod tests {
             ("tile", WallGoldenScene::Tile),
             ("fullscreen", WallGoldenScene::Fullscreen),
             ("mixed", WallGoldenScene::Mixed),
+            ("labels", WallGoldenScene::Labels),
         ] {
             assert_eq!(WallGoldenScene::parse(name), Ok(want));
             assert_eq!(want.as_str(), name);
@@ -507,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn all_four_wall_golden_scenes_build_and_settle_cleanly() {
+    fn all_five_wall_golden_scenes_build_and_settle_cleanly() {
         let geom = CellGeometry::with_padding(1.2, 2.4, 0.3, 0.3);
         let widths = CharWidths::from_unit_width(0.5);
         for scene in [
@@ -515,6 +574,7 @@ mod tests {
             WallGoldenScene::Tile,
             WallGoldenScene::Fullscreen,
             WallGoldenScene::Mixed,
+            WallGoldenScene::Labels,
         ] {
             let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
             let frame = wall.frame();
@@ -532,6 +592,29 @@ mod tests {
             );
             if scene == WallGoldenScene::Fullscreen {
                 assert!(frame.fullscreen_backdrop.is_some(), "fullscreen scene must have backdrop");
+            }
+            if scene == WallGoldenScene::Labels {
+                assert_eq!(frame.groups.len(), 2, "labels scene must have logs and code groups");
+                assert_eq!(
+                    frame.map_labels.len(),
+                    5,
+                    "labels scene must activate map labels on all 5 terminals"
+                );
+                let (vw, vh) = wall.camera().view();
+                let pose = wall.camera().pose();
+                for ml in &frame.map_labels {
+                    for g in &frame.groups {
+                        let hb = pose.to_screen_box(g.header_rect, vw, vh);
+                        assert!(
+                            !wall_core::labels::boxes_overlap(ml.label_box, hb),
+                            "labels scene: '{}' ({:?}) overlaps '{}' header ({:?})",
+                            ml.text,
+                            ml.label_box,
+                            g.name,
+                            hb
+                        );
+                    }
+                }
             }
         }
     }
