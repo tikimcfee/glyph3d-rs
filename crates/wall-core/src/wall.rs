@@ -3086,8 +3086,77 @@ impl WallCore {
         let fs_view_elevated = self.fullscreen.elevated_ids(&self.read_fs_view());
         let elevated_set: HashSet<&str> = fs_view_elevated.iter().map(String::as_str).collect();
 
-        // Update title bars and map labels for all shown terminals.
         let shown = self.model.shown_order();
+        let focused_id = self.model.focused_id().map(str::to_owned);
+        let hovered_id = self.model.hovered_id().map(str::to_owned);
+
+        // Ensure every shown terminal is attached to `self.names` before group
+        // frames read `bar_height`, so group header rects are available as hard
+        // obstacles for map-label placement below.
+        for id in &shown {
+            if self.names.bar(id).is_none() {
+                self.names.attach(id);
+            }
+        }
+
+        // Group frames and headers.
+        let groups_view = self.read_groups_view();
+        let mut group_frames = Vec::new();
+        for gid in self.groups.ids() {
+            let Ok(group) = self.groups.get(&gid) else {
+                continue;
+            };
+            let Ok(Some(frame_rect)) = self.groups.frame_rect(&groups_view, &gid, zoom, None)
+            else {
+                continue;
+            };
+            let Ok(Some(header_rect)) = self.groups.header_rect(&groups_view, &gid, zoom, None)
+            else {
+                continue;
+            };
+            let name = self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone());
+            let focused = focused_id
+                .as_deref()
+                .is_some_and(|f| group.members.iter().any(|m| m == f));
+            let hovered =
+                !self.fullscreen.active() && self.hovered_group_id.as_deref() == Some(gid.as_str());
+            let mut header_model = TitleBarModel::group_header();
+            header_model.set_name(name.clone());
+            header_model.set_focused(focused);
+            let unit_w = (name.chars().count() as f64) * self.char_widths.title_unit_width;
+            let header_layout = header_model.layout(
+                frame_rect.min_x,
+                frame_rect.max_x,
+                frame_rect.max_y,
+                1.0,
+                unit_w,
+                zoom,
+            );
+            let (fill_color, text_color) = if focused {
+                (GROUP_HEADER_STYLE.fill_focused, GROUP_HEADER_STYLE.text_focused)
+            } else {
+                (GROUP_HEADER_STYLE.fill_idle, GROUP_HEADER_STYLE.text_idle)
+            };
+            group_frames.push(GroupFrame {
+                id: gid.clone(),
+                name,
+                layout: group.layout,
+                frame_rect,
+                header_rect,
+                text_left: header_layout.text_left,
+                text_height: header_layout.line_height,
+                text_px: header_layout.text_px,
+                fill_color,
+                text_color,
+                z: self.groups.depth_of(&gid),
+                focused,
+                hovered,
+                level: self.groups.nest_level(&gid),
+            });
+        }
+        group_frames.sort_by(|a, b| a.z.total_cmp(&b.z));
+
+        // Update title bars and map labels for all shown terminals.
         let mut title_meta: HashMap<String, (String, Option<String>, Option<AgentStatus>, String)> =
             HashMap::with_capacity(shown.len());
         let named_terminals: Vec<NamedTerminal> = shown
@@ -3111,21 +3180,21 @@ impl WallCore {
                 })
             })
             .collect();
+        let group_headers: Vec<Rect> = group_frames.iter().map(|g| g.header_rect).collect();
         let names_plan = self.names.update(&NamesFrame {
             camera,
             view_w: vw,
             view_h: vh,
             terminals: named_terminals,
-            focused_id: self.model.focused_id().map(str::to_owned),
-            hovered_id: self.model.hovered_id().map(str::to_owned),
+            focused_id: focused_id.clone(),
+            hovered_id: hovered_id.clone(),
             fullscreen_solo_id: self.fullscreen.solo_id().map(str::to_owned),
             fullscreen_active: self.fullscreen.active(),
+            group_headers,
         });
 
         let selected_set: HashSet<&str> =
             self.model.selection().iter().map(String::as_str).collect();
-        let focused_id = self.model.focused_id().map(str::to_owned);
-        let hovered_id = self.model.hovered_id().map(str::to_owned);
 
         // Terminals in back-to-front draw order by Z.
         let mut terminals: Vec<TerminalFrame> = shown
@@ -3227,63 +3296,6 @@ impl WallCore {
                 hovered: hovered_id.as_deref() == Some(bar.id.as_str()),
             });
         }
-
-        // Group frames and headers.
-        let groups_view = self.read_groups_view();
-        let mut group_frames = Vec::new();
-        for gid in self.groups.ids() {
-            let Ok(group) = self.groups.get(&gid) else {
-                continue;
-            };
-            let Ok(Some(frame_rect)) = self.groups.frame_rect(&groups_view, &gid, zoom, None)
-            else {
-                continue;
-            };
-            let Ok(Some(header_rect)) = self.groups.header_rect(&groups_view, &gid, zoom, None)
-            else {
-                continue;
-            };
-            let name = self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone());
-            let focused = focused_id
-                .as_deref()
-                .is_some_and(|f| group.members.iter().any(|m| m == f));
-            let hovered =
-                !self.fullscreen.active() && self.hovered_group_id.as_deref() == Some(gid.as_str());
-            let mut header_model = TitleBarModel::group_header();
-            header_model.set_name(name.clone());
-            header_model.set_focused(focused);
-            let unit_w = (name.chars().count() as f64) * self.char_widths.title_unit_width;
-            let header_layout = header_model.layout(
-                frame_rect.min_x,
-                frame_rect.max_x,
-                frame_rect.max_y,
-                1.0,
-                unit_w,
-                zoom,
-            );
-            let (fill_color, text_color) = if focused {
-                (GROUP_HEADER_STYLE.fill_focused, GROUP_HEADER_STYLE.text_focused)
-            } else {
-                (GROUP_HEADER_STYLE.fill_idle, GROUP_HEADER_STYLE.text_idle)
-            };
-            group_frames.push(GroupFrame {
-                id: gid.clone(),
-                name,
-                layout: group.layout,
-                frame_rect,
-                header_rect,
-                text_left: header_layout.text_left,
-                text_height: header_layout.line_height,
-                text_px: header_layout.text_px,
-                fill_color,
-                text_color,
-                z: self.groups.depth_of(&gid),
-                focused,
-                hovered,
-                level: self.groups.nest_level(&gid),
-            });
-        }
-        group_frames.sort_by(|a, b| a.z.total_cmp(&b.z));
 
         // Selection outlines (canvas only, hidden while fullscreen veils the canvas).
         let mut selection_outlines = Vec::new();

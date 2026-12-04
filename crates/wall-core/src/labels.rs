@@ -226,6 +226,25 @@ pub fn place_labels(
     prev: &HashMap<String, Candidate>,
     obstacles: Option<&[ScreenBox]>,
 ) -> HashMap<String, Option<Placement>> {
+    place_labels_avoiding(items, view, prev, obstacles, &[])
+}
+
+/// Like [`place_labels`], plus `hard_obstacles` (e.g. visible group header
+/// bars) that no placed label may ever overlap — in either the strict pass or
+/// the relaxed pass.
+///
+/// When a `Candidate::Above2` candidate clips the top of a hard obstacle above
+/// its target (e.g. a group header whose padding + height slightly exceeds the
+/// standard second-ring offset at medium zoom), it lifts above the obstacle by
+/// `view.gap` so a surrounded top-row pane can still place cleanly above its
+/// group header with a leader line instead of overlapping the header text.
+pub fn place_labels_avoiding(
+    items: &[LabelItem],
+    view: LabelView,
+    prev: &HashMap<String, Candidate>,
+    obstacles: Option<&[ScreenBox]>,
+    hard_obstacles: &[ScreenBox],
+) -> HashMap<String, Option<Placement>> {
     let default_obstacles: Vec<ScreenBox>;
     let obstacle_boxes: &[ScreenBox] = match obstacles {
         Some(explicit) => explicit,
@@ -262,11 +281,36 @@ pub fn place_labels(
         for strict in [true, false] {
             let order = if strict { &strict_order } else { &RELAXED_ORDER };
             for &cand in order {
-                let candidate = candidate_box(cand, item.target, item.w, item.h, view.gap);
+                let mut candidate = candidate_box(cand, item.target, item.w, item.h, view.gap);
+                if cand == Candidate::Above2 && !hard_obstacles.is_empty() {
+                    // Lift Above2 above any blocking hard obstacle(s) (e.g. group
+                    // headers), monotonically upward so termination is guaranteed.
+                    for _ in 0..hard_obstacles.len() {
+                        let Some(blocker_top) = hard_obstacles
+                            .iter()
+                            .filter(|&&obs| boxes_overlap(candidate, obs))
+                            .map(|obs| obs.top)
+                            .reduce(f64::min)
+                        else {
+                            break;
+                        };
+                        let bottom = blocker_top - view.gap;
+                        candidate = ScreenBox {
+                            left: candidate.left,
+                            top: bottom - item.h,
+                            right: candidate.right,
+                            bottom,
+                        };
+                    }
+                }
                 if !in_view(candidate) {
                     continue;
                 }
-                if placed.iter().any(|&existing| boxes_overlap(candidate, existing)) {
+                if placed
+                    .iter()
+                    .chain(hard_obstacles.iter())
+                    .any(|&existing| boxes_overlap(candidate, existing))
+                {
                     continue;
                 }
                 if strict
@@ -453,5 +497,40 @@ mod tests {
         }
         let err = "nope".parse::<Candidate>().unwrap_err();
         assert_eq!(err, "[labelPlacement] unknown candidate nope");
+    }
+
+    #[test]
+    fn hard_obstacles_are_never_overlapped_and_above2_lifts_cleanly_above_header() {
+        // Simulate a top-middle pane surrounded left, right, and below by sibling
+        // terminals (soft obstacles) and topped by a group header (hard obstacle)
+        // whose padding + height (7.5 + 22 = 29.5 px) extends above standard Above2 (26 px).
+        let target = sbox(200.0, 200.0, 100.0, 60.0);
+        let left_sib = sbox(96.0, 200.0, 100.0, 60.0);
+        let right_sib = sbox(304.0, 200.0, 100.0, 60.0);
+        let below_sib = sbox(200.0, 264.0, 100.0, 60.0);
+        let header = sbox(90.0, 170.5, 320.0, 22.0); // bottom = 192.5 (7.5 px above target)
+
+        let items = vec![LabelItem {
+            id: "mid".to_string(),
+            target,
+            w: 64.0,
+            h: 18.0,
+        }];
+        let soft = [target, left_sib, right_sib, below_sib];
+        let out = place_labels_avoiding(&items, VIEW, &HashMap::new(), Some(&soft), &[header]);
+        let p = out["mid"].expect("mid label must place cleanly above group header");
+        assert_eq!(p.cand, Candidate::Above2);
+        assert!(
+            !boxes_overlap(p.label_box, header),
+            "label {:?} must not overlap header {:?}",
+            p.label_box,
+            header
+        );
+        assert!(
+            (p.label_box.bottom - (header.top - VIEW.gap)).abs() < 1e-6,
+            "Above2 should lift to header.top - gap: {:?}",
+            p.label_box
+        );
+        assert!(p.leader.is_some(), "lifted Above2 should draw a leader line");
     }
 }

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::camera::CameraPose;
 use crate::geom::Rect;
-use crate::labels::{place_labels, Candidate, LabelItem, LabelView, Placement, ScreenBox};
+use crate::labels::{place_labels_avoiding, Candidate, LabelItem, LabelView, Placement, ScreenBox};
 use crate::layout::BAR_ROOM;
 
 /// Constant on-screen height of a title bar in CSS pixels (`TitleBar.js`).
@@ -384,6 +384,9 @@ pub struct NamesFrame {
     pub fullscreen_solo_id: Option<String>,
     /// Whether any single-pane or group fullscreen is active (suppresses map labels).
     pub fullscreen_active: bool,
+    /// Visible group header rectangles in world space; projected to screen space
+    /// as hard obstacles so map-label pills never cover group headers.
+    pub group_headers: Vec<Rect>,
 }
 
 /// Title-bar output for one terminal from [`WallNames::update`].
@@ -665,8 +668,27 @@ impl WallNames {
             })
             .collect();
 
+        let hard_obstacles: Vec<ScreenBox> = frame
+            .group_headers
+            .iter()
+            .filter_map(|&rect| {
+                let sb = frame.camera.to_screen_box(rect, frame.view_w, frame.view_h);
+                if sb.right < 0.0 || sb.left > frame.view_w || sb.bottom < 0.0 || sb.top > frame.view_h {
+                    None
+                } else {
+                    Some(sb)
+                }
+            })
+            .collect();
+
         let view = LabelView::new(frame.view_w, frame.view_h);
-        let placed = place_labels(&label_requests, view, &self.prev_placements, Some(&obstacles));
+        let placed = place_labels_avoiding(
+            &label_requests,
+            view,
+            &self.prev_placements,
+            Some(&obstacles),
+            &hard_obstacles,
+        );
 
         let mut next_prev = HashMap::new();
         let mut map_labels = Vec::with_capacity(raw_items.len());
@@ -783,6 +805,7 @@ mod tests {
             hovered_id: hovered.map(str::to_owned),
             fullscreen_solo_id: None,
             fullscreen_active: false,
+            group_headers: Vec::new(),
         };
 
         // Screen width = 60 * 2.0 = 120 px (< MAP_LABEL_ON_PX = 140) -> enters map label mode.
@@ -833,6 +856,7 @@ mod tests {
             hovered_id: None,
             fullscreen_solo_id: None,
             fullscreen_active: false,
+            group_headers: Vec::new(),
         });
         assert!(!plan.bars[0].visible);
         assert!(plan.map_labels.is_empty());
@@ -855,6 +879,7 @@ mod tests {
             hovered_id: None,
             fullscreen_solo_id: Some("pane-1".to_string()),
             fullscreen_active: true,
+            group_headers: Vec::new(),
         });
         assert!(!fs_plan.bars[0].visible);
         assert!(fs_plan.map_labels.is_empty());
