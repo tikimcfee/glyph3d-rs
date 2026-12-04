@@ -1148,6 +1148,14 @@ fn session_worker_loop(
                     &mut meta_dirty,
                     wake.as_ref(),
                 );
+                if clear_awaits_frame && coalescer.sync_timed_out(now) {
+                    // Safety timeout elapsed after an outside-frame clear with no `?2026l`
+                    // (e.g. a sync-frame program exited to a plain shell and the user ran
+                    // `clear`): release the hold and stop assuming future clears open frames
+                    // until another DEC 2026 frame is observed.
+                    clear_awaits_frame = false;
+                    uses_sync_frames = false;
+                }
                 coalescer.record_published(Instant::now());
             }
             PublishDecision::WaitUntil(deadline) => {

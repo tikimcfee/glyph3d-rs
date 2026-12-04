@@ -210,6 +210,11 @@ impl Coalescer {
         }
     }
 
+    /// Whether an active synchronized-output hold has hit its `sync_timeout` safety ceiling at `now`.
+    pub fn sync_timed_out(&self, now: Instant) -> bool {
+        self.sync_deadline.is_some_and(|d| now >= d)
+    }
+
     /// Records that a publish occurred (or was checked and found clean) at `now`.
     pub fn record_published(&mut self, now: Instant) {
         self.dirty = false;
@@ -324,10 +329,14 @@ mod tests {
             coalescer.poll(t_hang, true),
             PublishDecision::WaitUntil(t_hang + policy.sync_timeout)
         );
+        assert!(!coalescer.sync_timed_out(t_hang));
         assert_eq!(
             coalescer.poll(t_hang + policy.sync_timeout, true),
             PublishDecision::PublishNow
         );
+        assert!(coalescer.sync_timed_out(t_hang + policy.sync_timeout));
+        coalescer.record_published(t_hang + policy.sync_timeout);
+        assert!(!coalescer.sync_timed_out(t_hang + policy.sync_timeout));
     }
 
     /// Reproduces the live `agy` fullscreen flash (`app.trace`): `termd` pushes a

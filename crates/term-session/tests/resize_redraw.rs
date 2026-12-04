@@ -332,3 +332,184 @@ fn post_resize_repaint_and_open_sync_frame_never_publish_mid_frame() {
     drop(hub);
     let _ = server.join();
 }
+
+/// Regression test: once a program has used DEC 2026 frames (`uses_sync_frames`),
+/// quitting to a plain shell and running `clear` (`ESC[2J` outside a frame)
+/// arms `clear_awaits_frame` with no `?2026l` ever coming. When `sync_timeout`
+/// flushes the cleared screen, both `clear_awaits_frame` and `uses_sync_frames`
+/// must drop so subsequent keystrokes and shell `clear`s publish immediately
+/// instead of lagging by `sync_timeout` on every publish.
+#[test]
+fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_later_echo() {
+    let scratch = Scratch::new();
+    let listener = UnixListener::bind(scratch.socket()).expect("bind mock socket");
+
+    let (send_tx, send_rx) = mpsc::channel::<Vec<u8>>();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let mut reader = stream.try_clone().expect("clone mock stream");
+        let writer = Arc::new(Mutex::new(stream));
+        let mut dec = FrameDecoder::default();
+
+        let _hello = read_frame(&mut reader, &mut dec).expect("hello");
+        {
+            let mut w = writer.lock().expect("mock sock mutex");
+            w.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &serde_json::json!({
+                    "proto": [1, 8],
+                    "daemon": "g3d-termd/mock",
+                    "engine": "mock-vt",
+                    "ns": "mock",
+                    "features": ["raw", "view", "status", "key", "paste", "paste_stream", "mouse"],
+                    "max_frame": 16 << 20,
+                    "instance": "mock-clear-timeout",
+                    "generation": 1,
+                }),
+            ))
+            .expect("send welcome");
+        }
+
+        let w_out = Arc::clone(&writer);
+        let out_thread = thread::spawn(move || {
+            let mut seq = 2u64;
+            while let Ok(bytes) = send_rx.recv() {
+                seq += 1;
+                let mut w = w_out.lock().expect("mock sock mutex");
+                if w.write_all(&frame::encode_output(1, seq, &bytes)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        while let Some(frame) = read_frame(&mut reader, &mut dec) {
+            if frame.ty != ty::REQUEST {
+                continue;
+            }
+            let val: serde_json::Value =
+                serde_json::from_slice(&frame.payload).expect("request json");
+            let req = val["req"].as_u64().expect("req id");
+            let op = val["op"].as_str().unwrap_or("");
+            match op {
+                "subscribe" => {
+                    let mut w = writer.lock().expect("mock sock mutex");
+                    w.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req,
+                            "ok": true,
+                            "handle": 1,
+                            "cols": 80,
+                            "rows": 24,
+                            "role": "own",
+                            "seq": 1,
+                        }),
+                    ))
+                    .expect("sub reply");
+                    let head = RepaintHead {
+                        cols: 80,
+                        rows: 24,
+                        seq: 1,
+                        flags: 0,
+                    };
+                    w.write_all(&frame::encode_repaint(1, head, b"$ "))
+                        .expect("initial repaint");
+                }
+                "unsubscribe" => {
+                    let mut w = writer.lock().expect("mock sock mutex");
+                    let _ = w.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({ "req": req, "ok": true }),
+                    ));
+                    break;
+                }
+                _ => {
+                    let mut w = writer.lock().expect("mock sock mutex");
+                    let _ = w.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({ "req": req, "ok": true }),
+                    ));
+                }
+            }
+        }
+        let _ = out_thread.join();
+    });
+
+    let sync_timeout = Duration::from_millis(300);
+    let hub = SessionHub::connect_with(
+        &Target::socket(scratch.socket()),
+        HubOptions {
+            coalesce: CoalescePolicy {
+                sync_timeout,
+                ..CoalescePolicy::default()
+            },
+            ..HubOptions::default()
+        },
+        Arc::new(|| {}),
+    )
+    .expect("connect hub");
+    let mut sess = hub.attach_owner("t1", None).expect("attach t1");
+
+    let wait_for_char = |sess: &mut term_session::TerminalSession, needle: char, max: Duration| -> Duration {
+        let t0 = Instant::now();
+        while t0.elapsed() < max {
+            sess.pump();
+            if sess.screen().cells.iter().any(|c| c.content == needle as u32) {
+                return t0.elapsed();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for '{needle}' after {max:?}");
+    };
+
+    // 1. Initial shell prompt '$'.
+    wait_for_char(&mut sess, '$', Duration::from_secs(2));
+
+    // 2. Sync-using program draws one DEC 2026 frame (arms uses_sync_frames).
+    send_tx
+        .send(b"\x1b[?2026h\x1b[HAGY_FRAME_X\x1b[?2026l".to_vec())
+        .expect("send sync frame");
+    wait_for_char(&mut sess, 'X', Duration::from_secs(2));
+
+    // 3. Program quits to plain shell; user runs `clear` (`ESC[2J` with no `?2026l`).
+    // Safety timeout (300 ms) flushes the cleared screen and must drop the hold.
+    thread::sleep(Duration::from_millis(25));
+    send_tx.send(b"\x1b[2J\x1b[H% ".to_vec()).expect("send clear");
+    wait_for_char(&mut sess, '%', Duration::from_secs(2));
+
+    // 4. After a quiet spell, shell keystroke echo ('Q') must publish
+    // immediately (< 150 ms), NOT wait another full sync_timeout (300 ms).
+    thread::sleep(Duration::from_millis(25));
+    send_tx.send(b"Q".to_vec()).expect("send echo Q");
+    let echo_dt = wait_for_char(&mut sess, 'Q', Duration::from_secs(2));
+    assert!(
+        echo_dt < Duration::from_millis(150),
+        "echo after safety-timeout release lagged {echo_dt:?} (re-armed {sync_timeout:?} hold!)"
+    );
+
+    // 5. A second plain `clear` in the shell should not re-arm the 300 ms hold either.
+    thread::sleep(Duration::from_millis(25));
+    send_tx.send(b"\x1b[2J\x1b[HZ".to_vec()).expect("send second clear");
+    let clear2_dt = wait_for_char(&mut sess, 'Z', Duration::from_secs(2));
+    assert!(
+        clear2_dt < Duration::from_millis(150),
+        "second shell clear lagged {clear2_dt:?} (uses_sync_frames stayed stuck true!)"
+    );
+
+    // 6. Starting a sync-frame program again re-arms uses_sync_frames cleanly.
+    thread::sleep(Duration::from_millis(25));
+    send_tx
+        .send(b"\x1b[?2026h\x1b[HREARM_Y\x1b[?2026l".to_vec())
+        .expect("rearm sync frame");
+    wait_for_char(&mut sess, 'Y', Duration::from_secs(2));
+
+    drop(send_tx);
+    drop(sess);
+    drop(hub);
+    let _ = server.join();
+}
