@@ -206,6 +206,10 @@ pub struct ZStackOptions<'a> {
     pub scale_of: Option<ScaleFn<'a>>,
     /// Group id lookup for each terminal id (`None` when ungrouped).
     pub group_of: Option<GroupFn<'a>>,
+    /// The group a group is nested in (`None` when it is not). A nested
+    /// group's frame stacks just above the frames holding it, and all of an
+    /// outermost group's terminals stay together.
+    pub parent_of: Option<GroupFn<'a>>,
 }
 
 /// Unified Z-stack assignment for terminals and group frames from [`z_stack_layout`].
@@ -709,7 +713,26 @@ pub fn normalize_z_order<S: AsRef<str>>(
 /// Fullscreen terminals rise into their own Z-band starting at [`FULLSCREEN_Z`],
 /// preserving relative stacking among fullscreen panes.
 pub fn z_stack_layout<S: AsRef<str>>(z_order: &[S], options: ZStackOptions<'_>) -> ZStack {
-    let order = normalize_z_order(z_order, options.group_of);
+    // The groups holding `gid`, outermost first, `gid` last (bounded, in
+    // case a chain comes back round).
+    let chain = |gid: String| -> Vec<String> {
+        let mut chain = vec![gid];
+        if let Some(parent_of) = options.parent_of {
+            while chain.len() < 64 {
+                match parent_of(chain.last().expect("chain starts with gid")) {
+                    Some(p) if !p.is_empty() && !chain.contains(&p) => chain.push(p),
+                    _ => break,
+                }
+            }
+        }
+        chain.reverse();
+        chain
+    };
+    let root_of = |id: &str| -> Option<String> {
+        let gid = options.group_of?(id).filter(|g| !g.is_empty())?;
+        chain(gid).into_iter().next()
+    };
+    let order = normalize_z_order(z_order, options.group_of.map(|_| &root_of as GroupFn<'_>));
     let fullscreen_set: HashSet<String> = match options.fullscreen_ids {
         Some(ids) => ids.into_iter().collect(),
         None => match options.fullscreen_id.filter(|id| !id.is_empty()) {
@@ -744,13 +767,15 @@ pub fn z_stack_layout<S: AsRef<str>>(z_order: &[S], options: ZStackOptions<'_>) 
     for id in &order {
         if let Some(group_of) = options.group_of {
             if let Some(gid) = group_of(id).filter(|g| !g.is_empty()) {
-                if seen_groups.insert(gid.clone()) {
-                    slices.push(Slice {
-                        kind: SliceKind::Group,
-                        id: gid,
-                        back: 0.0,
-                        front: 0.25,
-                    });
+                for held_in in chain(gid) {
+                    if seen_groups.insert(held_in.clone()) {
+                        slices.push(Slice {
+                            kind: SliceKind::Group,
+                            id: held_in,
+                            back: 0.0,
+                            front: 0.25,
+                        });
+                    }
                 }
             }
         }
@@ -846,6 +871,7 @@ pub fn z_positions<S: AsRef<str>>(
             fullscreen_ids: None,
             scale_of,
             group_of,
+            parent_of: None,
         },
     )
     .terminals
@@ -1768,6 +1794,38 @@ mod tests {
         assert!(g1_back > e_front);
         assert!(a_back > g1_front);
         assert!(b_back > a_front);
+    }
+
+    #[test]
+    fn a_nested_groups_frame_stacks_above_the_frames_holding_it_and_its_tree_stays_together() {
+        // g2 is nested in g1: b is g2's, a is g1's own, c and x are loose.
+        let group_of = |id: &str| -> Option<String> {
+            match id {
+                "a" => Some("g1".to_string()),
+                "b" => Some("g2".to_string()),
+                _ => None,
+            }
+        };
+        let parent_of = |gid: &str| (gid == "g2").then(|| "g1".to_string());
+        let ZStack {
+            order,
+            terminals,
+            groups,
+        } = z_stack_layout(
+            &["b", "c", "a", "x"],
+            ZStackOptions {
+                scale_of: Some(&|_| 2.0),
+                group_of: Some(&group_of),
+                parent_of: Some(&parent_of),
+                ..ZStackOptions::default()
+            },
+        );
+        // b and a move together, to where the frontmost of them was.
+        assert_eq!(order, vec!["c", "b", "a", "x"]);
+        assert!(groups["g1"] > terminals["c"] + 0.1);
+        assert!(groups["g2"] > groups["g1"] + 0.25, "the nested frame is above its parent's");
+        assert!(terminals["b"] - 1.0 > groups["g2"] + 0.25);
+        assert!(terminals["a"] - 1.0 > terminals["b"] + 0.1);
     }
 
     #[test]

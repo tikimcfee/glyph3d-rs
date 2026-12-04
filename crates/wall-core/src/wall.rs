@@ -506,6 +506,8 @@ pub struct GroupFrame {
     pub z: f64,
     pub focused: bool,
     pub hovered: bool,
+    /// How many groups hold it (0 when it is not nested).
+    pub level: usize,
 }
 
 /// World-space selection outline around a selected terminal.
@@ -1545,7 +1547,9 @@ impl WallCore {
     /// border, with a corner reaching three bands along each edge so it is
     /// easy to take. `None` off the frame and for any other layout.
     fn split_frame_edges(&self, view: &ReadGroupsView<'_>, gid: &str, point: Point, zoom: f64, tol: f64) -> Option<Edges> {
-        if !matches!(self.groups.get(gid).ok()?.layout, GroupLayout::Split | GroupLayout::Tile) {
+        let group = self.groups.get(gid).ok()?;
+        // A nested group's size is its cell's: its frame resizes nothing.
+        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) || group.parent.is_some() {
             return None;
         }
         let frame = self.groups.frame_rect(view, gid, zoom, None).ok()??;
@@ -2076,6 +2080,15 @@ impl WallCore {
                 return Some(CanvasHit::GroupHeader { group: gid });
             }
         }
+        // A group holding only groups has no terminal of its own to reach
+        // its frame by.
+        for gid in self.groups.ids() {
+            if !checked_headers.contains(&gid) {
+                if let Some(edges) = self.split_frame_edges(&groups_view, &gid, point, zoom, tol) {
+                    return Some(CanvasHit::GroupFrame { group: gid, edges });
+                }
+            }
+        }
         None
     }
 
@@ -2323,6 +2336,8 @@ impl WallCore {
                 let _ = self.with_groups(|grps, host| grps.relayout(host, g));
             }
         }
+        // A nested group its last terminal closed out of leaves a cell.
+        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
         if was_focused {
             let pref = self.closing_group.clone().or(gid);
             self.restore_focus_after(id, pref.as_deref());
@@ -3265,6 +3280,7 @@ impl WallCore {
                 z: self.groups.depth_of(&gid),
                 focused,
                 hovered,
+                level: self.groups.nest_level(&gid),
             });
         }
         group_frames.sort_by(|a, b| a.z.total_cmp(&b.z));
@@ -3718,6 +3734,7 @@ impl WallApi for WallCore {
                         .filter(|id| self.model.terminal(id).is_some())
                         .cloned()
                         .collect(),
+                    parent: g.parent.clone(),
                 })
             })
             .collect();
@@ -3944,6 +3961,7 @@ impl WallApi for WallCore {
             gap: g.gap,
             bars: g.split.as_ref().map(|s| s.bars),
             members: g.members.clone(),
+            parent: g.parent.clone(),
         })
     }
 
@@ -3978,6 +3996,22 @@ impl WallApi for WallCore {
 
     fn group_ungroup(&mut self, gid: &str) -> Result<(), String> {
         self.with_groups(|g, host| g.ungroup(host, gid))
+            .map_err(|e| e.to_string())?;
+        self.apply_z_order();
+        self.model.notify_changed();
+        Ok(())
+    }
+
+    fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String> {
+        self.with_groups(|g, host| g.nest(host, child, parent))
+            .map_err(|e| e.to_string())?;
+        self.apply_z_order();
+        self.model.notify_changed();
+        Ok(())
+    }
+
+    fn group_unnest(&mut self, child: &str) -> Result<(), String> {
+        self.with_groups(|g, host| g.unnest(host, child))
             .map_err(|e| e.to_string())?;
         self.apply_z_order();
         self.model.notify_changed();
@@ -5288,7 +5322,8 @@ impl PointerHost for PointerBridge<'_, '_> {
         let Some(mut drag) = core.active_group_drag.take() else {
             return;
         };
-        if drag.gid == group_id {
+        // A nested group's header drags the outermost group holding it.
+        if drag.gid == core.groups.root_of(group_id) {
             core.with_groups(|g, host| g.drag_to(host, &mut drag, dx, dy));
         }
         core.active_group_drag = Some(drag);
@@ -5297,7 +5332,7 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn group_drag_end(&mut self, group_id: &str) {
         let core = &mut self.router.context;
         if let Some(drag) = core.active_group_drag.take() {
-            if drag.gid == group_id {
+            if drag.gid == core.groups.root_of(group_id) {
                 core.with_groups(|g, host| g.drag_end(host, &drag));
             }
         }
@@ -5547,26 +5582,47 @@ impl WallCore {
             let mut g = g.clone();
             g.members
                 .retain(|id| self.model.terminal(id).is_some() && !held.contains(id));
-            if !g.members.is_empty() {
-                groups.insert(gid.clone(), g);
+            groups.insert(gid.clone(), g);
+        }
+        // A group left with no terminal goes, unless it holds a group that
+        // stays (a group holding only groups, `wall.group.nest`).
+        loop {
+            let parents: HashSet<String> = groups.values().filter_map(|g| g.parent.clone()).collect();
+            let before = groups.len();
+            groups.retain(|gid, g| !g.members.is_empty() || parents.contains(gid));
+            if groups.len() == before {
+                break;
             }
         }
-        // A tile's tree is its grid: made again from the members it keeps.
-        for g in groups.values_mut() {
-            if g.layout != GroupLayout::Tile || g.members.is_empty() {
+        // What a group's tree may name: its members and the groups nested in it.
+        let cells_of = |groups: &HashMap<String, Group>, gid: &str, g: &Group| -> Vec<String> {
+            let mut ids: Vec<String> = groups
+                .iter()
+                .filter(|(_, c)| c.parent.as_deref() == Some(gid))
+                .map(|(c, _)| c.clone())
+                .collect();
+            ids.sort();
+            g.members.iter().cloned().chain(ids).collect()
+        };
+        let allowed: HashMap<String, Vec<String>> =
+            groups.iter().map(|(gid, g)| (gid.clone(), cells_of(&groups, gid, g))).collect();
+        // A tile's tree is its grid: made again from the cells it keeps.
+        for (gid, g) in groups.iter_mut() {
+            let cells = &allowed[gid];
+            if g.layout != GroupLayout::Tile || cells.is_empty() {
                 continue;
             }
-            let columns = g.columns.min(g.members.len()).max(1);
-            if let (Some(sp), Ok(tree)) = (g.split.as_mut(), crate::split::from_members(&g.members, columns)) {
-                if !crate::split::leaves(&sp.tree).iter().all(|id| g.members.contains(id)) {
+            let columns = g.columns.min(cells.len()).max(1);
+            if let (Some(sp), Ok(tree)) = (g.split.as_mut(), crate::split::from_members(cells, columns)) {
+                if !crate::split::leaves(&sp.tree).iter().all(|id| cells.contains(id)) {
                     sp.tree = tree;
                 }
             }
         }
         // A split's tree names its panes; one whose pane went is not put back.
-        groups.retain(|_, g| {
+        groups.retain(|gid, g| {
             g.split.as_ref().is_none_or(|sp| {
-                crate::split::leaves(&sp.tree).iter().all(|id| g.members.contains(id))
+                crate::split::leaves(&sp.tree).iter().all(|id| allowed[gid].contains(id))
             })
         });
         self.groups = Groups::from_map(groups);

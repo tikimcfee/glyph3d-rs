@@ -1265,6 +1265,90 @@ fn two_groups(h: &mut Harness, g2_layout: &str, g2_sizes: Option<(u32, u32)>) ->
     (ids, g1, g2)
 }
 
+/// A group nests in another by verb: it takes the cell after the outer
+/// group's terminals, its frame a level in and stacked above the outer one;
+/// its header drags the whole; the outer frame's corner resizes both; it
+/// comes back out beside the outer group, and `wall.group.add` nests it again.
+#[test]
+fn a_group_nests_in_another_by_verb_and_comes_back_out() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
+    h.run_ok("wall.snap off");
+    let reply = h.wall.run(format!("wall.group.nest {g2} {g1}"));
+    assert_eq!(reply.text, format!("OK: {g2} is in {g1}"));
+    h.pump();
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    let frames = h.frame().groups;
+    let outer = frames.iter().find(|g| g.id == g1).unwrap().clone();
+    let inner = frames.iter().find(|g| g.id == g2).unwrap().clone();
+    assert_eq!((outer.level, inner.level), (0, 1));
+    assert!(inner.z > outer.z, "the nested frame is drawn above");
+    let inside = |r: Rect| outer.frame_rect.contains(Point::new(r.min_x, r.max_y)) && outer.frame_rect.contains(Point::new(r.max_x, r.min_y));
+    assert!(inside(inner.frame_rect) && inside(inner.header_rect), "{inner:?} in {outer:?}");
+    for id in &ids[2..] {
+        let r = h.wall.terminal_rect(id).unwrap();
+        assert!(inner.frame_rect.contains(Point::new(r.min_x, r.max_y)), "{id} in {g2}");
+    }
+    let listed = h.wall.run("wall.list");
+    let parent = listed.data.as_ref().unwrap()["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == g2.as_str())
+        .unwrap()["parent"]
+        .clone();
+    assert_eq!(parent, g1.as_str());
+
+    // The nested header drags the outermost group, all it holds with it.
+    let t1_at = h.wall.terminal_rect(&ids[0]).unwrap();
+    let grab = rect_center(inner.header_rect);
+    h.drag_world(grab, Point::new(grab.x + 40.0, grab.y), MODS_NONE);
+    let moved = h.wall.terminal_rect(&ids[0]).unwrap();
+    assert!((moved.min_x - t1_at.min_x - 40.0).abs() < 1e-6, "{t1_at:?} -> {moved:?}");
+    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
+
+    // The outer corner resizes both.
+    let frames = h.frame().groups;
+    let outer = frames.iter().find(|g| g.id == g1).unwrap().clone();
+    let inner_w = frames.iter().find(|g| g.id == g2).unwrap().frame_rect.width();
+    let pad = 0.5;
+    let corner = Point::new(outer.frame_rect.max_x - pad, outer.frame_rect.min_y + pad);
+    h.drag_world(corner, Point::new(corner.x + 60.0, corner.y - 30.0), MODS_NONE);
+    let frames = h.frame().groups;
+    assert!(frames.iter().find(|g| g.id == g1).unwrap().frame_rect.width() > outer.frame_rect.width());
+    assert!(frames.iter().find(|g| g.id == g2).unwrap().frame_rect.width() > inner_w, "the nested group grew with its cell");
+
+    let reply = h.wall.run(format!("wall.group.unnest {g2}"));
+    assert_eq!(reply.text, format!("OK: {g2} left {g1}"));
+    h.pump();
+    let frames = h.frame().groups;
+    let (a, b) = (
+        frames.iter().find(|g| g.id == g1).unwrap().frame_rect,
+        frames.iter().find(|g| g.id == g2).unwrap().frame_rect,
+    );
+    assert!(!rects_overlap(a, b), "out beside: {a:?} {b:?}");
+
+    let reply = h.wall.run(format!("wall.group.add {g1} {g2}"));
+    assert!(reply.text.contains(&format!("holds {g2}")), "{}", reply.text);
+    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
+}
+
+/// Closing a nested group's last terminals gives its cell back to the group
+/// that held it at once.
+#[test]
+fn closing_a_nested_groups_terminals_gives_its_cell_back() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
+    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
+    h.run_ok(&format!("wall.close {}", ids[2]));
+    h.run_ok(&format!("wall.close {}", ids[3]));
+    assert!(h.wall.groups().group(&g2).is_none());
+    let g = h.wall.groups().group(&g1).unwrap();
+    assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), [ids[0].clone(), ids[1].clone()]);
+}
+
 /// A move a target refuses (a split with no room) puts the terminal back in
 /// its own group's cells, and says why.
 #[test]

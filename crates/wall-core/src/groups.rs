@@ -17,6 +17,15 @@
 //!   panes ([`crate::split`]), re-wrapping each shown member in whole character
 //!   cells inside its pane below optional title-bar room.
 //!
+//! A tile group can hold other groups (2026-12-03, `wall.group.nest`): each
+//! nested group takes one cell of its parent's grid, after the parent's own
+//! shown members, in creation order, and fills it as a tile or split fills
+//! its rect, its frame and header inside the cell. Laying out any group lays
+//! out its outermost one, cells first, then each nested group in its cell, so
+//! nesting goes as deep as `groupNestDepth` allows with no other limit. A
+//! nested group is still a flat entry in the store, linked by
+//! [`Group::parent`]; deleting one lifts what it held one level up.
+//!
 //! Host queries and side effects (terminal bounds, cell counts, cell stride,
 //! visibility, resizing, placing a body, remembering positions, title-bar room)
 //! flow through [`WallHost`].
@@ -137,6 +146,9 @@ pub struct GroupConfig {
     pub split_bar_rows: f64,
     /// Whether newly created splits show pane title bars (`splitBars`: `true`).
     pub split_bars: bool,
+    /// How many levels of groups may nest, the outermost included
+    /// (`groupNestDepth`: `4`).
+    pub nest_depth: usize,
 }
 
 impl From<&crate::config::WallConfig> for GroupConfig {
@@ -149,6 +161,7 @@ impl From<&crate::config::WallConfig> for GroupConfig {
             split_gap: cfg.split_gap,
             split_bar_rows: cfg.split_bar_rows,
             split_bars: cfg.split_bars,
+            nest_depth: cfg.group_nest_depth.max(1.0) as usize,
         }
     }
 }
@@ -163,6 +176,7 @@ impl Default for GroupConfig {
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
+            nest_depth: 4,
         }
     }
 }
@@ -311,6 +325,8 @@ pub struct GroupDrag {
     pub members: Vec<(String, Point)>,
     pub origin: Option<Point>,
     pub delta: Option<Point>,
+    /// The groups nested in it and where each started: they move with it.
+    pub nested: Vec<(String, Point)>,
 }
 
 /// Preview and target index for a dragged tiled member (`tileDrop`).
@@ -390,6 +406,9 @@ pub struct Groups {
     groups: HashMap<String, Group>,
     group_z: HashMap<String, f64>,
     fit_memo: HashMap<String, FitMemo>,
+    /// Groups that held a group since deleted, whose cells are laid out again
+    /// at the end of the change ([`Groups::relayout_stale`]).
+    stale: Vec<String>,
 }
 
 impl Groups {
@@ -407,10 +426,32 @@ impl Groups {
                 group.split = None;
             }
         }
+        // A parent that is gone, or a chain that comes back round (a hand-edited
+        // store), leaves the group unnested; a loop is broken at its oldest.
+        let mut gids: Vec<String> = groups.keys().cloned().collect();
+        gids.sort_by(|a, b| group_numeral(a).cmp(&group_numeral(b)).then_with(|| a.cmp(b)));
+        for gid in gids {
+            let mut at = groups[&gid].parent.clone();
+            let mut seen = HashSet::from([gid.clone()]);
+            let mut sound = true;
+            while let Some(p) = at {
+                if !seen.insert(p.clone()) || !groups.contains_key(&p) {
+                    sound = false;
+                    break;
+                }
+                at = groups[&p].parent.clone();
+            }
+            if !sound {
+                if let Some(group) = groups.get_mut(&gid) {
+                    group.parent = None;
+                }
+            }
+        }
         Groups {
             groups,
             group_z: HashMap::new(),
             fit_memo: HashMap::new(),
+            stale: Vec::new(),
         }
     }
 
@@ -514,6 +555,107 @@ impl Groups {
             .collect())
     }
 
+    /// The group `gid` is nested in, if any.
+    pub fn parent_of(&self, gid: &str) -> Option<&str> {
+        self.groups.get(gid)?.parent.as_deref()
+    }
+
+    /// The groups nested directly in `gid`, in creation order.
+    pub fn children(&self, gid: &str) -> Vec<String> {
+        self.ids()
+            .into_iter()
+            .filter(|g| self.parent_of(g) == Some(gid))
+            .collect()
+    }
+
+    /// The outermost group holding `gid` (`gid` itself when it is not nested).
+    pub fn root_of(&self, gid: &str) -> String {
+        let mut at = gid.to_string();
+        // Bounded: `from_map` and `nest` keep chains acyclic.
+        for _ in 0..=self.groups.len() {
+            match self.parent_of(&at) {
+                Some(p) => at = p.to_string(),
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// How many groups hold `gid`: 0 when it is not nested.
+    pub fn nest_level(&self, gid: &str) -> usize {
+        let mut level = 0;
+        let mut at = gid;
+        while let Some(p) = self.parent_of(at) {
+            level += 1;
+            at = p;
+            if level > self.groups.len() {
+                break;
+            }
+        }
+        level
+    }
+
+    /// `gid` and every group nested in it, outermost first.
+    pub fn subtree(&self, gid: &str) -> Vec<String> {
+        let mut out = vec![gid.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            let kids = self.children(&out[i]);
+            out.extend(kids);
+            i += 1;
+        }
+        out
+    }
+
+    /// How many levels of groups `gid` makes, itself included.
+    fn nest_height(&self, gid: &str) -> usize {
+        1 + self
+            .children(gid)
+            .iter()
+            .map(|c| self.nest_height(c))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether `gid`, or a group nested in it, has a shown member.
+    pub fn has_shown<W: WallHost>(&self, wall: &W, gid: &str) -> bool {
+        self.subtree(gid).iter().any(|g| {
+            self.groups
+                .get(g)
+                .is_some_and(|group| group.members.iter().any(|id| wall.is_shown(id)))
+        })
+    }
+
+    /// The cells group `gid` lays out: its shown members, then the groups
+    /// nested in it that show anything, in creation order.
+    pub fn cells<W: WallHost>(&self, wall: &W, gid: &str) -> Result<Vec<String>, GroupError> {
+        let mut cells = self.shown_members(wall, gid)?;
+        cells.extend(
+            self.children(gid)
+                .into_iter()
+                .filter(|child| self.has_shown(wall, child)),
+        );
+        Ok(cells)
+    }
+
+    /// Whether a shown member of `gid`, or of a group nested in it, has an
+    /// agent view open to make room for.
+    fn viewing<W: WallHost>(&self, wall: &W, gid: &str) -> bool {
+        self.subtree(gid).iter().any(|g| {
+            self.groups.get(g).is_some_and(|group| {
+                group.members.iter().filter(|id| wall.is_shown(id)).any(|id| {
+                    let inset = wall.agent_inset(id);
+                    inset.left + inset.right + inset.top + inset.bottom > 0.0
+                })
+            })
+        })
+    }
+
+    /// Whether `leaf` of `group`'s grid is a nested group's cell.
+    fn is_nested_cell(&self, group: &Group, leaf: &str) -> bool {
+        !group.members.iter().any(|m| m == leaf) && self.groups.contains_key(leaf)
+    }
+
     /// Forget a terminal completely (called when `WallStore.forget` / `prune`
     /// drops a dead terminal): removes it from any group, collapses any split
     /// tree so its sibling takes the room, and deletes any group left empty.
@@ -551,6 +693,7 @@ impl Groups {
         let gap = options.gap.unwrap_or(cfg.group_gap);
 
         let mut group = Group {
+            parent: None,
             name,
             layout,
             columns,
@@ -668,7 +811,7 @@ impl Groups {
                 .filter(|id| !out.contains(id))
                 .cloned()
                 .collect();
-            if members.is_empty() {
+            if members.is_empty() && self.children(&gid).is_empty() {
                 self.delete_group_from_store(&gid);
                 continue;
             }
@@ -697,14 +840,119 @@ impl Groups {
                 &[],
             )?;
         }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
 
-    /// Dissolve group `gid` while leaving all its member terminals where they sit.
+    /// Dissolve group `gid` while leaving all its member terminals where they
+    /// sit. What it held goes one level up: the groups nested in it to its
+    /// parent, or unnested; and when it is nested, its terminals to its
+    /// parent, which fills the cell with them.
     pub fn ungroup<W: WallHost>(&mut self, wall: &mut W, gid: &str) -> Result<(), GroupError> {
-        let _ = self.get(gid)?;
+        let group = self.get(gid)?.clone();
+        // Its terminals go up first, so a parent holding nothing else is
+        // not pruned with it.
+        if let Some(up) = group.parent.as_deref().and_then(|p| self.groups.get_mut(p)) {
+            up.members.extend(group.members.iter().cloned());
+        }
         self.delete_group_from_store(gid);
+        self.relayout_stale(wall)?;
+        self.sync_bars(wall);
+        Ok(())
+    }
+
+    /// Nest group `child` in group `parent`, where it takes one cell after
+    /// the parent's own members (`wall.group.nest`). A freeform parent or
+    /// child is tiled first; a split parent is refused (its panes are
+    /// terminals). Refused past `groupNestDepth` levels, or when `parent`
+    /// is `child` or nested in it.
+    pub fn nest<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        child: &str,
+        parent: &str,
+    ) -> Result<(), GroupError> {
+        let c = self.get(child)?.clone();
+        let p = self.get(parent)?.clone();
+        if child == parent {
+            return Err(GroupError::new(format!("'{child}' cannot hold itself")));
+        }
+        if self.subtree(child).iter().any(|g| g == parent) {
+            return Err(GroupError::new(format!(
+                "'{parent}' is inside '{child}': unnest it first"
+            )));
+        }
+        if c.parent.as_deref() == Some(parent) {
+            return Ok(());
+        }
+        if p.layout == GroupLayout::Split {
+            return Err(GroupError::new(format!(
+                "a split's panes are terminals: tile '{parent}' to nest in it"
+            )));
+        }
+        let max = wall.group_config().nest_depth.max(1);
+        let levels = self.nest_level(parent) + 1 + self.nest_height(child);
+        if levels > max {
+            return Err(GroupError::new(format!(
+                "nesting '{child}' in '{parent}' makes {levels} levels; groupNestDepth is {max}"
+            )));
+        }
+        if p.layout == GroupLayout::Freeform {
+            self.set_layout(wall, parent, GroupLayout::Tile, SetLayoutOptions::default())?;
+        }
+        if c.layout == GroupLayout::Freeform {
+            self.set_layout(wall, child, GroupLayout::Tile, SetLayoutOptions::default())?;
+        }
+        let was = c.parent.clone();
+        let c = self.get(child)?.clone();
+        self.groups.insert(
+            child.to_string(),
+            Group {
+                parent: Some(parent.to_string()),
+                ..c
+            },
+        );
+        if let Some(was) = was.filter(|w| self.groups.contains_key(w)) {
+            self.relayout(wall, &was)?;
+            self.prune_empty(&was);
+        }
+        self.relayout(wall, parent)?;
+        self.relayout_stale(wall)?;
+        self.sync_bars(wall);
+        Ok(())
+    }
+
+    /// Take group `child` out of the group it is nested in, one level up
+    /// (`wall.group.unnest`). Out of its outermost group, it is set beside
+    /// that group's frame, its top level with it.
+    pub fn unnest<W: WallHost>(&mut self, wall: &mut W, child: &str) -> Result<(), GroupError> {
+        let c = self.get(child)?.clone();
+        let Some(parent) = c.parent.clone() else {
+            return Err(GroupError::new(format!("'{child}' is not nested")));
+        };
+        let grand = self.parent_of(&parent).map(str::to_string);
+        let root = self.root_of(&parent);
+        self.groups.insert(
+            child.to_string(),
+            Group {
+                parent: grand.clone(),
+                ..c
+            },
+        );
+        self.relayout(wall, &parent)?;
+        self.prune_empty(&parent);
+        if grand.is_none() && self.groups.contains_key(&root) {
+            let beside = (
+                self.frame_rect(wall, &root, 1.0, None)?,
+                self.frame_rect(wall, child, 1.0, None)?,
+            );
+            if let (Some(outer), Some(own)) = beside {
+                let gap = wall.group_config().group_gap.max(wall.group_config().group_pad);
+                self.move_group(wall, child, outer.max_x + gap - own.min_x, outer.max_y - own.max_y)?;
+            }
+        }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -719,6 +967,16 @@ impl Groups {
         options: SetLayoutOptions,
     ) -> Result<(), GroupError> {
         let current = self.get(gid)?.clone();
+        if layout != GroupLayout::Tile && !self.children(gid).is_empty() {
+            return Err(GroupError::new(format!(
+                "'{gid}' holds groups, so it tiles: unnest them first"
+            )));
+        }
+        if layout == GroupLayout::Freeform && current.parent.is_some() {
+            return Err(GroupError::new(format!(
+                "'{gid}' is nested, so it fills its cell: unnest it first"
+            )));
+        }
         let mut next = Group {
             layout,
             columns: options.columns.unwrap_or(current.columns),
@@ -1260,18 +1518,30 @@ impl Groups {
         wall: &W,
         gid: &str,
     ) -> Result<GroupDrag, GroupError> {
-        let group = self.get(gid)?;
+        // A nested group moves with the group holding it: the whole of it.
+        let root = self.root_of(self.get(gid).map(|_| gid)?);
+        let group = self.get(&root)?;
         let mut members = Vec::with_capacity(group.members.len());
-        for id in &group.members {
-            if let Some(term) = wall.terminal(id) {
-                members.push((id.clone(), term.position));
+        let mut nested = Vec::new();
+        for (i, g) in self.subtree(&root).iter().enumerate() {
+            let Some(held) = self.groups.get(g) else {
+                continue;
+            };
+            for id in &held.members {
+                if let Some(term) = wall.terminal(id) {
+                    members.push((id.clone(), term.position));
+                }
+            }
+            if let (true, Some(origin)) = (i > 0, held.origin) {
+                nested.push((g.clone(), origin));
             }
         }
         Ok(GroupDrag {
-            gid: gid.to_string(),
+            gid: root.clone(),
             members,
             origin: group.origin,
             delta: None,
+            nested,
         })
     }
 
@@ -1287,6 +1557,11 @@ impl Groups {
         drag.delta = Some(Point::new(dx, dy));
         if let (Some(orig), Some(group)) = (drag.origin, self.groups.get_mut(&drag.gid)) {
             group.origin = Some(Point::new(orig.x + dx, orig.y + dy));
+        }
+        for (g, orig) in &drag.nested {
+            if let Some(group) = self.groups.get_mut(g) {
+                group.origin = Some(Point::new(orig.x + dx, orig.y + dy));
+            }
         }
     }
 
@@ -1306,6 +1581,13 @@ impl Groups {
             _ => group.origin,
         };
         self.set_group_in_store(&drag.gid, Group { origin, ..group });
+        if let Some(delta) = drag.delta {
+            for (g, orig) in &drag.nested {
+                if let Some(group) = self.groups.get_mut(g) {
+                    group.origin = Some(Point::new(orig.x + delta.x, orig.y + delta.y));
+                }
+            }
+        }
     }
 
     /// Where tiled member `id` dragged by its title bar would drop right now:
@@ -1352,36 +1634,92 @@ impl Groups {
     }
 
     /// Re-layout group `gid` over its currently shown members (`tile` or `split`).
+    ///
+    /// A nested group is laid out with the outermost group holding it: that
+    /// group's cells first, then each group nested in it in its cell, down.
     pub fn relayout<W: WallHost>(&mut self, wall: &mut W, gid: &str) -> Result<(), GroupError> {
+        self.get(gid)?;
+        let root = self.root_of(gid);
+        self.relayout_tree(wall, &root)
+    }
+
+    /// Lay out `gid`, give each group nested in it its cell, and lay those out.
+    fn relayout_tree<W: WallHost>(&mut self, wall: &mut W, gid: &str) -> Result<(), GroupError> {
+        let cells = self.relayout_one(wall, gid)?;
+        let config = wall.group_config();
+        for (child, cell) in cells {
+            let Some(group) = self.groups.get(&child).cloned() else {
+                continue;
+            };
+            // The child's frame sits `group_pad` inside its cell, and its
+            // header (at most `BAR_ROOM` tall) above that.
+            let pad = config.group_pad;
+            let w = (cell.width() - 2.0 * pad).max(0.0);
+            let h = (cell.height() - 2.0 * pad - BAR_ROOM).max(0.0);
+            let origin = Point::new(cell.min_x + pad, cell.max_y - pad - BAR_ROOM);
+            let split = match group.split.clone() {
+                Some(split) => GroupSplit { w, h, ..split },
+                None => {
+                    let cells = self.cells(wall, &child)?;
+                    let columns = group.columns.min(cells.len()).max(1);
+                    let tree = split::from_members(&cells, columns)
+                        .map_err(|err| GroupError::new(err.to_string()))?;
+                    GroupSplit {
+                        w,
+                        h,
+                        bars: config.split_bars,
+                        tree,
+                    }
+                }
+            };
+            self.groups.insert(
+                child.clone(),
+                Group {
+                    origin: Some(origin),
+                    split: Some(split),
+                    ..group
+                },
+            );
+        }
+        for child in self.children(gid) {
+            self.relayout_tree(wall, &child)?;
+        }
+        Ok(())
+    }
+
+    /// Lay out `gid` alone, returning the cells of the groups nested in it.
+    fn relayout_one<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+    ) -> Result<Vec<(String, Rect)>, GroupError> {
         let group = self.get(gid)?.clone();
         if wall.fullscreen_group_id() == Some(gid) {
             wall.refit_fullscreen();
-            return Ok(());
+            return Ok(Vec::new());
         }
         if group.layout == GroupLayout::Split {
             let fitted = self.fitted_split(wall, gid, group);
-            self.layout_split(wall, &fitted);
-            return Ok(());
+            return Ok(self.layout_split(wall, &fitted));
         }
         if group.layout != GroupLayout::Tile {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if let Some(fs_id) = wall.fullscreen_terminal_id() {
             if group.members.iter().any(|m| m == fs_id) {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
-        let shown = self.shown_members(wall, gid)?;
-        if shown.is_empty() {
-            return Ok(());
+        let cells = self.cells(wall, gid)?;
+        if cells.is_empty() {
+            return Ok(Vec::new());
         }
-        let gridded = self.tile_grid(wall, gid, group.clone(), &shown)?;
+        let gridded = self.tile_grid(wall, gid, group.clone(), &cells)?;
         if gridded != group {
             self.set_group_in_store(gid, gridded.clone());
         }
         let fitted = self.fitted_split(wall, gid, gridded);
-        self.layout_split(wall, &fitted);
-        Ok(())
+        Ok(self.layout_split(wall, &fitted))
     }
 
     /// Re-layout whichever group terminal `id` belongs to, if any.
@@ -1395,7 +1733,9 @@ impl Groups {
     /// Re-layout every group in creation order (e.g. after pruning dead sessions).
     pub fn relayout_all<W: WallHost>(&mut self, wall: &mut W) -> Result<(), GroupError> {
         for gid in self.ids() {
-            self.relayout(wall, &gid)?;
+            if self.parent_of(&gid).is_none() {
+                self.relayout_tree(wall, &gid)?;
+            }
         }
         Ok(())
     }
@@ -1413,7 +1753,7 @@ impl Groups {
         bare: Option<&str>,
     ) -> Result<Option<Rect>, GroupError> {
         let shown = self.shown_members(wall, gid)?;
-        if shown.is_empty() {
+        if !self.has_shown(wall, gid) {
             return Ok(None);
         }
         let group = self.get(gid)?;
@@ -1537,10 +1877,41 @@ impl Groups {
         self.groups.insert(gid.to_string(), group);
     }
 
+    /// Delete `gid`, lifting the groups nested in it one level up, then its
+    /// parent too if that is left holding nothing.
     fn delete_group_from_store(&mut self, gid: &str) {
+        let parent = self.groups.get(gid).and_then(|g| g.parent.clone());
         self.groups.remove(gid);
         self.fit_memo.remove(gid);
         self.group_z.remove(gid);
+        for group in self.groups.values_mut() {
+            if group.parent.as_deref() == Some(gid) {
+                group.parent = parent.clone();
+            }
+        }
+        if let Some(parent) = parent {
+            self.stale.push(parent.clone());
+            self.prune_empty(&parent);
+        }
+    }
+
+    /// Lay out again each group that lost a nested group during the change
+    /// just made (its cell would stay empty), if it is still there.
+    pub fn relayout_stale<W: WallHost>(&mut self, wall: &mut W) -> Result<(), GroupError> {
+        for gid in std::mem::take(&mut self.stale) {
+            if self.groups.contains_key(&gid) {
+                self.relayout(wall, &gid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete `gid` if it holds no terminal and no group.
+    fn prune_empty(&mut self, gid: &str) {
+        let empty = self.groups.get(gid).is_some_and(|g| g.members.is_empty());
+        if empty && self.children(gid).is_empty() {
+            self.delete_group_from_store(gid);
+        }
     }
 
     fn drop_members_from_store(&mut self, gid: &str, drop_ids: &[String]) {
@@ -1566,7 +1937,7 @@ impl Groups {
             }
         }
         if group.members.is_empty() {
-            self.delete_group_from_store(gid);
+            self.prune_empty(gid);
         }
     }
 
@@ -1695,6 +2066,7 @@ impl Groups {
                 self.relayout(wall, other)?;
             }
         }
+        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -1748,6 +2120,9 @@ impl Groups {
     }
 
     fn min_pane_size<W: WallHost>(&self, wall: &W, group: &Group, id: &str) -> Size {
+        if self.is_nested_cell(group, id) {
+            return self.cell_min_size(wall, id);
+        }
         let stride = self.cell_stride_of(wall, group);
         let room = self.bar_room_of(wall, group);
         let frame = group
@@ -1761,6 +2136,25 @@ impl Groups {
             (MIN_PANE_COLS as f64) * stride.x + frame.x + inset.left + inset.right,
             (MIN_PANE_ROWS as f64) * stride.y + frame.y + room + inset.top + inset.bottom,
         )
+    }
+
+    /// The least cell nested group `gid` fits in: its panes' least, its frame
+    /// padding all round and its header's room above.
+    fn cell_min_size<W: WallHost>(&self, wall: &W, gid: &str) -> Size {
+        let Some(group) = self.groups.get(gid) else {
+            return Size::new(0.0, 0.0);
+        };
+        let tree = if group.layout == GroupLayout::Split {
+            group.split.as_ref().map(|s| s.tree.clone())
+        } else {
+            let cells = self.cells(wall, gid).unwrap_or_default();
+            split::from_members(&cells, group.columns.min(cells.len()).max(1)).ok()
+        };
+        let inner = tree.map_or(Size::new(0.0, 0.0), |tree| {
+            split::min_size(&tree, |id| self.min_pane_size(wall, group, id), Self::pane_gap(wall, group))
+        });
+        let pad = wall.group_config().group_pad;
+        Size::new(inner.w + 2.0 * pad, inner.h + 2.0 * pad + BAR_ROOM)
     }
 
     /// The gap between a group's panes: a tile's own `gap`, a split's the
@@ -1819,11 +2213,7 @@ impl Groups {
                 // The shape to give back no longer fits (a gap or font changed
                 // while a view was open). With no view left to close it never
                 // will: forget it, or a tile keeps the fit's ratios for good.
-                let viewing = group.members.iter().any(|id| {
-                    let inset = wall.agent_inset(id);
-                    inset.left + inset.right + inset.top + inset.bottom > 0.0
-                });
-                if !viewing {
+                if !self.viewing(wall, gid) {
                     self.fit_memo.remove(gid);
                 }
             } else {
@@ -1953,6 +2343,7 @@ impl Groups {
                 }
                 let new_gid = self.new_group_id();
                 let seed = Group {
+                    parent: None,
                     name: String::new(),
                     layout: GroupLayout::Tile,
                     columns: 1,
@@ -2043,10 +2434,7 @@ impl Groups {
             // together). Otherwise, and for new members or columns, they are
             // even again: a fit's ratios outlived the view, uneven for good,
             // when they were kept regardless.
-            let viewing = shown.iter().any(|id| {
-                let inset = wall.agent_inset(id);
-                inset.left + inset.right + inset.top + inset.bottom > 0.0
-            });
+            let viewing = self.viewing(wall, gid);
             if (viewing || self.fit_memo.contains_key(gid)) && split::same_shape(&split.tree, &tree) {
                 return Ok(group);
             }
@@ -2073,29 +2461,55 @@ impl Groups {
     /// tall as its tallest, each column as wide as its widest), with the
     /// title-bar room the tile's cells keep, so grouping resizes no one.
     fn packed_extent<W: WallHost>(&self, wall: &W, group: &Group, shown: &[String]) -> Option<Rect> {
+        let config = wall.group_config();
+        let pad = config.group_pad;
+        // A nested group's cell is its frame and header as they are.
+        let nested_box = |gid: &str| {
+            let held = self.groups.get(gid)?;
+            match held.split.as_ref() {
+                Some(split) => Some(Size::new(split.w + 2.0 * pad, split.h + 2.0 * pad + BAR_ROOM)),
+                None => Some(self.cell_min_size(wall, gid)),
+            }
+        };
         let sizes: Vec<Size> = shown
             .iter()
-            .map(|id| self.metrics_of(wall, id).map(|m| Size::new(m.w, m.h)))
+            .map(|id| {
+                if self.is_nested_cell(group, id) {
+                    nested_box(id)
+                } else {
+                    self.metrics_of(wall, id).map(|m| Size::new(m.w, m.h))
+                }
+            })
             .collect::<Option<_>>()?;
-        let config = wall.group_config();
         let bar_room = if config.split_bars { config.split_bar_rows * self.cell_stride_of(wall, group).y } else { 0.0 };
         // Where the members are now, with the cells' bar room above them in
         // place of the packing's BAR_ROOM, so no one moves (an old store's
-        // tile origin, made with BAR_ROOM, is not used).
-        let boxes = self.origin_of(wall, shown)?;
+        // tile origin, made with BAR_ROOM, is not used). A group holding only
+        // groups starts where the first one's header does.
+        let boxes = self.origin_of(wall, shown).or_else(|| {
+            let first = shown.iter().find_map(|id| self.groups.get(id)?.origin)?;
+            Some(Point::new(first.x - pad, first.y + pad + BAR_ROOM + BAR_ROOM - bar_room))
+        })?;
         let origin = Point::new(boxes.x, boxes.y - BAR_ROOM + bar_room);
         let options = TileOptions { origin, columns: group.columns.max(1), gap: group.gap, bar_room };
         layout::tile_layout(&sizes, options).ok()?.extent
     }
 
-    fn layout_split<W: WallHost>(&self, wall: &mut W, group: &Group) {
+    /// Fit each shown member of `group` to its pane; returns the cells of the
+    /// groups nested in it, for the caller to lay out.
+    fn layout_split<W: WallHost>(&self, wall: &mut W, group: &Group) -> Vec<(String, Rect)> {
+        let mut nested = Vec::new();
         if let Some(fs_id) = wall.fullscreen_terminal_id() {
             if group.members.iter().any(|m| m == fs_id) {
-                return;
+                return nested;
             }
         }
         let room = self.bar_room_of(wall, group);
         for (id, &pane_rect) in &self.pane_rects_of(wall, group) {
+            if self.is_nested_cell(group, id) {
+                nested.push((id.to_string(), pane_rect));
+                continue;
+            }
             let Some(term) = wall.terminal(id) else {
                 continue;
             };
@@ -2121,6 +2535,7 @@ impl Groups {
             wall.remember_position(id);
             wall.set_bar_room(id, Some(room));
         }
+        nested
     }
 
     fn sync_bars<W: WallHost>(&self, wall: &mut W) {
@@ -2388,6 +2803,9 @@ mod tests {
             0.0
         };
         for (id, &pr) in &groups.pane_rects(wall, gid).unwrap() {
+            if groups.group(id).is_some() {
+                continue; // a nested group's cell (`assert_nested_in_cell`)
+            }
             let r = wall.terminal_rect(id);
             assert_eq!(
                 (id, r.min_x, r.max_y),
@@ -3261,5 +3679,274 @@ mod tests {
         assert_eq!((wall.terminals["a"].cols, wall.terminals["a"].rows), (80, 24));
         groups.set_bars(&mut wall, &gid, false).unwrap();
         assert!(wall.terminals["a"].rows > 24, "the bar's room goes to the cell");
+    }
+
+    // ── nesting (2026-12-03) ─────────────────────────────────────────────────
+
+    /// g-1 tiles a and b, g-2 tiles c and d, each two across.
+    fn two_tiles() -> (FakeSplitWall, Groups) {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 0.0, 0.0),
+            ("b", 80, 24, 90.0, 0.0),
+            ("c", 60, 20, 0.0, -200.0),
+            ("d", 60, 20, 70.0, -200.0),
+        ]);
+        let tile = CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() };
+        assert_eq!(groups.create(&mut wall, &["a", "b"], tile.clone()).unwrap(), "g-1");
+        assert_eq!(groups.create(&mut wall, &["c", "d"], tile).unwrap(), "g-2");
+        (wall, groups)
+    }
+
+    /// `gid`'s frame and header lie inside its cell in its parent's grid, and
+    /// its own panes are filled.
+    fn assert_nested_in_cell(wall: &FakeSplitWall, groups: &Groups, gid: &str) {
+        let parent = groups.parent_of(gid).expect("nested").to_string();
+        let cell = groups.pane_rects(wall, &parent).unwrap().get(gid).copied().expect("a cell");
+        let frame = groups.frame_rect(wall, gid, 1.0, None).unwrap().unwrap();
+        let header = groups.header_rect(wall, gid, 1.0, None).unwrap().unwrap();
+        let eps = 1e-9;
+        assert!(frame.min_x >= cell.min_x - eps && frame.max_x <= cell.max_x + eps, "{gid} frame {frame:?} in cell {cell:?}");
+        assert!(frame.min_y >= cell.min_y - eps && header.max_y <= cell.max_y + eps, "{gid} frame and header {header:?} in cell {cell:?}");
+        assert!((frame.min_x - cell.min_x).abs() < eps && (cell.max_x - frame.max_x).abs() < eps, "{gid} fills its cell's width");
+        assert_filled(wall, groups, gid);
+    }
+
+    #[test]
+    fn a_nested_group_takes_the_cell_after_its_parents_terminals_and_fills_it() {
+        let (mut wall, mut groups) = two_tiles();
+        let outer = groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        assert_eq!(groups.parent_of("g-2"), Some("g-1"));
+        assert_eq!(groups.children("g-1"), ["g-2"]);
+        let tree = &groups.get("g-1").unwrap().split.as_ref().unwrap().tree;
+        assert_eq!(split::leaves(tree), ["a", "b", "g-2"]);
+        assert_eq!(groups.get("g-1").unwrap().members, ["a", "b"], "members stay terminals");
+        assert_filled(&wall, &groups, "g-1");
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        // The parent keeps its rect: the cells are cut from it.
+        assert_eq!(groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap(), outer);
+        assert_eq!(groups.nest_level("g-2"), 1);
+        assert_eq!(groups.nest_level("g-1"), 0);
+    }
+
+    #[test]
+    fn a_nested_cell_too_small_for_its_group_grows_the_parent() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 12, 4, 0.0, 0.0),
+            ("c", 60, 20, 0.0, -200.0),
+            ("d", 60, 20, 70.0, -200.0),
+            ("e", 60, 20, 0.0, -300.0),
+            ("f", 60, 20, 70.0, -300.0),
+        ]);
+        let one = CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(1), ..CreateGroupOptions::default() };
+        let g1 = groups.create(&mut wall, &["a"], one).unwrap();
+        let g2 = groups.create(&mut wall, &["c", "d", "e", "f"], CreateGroupOptions::default()).unwrap();
+        let small = groups.split_rect(&wall, &g1).unwrap();
+        groups.nest(&mut wall, &g2, &g1).unwrap();
+        let grown = groups.split_rect(&wall, &g1).unwrap();
+        assert!(grown.height() > small.height(), "{small:?} -> {grown:?}");
+        assert_nested_in_cell(&wall, &groups, &g2);
+        for id in ["c", "d", "e", "f"] {
+            let t = &wall.terminals[id];
+            assert!(t.cols >= MIN_PANE_COLS && t.rows >= MIN_PANE_ROWS, "{id} {}x{}", t.cols, t.rows);
+        }
+    }
+
+    #[test]
+    fn nesting_refuses_itself_a_loop_a_split_parent_and_past_the_depth() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        wall.add("f", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions::default()).unwrap();
+        assert!(groups.nest(&mut wall, "g-1", "g-1").is_err());
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        let looped = groups.nest(&mut wall, "g-1", "g-2").unwrap_err();
+        assert!(looped.message().contains("inside"), "{looped}");
+        wall.config.nest_depth = 2;
+        let deep = groups.nest(&mut wall, &g3, "g-2").unwrap_err();
+        assert!(deep.message().contains("groupNestDepth is 2"), "{deep}");
+        groups.set_layout(&mut wall, &g4, GroupLayout::Split, SetLayoutOptions::default()).unwrap();
+        let split = groups.nest(&mut wall, &g3, &g4).unwrap_err();
+        assert!(split.message().contains("split"), "{split}");
+        // Refusals change nothing.
+        assert_eq!(groups.parent_of(&g3), None);
+        assert_eq!(groups.parent_of("g-1"), None);
+        // Deeper once the knob allows it.
+        wall.config.nest_depth = 3;
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        assert_eq!(groups.nest_level(&g3), 2);
+        assert_nested_in_cell(&wall, &groups, &g3);
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        // A group holding groups tiles; a nested one fills its cell.
+        assert!(groups.set_layout(&mut wall, "g-1", GroupLayout::Split, SetLayoutOptions::default()).is_err());
+        assert!(groups.set_layout(&mut wall, &g3, GroupLayout::Freeform, SetLayoutOptions::default()).is_err());
+    }
+
+    #[test]
+    fn a_freeform_parent_or_child_is_tiled_to_nest() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.set_layout(&mut wall, "g-1", GroupLayout::Freeform, SetLayoutOptions::default()).unwrap();
+        groups.set_layout(&mut wall, "g-2", GroupLayout::Freeform, SetLayoutOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        assert_eq!(groups.get("g-1").unwrap().layout, GroupLayout::Tile);
+        assert_eq!(groups.get("g-2").unwrap().layout, GroupLayout::Tile);
+        assert_nested_in_cell(&wall, &groups, "g-2");
+    }
+
+    #[test]
+    fn dragging_either_header_moves_the_outer_group_and_all_it_holds() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        let at = |wall: &FakeSplitWall, id: &str| wall.terminals[id].position;
+        let before: Vec<Point> = ["a", "c"].iter().map(|id| at(&wall, id)).collect();
+        let origins = |g: &Groups| (g.get("g-1").unwrap().origin.unwrap(), g.get("g-2").unwrap().origin.unwrap());
+        let (o1, o2) = origins(&groups);
+        let mut drag = groups.drag_start(&wall, "g-2").unwrap();
+        assert_eq!(drag.gid, "g-1");
+        groups.drag_to(&mut wall, &mut drag, 10.0, -5.0);
+        groups.drag_end(&mut wall, &drag);
+        for (id, was) in ["a", "c"].iter().zip(&before) {
+            assert_eq!(at(&wall, id), Point::new(was.x + 10.0, was.y - 5.0), "{id}");
+        }
+        let (n1, n2) = origins(&groups);
+        assert_eq!((n1, n2), (Point::new(o1.x + 10.0, o1.y - 5.0), Point::new(o2.x + 10.0, o2.y - 5.0)));
+        groups.relayout(&mut wall, "g-1").unwrap();
+        let (r1, r2) = origins(&groups);
+        let near = |p: Point, q: Point| (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9;
+        assert!(near(r1, n1) && near(r2, n2), "a relayout keeps the moved cells");
+        assert_nested_in_cell(&wall, &groups, "g-2");
+    }
+
+    #[test]
+    fn unnesting_sets_the_group_beside_its_old_outer_group_which_refills() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        assert!(groups.unnest(&mut wall, "g-1").is_err(), "g-1 is not nested");
+        groups.unnest(&mut wall, "g-2").unwrap();
+        assert_eq!(groups.parent_of("g-2"), None);
+        let tree = &groups.get("g-1").unwrap().split.as_ref().unwrap().tree;
+        assert_eq!(split::leaves(tree), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+        assert_filled(&wall, &groups, "g-2");
+        let outer = groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap();
+        let out = groups.frame_rect(&wall, "g-2", 1.0, None).unwrap().unwrap();
+        assert!(out.min_x > outer.max_x, "beside: {outer:?} {out:?}");
+        assert!((out.max_y - outer.max_y).abs() < 1e-9, "tops level");
+    }
+
+    #[test]
+    fn ungrouping_lifts_what_a_group_held_one_level() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        // A nested group's terminals and groups go to its parent.
+        groups.ungroup(&mut wall, "g-2").unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(groups.parent_of(&g3), Some("g-1"));
+        assert_eq!(groups.get("g-1").unwrap().members, ["a", "b", "c", "d"]);
+        assert_filled(&wall, &groups, "g-1");
+        assert_nested_in_cell(&wall, &groups, &g3);
+        // An outermost group's are left unnested where they are.
+        let held = groups.frame_rect(&wall, &g3, 1.0, None).unwrap();
+        groups.ungroup(&mut wall, "g-1").unwrap();
+        assert_eq!(groups.parent_of(&g3), None);
+        assert_eq!(groups.frame_rect(&wall, &g3, 1.0, None).unwrap(), held);
+    }
+
+    #[test]
+    fn a_group_holding_only_groups_stays_until_it_holds_nothing() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.remove(&mut wall, &["a", "b"]).unwrap();
+        assert!(groups.get("g-1").unwrap().members.is_empty());
+        assert!(groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().is_some(), "framed by what it holds");
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        // The last terminal of the nested group going takes both.
+        wall.forget(&mut groups, "c");
+        wall.forget(&mut groups, "d");
+        assert!(groups.group("g-2").is_none());
+        assert!(groups.group("g-1").is_none());
+    }
+
+    /// The leaves of `gid`'s grid.
+    fn cells_of(groups: &Groups, gid: &str) -> Vec<String> {
+        split::leaves(&groups.get(gid).unwrap().split.as_ref().unwrap().tree)
+    }
+
+    #[test]
+    fn a_nested_group_emptied_out_gives_its_cell_back_at_once() {
+        // Its terminals taken out.
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.remove(&mut wall, &["c", "d"]).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+        // Gathered into a new group.
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.create(&mut wall, &["c", "d"], CreateGroupOptions::default()).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        // Moved one by one into another group (a title-bar drop).
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.add(&mut wall, &g3, &["c"]).unwrap();
+        groups.add(&mut wall, &g3, &["d"]).unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+    }
+
+    #[test]
+    fn unnesting_from_a_nested_container_that_empties_relays_out_the_outer_group() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        groups.remove(&mut wall, &["c", "d"]).unwrap();
+        assert!(groups.group("g-2").is_some(), "g-2 holds g-3");
+        groups.unnest(&mut wall, &g3).unwrap();
+        // g-2 held nothing more and went; g-3 now takes g-1's cell.
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(groups.parent_of(&g3), Some("g-1"));
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b", g3.as_str()]);
+        assert_nested_in_cell(&wall, &groups, &g3);
+    }
+
+    #[test]
+    fn ungrouping_the_only_thing_a_container_holds_gives_it_the_terminals() {
+        let (mut wall, mut groups) = two_tiles();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.remove(&mut wall, &["a", "b"]).unwrap();
+        groups.ungroup(&mut wall, "g-2").unwrap();
+        assert!(groups.group("g-2").is_none());
+        assert_eq!(groups.get("g-1").unwrap().members, ["c", "d"], "c and d went up");
+        assert_eq!(cells_of(&groups, "g-1"), ["c", "d"]);
+        assert_filled(&wall, &groups, "g-1");
+    }
+
+    #[test]
+    fn a_stored_parent_that_is_gone_or_loops_is_dropped_on_load() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let mut map = groups.as_map().clone();
+        map.get_mut("g-1").unwrap().parent = Some("g-2".into());
+        map.get_mut("g-2").unwrap().parent = Some("g-1".into());
+        map.get_mut("g-3").unwrap().parent = Some("g-9".into());
+        let loaded = Groups::from_map(map);
+        assert_eq!(loaded.parent_of("g-1"), None, "the loop is broken at its oldest");
+        assert_eq!(loaded.parent_of("g-2"), Some("g-1"));
+        assert_eq!(loaded.parent_of("g-3"), None, "its parent is gone");
+        let mut map = groups.as_map().clone();
+        map.get_mut("g-2").unwrap().parent = Some("g-1".into());
+        assert_eq!(Groups::from_map(map).parent_of("g-2"), Some("g-1"), "a sound one stays");
     }
 }

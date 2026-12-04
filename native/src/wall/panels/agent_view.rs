@@ -3383,6 +3383,12 @@ mod tests {
         fn group_ungroup(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
+        fn group_nest(&mut self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn group_unnest(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn group_set_layout(
             &mut self,
             _: &str,

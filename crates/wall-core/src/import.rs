@@ -700,6 +700,7 @@ fn import_groups(
         store.set_group(
             gid,
             WallGroup {
+                parent: None,
                 name,
                 layout,
                 columns: if columns == 0 {

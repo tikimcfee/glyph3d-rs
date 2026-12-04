@@ -137,7 +137,9 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     and growable `FontAtlas` with dirty-texel spans. Depends on `term-cells`,
     `ttf-parser`, and `icu_normalizer`: must not depend on wgpu or a window.
   - `crates/wall-core` — pure `f64` model and rules ported from JS `wall/`
-    (`Wall`, `WallModel`, `Groups`, `split`, `WallFullscreen`, `WallNames`,
+    (`Wall`, `WallModel`, `Groups` (a tile group holds other groups, one
+    cell each, `wall.group.nest`/`.unnest`, up to `groupNestDepth` levels,
+    2026-12-03), `split`, `WallFullscreen`, `WallNames`,
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart

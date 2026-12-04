@@ -728,6 +728,23 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "groupNestDepth",
+        KnobDef {
+            section: "groups",
+            label: "Nesting depth",
+            summary: "How many levels of groups may sit inside each other.",
+            kind: KnobKind::Number {
+                min: Some(1.0),
+                above: None,
+                max: None,
+                step: Some(1.0),
+                whole: true,
+                unit: None,
+            },
+            description: "Levels of groups, the outermost included, that wall.group.nest allows; 1 keeps every group flat. Groups already nested deeper stay as they are.",
+        },
+    ),
+    (
         "fullscreenMinLinePx",
         KnobDef {
             section: "fullscreen",
@@ -1960,6 +1977,7 @@ mod tests {
                     "splitGap",
                     "splitBarRows",
                     "splitBars",
+                    "groupNestDepth",
                 ],
             ),
             (
@@ -2010,7 +2028,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 57);
+        assert_eq!(all.len(), 58);
     }
 
     #[test]
@@ -2035,7 +2053,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 54);
+        assert_eq!(v.matched, 55);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2043,7 +2061,7 @@ mod tests {
                 ("terminals", 8),
                 ("text", 9),
                 ("canvas", 9),
-                ("groups", 7),
+                ("groups", 8),
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
