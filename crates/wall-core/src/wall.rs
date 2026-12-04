@@ -3555,7 +3555,16 @@ impl WallCore {
         let view = self.graph_view();
         let depth = GroupConfig::from(self.model.config()).nest_depth;
         let plans = crate::teams::plan(&view, depth);
-        let leads: std::collections::BTreeSet<String> = plans.iter().map(|p| p.lead.clone()).collect();
+        // A `team:<lead>` record goes with its team's group, never because a
+        // read plans no team for it (an empty or not yet connected fleet, a
+        // team a cell short for a while): it is what keeps a sub-team a
+        // person took out from nesting again.
+        let leads: std::collections::BTreeSet<String> = self
+            .groups
+            .ids()
+            .into_iter()
+            .filter_map(|g| self.groups.group(&g).and_then(|x| x.team.clone()))
+            .collect();
         self.model.store_mut().mark_teamed::<&str>(&[], Some(&leads));
         for p in &plans {
             if let Some(what) = self.form_team(p) {

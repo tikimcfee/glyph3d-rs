@@ -5676,6 +5676,18 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     let reply = h.wall.run("wall.agents.teams");
     assert!(reply.text.contains("agent teams on · 2 team(s)"), "{}", reply.text);
 
+    // A person takes the sub-team out: a read that plans no team (an empty
+    // fleet, the bus not yet connected) does not forget it, so the same fleet
+    // read after it leaves the sub-team out.
+    h.run_ok(&format!("wall.group.unnest {ui_g}"));
+    assert_eq!(h.wall.groups().parent_of(&ui_g), None);
+    h.wall.set_bus_snapshot(Some(team_fleet(&[])), "");
+    h.wall.set_bus_snapshot(None, "");
+    h.pump();
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    assert_eq!(h.wall.groups().parent_of(&ui_g), None, "a sub-team taken out stays out");
+
     // A newly spawned agent joins its lead's team.
     appear_agent(&mut h, "db");
     assert_eq!(h.wall.groups().group(&lead_g).unwrap().members, ["gx-lead", "gx-db"]);

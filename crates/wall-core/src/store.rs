@@ -812,7 +812,8 @@ impl WallStore {
     }
 
     /// Mark `ids` as placed by agent teams; `keep_leads`, when given, drops
-    /// every `team:<lead>` entry for a lead it does not hold.
+    /// every `team:<lead>` entry for a lead it does not hold (the wall passes
+    /// the leads whose team groups exist).
     pub fn mark_teamed<S: AsRef<str>>(&mut self, ids: &[S], keep_leads: Option<&BTreeSet<String>>) {
         let before = self.teamed.len();
         let mut changed = false;
@@ -1720,7 +1721,7 @@ mod tests {
         s.mark_teamed(&["t1", "t2", "team:ui@host-a", "team:gone@host-a"], None);
         let leads: BTreeSet<String> = ["ui@host-a".to_string()].into();
         s.mark_teamed::<&str>(&[], Some(&leads));
-        assert!(!s.teamed("team:gone@host-a"), "a lead no longer planned is dropped");
+        assert!(!s.teamed("team:gone@host-a"), "a lead not kept is dropped");
         let mut reloaded = WallStore::open(&dir.0, "rs-wall");
         assert!(reloaded.teamed("t1") && reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a"));
         reloaded.prune(["t2"]);
