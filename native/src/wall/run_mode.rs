@@ -273,7 +273,28 @@ fn take_over_within(
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => return Err(e.to_string()),
+            // Anything else (the namespace lock not opening, say) may pass, and once
+            // app.quit is written giving up leaves the namespace with no wall: keep
+            // trying until the same deadlines.
+            Err(e) => {
+                match &asked {
+                    None if started.elapsed() >= ask_wait => {
+                        return Err(format!("could not take the namespace over: {e}"));
+                    }
+                    Some((_, at, _)) if at.elapsed() >= quit_wait => {
+                        return Err(format!(
+                            "the wall being replaced was asked to quit, and this one could not bind within {} s: {e}",
+                            quit_wait.as_secs()
+                        ));
+                    }
+                    _ if last_note.elapsed() >= Duration::from_secs(10) => {
+                        last_note = Instant::now();
+                        log::warn!("could not bind the control socket yet (trying again): {e}");
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -366,6 +387,45 @@ mod tests {
             .err()
             .expect("took the namespace from the wall that bound first");
         assert!(err.contains("took") && err.contains("over first"), "{err}");
+    }
+
+    /// A bind that fails for another reason after app.quit (here the namespace
+    /// lock briefly unusable) is tried again, never given up on at once: the
+    /// wall asked is leaving, and giving up would leave the namespace no wall.
+    #[test]
+    fn a_takeover_keeps_trying_through_a_bind_error_after_asking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/g3d-tke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("wall-tke.sock");
+        let lock = dir.join("wall-tke.sock.lock");
+        let target = wall_control::Target::socket(&path);
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        let leaving = std::thread::spawn(move || {
+            let asked = old
+                .recv_timeout(Duration::from_secs(5))
+                .map(|r| r.line().to_string());
+            // Leave with the lock file unusable for a while: a directory.
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            drop(old);
+            std::thread::sleep(Duration::from_millis(600));
+            std::fs::remove_dir(&lock).unwrap();
+            asked
+        });
+        let took = take_over_within(
+            &target,
+            wake,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        );
+        let asked = leaving.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(asked.as_deref(), Ok("app.quit"));
+        assert!(took.is_ok(), "{:?}", took.err());
     }
 
     #[test]
