@@ -139,7 +139,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   - `crates/wall-core` — pure `f64` model and rules ported from JS `wall/`
     (`Wall`, `WallModel`, `Groups` (a tile group holds other groups, one
     cell each, `wall.group.nest`/`.unnest`, up to `groupNestDepth` levels,
-    2026-12-03), `split`, `WallFullscreen`, `WallNames`,
+    2026-12-03), `teams` (agent teams: each agent and the agents it
+    spawned gathered into a group from the graph's spawn edges, sub-teams
+    nested, off by default: `wall.agents.teams`, the `agentTeams` knob,
+    2026-12-04), `split`, `WallFullscreen`, `WallNames`,
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart

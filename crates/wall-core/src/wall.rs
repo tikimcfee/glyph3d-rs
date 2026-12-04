@@ -710,6 +710,12 @@ struct WallCore {
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
     active_group_drag: Option<GroupDrag>,
+    /// How far the last finished header drag moved its group: a refused
+    /// nest moves it back ([`Groups::drop_group`]).
+    ended_group_drag: Option<Point>,
+    /// Agent teams have something new to read (the fleet, a terminal, the
+    /// knob): [`WallCore::form_teams`] runs at the end of the change.
+    teams_due: bool,
     pending_spawns: VecDeque<PendingSpawn>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
@@ -1510,6 +1516,8 @@ impl WallCore {
             last_map_labels: Vec::new(),
             lasso_screen: None,
             active_group_drag: None,
+            ended_group_drag: None,
+            teams_due: false,
             pending_spawns: VecDeque::new(),
             close_hold: None,
             palette_open: false,
@@ -2999,6 +3007,9 @@ impl WallCore {
     }
 
     fn apply_config_side_effects(&mut self, key: &str) {
+        if key == "agentTeams" {
+            self.teams_due = true;
+        }
         if matches!(key, "focusPublish" | "focusForBot") {
             self.focus_epoch += 1;
         }
@@ -3115,6 +3126,13 @@ impl WallCore {
                 continue;
             };
             let name = self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone());
+            // A team whose lead the fleet no longer lists keeps its group.
+            let name = match group.team.as_deref() {
+                Some(lead) if self.bus.is_some() && self.find_bus_agent_fast(lead).is_none() => {
+                    format!("{name} · ended")
+                }
+                _ => name,
+            };
             let focused = focused_id
                 .as_deref()
                 .is_some_and(|f| group.members.iter().any(|m| m == f));
@@ -3528,6 +3546,112 @@ impl WallCore {
         self.graph.view(&fleet, &terminals)
     }
 
+    /// Form agent teams (`agentTeams` on) when what they read changed: each
+    /// team's change one step, its lead's ([`crate::teams`]).
+    fn form_teams(&mut self) {
+        if !std::mem::take(&mut self.teams_due) || !self.model.config().agent_teams {
+            return;
+        }
+        let view = self.graph_view();
+        let depth = GroupConfig::from(self.model.config()).nest_depth;
+        let plans = crate::teams::plan(&view, depth);
+        // A `team:<lead>` record goes with its team's group, never because a
+        // read plans no team for it (an empty or not yet connected fleet, a
+        // team a cell short for a while): it is what keeps a sub-team a
+        // person took out from nesting again.
+        let leads: std::collections::BTreeSet<String> = self
+            .groups
+            .ids()
+            .into_iter()
+            .filter_map(|g| self.groups.group(&g).and_then(|x| x.team.clone()))
+            .collect();
+        self.model.store_mut().mark_teamed::<&str>(&[], Some(&leads));
+        for p in &plans {
+            if let Some(what) = self.form_team(p) {
+                self.apply_z_order();
+                self.model.notify_changed();
+                self.record_layout(&what, Source::Agent(&p.lead));
+            }
+        }
+    }
+
+    /// Form or grow one team: its terminals in no group and its sub-teams'
+    /// groups at the top level, each only if no team placed it before. A new
+    /// team needs two cells to place, one a terminal. What it did, if anything.
+    fn form_team(&mut self, plan: &crate::teams::TeamPlan) -> Option<String> {
+        use crate::teams::TeamCell;
+        let lead = plan.lead.clone();
+        let lead_terminal = match plan.cells.first() {
+            Some(TeamCell::Terminal(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let (mut place, mut nest, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        for cell in &plan.cells {
+            match cell {
+                TeamCell::Terminal(t) if self.model.store().teamed(t) => {}
+                TeamCell::Terminal(t) if self.groups.group_of(t).is_none() => place.push(t.clone()),
+                TeamCell::Terminal(t) => seen.push(t.clone()),
+                TeamCell::Team(sub) => {
+                    let key = format!("team:{sub}");
+                    let Some(sub_gid) = self.groups.team_of(sub) else {
+                        continue;
+                    };
+                    if self.model.store().teamed(&key) {
+                        continue;
+                    }
+                    if self.groups.parent_of(&sub_gid).is_none() {
+                        nest.push((key, sub_gid));
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+        }
+        let existing = self.groups.team_of(&lead);
+        if existing.is_none() && (place.is_empty() || place.len() + nest.len() < 2) {
+            return None;
+        }
+        let mut marks = seen;
+        let acted = !place.is_empty() || !nest.is_empty();
+        let gid = match existing {
+            Some(gid) => gid,
+            None => {
+                let name = lead.split('@').next().unwrap_or(&lead).to_owned();
+                let options = CreateGroupOptions {
+                    name: Some(name),
+                    layout: Some(GroupLayout::Tile),
+                    ..CreateGroupOptions::default()
+                };
+                let first = place.clone();
+                let made = self.with_groups(|g, host| {
+                    let gid = g.create(host, &first, options)?;
+                    g.set_team(&gid, Some(&lead))?;
+                    Ok::<_, crate::groups::GroupError>(gid)
+                });
+                let gid = made.ok()?;
+                marks.append(&mut place);
+                gid
+            }
+        };
+        let (more, subs) = (place.clone(), nest.clone());
+        self.with_groups(|g, host| {
+            if !more.is_empty() {
+                let _ = g.add(host, &gid, &more);
+            }
+            if let Some(t) = lead_terminal.as_ref().filter(|t| more.contains(t)) {
+                let _ = g.put_first(host, &gid, t);
+            }
+            for (_, sub_gid) in &subs {
+                let _ = g.nest(host, sub_gid, &gid);
+            }
+            let _ = g.relayout_stale(host);
+        });
+        marks.extend(place);
+        marks.extend(nest.into_iter().map(|(key, _)| key));
+        self.model.store_mut().mark_teamed(&marks, None);
+        acted.then(|| format!("agent teams: {lead}'s team ({gid})"))
+    }
+
     /// The edges to draw this frame, and whether a message is still pulsing.
     fn graph_edge_frames(
         &mut self,
@@ -3747,6 +3871,7 @@ impl WallApi for WallCore {
                         .cloned()
                         .collect(),
                     parent: g.parent.clone(),
+                    team: g.team.clone(),
                 })
             })
             .collect();
@@ -3974,6 +4099,7 @@ impl WallApi for WallCore {
             bars: g.split.as_ref().map(|s| s.bars),
             members: g.members.clone(),
             parent: g.parent.clone(),
+            team: g.team.clone(),
         })
     }
 
@@ -4007,8 +4133,15 @@ impl WallApi for WallCore {
     }
 
     fn group_ungroup(&mut self, gid: &str) -> Result<(), String> {
+        let members = {
+            let view = self.read_groups_view();
+            self.groups.shown_members(&view, gid).unwrap_or_default()
+        };
         self.with_groups(|g, host| g.ungroup(host, gid))
             .map_err(|e| e.to_string())?;
+        if !members.is_empty() {
+            self.model.select(&members);
+        }
         self.apply_z_order();
         self.model.notify_changed();
         Ok(())
@@ -5334,8 +5467,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let Some(mut drag) = core.active_group_drag.take() else {
             return;
         };
-        // A nested group's header drags the outermost group holding it.
-        if drag.gid == core.groups.root_of(group_id) {
+        if drag.gid == group_id {
             core.with_groups(|g, host| g.drag_to(host, &mut drag, dx, dy));
         }
         core.active_group_drag = Some(drag);
@@ -5344,9 +5476,21 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn group_drag_end(&mut self, group_id: &str) {
         let core = &mut self.router.context;
         if let Some(drag) = core.active_group_drag.take() {
-            if drag.gid == core.groups.root_of(group_id) {
+            if drag.gid == group_id {
+                core.ended_group_drag = drag.delta;
                 core.with_groups(|g, host| g.drag_end(host, &drag));
             }
+        }
+    }
+
+    fn group_drag_cancel(&mut self, group_id: &str) {
+        self.group_drag_end(group_id);
+        let gid = group_id.to_owned();
+        let core = &mut self.router.context;
+        core.ended_group_drag = None;
+        if core.groups.parent_of(&gid).is_some() {
+            let _ = core.with_groups(|g, host| g.relayout(host, &gid));
+            core.apply_z_order();
         }
     }
 
@@ -5413,7 +5557,20 @@ impl PointerHost for PointerBridge<'_, '_> {
             .with_groups(|g, host| g.resize_split(host, &gid, rect));
     }
 
-    fn group_frame_at(&self, world: Point, except: Option<&str>) -> Option<String> {
+    fn group_frame_rect(&self, group_id: &str) -> Option<Rect> {
+        let core = &self.router.context;
+        if core.fullscreen.active() {
+            return None;
+        }
+        let zoom = core.model.camera().zoom().max(1e-9);
+        let view = core.read_groups_view();
+        core.groups
+            .frame_rect(&view, group_id, zoom, None)
+            .ok()
+            .flatten()
+    }
+
+    fn group_frame_at(&self, world: Point, except: Option<&str>, skip_except: bool) -> Option<String> {
         let core = &self.router.context;
         if core.fullscreen.active() {
             return None;
@@ -5423,9 +5580,32 @@ impl PointerHost for PointerBridge<'_, '_> {
         core.groups
             .ids()
             .into_iter()
+            .filter(|gid| !skip_except || Some(gid.as_str()) != except)
             .filter(|gid| core.groups.frame_rect(&view, gid, zoom, None).ok().flatten().is_some_and(|r| r.contains(world)))
             .max_by(|a, b| core.groups.depth_of(a).total_cmp(&core.groups.depth_of(b)))
             .filter(|gid| Some(gid.as_str()) != except)
+    }
+
+    fn group_drop_target(&self, group_id: &str, world: Point) -> Option<String> {
+        let core = &self.router.context;
+        if core.fullscreen.active() {
+            return None;
+        }
+        let zoom = core.model.camera().zoom().max(1e-9);
+        let view = core.read_groups_view();
+        core.groups.group_drop_target(&view, group_id, world, zoom)
+    }
+
+    fn drop_group(&mut self, group_id: &str, into: Option<&str>, nest: bool) {
+        let (gid, into) = (group_id.to_owned(), into.map(str::to_owned));
+        let core = &mut self.router.context;
+        let moved_by = core.ended_group_drag.take();
+        if let Err(err) =
+            core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref(), nest, moved_by))
+        {
+            core.notify(&format!("couldn't nest {gid}: {}", err.message()));
+        }
+        core.apply_z_order();
     }
 
     fn move_into_group(&mut self, id: &str, group_id: &str) -> bool {
@@ -5438,6 +5618,18 @@ impl PointerHost for PointerBridge<'_, '_> {
                 false
             }
         }
+    }
+
+    fn leave_group(&mut self, id: &str) {
+        let owned = id.to_owned();
+        let core = &mut self.router.context;
+        if let Err(err) = core.with_groups(|g, host| g.remove(host, &[owned.as_str()])) {
+            core.notify(&format!("couldn't remove {owned}: {}", err.message()));
+            return;
+        }
+        core.model.remember_position(&owned);
+        core.apply_z_order();
+        core.model.notify_changed();
     }
 }
 
@@ -5540,6 +5732,7 @@ impl WallCore {
             && last.terminals.keys().all(|k| layout.terminals.contains_key(k));
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
+            Source::Agent(who) => Actor::Agent(who.to_owned()),
             _ if !same_terminals && !survivor_layout_changed(last, &layout) => {
                 Actor::System("terminals".into())
             }
@@ -5900,6 +6093,8 @@ enum Source<'a> {
     Input,
     /// No one's: kept, never undone on its own.
     System(&'a str),
+    /// An agent's, made for it by the wall (agent teams placing its own).
+    Agent(&'a str),
 }
 
 /// How far termd's answer may be from the wall's ask and still answer it
@@ -6629,6 +6824,8 @@ impl Wall {
         self.router.context.durable_sizes.entry(id).or_insert(size);
         self.sync_pointer_flags();
         self.router.context.record_layout("a terminal appeared", Source::System("terminals"));
+        self.router.context.teams_due = true;
+        self.router.context.form_teams();
         landed
     }
 
@@ -6794,6 +6991,8 @@ impl Wall {
         self.router.context.bus_gen += 1;
         self.router.context.bus_reason = reason.into();
         self.router.context.model.notify_changed();
+        self.router.context.teams_due = true;
+        self.router.context.form_teams();
     }
 
     /// Monotonic counter bumped whenever the bus snapshot or stale state changes.
@@ -6928,6 +7127,7 @@ impl Wall {
         {
             self.router.context.record_layout(&what, Source::Verb);
         }
+        self.router.context.form_teams();
         reply
     }
 
@@ -6945,6 +7145,7 @@ impl Wall {
         {
             self.router.context.record_layout(what, Source::Verb);
         }
+        self.router.context.form_teams();
         replies
     }
 

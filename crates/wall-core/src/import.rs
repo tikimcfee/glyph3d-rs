@@ -701,6 +701,7 @@ fn import_groups(
             gid,
             WallGroup {
                 parent: None,
+                team: None,
                 name,
                 layout,
                 columns: if columns == 0 {

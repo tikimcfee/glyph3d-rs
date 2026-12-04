@@ -743,18 +743,46 @@ pub trait PointerHost {
     /// Commit an active group drag (`WallGroups.dragEnd`).
     fn group_drag_end(&mut self, _group_id: &str) {}
 
+    /// Commit a group drag cut short (the window lost focus mid-drag): a
+    /// nested group goes back to its cell; an outermost one stays where it
+    /// was moved.
+    fn group_drag_cancel(&mut self, group_id: &str) {
+        self.group_drag_end(group_id);
+    }
+
     /// Drop tiled member `id` into its nearest tile and re-tile (`WallGroups.dropMember`).
     fn drop_tiled_member(&mut self, _id: &str) {}
-    /// The frontmost group whose frame holds `world`, unless that is `except`
-    /// (a drag still over its own group's frame drops into no other).
-    fn group_frame_at(&self, _world: Point, _except: Option<&str>) -> Option<String> {
+    /// Backdrop frame rectangle of `group_id` on the canvas (`None` when hidden
+    /// or in fullscreen).
+    fn group_frame_rect(&self, _group_id: &str) -> Option<Rect> {
         None
     }
+    /// The frontmost group whose frame holds `world`, unless that is `except`
+    /// (a drag still over its own group's frame drops into no other). When
+    /// `skip_except` is true (pointer already outside `except`'s starting
+    /// frame), `except` is ignored before picking the frontmost target.
+    fn group_frame_at(&self, _world: Point, _except: Option<&str>, _skip_except: bool) -> Option<String> {
+        None
+    }
+    /// The group group `group_id`, dragged by its header, would nest in if
+    /// dropped at `world` (none of its own).
+    fn group_drop_target(&self, _group_id: &str, _world: Point) -> Option<String> {
+        None
+    }
+    /// Finish a header drag of group `group_id` let go over `into` (the
+    /// frame under the pointer, none of its own): with `nest` (the combo,
+    /// [`crate::chord::nests_group`], held at release) nest it there;
+    /// without, a top-level group stays where it was moved and a nested one
+    /// goes back to its cell over its own parent, or out of it elsewhere.
+    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>, _nest: bool) {}
     /// Move terminal `id` into group `group_id`, out of any group it was in;
     /// whether it moved.
     fn move_into_group(&mut self, _id: &str, _group_id: &str) -> bool {
         false
     }
+    /// Take terminal `id` out of its group where it was dropped and re-layout
+    /// the group it left (and any emptied nested container).
+    fn leave_group(&mut self, _id: &str) {}
 
     /// Re-apply `id`'s group layout after a cancelled pane drag or tiled resize (`WallGroups.relayoutOf`).
     fn relayout_member_group(&mut self, _id: &str) {}
@@ -1151,9 +1179,15 @@ struct ActiveDrag {
     start_pos: Option<Point>,
     moved: bool,
     drop: Option<DropPreview>,
-    /// Another group a dragged terminal's title bar is over: releasing there
-    /// moves the terminal into it.
+    /// Another group a dragged terminal or group header is over: releasing
+    /// there with the grouping key held moves the terminal or nests the group
+    /// into it.
     into_group: Option<String>,
+    /// Backdrop frame of the dragged terminal's own group at drag start (`None`
+    /// when ungrouped or in fullscreen); releasing outside this and every other
+    /// group frame with the grouping key held takes the terminal out of its
+    /// group.
+    own_frame: Option<Rect>,
     payload: DragPayload,
 }
 
@@ -1863,6 +1897,15 @@ impl WallPointer {
                         }
                         let delta = self.snap_group_delta(host, &group, dx, dy, event.mods);
                         host.group_drag_to(&group, delta.x, delta.y);
+                        // Over another group's frame, with the nest combo
+                        // held, its header is lit: a drop with the combo
+                        // still held nests the dragged group there.
+                        let into = host.group_drop_target(&group, world);
+                        let lit = into.as_deref().filter(|_| crate::chord::nests_group(event.mods));
+                        host.set_hovered_group(lit);
+                        if let Some(drag) = self.drag.as_mut() {
+                            drag.into_group = into;
+                        }
                     }
                     return;
                 }
@@ -1910,11 +1953,20 @@ impl WallPointer {
                 if let Some(start_pos) = self.drag.as_ref().and_then(|d| d.start_pos) {
                     host.set_terminal_position(&term_id, Point::new(start_pos.x + dx, start_pos.y + dy));
                 }
-                let drop = host.pane_drop(&term_id, world);
+                let grouping = crate::chord::nests_group(event.mods);
+                let outside_own = self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
+                let drop = if grouping && outside_own {
+                    None
+                } else {
+                    host.pane_drop(&term_id, world)
+                };
                 if let Some(drag) = self.drag.as_mut() {
                     drag.drop = drop;
                 }
-                self.track_group_drop(host, &term_id, world);
+                self.track_group_drop(host, &term_id, world, event.mods);
             }
             GestureKind::Press => {
                 let moved = self.drag.as_ref().is_some_and(|d| d.moved);
@@ -1939,13 +1991,22 @@ impl WallPointer {
                         Point::new(start_pos.x + dx + snap_shift.x, start_pos.y + dy + snap_shift.y),
                     );
                 }
+                let grouping = crate::chord::nests_group(event.mods);
+                let outside_own = self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
                 if host.is_tiled_member(&term_id) {
-                    let drop = host.tile_drop(&term_id);
+                    let drop = if grouping && outside_own {
+                        None
+                    } else {
+                        host.tile_drop(&term_id)
+                    };
                     if let Some(drag) = self.drag.as_mut() {
                         drag.drop = drop;
                     }
                 }
-                self.track_group_drop(host, &term_id, world);
+                self.track_group_drop(host, &term_id, world, event.mods);
             }
             GestureKind::Resize => {
                 let step = self.snap_step_for_terminal(host, Some(&term_id), event.mods);
@@ -2060,6 +2121,12 @@ impl WallPointer {
                 }
                 if drag.moved {
                     host.group_drag_end(&group);
+                    if drag.into_group.is_some() {
+                        host.set_hovered_group(None);
+                    }
+                    // The combo is read here, at release, whatever started the drag.
+                    let nest = crate::chord::nests_group(event.mods);
+                    host.drop_group(&group, drag.into_group.as_deref(), nest);
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
                 } else {
@@ -2080,7 +2147,10 @@ impl WallPointer {
                 }
             }
             DragPayload::Pane { ref id, .. } | DragPayload::Press { ref id, .. }
-                if drag.moved && drag.into_group.is_some() && host.has_terminal(id) =>
+                if drag.moved
+                    && crate::chord::nests_group(event.mods)
+                    && drag.into_group.is_some()
+                    && host.has_terminal(id) =>
             {
                 host.set_hovered_group(None);
                 let moved = drag.into_group.as_deref().is_some_and(|gid| host.move_into_group(id, gid));
@@ -2095,7 +2165,24 @@ impl WallPointer {
                     self.settle_terminal(host, id, GestureKind::Press);
                 }
             }
+            DragPayload::Pane { ref id, .. } | DragPayload::Press { ref id, .. }
+                if drag.moved
+                    && crate::chord::nests_group(event.mods)
+                    && host.has_terminal(id)
+                    && host.group_of(id).is_some()
+                    && drag
+                        .own_frame
+                        .is_some_and(|r| !r.contains(host.to_world(event.x, event.y))) =>
+            {
+                if drag.into_group.is_some() {
+                    host.set_hovered_group(None);
+                }
+                host.leave_group(id);
+            }
             DragPayload::Pane { id, .. } => {
+                if drag.into_group.is_some() {
+                    host.set_hovered_group(None);
+                }
                 if !host.has_terminal(&id) {
                     return;
                 }
@@ -2113,6 +2200,9 @@ impl WallPointer {
             DragPayload::Press {
                 id, click_frames, ..
             } => {
+                if drag.into_group.is_some() {
+                    host.set_hovered_group(None);
+                }
                 if !host.has_terminal(&id) {
                     return;
                 }
@@ -2168,7 +2258,7 @@ impl WallPointer {
                 host.relayout_member_group(&id);
             }
             DragPayload::Group { group, .. } if drag.moved => {
-                host.group_drag_end(&group);
+                host.group_drag_cancel(&group);
             }
             _ => {}
         }
@@ -2211,10 +2301,14 @@ impl WallPointer {
                 self.update_hover(host, last.x, last.y, event.mods);
             }
         }
-        if event.key == "Control" {
+        let grouping_drag = matches!(
+            self.drag.as_ref().map(|d| d.payload.kind()),
+            Some(GestureKind::Group | GestureKind::Press | GestureKind::Pane)
+        );
+        if event.key == "Control" || (matches!(event.key.as_str(), "Alt" | "Meta") && grouping_drag) {
             let re_snap = matches!(
                 self.drag.as_ref().map(|d| d.payload.kind()),
-                Some(GestureKind::Press | GestureKind::Resize | GestureKind::Group)
+                Some(GestureKind::Press | GestureKind::Pane | GestureKind::Resize | GestureKind::Group)
             );
             if re_snap {
                 if let (Some(last), Some(pointer_id)) =
@@ -2226,8 +2320,13 @@ impl WallPointer {
                         y: last.y,
                         button: None,
                         buttons: Buttons::LEFT,
+                        // Group, Press and Pane drags keep ⌥ and ⌘ too: they
+                        // decide whether the grouping key is held, which lights
+                        // the target header and clears in-group drop previews.
                         mods: Mods {
                             ctrl: event.mods.ctrl,
+                            alt: grouping_drag && event.mods.alt,
+                            meta: grouping_drag && event.mods.meta,
                             ..Mods::default()
                         },
                         time_ms: 0.0,
@@ -2344,6 +2443,13 @@ impl WallPointer {
     ) {
         let start_world = host.to_world(event.x, event.y);
         let start_pos = terminal_id.and_then(|id| host.terminal_position(id));
+        let own_frame = if host.fullscreen().is_none() {
+            terminal_id
+                .and_then(|id| host.group_of(id))
+                .and_then(|gid| host.group_frame_rect(&gid))
+        } else {
+            None
+        };
         self.drag = Some(ActiveDrag {
             pointer_id: event.pointer_id,
             captured: false,
@@ -2355,6 +2461,7 @@ impl WallPointer {
             moved: false,
             drop: None,
             into_group: None,
+            own_frame,
             payload,
         });
     }
@@ -2469,15 +2576,20 @@ impl WallPointer {
         }
     }
 
-    /// While a terminal is dragged by its title bar: whether the pointer is
-    /// over another group's frame, lit as its hovered header, in which case
-    /// the in-group drop preview gives way to it.
-    fn track_group_drop(&mut self, host: &mut impl PointerHost, id: &str, world: Point) {
+    /// While a terminal is dragged: track whether the pointer is over another
+    /// group's frame; with the grouping key held, light its header and clear
+    /// the in-group drop preview so a release there moves the terminal into it.
+    fn track_group_drop(&mut self, host: &mut impl PointerHost, id: &str, world: Point, mods: Mods) {
         let own = host.group_of(id);
-        let into = host.group_frame_at(world, own.as_deref());
-        host.set_hovered_group(into.as_deref());
+        let outside_own = self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
+        let into = host.group_frame_at(world, own.as_deref(), outside_own);
+        let lit = into.as_deref().filter(|_| crate::chord::nests_group(mods));
+        host.set_hovered_group(lit);
         if let Some(drag) = self.drag.as_mut() {
-            if into.is_some() {
+            if lit.is_some() {
                 drag.drop = None;
             }
             drag.into_group = into;

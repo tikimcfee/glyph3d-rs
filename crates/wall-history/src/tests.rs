@@ -110,6 +110,7 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
         members: members.iter().map(|m| m.to_string()).collect(),
         split: None,
         parent: None,
+        team: None,
     };
     let with = |g1: &[&str], g2: &[&str], x: f64| {
         let mut l = layout(&[

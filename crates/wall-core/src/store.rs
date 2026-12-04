@@ -252,6 +252,10 @@ pub struct WallGroup {
     /// unnested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The agent (`name@host`) whose team this group is, when agent teams
+    /// formed it (`wall.agents.teams`, 2026-12-04).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 /// Edge docking or floating mode shared by the wall's panels (unified with [`crate::dock::DockSide`]).
@@ -519,7 +523,8 @@ pub struct AgentViewState {
 }
 
 /// On-disk JSON document: the 13 section keys and shapes of `WallStore.js`, and
-/// `palette`, the command palette's size (native only, 2026-11-27).
+/// `palette`, the command palette's size (native only, 2026-11-27), and
+/// `teamed`, what agent teams have placed (native only, 2026-12-04).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoreDocumentRef<'a> {
@@ -538,6 +543,8 @@ struct StoreDocumentRef<'a> {
     agent_views: &'a BTreeMap<String, AgentViewState>,
     #[serde(skip_serializing_if = "PanelSize::is_default")]
     palette: &'a PanelSize,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    teamed: &'a BTreeSet<String>,
 }
 
 /// Durable wall state scoped by name and persisted atomically through [`Storage`].
@@ -560,6 +567,11 @@ pub struct WallStore {
     fullscreen_text: BTreeMap<String, f64>,
     agent_views: BTreeMap<String, AgentViewState>,
     palette: PanelSize,
+    /// What agent teams have placed once (`wall.agents.teams`, 2026-12-04):
+    /// terminal ids, and `team:<lead>` for a lead's team group nested in its
+    /// parent's. A team never places them again, so a person's move out of a
+    /// team sticks.
+    teamed: BTreeSet<String>,
 }
 
 impl WallStore {
@@ -645,6 +657,11 @@ impl WallStore {
             .map(|size| size.within(&PALETTE_LIMITS))
             .unwrap_or_default();
 
+        let teamed: BTreeSet<String> = field("teamed")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .map(|v| v.into_iter().filter(|id| !id.is_empty()).collect())
+            .unwrap_or_default();
+
         WallStore {
             scope,
             keys,
@@ -664,6 +681,7 @@ impl WallStore {
             fullscreen_text,
             agent_views,
             palette,
+            teamed,
         }
     }
 
@@ -710,6 +728,7 @@ impl WallStore {
             fullscreen_text: &self.fullscreen_text,
             agent_views: &self.agent_views,
             palette: &self.palette,
+            teamed: &self.teamed,
         };
         let mut bytes =
             serde_json::to_vec_pretty(&doc).expect("WallStore document always serializes");
@@ -734,6 +753,7 @@ impl WallStore {
         self.fullscreen_text.clear();
         self.agent_views.clear();
         self.palette = PanelSize::default();
+        self.teamed.clear();
     }
 
     // ── terminals ────────────────────────────────────────────────────────────
@@ -784,6 +804,29 @@ impl WallStore {
             }
         }
         self.persist();
+    }
+
+    /// Whether agent teams have placed `id` (a terminal, or `team:<lead>`) once.
+    pub fn teamed(&self, id: &str) -> bool {
+        self.teamed.contains(id)
+    }
+
+    /// Mark `ids` as placed by agent teams; `keep_leads`, when given, drops
+    /// every `team:<lead>` entry for a lead it does not hold (the wall passes
+    /// the leads whose team groups exist).
+    pub fn mark_teamed<S: AsRef<str>>(&mut self, ids: &[S], keep_leads: Option<&BTreeSet<String>>) {
+        let before = self.teamed.len();
+        let mut changed = false;
+        if let Some(leads) = keep_leads {
+            self.teamed.retain(|id| id.strip_prefix("team:").is_none_or(|l| leads.contains(l)));
+            changed = self.teamed.len() != before;
+        }
+        for id in ids {
+            changed |= self.teamed.insert(id.as_ref().to_string());
+        }
+        if changed {
+            self.persist();
+        }
     }
 
     /// Every terminal id currently attached to `target`.
@@ -844,6 +887,9 @@ impl WallStore {
         if self.hidden.remove(id) {
             changed = true;
         }
+        if self.teamed.remove(id) {
+            changed = true;
+        }
         if let Some(gid) = self.group_of(id).map(str::to_string) {
             self.drop_members_in_memory(&gid, &[id]);
             changed = true;
@@ -901,6 +947,7 @@ impl WallStore {
         known.extend(self.hidden.iter().cloned());
         known.extend(self.fullscreen_text.keys().cloned());
         known.extend(self.agent_views.keys().cloned());
+        known.extend(self.teamed.iter().filter(|id| !id.starts_with("team:")).cloned());
         if let Some(ref fs) = self.fullscreen {
             if let Some(ref id) = fs.id {
                 if !id.is_empty() {
@@ -1396,6 +1443,7 @@ mod tests {
     fn make_group(members: &[&str]) -> WallGroup {
         WallGroup {
             parent: None,
+            team: None,
             name: String::new(),
             layout: GroupLayout::Tile,
             columns: 2,
@@ -1667,6 +1715,21 @@ mod tests {
     }
 
     #[test]
+    fn what_agent_teams_placed_round_trips_and_goes_with_its_terminal() {
+        let dir = ScratchDir::new("teamed");
+        let mut s = WallStore::open(&dir.0, "rs-wall");
+        s.mark_teamed(&["t1", "t2", "team:ui@host-a", "team:gone@host-a"], None);
+        let leads: BTreeSet<String> = ["ui@host-a".to_string()].into();
+        s.mark_teamed::<&str>(&[], Some(&leads));
+        assert!(!s.teamed("team:gone@host-a"), "a lead not kept is dropped");
+        let mut reloaded = WallStore::open(&dir.0, "rs-wall");
+        assert!(reloaded.teamed("t1") && reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a"));
+        reloaded.prune(["t2"]);
+        assert!(!reloaded.teamed("t1"), "an ended terminal is forgotten");
+        assert!(reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a"));
+    }
+
+    #[test]
     fn split_tree_fullscreen_attached_config_and_agent_views_round_trip_and_prune() {
         let dir = ScratchDir::new("extras");
         let mut s = WallStore::open(&dir.0, "rs-wall");
@@ -1681,6 +1744,7 @@ mod tests {
             "g-1",
             WallGroup {
                 parent: None,
+                team: None,
                 name: "pair".to_string(),
                 layout: GroupLayout::Split,
                 columns: 2,

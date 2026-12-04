@@ -588,3 +588,82 @@ fn closing_a_grouped_terminal_logs_sys_terminals_once() {
         "wall.close t2 must be logged once, not duplicated for group dissolution: {entries:?}"
     );
 }
+
+#[test]
+fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
+    use wall_core::geom::Point;
+    use wall_core::input::{Button, Mods};
+    use wall_core::pointer::{Buttons, PointerEvent};
+    use wall_core::wall::NoScreens;
+
+    let drag_bar = |wall: &mut Wall, id: &str, to_world: Point| {
+        let frame = wall.frame();
+        let bar = frame
+            .title_bars
+            .iter()
+            .find(|b| b.terminal_id == id)
+            .expect("title bar")
+            .rect;
+        let from_world = Point::new((bar.min_x + bar.max_x) * 0.5, (bar.min_y + bar.max_y) * 0.5);
+        let from = wall.model().camera().to_screen(from_world);
+        let to = wall.model().camera().to_screen(to_world);
+        let nest_mods = Mods {
+            ctrl: true,
+            alt: true,
+            ..Mods::default()
+        };
+        let ev = |p: Point, btn, btns, mods| PointerEvent {
+            pointer_id: 1,
+            x: p.x,
+            y: p.y,
+            button: btn,
+            buttons: btns,
+            mods,
+            time_ms: 0.0,
+        };
+        wall.pointer_down(&ev(from, Some(Button::Left), Buttons::LEFT, Mods::default()), &NoScreens);
+        for k in 1..=3 {
+            let f = f64::from(k) / 3.0;
+            let p = Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f);
+            wall.pointer_move(&ev(p, None, Buttons::LEFT, nest_mods), &NoScreens);
+        }
+        wall.pointer_up(&ev(to, Some(Button::Left), Buttons::NONE, nest_mods), &NoScreens);
+    };
+
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    ok(&mut wall, "wall.snap off");
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "wall.group t3");
+    let g1 = wall.groups().group_of("t1").unwrap();
+    let g2 = wall.groups().group_of("t3").unwrap();
+    ok(&mut wall, &format!("wall.group.nest {g2} {g1}"));
+    ok(&mut wall, &format!("wall.group.frame {g1}"));
+    for step in 0..64 {
+        if !wall.tick(0.25, f64::from(step + 1) * 250.0) {
+            break;
+        }
+    }
+
+    let t3_before = at(&wall, "t3");
+    let outer_frame = wall
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
+    let outside = Point::new(
+        outer_frame.max_x + 140.0,
+        (outer_frame.min_y + outer_frame.max_y) * 0.5,
+    );
+
+    drag_bar(&mut wall, "t3", outside);
+    assert_eq!(wall.groups().group_of("t3"), None, "t3 left its nested group");
+    assert!(wall.groups().group(&g2).is_none(), "nested group g2 pruned");
+
+    // One undo puts t3 back inside nested g2 inside g1 at its pre-drag spot.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.groups().group_of("t3").as_deref(), Some(g2.as_str()), "t3 restored to g2");
+    assert_eq!(wall.groups().parent_of(&g2), Some(g1.as_str()), "g2 restored inside g1");
+    assert_eq!(at(&wall, "t3"), t3_before, "t3 returned to its pre-drag position");
+}

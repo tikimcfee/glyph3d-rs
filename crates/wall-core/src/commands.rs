@@ -458,6 +458,9 @@ pub struct GroupSummary {
     /// The group it is nested in (`wall.group.nest`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The agent whose team it is (`wall.agents.teams`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 /// Snapshot of terminals, groups, and selection for `wall.list`.
@@ -1260,6 +1263,51 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let id = &ids[0];
             wall.focus(id)?;
             Ok(CommandReply::ok(format!("focused {id}"), Some(json!({ "id": id }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.agents.teams",
+        "[on|off]",
+        "Gather each agent and the agents it spawned into a group, its own terminal first and a sub-team nested as one cell, for agents already running too (the agentTeams knob): on, off, or with nothing, the teams there are",
+        |args, wall| {
+            match args.first().map(String::as_str) {
+                None => {}
+                Some("on") => {
+                    wall.config_set("agentTeams", json!(true))?;
+                }
+                Some("off") => {
+                    wall.config_set("agentTeams", json!(false))?;
+                }
+                Some(w) => return Err(format!("wall.agents.teams takes on or off, not '{w}'")),
+            }
+            let on = wall
+                .config_get("agentTeams")
+                .unwrap_or(Value::Null)
+                .as_bool()
+                .unwrap_or(false);
+            let teams: Vec<Value> = wall
+                .snapshot()
+                .groups
+                .iter()
+                .filter_map(|g| {
+                    g.team.as_ref().map(|lead| json!({ "group": g.id, "lead": lead, "parent": g.parent }))
+                })
+                .collect();
+            let mut text = format!(
+                "agent teams {} · {} team(s)",
+                if on { "on" } else { "off" },
+                teams.len()
+            );
+            for t in &teams {
+                text.push_str(&format!(
+                    "\n{} {}",
+                    t["group"].as_str().unwrap_or(""),
+                    t["lead"].as_str().unwrap_or("")
+                ));
+            }
+            Ok(CommandReply::ok(text, Some(json!({ "on": on, "teams": teams }))))
         },
     );
 
@@ -3599,6 +3647,7 @@ mod tests {
                     bars: None,
                     members: ids.to_vec(),
                     parent: None,
+                    team: None,
                 },
             );
             Ok(gid)
@@ -4047,7 +4096,7 @@ mod tests {
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
         // wall.group.nest and .unnest + call + help.
-        assert_eq!(cmds.len(), 73);
+        assert_eq!(cmds.len(), 74);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

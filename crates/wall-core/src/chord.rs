@@ -10,7 +10,7 @@
 //! [`zooms_wheel`], [`zoom_wheel_label`]), copy and paste chords ([`is_copy_chord`],
 //! [`is_paste_chord`]), focus-history and group-cycling shortcuts
 //! ([`focus_history_dir`], [`group_cycle_dir`]), rectangular block-selection
-//! modifiers ([`block_selects`]), and human-readable labels for the help panel,
+//! modifiers ([`block_selects`]), the nest-on-drop combo ([`nests_group`]), and human-readable labels for the help panel,
 //! menus, and palette ([`chord_label`] and the `*_label` functions).
 
 use crate::input::{KeyEvent, Mods, Platform};
@@ -305,6 +305,31 @@ pub const fn block_selects(platform: Platform, mods: Mods) -> bool {
 pub const fn block_select_label(platform: Platform) -> &'static str {
     match platform {
         Platform::Mac => "⌘⌥",
+        Platform::Other => "Ctrl+Alt",
+    }
+}
+
+/// Whether `mods` are the grouping key (Ivan, 2026-12-04): `⌃⌥` on macOS,
+/// `Ctrl+Alt` elsewhere. Held as a drop lands (read at release only, so a
+/// drag started at a header or by `⌥` drops the same way), it is the only
+/// drop that changes what holds what: nest a group, unnest one, move a
+/// terminal into a group, or take a terminal out of its group. A plain drag
+/// only moves or rearranges.
+///
+/// `⇧` alone is the lasso and `⌥` alone drags a split's whole group, so both
+/// are taken. Pressed mid-drag, `⌃` trips no secondary click (that is read
+/// at press) and only lets the group move free of the grid, which a drop that
+/// nests does not keep; `⌘⌥` (block select) is read at press too, and `Super`
+/// belongs to many Linux window managers' window drag, so the combo leaves
+/// `⌘`/`Super` out.
+pub const fn nests_group(mods: Mods) -> bool {
+    mods.ctrl && mods.alt && !mods.meta
+}
+
+/// Display label for the nest-on-drop combo (`⌃⌥` on macOS, `Ctrl+Alt` elsewhere).
+pub const fn nest_group_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "⌃⌥",
         Platform::Other => "Ctrl+Alt",
     }
 }

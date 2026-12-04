@@ -991,6 +991,16 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "agentTeams",
+        KnobDef {
+            section: "agent",
+            label: "Agent teams",
+            summary: "Group each agent with the agents it spawned.",
+            kind: KnobKind::Bool,
+            description: "Gather each agent that spawned others into a group with them, its own terminal first, a sub-team nested as one cell (as deep as Nesting depth allows). Turned on, it groups the agents already running too. A terminal or team a team placed once is never placed again, so moving one out sticks; a team whose lead ended keeps its group, its header saying so. wall.agents.teams on|off.",
+        },
+    ),
+    (
         "noticeMs",
         KnobDef {
             section: "status",
@@ -1867,6 +1877,9 @@ mod tests {
             .filter(|(_, d)| d.section == "groups")
             .map(|(k, _)| *k)
             .collect();
+        // The groups section, and agent teams, whose description says group.
+        let mut expected_groups = expected_groups;
+        expected_groups.push("agentTeams");
         assert_eq!(keys("GROUPS"), expected_groups);
         assert_eq!(keys("major colour"), vec!["gridMajorColor"]);
         assert_eq!(keys("closehold"), vec!["closeHoldMs"]);
@@ -2008,6 +2021,7 @@ mod tests {
                     "agentViewGap",
                     "focusPublish",
                     "focusForBot",
+                    "agentTeams",
                 ],
             ),
             (
@@ -2028,7 +2042,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 58);
+        assert_eq!(all.len(), 59);
     }
 
     #[test]
@@ -2053,7 +2067,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 55);
+        assert_eq!(v.matched, 56);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2065,7 +2079,7 @@ mod tests {
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 6),
+                ("agent", 7),
                 ("status", 3),
             ]
         );
