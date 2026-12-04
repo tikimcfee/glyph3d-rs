@@ -29,8 +29,15 @@ pub const TAKEOVER_ENV: &str = "GLYPH_WALL_TAKEOVER";
 /// Set by `tools/wall-mode.sh`: the command that prints this wall's output.
 pub const LOG_ENV: &str = "GLYPH_WALL_LOG";
 
-/// How long a new wall waits for the one it replaces to leave.
+/// How long a new wall keeps trying to ask the one it replaces to quit
+/// (it cannot connect, or the write fails) before giving up and leaving.
 pub const TAKEOVER_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a new wall waits for the one it replaces to leave once it has
+/// asked it to quit (2026-12-04). A wall that has `app.quit` queued goes,
+/// however long its loop takes to get there under load; giving up sooner
+/// left the namespace with no wall at all when the old one went late.
+pub const QUIT_WAIT: Duration = Duration::from_secs(600);
 
 /// How this process was started, from its environment and where its binary is.
 pub fn detect() -> RunModeInfo {
@@ -153,31 +160,73 @@ pub fn takeover_requested() -> bool {
 }
 
 /// Take the namespace's control socket over from the wall holding it: ask it
-/// to quit, then bind once it has gone, within [`TAKEOVER_WAIT`].
+/// to quit, then bind once it has gone. Asking is retried for
+/// [`TAKEOVER_WAIT`]; once `app.quit` is written the old wall has it queued,
+/// and this waits up to [`QUIT_WAIT`] for it to go, its reply or not
+/// (2026-12-04: at load ~12 the old wall did not answer within the 5 s read
+/// timeout, `Resource temporarily unavailable`, was taken for refusing, and
+/// then left after the successor had given up).
 pub fn take_over(
     target: &wall_control::Target,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Result<wall_control::Server, String> {
-    match wall_control::Client::connect(target) {
-        Ok(mut client) => {
-            let _ = client.set_timeout(Some(Duration::from_secs(5)));
-            if let Err(e) = client.send("app.quit") {
-                log::warn!("the wall being replaced did not take app.quit: {e}");
+    take_over_within(target, wake, TAKEOVER_WAIT, QUIT_WAIT)
+}
+
+fn take_over_within(
+    target: &wall_control::Target,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ask_wait: Duration,
+    quit_wait: Duration,
+) -> Result<wall_control::Server, String> {
+    let started = Instant::now();
+    // Held open until the old wall has gone: its reply, if it comes, lands here.
+    let mut asked: Option<(wall_control::Client, Instant)> = None;
+    let mut last_try: Option<Instant> = None;
+    let mut last_note = started;
+    loop {
+        if asked.is_none() && last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            last_try = Some(Instant::now());
+            match wall_control::Client::connect(target) {
+                Ok(mut client) => {
+                    let _ = client.set_timeout(Some(Duration::from_secs(5)));
+                    match client.request("app.quit") {
+                        Ok(()) => {
+                            log::warn!("asked the wall being replaced to quit; waiting for it to leave");
+                            asked = Some((client, Instant::now()));
+                        }
+                        Err(e) => log::warn!("could not ask the wall being replaced to quit (trying again): {e}"),
+                    }
+                }
+                Err(e) => log::warn!("could not reach the wall being replaced (trying again): {e}"),
             }
         }
-        Err(e) => log::warn!("could not reach the wall being replaced: {e}"),
-    }
-    let deadline = Instant::now() + TAKEOVER_WAIT;
-    loop {
         match wall_control::Server::bind(target, wake.clone()) {
             Ok(server) => return Ok(server),
             Err(wall_control::Error::AlreadyRunning { path, .. }) => {
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "the wall holding {} did not leave within {} s",
-                        path.display(),
-                        TAKEOVER_WAIT.as_secs()
-                    ));
+                match &asked {
+                    None if started.elapsed() >= ask_wait => {
+                        return Err(format!(
+                            "could not ask the wall holding {} to quit within {} s",
+                            path.display(),
+                            ask_wait.as_secs()
+                        ));
+                    }
+                    Some((_, at)) if at.elapsed() >= quit_wait => {
+                        return Err(format!(
+                            "the wall holding {} was asked to quit and did not leave within {} s",
+                            path.display(),
+                            quit_wait.as_secs()
+                        ));
+                    }
+                    Some((_, at)) if last_note.elapsed() >= Duration::from_secs(10) => {
+                        last_note = Instant::now();
+                        log::warn!(
+                            "the wall being replaced has app.quit and is still leaving ({} s)",
+                            at.elapsed().as_secs()
+                        );
+                    }
+                    _ => {}
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -189,6 +238,35 @@ pub fn take_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall that has `app.quit` queued but answers late (a loaded machine)
+    /// is waited for past the time allowed to ask it, never given up on.
+    #[test]
+    fn a_takeover_waits_for_a_wall_that_answers_its_quit_late() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/g3d-tko-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = wall_control::Target::socket(dir.join("wall-tko.sock"));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            bound_tx.send(()).unwrap();
+            // Busy: nothing read for longer than the successor may spend asking.
+            std::thread::sleep(Duration::from_millis(2500));
+            let asked = old.recv_timeout(Duration::from_secs(5)).map(|r| r.line().to_string());
+            drop(old);
+            asked
+        });
+        bound_rx.recv().unwrap();
+        let took = take_over_within(&target, wake, Duration::from_secs(1), Duration::from_secs(20));
+        let asked = slow.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(asked.as_deref(), Ok("app.quit"));
+        assert!(took.is_ok(), "{:?}", took.err());
+    }
 
     #[test]
     fn a_build_stamp_names_the_build_and_the_tree_it_came_from() {

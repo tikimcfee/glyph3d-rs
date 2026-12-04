@@ -52,7 +52,19 @@ impl Client {
 
     /// Send a single verb line (e.g. `"wall.split right"`) and read back the wall's [`Reply`].
     pub fn send(&mut self, line: &str) -> Result<Reply, Error> {
-        write_request_line(&mut self.writer, line)?;
+        self.request(line)?;
+        self.reply()
+    }
+
+    /// Write a verb line without waiting for its reply. Once this returns
+    /// `Ok`, the wall has it queued: a slow wall answers late, it does not
+    /// lose it (a reply timeout from [`Client::send`] means the same).
+    pub fn request(&mut self, line: &str) -> Result<(), Error> {
+        write_request_line(&mut self.writer, line)
+    }
+
+    /// Read the reply to the last [`Client::request`].
+    pub fn reply(&mut self) -> Result<Reply, Error> {
         read_reply_frame(&mut self.reader)
     }
 }
