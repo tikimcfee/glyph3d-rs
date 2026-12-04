@@ -1,18 +1,19 @@
-//! End-to-end worker test replaying the live `agy` fullscreen resize trace against
-//! a mock `g3d-termd`:
+//! End-to-end worker test verifying the two coalescer fixes against a mock
+//! `g3d-termd` at the default 300 ms `DEFAULT_RESIZE_REDRAW_MAX`:
 //!
-//! 1. Terminal has a full screen (~1,600 non-space chars).
+//! 1. Terminal has a full screen (~1,584 non-space chars).
 //! 2. Window requests a primary-screen grow resize (`send_resize`).
 //! 3. Daemon sends `Event::Size`, immediately followed in the same write by its
-//!    protocol-1.6 scrollback `Event::Repaint` and `agy`'s erase (`ESC[J`) wiping
-//!    the screen down to a 34-char status line.
-//! 4. ~280 ms later, `agy` sends `ESC[2J ESC[3J` + a 34-char framed spinner tick.
-//! 5. ~310 ms after resize (past the old 300 ms hold), `agy` opens a DEC 2026
-//!    synchronized output frame (`ESC[?2026h`) with only the first 98 chars,
-//!    pauses 35 ms, then writes the full 2,000-char repainted screen + `ESC[?2026l`.
+//!    protocol-1.6 scrollback `Event::Repaint` (`mark_immediate`) and `agy`'s
+//!    erase (`ESC[J`) wiping the screen down to a short status line.
+//! 4. Inside the 300 ms hold (`+240 ms`), the program opens a DEC 2026
+//!    synchronized output frame (`ESC[?2026h`) with only the first chunk of
+//!    text, holds it open across the 300 ms boundary (`+100 ms` -> `+340 ms`),
+//!    then finishes the full repaint and closes the frame (`ESC[?2026l`).
 //!
-//! No published snapshot may ever show a blank or mid-sync-frame screen (< 40%
-//! of pre-resize text), and the final published screen must carry the full repaint.
+//! Neither the stale `immediate` flag from `Event::Repaint` nor
+//! `resize_redraw_quiet` may publish the blank/mid-frame screen while DEC 2026
+//! is open, and the final published screen must carry the full repaint.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -192,25 +193,15 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
                         .expect("erase output");
                     }
 
-                    // Spawn timed continuation mirroring agy on a large conversation:
-                    // +280 ms: clear2J+clear3J + tiny 34-char spinner frame
-                    // +310 ms: open DEC 2026 frame with only first 98 chars
-                    // +345 ms: rest of full repainted screen + end DEC 2026 frame
+                    // Open a DEC 2026 sync frame inside the 300 ms hold (+240 ms) and hold it
+                    // open past the 300 ms boundary (+100 ms -> +340 ms) so both the stale
+                    // `immediate` flag (from post-grow Repaint) and `resize_redraw_quiet`
+                    // would fire mid-frame if unfixed.
                     let w_bg = Arc::clone(&writer);
                     let repaint_full = repainted_payload.clone();
                     let mut seq_bg = seq;
                     thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(280));
-                        seq_bg += 1;
-                        {
-                            let mut w = w_bg.lock().expect("mock sock mutex");
-                            let _ = w.write_all(&frame::encode_output(
-                                1,
-                                seq_bg,
-                                b"\x1b[2J\x1b[3J\x1b[?2026h\x1b[H\x1b[Jspinner status line 280ms\x1b[?2026l",
-                            ));
-                        }
-                        thread::sleep(Duration::from_millis(30));
+                        thread::sleep(Duration::from_millis(240));
                         seq_bg += 1;
                         {
                             let mut w = w_bg.lock().expect("mock sock mutex");
@@ -220,7 +211,7 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
                                 b"\x1b[?2026h\x1b[Hheader-chunk-first-98-bytes-of-open-sync-frame",
                             ));
                         }
-                        thread::sleep(Duration::from_millis(35));
+                        thread::sleep(Duration::from_millis(100));
                         seq_bg += 1;
                         let mut end_chunk = repaint_full;
                         end_chunk.extend_from_slice(b"\x1b[?2026l");

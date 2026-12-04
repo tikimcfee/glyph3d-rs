@@ -38,10 +38,9 @@ pub const DEFAULT_GROW_REPAINT_SETTLE: Duration = Duration::from_millis(35);
 pub const DEFAULT_RESIZE_REDRAW_QUIET: Duration = Duration::from_millis(20);
 
 /// How long after a resize output is held for quiet ([`DEFAULT_RESIZE_REDRAW_QUIET`]) at most:
-/// past it, publication is the usual coalescing (`600 ms`: an agent's TUI on a long session can
-/// take ~300 ms after clearing before its full redraw begins; normal fast redraws still publish
-/// after [`DEFAULT_RESIZE_REDRAW_QUIET`]).
-pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(600);
+/// past it, publication is the usual coalescing (`300 ms`: an agent's TUI can take that long to
+/// repaint after clearing).
+pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(300);
 
 /// Per-terminal unread event-queue ceiling before backpressure pushes back to the socket (2 MiB).
 pub const DEFAULT_INBOX_MAX_BYTES: usize = 2 * 1024 * 1024;

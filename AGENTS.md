@@ -186,7 +186,7 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
-    resize coalescing, and a post-resize redraw hold, 2026-11-29: for 600 ms
+    resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
     after a resize a program's redraw is published once quiet, and a screen that
     has lost most of its text is held until it paints again; and for a program
     that uses synchronized output, a clear outside a frame is held until its
