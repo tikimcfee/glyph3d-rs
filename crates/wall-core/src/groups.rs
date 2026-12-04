@@ -150,7 +150,7 @@ pub struct GroupConfig {
     /// Whether newly created splits show pane title bars (`splitBars`: `true`).
     pub split_bars: bool,
     /// How many levels of groups may nest, the outermost included
-    /// (`groupNestDepth`: `4`).
+    /// (`groupNestDepth`: `3`).
     pub nest_depth: usize,
 }
 
@@ -179,7 +179,7 @@ impl Default for GroupConfig {
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
-            nest_depth: 4,
+            nest_depth: 3,
         }
     }
 }
@@ -3850,6 +3850,24 @@ mod tests {
         // A group holding groups tiles; a nested one fills its cell.
         assert!(groups.set_layout(&mut wall, "g-1", GroupLayout::Split, SetLayoutOptions::default()).is_err());
         assert!(groups.set_layout(&mut wall, &g3, GroupLayout::Freeform, SetLayoutOptions::default()).is_err());
+    }
+
+    #[test]
+    fn groups_nest_three_levels_by_default_and_refuse_a_fourth() {
+        let from_knobs = GroupConfig::from(&crate::config::WallConfig::default());
+        assert_eq!(from_knobs.nest_depth, 3);
+        assert_eq!(GroupConfig::default().nest_depth, from_knobs.nest_depth);
+        let (mut wall, mut groups) = two_tiles();
+        wall.config = from_knobs;
+        wall.add("e", 40, 10);
+        wall.add("f", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions::default()).unwrap();
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        let deep = groups.nest(&mut wall, &g4, &g3).unwrap_err();
+        assert!(deep.message().contains("groupNestDepth is 3"), "{deep}");
+        assert_eq!(groups.parent_of(&g4), None);
     }
 
     #[test]

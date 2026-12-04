@@ -499,7 +499,7 @@ impl Default for WallConfig {
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
-            group_nest_depth: 4.0,
+            group_nest_depth: 3.0,
             restart_notice_ms: 400.0,
             errors_shown: 3.0,
             option_as_alt: OptionAsAlt::Auto,
