@@ -18,7 +18,7 @@ pub enum Op {
 
 /// Apply one op to a scene: the one applier for every host that runs the op
 /// stream (2026-10-24, ported 2026-11-01): the offscreen run, the window's
-/// startup ops and the makepad host's were three copies of one match. The
+/// startup ops and the makepad host's (removed 2026-12-04) were three copies of one match. The
 /// reply is the scene's line; `None` is a scene that does not take the op,
 /// and `--cam-pose` replies `None` too, as it always has. Each caller keeps
 /// its own handling of `None`: offscreen prints its "does not support" line

@@ -523,7 +523,7 @@ kind = "cargo"
 cmd = "fmt"
 needs = []
 compare = "cargo fmt --all --check: every workspace member formatted as rustfmt.toml pins it (zero diffs)"
-blind_to = "the excluded workspaces (experiments/, makepad/) and any file no member's module tree reaches"
+blind_to = "the excluded workspace (experiments/) and any file no member's module tree reaches"
 
 [[gate]]
 name = "cargo-doc"

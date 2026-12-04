@@ -6,7 +6,9 @@
 //!
 //! relax is upstream makepad's (`relax` in `libs/relax`), built in a makepad
 //! checkout (`cargo build --release -p relax-runner --bin relax`) and named
-//! by `GLYPH_RELAX` (default: `relax` on PATH). This file was prove's relax
+//! by `GLYPH_RELAX`, else found in the makepad checkout beside this
+//! repository's main checkout; never `relax` on PATH, where a stale build
+//! could answer (2026-12-04). This file was prove's relax
 //! route until mutation testing was retired (2026-11-24); what is left is the
 //! part `test --relax` runs, which needs no patch to relax.
 
@@ -18,16 +20,78 @@ use crate::gates::judge_tests;
 use crate::manifest::Manifest;
 use crate::paths::root;
 
-/// The relax binary: `GLYPH_RELAX`, or `relax` on PATH.
-fn relax_bin() -> PathBuf {
-    std::env::var_os("GLYPH_RELAX")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("relax"))
+/// The relax binary, found once: `GLYPH_RELAX` (a path; a bare name is refused),
+/// else `makepad/target/release/relax` in the makepad checkout beside this
+/// repository's MAIN checkout (the parent of git's common dir, so a worktree
+/// under `.claude/worktrees/` finds the same one). Never `relax` on PATH
+/// (2026-12-04): relax runs from its build directory. Always absolute, since
+/// `relax_test` runs it from each package's directory. `tools/lib/relax.sh` is
+/// the same rule for the wall scripts.
+fn relax_bin() -> Result<PathBuf, String> {
+    static BIN: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    BIN.get_or_init(find_relax).clone()
+}
+
+fn find_relax() -> Result<PathBuf, String> {
+    // The same rules as tools/lib/relax.sh: empty is unset, a name without a
+    // `/` is bare, and the result must be an executable regular file.
+    let bin = match std::env::var_os("GLYPH_RELAX").filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            if !p.as_os_str().as_encoded_bytes().contains(&b'/') {
+                return Err(format!(
+                    "GLYPH_RELAX={} is a bare name; give a path (relax never runs from PATH)",
+                    p.display()
+                ));
+            }
+            p
+        }
+        None => sibling_relax().ok_or_else(|| {
+            format!(
+                "{} is not a git checkout, so the makepad checkout beside it can't be found; \
+                 set GLYPH_RELAX=<path to relax>",
+                root().display()
+            )
+        })?,
+    };
+    let bin = if bin.is_absolute() {
+        bin
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("the current directory: {e}"))?
+            .join(bin)
+    };
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(&bin) {
+        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+        _ => return Err(format!("no executable relax at {}", bin.display())),
+    }
+    Ok(bin)
+}
+
+/// `<main checkout>/../makepad/target/release/relax`, where the main checkout
+/// is the parent of git's common dir.
+fn sibling_relax() -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(root())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    Some(
+        common
+            .parent()?
+            .parent()?
+            .join("makepad/target/release/relax"),
+    )
 }
 
 /// Whether the relax binary runs; Err says what is missing and how to get it.
 pub(crate) fn relax_available() -> Result<(), String> {
-    let bin = relax_bin();
+    let bin = relax_bin()?;
     match Command::new(&bin)
         .arg("--version")
         .stdin(Stdio::null())
@@ -41,8 +105,9 @@ pub(crate) fn relax_available() -> Result<(), String> {
 
 /// The workspace's packages, by name and directory: the root manifest's
 /// `[workspace].members`, globs expanded. (Not every `Cargo.toml` in the
-/// tree: `makepad/` is the makepad host, a crate the root `exclude`s, and
-/// running it under relax was red as "not a member" on every tree.)
+/// tree: `experiments/` is its own workspace, which the root `exclude`s, and
+/// running the makepad host's crate (removed 2026-12-04) under relax was red
+/// as "not a member" on every tree.)
 fn workspace_packages() -> Vec<(String, PathBuf)> {
     let root_manifest =
         std::fs::read_to_string(root().join("Cargo.toml")).expect("the root Cargo.toml reads");
@@ -114,7 +179,10 @@ fn workspace_test_targets() -> Vec<(String, Vec<String>)> {
 pub(crate) fn relax_renderer() -> std::io::Result<PathBuf> {
     let path = root().join("target/glyph-relax/glyph3d-native-relax");
     std::fs::create_dir_all(path.parent().unwrap_or(&root()))?;
-    let relax = relax_bin().to_string_lossy().replace('\'', "'\\''");
+    let relax = relax_bin()
+        .map_err(std::io::Error::other)?
+        .to_string_lossy()
+        .replace('\'', "'\\''");
     std::fs::write(
         &path,
         format!("#!/bin/sh\nexec '{relax}' run --quiet --allow-c glyph3d-native -- \"$@\"\n"),
@@ -149,7 +217,11 @@ fn package_dir(package: &str) -> PathBuf {
 /// `tab_stops_agree_on_every_tier` panicked under relax only, on `pack_row`'s
 /// column-page assertion (release saturates it).
 fn relax_test(m: &Manifest, package: &str, target: &[String]) -> (bool, String) {
-    let mut c = Command::new(relax_bin());
+    let bin = match relax_bin() {
+        Ok(bin) => bin,
+        Err(e) => return (false, format!("relax: {e}")),
+    };
+    let mut c = Command::new(bin);
     c.arg("--allow-c")
         .arg("test")
         .arg(package)
@@ -285,10 +357,7 @@ mod tests {
             names.contains(&"glyph3d-native".to_string())
                 && names.contains(&"wall-core".to_string())
         );
-        assert!(
-            root().join("makepad/Cargo.toml").exists()
-                && root().join("experiments/Cargo.toml").exists()
-        );
+        assert!(root().join("experiments/Cargo.toml").exists());
         assert!(!names
             .iter()
             .any(|n| n.contains("makepad") || n.contains("experiment")));

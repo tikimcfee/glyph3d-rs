@@ -107,10 +107,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   path sits in each it belongs to). An agent answers through `defn pending
   --wait` (blocks until a reader asks), per the `definition-engine` skill.
   Its `view` module lays a run out as panels (passage, options, the card
-  stack) and says what a tap on each does; the makepad host draws them
-  (`--definition-run`, `makepad/src/definition.rs`) through the engine's
-  `build_text_scene` (in-memory texts at given offsets, `repo::load_texts`)
-  and `SceneLike::picked_glyph` (a pick's view and byte). No golden view
+  stack) and says what a tap on each does, for a host to draw through the
+  engine's `build_text_scene` (in-memory texts at given offsets,
+  `repo::load_texts`) and `SceneLike::picked_glyph` (a pick's view and byte);
+  the makepad host that drew them was removed on 2026-12-04 (git history keeps it). No golden view
   renders it. A store's static dictionaries (`<store>/dictionaries/*.json`,
   `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
   vendored) answer a selected word at once, before any agent
@@ -456,8 +456,9 @@ day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`
 - **`test --relax` runs the tree under relax instead of building it**
   (2026-11-01). **It expects a relax built in a makepad checkout**
   (`cargo build --release -p relax-runner --bin relax`, then
-  `target/release/relax`), named by `GLYPH_RELAX` (default: `relax` on
-  PATH). Stock upstream relax does: this runs no overlay and sets no
+  `target/release/relax`), named by `GLYPH_RELAX`, else the makepad checkout
+  beside this repository's main checkout (`../makepad/target/release/relax`),
+  never `relax` on PATH (2026-12-04). Stock upstream relax does: this runs no overlay and sets no
   variable, so no patch to makepad is needed for it. The inner tier only, since the
   merge tier is rustc's, clippy's and rustdoc's diagnostics: cargo-test is
   every test target under `relax test --release` (the cargo-test gate's
@@ -476,7 +477,7 @@ day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`
   under relax is one target or one test (`relax --allow-c test <pkg> --lib
   -- <filter>` from the package's directory: 4.5-30 s after an edit), one
   render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm), and
-  the makepad host's live session (`makepad/README.md`).
+  the live wall (`tools/wall-relax.sh`).
   relax runs a test in the directory it was started in, where cargo starts
   each test binary in its package's: the runner starts `relax test` there
   (`relax::package_dir`), or a test's relative path means something
@@ -720,7 +721,7 @@ one lint per commit with all of its fixes. Blind to anything silenced with
 `edition` and `style_edition` 2021, so the Mac and Linux format alike. The one
 formatting-only commit is listed in `.git-blame-ignore-revs`
 (`git config blame.ignoreRevsFile .git-blame-ignore-revs`). Run `cargo fmt --all` before
-committing. Blind to the excluded workspaces (`experiments/`, `makepad/`).
+committing. Blind to the excluded workspace (`experiments/`).
 
 **cargo-doc.** `cargo doc --workspace --release --no-deps`, zero warnings (every
 workspace crate since 2026-10-11; before that the renderer alone, so a dead

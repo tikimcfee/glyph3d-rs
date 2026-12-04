@@ -150,7 +150,9 @@ fn enter_relax(jobs: usize) -> bool {
     if let Err(e) = relax::relax_available() {
         println!("FAIL  relax does not run: {e}");
         println!("      build one in a makepad checkout (cargo build --release -p relax-runner --bin relax)");
-        println!("      and name it with GLYPH_RELAX=<makepad>/target/release/relax");
+        println!(
+            "      beside this repository's main checkout (../makepad), or set GLYPH_RELAX=<path>"
+        );
         return false;
     }
     match relax::relax_renderer() {

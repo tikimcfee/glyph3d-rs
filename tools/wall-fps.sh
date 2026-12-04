@@ -58,12 +58,11 @@ WALLCTL="${GLYPH_WALLCTL:-$TARGET_DIR/release/wallctl}"
 G3D="${HOME}/.local/bin/g3d"
 NS="fps-$$"
 
-if [[ -n "${GLYPH_RELAX:-}" ]]; then
-    RELAX="$GLYPH_RELAX"
-elif [[ -x "${HOME}/localdev/makepad/target/release/relax" ]]; then
-    RELAX="${HOME}/localdev/makepad/target/release/relax"
-else
-    RELAX="relax"
+# shellcheck source=lib/relax.sh
+source "$REPO_ROOT/tools/lib/relax.sh"
+RELAX=""
+if [[ "$MODE" == "relax" ]]; then
+    RELAX="$(find_relax "$REPO_ROOT")" || exit 1
 fi
 
 if [[ "$NO_BUILD" != "1" ]]; then

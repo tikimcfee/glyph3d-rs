@@ -2,7 +2,7 @@
 //! `agent sessions`, and `agent transcript` directly (with stream/window folding matching
 //! `wall/WallAgentViews.js`).
 //!
-//! Built on `std`, `serde`, and `serde_json` alone so any host (`glyph3d-native`, `makepad`, or a
+//! Built on `std`, `serde`, and `serde_json` alone so any host (`glyph3d-native` or a
 //! headless harness) can drive it without pulling in GPU, windowing, or async-runtime crates:
 //!
 //! - [`cli`] locates `~/.local/bin/agent` (or `agent` on `PATH` / an explicit binary path) and

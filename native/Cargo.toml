@@ -127,7 +127,8 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # The wgpu renderer (2026-10-31): the device, `GlyphRenderer`, the offscreen
 # driver and the field's draw. Off, the library is the engine's host side
 # alone (scenes, layout, picks and verbs, the frame) for a host that draws
-# the frames with its own renderer (the makepad widget); the binary then
+# the frames with its own renderer (the makepad widget did until it was
+# removed on 2026-12-04); the binary then
 # refuses to render. `--no-default-features` is that build, with no wgpu,
 # winit or egui in its tree.
 wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-field/wgpu", "glyph-field-derived/wgpu"]

@@ -1,12 +1,13 @@
 //! Host-placed texts (2026-10-31): `repo::load_texts` puts each in-memory
 //! text where its caller says, and `build_text_scene` makes a scene of them
 //! whose picks read the texts from memory and report, through
-//! `SceneLike::picked_glyph`, which text and which byte. The definition
-//! engine's makepad view stands on exactly this: its passage and cards are
-//! texts it places, and a click on a glyph becomes a word by its byte.
+//! `SceneLike::picked_glyph`, which text and which byte. A definition-engine
+//! view stands on exactly this (the makepad host's did, until it was removed
+//! on 2026-12-04): its passage and cards are texts it places, and a click on
+//! a glyph becomes a word by its byte.
 //!
-//! Built as the makepad host builds (`SceneLoad::host()`: no device), so
-//! these run without a GPU.
+//! Built as a host that draws its own frames builds (`SceneLoad::host()`: no
+//! device), so these run without a GPU.
 
 use std::sync::Arc;
 

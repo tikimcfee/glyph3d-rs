@@ -6,8 +6,7 @@ description = "The definition engine's core: definition-runs (a passage, words s
 
 # Slice 1 (2026-10-31) of the note `definition-engine-root`. The store
 # directory IS the server: one JSON file per run, written atomically, read by
-# the `defn` CLI (the agent's door), and later by the renderer and the
-# makepad host. No socket and no provider protocol yet, on purpose: an
+# the `defn` CLI (the agent's door), and later by a renderer. No socket and no provider protocol yet, on purpose: an
 # expansion is a request an agent answers with `defn answer`, not a call
 # this crate makes.
 [dependencies]

@@ -12,7 +12,9 @@
 # creating or destroying a scratch daemon (respecting any caller-set G3D_TERMD_DIR).
 #
 # Environment:
-#   GLYPH_RELAX           Path to relax binary (default: ~/localdev/makepad/target/release/relax, else `relax`)
+#   GLYPH_RELAX           Path to relax binary (default: makepad/target/release/relax in the makepad
+#                         checkout beside this repository's main checkout; never `relax` on PATH;
+#                         tools/lib/relax.sh)
 #   GLYPH_WALL_SHADER_DIR Directory for disk-loaded WGSL shaders (default: <repo>/native/src/shaders)
 #   G3D_BIN               Path to g3d CLI for scratch daemon teardown (default: ~/.local/bin/g3d, else `g3d`)
 #   RELAX_BG_TYPECK       Background typecheck toggle (default: 0; set to 1 to re-enable). It was
@@ -25,13 +27,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if [[ -n "${GLYPH_RELAX:-}" ]]; then
-    RELAX="$GLYPH_RELAX"
-elif [[ -x "${HOME}/localdev/makepad/target/release/relax" ]]; then
-    RELAX="${HOME}/localdev/makepad/target/release/relax"
-else
-    RELAX="relax"
-fi
+# shellcheck source=lib/relax.sh
+source "$REPO_ROOT/tools/lib/relax.sh"
+RELAX="$(find_relax "$REPO_ROOT")" || exit 1
 
 if [[ -n "${G3D_BIN:-}" ]]; then
     G3D="$G3D_BIN"
