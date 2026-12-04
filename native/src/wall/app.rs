@@ -3963,16 +3963,33 @@ impl ApplicationHandler<Wake> for App {
             self.win.record_window_state(&g.window);
         }
         self.win.flush_save_now();
+        fn timed(what: &str, step: impl FnOnce()) {
+            let started = Instant::now();
+            step();
+            let took = started.elapsed();
+            if took > std::time::Duration::from_millis(500) {
+                log::warn!("wall exit: {what} took {:.1} s", took.as_secs_f64());
+            }
+        }
+        // The published focus is cleared while this wall still holds the
+        // namespace (capped at 1 s): a successor shares it, and a clear after
+        // the handover would erase the successor's focus.
+        timed("clearing the published focus", || {
+            if let Some(fp) = &mut self.focus_publisher {
+                fp.shutdown();
+            }
+            self.focus_publisher = None;
+        });
+        // Then the control socket, before anything else: a wall taking the
+        // namespace over waits for it, and gave up once (2026-12-03, 30 s)
+        // while the steps below were still running. Each later step that is
+        // slow says so.
+        self.control = None;
         // The egui layer, the surface and the window go while the event
         // loop's display connection is still alive (see `Gfx`).
-        self.perf.clear_gpu();
-        if let Some(fp) = &mut self.focus_publisher {
-            fp.shutdown();
-        }
-        self.focus_publisher = None;
-        self.agents = None;
-        self.control = None;
-        self.gfx = None;
+        timed("clearing the GPU probes", || self.perf.clear_gpu());
+        timed("stopping the agent feeds", || self.agents = None);
+        timed("dropping the window and renderer", || self.gfx = None);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
