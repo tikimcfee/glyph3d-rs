@@ -17,6 +17,9 @@ fn cargo_cmd(name: Option<&str>) -> Option<&'static str> {
     Some(match name {
         Some("build") => "cargo build --release",
         Some("clippy") => "cargo clippy --release --all-targets",
+        // Formatting as rustfmt.toml pins it (2026-12-04): fails on any diff, so it
+        // errors rather than counting warnings.
+        Some("fmt") => "cargo fmt --all --check",
         // Doc links are the one rename hazard nothing else in this battery can
         // see: `[`Engine::records`]` kept pointing at a method that had been
         // renamed to `read_back`, through a full green run, because rustdoc is

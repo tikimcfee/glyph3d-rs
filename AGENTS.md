@@ -716,6 +716,12 @@ Lint levels live in the root `Cargo.toml`'s `[workspace.lints]` (2026-10-11),
 one lint per commit with all of its fixes. Blind to anything silenced with
 `#[expect(..., reason)]`; a bare `#[allow]` is itself a warning.
 
+**cargo-fmt.** `cargo fmt --all --check`, no diffs (2026-12-04). `rustfmt.toml` pins
+`edition` and `style_edition` 2021, so the Mac and Linux format alike. The one
+formatting-only commit is listed in `.git-blame-ignore-revs`
+(`git config blame.ignoreRevsFile .git-blame-ignore-revs`). Run `cargo fmt --all` before
+committing. Blind to the excluded workspaces (`experiments/`, `makepad/`).
+
 **cargo-doc.** `cargo doc --workspace --release --no-deps`, zero warnings (every
 workspace crate since 2026-10-11; before that the renderer alone, so a dead
 link in `crates/` or `glyph/` was read by nothing: a planted one measured
@@ -1280,7 +1286,7 @@ and the union is not:
   `wall-control`, `agent-feed`, `term-session`) and `native::wall::*` unit/GPU
   tests (including offscreen `WallRenderer` cell/shape/chrome renders and
   headless egui panel passes) run inside `cargo-test`, and `cargo-build`,
-  `cargo-clippy`, `cargo-doc`, `cargo-check-no-ui` (every feature rung), and
+  `cargo-clippy`, `cargo-fmt`, `cargo-doc`, `cargo-check-no-ui` (every feature rung), and
   `orphans` check its code; `tools/wall-smoke.sh`,
   `tools/wall-smoke-text.sh`, `tools/vt-diff.sh`, `tools/wall-perf.sh`, and
   `tools/wall-bundle.sh` and `tools/wall-install.sh` run outside `build.toml`.

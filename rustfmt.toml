@@ -1,0 +1,6 @@
+# Pinned so the Mac and Linux format alike (rustfmt 1.9.0): every crate is edition 2021, and
+# without style_edition a newer toolchain could pick a different style. `cargo glyph test`'s
+# cargo-fmt gate runs `cargo fmt --all --check`. Formatting-only commits are listed in
+# .git-blame-ignore-revs (git config blame.ignoreRevsFile .git-blame-ignore-revs).
+edition = "2021"
+style_edition = "2021"
