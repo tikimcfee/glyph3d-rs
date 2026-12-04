@@ -229,14 +229,16 @@ impl LinearHistory {
     /// appearing or going first, as `sys:terminals`, then the rest of it.
     fn log_change(&mut self, to: &LayoutProjection, what: &str, by: &str) {
         let from = self.last.clone();
-        if !from.terminals.keys().eq(to.terminals.keys()) {
-            self.note_as(&Actor::System("terminals".into()).label(), what);
+        let terminals_changed = !from.terminals.keys().eq(to.terminals.keys());
+        let sys_terminals = Actor::System("terminals".into()).label();
+        if terminals_changed {
+            self.note_as(&sys_terminals, what);
         }
         let moved = to
             .terminals
             .iter()
             .any(|(id, t)| from.terminals.get(id).is_some_and(|was| was != t));
-        if moved || from.groups != to.groups {
+        if (moved || from.groups != to.groups) && !(terminals_changed && by == sys_terminals) {
             self.note_as(by, what);
         }
     }

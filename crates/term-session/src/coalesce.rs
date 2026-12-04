@@ -38,9 +38,10 @@ pub const DEFAULT_GROW_REPAINT_SETTLE: Duration = Duration::from_millis(35);
 pub const DEFAULT_RESIZE_REDRAW_QUIET: Duration = Duration::from_millis(20);
 
 /// How long after a resize output is held for quiet ([`DEFAULT_RESIZE_REDRAW_QUIET`]) at most:
-/// past it, publication is the usual coalescing (`300 ms`: an agent's TUI can take that long to
-/// repaint after clearing).
-pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(300);
+/// past it, publication is the usual coalescing (`600 ms`: an agent's TUI on a long session can
+/// take ~300 ms after clearing before its full redraw begins; normal fast redraws still publish
+/// after [`DEFAULT_RESIZE_REDRAW_QUIET`]).
+pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(600);
 
 /// Per-terminal unread event-queue ceiling before backpressure pushes back to the socket (2 MiB).
 pub const DEFAULT_INBOX_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -123,6 +124,7 @@ impl Coalescer {
     /// The terminal was resized at `now`: the program's redraw is held until it goes quiet.
     pub fn note_resize(&mut self, now: Instant) {
         self.dirty = true;
+        self.immediate = false;
         if !self.policy.resize_redraw_quiet.is_zero() {
             self.resize_hold_until = Some(now + self.policy.resize_redraw_max);
             self.held_output_at = None;
@@ -138,6 +140,9 @@ impl Coalescer {
     /// The program wrote output at `now`.
     pub fn note_output(&mut self, now: Instant) {
         self.dirty = true;
+        // Once live program output arrives after a `Repaint`/`Role`/`Theme`, the screen is no
+        // longer that clean snapshot and must obey synchronized-output and resize holds.
+        self.immediate = false;
         if self.resize_hold_until.is_some_and(|until| now < until) {
             self.held_output_at = Some(now);
         }
@@ -162,18 +167,10 @@ impl Coalescer {
             return PublishDecision::PublishNow;
         }
 
-        // A redraw after a resize: publish once its output has gone quiet, not mid-way (where
-        // a program that clears first would show a blank screen).
         if let Some(until) = self.resize_hold_until {
             if now >= until {
                 self.resize_hold_until = None;
                 self.held_output_at = None;
-            } else if let Some(last) = self.held_output_at {
-                let quiet_at = last + self.policy.resize_redraw_quiet;
-                if now < quiet_at {
-                    return PublishDecision::WaitUntil(quiet_at.min(until));
-                }
-                return PublishDecision::PublishNow;
             }
         }
 
@@ -186,6 +183,19 @@ impl Coalescer {
             // bytes arrive under `?2026h`.
         } else {
             self.sync_deadline = None;
+        }
+
+        // A redraw after a resize: publish once its output has gone quiet, not mid-way (where
+        // a program that clears first would show a blank screen). Checked after `sync_output` so
+        // quiet time never tears open an active DEC 2026 frame or post-clear hold.
+        if let Some(until) = self.resize_hold_until {
+            if let Some(last) = self.held_output_at {
+                let quiet_at = last + self.policy.resize_redraw_quiet;
+                if now < quiet_at {
+                    return PublishDecision::WaitUntil(quiet_at.min(until));
+                }
+                return PublishDecision::PublishNow;
+            }
         }
 
         match self.last_publish {
@@ -319,5 +329,67 @@ mod tests {
             coalescer.poll(t_hang + policy.sync_timeout, true),
             PublishDecision::PublishNow
         );
+    }
+
+    /// Reproduces the live `agy` fullscreen flash (`app.trace`): `termd` pushes a
+    /// primary-grow `Event::Repaint` (`mark_immediate`) right after `Event::Size`,
+    /// and program output arrives in the same batch (clearing the screen so the
+    /// worker holds publication until the resize hold ends without calling
+    /// `record_published`). The stale `immediate` flag must NOT survive
+    /// `note_output` and bypass an open DEC 2026 sync frame once the resize hold
+    /// expires.
+    #[test]
+    fn repaint_followed_by_output_clears_immediate_so_sync_frame_holds() {
+        let policy = CoalescePolicy::default();
+        let mut c = Coalescer::new(policy);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        c.note_resize(t0);
+        assert_eq!(c.poll(ms(3), false), PublishDecision::PublishNow);
+        c.record_published(ms(3));
+
+        // Same-batch post-resize Repaint followed immediately by program Output:
+        // session holds because screen text dropped < 40%, so record_published is
+        // not called.
+        c.mark_immediate();
+        c.note_output(ms(5));
+
+        // Just after resize_redraw_max expires, program starts a DEC 2026 sync
+        // frame (`sync_output = true`). Publication must wait for `?2026l`.
+        let t_sync = t0 + policy.resize_redraw_max + Duration::from_millis(3);
+        c.note_output(t_sync);
+        assert_eq!(
+            c.poll(t_sync, true),
+            PublishDecision::WaitUntil(t_sync + policy.sync_timeout),
+            "stale immediate from earlier Repaint must not bypass active DEC 2026 sync frame"
+        );
+    }
+
+    /// Reaching `resize_redraw_quiet` inside a resize hold must never bypass an
+    /// active DEC 2026 sync frame or `clear_awaits_frame` hold.
+    #[test]
+    fn resize_quiet_never_bypasses_active_sync_output() {
+        let policy = CoalescePolicy::default();
+        let mut c = Coalescer::new(policy);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        c.note_resize(t0);
+        assert_eq!(c.poll(t0, false), PublishDecision::PublishNow);
+        c.record_published(t0);
+
+        // Output arrives with sync_output active and stays quiet longer than
+        // resize_redraw_quiet (20 ms) while still inside resize_redraw_max.
+        c.note_output(ms(10));
+        let past_quiet = ms(10) + policy.resize_redraw_quiet + Duration::from_millis(5);
+        assert_eq!(
+            c.poll(past_quiet, true),
+            PublishDecision::WaitUntil(past_quiet + policy.sync_timeout),
+            "resize_redraw_quiet must not publish mid-sync-frame"
+        );
+
+        // Once the sync frame ends (`sync_output = false`), quiet has elapsed so it publishes.
+        assert_eq!(c.poll(past_quiet, false), PublishDecision::PublishNow);
     }
 }

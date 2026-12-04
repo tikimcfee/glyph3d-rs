@@ -528,3 +528,32 @@ fn pure_wall_close_in_a_three_member_group_stays_a_barrier() {
     ok(&mut wall, "wall.undo");
     assert_eq!(wall.store().name("t2"), None);
 }
+
+#[test]
+fn closing_a_grouped_terminal_logs_sys_terminals_once() {
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "wall.close t1");
+    wall.terminal_ended("t1");
+    ok(&mut wall, "wall.close t2");
+    wall.terminal_ended("t2");
+
+    let log = wall.run("wall.history 30 sys:terminals");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    let close_t1 = entries
+        .iter()
+        .filter(|e| e["what"].as_str() == Some("wall.close t1"))
+        .count();
+    let close_t2 = entries
+        .iter()
+        .filter(|e| e["what"].as_str() == Some("wall.close t2"))
+        .count();
+    assert_eq!(
+        close_t1, 1,
+        "wall.close t1 must be logged once, not duplicated for group membership cleanup: {entries:?}"
+    );
+    assert_eq!(
+        close_t2, 1,
+        "wall.close t2 must be logged once, not duplicated for group dissolution: {entries:?}"
+    );
+}

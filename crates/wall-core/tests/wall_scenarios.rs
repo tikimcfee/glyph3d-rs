@@ -5159,3 +5159,58 @@ fn fullscreen_sizes_never_reach_the_history() {
         assert!(line.ends_with(&canvas), "a recorded size is the fullscreen's: {line} (canvas {canvas})");
     }
 }
+
+/// Every fullscreen enter, exit, and target switch emits at most one
+/// `ResizeTerminal` ask per affected terminal (no duplicate asks or resize
+/// oscillation across ungrouped, 1-member split, tile, and split groups).
+#[test]
+fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+
+    let count_resizes = |h: &mut Harness, id: &str| -> usize {
+        let n = h.resizes.iter().filter(|(tid, _, _)| tid == id).count();
+        h.resizes.clear();
+        n
+    };
+
+    // 1. Ungrouped solo enter & exit.
+    h.resizes.clear();
+    h.run_ok(&format!("wall.fullscreen on {t1}"));
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "ungrouped enter should ask once");
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "ungrouped exit should ask once");
+
+    // 2. 1-member split group (matches live wall g-1) + 2-member split group (g-2).
+    h.run_ok(&format!("wall.group {t1}"));
+    h.run_ok("wall.group.layout g-1 split");
+    h.run_ok(&format!("wall.group {t2} {t3}"));
+    h.run_ok("wall.group.layout g-2 split");
+    h.settle();
+    h.resizes.clear();
+
+    h.run_ok(&format!("wall.fullscreen on {t1}"));
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "1-member split enter should ask once");
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "1-member split exit should ask once");
+
+    // 3. Switch from 2-member split group fullscreen to t1 and back.
+    h.run_ok("wall.fullscreen on g-2");
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t2), 1, "g-2 enter should ask t2 once");
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "switch g-2 -> t1 should ask t1 once");
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t1), 1, "switch t1 -> g-2 should restore t1 once");
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    assert_eq!(count_resizes(&mut h, &t2), 1, "g-2 exit should restore t2 once");
+}

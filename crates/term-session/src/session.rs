@@ -949,6 +949,7 @@ fn session_worker_loop(
                             }
                         }
                         prev_vt_title.clear();
+                        clear_awaits_frame = false;
                         if viewing_scrollback != view {
                             viewing_scrollback = view;
                             meta_dirty = true;
