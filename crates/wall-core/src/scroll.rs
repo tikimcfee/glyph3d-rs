@@ -455,13 +455,7 @@ impl WheelStreamGate {
     /// otherwise returns `ok: true` with the effective `zoom` flag (blocking `⌘` or `⌥`
     /// pressed mid-pan from promoting a coasting scroll into camera zoom, while always
     /// allowing `ctrl_key` trackpad pinches).
-    pub fn accept(
-        &mut self,
-        dx: f64,
-        dy: f64,
-        now_ms: f64,
-        opts: AcceptOptions,
-    ) -> GateDecision {
+    pub fn accept(&mut self, dx: f64, dy: f64, now_ms: f64, opts: AcceptOptions) -> GateDecision {
         let dt = now_ms - self.last_at_ms;
         let magnitude = dx.hypot(dy);
         if let Some(mut quench) = self.quench {
@@ -657,29 +651,43 @@ mod tests {
         // Slow 3 px nudges at row_px = 18: 5 nudges (15 px) emit nothing; 6th (18 px) steps +1 line.
         for _ in 0..5 {
             now += 8.0;
-            let emitted =
-                scroller.wheel_with("t1", -3.0, DeltaMode::Pixel, cell, now, opts, |id, lines, at| {
+            let emitted = scroller.wheel_with(
+                "t1",
+                -3.0,
+                DeltaMode::Pixel,
+                cell,
+                now,
+                opts,
+                |id, lines, at| {
                     events.push(RecordedScroll {
                         id: id.to_owned(),
                         lines,
                         x: at.x,
                         y: at.y,
                     });
-                });
+                },
+            );
             assert_eq!(emitted, 0);
         }
         assert!(events.is_empty());
 
         now += 8.0;
-        let sixth =
-            scroller.wheel_with("t1", -3.0, DeltaMode::Pixel, cell, now, opts, |id, lines, at| {
+        let sixth = scroller.wheel_with(
+            "t1",
+            -3.0,
+            DeltaMode::Pixel,
+            cell,
+            now,
+            opts,
+            |id, lines, at| {
                 events.push(RecordedScroll {
                     id: id.to_owned(),
                     lines,
                     x: at.x,
                     y: at.y,
                 });
-            });
+            },
+        );
         assert_eq!(sixth, 1);
         assert_eq!(
             events,
@@ -697,14 +705,22 @@ mod tests {
         let flick = [-20.0, -96.0, -54.0, -18.0, -8.0, -5.0, -3.0, -2.0]; // -206 px -> 11.444 lines -> 11 whole lines
         for dy in flick {
             now += 8.0;
-            scroller.wheel_with("t1", dy, DeltaMode::Pixel, cell, now, opts, |id, lines, at| {
-                events.push(RecordedScroll {
-                    id: id.to_owned(),
-                    lines,
-                    x: at.x,
-                    y: at.y,
-                });
-            });
+            scroller.wheel_with(
+                "t1",
+                dy,
+                DeltaMode::Pixel,
+                cell,
+                now,
+                opts,
+                |id, lines, at| {
+                    events.push(RecordedScroll {
+                        id: id.to_owned(),
+                        lines,
+                        x: at.x,
+                        y: at.y,
+                    });
+                },
+            );
         }
         assert!(!scroller.gliding());
         let total: i32 = events.iter().map(|e| e.lines).sum();
@@ -761,7 +777,9 @@ mod tests {
         let mut safety = 0;
         while scroller.gliding() && safety < 60 {
             safety += 1;
-            scroller.step_with(1.0 / 60.0, |id, lines, _| events.push((id.to_owned(), lines)));
+            scroller.step_with(1.0 / 60.0, |id, lines, _| {
+                events.push((id.to_owned(), lines))
+            });
         }
         assert!(!scroller.gliding());
         assert!(events.len() > 2); // paced across multiple frames, not dumped at once
@@ -773,13 +791,29 @@ mod tests {
             glide: true,
             ..Default::default()
         };
-        scroller.wheel_with("t1", -4.0, DeltaMode::Line, cell, 500.0, line_glide, |id, l, _| {
-            events.push((id.to_owned(), l));
-        });
+        scroller.wheel_with(
+            "t1",
+            -4.0,
+            DeltaMode::Line,
+            cell,
+            500.0,
+            line_glide,
+            |id, l, _| {
+                events.push((id.to_owned(), l));
+            },
+        );
         scroller.step_with(1.0 / 60.0, |id, l, _| events.push((id.to_owned(), l)));
-        scroller.wheel_with("t1", -4.0, DeltaMode::Line, cell, 520.0, line_glide, |id, l, _| {
-            events.push((id.to_owned(), l));
-        });
+        scroller.wheel_with(
+            "t1",
+            -4.0,
+            DeltaMode::Line,
+            cell,
+            520.0,
+            line_glide,
+            |id, l, _| {
+                events.push((id.to_owned(), l));
+            },
+        );
         safety = 0;
         while scroller.gliding() && safety < 60 {
             safety += 1;
@@ -789,14 +823,29 @@ mod tests {
 
         // Reversing direction mid-glide drops pending upward momentum immediately and steps downward.
         events.clear();
-        scroller.wheel_with("t1", -6.0, DeltaMode::Line, cell, 900.0, line_glide, |id, l, _| {
-            events.push((id.to_owned(), l));
-        });
-        assert!(scroller.gliding());
-        let rev =
-            scroller.wheel_with("t1", 4.0, DeltaMode::Line, cell, 910.0, line_glide, |id, l, _| {
+        scroller.wheel_with(
+            "t1",
+            -6.0,
+            DeltaMode::Line,
+            cell,
+            900.0,
+            line_glide,
+            |id, l, _| {
                 events.push((id.to_owned(), l));
-            });
+            },
+        );
+        assert!(scroller.gliding());
+        let rev = scroller.wheel_with(
+            "t1",
+            4.0,
+            DeltaMode::Line,
+            cell,
+            910.0,
+            line_glide,
+            |id, l, _| {
+                events.push((id.to_owned(), l));
+            },
+        );
         assert_eq!(rev, -1);
         while scroller.gliding() {
             scroller.step_with(1.0 / 60.0, |id, l, _| events.push((id.to_owned(), l)));
@@ -814,8 +863,14 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(scroller.wheel("t1", 0.0, DeltaMode::Pixel, cell, 100.0, opts), 0);
-        assert_eq!(scroller.wheel("t1", -100.0, DeltaMode::Pixel, cell, 110.0, opts), 1);
+        assert_eq!(
+            scroller.wheel("t1", 0.0, DeltaMode::Pixel, cell, 100.0, opts),
+            0
+        );
+        assert_eq!(
+            scroller.wheel("t1", -100.0, DeltaMode::Pixel, cell, 110.0, opts),
+            1
+        );
         assert!(scroller.gliding());
 
         // Resetting (e.g. when typing a key or changing focus) cancels remaining momentum.
@@ -1014,9 +1069,15 @@ mod tests {
             glide: true,
             ..Default::default()
         };
-        assert_eq!(scroller.wheel("t1", -15.0, DeltaMode::Pixel, cell, 10.0, opts), 0);
+        assert_eq!(
+            scroller.wheel("t1", -15.0, DeltaMode::Pixel, cell, 10.0, opts),
+            0
+        );
         assert_eq!(scroller.active_id(), Some("t1"));
-        assert_eq!(scroller.wheel("t2", -6.0, DeltaMode::Pixel, cell, 18.0, opts), 0);
+        assert_eq!(
+            scroller.wheel("t2", -6.0, DeltaMode::Pixel, cell, 18.0, opts),
+            0
+        );
         assert_eq!(scroller.active_id(), Some("t2"));
 
         // Regripping after > 250 ms once the quenched stream decayed near rest (< 4 px)

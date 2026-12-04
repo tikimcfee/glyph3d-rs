@@ -3,8 +3,8 @@
 //! Provides forward application of agent edits (`old_string` -> `new_string`, hunks)
 //! and reverse reconstruction (`reconstructBase`: $R_{k-1} \leftarrow \text{reversePatch}(R_k)$).
 
-use crate::agent_transcript::DiffHunkRecord;
 use super::types::DiffStats;
+use crate::agent_transcript::DiffHunkRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
@@ -19,7 +19,10 @@ impl std::fmt::Display for PatchError {
         match self {
             Self::TargetNotFound => write!(f, "Target string to replace not found in source text"),
             Self::AmbiguousTarget(count) => {
-                write!(f, "Target string matched {count} times with replace_all=false")
+                write!(
+                    f,
+                    "Target string matched {count} times with replace_all=false"
+                )
             }
             Self::LineOutOfBounds { line, total } => {
                 write!(f, "Hunk line {line} exceeds source total lines {total}")

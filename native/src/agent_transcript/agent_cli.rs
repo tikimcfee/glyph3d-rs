@@ -40,7 +40,10 @@ impl Default for AgentCli {
 
 impl AgentCli {
     pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self { program: program.into(), app_config: None }
+        Self {
+            program: program.into(),
+            app_config: None,
+        }
     }
 
     /// The `agent` a launch config names (else `agent` on PATH), with its
@@ -48,7 +51,11 @@ impl AgentCli {
     /// config in the temp dir, named by its content's hash so two
     /// renderers with different configs never share one.
     pub fn from_launch_config(cfg: &LaunchConfig) -> Result<Self, String> {
-        let mut cli = Self::new(cfg.agent_binary.clone().unwrap_or_else(|| PathBuf::from("agent")));
+        let mut cli = Self::new(
+            cfg.agent_binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("agent")),
+        );
         let mut dirs = serde_json::Map::new();
         for (key, dir) in [
             ("claude_projects_dir", &cfg.claude_projects_dir),
@@ -57,17 +64,27 @@ impl AgentCli {
         ] {
             if let Some(dir) = dir {
                 // As written: rmuxai expands a leading `~` itself.
-                dirs.insert(key.to_string(), serde_json::Value::String(dir.to_string_lossy().into_owned()));
+                dirs.insert(
+                    key.to_string(),
+                    serde_json::Value::String(dir.to_string_lossy().into_owned()),
+                );
             }
         }
         if dirs.is_empty() {
             return Ok(cli);
         }
-        let json = serde_json::to_string_pretty(&serde_json::Value::Object(dirs)).expect("a JSON map serializes");
-        let hash = json.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        let json = serde_json::to_string_pretty(&serde_json::Value::Object(dirs))
+            .expect("a JSON map serializes");
+        let hash = json.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+        });
         let path = std::env::temp_dir().join(format!("glyph3d-rmuxai-{hash:016x}.json"));
-        std::fs::write(&path, json)
-            .map_err(|e| format!("could not write the agent CLI's app config {}: {e}", path.display()))?;
+        std::fs::write(&path, json).map_err(|e| {
+            format!(
+                "could not write the agent CLI's app config {}: {e}",
+                path.display()
+            )
+        })?;
         cli.app_config = Some(path);
         Ok(cli)
     }
@@ -103,7 +120,11 @@ impl AgentCli {
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("`{line}` failed ({}): {}", out.status, stderr.trim()));
+            return Err(format!(
+                "`{line}` failed ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
         }
         Ok(out.stdout)
     }
@@ -112,27 +133,39 @@ impl AgentCli {
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
         let args = ["sessions", "--json"];
         let stdout = self.run(&args)?;
-        serde_json::from_slice(&stdout)
-            .map_err(|e| format!("`{}` printed something that is not a session list: {e}", self.describe(&args)))
+        serde_json::from_slice(&stdout).map_err(|e| {
+            format!(
+                "`{}` printed something that is not a session list: {e}",
+                self.describe(&args)
+            )
+        })
     }
 
     /// Where rmuxai looks for each harness's sessions, in its scan order.
     pub fn dirs(&self) -> Result<Vec<SessionDir>, String> {
         let args = ["sessions", "--dirs", "--json"];
         let stdout = self.run(&args)?;
-        serde_json::from_slice(&stdout)
-            .map_err(|e| format!("`{}` printed something that is not a directory list: {e}", self.describe(&args)))
+        serde_json::from_slice(&stdout).map_err(|e| {
+            format!(
+                "`{}` printed something that is not a directory list: {e}",
+                self.describe(&args)
+            )
+        })
     }
 
     /// One session's events: `session` is a session id (or the start of
     /// only one), a workgroup agent's name, or a transcript's path.
     pub fn transcript(&self, session: &str) -> Result<AgentSession, String> {
         if session.trim().is_empty() {
-            return Err("no agent session named: give a session id, an agent's name or a transcript path".into());
+            return Err(
+                "no agent session named: give a session id, an agent's name or a transcript path"
+                    .into(),
+            );
         }
         let args = ["transcript", session];
         let stdout = self.run(&args)?;
-        AgentSession::read_stream(stdout.as_slice()).map_err(|e| format!("`{}`: {e}", self.describe(&args)))
+        AgentSession::read_stream(stdout.as_slice())
+            .map_err(|e| format!("`{}`: {e}", self.describe(&args)))
     }
 }
 
@@ -158,7 +191,10 @@ pub fn describe_dirs(dirs: &[SessionDir]) -> String {
     let home = crate::launch_config::home_dir();
     dirs.iter()
         .map(|d| {
-            let path = match home.as_deref().and_then(|h| std::path::Path::new(&d.path).strip_prefix(h).ok()) {
+            let path = match home
+                .as_deref()
+                .and_then(|h| std::path::Path::new(&d.path).strip_prefix(h).ok())
+            {
                 Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
                 Some(rest) => format!("~/{}", rest.display()),
                 None => d.path.clone(),
@@ -176,7 +212,11 @@ pub fn describe_dirs(dirs: &[SessionDir]) -> String {
 /// whose parent isn't listed stands on its own.
 pub fn nest_subagents(sessions: &[SessionInfo]) -> Vec<(&SessionInfo, Vec<&SessionInfo>)> {
     let openable: Vec<&SessionInfo> = sessions.iter().filter(|s| !s.path.is_empty()).collect();
-    let listed = |id: &str, harness: &str| openable.iter().any(|s| s.session_id == id && s.harness == harness);
+    let listed = |id: &str, harness: &str| {
+        openable
+            .iter()
+            .any(|s| s.session_id == id && s.harness == harness)
+    };
     let mut out: Vec<(&SessionInfo, Vec<&SessionInfo>)> = Vec::new();
     for s in &openable {
         match &s.parent_session {
@@ -202,7 +242,13 @@ pub fn nest_subagents(sessions: &[SessionInfo]) -> Vec<(&SessionInfo, Vec<&Sessi
 pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     let b = s.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
@@ -223,11 +269,20 @@ pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
         b'Z' | b'z' if i + 1 == b.len() => 0,
         sign @ (b'+' | b'-') if b.len() == i + 6 && b[i + 3] == b':' => {
             let off = num(i + 1..i + 3)? * 3600 + num(i + 4..i + 6)? * 60;
-            if *sign == b'+' { off } else { -off }
+            if *sign == b'+' {
+                off
+            } else {
+                -off
+            }
         }
         _ => return None,
     };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
     // Days from 1970-01-01 (Howard Hinnant's days_from_civil).

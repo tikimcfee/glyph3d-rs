@@ -217,7 +217,14 @@ const fn gen_table() -> Table {
         single(&mut t, 0x5C, source, S::Ground, A::EscDispatch);
 
         // => escape_intermediate
-        range(&mut t, 0x20, 0x2F, source, S::EscapeIntermediate, A::Collect);
+        range(
+            &mut t,
+            0x20,
+            0x2F,
+            source,
+            S::EscapeIntermediate,
+            A::Collect,
+        );
 
         // => sos_pm_apc_string
         single(&mut t, 0x58, source, S::SosPmApcString, A::Nop);
@@ -1094,7 +1101,10 @@ mod tests {
     fn csi_sgr_mixed_colon_and_semicolon_underline_bg_fg() {
         let mut p = Parser::new();
         let _ = p.next(0x1B);
-        feed_silent(&mut p, "[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136");
+        feed_silent(
+            &mut p,
+            "[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136",
+        );
 
         let a = p.next(b'm');
         assert_eq!(p.state, State::Ground);

@@ -520,11 +520,7 @@ mod tests {
         }
     }
 
-    const RED: Rgb = Rgb {
-        r: 255,
-        g: 0,
-        b: 0,
-    };
+    const RED: Rgb = Rgb { r: 255, g: 0, b: 0 };
     const BLUE: Rgb = Rgb { r: 0, g: 0, b: 255 };
 
     // ---- OSC 0/1/2: titles -------------------------------------------
@@ -585,7 +581,10 @@ mod tests {
 
     #[test]
     fn osc2_change_window_title_empty() {
-        assert_eq!(osc("2;"), Some(OscCommand::ChangeWindowTitle(String::new())));
+        assert_eq!(
+            osc("2;"),
+            Some(OscCommand::ChangeWindowTitle(String::new()))
+        );
     }
 
     #[test]
@@ -755,7 +754,10 @@ mod tests {
             ("11", ColorKind::Background),
             ("12", ColorKind::Cursor),
         ] {
-            assert_eq!(colors(&format!("{code};red")), vec![ColorOp::Set(kind, RED)]);
+            assert_eq!(
+                colors(&format!("{code};red")),
+                vec![ColorOp::Set(kind, RED)]
+            );
         }
     }
 
@@ -1374,7 +1376,10 @@ mod tests {
         for b in b"2;ok" {
             p.next(*b);
         }
-        assert_eq!(p.end(None), Some(OscCommand::ChangeWindowTitle("ok".into())));
+        assert_eq!(
+            p.end(None),
+            Some(OscCommand::ChangeWindowTitle("ok".into()))
+        );
     }
 
     #[test]
@@ -1387,7 +1392,10 @@ mod tests {
         for b in b"2;ok" {
             p.next(*b);
         }
-        assert_eq!(p.end(None), Some(OscCommand::ChangeWindowTitle("ok".into())));
+        assert_eq!(
+            p.end(None),
+            Some(OscCommand::ChangeWindowTitle("ok".into()))
+        );
     }
 
     #[test]

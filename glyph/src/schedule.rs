@@ -18,8 +18,8 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::manifest::{provides, Gate, Manifest};
-use crate::paths::{keep, root, scratch, step};
 use crate::paths::self_exe;
+use crate::paths::{keep, root, scratch, step};
 
 /// What one gate did.
 pub(crate) struct Ran {
@@ -67,7 +67,11 @@ fn waits_for(m: &Manifest, gates: &[&Gate]) -> Vec<Vec<usize>> {
         .enumerate()
         .map(|(i, g)| {
             (0..i)
-                .filter(|&j| provides(gates[j].kind, m).iter().any(|a| g.needs.iter().any(|n| n == a)))
+                .filter(|&j| {
+                    provides(gates[j].kind, m)
+                        .iter()
+                        .any(|a| g.needs.iter().any(|n| n == a))
+                })
                 .collect()
         })
         .collect()
@@ -93,7 +97,8 @@ pub(crate) fn run_gates(m: &Manifest, gates: &[&Gate], inner: bool) -> Vec<Ran> 
         while printed < gates.len() {
             for i in 0..gates.len() {
                 let ready = !started[i] && waits[i].iter().all(|&j| done[j].is_some());
-                let apart = (0..gates.len()).any(|j| running[j] && !may_overlap(gates[i], gates[j]));
+                let apart =
+                    (0..gates.len()).any(|j| running[j] && !may_overlap(gates[i], gates[j]));
                 if !ready || apart {
                     continue;
                 }
@@ -106,16 +111,31 @@ pub(crate) fn run_gates(m: &Manifest, gates: &[&Gate], inner: bool) -> Vec<Ran> 
                     let _ = tx.send((i, ok, out, t.elapsed().as_secs_f64()));
                 });
             }
-            let Ok((i, ok, out, secs)) = rx.recv() else { break };
+            let Ok((i, ok, out, secs)) = rx.recv() else {
+                break;
+            };
             running[i] = false;
             // The child's whole output, beside whatever its own gate kept
             // of the commands under it.
-            let out = if ok { out } else { format!("{out}      full output kept: {}\n", keep(&gates[i].name, &out)) };
+            let out = if ok {
+                out
+            } else {
+                format!(
+                    "{out}      full output kept: {}\n",
+                    keep(&gates[i].name, &out)
+                )
+            };
             done[i] = Some((ok, out, secs));
             while printed < gates.len() {
-                let Some((_, out, secs)) = &done[printed] else { break };
+                let Some((_, out, secs)) = &done[printed] else {
+                    break;
+                };
                 let g = gates[printed];
-                step(&format!("{} — {}", g.name, g.compare.as_deref().unwrap_or("")));
+                step(&format!(
+                    "{} — {}",
+                    g.name,
+                    g.compare.as_deref().unwrap_or("")
+                ));
                 print!("{out}");
                 if !out.ends_with('\n') && !out.is_empty() {
                     println!();
@@ -128,15 +148,33 @@ pub(crate) fn run_gates(m: &Manifest, gates: &[&Gate], inner: bool) -> Vec<Ran> 
     if runner != self_exe() {
         let _ = std::fs::remove_file(&runner);
     }
-    done.into_iter().map(|d| d.map_or(Ran { ok: false, secs: 0.0 }, |(ok, _, secs)| Ran { ok, secs })).collect()
+    done.into_iter()
+        .map(|d| {
+            d.map_or(
+                Ran {
+                    ok: false,
+                    secs: 0.0,
+                },
+                |(ok, _, secs)| Ran { ok, secs },
+            )
+        })
+        .collect()
 }
 
 /// The TIME line: where a run's seconds went.
 pub(crate) fn time_line(gates: &[&Gate], ran: &[Ran], products: f64, wall: f64) -> String {
     let summed: f64 = ran.iter().map(|r| r.secs).sum();
-    let mut slowest: Vec<(&str, f64)> = gates.iter().zip(ran).map(|(g, r)| (g.name.as_str(), r.secs)).collect();
+    let mut slowest: Vec<(&str, f64)> = gates
+        .iter()
+        .zip(ran)
+        .map(|(g, r)| (g.name.as_str(), r.secs))
+        .collect();
     slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let top: Vec<String> = slowest.iter().take(4).map(|(n, t)| format!("{n} {t:.0}s")).collect();
+    let top: Vec<String> = slowest
+        .iter()
+        .take(4)
+        .map(|(n, t)| format!("{n} {t:.0}s"))
+        .collect();
     format!(
         "TIME      {wall:.0}s wall: products {products:.0}s, then {} gates in {:.0}s ({summed:.0}s of gate time at once); slowest: {}",
         gates.len(),
@@ -159,8 +197,14 @@ mod tests {
         let gates: Vec<&Gate> = m.gate.iter().collect();
         let waits = waits_for(&m, &gates);
         let named = |name: &str| {
-            let i = gates.iter().position(|g| g.name == name).expect("a declared gate");
-            waits[i].iter().map(|&j| gates[j].name.as_str()).collect::<Vec<_>>()
+            let i = gates
+                .iter()
+                .position(|g| g.name == name)
+                .expect("a declared gate");
+            waits[i]
+                .iter()
+                .map(|&j| gates[j].name.as_str())
+                .collect::<Vec<_>>()
         };
         assert_eq!(named("reference-port"), ["committed-artifacts"]);
         assert_eq!(named("hyper-oracle"), ["committed-artifacts"]);
@@ -174,10 +218,21 @@ mod tests {
     #[test]
     fn the_gpu_gates_stay_apart_from_cargo_test_only() {
         let m = load().expect("build.toml loads");
-        let g = |name: &str| m.gate.iter().find(|g| g.name == name).expect("a declared gate");
+        let g = |name: &str| {
+            m.gate
+                .iter()
+                .find(|g| g.name == name)
+                .expect("a declared gate")
+        };
         for name in ["pixel-ab", "pick-oracle"] {
-            assert!(!may_overlap(g(name), g("cargo-test")), "{name} beside cargo-test");
-            assert!(!may_overlap(g("cargo-test"), g(name)), "cargo-test beside {name}");
+            assert!(
+                !may_overlap(g(name), g("cargo-test")),
+                "{name} beside cargo-test"
+            );
+            assert!(
+                !may_overlap(g("cargo-test"), g(name)),
+                "cargo-test beside {name}"
+            );
         }
         assert!(may_overlap(g("pixel-ab"), g("pick-oracle")));
         assert!(may_overlap(g("hyper-oracle"), g("cargo-test")));

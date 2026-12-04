@@ -590,7 +590,8 @@ impl FleetState {
         let mut any_changed = false;
         let stream = serde_json::Deserializer::from_slice(raw).into_iter::<ExportLine>();
         for (idx, item) in stream.enumerate() {
-            let line = item.map_err(|e| format!("export object {}: invalid export JSON: {e}", idx + 1))?;
+            let line =
+                item.map_err(|e| format!("export object {}: invalid export JSON: {e}", idx + 1))?;
             if self.apply_export(line)? {
                 any_changed = true;
             }
@@ -803,7 +804,11 @@ struct FleetJsonAgent {
     children: Vec<FleetJsonAgent>,
 }
 
-fn collect_fleet_models(host: &str, agents: &[FleetJsonAgent], out: &mut HashMap<(String, String), String>) {
+fn collect_fleet_models(
+    host: &str,
+    agents: &[FleetJsonAgent],
+    out: &mut HashMap<(String, String), String>,
+) {
     for a in agents {
         if !a.name.is_empty() && !a.model.is_empty() {
             out.insert((host.to_string(), a.name.clone()), a.model.clone());
@@ -902,7 +907,14 @@ impl FleetFollower {
     /// The messages seen for the first time since the last call, oldest first,
     /// each with whether it arrived live or in a snapshot's backlog.
     pub fn drain_messages(&self) -> Vec<(FleetMessage, bool)> {
-        std::mem::take(&mut self.shared.0.lock().expect("fleet follower mutex poisoned").messages)
+        std::mem::take(
+            &mut self
+                .shared
+                .0
+                .lock()
+                .expect("fleet follower mutex poisoned")
+                .messages,
+        )
     }
 
     /// Latest published [`FleetSnapshot`].
@@ -1069,17 +1081,16 @@ fn run_fleet_loop(
                                 Ok(true) => {
                                     let snap = state.snapshot().clone();
                                     {
-                                        let mut guard = shared
-                                            .0
-                                            .lock()
-                                            .expect("fleet follower mutex poisoned");
+                                        let mut guard =
+                                            shared.0.lock().expect("fleet follower mutex poisoned");
                                         if guard.stopped {
                                             break;
                                         }
                                         guard.snap = snap;
                                         guard.last_error = None;
                                         guard.down_since = None;
-                                        change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                        change_seq
+                                            .fetch_add(1, std::sync::atomic::Ordering::Release);
                                     }
                                     wake();
                                 }
@@ -1091,14 +1102,13 @@ fn run_fleet_loop(
                                 // the feed was down for good.
                                 Ok(false) if is_snapshot => {
                                     let cleared = {
-                                        let mut guard = shared
-                                            .0
-                                            .lock()
-                                            .expect("fleet follower mutex poisoned");
+                                        let mut guard =
+                                            shared.0.lock().expect("fleet follower mutex poisoned");
                                         let was_down = guard.down_since.take().is_some();
                                         let changed = guard.last_error.take().is_some() || was_down;
                                         if changed {
-                                            change_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                            change_seq
+                                                .fetch_add(1, std::sync::atomic::Ordering::Release);
                                         }
                                         changed
                                     };
@@ -1119,7 +1129,8 @@ fn run_fleet_loop(
                             let fresh = state.take_messages();
                             if !fresh.is_empty() {
                                 {
-                                    let mut guard = shared.0.lock().expect("fleet follower mutex poisoned");
+                                    let mut guard =
+                                        shared.0.lock().expect("fleet follower mutex poisoned");
                                     guard.messages.extend(fresh);
                                     // A window that never drains (no graph) keeps the newest.
                                     let over = guard.messages.len().saturating_sub(SEEN_MESSAGES);
@@ -1253,7 +1264,14 @@ mod tests {
         st.apply_line(snapshot).unwrap();
         let backlog = st.take_messages();
         assert_eq!(backlog.len(), 1, "two steps of one message are one message");
-        assert_eq!((backlog[0].0.from.as_str(), backlog[0].0.to.as_str(), backlog[0].1), ("lead@laptop-2", "helper@laptop-2", false));
+        assert_eq!(
+            (
+                backlog[0].0.from.as_str(),
+                backlog[0].0.to.as_str(),
+                backlog[0].1
+            ),
+            ("lead@laptop-2", "helper@laptop-2", false)
+        );
 
         // A peer's line, held then delivered: live, once. A message line is no error.
         let held = r#"{"type":"message","id":4479,"msg":"workstation:9","origin":"workstation","from":"person@tinybot","to":"lead@laptop-2","at":"2026-11-28T20:01:00Z","state":"held","via":"bus","preview":"[redacted: token]"}"#;
@@ -1323,7 +1341,10 @@ mod tests {
                 {"name":"worker","host":"workstation","store":"/s/a","parent":"lead","backend":"agy","session":"worker","created_at":"2026-10-12T10:01:00Z","live":true,"attached":true,"status":"processing","tool":"Bash","tool_input":"cargo test","dialect":"agy","transcript":"/brain/uuid/.system_generated/logs/transcript.jsonl"}
             ]}"#,
         ));
-        assert!(!apply(&mut st, r#"{"type":"unrecorded","session":"stray"}"#));
+        assert!(!apply(
+            &mut st,
+            r#"{"type":"unrecorded","session":"stray"}"#
+        ));
         assert_eq!(st.snapshot().gen, 1);
 
         // Second store appears with an older departed "lead" -> live "lead" in /s/a wins.
@@ -1395,7 +1416,11 @@ mod tests {
         let groups = snap.by_host();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].host, "workstation");
-        assert_eq!(groups[0].agents.len(), 1, "departed worker excluded from by_host");
+        assert_eq!(
+            groups[0].agents.len(),
+            1,
+            "departed worker excluded from by_host"
+        );
         assert_eq!(groups[1].host, "far-host");
         assert_eq!(
             groups[1]
@@ -1408,7 +1433,9 @@ mod tests {
 
         // A line type (or a field) this fold does not know yet is skipped, not an error.
         let prev_gen = st.snapshot().gen;
-        assert!(!st.apply_line(r#"{"type":"mystery","novel":{"x":1}}"#).unwrap());
+        assert!(!st
+            .apply_line(r#"{"type":"mystery","novel":{"x":1}}"#)
+            .unwrap());
         assert_eq!(st.snapshot().gen, prev_gen);
 
         // Pretty-printed multi-line JSON (as emitted by `agent export --json` without `--follow`):
@@ -1438,7 +1465,14 @@ mod tests {
     }
 
     /// One agent object as `agent export` prints it, every field present.
-    fn export_agent(name: &str, run: u64, live: bool, attached: bool, status: &str, rest: &str) -> String {
+    fn export_agent(
+        name: &str,
+        run: u64,
+        live: bool,
+        attached: bool,
+        status: &str,
+        rest: &str,
+    ) -> String {
         format!(
             r#"{{"name":"{name}","host":"laptop-2","kind":"termd","run":{run},"parent":"lead","backend":"claude","session":"agent-{name}","namespace":"agents","store":"/s/main","cwd":"/repo","created_at":"2026-11-27T19:01:44.945484Z","live":{live},"attached":{attached},"resumable":false,"status":"{status}"{rest}}}"#
         )
@@ -1478,7 +1512,14 @@ mod tests {
         let snapshot = format!(
             r#"{{"type":"snapshot","host":"laptop-2","stores":[{{"dir":"/s/main","this":true,"cursor":65740,"events":true}}],"hosts":[],"agents":[{},{}],"unrecorded":[]}}"#,
             export_agent("lead", 79, true, true, "idle", ""),
-            export_agent("helper", 95, true, true, "processing", r#","event":"PostToolUse","tool":"Bash""#),
+            export_agent(
+                "helper",
+                95,
+                true,
+                true,
+                "processing",
+                r#","event":"PostToolUse","tool":"Bash""#
+            ),
         );
         assert!(st.apply_line(&snapshot).unwrap());
         assert_eq!(
@@ -1494,11 +1535,25 @@ mod tests {
             "changed",
             65750,
             "status",
-            &export_agent("helper", 95, true, true, "idle", r#","event":"Stop","detail":"turn finished""#),
+            &export_agent(
+                "helper",
+                95,
+                true,
+                true,
+                "idle",
+                r#","event":"Stop","detail":"turn finished""#,
+            ),
         );
-        assert!(st.apply_line(&idle).unwrap(), "a changed line as the CLI prints it must fold");
+        assert!(
+            st.apply_line(&idle).unwrap(),
+            "a changed line as the CLI prints it must fold"
+        );
         assert_eq!(
-            st.snapshot().local_agent("helper").unwrap().status.as_deref(),
+            st.snapshot()
+                .local_agent("helper")
+                .unwrap()
+                .status
+                .as_deref(),
             Some("idle")
         );
 
@@ -1507,7 +1562,14 @@ mod tests {
             "changed",
             65782,
             "status",
-            &export_agent("helper", 95, true, true, "ended", r#","end_reason":"quit","event":"SessionEnd""#),
+            &export_agent(
+                "helper",
+                95,
+                true,
+                true,
+                "ended",
+                r#","end_reason":"quit","event":"SessionEnd""#,
+            ),
         );
         assert!(st.apply_line(&quit).unwrap());
         let removed = event_line(
@@ -1541,9 +1603,19 @@ mod tests {
             "changed",
             65790,
             "status",
-            &export_agent("helper", 95, true, false, "processing", r#","event":"PostToolUse""#),
+            &export_agent(
+                "helper",
+                95,
+                true,
+                false,
+                "processing",
+                r#","event":"PostToolUse""#,
+            ),
         );
-        assert!(!st.apply_line(&late).unwrap(), "a late report of a departed run changes nothing");
+        assert!(
+            !st.apply_line(&late).unwrap(),
+            "a late report of a departed run changes nothing"
+        );
         assert!(!st.snapshot().local_agent("helper").unwrap().live);
         assert_eq!(live_rows(st.snapshot()).len(), 1);
 
@@ -1568,7 +1640,9 @@ mod tests {
             .apply_line(r#"{"type":"store","store":{"dir":"/s/other","cursor":0,"events":false},"agents":[]}"#)
             .unwrap());
         assert_eq!(st.snapshot().dirs, vec!["/s/main", "/s/other"]);
-        assert!(st.apply_line(r#"{"type":"store","store":"/s/other","agents":[]}"#).is_err());
+        assert!(st
+            .apply_line(r#"{"type":"store","store":"/s/other","agents":[]}"#)
+            .is_err());
     }
 
     /// An agent whose record is live but whose terminal session is gone (its `g3d-termd` was
@@ -1581,7 +1655,14 @@ mod tests {
         let snapshot = format!(
             r#"{{"type":"snapshot","host":"laptop-2","stores":[{{"dir":"/s/main"}}],"agents":[{},{},{}]}}"#,
             export_agent("stranded", 7, true, false, "processing", ""),
-            export_agent("quit-in-pane", 8, true, true, "ended", r#","end_reason":"quit""#),
+            export_agent(
+                "quit-in-pane",
+                8,
+                true,
+                true,
+                "ended",
+                r#","end_reason":"quit""#
+            ),
             export_agent("working", 9, true, true, "processing", ""),
         );
         assert!(st.apply_line(&snapshot).unwrap());
@@ -1599,7 +1680,10 @@ mod tests {
             (Some("ended"), Some("quit")),
             "an end the agent reported keeps its own reason"
         );
-        assert_eq!(snap.local_agent("working").unwrap().status.as_deref(), Some("processing"));
+        assert_eq!(
+            snap.local_agent("working").unwrap().status.as_deref(),
+            Some("processing")
+        );
 
         // Another host resolves its own agents' status, so what it sends stands: one that
         // predates `attached` leaves it out (unknown, not gone).
@@ -1629,7 +1713,11 @@ mod tests {
         );
         assert!(st.apply_line(&back).unwrap());
         assert_eq!(
-            st.snapshot().local_agent("stranded").unwrap().status.as_deref(),
+            st.snapshot()
+                .local_agent("stranded")
+                .unwrap()
+                .status
+                .as_deref(),
             Some("processing")
         );
     }
@@ -1644,13 +1732,27 @@ mod tests {
         let lines = [
             format!(
                 r#"{{"type":"snapshot","host":"laptop-2","stores":[{{"dir":"/s/main","this":true,"cursor":65740,"events":true}}],"hosts":[],"agents":[{}],"unrecorded":[]}}"#,
-                export_agent("helper", 95, true, true, "processing", r#","event":"PostToolUse""#),
+                export_agent(
+                    "helper",
+                    95,
+                    true,
+                    true,
+                    "processing",
+                    r#","event":"PostToolUse""#
+                ),
             ),
             event_line(
                 "changed",
                 65782,
                 "status",
-                &export_agent("helper", 95, true, true, "ended", r#","end_reason":"quit","event":"SessionEnd""#),
+                &export_agent(
+                    "helper",
+                    95,
+                    true,
+                    true,
+                    "ended",
+                    r#","end_reason":"quit","event":"SessionEnd""#,
+                ),
             ),
             event_line(
                 "removed",
@@ -1672,7 +1774,11 @@ mod tests {
             &format!("#!/bin/sh\ncat '{}'\nexec sleep 60\n", stream.display()),
         );
 
-        let follower = FleetFollower::start(AgentCli::shell_script(&stub), FleetOptions::default(), || {});
+        let follower = FleetFollower::start(
+            AgentCli::shell_script(&stub),
+            FleetOptions::default(),
+            || {},
+        );
         wait_until("the removed line folded", || {
             follower
                 .snapshot()
@@ -1680,7 +1786,10 @@ mod tests {
                 .is_some_and(|a| !a.live)
         });
         let snap = follower.snapshot();
-        assert_eq!(snap.gen, 3, "the snapshot and both event lines each changed the fleet");
+        assert_eq!(
+            snap.gen, 3,
+            "the snapshot and both event lines each changed the fleet"
+        );
         assert_eq!(
             follower.last_error(),
             None,
@@ -1736,17 +1845,33 @@ mod tests {
 
         let started = SystemTime::now();
         wait_until("the first child's exit reported", || {
-            follower.last_error().is_some_and(|e| e.contains("bus went away"))
+            follower
+                .last_error()
+                .is_some_and(|e| e.contains("bus went away"))
         });
         assert_eq!(follower.snapshot().gen, 1);
         // Down, since a moment the caller can show: the fleet above is as of then.
-        let down = follower.down_since().expect("the feed is down between children");
+        let down = follower
+            .down_since()
+            .expect("the feed is down between children");
         assert!(down >= started && down <= SystemTime::now(), "{down:?}");
-        assert_eq!(follower.snapshot().local_agent("helper").unwrap().status.as_deref(), Some("idle"));
+        assert_eq!(
+            follower
+                .snapshot()
+                .local_agent("helper")
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("idle")
+        );
         wait_until("the restarted child's snapshot read", || {
             follower.restart_count() >= 1 && follower.last_error().is_none()
         });
-        assert_eq!(follower.down_since(), None, "a child is up and talking again");
+        assert_eq!(
+            follower.down_since(),
+            None,
+            "a child is up and talking again"
+        );
         assert_eq!(follower.snapshot().gen, 1, "the same fleet is not a change");
         assert_eq!(
             wakes.load(AtomicOrdering::SeqCst),
@@ -1793,7 +1918,11 @@ mod tests {
         });
         let first = follower.down_since().unwrap();
         wait_until("three failed restarts", || follower.restart_count() >= 3);
-        assert_eq!(follower.down_since(), Some(first), "down since the first failure");
+        assert_eq!(
+            follower.down_since(),
+            Some(first),
+            "down since the first failure"
+        );
         assert!(follower.last_error().is_some_and(|e| e.contains("no bus")));
         // The fleet it last read is still there to draw, marked as of `first`.
         assert_eq!(
@@ -1858,7 +1987,11 @@ mod tests {
         assert_eq!(follower.snapshot().gen, 2);
         assert_eq!(wakes.load(AtomicOrdering::SeqCst), 3);
         assert!(follower.restart_count() >= 1);
-        assert_eq!(follower.last_error(), None, "the restarted child's snapshot ends the error");
+        assert_eq!(
+            follower.last_error(),
+            None,
+            "the restarted child's snapshot ends the error"
+        );
         assert_eq!(follower.down_since(), None, "and the feed is up");
 
         wait_until("pid file written", || pid_file.is_file());
@@ -1908,11 +2041,15 @@ mod tests {
         }"#;
         let models = parse_fleet_models_json(raw).expect("valid fleet json");
         assert_eq!(
-            models.get(&("workstation".to_string(), "rmuxai-lead-client".to_string())).map(String::as_str),
+            models
+                .get(&("workstation".to_string(), "rmuxai-lead-client".to_string()))
+                .map(String::as_str),
             Some("claude-opus-5-5")
         );
         assert_eq!(
-            models.get(&("tinybot".to_string(), "lgtm-board".to_string())).map(String::as_str),
+            models
+                .get(&("tinybot".to_string(), "lgtm-board".to_string()))
+                .map(String::as_str),
             Some("gemini-4-neon-xhigh")
         );
         assert!(!models.contains_key(&("tinybot".to_string(), "tinybot-ui".to_string())));
@@ -1920,7 +2057,10 @@ mod tests {
         let mut state = FleetState::new();
         let line = r#"{"type":"snapshot","host":"mac","stores":[],"agents":[{"name":"coder","host":"mac","backend":"claude","model":"claude-opus-5-5","live":true,"status":"idle"}]}"#;
         assert!(state.apply_line(line).unwrap());
-        let coder = state.snapshot().local_agent("coder").expect("coder present");
+        let coder = state
+            .snapshot()
+            .local_agent("coder")
+            .expect("coder present");
         assert_eq!(coder.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(coder.backend, "claude");
     }

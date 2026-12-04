@@ -24,8 +24,17 @@ pub(crate) struct Unit {
 impl Unit {
     /// The file this unit names in reports: `glyph3d-native lib (test)`.
     pub(crate) fn label(&self) -> String {
-        let pkg = self.package_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        format!("{pkg} {} {}{}", self.kind, self.name, if self.harness { " (test)" } else { "" })
+        let pkg = self
+            .package_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!(
+            "{pkg} {} {}{}",
+            self.kind,
+            self.name,
+            if self.harness { " (test)" } else { "" }
+        )
     }
 
     /// The dep-info rustc wrote for this unit: every source file it read.
@@ -38,7 +47,9 @@ impl Unit {
             let file = f.file_name()?.to_string_lossy();
             let d = if dir.ends_with("deps") {
                 let stem = match file.rsplit_once('.') {
-                    Some((stem, "rlib" | "rmeta" | "so" | "a")) => stem.strip_prefix("lib").unwrap_or(stem),
+                    Some((stem, "rlib" | "rmeta" | "so" | "a")) => {
+                        stem.strip_prefix("lib").unwrap_or(stem)
+                    }
                     _ => &file,
                 };
                 dir.join(format!("{stem}.d"))
@@ -61,7 +72,9 @@ pub(crate) fn test_build() -> Result<Vec<Unit>, String> {
     let mut units = Vec::new();
     let mut rendered = String::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         match msg["reason"].as_str() {
             Some("compiler-artifact") => {
                 let path = |v: &serde_json::Value| v.as_str().map(PathBuf::from);
@@ -69,11 +82,22 @@ pub(crate) fn test_build() -> Result<Vec<Unit>, String> {
                     package_dir: path(&msg["manifest_path"])
                         .and_then(|p| p.parent().map(Path::to_path_buf))
                         .unwrap_or_default(),
-                    kind: msg["target"]["kind"][0].as_str().unwrap_or_default().to_string(),
-                    name: msg["target"]["name"].as_str().unwrap_or_default().to_string(),
+                    kind: msg["target"]["kind"][0]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: msg["target"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
                     harness: msg["profile"]["test"].as_bool().unwrap_or(false),
                     executable: path(&msg["executable"]),
-                    filenames: msg["filenames"].as_array().into_iter().flatten().filter_map(path).collect(),
+                    filenames: msg["filenames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(path)
+                        .collect(),
                 });
             }
             Some("compiler-message") => {

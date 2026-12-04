@@ -25,12 +25,22 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Rect {
-        Rect { min_x, min_y, max_x, max_y }
+        Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
     }
 
     /// From a top-left corner and a size (y up: the rect hangs below `top`).
     pub fn from_top_left(left: f64, top: f64, w: f64, h: f64) -> Rect {
-        Rect { min_x: left, min_y: top - h, max_x: left + w, max_y: top }
+        Rect {
+            min_x: left,
+            min_y: top - h,
+            max_x: left + w,
+            max_y: top,
+        }
     }
 
     pub fn width(&self) -> f64 {
@@ -42,7 +52,10 @@ impl Rect {
     }
 
     pub fn centre(&self) -> Point {
-        Point { x: (self.min_x + self.max_x) * 0.5, y: (self.min_y + self.max_y) * 0.5 }
+        Point {
+            x: (self.min_x + self.max_x) * 0.5,
+            y: (self.min_y + self.max_y) * 0.5,
+        }
     }
 
     pub fn contains(&self, p: Point) -> bool {

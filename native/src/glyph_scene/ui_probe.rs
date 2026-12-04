@@ -56,7 +56,11 @@ mod lod_order_tests {
     fn an_ordered_set_is_untouched_whichever_handle_moved() {
         for moved in [LodHandle::TextDetail, LodHandle::ShowGlyphs] {
             assert_eq!(after(moved, 10.0, 1.0), (10.0, 1.0), "{moved:?}");
-            assert_eq!(after(moved, 1.0, 1.0), (1.0, 1.0), "{moved:?} (equal is ordered)");
+            assert_eq!(
+                after(moved, 1.0, 1.0),
+                (1.0, 1.0),
+                "{moved:?} (equal is ordered)"
+            );
         }
     }
 }
@@ -289,7 +293,13 @@ impl GlyphScene {
         let (file_backgrounds, file_bg_color, lod_min_px) = self
             .cull
             .as_ref()
-            .map(|c| (c.file_backgrounds.get(), c.file_bg_color.get(), c.lod_min_px.get()))
+            .map(|c| {
+                (
+                    c.file_backgrounds.get(),
+                    c.file_bg_color.get(),
+                    c.lod_min_px.get(),
+                )
+            })
             .unwrap_or_else(|| {
                 let s = crate::config::settings();
                 (false, s.glyph_scene.file_bg_color, s.lod.show_glyphs_px)

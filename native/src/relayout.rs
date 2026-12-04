@@ -21,7 +21,11 @@ pub struct RelayoutRequest {
     pub toggle_layout: bool,
     /// A session the F7 browser read (what `agent transcript` was given,
     /// the `agent` that read it, and what it read).
-    pub switch_agent_session: Option<(String, crate::agent_transcript::AgentCli, crate::agent_transcript::LoadedSession)>,
+    pub switch_agent_session: Option<(
+        String,
+        crate::agent_transcript::AgentCli,
+        crate::agent_transcript::LoadedSession,
+    )>,
     pub carrel_options: Option<crate::spatial_scene::CarrelLayoutOptions>,
     pub set_strategy: Option<crate::repo::Strategy>,
     pub set_field_mode: Option<glyph_field::GlyphFieldMode>,
@@ -75,13 +79,18 @@ pub fn rebuild_for_relayout(
             if *layout_options != new_opts {
                 *layout_options = new_opts;
                 changed = true;
-                note += &format!("carrel_options -> limit: {}, scroll: {} ", new_opts.deck_window_limit, new_opts.deck_scroll_offset);
+                note += &format!(
+                    "carrel_options -> limit: {}, scroll: {} ",
+                    new_opts.deck_window_limit, new_opts.deck_scroll_offset
+                );
             }
         }
     }
     // The z dial exists on repo scenes, and on text scenes since they became
     // one-file repo loads (2026-10-11).
-    if let SceneChoice::Repo { z_wrap_spacing, .. } | SceneChoice::Text { z_wrap_spacing, .. } = choice {
+    if let SceneChoice::Repo { z_wrap_spacing, .. } | SceneChoice::Text { z_wrap_spacing, .. } =
+        choice
+    {
         if let Some(new_z) = req.z_wrap_spacing {
             if z_wrap_spacing.to_bits() != new_z.to_bits() {
                 *z_wrap_spacing = new_z;
@@ -169,7 +178,10 @@ pub fn rebuild_for_relayout(
     let (mut scene, probe) = if probed {
         crate::build_scene_probed(load, choice, CameraMode::Fly, live_cull_opts)
     } else {
-        (crate::build_scene_with_options(load, choice, CameraMode::Fly, live_cull_opts), None)
+        (
+            crate::build_scene_with_options(load, choice, CameraMode::Fly, live_cull_opts),
+            None,
+        )
     };
     // The mode the scene BUILT is the one asked for since 2026-10-31 (a file
     // past the Derived lanes is laid out empty, `layout_hyper::

@@ -19,7 +19,7 @@ use crate::gpu::GpuContext;
 #[cfg(feature = "wgpu")]
 use super::camera::WallCamera;
 #[cfg(feature = "wgpu")]
-use super::renderer::{TerminalDraw, WallRenderer, WallStyle, render_wall_to_png};
+use super::renderer::{render_wall_to_png, TerminalDraw, WallRenderer, WallStyle};
 
 /// Feed `bytes` through a passive [`Vt`] emulator of `cols` × `rows` cells under the
 /// wall's default [`Theme`] and return the resolved [`Screen`].
@@ -90,7 +90,10 @@ pub fn render_replay_offscreen(
         ctx,
         &mut renderer,
         &camera,
-        &super::renderer::WallFrame { terminals: &draws, ..Default::default() },
+        &super::renderer::WallFrame {
+            terminals: &draws,
+            ..Default::default()
+        },
         (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
         frames,
         path,

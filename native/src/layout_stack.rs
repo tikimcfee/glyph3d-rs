@@ -61,7 +61,11 @@ pub struct LayoutZone {
 }
 
 impl LayoutZone {
-    pub fn new(id: impl Into<String>, title: impl Into<String>, strategy: SpatialLayoutStrategy) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        strategy: SpatialLayoutStrategy,
+    ) -> Self {
         Self {
             id: id.into(),
             title: title.into(),
@@ -173,7 +177,9 @@ impl LayoutController {
 
     /// Dynamically assign a file to a specific zone / carrel.
     pub fn assign_file(&mut self, rel_path: impl Into<String>, zone_id: impl Into<String>) {
-        self.stack.file_to_zone.insert(rel_path.into(), zone_id.into());
+        self.stack
+            .file_to_zone
+            .insert(rel_path.into(), zone_id.into());
     }
 
     /// Remove a file's custom zone assignment, reverting to default grouping.
@@ -192,7 +198,9 @@ impl LayoutController {
         if let Some(pos) = self.stack.zones.iter().position(|z| z.id == id_str) {
             return &mut self.stack.zones[pos];
         }
-        self.stack.zones.push(LayoutZone::new(id_str, title, strategy));
+        self.stack
+            .zones
+            .push(LayoutZone::new(id_str, title, strategy));
         self.stack.zones.last_mut().expect("just pushed")
     }
 
@@ -249,7 +257,10 @@ impl LayoutController {
     /// Retrieve the world-space translation for a zone entity.
     pub fn zone_world_translation(&self, zone_id: &str) -> Option<[f32; 3]> {
         let entity = *self.zone_entities.get(zone_id)?;
-        let gtf = self.scene.world.get::<bevy_transform::prelude::GlobalTransform>(entity)?;
+        let gtf = self
+            .scene
+            .world
+            .get::<bevy_transform::prelude::GlobalTransform>(entity)?;
         Some(gtf.translation().into())
     }
 
@@ -280,7 +291,8 @@ impl LayoutController {
             Transform::IDENTITY,
             [0.0, 0.0],
         );
-        self.zone_entities.insert("base:shelf".to_string(), shelf_zone_node);
+        self.zone_entities
+            .insert("base:shelf".to_string(), shelf_zone_node);
 
         for (i, v) in views.iter().enumerate() {
             let file_node = self.scene.spawn_file_card(
@@ -299,7 +311,10 @@ impl LayoutController {
 
     /// Check if an active deck exists in the spatial scene. If not, returns None.
     pub fn active_deck_entity(&mut self) -> Option<Entity> {
-        let mut query = self.scene.world.query::<(Entity, &crate::spatial_scene::Deck)>();
+        let mut query = self
+            .scene
+            .world
+            .query::<(Entity, &crate::spatial_scene::Deck)>();
         query.iter(&self.scene.world).map(|(e, _)| e).next()
     }
 
@@ -309,7 +324,10 @@ impl LayoutController {
         if self.scene.deck_next_page(deck_e) {
             self.scene.update_transforms();
             let deck = self.scene.world.get::<crate::spatial_scene::Deck>(deck_e)?;
-            Some(format!("deck: turned page to {} in mode {:?}", deck.active_index, deck.mode))
+            Some(format!(
+                "deck: turned page to {} in mode {:?}",
+                deck.active_index, deck.mode
+            ))
         } else {
             None
         }
@@ -321,7 +339,10 @@ impl LayoutController {
         if self.scene.deck_prev_page(deck_e) {
             self.scene.update_transforms();
             let deck = self.scene.world.get::<crate::spatial_scene::Deck>(deck_e)?;
-            Some(format!("deck: turned page to {} in mode {:?}", deck.active_index, deck.mode))
+            Some(format!(
+                "deck: turned page to {} in mode {:?}",
+                deck.active_index, deck.mode
+            ))
         } else {
             None
         }
@@ -363,7 +384,8 @@ impl LayoutController {
             Transform::IDENTITY,
             [280.0, 160.0],
         );
-        self.zone_entities.insert("agent:carrel".to_string(), carrel_zone);
+        self.zone_entities
+            .insert("agent:carrel".to_string(), carrel_zone);
 
         // 1. Deck with 4 2-page Turn Cards
         let deck = self.scene.spawn_deck(
@@ -383,25 +405,14 @@ impl LayoutController {
         ];
 
         for (i, title) in titles.iter().enumerate() {
-            self.scene.spawn_agent_turn_card(
-                deck,
-                i,
-                i,
-                i,
-                [55.0, 36.0],
-                4.0,
-                *title,
-                None,
-            );
+            self.scene
+                .spawn_agent_turn_card(deck, i, i, i, [55.0, 36.0], 4.0, *title, None);
         }
 
         // 2. Workdesk for touched files placed adjacent along X
-        let workdesk = self.scene.spawn_workdesk(
-            carrel_zone,
-            "agent_touched_files",
-            [40.0, 40.0],
-            14.0,
-        );
+        let workdesk =
+            self.scene
+                .spawn_workdesk(carrel_zone, "agent_touched_files", [40.0, 40.0], 14.0);
         if let Some(mut tf) = self.scene.world.get_mut::<Transform>(workdesk) {
             tf.translation.x = 135.0;
         }
@@ -458,9 +469,15 @@ impl LayoutController {
             Transform::IDENTITY,
             [280.0, 160.0],
         );
-        self.zone_entities.insert("agent:carrel".to_string(), carrel_zone);
+        self.zone_entities
+            .insert("agent:carrel".to_string(), carrel_zone);
 
-        let carrel_e = self.scene.spawn_agent_carrel_with_options(carrel_zone, &session, &revision_engine, options);
+        let carrel_e = self.scene.spawn_agent_carrel_with_options(
+            carrel_zone,
+            &session,
+            &revision_engine,
+            options,
+        );
         self.active_carrel = Some(carrel_e);
         self.session = Some(session);
         self.revision_engine = Some(revision_engine);
@@ -486,17 +503,28 @@ impl LayoutController {
         let carrel_e = self.active_carrel?;
         let session = self.session.as_ref()?;
         let rev_engine = self.revision_engine.as_ref()?;
-        let old_opts = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e)?.layout_options;
+        let old_opts = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)?
+            .layout_options;
         let next_beat = self.scene.carrel_next_beat(carrel_e, session, rev_engine);
         self.scene.update_transforms();
-        if let Some(carrel) = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e) {
+        if let Some(carrel) = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)
+        {
             if carrel.layout_options != old_opts {
                 self.pending_carrel_options = Some(carrel.layout_options);
             }
         }
         let events = session.linearize_events(Some(rev_engine));
         let total = events.len();
-        let summary = events.get(next_beat).map(|e| e.summary()).unwrap_or_default();
+        let summary = events
+            .get(next_beat)
+            .map(|e| e.summary())
+            .unwrap_or_default();
         Some(format!(
             "carrel: beat {}/{} — \"{}\"",
             next_beat + 1,
@@ -510,17 +538,28 @@ impl LayoutController {
         let carrel_e = self.active_carrel?;
         let session = self.session.as_ref()?;
         let rev_engine = self.revision_engine.as_ref()?;
-        let old_opts = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e)?.layout_options;
+        let old_opts = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)?
+            .layout_options;
         let prev_beat = self.scene.carrel_prev_beat(carrel_e, session, rev_engine);
         self.scene.update_transforms();
-        if let Some(carrel) = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e) {
+        if let Some(carrel) = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)
+        {
             if carrel.layout_options != old_opts {
                 self.pending_carrel_options = Some(carrel.layout_options);
             }
         }
         let events = session.linearize_events(Some(rev_engine));
         let total = events.len();
-        let summary = events.get(prev_beat).map(|e| e.summary()).unwrap_or_default();
+        let summary = events
+            .get(prev_beat)
+            .map(|e| e.summary())
+            .unwrap_or_default();
         Some(format!(
             "carrel: beat {}/{} — \"{}\"",
             prev_beat + 1,
@@ -534,7 +573,8 @@ impl LayoutController {
         let carrel_e = self.active_carrel?;
         let session = self.session.as_ref()?;
         let rev_engine = self.revision_engine.as_ref()?;
-        self.scene.carrel_set_turn(carrel_e, turn_index, session, rev_engine);
+        self.scene
+            .carrel_set_turn(carrel_e, turn_index, session, rev_engine);
         self.scene.update_transforms();
         let total = session.turn_count();
         Some(format!("carrel: jump to turn {}/{}", turn_index + 1, total))
@@ -545,17 +585,29 @@ impl LayoutController {
         let carrel_e = self.active_carrel?;
         let session = self.session.as_ref()?;
         let rev_engine = self.revision_engine.as_ref()?;
-        let old_opts = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e)?.layout_options;
-        self.scene.carrel_set_beat(carrel_e, beat_index, session, rev_engine);
+        let old_opts = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)?
+            .layout_options;
+        self.scene
+            .carrel_set_beat(carrel_e, beat_index, session, rev_engine);
         self.scene.update_transforms();
-        if let Some(carrel) = self.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e) {
+        if let Some(carrel) = self
+            .scene
+            .world
+            .get::<crate::spatial_scene::AgentCarrel>(carrel_e)
+        {
             if carrel.layout_options != old_opts {
                 self.pending_carrel_options = Some(carrel.layout_options);
             }
         }
         let events = session.linearize_events(Some(rev_engine));
         let total = events.len();
-        let summary = events.get(beat_index).map(|e| e.summary()).unwrap_or_default();
+        let summary = events
+            .get(beat_index)
+            .map(|e| e.summary())
+            .unwrap_or_default();
         Some(format!(
             "carrel: beat {}/{} — \"{}\"",
             beat_index + 1,
@@ -564,7 +616,6 @@ impl LayoutController {
         ))
     }
 }
-
 
 #[cfg(test)]
 mod tests;

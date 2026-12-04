@@ -102,19 +102,35 @@ pub struct Fit {
 /// (max z — the reading surface; HyperLayout's wrap staircase recedes into
 /// −z from it) on the page plane, so the depth goes into the book instead of
 /// standing out in front of every page (`[library] depth_align`).
-pub fn contain_fit(min: [f32; 3], max: [f32; 3], page_w: f64, page_h: f64, max_upscale: f64, front: bool) -> Fit {
+pub fn contain_fit(
+    min: [f32; 3],
+    max: [f32; 3],
+    page_w: f64,
+    page_h: f64,
+    max_upscale: f64,
+    front: bool,
+) -> Fit {
     let (lo, hi) = (min.map(f64::from), max.map(f64::from));
     let empty = !(hi[0] > lo[0] || hi[1] > lo[1]);
     let w = (hi[0] - lo[0]).max(1e-6);
     let h = (hi[1] - lo[1]).max(1e-6);
     if empty {
-        return Fit { scale: 1.0, mount: [0.0; 3], content_w: w, content_h: h };
+        return Fit {
+            scale: 1.0,
+            mount: [0.0; 3],
+            content_w: w,
+            content_h: h,
+        };
     }
     let s = (page_w / w).min(page_h / h).min(max_upscale);
     let z_anchor = if front { hi[2] } else { (lo[2] + hi[2]) / 2.0 };
     Fit {
         scale: s,
-        mount: [-(lo[0] + hi[0]) / 2.0 * s, -(lo[1] + hi[1]) / 2.0 * s, -z_anchor * s],
+        mount: [
+            -(lo[0] + hi[0]) / 2.0 * s,
+            -(lo[1] + hi[1]) / 2.0 * s,
+            -z_anchor * s,
+        ],
         content_w: w,
         content_h: h,
     }

@@ -140,7 +140,11 @@ pub struct LayoutError {
 
 impl std::fmt::Display for LayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {} failed with status {}", self.backend, self.what, self.status)
+        write!(
+            f,
+            "[{}] {} failed with status {}",
+            self.backend, self.what, self.status
+        )
     }
 }
 impl std::error::Error for LayoutError {}
@@ -317,7 +321,10 @@ impl ItemParams {
             ("pages_wide", self.pages_wide),
         ] {
             if v < 0 {
-                return bad(&format!("{name} is {v}"), "page geometry counts are non-negative");
+                return bad(
+                    &format!("{name} is {v}"),
+                    "page geometry counts are non-negative",
+                );
             }
         }
         Ok(())
@@ -499,13 +506,22 @@ impl GlyphArena {
 
     /// Wrap a host Vec (the text and agent-session scenes stage from their own layout).
     pub fn from_vec(instances: Vec<GlyphInstance>) -> Self {
-        Self { instances, emitted: None }
+        Self {
+            instances,
+            emitted: None,
+        }
     }
 
     /// The emitted form: Pass 2's slots in the field's own format.
     pub fn from_emitted(emitted: EmittedSlots) -> Self {
-        assert!(emitted.len > 0, "an emitted arena with zero slots is the host form's job");
-        Self { instances: Vec::new(), emitted: Some(emitted) }
+        assert!(
+            emitted.len > 0,
+            "an emitted arena with zero slots is the host form's job"
+        );
+        Self {
+            instances: Vec::new(),
+            emitted: Some(emitted),
+        }
     }
 
     /// True on the emitted form: the field's own slots, no 48 B records.
@@ -576,7 +592,9 @@ impl GlyphArena {
         if colors.is_empty() || self.emitted.is_some() {
             return 0;
         }
-        let count = colors.len().min(self.instances.len().saturating_sub(slot_base));
+        let count = colors
+            .len()
+            .min(self.instances.len().saturating_sub(slot_base));
         for (i, &c) in colors.iter().take(count).enumerate() {
             self.instances[slot_base + i].color = c;
         }
@@ -727,8 +745,13 @@ impl LayoutEngine {
     /// A HyperLayout engine laying out for a field: it emits `field_mode`'s
     /// own slot format directly (20 B `DerivedSlot`s in host blocks), which
     /// the field then keeps with no transcode, checked against `home`.
-    pub fn hyper_for_field(home: crate::budget::SlotHome, field_mode: glyph_field::GlyphFieldMode) -> Self {
-        Self::Hyper(crate::layout_hyper::HyperLayout::for_field(home, field_mode))
+    pub fn hyper_for_field(
+        home: crate::budget::SlotHome,
+        field_mode: glyph_field::GlyphFieldMode,
+    ) -> Self {
+        Self::Hyper(crate::layout_hyper::HyperLayout::for_field(
+            home, field_mode,
+        ))
     }
 
     /// Sets prefetched inputs from the background prefetch thread for HyperLayout.
@@ -741,7 +764,6 @@ impl LayoutEngine {
     pub fn phases(&self) -> crate::repo::BackendPhases {
         crate::repo::BackendPhases::default()
     }
-
 }
 
 impl LayoutGlyphs for LayoutEngine {
@@ -880,7 +902,10 @@ pub(crate) fn compact_records_into(
             z_min: page_z_min,
             z_max: page_z_max,
         },
-        ink: InkExtent { min: ink_min, max: ink_max },
+        ink: InkExtent {
+            min: ink_min,
+            max: ink_max,
+        },
     }
 }
 
@@ -919,10 +944,7 @@ pub struct VerifyReport {
 /// placements close that, and records stay because they are the finest
 /// granularity available and they see blanks, which instances by construction
 /// cannot.
-pub fn diff_backends(
-    a: &BackendOutput<'_>,
-    b: &BackendOutput<'_>,
-) -> Result<VerifyReport, String> {
+pub fn diff_backends(a: &BackendOutput<'_>, b: &BackendOutput<'_>) -> Result<VerifyReport, String> {
     let (an, bn) = (a.name, b.name);
 
     if a.placements.len() != b.placements.len() {
@@ -983,8 +1005,11 @@ pub fn diff_backends(
             b.records.len()
         ));
     }
-    let (ra_all, rb_all): (&[GlyphRecord], &[GlyphRecord]) =
-        if compare_records { (a.records, b.records) } else { (&[], &[]) };
+    let (ra_all, rb_all): (&[GlyphRecord], &[GlyphRecord]) = if compare_records {
+        (a.records, b.records)
+    } else {
+        (&[], &[])
+    };
     for (index, (ra, rb)) in ra_all.iter().zip(rb_all.iter()).enumerate() {
         let same = ra.counts == rb.counts
             && ra
@@ -1011,7 +1036,10 @@ mod tests {
     use super::*;
 
     fn ok_params() -> ItemParams {
-        ItemParams { line_height: 1.2, ..Default::default() }
+        ItemParams {
+            line_height: 1.2,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1025,25 +1053,48 @@ mod tests {
     fn zero_is_legal_a_degenerate_pitch_is_a_choice() {
         // Every row on one baseline is a layout, not an omission. The reflex
         // `if lh == 0.0 { default }` conflates them; we must not.
-        let p = ItemParams { line_height: 0.0, ..Default::default() };
-        assert!(p.validate(0).is_ok(), "zero pitch must be accepted, not defaulted");
+        let p = ItemParams {
+            line_height: 0.0,
+            ..Default::default()
+        };
+        assert!(
+            p.validate(0).is_ok(),
+            "zero pitch must be accepted, not defaulted"
+        );
     }
 
     #[test]
     fn nan_pitch_is_refused_and_named_as_the_unset_encoding() {
-        let p = ItemParams { line_height: f64::NAN, ..Default::default() };
+        let p = ItemParams {
+            line_height: f64::NAN,
+            ..Default::default()
+        };
         let e = p.validate(3).expect_err("NaN pitch must be refused");
         assert_eq!(e.status, LAYOUT_BAD_PARAMS);
-        assert_eq!(e.backend, "seam", "the refusal is the host's, before any backend");
+        assert_eq!(
+            e.backend, "seam",
+            "the refusal is the host's, before any backend"
+        );
         assert!(e.what.contains("item 3"), "must name the item: {}", e.what);
-        assert!(e.what.contains("line_height"), "must name the field: {}", e.what);
-        assert!(e.what.contains("UNSET"), "must say NaN means unset: {}", e.what);
+        assert!(
+            e.what.contains("line_height"),
+            "must name the field: {}",
+            e.what
+        );
+        assert!(
+            e.what.contains("UNSET"),
+            "must say NaN means unset: {}",
+            e.what
+        );
     }
 
     #[test]
     fn infinite_pitch_is_refused() {
         for lh in [f64::INFINITY, f64::NEG_INFINITY] {
-            let p = ItemParams { line_height: lh, ..Default::default() };
+            let p = ItemParams {
+                line_height: lh,
+                ..Default::default()
+            };
             assert!(p.validate(0).is_err(), "{lh} must be refused");
         }
     }
@@ -1066,7 +1117,10 @@ mod tests {
         ] {
             let mut p = ok_params();
             mutate(&mut p);
-            assert!(p.validate(0).is_err(), "a non-finite measure slipped through");
+            assert!(
+                p.validate(0).is_err(),
+                "a non-finite measure slipped through"
+            );
             n += 1;
         }
         assert_eq!(n, 9, "the sweep must cover every f64 measure but the pitch");
@@ -1103,13 +1157,18 @@ mod tests {
     fn sample_records() -> Vec<GlyphRecord> {
         //          X     Y     Z   ADV    H  |  GID  ROW  COL
         let rows: [([f32; 5], [u32; 3]); 5] = [
-            ([0.0, 0.0, 0.0, 2.0, 4.0], [7, 0, 0]),   // ink
-            ([2.0, 0.0, 0.0, 3.0, 4.0], [0, 0, 1]),   // BLANK, widest right edge
-            ([5.0, -1.0, 0.0, 1.0, 4.0], [9, 1, 0]),  // ink, lowest inked y
-            ([6.0, -9.0, 0.0, 0.5, 4.0], [0, 2, 0]),  // BLANK, lowest y overall
-            ([1.0, -1.0, 0.0, 1.0, 8.0], [3, 1, 1]),  // ink, tallest
+            ([0.0, 0.0, 0.0, 2.0, 4.0], [7, 0, 0]),  // ink
+            ([2.0, 0.0, 0.0, 3.0, 4.0], [0, 0, 1]),  // BLANK, widest right edge
+            ([5.0, -1.0, 0.0, 1.0, 4.0], [9, 1, 0]), // ink, lowest inked y
+            ([6.0, -9.0, 0.0, 0.5, 4.0], [0, 2, 0]), // BLANK, lowest y overall
+            ([1.0, -1.0, 0.0, 1.0, 8.0], [3, 1, 1]), // ink, tallest
         ];
-        rows.iter().map(|(m, c)| GlyphRecord { measures: *m, counts: *c }).collect()
+        rows.iter()
+            .map(|(m, c)| GlyphRecord {
+                measures: *m,
+                counts: *c,
+            })
+            .collect()
     }
 
     /// Depth reaches the extents, from the records, without a constant.
@@ -1125,12 +1184,15 @@ mod tests {
     fn extents_carry_depth_from_the_records() {
         // Two inked glyphs at different depths, and a blank deeper than both.
         let records: Vec<GlyphRecord> = [
-            ([0.0, 0.0, -2.0, 1.0, 4.0], [7u32, 0, 0]),  // ink, shallow
-            ([1.0, 0.0, -9.5, 1.0, 4.0], [8, 0, 1]),     // ink, deep
-            ([2.0, 0.0, -30.0, 1.0, 4.0], [0, 0, 2]),    // BLANK, deepest
+            ([0.0, 0.0, -2.0, 1.0, 4.0], [7u32, 0, 0]), // ink, shallow
+            ([1.0, 0.0, -9.5, 1.0, 4.0], [8, 0, 1]),    // ink, deep
+            ([2.0, 0.0, -30.0, 1.0, 4.0], [0, 0, 2]),   // BLANK, deepest
         ]
         .iter()
-        .map(|(m, c)| GlyphRecord { measures: *m, counts: *c })
+        .map(|(m, c)| GlyphRecord {
+            measures: *m,
+            counts: *c,
+        })
         .collect();
 
         let mut arena = GlyphArena::new();
@@ -1167,7 +1229,10 @@ mod tests {
         // Depth has no such problem because a glyph quad has no thickness: the
         // z extent is a point per record, so page and ink measure the same
         // thing in that axis and containment is exact.
-        assert!(p.page.right >= p.ink.max[0], "page is a superset horizontally");
+        assert!(
+            p.page.right >= p.ink.max[0],
+            "page is a superset horizontally"
+        );
         assert!(
             p.page.bottom > p.ink.min[1],
             "page.bottom tracks baselines, so ink must hang below it"
@@ -1195,7 +1260,10 @@ mod tests {
             ([4.0, -6.0, -5.0, 1.0, 2.0], [8, 1, 0]),
         ]
         .iter()
-        .map(|(m, c)| GlyphRecord { measures: *m, counts: *c })
+        .map(|(m, c)| GlyphRecord {
+            measures: *m,
+            counts: *c,
+        })
         .collect();
 
         let mut arena = GlyphArena::new();
@@ -1229,7 +1297,10 @@ mod tests {
         assert_eq!(arena.len(), 3);
         let ids: Vec<u32> = arena.instances().iter().map(|g| g.glyph_id).collect();
         assert_eq!(ids, vec![7, 9, 3], "survivors keep record order");
-        assert!(arena.instances().iter().all(|g| g.group_id == 4 && g.color == 0xDEAD_BEEF));
+        assert!(arena
+            .instances()
+            .iter()
+            .all(|g| g.group_id == 4 && g.color == 0xDEAD_BEEF));
     }
 
     #[test]
@@ -1239,7 +1310,10 @@ mod tests {
         let first = compact_records_into(&records, Paint::Flat(1), 0, &mut arena);
         let second = compact_records_into(&records, Paint::Flat(2), 1, &mut arena);
         assert_eq!(first.slot_base, 0);
-        assert_eq!(second.slot_base, first.slot_count, "the arena is one shared range");
+        assert_eq!(
+            second.slot_base, first.slot_count,
+            "the arena is one shared range"
+        );
         assert_eq!(arena.len() as u32, first.slot_count + second.slot_count);
     }
 
@@ -1275,16 +1349,28 @@ mod tests {
         // y is record 3 as well. Measure the page over survivors only and this
         // test reports 6.0 and -1.0 instead. A page is what the fold laid out,
         // not what happened to be inked.
-        assert_eq!(placement.page.right, 6.5, "a blank's advance still widens the page");
-        assert_eq!(placement.page.bottom, -9.0, "a blank's row still deepens the page");
+        assert_eq!(
+            placement.page.right, 6.5,
+            "a blank's advance still widens the page"
+        );
+        assert_eq!(
+            placement.page.bottom, -9.0,
+            "a blank's row still deepens the page"
+        );
 
         // The origin is always inside the page: an item laid out entirely above
         // and right of it reports the seeds, not an inverted rectangle.
-        let above = [GlyphRecord { measures: [3.0, 5.0, 0.0, 1.0, 1.0], counts: [1, 0, 0] }];
+        let above = [GlyphRecord {
+            measures: [3.0, 5.0, 0.0, 1.0, 1.0],
+            counts: [1, 0, 0],
+        }];
         let mut elsewhere = GlyphArena::new();
         let clamped = compact_records_into(&above, Paint::Flat(0), 0, &mut elsewhere);
         assert_eq!(clamped.page.bottom, 0.0, "bottom is clamped at the origin");
-        assert_eq!(clamped.page.right, 4.0, "right is the real edge when it exceeds the origin");
+        assert_eq!(
+            clamped.page.right, 4.0,
+            "right is the real edge when it exceeds the origin"
+        );
     }
 
     #[test]
@@ -1311,8 +1397,16 @@ mod tests {
             slot_base: 0,
             slot_count: 1,
             record_count: 1,
-            page: PageExtent { right: 1.0, bottom: 0.0, z_min: 0.0, z_max: 0.0 },
-            ink: InkExtent { min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 0.0] },
+            page: PageExtent {
+                right: 1.0,
+                bottom: 0.0,
+                z_min: 0.0,
+                z_max: 0.0,
+            },
+            ink: InkExtent {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 0.0],
+            },
         };
         let mut negative_zero = base;
         negative_zero.page.bottom = -0.0;
@@ -1324,7 +1418,10 @@ mod tests {
         let mut same_nan = base;
         same_nan.page.right = f32::NAN;
         assert_ne!(nan, same_nan, "PartialEq calls NaN unequal to itself");
-        assert!(nan.bit_eq(&same_nan), "bit_eq must call identical bits identical");
+        assert!(
+            nan.bit_eq(&same_nan),
+            "bit_eq must call identical bits identical"
+        );
     }
 
     /// WHAT A NEW BACKEND IS SCORED BY. A differ that cannot report a difference
@@ -1335,14 +1432,20 @@ mod tests {
     fn diff_backends_sees_a_difference_in_each_of_the_three_things_it_compares() {
         let records = sample_records();
         let mut arena = GlyphArena::new();
-        let places = vec![compact_records_into(&records, Paint::Flat(7), 0, &mut arena)];
+        let places = vec![compact_records_into(
+            &records,
+            Paint::Flat(7),
+            0,
+            &mut arena,
+        )];
         let instances = arena.instances().to_vec();
-        let out = |name, p: &[ItemPlacement], i: &[GlyphInstance], r: &[GlyphRecord]| BackendOutput {
-            name,
-            placements: p.to_vec().leak(),
-            instances: i.to_vec().leak(),
-            records: r.to_vec().leak(),
-        };
+        let out =
+            |name, p: &[ItemPlacement], i: &[GlyphInstance], r: &[GlyphRecord]| BackendOutput {
+                name,
+                placements: p.to_vec().leak(),
+                instances: i.to_vec().leak(),
+                records: r.to_vec().leak(),
+            };
 
         // THE COUNTERFACTUAL: identical output must pass, or every red below
         // is just "the differ always complains".
@@ -1396,7 +1499,12 @@ mod tests {
         assert_eq!(placement.record_count, 0);
         assert_eq!(
             placement.page,
-            PageExtent { right: 0.0, bottom: 0.0, z_min: 0.0, z_max: 0.0 }
+            PageExtent {
+                right: 0.0,
+                bottom: 0.0,
+                z_min: 0.0,
+                z_max: 0.0
+            }
         );
         assert!(placement.ink.min[0].is_infinite() && placement.ink.min[0] > 0.0);
         assert!(placement.ink.max[0].is_infinite() && placement.ink.max[0] < 0.0);

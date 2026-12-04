@@ -74,7 +74,10 @@ pub enum NodeError {
     /// The handle's node was freed (its slot may since hold another node).
     Stale(NodeHandle),
     /// The reparent would make a node its own ancestor.
-    Cycle { node: NodeHandle, parent: NodeHandle },
+    Cycle {
+        node: NodeHandle,
+        parent: NodeHandle,
+    },
 }
 
 impl fmt::Display for NodeError {
@@ -82,7 +85,11 @@ impl fmt::Display for NodeError {
         match self {
             NodeError::Stale(h) => write!(f, "stale node handle {}v{}", h.index, h.generation),
             NodeError::Cycle { node, parent } => {
-                write!(f, "reparenting node {} under {} would make a cycle", node.index, parent.index)
+                write!(
+                    f,
+                    "reparenting node {} under {} would make a cycle",
+                    node.index, parent.index
+                )
             }
         }
     }
@@ -108,7 +115,9 @@ impl FramePlan {
 
     /// The pool slots resolved, in depth-first order (parents first).
     pub fn slots<'a>(&'a self, t: &'a NodeTables) -> impl Iterator<Item = u32> + 'a {
-        self.ranges.iter().flat_map(move |&(s, n)| t.order[s as usize..(s + n) as usize].iter().copied())
+        self.ranges
+            .iter()
+            .flat_map(move |&(s, n)| t.order[s as usize..(s + n) as usize].iter().copied())
     }
 }
 
@@ -240,7 +249,10 @@ impl NodeTables {
         self.link(index, p);
         self.order_stale = true;
         self.dirty.set(index);
-        Ok(NodeHandle { index, generation: self.generation[i] })
+        Ok(NodeHandle {
+            index,
+            generation: self.generation[i],
+        })
     }
 
     fn link(&mut self, n: u32, p: u32) {
@@ -267,7 +279,11 @@ impl NodeTables {
         let i = n as usize;
         let p = self.parent[i];
         if p == NONE {
-            let at = self.roots.iter().position(|&r| r == n).expect("a root is in the root list");
+            let at = self
+                .roots
+                .iter()
+                .position(|&r| r == n)
+                .expect("a root is in the root list");
             self.roots.remove(at);
         } else {
             let (prev, next) = (self.prev_sibling[i], self.next_sibling[i]);
@@ -337,7 +353,10 @@ impl NodeTables {
                 let mut a = p;
                 while a != NONE {
                     if a == n {
-                        return Err(NodeError::Cycle { node: h, parent: ph });
+                        return Err(NodeError::Cycle {
+                            node: h,
+                            parent: ph,
+                        });
                     }
                     a = self.parent[a as usize];
                 }
@@ -355,7 +374,10 @@ impl NodeTables {
     pub fn parent(&self, h: NodeHandle) -> Result<Option<NodeHandle>, NodeError> {
         let i = self.check(h)?;
         let p = self.parent[i];
-        Ok((p != NONE).then(|| NodeHandle { index: p, generation: self.generation[p as usize] }))
+        Ok((p != NONE).then(|| NodeHandle {
+            index: p,
+            generation: self.generation[p as usize],
+        }))
     }
 
     pub fn children(&self, h: NodeHandle) -> Result<Vec<NodeHandle>, NodeError> {
@@ -363,7 +385,10 @@ impl NodeTables {
         let mut out = Vec::new();
         let mut c = self.first_child[i];
         while c != NONE {
-            out.push(NodeHandle { index: c, generation: self.generation[c as usize] });
+            out.push(NodeHandle {
+                index: c,
+                generation: self.generation[c as usize],
+            });
             c = self.next_sibling[c as usize];
         }
         Ok(out)
@@ -459,12 +484,21 @@ impl NodeTables {
     /// inherited alpha: the rows of a move for a reader between frames
     /// (pick, the CPU cull); [`Self::resolve_frame`] resolves the marked
     /// subtrees the same way.
-    pub fn resolve_subtrees(&mut self, roots: &[NodeHandle], mut f: impl FnMut(u32, Option<u32>, &Similarity, f32)) {
+    pub fn resolve_subtrees(
+        &mut self,
+        roots: &[NodeHandle],
+        mut f: impl FnMut(u32, Option<u32>, &Similarity, f32),
+    ) {
         self.ensure_order();
         let spans: Vec<(u32, u32)> = roots
             .iter()
             .filter(|h| self.is_live(**h))
-            .map(|h| (self.pos[h.index as usize], self.pos[h.index as usize] + self.size[h.index as usize]))
+            .map(|h| {
+                (
+                    self.pos[h.index as usize],
+                    self.pos[h.index as usize] + self.size[h.index as usize],
+                )
+            })
             .collect();
         for (s, n) in merge(spans) {
             // Between frames a node above the span may be marked and not
@@ -493,10 +527,17 @@ impl NodeTables {
             self.world[i] = if parent == NONE {
                 (self.local[i], self.appearance[i].tint[3])
             } else if !parent_current && self.pos[parent as usize] < s {
-                self.world(NodeHandle { index: i as u32, generation: self.generation[i] }).expect("an ordered node is live")
+                self.world(NodeHandle {
+                    index: i as u32,
+                    generation: self.generation[i],
+                })
+                .expect("an ordered node is live")
             } else {
                 let (pw, pa) = self.world[parent as usize];
-                (Similarity::compose(&pw, &self.local[i]), pa * self.appearance[i].tint[3])
+                (
+                    Similarity::compose(&pw, &self.local[i]),
+                    pa * self.appearance[i].tint[3],
+                )
             };
         }
     }
@@ -544,7 +585,11 @@ impl NodeTables {
                 self.size[p as usize] += self.size[n as usize];
             }
         }
-        debug_assert_eq!(order.len() as u32, self.live, "every live node is under a root");
+        debug_assert_eq!(
+            order.len() as u32,
+            self.live,
+            "every live node is under a root"
+        );
         self.order = order;
         self.order_stale = false;
     }
@@ -634,14 +679,22 @@ impl NodeTables {
                 .dirty
                 .iter()
                 .filter(|&i| self.alive[i as usize])
-                .map(|i| (self.pos[i as usize], self.pos[i as usize] + self.size[i as usize]))
+                .map(|i| {
+                    (
+                        self.pos[i as usize],
+                        self.pos[i as usize] + self.size[i as usize],
+                    )
+                })
                 .collect();
             return merge(spans);
         }
         let mut out: Vec<(u32, u32)> = Vec::new();
         let mut end_at = vec![0u32; n];
         for i in self.dirty.iter().filter(|&i| self.alive[i as usize]) {
-            let (s, e) = (self.pos[i as usize] as usize, self.pos[i as usize] + self.size[i as usize]);
+            let (s, e) = (
+                self.pos[i as usize] as usize,
+                self.pos[i as usize] + self.size[i as usize],
+            );
             end_at[s] = end_at[s].max(e);
         }
         let mut cur: Option<(u32, u32)> = None;
@@ -667,7 +720,11 @@ impl NodeTables {
     /// Panics with the first one that fails.
     pub fn assert_invariants(&mut self) {
         self.ensure_order();
-        assert_eq!(self.order.len() as u32, self.live, "order length is the live count");
+        assert_eq!(
+            self.order.len() as u32,
+            self.live,
+            "order length is the live count"
+        );
         for (p, &n) in self.order.iter().enumerate() {
             let i = n as usize;
             assert!(self.alive[i], "order holds only live nodes ({n} at {p})");
@@ -680,7 +737,10 @@ impl NodeTables {
             while c != NONE {
                 assert!(self.alive[c as usize], "child {c} of {n} is live");
                 assert_eq!(self.parent[c as usize], n, "child {c} names {n} as parent");
-                assert_eq!(self.pos[c as usize], expect, "child {c} of {n} sits where pre-order puts it");
+                assert_eq!(
+                    self.pos[c as usize], expect,
+                    "child {c} of {n} sits where pre-order puts it"
+                );
                 expect += self.size[c as usize];
                 c = self.next_sibling[c as usize];
             }
@@ -708,7 +768,8 @@ mod tests {
     use super::*;
 
     fn leaf(t: &mut NodeTables, parent: Option<NodeHandle>) -> NodeHandle {
-        t.insert(parent, Similarity::IDENTITY, Appearance::IDENTITY).unwrap()
+        t.insert(parent, Similarity::IDENTITY, Appearance::IDENTITY)
+            .unwrap()
     }
 
     #[test]
@@ -718,19 +779,33 @@ mod tests {
         let a = leaf(&mut t, Some(root));
         assert_eq!(t.remove(a), Ok(1));
         // Refused straight away, by every accessor and every writer.
-        assert_eq!(t.set_local(a, Similarity::from_translation([1.0; 3])), Err(NodeError::Stale(a)));
+        assert_eq!(
+            t.set_local(a, Similarity::from_translation([1.0; 3])),
+            Err(NodeError::Stale(a))
+        );
         assert_eq!(t.local(a), Err(NodeError::Stale(a)));
         assert_eq!(t.world(a).map(|_| ()), Err(NodeError::Stale(a)));
         assert_eq!(t.remove(a), Err(NodeError::Stale(a)));
-        assert_eq!(t.insert(Some(a), Similarity::IDENTITY, Appearance::IDENTITY), Err(NodeError::Stale(a)));
+        assert_eq!(
+            t.insert(Some(a), Similarity::IDENTITY, Appearance::IDENTITY),
+            Err(NodeError::Stale(a))
+        );
         // The slot is reused under a new generation, and the old handle
         // still cannot reach it.
         let d = leaf(&mut t, Some(root));
         assert_eq!(d.index(), a.index(), "a freed slot is reused");
         assert_ne!(d.generation(), a.generation());
-        t.set_local(d, Similarity::from_translation([5.0, 0.0, 0.0])).unwrap();
-        assert_eq!(t.local(a), Err(NodeError::Stale(a)), "the old handle must not read the new occupant");
-        assert_eq!(t.set_local(a, Similarity::IDENTITY), Err(NodeError::Stale(a)));
+        t.set_local(d, Similarity::from_translation([5.0, 0.0, 0.0]))
+            .unwrap();
+        assert_eq!(
+            t.local(a),
+            Err(NodeError::Stale(a)),
+            "the old handle must not read the new occupant"
+        );
+        assert_eq!(
+            t.set_local(a, Similarity::IDENTITY),
+            Err(NodeError::Stale(a))
+        );
         assert_eq!(t.local(d).unwrap().translation, [5.0, 0.0, 0.0]);
         t.assert_invariants();
     }
@@ -774,17 +849,26 @@ mod tests {
         t.assert_invariants();
         let names = |t: &mut NodeTables, hs: &[NodeHandle]| -> Vec<u32> {
             let order = t.order().to_vec();
-            hs.iter().map(|h| order.iter().position(|&n| n == h.index()).unwrap() as u32).collect()
+            hs.iter()
+                .map(|h| order.iter().position(|&n| n == h.index()).unwrap() as u32)
+                .collect()
         };
-        assert_eq!(names(&mut t, &[root, a, a1, a2, a2x, b, b1, c, lone]), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            names(&mut t, &[root, a, a1, a2, a2x, b, b1, c, lone]),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert_eq!(t.subtree_range(a).unwrap(), (1, 4));
         assert_eq!(t.resolve_frame().resolved, 9, "a new node resolves");
 
         // One dirty node: exactly its subtree.
-        t.set_local(a2, Similarity::from_translation([1.0, 0.0, 0.0])).unwrap();
+        t.set_local(a2, Similarity::from_translation([1.0, 0.0, 0.0]))
+            .unwrap();
         let plan = t.resolve_frame();
         assert_eq!(plan.ranges, vec![(3, 2)]);
-        assert_eq!(plan.slots(&t).collect::<Vec<_>>(), [a2.index(), a2x.index()]);
+        assert_eq!(
+            plan.slots(&t).collect::<Vec<_>>(),
+            [a2.index(), a2x.index()]
+        );
 
         // An ancestor subsumes its descendants; disjoint siblings stay apart.
         t.set_local(a2x, Similarity::IDENTITY).unwrap();
@@ -797,24 +881,49 @@ mod tests {
 
         // Reparent a2 (with a2x) under b: the order stays pre-order, the
         // moved subtree's range follows it, and its world now follows b.
-        t.set_local(b, Similarity::from_translation([0.0, 10.0, 0.0])).unwrap();
-        t.set_local(a2, Similarity::from_translation([1.0, 0.0, 0.0])).unwrap();
+        t.set_local(b, Similarity::from_translation([0.0, 10.0, 0.0]))
+            .unwrap();
+        t.set_local(a2, Similarity::from_translation([1.0, 0.0, 0.0]))
+            .unwrap();
         t.resolve_frame();
         t.reparent(a2, Some(b)).unwrap();
         t.assert_invariants();
-        assert_eq!(names(&mut t, &[root, a, a1, b, b1, a2, a2x, c, lone]), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            names(&mut t, &[root, a, a1, b, b1, a2, a2x, c, lone]),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert_eq!(t.subtree_range(b).unwrap(), (3, 4));
         assert_eq!(t.subtree_range(a).unwrap(), (1, 2));
         let plan = t.resolve_frame();
-        assert_eq!(plan.ranges, vec![(5, 2)], "only the moved subtree re-resolves");
+        assert_eq!(
+            plan.ranges,
+            vec![(5, 2)],
+            "only the moved subtree re-resolves"
+        );
         assert_eq!(t.world(a2x).unwrap().0.translation, [1.0, 10.0, 0.0]);
-        assert_eq!(t.resolved_world(a2x.index()).0.translation, [1.0, 10.0, 0.0], "the resolve wrote the moved world");
+        assert_eq!(
+            t.resolved_world(a2x.index()).0.translation,
+            [1.0, 10.0, 0.0],
+            "the resolve wrote the moved world"
+        );
 
         // To a root and back; a cycle is refused and changes nothing.
         t.reparent(a, None).unwrap();
         t.assert_invariants();
-        assert_eq!(t.reparent(b, Some(b1)), Err(NodeError::Cycle { node: b, parent: b1 }));
-        assert_eq!(t.reparent(root, Some(a2x)), Err(NodeError::Cycle { node: root, parent: a2x }));
+        assert_eq!(
+            t.reparent(b, Some(b1)),
+            Err(NodeError::Cycle {
+                node: b,
+                parent: b1
+            })
+        );
+        assert_eq!(
+            t.reparent(root, Some(a2x)),
+            Err(NodeError::Cycle {
+                node: root,
+                parent: a2x
+            })
+        );
         t.reparent(a, Some(root)).unwrap();
         t.assert_invariants();
         assert_eq!(t.parent(a).unwrap(), Some(root));
@@ -866,23 +975,52 @@ mod tests {
         }
         assert_eq!(got, cover);
         for w in ranges.windows(2) {
-            assert!(w[0].0 + w[0].1 < w[1].0, "merged ranges are disjoint and non-adjacent: {w:?}");
+            assert!(
+                w[0].0 + w[0].1 < w[1].0,
+                "merged ranges are disjoint and non-adjacent: {w:?}"
+            );
         }
     }
 
     #[test]
     fn world_composes_the_whole_chain_top_down_with_alpha_multiplied() {
         let mut t = NodeTables::default();
-        let root = t.insert(None, Similarity { scale: 2.0, ..Similarity::from_translation([10.0, 0.0, 0.0]) }, Appearance::IDENTITY).unwrap();
+        let root = t
+            .insert(
+                None,
+                Similarity {
+                    scale: 2.0,
+                    ..Similarity::from_translation([10.0, 0.0, 0.0])
+                },
+                Appearance::IDENTITY,
+            )
+            .unwrap();
         let dir = t
-            .insert(Some(root), Similarity::from_translation([0.0, 5.0, 0.0]), Appearance { tint: [1.0, 1.0, 1.0, 0.5], ..Appearance::IDENTITY })
+            .insert(
+                Some(root),
+                Similarity::from_translation([0.0, 5.0, 0.0]),
+                Appearance {
+                    tint: [1.0, 1.0, 1.0, 0.5],
+                    ..Appearance::IDENTITY
+                },
+            )
             .unwrap();
         let file = t
-            .insert(Some(dir), Similarity::from_translation([1.0, 1.0, 1.0]), Appearance { tint: [0.2, 0.4, 0.6, 0.5], ..Appearance::IDENTITY })
+            .insert(
+                Some(dir),
+                Similarity::from_translation([1.0, 1.0, 1.0]),
+                Appearance {
+                    tint: [0.2, 0.4, 0.6, 0.5],
+                    ..Appearance::IDENTITY
+                },
+            )
             .unwrap();
         let (w, alpha) = t.world(file).unwrap();
         // Root first: (root ∘ dir) ∘ file, the order bevy sums in.
-        let expect = Similarity::compose(&Similarity::compose(&t.local(root).unwrap(), &t.local(dir).unwrap()), &t.local(file).unwrap());
+        let expect = Similarity::compose(
+            &Similarity::compose(&t.local(root).unwrap(), &t.local(dir).unwrap()),
+            &t.local(file).unwrap(),
+        );
         assert_eq!(w, expect);
         assert_eq!(w.translation, [12.0, 12.0, 2.0]);
         assert_eq!(alpha, 0.25);
@@ -895,12 +1033,34 @@ mod tests {
     #[test]
     fn a_translation_chain_sums_root_first() {
         let mut t = NodeTables::default();
-        let a = t.insert(None, Similarity::from_translation([1.1, 0.0, 0.0]), Appearance::IDENTITY).unwrap();
-        let b = t.insert(Some(a), Similarity::from_translation([2.2, 0.0, 0.0]), Appearance::IDENTITY).unwrap();
-        let c = t.insert(Some(b), Similarity::from_translation([3.3, 0.0, 0.0]), Appearance::IDENTITY).unwrap();
+        let a = t
+            .insert(
+                None,
+                Similarity::from_translation([1.1, 0.0, 0.0]),
+                Appearance::IDENTITY,
+            )
+            .unwrap();
+        let b = t
+            .insert(
+                Some(a),
+                Similarity::from_translation([2.2, 0.0, 0.0]),
+                Appearance::IDENTITY,
+            )
+            .unwrap();
+        let c = t
+            .insert(
+                Some(b),
+                Similarity::from_translation([3.3, 0.0, 0.0]),
+                Appearance::IDENTITY,
+            )
+            .unwrap();
         let (w, _) = t.world(c).unwrap();
         assert_eq!(w.translation[0].to_bits(), ((1.1f32 + 2.2) + 3.3).to_bits());
-        assert_ne!(((1.1f32 + 2.2) + 3.3).to_bits(), (1.1f32 + (2.2 + 3.3)).to_bits(), "the example must tell the orders apart");
+        assert_ne!(
+            ((1.1f32 + 2.2) + 3.3).to_bits(),
+            (1.1f32 + (2.2 + 3.3)).to_bits(),
+            "the example must tell the orders apart"
+        );
     }
 
     /// `resolve_subtrees` visits every node under the given roots once,
@@ -916,12 +1076,21 @@ mod tests {
                 rotation: [0.0, 0.0, 0.130_526_2, 0.991_444_9],
             };
             t.set_local(h, l).unwrap();
-            t.set_appearance(h, Appearance { tint: [1.0, 1.0, 1.0, 0.5 + k as f32 * 0.05], ..Appearance::IDENTITY }).unwrap();
+            t.set_appearance(
+                h,
+                Appearance {
+                    tint: [1.0, 1.0, 1.0, 0.5 + k as f32 * 0.05],
+                    ..Appearance::IDENTITY
+                },
+            )
+            .unwrap();
         }
         t.set_group_row(nodes[4], Some(9)).unwrap();
         // nodes[1] and one of its descendants, plus a disjoint subtree.
         let mut seen = Vec::new();
-        t.resolve_subtrees(&[nodes[4], nodes[1], nodes[5]], |slot, row, w, a| seen.push((slot, row, *w, a)));
+        t.resolve_subtrees(&[nodes[4], nodes[1], nodes[5]], |slot, row, w, a| {
+            seen.push((slot, row, *w, a))
+        });
         let mut slots: Vec<u32> = seen.iter().map(|s| s.0).collect();
         slots.sort_unstable();
         slots.dedup();
@@ -930,7 +1099,10 @@ mod tests {
             let (s, n) = t.subtree_range(h).unwrap();
             t.order()[s as usize..(s + n) as usize].to_vec()
         };
-        let mut want: Vec<u32> = [nodes[1], nodes[5]].iter().flat_map(|&h| under(&mut t, h)).collect();
+        let mut want: Vec<u32> = [nodes[1], nodes[5]]
+            .iter()
+            .flat_map(|&h| under(&mut t, h))
+            .collect();
         want.sort_unstable();
         want.dedup();
         assert_eq!(slots, want);

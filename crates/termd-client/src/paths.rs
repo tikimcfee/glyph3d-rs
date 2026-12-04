@@ -30,7 +30,10 @@ impl Target {
 
     /// Targets namespace `ns` inside an explicit `G3D_TERMD_DIR` directory `dir`.
     pub fn namespace_in(dir: impl Into<PathBuf>, ns: impl Into<String>) -> Self {
-        Target::NamespaceIn { dir: dir.into(), ns: ns.into() }
+        Target::NamespaceIn {
+            dir: dir.into(),
+            ns: ns.into(),
+        }
     }
 
     /// Targets an explicit Unix stream socket path.
@@ -82,7 +85,11 @@ impl Target {
                 vec!["--ns".into(), ns.clone(), "--daemon".into()]
             }
             Target::Socket(path) => {
-                vec!["--socket".into(), path.display().to_string(), "--daemon".into()]
+                vec![
+                    "--socket".into(),
+                    path.display().to_string(),
+                    "--daemon".into(),
+                ]
             }
         }
     }
@@ -91,24 +98,32 @@ impl Target {
         match self {
             Target::Namespace(_) => None,
             Target::NamespaceIn { dir, .. } => Some(dir.as_path()),
-            Target::Socket(path) => path.parent().filter(|parent| !parent.as_os_str().is_empty()),
+            Target::Socket(path) => path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty()),
         }
     }
 }
 
 fn non_empty_env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|val| !val.is_empty()).map(PathBuf::from)
+    std::env::var_os(name)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Validates a namespace or terminal identifier: 1 to 64 ASCII bytes of `[A-Za-z0-9._-]`.
 pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
         && name.len() <= 64
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
     if valid {
         Ok(())
     } else {
-        Err(format!("{what} {name:?} must be 1 to 64 bytes of [A-Za-z0-9._-]"))
+        Err(format!(
+            "{what} {name:?} must be 1 to 64 bytes of [A-Za-z0-9._-]"
+        ))
     }
 }
 
@@ -142,7 +157,9 @@ pub fn user_runtime_dir() -> Option<PathBuf> {
 
 /// Socket directory rule without `$G3D_TERMD_DIR`: `<runtime>/g3d`, else `/tmp/g3d-<uid>`.
 pub fn socket_dir_for(runtime: Option<PathBuf>, uid: u32) -> PathBuf {
-    runtime.map(|dir| dir.join("g3d")).unwrap_or_else(|| PathBuf::from(format!("/tmp/g3d-{uid}")))
+    runtime
+        .map(|dir| dir.join("g3d"))
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/g3d-{uid}")))
 }
 
 /// Resolves the active `g3d-termd` socket directory (`$G3D_TERMD_DIR`, else [`socket_dir_for`]).
@@ -173,7 +190,10 @@ pub fn log_path(ns: &str) -> PathBuf {
 #[cfg(unix)]
 pub fn check_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Some(parent) = socket_path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+    let Some(parent) = socket_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    else {
         return Ok(());
     };
     let clean: PathBuf = parent.components().collect();
@@ -181,7 +201,10 @@ pub fn check_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
     if !meta.file_type().is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("termd socket parent {} is not a real directory", clean.display()),
+            format!(
+                "termd socket parent {} is not a real directory",
+                clean.display()
+            ),
         ));
     }
     if meta.uid() != uid {
@@ -279,7 +302,11 @@ pub fn peer_uid(sock: &std::os::unix::net::UnixStream) -> io::Result<u32> {
         ) -> c_int;
     }
 
-    let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
+    let mut cred = Ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
     let mut len = std::mem::size_of::<Ucred>() as u32;
     // SAFETY: `sock` holds an open Unix stream socket fd, `cred` is writable storage of `len`
     // bytes, and `len` is verified after `getsockopt` returns 0.
@@ -453,25 +480,39 @@ mod tests {
         let uid = current_uid();
         let root = PathBuf::from(format!("/tmp/g3d-pchk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
 
         let ok_dir = root.join("ok");
-        std::fs::DirBuilder::new().mode(0o700).create(&ok_dir).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ok_dir)
+            .unwrap();
         assert!(check_socket_parent(&ok_dir.join("termd-x.sock"), uid).is_ok());
         assert!(check_socket_parent(&ok_dir.join("termd-x.sock"), uid.wrapping_add(1)).is_err());
 
         let sym_dir = root.join("sym");
         std::os::unix::fs::symlink(&ok_dir, &sym_dir).unwrap();
         assert_eq!(
-            check_socket_parent(&sym_dir.join("termd-x.sock"), uid).unwrap_err().kind(),
+            check_socket_parent(&sym_dir.join("termd-x.sock"), uid)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
 
         let open_dir = root.join("open");
-        std::fs::DirBuilder::new().mode(0o700).create(&open_dir).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&open_dir)
+            .unwrap();
         std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            check_socket_parent(&open_dir.join("termd-x.sock"), uid).unwrap_err().kind(),
+            check_socket_parent(&open_dir.join("termd-x.sock"), uid)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
 
@@ -553,7 +594,9 @@ mod tests {
 
         // Explicit G3D_TERMD_BIN wins when executable and refuses a missing path.
         let explicit = root.join("custom-termd");
-        assert!(find_termd_with(Some(&explicit), Some(&app_exe), None, Some(&fake_home), &[]).is_err());
+        assert!(
+            find_termd_with(Some(&explicit), Some(&app_exe), None, Some(&fake_home), &[]).is_err()
+        );
         write_bin(&explicit, 0o755);
         assert_eq!(
             find_termd_with(Some(&explicit), Some(&app_exe), None, Some(&fake_home), &[]).unwrap(),

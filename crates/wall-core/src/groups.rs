@@ -41,8 +41,8 @@ use std::str::FromStr;
 use crate::geom::{Point, Rect};
 use crate::layout::{self, Edges, Size, TileOptions, BAR_ROOM};
 use crate::split::{
-    self, Axis, BranchSide, Direction, Divider, DropZone, InsertSide, PaneMap, SplitDir,
-    SplitNode, SplitPath,
+    self, Axis, BranchSide, Direction, Divider, DropZone, InsertSide, PaneMap, SplitDir, SplitNode,
+    SplitPath,
 };
 
 /// Smallest cell grid a split pane allows (`MIN_PANE.cols` in `WallGroups.js`).
@@ -432,7 +432,11 @@ impl Groups {
         // A parent that is gone, or a chain that comes back round (a hand-edited
         // store), leaves the group unnested; a loop is broken at its oldest.
         let mut gids: Vec<String> = groups.keys().cloned().collect();
-        gids.sort_by(|a, b| group_numeral(a).cmp(&group_numeral(b)).then_with(|| a.cmp(b)));
+        gids.sort_by(|a, b| {
+            group_numeral(a)
+                .cmp(&group_numeral(b))
+                .then_with(|| a.cmp(b))
+        });
         for gid in gids {
             let mut at = groups[&gid].parent.clone();
             let mut seen = HashSet::from([gid.clone()]);
@@ -646,10 +650,14 @@ impl Groups {
     fn viewing<W: WallHost>(&self, wall: &W, gid: &str) -> bool {
         self.subtree(gid).iter().any(|g| {
             self.groups.get(g).is_some_and(|group| {
-                group.members.iter().filter(|id| wall.is_shown(id)).any(|id| {
-                    let inset = wall.agent_inset(id);
-                    inset.left + inset.right + inset.top + inset.bottom > 0.0
-                })
+                group
+                    .members
+                    .iter()
+                    .filter(|id| wall.is_shown(id))
+                    .any(|id| {
+                        let inset = wall.agent_inset(id);
+                        inset.left + inset.right + inset.top + inset.bottom > 0.0
+                    })
             })
         })
     }
@@ -670,9 +678,11 @@ impl Groups {
 
     /// The group agent `lead`'s team is (`wall.agents.teams`), if any.
     pub fn team_of(&self, lead: &str) -> Option<String> {
-        self.ids()
-            .into_iter()
-            .find(|g| self.groups.get(g).is_some_and(|x| x.team.as_deref() == Some(lead)))
+        self.ids().into_iter().find(|g| {
+            self.groups
+                .get(g)
+                .is_some_and(|x| x.team.as_deref() == Some(lead))
+        })
     }
 
     /// Mark group `gid` as agent `lead`'s team, or as no team's.
@@ -694,7 +704,9 @@ impl Groups {
         id: &str,
     ) -> Result<(), GroupError> {
         let mut group = self.get(gid)?.clone();
-        if group.layout != GroupLayout::Tile || group.members.first().map(String::as_str) == Some(id) {
+        if group.layout != GroupLayout::Tile
+            || group.members.first().map(String::as_str) == Some(id)
+        {
             return Ok(());
         }
         let Some(at) = group.members.iter().position(|m| m == id) else {
@@ -857,13 +869,17 @@ impl Groups {
                 continue;
             }
             let tile_tree = (group.layout == GroupLayout::Tile)
-                .then(|| split::from_members(&members, group.columns.min(members.len()).max(1)).ok())
+                .then(|| {
+                    split::from_members(&members, group.columns.min(members.len()).max(1)).ok()
+                })
                 .flatten();
             let next_split = group.split.map(|split| {
                 // A tile's tree is its grid, made from who is left (taking
                 // leaves out one by one left the last one in).
                 let next_tree = tile_tree.unwrap_or_else(|| {
-                    out.iter().fold(split.tree, |tree, id| split::remove(&tree, id).unwrap_or(tree))
+                    out.iter().fold(split.tree, |tree, id| {
+                        split::remove(&tree, id).unwrap_or(tree)
+                    })
                 });
                 GroupSplit {
                     tree: next_tree,
@@ -1064,8 +1080,16 @@ impl Groups {
                 self.frame_rect(wall, child, 1.0, None)?,
             );
             if let (Some(outer), Some(own)) = beside {
-                let gap = wall.group_config().group_gap.max(wall.group_config().group_pad);
-                self.move_group(wall, child, outer.max_x + gap - own.min_x, outer.max_y - own.max_y)?;
+                let gap = wall
+                    .group_config()
+                    .group_gap
+                    .max(wall.group_config().group_pad);
+                self.move_group(
+                    wall,
+                    child,
+                    outer.max_x + gap - own.min_x,
+                    outer.max_y - own.max_y,
+                )?;
             }
         }
         self.relayout_stale(wall)?;
@@ -1114,9 +1138,18 @@ impl Groups {
                     let columns = next.columns.min(next.members.len()).max(1);
                     let tree = split::from_members(&next.members, columns)
                         .map_err(|err| GroupError::new(err.to_string()))?;
-                    Group { split: Some(GroupSplit { tree, ..rect }), ..next }
+                    Group {
+                        split: Some(GroupSplit { tree, ..rect }),
+                        ..next
+                    }
                 }
-                None => self.as_split(wall, Group { layout: GroupLayout::Tile, ..next })?,
+                None => self.as_split(
+                    wall,
+                    Group {
+                        layout: GroupLayout::Tile,
+                        ..next
+                    },
+                )?,
             };
         }
         Self::check_group(&next)?;
@@ -1298,7 +1331,11 @@ impl Groups {
         }
         if group.layout == GroupLayout::Tile {
             // A tile's cells are even: no divider between them to drag.
-            return Ok(SplitEdgeTarget { gid, outer: None, divider: None });
+            return Ok(SplitEdgeTarget {
+                gid,
+                outer: None,
+                divider: None,
+            });
         }
 
         let gap = wall.group_config().split_gap;
@@ -1496,7 +1533,11 @@ impl Groups {
         let origin = group
             .origin
             .ok_or_else(|| GroupError::new("a split needs its rect"))?;
-        let min = split::min_size(&split.tree, |id| self.min_pane_size(wall, &group, id), Self::pane_gap(wall, &group));
+        let min = split::min_size(
+            &split.tree,
+            |id| self.min_pane_size(wall, &group, id),
+            Self::pane_gap(wall, &group),
+        );
         let w = min.w.max(rect.max_x - rect.min_x);
         let h = min.h.max(rect.max_y - rect.min_y);
         let old = self
@@ -1541,7 +1582,9 @@ impl Groups {
     ) -> Result<(), GroupError> {
         let group = self.get(gid)?.clone();
         if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) {
-            return Err(GroupError::new(format!("group '{gid}' is not a split or a tile")));
+            return Err(GroupError::new(format!(
+                "group '{gid}' is not a split or a tile"
+            )));
         }
         let split = group
             .split
@@ -1561,7 +1604,9 @@ impl Groups {
     pub fn pane_rects<W: WallHost>(&self, wall: &W, gid: &str) -> Result<PaneMap, GroupError> {
         let group = self.get(gid)?;
         if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) {
-            return Err(GroupError::new(format!("group '{gid}' is not a split or a tile")));
+            return Err(GroupError::new(format!(
+                "group '{gid}' is not a split or a tile"
+            )));
         }
         Ok(self.pane_rects_of(wall, group))
     }
@@ -1629,11 +1674,7 @@ impl Groups {
 
     /// Begin a header drag on group `gid`, recording every member's starting
     /// position and the group's origin.
-    pub fn drag_start<W: WallHost>(
-        &self,
-        wall: &W,
-        gid: &str,
-    ) -> Result<GroupDrag, GroupError> {
+    pub fn drag_start<W: WallHost>(&self, wall: &W, gid: &str) -> Result<GroupDrag, GroupError> {
         // The groups nested in it move with it; a nested group dragged by its
         // header comes out of its cell (where it lands is
         // [`Groups::drop_group`]'s).
@@ -1717,7 +1758,10 @@ impl Groups {
         }
         let shown = self.shown_members(wall, &gid).ok()?;
         let panes = self.pane_rects_of(wall, group);
-        let rects: Vec<Rect> = shown.iter().map(|m| panes.get(m).copied()).collect::<Option<_>>()?;
+        let rects: Vec<Rect> = shown
+            .iter()
+            .map(|m| panes.get(m).copied())
+            .collect::<Option<_>>()?;
         let dragged_rect = wall.terminal(id)?.rect;
         let centres: Vec<Point> = rects.iter().map(Rect::centre).collect();
         let to = layout::nearest_place(&centres, dragged_rect.centre())?;
@@ -1730,11 +1774,7 @@ impl Groups {
     /// Finish dragging member `id` by its title bar: in a tiled group, inserts
     /// `id` into the nearest tile and re-tiles; in a freeform group, remembers
     /// `id`'s new spot.
-    pub fn drop_member<W: WallHost>(
-        &mut self,
-        wall: &mut W,
-        id: &str,
-    ) -> Result<(), GroupError> {
+    pub fn drop_member<W: WallHost>(&mut self, wall: &mut W, id: &str) -> Result<(), GroupError> {
         let Some(drop) = self.tile_drop(wall, id) else {
             wall.remember_position(id);
             return Ok(());
@@ -2101,10 +2141,7 @@ impl Groups {
             .iter()
             .map(|member| {
                 if wall.is_shown(member) {
-                    shown_iter
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| member.clone())
+                    shown_iter.next().cloned().unwrap_or_else(|| member.clone())
                 } else {
                     member.clone()
                 }
@@ -2268,7 +2305,11 @@ impl Groups {
             split::from_members(&cells, group.columns.min(cells.len()).max(1)).ok()
         };
         let inner = tree.map_or(Size::new(0.0, 0.0), |tree| {
-            split::min_size(&tree, |id| self.min_pane_size(wall, group, id), Self::pane_gap(wall, group))
+            split::min_size(
+                &tree,
+                |id| self.min_pane_size(wall, group, id),
+                Self::pane_gap(wall, group),
+            )
         });
         let pad = wall.group_config().group_pad;
         Size::new(inner.w + 2.0 * pad, inner.h + 2.0 * pad + BAR_ROOM)
@@ -2312,12 +2353,10 @@ impl Groups {
                     split_gap,
                 );
                 if let Some(old_rect) = self.split_rect_of(wall, &old_group) {
-                    let refitted = split::fit_ratios(
-                        &memo.before.tree,
-                        old_rect,
-                        split_gap,
-                        |id| self.min_pane_size(wall, &old_group, id),
-                    );
+                    let refitted =
+                        split::fit_ratios(&memo.before.tree, old_rect, split_gap, |id| {
+                            self.min_pane_size(wall, &old_group, id)
+                        });
                     if min_old.w <= memo.before.w + EDGE_EPS
                         && min_old.h <= memo.before.h + EDGE_EPS
                         && refitted == memo.before.tree
@@ -2354,12 +2393,9 @@ impl Groups {
         if let (Some(next_split), Some(next_rect)) =
             (next.split.clone(), self.split_rect_of(wall, &next))
         {
-            let fitted_tree = split::fit_ratios(
-                &next_split.tree,
-                next_rect,
-                split_gap,
-                |id| self.min_pane_size(wall, &next, id),
-            );
+            let fitted_tree = split::fit_ratios(&next_split.tree, next_rect, split_gap, |id| {
+                self.min_pane_size(wall, &next, id)
+            });
             if fitted_tree != next_split.tree {
                 next.split = Some(GroupSplit {
                     tree: fitted_tree,
@@ -2542,9 +2578,16 @@ impl Groups {
     /// (its members' union, the first time), rows of `columns` cells filling
     /// it, the last row's cells spread across its width. Tile is a split whose
     /// tree is this grid, made again on every layout.
-    fn tile_grid<W: WallHost>(&self, wall: &W, gid: &str, group: Group, shown: &[String]) -> Result<Group, GroupError> {
+    fn tile_grid<W: WallHost>(
+        &self,
+        wall: &W,
+        gid: &str,
+        group: Group,
+        shown: &[String],
+    ) -> Result<Group, GroupError> {
         let columns = group.columns.min(shown.len()).max(1);
-        let tree = split::from_members(shown, columns).map_err(|err| GroupError::new(err.to_string()))?;
+        let tree =
+            split::from_members(shown, columns).map_err(|err| GroupError::new(err.to_string()))?;
         if let Some(split) = group.split.as_ref() {
             // The same cells keep the ratios a fit gave them while a member
             // has an agent view to make room for, or while the fit's memo
@@ -2553,10 +2596,17 @@ impl Groups {
             // even again: a fit's ratios outlived the view, uneven for good,
             // when they were kept regardless.
             let viewing = self.viewing(wall, gid);
-            if (viewing || self.fit_memo.contains_key(gid)) && split::same_shape(&split.tree, &tree) {
+            if (viewing || self.fit_memo.contains_key(gid)) && split::same_shape(&split.tree, &tree)
+            {
                 return Ok(group);
             }
-            return Ok(Group { split: Some(GroupSplit { tree, ..split.clone() }), ..group });
+            return Ok(Group {
+                split: Some(GroupSplit {
+                    tree,
+                    ..split.clone()
+                }),
+                ..group
+            });
         }
         // The first time: the rect the members packed at their own sizes
         // took, open agent views and title bars included.
@@ -2578,14 +2628,22 @@ impl Groups {
     /// The rect `shown` take packed row-major at their own sizes (each row as
     /// tall as its tallest, each column as wide as its widest), with the
     /// title-bar room the tile's cells keep, so grouping resizes no one.
-    fn packed_extent<W: WallHost>(&self, wall: &W, group: &Group, shown: &[String]) -> Option<Rect> {
+    fn packed_extent<W: WallHost>(
+        &self,
+        wall: &W,
+        group: &Group,
+        shown: &[String],
+    ) -> Option<Rect> {
         let config = wall.group_config();
         let pad = config.group_pad;
         // A nested group's cell is its frame and header as they are.
         let nested_box = |gid: &str| {
             let held = self.groups.get(gid)?;
             match held.split.as_ref() {
-                Some(split) => Some(Size::new(split.w + 2.0 * pad, split.h + 2.0 * pad + BAR_ROOM)),
+                Some(split) => Some(Size::new(
+                    split.w + 2.0 * pad,
+                    split.h + 2.0 * pad + BAR_ROOM,
+                )),
                 None => Some(self.cell_min_size(wall, gid)),
             }
         };
@@ -2599,17 +2657,29 @@ impl Groups {
                 }
             })
             .collect::<Option<_>>()?;
-        let bar_room = if config.split_bars { config.split_bar_rows * self.cell_stride_of(wall, group).y } else { 0.0 };
+        let bar_room = if config.split_bars {
+            config.split_bar_rows * self.cell_stride_of(wall, group).y
+        } else {
+            0.0
+        };
         // Where the members are now, with the cells' bar room above them in
         // place of the packing's BAR_ROOM, so no one moves (an old store's
         // tile origin, made with BAR_ROOM, is not used). A group holding only
         // groups starts where the first one's header does.
         let boxes = self.origin_of(wall, shown).or_else(|| {
             let first = shown.iter().find_map(|id| self.groups.get(id)?.origin)?;
-            Some(Point::new(first.x - pad, first.y + pad + BAR_ROOM + BAR_ROOM - bar_room))
+            Some(Point::new(
+                first.x - pad,
+                first.y + pad + BAR_ROOM + BAR_ROOM - bar_room,
+            ))
         })?;
         let origin = Point::new(boxes.x, boxes.y - BAR_ROOM + bar_room);
-        let options = TileOptions { origin, columns: group.columns.max(1), gap: group.gap, bar_room };
+        let options = TileOptions {
+            origin,
+            columns: group.columns.max(1),
+            gap: group.gap,
+            bar_room,
+        };
         layout::tile_layout(&sizes, options).ok()?.extent
     }
 
@@ -2634,9 +2704,9 @@ impl Groups {
             let stride = term.cell_stride;
             let frame = self.frame_padding_of(wall, id);
             let inset = wall.agent_inset(id);
-            let raw_cols =
-                ((pane_rect.width() - inset.left - inset.right - frame.x) / stride.x + EDGE_EPS)
-                    .floor() as i64;
+            let raw_cols = ((pane_rect.width() - inset.left - inset.right - frame.x) / stride.x
+                + EDGE_EPS)
+                .floor() as i64;
             let raw_rows = ((pane_rect.height() - room - inset.top - inset.bottom - frame.y)
                 / stride.y
                 + EDGE_EPS)
@@ -2648,7 +2718,10 @@ impl Groups {
             }
             wall.place_body(
                 id,
-                Point::new(pane_rect.min_x + inset.left, pane_rect.max_y - room - inset.top),
+                Point::new(
+                    pane_rect.min_x + inset.left,
+                    pane_rect.max_y - room - inset.top,
+                ),
             );
             wall.remember_position(id);
             wall.set_bar_room(id, Some(room));
@@ -2948,19 +3021,38 @@ mod tests {
             ("d", 80, 24, 50.0, -60.0),
         ]);
         let gid = groups
-            .create(&mut wall, &["a", "b", "c", "d"], CreateGroupOptions::default())
+            .create(
+                &mut wall,
+                &["a", "b", "c", "d"],
+                CreateGroupOptions::default(),
+            )
             .unwrap();
         assert_eq!(gid, "g-1");
         let g = groups.get(&gid).unwrap().clone();
         assert_eq!(g.columns, 2);
-        assert_eq!(g.split.as_ref().unwrap().tree, split::from_members(&["a", "b", "c", "d"], 2).unwrap());
+        assert_eq!(
+            g.split.as_ref().unwrap().tree,
+            split::from_members(&["a", "b", "c", "d"], 2).unwrap()
+        );
         assert_filled(&wall, &groups, &gid);
         let pr = groups.pane_rects(&wall, &gid).unwrap();
-        assert_eq!(split::neighbor(&pr, "a", Direction::Right), Some("b".to_string()));
-        assert_eq!(split::neighbor(&pr, "a", Direction::Down), Some("c".to_string()));
+        assert_eq!(
+            split::neighbor(&pr, "a", Direction::Right),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            split::neighbor(&pr, "a", Direction::Down),
+            Some("c".to_string())
+        );
         let size = |id: &str| (wall.terminals[id].cols, wall.terminals[id].rows);
-        assert!(["b", "c", "d"].iter().all(|id| size(id) == size("a")), "even cells");
-        assert_eq!(wall.remembered.get("d").copied(), Some(wall.terminals["d"].position));
+        assert!(
+            ["b", "c", "d"].iter().all(|id| size(id) == size("a")),
+            "even cells"
+        );
+        assert_eq!(
+            wall.remembered.get("d").copied(),
+            Some(wall.terminals["d"].position)
+        );
         assert_eq!(groups.name_of(&gid).unwrap(), "group 1");
         assert!(groups.tiles("a"));
     }
@@ -2995,7 +3087,10 @@ mod tests {
         wall.hidden.insert("b".into());
         groups.relayout_of(&mut wall, "b").unwrap();
         assert_eq!(at(&wall, "c").y, before[0].y);
-        assert!(wall.terminals["c"].cols > third, "a and c share the row b left");
+        assert!(
+            wall.terminals["c"].cols > third,
+            "a and c share the row b left"
+        );
         assert_filled(&wall, &groups, &gid);
 
         wall.hidden.remove("b");
@@ -3007,10 +3102,8 @@ mod tests {
 
     #[test]
     fn group_moves_whole_members_and_tiling_and_keeps_where_left() {
-        let (mut wall, mut groups) = FakeTileWall::new(&[
-            ("a", 100.0, 50.0, 0.0, 0.0),
-            ("b", 100.0, 50.0, 0.0, 0.0),
-        ]);
+        let (mut wall, mut groups) =
+            FakeTileWall::new(&[("a", 100.0, 50.0, 0.0, 0.0), ("b", 100.0, 50.0, 0.0, 0.0)]);
         let gid = groups
             .create(&mut wall, &["a", "b"], CreateGroupOptions::default())
             .unwrap();
@@ -3046,16 +3139,28 @@ mod tests {
                 },
             )
             .unwrap();
-        let places: Vec<Point> = ["a", "b", "c"].iter().map(|id| wall.terminals[*id].position).collect();
+        let places: Vec<Point> = ["a", "b", "c"]
+            .iter()
+            .map(|id| wall.terminals[*id].position)
+            .collect();
         let third_cell = *groups.pane_rects(&wall, &gid).unwrap().get("c").unwrap();
 
         // Dragged over the third cell.
         wall.place_body("a", Point::new(places[2].x + 10.0, places[2].y - 5.0));
-        assert_eq!(groups.tile_drop(&wall, "a"), Some(TileDrop { to: 2, rect: third_cell }));
+        assert_eq!(
+            groups.tile_drop(&wall, "a"),
+            Some(TileDrop {
+                to: 2,
+                rect: third_cell
+            })
+        );
 
         groups.drop_member(&mut wall, "a").unwrap();
         assert_eq!(groups.get(&gid).unwrap().members, vec!["b", "c", "a"]);
-        let after: Vec<Point> = ["b", "c", "a"].iter().map(|id| wall.terminals[*id].position).collect();
+        let after: Vec<Point> = ["b", "c", "a"]
+            .iter()
+            .map(|id| wall.terminals[*id].position)
+            .collect();
         assert_eq!(after, places);
     }
 
@@ -3083,9 +3188,18 @@ mod tests {
             .map(|id| wall.at(id))
             .collect();
 
-        assert_eq!(groups.move_pane(&mut wall, "a", Direction::Left).unwrap(), None);
-        assert_eq!(groups.move_pane(&mut wall, "b", Direction::Right).unwrap(), None);
-        assert_eq!(groups.move_pane(&mut wall, "e", Direction::Right).unwrap(), None);
+        assert_eq!(
+            groups.move_pane(&mut wall, "a", Direction::Left).unwrap(),
+            None
+        );
+        assert_eq!(
+            groups.move_pane(&mut wall, "b", Direction::Right).unwrap(),
+            None
+        );
+        assert_eq!(
+            groups.move_pane(&mut wall, "e", Direction::Right).unwrap(),
+            None
+        );
         assert_eq!(
             groups.move_pane(&mut wall, "d", Direction::Up).unwrap(),
             Some("b".to_string())
@@ -3177,10 +3291,8 @@ mod tests {
 
     #[test]
     fn freeform_leaves_members_in_place_and_switching_to_tile_fills_from_their_top_left() {
-        let (mut wall, mut groups) = FakeSplitWall::new(&[
-            ("a", 80, 24, 0.0, 0.0),
-            ("b", 60, 20, 400.0, -300.0),
-        ]);
+        let (mut wall, mut groups) =
+            FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 60, 20, 400.0, -300.0)]);
         let gid = groups
             .create(
                 &mut wall,
@@ -3209,14 +3321,26 @@ mod tests {
         assert_eq!(a.min_x, 0.0, "the tile starts at the members' left");
         assert_eq!(a.max_y, b.max_y, "one row");
         assert!(b.min_x > a.max_x);
-        assert_eq!(wall.terminals["a"].rows, wall.terminals["b"].rows, "b fills a cell as tall as a's");
+        assert_eq!(
+            wall.terminals["a"].rows, wall.terminals["b"].rows,
+            "b fills a cell as tall as a's"
+        );
         assert_filled(&wall, &groups, &gid);
 
         groups
-            .set_layout(&mut wall, &gid, GroupLayout::Freeform, SetLayoutOptions::default())
+            .set_layout(
+                &mut wall,
+                &gid,
+                GroupLayout::Freeform,
+                SetLayoutOptions::default(),
+            )
             .unwrap();
         assert_eq!(groups.get(&gid).unwrap().split, None);
-        assert_eq!(wall.terminal_rect("b"), b, "freeform leaves them where they are");
+        assert_eq!(
+            wall.terminal_rect("b"),
+            b,
+            "freeform leaves them where they are"
+        );
     }
 
     #[test]
@@ -3285,7 +3409,11 @@ mod tests {
         assert_eq!(groups.get(&gid).unwrap().members, vec!["a", "b", "c"]);
         assert_filled(&wall, &groups, &gid);
         assert_eq!(
-            split::neighbor(&groups.pane_rects(&wall, &gid).unwrap(), "b", Direction::Down),
+            split::neighbor(
+                &groups.pane_rects(&wall, &gid).unwrap(),
+                "b",
+                Direction::Down
+            ),
             Some("c".to_string())
         );
     }
@@ -3344,11 +3472,15 @@ mod tests {
             .unwrap();
         let sr = groups.split_rect(&wall, &gid).unwrap();
 
-        groups.drag_divider(&mut wall, &gid, &[], sr.min_x + 30.0).unwrap();
+        groups
+            .drag_divider(&mut wall, &gid, &[], sr.min_x + 30.0)
+            .unwrap();
         assert_filled(&wall, &groups, &gid);
         assert!(wall.terminals["a"].cols < wall.terminals["b"].cols);
 
-        groups.drag_divider(&mut wall, &gid, &[], sr.min_x + 1.0).unwrap();
+        groups
+            .drag_divider(&mut wall, &gid, &[], sr.min_x + 1.0)
+            .unwrap();
         assert_eq!(wall.terminals["a"].cols, 20);
 
         let before = wall.terminals["b"].cols;
@@ -3492,7 +3624,12 @@ mod tests {
             .unwrap();
 
         groups
-            .set_layout(&mut wall, &gid, GroupLayout::Split, SetLayoutOptions::default())
+            .set_layout(
+                &mut wall,
+                &gid,
+                GroupLayout::Split,
+                SetLayoutOptions::default(),
+            )
             .unwrap();
         let g = groups.get(&gid).unwrap();
         assert_eq!(
@@ -3501,17 +3638,35 @@ mod tests {
         );
         assert_filled(&wall, &groups, &gid);
         let pr = groups.pane_rects(&wall, &gid).unwrap();
-        assert_eq!(split::neighbor(&pr, "a", Direction::Right), Some("b".to_string()));
-        assert_eq!(split::neighbor(&pr, "a", Direction::Down), Some("c".to_string()));
+        assert_eq!(
+            split::neighbor(&pr, "a", Direction::Right),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            split::neighbor(&pr, "a", Direction::Down),
+            Some("c".to_string())
+        );
 
         let rect = groups.split_rect(&wall, &gid).unwrap();
         groups
-            .set_layout(&mut wall, &gid, GroupLayout::Tile, SetLayoutOptions::default())
+            .set_layout(
+                &mut wall,
+                &gid,
+                GroupLayout::Tile,
+                SetLayoutOptions::default(),
+            )
             .unwrap();
         assert!(groups.tiles("a"));
-        assert_eq!(groups.split_rect(&wall, &gid).unwrap(), rect, "a tile keeps the split's rect");
+        assert_eq!(
+            groups.split_rect(&wall, &gid).unwrap(),
+            rect,
+            "a tile keeps the split's rect"
+        );
         assert_filled(&wall, &groups, &gid);
-        assert!(wall.bars.contains_key("a"), "a tile's members keep their title bars");
+        assert!(
+            wall.bars.contains_key("a"),
+            "a tile's members keep their title bars"
+        );
     }
 
     #[test]
@@ -3525,7 +3680,12 @@ mod tests {
         assert_eq!(reloaded.group(&gid), groups.group(&gid));
         assert_eq!(
             reloaded.group(&gid).unwrap().split.as_ref().unwrap().tree,
-            SplitNode::branch(SplitDir::Col, 0.5, SplitNode::leaf("a"), SplitNode::leaf("b"))
+            SplitNode::branch(
+                SplitDir::Col,
+                0.5,
+                SplitNode::leaf("a"),
+                SplitNode::leaf("b")
+            )
         );
     }
 
@@ -3552,7 +3712,13 @@ mod tests {
         assert_eq!(
             groups.group(&gid).unwrap().split.as_ref().unwrap().tree,
             split::insert(
-                &split::insert(&SplitNode::leaf("a"), "a", "b", SplitDir::Row, InsertSide::After),
+                &split::insert(
+                    &SplitNode::leaf("a"),
+                    "a",
+                    "b",
+                    SplitDir::Row,
+                    InsertSide::After
+                ),
                 "b",
                 "c",
                 SplitDir::Col,
@@ -3586,7 +3752,12 @@ mod tests {
                 SplitDir::Row,
                 0.5,
                 SplitNode::leaf("c"),
-                SplitNode::branch(SplitDir::Col, 0.5, SplitNode::leaf("a"), SplitNode::leaf("b")),
+                SplitNode::branch(
+                    SplitDir::Col,
+                    0.5,
+                    SplitNode::leaf("a"),
+                    SplitNode::leaf("b")
+                ),
             )
         );
         assert_eq!(groups.get(&gid).unwrap().members, vec!["c", "a", "b"]);
@@ -3668,9 +3839,18 @@ mod tests {
         let mut drag = groups.drag_start(&wall, &gid).unwrap();
         groups.drag_to(&mut wall, &mut drag, 12.0, -7.0);
         let mid = groups.frame_rect(&wall, &gid, 1.0, None).unwrap().unwrap();
-        assert_eq!(wall.terminals["a"].position, Point::new(a0.x + 12.0, a0.y - 7.0));
-        assert_eq!((mid.min_x, mid.min_y), (frame0.min_x + 12.0, frame0.min_y - 7.0));
-        assert_eq!((mid.max_x, mid.max_y), (frame0.max_x + 12.0, frame0.max_y - 7.0));
+        assert_eq!(
+            wall.terminals["a"].position,
+            Point::new(a0.x + 12.0, a0.y - 7.0)
+        );
+        assert_eq!(
+            (mid.min_x, mid.min_y),
+            (frame0.min_x + 12.0, frame0.min_y - 7.0)
+        );
+        assert_eq!(
+            (mid.max_x, mid.max_y),
+            (frame0.max_x + 12.0, frame0.max_y - 7.0)
+        );
 
         // A second step is measured from where the drag started, not stacked.
         groups.drag_to(&mut wall, &mut drag, 20.0, 0.0);
@@ -3691,7 +3871,10 @@ mod tests {
             .insert_pane(&mut wall, "b", "c", SplitInsertDir::Down)
             .unwrap();
 
-        assert_eq!(groups.move_pane(&mut wall, "a", Direction::Left).unwrap(), None);
+        assert_eq!(
+            groups.move_pane(&mut wall, "a", Direction::Left).unwrap(),
+            None
+        );
         assert_eq!(
             groups.move_pane(&mut wall, "c", Direction::Up).unwrap(),
             Some("b".to_string())
@@ -3751,29 +3934,54 @@ mod tests {
 
     #[test]
     fn a_tile_split_round_trip_keeps_its_rect_with_an_agent_view_inset() {
-        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
-        wall.insets.insert("b".into(), PaneInset { right: 12.0, ..PaneInset::default() });
+        let (mut wall, mut groups) =
+            FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        wall.insets.insert(
+            "b".into(),
+            PaneInset {
+                right: 12.0,
+                ..PaneInset::default()
+            },
+        );
         let gid = groups
             .create(
                 &mut wall,
                 &["a", "b"],
-                CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() },
+                CreateGroupOptions {
+                    layout: Some(GroupLayout::Tile),
+                    columns: Some(2),
+                    ..CreateGroupOptions::default()
+                },
             )
             .unwrap();
         let rect = groups.split_rect(&wall, &gid).unwrap();
         for round in 0..4 {
             for layout in [GroupLayout::Split, GroupLayout::Tile] {
-                groups.set_layout(&mut wall, &gid, layout, SetLayoutOptions::default()).unwrap();
-                assert_eq!(groups.split_rect(&wall, &gid).unwrap(), rect, "round {round}, {layout:?}");
+                groups
+                    .set_layout(&mut wall, &gid, layout, SetLayoutOptions::default())
+                    .unwrap();
+                assert_eq!(
+                    groups.split_rect(&wall, &gid).unwrap(),
+                    rect,
+                    "round {round}, {layout:?}"
+                );
             }
         }
     }
 
     #[test]
     fn removing_a_tile_member_while_the_rest_are_hidden_leaves_no_stale_cell() {
-        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        let (mut wall, mut groups) =
+            FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
         let gid = groups
-            .create(&mut wall, &["a", "b"], CreateGroupOptions { layout: Some(GroupLayout::Tile), ..CreateGroupOptions::default() })
+            .create(
+                &mut wall,
+                &["a", "b"],
+                CreateGroupOptions {
+                    layout: Some(GroupLayout::Tile),
+                    ..CreateGroupOptions::default()
+                },
+            )
             .unwrap();
         wall.hidden.insert("b".into());
         groups.relayout(&mut wall, &gid).unwrap();
@@ -3785,18 +3993,29 @@ mod tests {
 
     #[test]
     fn tiling_equal_terminals_side_by_side_moves_and_resizes_no_one_and_its_bars_toggle() {
-        let (mut wall, mut groups) = FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
+        let (mut wall, mut groups) =
+            FakeSplitWall::new(&[("a", 80, 24, 0.0, 0.0), ("b", 80, 24, 90.0, 0.0)]);
         let gid = groups
             .create(
                 &mut wall,
                 &["a", "b"],
-                CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() },
+                CreateGroupOptions {
+                    layout: Some(GroupLayout::Tile),
+                    columns: Some(2),
+                    ..CreateGroupOptions::default()
+                },
             )
             .unwrap();
         assert_eq!(wall.terminals["a"].position, Point::new(0.0, 0.0));
-        assert_eq!((wall.terminals["a"].cols, wall.terminals["a"].rows), (80, 24));
+        assert_eq!(
+            (wall.terminals["a"].cols, wall.terminals["a"].rows),
+            (80, 24)
+        );
         groups.set_bars(&mut wall, &gid, false).unwrap();
-        assert!(wall.terminals["a"].rows > 24, "the bar's room goes to the cell");
+        assert!(
+            wall.terminals["a"].rows > 24,
+            "the bar's room goes to the cell"
+        );
     }
 
     // ── nesting (2026-12-03) ─────────────────────────────────────────────────
@@ -3809,8 +4028,15 @@ mod tests {
             ("c", 60, 20, 0.0, -200.0),
             ("d", 60, 20, 70.0, -200.0),
         ]);
-        let tile = CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(2), ..CreateGroupOptions::default() };
-        assert_eq!(groups.create(&mut wall, &["a", "b"], tile.clone()).unwrap(), "g-1");
+        let tile = CreateGroupOptions {
+            layout: Some(GroupLayout::Tile),
+            columns: Some(2),
+            ..CreateGroupOptions::default()
+        };
+        assert_eq!(
+            groups.create(&mut wall, &["a", "b"], tile.clone()).unwrap(),
+            "g-1"
+        );
         assert_eq!(groups.create(&mut wall, &["c", "d"], tile).unwrap(), "g-2");
         (wall, groups)
     }
@@ -3819,13 +4045,27 @@ mod tests {
     /// its own panes are filled.
     fn assert_nested_in_cell(wall: &FakeSplitWall, groups: &Groups, gid: &str) {
         let parent = groups.parent_of(gid).expect("nested").to_string();
-        let cell = groups.pane_rects(wall, &parent).unwrap().get(gid).copied().expect("a cell");
+        let cell = groups
+            .pane_rects(wall, &parent)
+            .unwrap()
+            .get(gid)
+            .copied()
+            .expect("a cell");
         let frame = groups.frame_rect(wall, gid, 1.0, None).unwrap().unwrap();
         let header = groups.header_rect(wall, gid, 1.0, None).unwrap().unwrap();
         let eps = 1e-9;
-        assert!(frame.min_x >= cell.min_x - eps && frame.max_x <= cell.max_x + eps, "{gid} frame {frame:?} in cell {cell:?}");
-        assert!(frame.min_y >= cell.min_y - eps && header.max_y <= cell.max_y + eps, "{gid} frame and header {header:?} in cell {cell:?}");
-        assert!((frame.min_x - cell.min_x).abs() < eps && (cell.max_x - frame.max_x).abs() < eps, "{gid} fills its cell's width");
+        assert!(
+            frame.min_x >= cell.min_x - eps && frame.max_x <= cell.max_x + eps,
+            "{gid} frame {frame:?} in cell {cell:?}"
+        );
+        assert!(
+            frame.min_y >= cell.min_y - eps && header.max_y <= cell.max_y + eps,
+            "{gid} frame and header {header:?} in cell {cell:?}"
+        );
+        assert!(
+            (frame.min_x - cell.min_x).abs() < eps && (cell.max_x - frame.max_x).abs() < eps,
+            "{gid} fills its cell's width"
+        );
         assert_filled(wall, groups, gid);
     }
 
@@ -3838,11 +4078,18 @@ mod tests {
         assert_eq!(groups.children("g-1"), ["g-2"]);
         let tree = &groups.get("g-1").unwrap().split.as_ref().unwrap().tree;
         assert_eq!(split::leaves(tree), ["a", "b", "g-2"]);
-        assert_eq!(groups.get("g-1").unwrap().members, ["a", "b"], "members stay terminals");
+        assert_eq!(
+            groups.get("g-1").unwrap().members,
+            ["a", "b"],
+            "members stay terminals"
+        );
         assert_filled(&wall, &groups, "g-1");
         assert_nested_in_cell(&wall, &groups, "g-2");
         // The parent keeps its rect: the cells are cut from it.
-        assert_eq!(groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap(), outer);
+        assert_eq!(
+            groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap(),
+            outer
+        );
         assert_eq!(groups.nest_level("g-2"), 1);
         assert_eq!(groups.nest_level("g-1"), 0);
     }
@@ -3856,9 +4103,19 @@ mod tests {
             ("e", 60, 20, 0.0, -300.0),
             ("f", 60, 20, 70.0, -300.0),
         ]);
-        let one = CreateGroupOptions { layout: Some(GroupLayout::Tile), columns: Some(1), ..CreateGroupOptions::default() };
+        let one = CreateGroupOptions {
+            layout: Some(GroupLayout::Tile),
+            columns: Some(1),
+            ..CreateGroupOptions::default()
+        };
         let g1 = groups.create(&mut wall, &["a"], one).unwrap();
-        let g2 = groups.create(&mut wall, &["c", "d", "e", "f"], CreateGroupOptions::default()).unwrap();
+        let g2 = groups
+            .create(
+                &mut wall,
+                &["c", "d", "e", "f"],
+                CreateGroupOptions::default(),
+            )
+            .unwrap();
         let small = groups.split_rect(&wall, &g1).unwrap();
         groups.nest(&mut wall, &g2, &g1).unwrap();
         let grown = groups.split_rect(&wall, &g1).unwrap();
@@ -3866,7 +4123,12 @@ mod tests {
         assert_nested_in_cell(&wall, &groups, &g2);
         for id in ["c", "d", "e", "f"] {
             let t = &wall.terminals[id];
-            assert!(t.cols >= MIN_PANE_COLS && t.rows >= MIN_PANE_ROWS, "{id} {}x{}", t.cols, t.rows);
+            assert!(
+                t.cols >= MIN_PANE_COLS && t.rows >= MIN_PANE_ROWS,
+                "{id} {}x{}",
+                t.cols,
+                t.rows
+            );
         }
     }
 
@@ -3875,8 +4137,12 @@ mod tests {
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
         wall.add("f", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
-        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
+        let g4 = groups
+            .create(&mut wall, &["f"], CreateGroupOptions::default())
+            .unwrap();
         assert!(groups.nest(&mut wall, "g-1", "g-1").is_err());
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         let looped = groups.nest(&mut wall, "g-1", "g-2").unwrap_err();
@@ -3884,7 +4150,14 @@ mod tests {
         wall.config.nest_depth = 2;
         let deep = groups.nest(&mut wall, &g3, "g-2").unwrap_err();
         assert!(deep.message().contains("groupNestDepth is 2"), "{deep}");
-        groups.set_layout(&mut wall, &g4, GroupLayout::Split, SetLayoutOptions::default()).unwrap();
+        groups
+            .set_layout(
+                &mut wall,
+                &g4,
+                GroupLayout::Split,
+                SetLayoutOptions::default(),
+            )
+            .unwrap();
         let split = groups.nest(&mut wall, &g3, &g4).unwrap_err();
         assert!(split.message().contains("split"), "{split}");
         // Refusals change nothing.
@@ -3897,8 +4170,22 @@ mod tests {
         assert_nested_in_cell(&wall, &groups, &g3);
         assert_nested_in_cell(&wall, &groups, "g-2");
         // A group holding groups tiles; a nested one fills its cell.
-        assert!(groups.set_layout(&mut wall, "g-1", GroupLayout::Split, SetLayoutOptions::default()).is_err());
-        assert!(groups.set_layout(&mut wall, &g3, GroupLayout::Freeform, SetLayoutOptions::default()).is_err());
+        assert!(groups
+            .set_layout(
+                &mut wall,
+                "g-1",
+                GroupLayout::Split,
+                SetLayoutOptions::default()
+            )
+            .is_err());
+        assert!(groups
+            .set_layout(
+                &mut wall,
+                &g3,
+                GroupLayout::Freeform,
+                SetLayoutOptions::default()
+            )
+            .is_err());
     }
 
     #[test]
@@ -3910,8 +4197,12 @@ mod tests {
         wall.config = from_knobs;
         wall.add("e", 40, 10);
         wall.add("f", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
-        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
+        let g4 = groups
+            .create(&mut wall, &["f"], CreateGroupOptions::default())
+            .unwrap();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         groups.nest(&mut wall, &g3, "g-2").unwrap();
         let deep = groups.nest(&mut wall, &g4, &g3).unwrap_err();
@@ -3922,8 +4213,22 @@ mod tests {
     #[test]
     fn a_freeform_parent_or_child_is_tiled_to_nest() {
         let (mut wall, mut groups) = two_tiles();
-        groups.set_layout(&mut wall, "g-1", GroupLayout::Freeform, SetLayoutOptions::default()).unwrap();
-        groups.set_layout(&mut wall, "g-2", GroupLayout::Freeform, SetLayoutOptions::default()).unwrap();
+        groups
+            .set_layout(
+                &mut wall,
+                "g-1",
+                GroupLayout::Freeform,
+                SetLayoutOptions::default(),
+            )
+            .unwrap();
+        groups
+            .set_layout(
+                &mut wall,
+                "g-2",
+                GroupLayout::Freeform,
+                SetLayoutOptions::default(),
+            )
+            .unwrap();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         assert_eq!(groups.get("g-1").unwrap().layout, GroupLayout::Tile);
         assert_eq!(groups.get("g-2").unwrap().layout, GroupLayout::Tile);
@@ -3937,20 +4242,36 @@ mod tests {
         let at = |wall: &FakeSplitWall, id: &str| wall.terminals[id].position;
         let near = |p: Point, q: Point| (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9;
         let before: Vec<Point> = ["a", "c"].iter().map(|id| at(&wall, id)).collect();
-        let origins = |g: &Groups| (g.get("g-1").unwrap().origin.unwrap(), g.get("g-2").unwrap().origin.unwrap());
+        let origins = |g: &Groups| {
+            (
+                g.get("g-1").unwrap().origin.unwrap(),
+                g.get("g-2").unwrap().origin.unwrap(),
+            )
+        };
         let (o1, o2) = origins(&groups);
         let mut drag = groups.drag_start(&wall, "g-1").unwrap();
         groups.drag_to(&mut wall, &mut drag, 10.0, -5.0);
         groups.drag_end(&mut wall, &drag);
-        groups.drop_group(&mut wall, "g-1", None, false, None).unwrap();
+        groups
+            .drop_group(&mut wall, "g-1", None, false, None)
+            .unwrap();
         for (id, was) in ["a", "c"].iter().zip(&before) {
             assert_eq!(at(&wall, id), Point::new(was.x + 10.0, was.y - 5.0), "{id}");
         }
         let (n1, n2) = origins(&groups);
-        assert_eq!((n1, n2), (Point::new(o1.x + 10.0, o1.y - 5.0), Point::new(o2.x + 10.0, o2.y - 5.0)));
+        assert_eq!(
+            (n1, n2),
+            (
+                Point::new(o1.x + 10.0, o1.y - 5.0),
+                Point::new(o2.x + 10.0, o2.y - 5.0)
+            )
+        );
         groups.relayout(&mut wall, "g-1").unwrap();
         let (r1, r2) = origins(&groups);
-        assert!(near(r1, n1) && near(r2, n2), "a relayout keeps the moved cells");
+        assert!(
+            near(r1, n1) && near(r2, n2),
+            "a relayout keeps the moved cells"
+        );
         assert_nested_in_cell(&wall, &groups, "g-2");
 
         // The nested header moves only its own group, which drops back into
@@ -3961,23 +4282,36 @@ mod tests {
         groups.drag_to(&mut wall, &mut drag, 3.0, -2.0);
         assert_eq!(at(&wall, "a"), a_at, "the outer group stays");
         groups.drag_end(&mut wall, &drag);
-        groups.drop_group(&mut wall, "g-2", Some("g-1"), true, None).unwrap();
+        groups
+            .drop_group(&mut wall, "g-2", Some("g-1"), true, None)
+            .unwrap();
         assert_nested_in_cell(&wall, &groups, "g-2");
         // ...dropped plainly on no group, back into its cell too...
         let mut drag = groups.drag_start(&wall, "g-2").unwrap();
         groups.drag_to(&mut wall, &mut drag, 400.0, 0.0);
         groups.drag_end(&mut wall, &drag);
-        groups.drop_group(&mut wall, "g-2", None, false, None).unwrap();
-        assert_eq!(groups.parent_of("g-2"), Some("g-1"), "a plain drop never unnests");
+        groups
+            .drop_group(&mut wall, "g-2", None, false, None)
+            .unwrap();
+        assert_eq!(
+            groups.parent_of("g-2"),
+            Some("g-1"),
+            "a plain drop never unnests"
+        );
         assert_nested_in_cell(&wall, &groups, "g-2");
         // ...and with the grouping key held, out where it was dropped.
         let mut drag = groups.drag_start(&wall, "g-2").unwrap();
         groups.drag_to(&mut wall, &mut drag, 400.0, 0.0);
         groups.drag_end(&mut wall, &drag);
         let dropped = groups.get("g-2").unwrap().origin.unwrap();
-        groups.drop_group(&mut wall, "g-2", None, true, None).unwrap();
+        groups
+            .drop_group(&mut wall, "g-2", None, true, None)
+            .unwrap();
         assert_eq!(groups.parent_of("g-2"), None);
-        assert!(near(groups.get("g-2").unwrap().origin.unwrap(), dropped), "stays where dropped");
+        assert!(
+            near(groups.get("g-2").unwrap().origin.unwrap(), dropped),
+            "stays where dropped"
+        );
         assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
         assert_filled(&wall, &groups, "g-1");
         assert_filled(&wall, &groups, "g-2");
@@ -3988,24 +4322,48 @@ mod tests {
         let (mut wall, mut groups) = two_tiles();
         wall.add("f", 40, 10);
         let split = groups
-            .create(&mut wall, &["f"], CreateGroupOptions { layout: Some(GroupLayout::Split), ..CreateGroupOptions::default() })
+            .create(
+                &mut wall,
+                &["f"],
+                CreateGroupOptions {
+                    layout: Some(GroupLayout::Split),
+                    ..CreateGroupOptions::default()
+                },
+            )
             .unwrap();
-        let start = (groups.get("g-2").unwrap().origin.unwrap(), wall.terminals["c"].position);
+        let start = (
+            groups.get("g-2").unwrap().origin.unwrap(),
+            wall.terminals["c"].position,
+        );
         let drag_and_drop = |wall: &mut FakeSplitWall, groups: &mut Groups, into: &str| {
             let mut drag = groups.drag_start(wall, "g-2").unwrap();
             groups.drag_to(wall, &mut drag, 25.0, 140.0);
             groups.drag_end(wall, &drag);
-            groups.drop_group(wall, "g-2", Some(into), true, drag.delta).unwrap_err()
+            groups
+                .drop_group(wall, "g-2", Some(into), true, drag.delta)
+                .unwrap_err()
         };
         // Onto a split.
         let err = drag_and_drop(&mut wall, &mut groups, &split);
         assert!(err.message().contains("split"), "{err}");
-        assert_eq!((groups.get("g-2").unwrap().origin.unwrap(), wall.terminals["c"].position), start);
+        assert_eq!(
+            (
+                groups.get("g-2").unwrap().origin.unwrap(),
+                wall.terminals["c"].position
+            ),
+            start
+        );
         // Past the depth.
         wall.config.nest_depth = 1;
         let err = drag_and_drop(&mut wall, &mut groups, "g-1");
         assert!(err.message().contains("groupNestDepth"), "{err}");
-        assert_eq!((groups.get("g-2").unwrap().origin.unwrap(), wall.terminals["c"].position), start);
+        assert_eq!(
+            (
+                groups.get("g-2").unwrap().origin.unwrap(),
+                wall.terminals["c"].position
+            ),
+            start
+        );
         assert_eq!(groups.parent_of("g-2"), None);
         assert_filled(&wall, &groups, "g-2");
     }
@@ -4014,25 +4372,50 @@ mod tests {
     fn a_header_dropped_on_another_groups_frame_nests_there_unless_refused() {
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
         // The target is the frontmost frame under the point, never the
         // dragged group's own or one it holds.
         groups.nest(&mut wall, &g3, "g-2").unwrap();
         let inner = groups.frame_rect(&wall, &g3, 1.0, None).unwrap().unwrap();
         let outer = groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap();
-        assert_eq!(groups.group_drop_target(&wall, "g-1", inner.centre(), 1.0), Some(g3.clone()));
-        assert_eq!(groups.group_drop_target(&wall, "g-2", inner.centre(), 1.0), None, "its own");
-        assert_eq!(groups.group_drop_target(&wall, "g-2", outer.centre(), 1.0), Some("g-1".to_string()));
+        assert_eq!(
+            groups.group_drop_target(&wall, "g-1", inner.centre(), 1.0),
+            Some(g3.clone())
+        );
+        assert_eq!(
+            groups.group_drop_target(&wall, "g-2", inner.centre(), 1.0),
+            None,
+            "its own"
+        );
+        assert_eq!(
+            groups.group_drop_target(&wall, "g-2", outer.centre(), 1.0),
+            Some("g-1".to_string())
+        );
         // Dropped on g-1's frame, g-2 nests there, holding g-3 still.
-        groups.drop_group(&mut wall, "g-2", Some("g-1"), true, None).unwrap();
+        groups
+            .drop_group(&mut wall, "g-2", Some("g-1"), true, None)
+            .unwrap();
         assert_eq!(groups.parent_of("g-2"), Some("g-1"));
         assert_eq!(groups.parent_of(&g3), Some("g-2"));
         assert_nested_in_cell(&wall, &groups, "g-2");
         assert_nested_in_cell(&wall, &groups, &g3);
         // A refused drop (a split) says why and lays the group out again.
         wall.add("f", 40, 10);
-        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions { layout: Some(GroupLayout::Split), ..CreateGroupOptions::default() }).unwrap();
-        let err = groups.drop_group(&mut wall, "g-2", Some(&g4), true, None).unwrap_err();
+        let g4 = groups
+            .create(
+                &mut wall,
+                &["f"],
+                CreateGroupOptions {
+                    layout: Some(GroupLayout::Split),
+                    ..CreateGroupOptions::default()
+                },
+            )
+            .unwrap();
+        let err = groups
+            .drop_group(&mut wall, "g-2", Some(&g4), true, None)
+            .unwrap_err();
         assert!(err.message().contains("split"), "{err}");
         assert_eq!(groups.parent_of("g-2"), Some("g-1"));
         assert_nested_in_cell(&wall, &groups, "g-2");
@@ -4042,7 +4425,10 @@ mod tests {
     fn unnesting_sets_the_group_beside_its_old_outer_group_which_refills() {
         let (mut wall, mut groups) = two_tiles();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
-        assert!(groups.unnest(&mut wall, "g-1").is_err(), "g-1 is not nested");
+        assert!(
+            groups.unnest(&mut wall, "g-1").is_err(),
+            "g-1 is not nested"
+        );
         groups.unnest(&mut wall, "g-2").unwrap();
         assert_eq!(groups.parent_of("g-2"), None);
         let tree = &groups.get("g-1").unwrap().split.as_ref().unwrap().tree;
@@ -4059,7 +4445,9 @@ mod tests {
     fn ungrouping_lifts_what_a_group_held_one_level() {
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         groups.nest(&mut wall, &g3, "g-2").unwrap();
         // A nested group's terminals and groups go to its parent.
@@ -4082,7 +4470,13 @@ mod tests {
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         groups.remove(&mut wall, &["a", "b"]).unwrap();
         assert!(groups.get("g-1").unwrap().members.is_empty());
-        assert!(groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().is_some(), "framed by what it holds");
+        assert!(
+            groups
+                .frame_rect(&wall, "g-1", 1.0, None)
+                .unwrap()
+                .is_some(),
+            "framed by what it holds"
+        );
         assert_nested_in_cell(&wall, &groups, "g-2");
         // The last terminal of the nested group going takes both.
         wall.forget(&mut groups, "c");
@@ -4108,13 +4502,17 @@ mod tests {
         // Gathered into a new group.
         let (mut wall, mut groups) = two_tiles();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
-        groups.create(&mut wall, &["c", "d"], CreateGroupOptions::default()).unwrap();
+        groups
+            .create(&mut wall, &["c", "d"], CreateGroupOptions::default())
+            .unwrap();
         assert!(groups.group("g-2").is_none());
         assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
         // Moved one by one into another group (a title-bar drop).
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         groups.add(&mut wall, &g3, &["c"]).unwrap();
         groups.add(&mut wall, &g3, &["d"]).unwrap();
@@ -4127,7 +4525,9 @@ mod tests {
     fn unnesting_from_a_nested_container_that_empties_relays_out_the_outer_group() {
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
-        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        let g3 = groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         groups.nest(&mut wall, &g3, "g-2").unwrap();
         groups.remove(&mut wall, &["c", "d"]).unwrap();
@@ -4147,7 +4547,11 @@ mod tests {
         groups.remove(&mut wall, &["a", "b"]).unwrap();
         groups.ungroup(&mut wall, "g-2").unwrap();
         assert!(groups.group("g-2").is_none());
-        assert_eq!(groups.get("g-1").unwrap().members, ["c", "d"], "c and d went up");
+        assert_eq!(
+            groups.get("g-1").unwrap().members,
+            ["c", "d"],
+            "c and d went up"
+        );
         assert_eq!(cells_of(&groups, "g-1"), ["c", "d"]);
         assert_filled(&wall, &groups, "g-1");
     }
@@ -4156,17 +4560,27 @@ mod tests {
     fn a_stored_parent_that_is_gone_or_loops_is_dropped_on_load() {
         let (mut wall, mut groups) = two_tiles();
         wall.add("e", 40, 10);
-        groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        groups
+            .create(&mut wall, &["e"], CreateGroupOptions::default())
+            .unwrap();
         let mut map = groups.as_map().clone();
         map.get_mut("g-1").unwrap().parent = Some("g-2".into());
         map.get_mut("g-2").unwrap().parent = Some("g-1".into());
         map.get_mut("g-3").unwrap().parent = Some("g-9".into());
         let loaded = Groups::from_map(map);
-        assert_eq!(loaded.parent_of("g-1"), None, "the loop is broken at its oldest");
+        assert_eq!(
+            loaded.parent_of("g-1"),
+            None,
+            "the loop is broken at its oldest"
+        );
         assert_eq!(loaded.parent_of("g-2"), Some("g-1"));
         assert_eq!(loaded.parent_of("g-3"), None, "its parent is gone");
         let mut map = groups.as_map().clone();
         map.get_mut("g-2").unwrap().parent = Some("g-1".into());
-        assert_eq!(Groups::from_map(map).parent_of("g-2"), Some("g-1"), "a sound one stays");
+        assert_eq!(
+            Groups::from_map(map).parent_of("g-2"),
+            Some("g-1"),
+            "a sound one stays"
+        );
     }
 }

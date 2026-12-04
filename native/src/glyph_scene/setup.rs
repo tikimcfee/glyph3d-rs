@@ -3,18 +3,18 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
+use super::{
+    camera::fit_distance,
+    cull::SegCull,
+    instance::{GlyphInstance, GroupRow, Params},
+    tint::seg_tint,
+    CameraMode, CullState, FlyCamera, GlyphScene,
+};
 use crate::atlas::Atlas;
 use crate::layout::EmittedSlots;
 use crate::text::StagedText;
 use glyph_field::{GlyphField, GlyphFieldMode, SlotSource};
 use glyph_field_derived::DerivedField;
-use super::{
-    CameraMode, CullState, FlyCamera, GlyphScene,
-    cull::SegCull,
-    instance::{Params, GlyphInstance, GroupRow},
-    camera::fit_distance,
-    tint::seg_tint,
-};
 
 impl GlyphScene {
     /// The scene over `staged`, with no device type (2026-10-31): a
@@ -27,7 +27,6 @@ impl GlyphScene {
         cull_enabled: bool,
         field_mode: GlyphFieldMode,
     ) -> Self {
-
         // --- instance + group buffers --------------------------------------
         let mut arena = staged.instances;
         if arena.is_empty() && !arena.is_emitted() {
@@ -64,16 +63,30 @@ impl GlyphScene {
         // file i's node — view i's — goes under its page's mount, and the
         // library eases its directories and sheets by writing their local
         // rows. Its page faces are drawn from the sheets' resolved worlds.
-        let library_faces = staged.controller.as_mut().and_then(|c| c.library.as_mut()).and_then(|lib| {
-            assert_eq!(lib.file_count(), views.len(), "a library load registers one view per file");
-            let files = views.nodes().to_vec();
-            let root = nodes.root();
-            lib.attach(nodes.tables_mut(), Some(root), &files);
-            let spec = lib.face?;
-            let slots: Vec<u32> = lib.nodes.as_ref().expect("just attached").sheet.iter().map(|h| h.index()).collect();
-            Some(super::faces::LibraryFaces::new(&spec, &slots))
-        });
-
+        let library_faces = staged
+            .controller
+            .as_mut()
+            .and_then(|c| c.library.as_mut())
+            .and_then(|lib| {
+                assert_eq!(
+                    lib.file_count(),
+                    views.len(),
+                    "a library load registers one view per file"
+                );
+                let files = views.nodes().to_vec();
+                let root = nodes.root();
+                lib.attach(nodes.tables_mut(), Some(root), &files);
+                let spec = lib.face?;
+                let slots: Vec<u32> = lib
+                    .nodes
+                    .as_ref()
+                    .expect("just attached")
+                    .sheet
+                    .iter()
+                    .map(|h| h.index())
+                    .collect();
+                Some(super::faces::LibraryFaces::new(&spec, &slots))
+            });
 
         let sheet = &atlas.emoji.sheet;
         let params = Params {
@@ -108,11 +121,19 @@ impl GlyphScene {
         // followed the arena; a file past a lane is now laid out empty.)
         let source = match arena.take_emitted() {
             Some(EmittedSlots { slots, .. }) => SlotSource::Blocks(slots),
-            None => SlotSource::Host { slices: arena.instance_chunks(), glyph_count: instances_len },
+            None => SlotSource::Host {
+                slices: arena.instance_chunks(),
+                glyph_count: instances_len,
+            },
         };
         let block_slots = crate::config::settings().glyph_scene.derived_block_slots as usize;
         let field: Box<dyn GlyphField> = match field_mode {
-            GlyphFieldMode::Derived => Box::new(DerivedField::new(source, &item_table, &item_of_group, block_slots)),
+            GlyphFieldMode::Derived => Box::new(DerivedField::new(
+                source,
+                &item_table,
+                &item_of_group,
+                block_slots,
+            )),
         };
         let field_dur = t_scene_start.elapsed();
         let t_pipe_start = std::time::Instant::now();
@@ -180,27 +201,57 @@ impl GlyphScene {
         // Each segment's group row, as the registry answers it: the one its
         // views share, or none (a cover segment over several groups, a
         // segment no view uses).
-        let segment_group_rows: Vec<Option<u32>> = (0..segments.len() as u32).map(|s| views.group_row_of_segment(s)).collect();
+        let segment_group_rows: Vec<Option<u32>> = (0..segments.len() as u32)
+            .map(|s| views.group_row_of_segment(s))
+            .collect();
         let cull = if cull_enabled {
             let mut cull = CullState::new(&segments, &groups, &segment_group_rows);
-            let library_root = staged.controller.as_ref().and_then(|c| c.library.as_ref()).and_then(|l| l.nodes.as_ref()).map(|n| n.root);
+            let library_root = staged
+                .controller
+                .as_ref()
+                .and_then(|c| c.library.as_ref())
+                .and_then(|l| l.nodes.as_ref())
+                .map(|n| n.root);
             cull.backdrop_at_front = library_root.is_some();
             if let Some(root) = library_root {
                 // Segment i's node and staged colour, through its group row
                 // (a library load: file i's view).
-                let seg_nodes: Vec<_> = segment_group_rows.iter().map_while(|g| g.and_then(|g| nodes.node(g))).collect();
-                let rgb: Vec<[f32; 4]> =
-                    segment_group_rows.iter().map(|g| g.and_then(|g| groups.get(g as usize)).map_or([1.0; 4], |row| row.cols[2])).collect();
-                let mut tree = super::tree_cull::TreeCull::new(nodes.tables_mut(), root, &seg_nodes, &cull, &rgb);
+                let seg_nodes: Vec<_> = segment_group_rows
+                    .iter()
+                    .map_while(|g| g.and_then(|g| nodes.node(g)))
+                    .collect();
+                let rgb: Vec<[f32; 4]> = segment_group_rows
+                    .iter()
+                    .map(|g| {
+                        g.and_then(|g| groups.get(g as usize))
+                            .map_or([1.0; 4], |row| row.cols[2])
+                    })
+                    .collect();
+                let mut tree = super::tree_cull::TreeCull::new(
+                    nodes.tables_mut(),
+                    root,
+                    &seg_nodes,
+                    &cull,
+                    &rgb,
+                );
                 // Bounding regions (2026-10-10, regions.rs): each directory's
                 // box is its tree-cull box padded, so the cull logs its
                 // refits for them, and — so a box encloses its pages — each
                 // sheet's box takes its page face.
-                let lib = staged.controller.as_ref().and_then(|c| c.library.as_ref()).expect("a library root has a library");
-                if let Some(spec) = super::regions::RegionSpec::from_settings(&crate::config::settings().library) {
+                let lib = staged
+                    .controller
+                    .as_ref()
+                    .and_then(|c| c.library.as_ref())
+                    .expect("a library root has a library");
+                if let Some(spec) =
+                    super::regions::RegionSpec::from_settings(&crate::config::settings().library)
+                {
                     let lnodes = lib.nodes.as_ref().expect("attached above");
                     if let Some(f) = lib.face {
-                        let face = [[-f.size[0] / 2.0, -f.size[1] / 2.0, -f.gap], [f.size[0] / 2.0, f.size[1] / 2.0, -f.gap]];
+                        let face = [
+                            [-f.size[0] / 2.0, -f.size[1] / 2.0, -f.gap],
+                            [f.size[0] / 2.0, f.size[1] / 2.0, -f.gap],
+                        ];
                         tree = tree.with_own_box(&nodes.tables(), &lnodes.sheet, face, &cull);
                     }
                     tree.log_refits();
@@ -215,10 +266,13 @@ impl GlyphScene {
             None
         };
 
-
         let pick = staged.pick;
         if let Some(pctx) = &pick {
-            assert_eq!(pctx.files.len(), views.len(), "a pick record per view: PickContext::files is indexed by view");
+            assert_eq!(
+                pctx.files.len(),
+                views.len(),
+                "a pick record per view: PickContext::files is indexed by view"
+            );
         }
         let controller = staged.controller;
         let tint_step = vec![0u32; groups.len()];
@@ -291,7 +345,11 @@ impl GlyphScene {
     pub fn set_greeking(&self, on: bool) {
         let cur = self.params.get().greek_mode;
         let mode = if on {
-            if cur == 1 { 1 } else { 2 }
+            if cur == 1 {
+                1
+            } else {
+                2
+            }
         } else {
             0
         };
@@ -350,28 +408,64 @@ mod tests {
     /// edited by the verbs that write slots (a glyph's colour, x and group,
     /// a line, a whole file through the highlight sidecar), with the host
     /// blocks as they were before the edits.
-    fn edited_derived_scene(ctx: &crate::gpu::GpuContext) -> (GlyphScene, GlyphRenderer, Vec<Arc<[u32]>>) {
+    fn edited_derived_scene(
+        ctx: &crate::gpu::GpuContext,
+    ) -> (GlyphScene, GlyphRenderer, Vec<Arc<[u32]>>) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/g-pick-repo");
-        let params = RepoParams { field_mode: GlyphFieldMode::Derived, ..Default::default() };
+        let params = RepoParams {
+            field_mode: GlyphFieldMode::Derived,
+            ..Default::default()
+        };
         let prefetched = repo::prefetch_repo(&dir, params, Strategy::Hyper);
         let home = crate::budget::SlotHome::of(ctx);
-        let load = repo::load_repo_from_prefetched(&dir, prefetched, &params, Strategy::Hyper, Some(&home), crate::layout::GlyphArena::new(), None);
+        let load = repo::load_repo_from_prefetched(
+            &dir,
+            prefetched,
+            &params,
+            Strategy::Hyper,
+            Some(&home),
+            crate::layout::GlyphArena::new(),
+            None,
+        );
         let atlas = crate::atlas::Atlas::load(&crate::default_emoji_sheet());
         let staged = load.into_staged(None, &atlas.slot_ink);
-        let mut scene = GlyphScene::new(Arc::new(atlas), staged, CameraMode::Front { zoom: 1.0 }, true, GlyphFieldMode::Derived);
+        let mut scene = GlyphScene::new(
+            Arc::new(atlas),
+            staged,
+            CameraMode::Front { zoom: 1.0 },
+            true,
+            GlyphFieldMode::Derived,
+        );
         scene.set_viewport(crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT);
         let renderer = GlyphRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb, &scene);
 
         let held: Vec<Arc<[u32]>> = scene.field.host_slots().blocks().to_vec();
         assert!(held.len() >= 2, "g-pick-repo spans more than one block");
 
-        let pick = SceneLike::apply_pick(&mut scene, &PickCommand::RowCol { file: "alpha.rs".into(), row: 1, col: 4 });
-        assert!(pick.is_some_and(|l| l.contains("alpha.rs")), "the pick resolves in alpha.rs");
-        for verb in ["recolor-glyph ff0000", "nudge-glyph 0.5 0", "set-glyph-transform 1 2 0", "recolor-line 00ff00", "reset-glyph-group"] {
+        let pick = SceneLike::apply_pick(
+            &mut scene,
+            &PickCommand::RowCol {
+                file: "alpha.rs".into(),
+                row: 1,
+                col: 4,
+            },
+        );
+        assert!(
+            pick.is_some_and(|l| l.contains("alpha.rs")),
+            "the pick resolves in alpha.rs"
+        );
+        for verb in [
+            "recolor-glyph ff0000",
+            "nudge-glyph 0.5 0",
+            "set-glyph-transform 1 2 0",
+            "recolor-line 00ff00",
+            "reset-glyph-group",
+        ] {
             let verb = crate::parse_verb(verb).expect("a verb literal parses");
             SceneLike::apply_verb(&mut scene, &verb).expect("the scene applies the verb");
         }
-        let sidecar = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/highlight-alpha.tsv");
+        let sidecar =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/highlight-alpha.tsv");
         SceneLike::apply_highlight_sidecar(&scene, &sidecar).expect("the sidecar applies");
         (scene, renderer, held)
     }
@@ -390,16 +484,36 @@ mod tests {
         let device_copy = |k: usize| {
             let host = scene.field.host_slots();
             let mut gpu = vec![0u32; host.blocks()[k].len()];
-            renderer.field.read_slot_words(&ctx.device, &ctx.queue, (k * host.block_slots()) as u32, &mut gpu, crate::config::settings().gpu.wait_limit());
+            renderer.field.read_slot_words(
+                &ctx.device,
+                &ctx.queue,
+                (k * host.block_slots()) as u32,
+                &mut gpu,
+                crate::config::settings().gpu.wait_limit(),
+            );
             gpu
         };
         let blocks = scene.field.host_slots().blocks().len();
-        let stale: Vec<usize> = (0..blocks).filter(|&k| device_copy(k)[..] != scene.field.host_slots().blocks()[k][..]).collect();
-        assert_eq!(stale, [0], "before the sync only the edited block (alpha.rs's, block 0) differs on the device");
+        let stale: Vec<usize> = (0..blocks)
+            .filter(|&k| device_copy(k)[..] != scene.field.host_slots().blocks()[k][..])
+            .collect();
+        assert_eq!(
+            stale,
+            [0],
+            "before the sync only the edited block (alpha.rs's, block 0) differs on the device"
+        );
         let field = &scene.field;
-        renderer.field.sync(&ctx.queue, &field.host_slots(), &field.group_overrides(), field.group_overrides_version());
+        renderer.field.sync(
+            &ctx.queue,
+            &field.host_slots(),
+            &field.group_overrides(),
+            field.group_overrides_version(),
+        );
         for k in 0..blocks {
-            assert!(device_copy(k)[..] == scene.field.host_slots().blocks()[k][..], "block {k}: the host block and its buffer differ after the sync");
+            assert!(
+                device_copy(k)[..] == scene.field.host_slots().blocks()[k][..],
+                "block {k}: the host block and its buffer differ after the sync"
+            );
         }
     }
 
@@ -412,13 +526,18 @@ mod tests {
         let ctx = crate::gpu::test_device::context();
         let (scene, _renderer, held) = edited_derived_scene(&ctx);
         let host = scene.field.host_slots();
-        let moved: Vec<usize> = (0..host.blocks().len()).filter(|&k| host.version(k) != 0).collect();
+        let moved: Vec<usize> = (0..host.blocks().len())
+            .filter(|&k| host.version(k) != 0)
+            .collect();
         assert_eq!(moved, [0], "only alpha.rs's block has a new version");
         for (k, block) in host.blocks().iter().enumerate() {
             let fresh = !Arc::ptr_eq(block, &held[k]);
             assert_eq!(fresh, k == 0, "block {k}: identity moved {fresh}");
             if fresh {
-                assert!(block[..] != held[k][..], "block {k} changed identity with no change of content");
+                assert!(
+                    block[..] != held[k][..],
+                    "block {k} changed identity with no change of content"
+                );
             }
         }
     }

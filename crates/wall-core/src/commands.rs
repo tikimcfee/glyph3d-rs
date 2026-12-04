@@ -223,7 +223,11 @@ pub fn parse_relay_endpoint(
             .ok_or_else(|| "invalid relay port (must be 1..65535)".to_string())?;
         let host = normalize_relay_host(default_host);
         let proto = if default_https { "wss:" } else { "ws:" };
-        let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let url_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         return Ok(ParsedRelayEndpoint {
             host,
             port,
@@ -319,18 +323,22 @@ pub fn parse_relay_endpoint(
 
     let secure = scheme == "wss" || scheme == "https";
     let host = normalize_relay_host(Some(raw_host));
-    let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let url_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
 
     if (scheme == "http" || scheme == "https") && search_params_has(query, "relay") {
         let relay_raw = search_params_get(query, "relay").unwrap_or_default();
         let trimmed_relay = relay_raw.trim();
-        let port = if !trimmed_relay.is_empty() && trimmed_relay.bytes().all(|b| b.is_ascii_digit())
-        {
-            trimmed_relay.parse::<u16>().ok().filter(|&p| p >= 1)
-        } else {
-            None
-        }
-        .ok_or_else(|| "invalid ?relay= port in URL".to_string())?;
+        let port =
+            if !trimmed_relay.is_empty() && trimmed_relay.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed_relay.parse::<u16>().ok().filter(|&p| p >= 1)
+            } else {
+                None
+            }
+            .ok_or_else(|| "invalid ?relay= port in URL".to_string())?;
         return Ok(ParsedRelayEndpoint {
             host,
             port,
@@ -354,7 +362,13 @@ pub fn parse_relay_endpoint(
         "{}//{url_host}{port_part}{ws_path}",
         if secure { "wss:" } else { "ws:" }
     );
-    Ok(ParsedRelayEndpoint { host, port, ws_url, token, had_hash_token })
+    Ok(ParsedRelayEndpoint {
+        host,
+        port,
+        ws_url,
+        token,
+        had_hash_token,
+    })
 }
 
 // ── Pure `WallBus.js` helpers used by `wall.bus` ─────────────────────────────
@@ -570,11 +584,18 @@ pub use crate::camera::ScreenBox;
 pub enum MenuTarget {
     /// `part` is `"body"`, `"title"`, `"edge"`, or `"row"`: its row in the
     /// sidebar, the one part a hidden terminal has.
-    Terminal { id: String, part: String },
-    Group { id: String },
+    Terminal {
+        id: String,
+        part: String,
+    },
+    Group {
+        id: String,
+    },
     Canvas,
     /// An agent's row in the sidebar, by `name` or `name@host`.
-    Agent { target: String },
+    Agent {
+        target: String,
+    },
 }
 
 /// Matched knob entry returned in [`ConfigSearchGroup`] (`wall.config.find`).
@@ -765,11 +786,7 @@ pub trait WallApi {
     fn fullscreen_info(&self) -> FullscreenStatus;
     fn fullscreen_exit(&mut self) -> Result<(), String>;
     fn fullscreen_enter_default(&mut self, id: &str) -> Result<bool, String>;
-    fn fullscreen_enter(
-        &mut self,
-        id: &str,
-        return_group: Option<&str>,
-    ) -> Result<bool, String>;
+    fn fullscreen_enter(&mut self, id: &str, return_group: Option<&str>) -> Result<bool, String>;
     fn fullscreen_enter_group(&mut self, gid: &str) -> Result<bool, String>;
     fn fullscreen_toggle_pane(&mut self, id: Option<&str>) -> Result<(), String>;
     fn fullscreen_text(&mut self, dir: i32) -> Result<Option<f64>, String>;
@@ -880,11 +897,21 @@ pub trait WallApi {
         Err("this wall keeps no graph".to_string())
     }
     /// Record a message: its two ends as node ids, and the edge's count.
-    fn graph_message(&mut self, _from: &str, _to: &str, _text: &str) -> Result<(String, String, u32), String> {
+    fn graph_message(
+        &mut self,
+        _from: &str,
+        _to: &str,
+        _text: &str,
+    ) -> Result<(String, String, u32), String> {
         Err("this wall keeps no graph".to_string())
     }
     /// Draw or relabel a link: its two ends as node ids, and whether it is new.
-    fn graph_link(&mut self, _from: &str, _to: &str, _label: &str) -> Result<(String, String, bool), String> {
+    fn graph_link(
+        &mut self,
+        _from: &str,
+        _to: &str,
+        _label: &str,
+    ) -> Result<(String, String, bool), String> {
         Err("this wall keeps no graph".to_string())
     }
     /// Remove a link; whether there was one.
@@ -993,14 +1020,20 @@ fn place_panel<W: WallApi>(
             let cur = wall.panel(kind);
             wall.set_panel(
                 kind,
-                PanelPatch { open: Some(!cur.open), ..PanelPatch::default() },
+                PanelPatch {
+                    open: Some(!cur.open),
+                    ..PanelPatch::default()
+                },
             );
             Ok(())
         }
         "open" | "close" => {
             wall.set_panel(
                 kind,
-                PanelPatch { open: Some(what == "open"), ..PanelPatch::default() },
+                PanelPatch {
+                    open: Some(what == "open"),
+                    ..PanelPatch::default()
+                },
             );
             Ok(())
         }
@@ -1040,7 +1073,10 @@ fn place_panel<W: WallApi>(
             size_words(&mut size, &kind.limits(), kind.name(), args)?;
             wall.set_panel(
                 kind,
-                PanelPatch { size: Some(size), ..PanelPatch::default() },
+                PanelPatch {
+                    size: Some(size),
+                    ..PanelPatch::default()
+                },
             );
             Ok(())
         }
@@ -1137,19 +1173,18 @@ fn fullscreen_reply(fs: FullscreenStatus) -> CommandReply {
     }
 }
 
-fn reg<W, F>(
-    router: &mut CommandRouter<W>,
-    name: &str,
-    usage: &str,
-    description: &str,
-    mut f: F,
-) where
+fn reg<W, F>(router: &mut CommandRouter<W>, name: &str, usage: &str, description: &str, mut f: F)
+where
     W: WallApi + 'static,
     F: FnMut(&[String], &mut W) -> Result<CommandReply, String> + 'static,
 {
     router.register(
         name,
-        RegisterMeta { description, usage, returns: "" },
+        RegisterMeta {
+            description,
+            usage,
+            returns: "",
+        },
         move |args, wall, _meta| match f(args, wall) {
             Ok(reply) => Ok(reply),
             Err(msg) => Ok(CommandReply::err(crate::router::redact_relay_secrets(&msg))),
@@ -1262,7 +1297,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let ids = terminal_ids(wall, first_slice, 1)?;
             let id = &ids[0];
             wall.focus(id)?;
-            Ok(CommandReply::ok(format!("focused {id}"), Some(json!({ "id": id }))))
+            Ok(CommandReply::ok(
+                format!("focused {id}"),
+                Some(json!({ "id": id })),
+            ))
         },
     );
 
@@ -1356,7 +1394,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let id = &ids[0];
             wall.show(id)?;
             wall.focus_and_frame(id)?;
-            Ok(CommandReply::ok(format!("revealed {id}"), Some(json!({ "id": id }))))
+            Ok(CommandReply::ok(
+                format!("revealed {id}"),
+                Some(json!({ "id": id })),
+            ))
         },
     );
 
@@ -1499,9 +1540,8 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     } else {
                         fs.return_group.clone()
                     };
-                    let return_group = rg_candidate.filter(|rg| {
-                        wall.group_of(target).as_deref() == Some(rg.as_str())
-                    });
+                    let return_group = rg_candidate
+                        .filter(|rg| wall.group_of(target).as_deref() == Some(rg.as_str()));
                     if !wall.fullscreen_enter(target, return_group.as_deref())? {
                         return Err(format!("terminal '{target}' is hidden"));
                     }
@@ -2066,7 +2106,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let dx = num_arg(args.get(1), "dx")?;
             let dy = num_arg(args.get(2), "dy")?;
             wall.group_move(gid, dx, dy)?;
-            Ok(CommandReply::ok(format!("moved {gid}"), Some(json!({ "gid": gid }))))
+            Ok(CommandReply::ok(
+                format!("moved {gid}"),
+                Some(json!({ "gid": gid })),
+            ))
         },
     );
 
@@ -2080,7 +2123,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             if !wall.frame_group(gid)? {
                 return Err(format!("group '{gid}' has no shown member to frame"));
             }
-            Ok(CommandReply::ok(format!("framed {gid}"), Some(json!({ "gid": gid }))))
+            Ok(CommandReply::ok(
+                format!("framed {gid}"),
+                Some(json!({ "gid": gid })),
+            ))
         },
     );
 
@@ -2152,7 +2198,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             }
             wall.set_panel(
                 PanelKind::Sidebar,
-                PanelPatch { collapsed: Some(cur), ..PanelPatch::default() },
+                PanelPatch {
+                    collapsed: Some(cur),
+                    ..PanelPatch::default()
+                },
             );
             Ok(CommandReply::ok(
                 format!("{gid} {}", if on { "folded" } else { "unfolded" }),
@@ -2289,7 +2338,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     .collect::<Vec<_>>()
                     .join("\n");
                 let map: serde_json::Map<String, Value> = entries.into_iter().collect();
-                return Ok(CommandReply { text, data: Some(Value::Object(map)) });
+                return Ok(CommandReply {
+                    text,
+                    data: Some(Value::Object(map)),
+                });
             };
             let rest = args.get(1..).unwrap_or(&[]);
             let value_opt = if rest.is_empty() {
@@ -3052,7 +3104,11 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             };
             wall.set_palette_open(next);
             Ok(CommandReply::ok(
-                if next { "palette open" } else { "palette closed" },
+                if next {
+                    "palette open"
+                } else {
+                    "palette closed"
+                },
                 Some(json!({ "open": next })),
             ))
         },
@@ -3091,7 +3147,11 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 ));
             }
             let stick_bottom = wall.agent_set_stick_bottom(id, mode)?;
-            let state = if stick_bottom { "following tail" } else { "unpinned" };
+            let state = if stick_bottom {
+                "following tail"
+            } else {
+                "unpinned"
+            };
             Ok(CommandReply::ok(
                 format!("{id} agent view {state}"),
                 Some(json!({ "id": id, "stickBottom": stick_bottom })),
@@ -3114,14 +3174,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             }
             let tok = if raw.contains("://") {
                 let Ok(ep) = parse_relay_endpoint(raw, Some(&bridge_host), false) else {
-                    return Err(
-                        "wall.token takes a token or a valid URL carrying #token=…".into(),
-                    );
+                    return Err("wall.token takes a token or a valid URL carrying #token=…".into());
                 };
                 let Some(tok) = ep.token else {
-                    return Err(
-                        "wall.token takes a token or a valid URL carrying #token=…".into(),
-                    );
+                    return Err("wall.token takes a token or a valid URL carrying #token=…".into());
                 };
                 let norm_bridge_host = normalize_relay_host(Some(&bridge_host));
                 if ep.host != norm_bridge_host || ep.port != bridge_port {
@@ -3293,10 +3349,7 @@ mod tests {
         fn default() -> Self {
             let mut config = BTreeMap::new();
             for &key in crate::config::WALL_CONFIG_KEYS {
-                config.insert(
-                    key.to_string(),
-                    default_fallback_knob(key).unwrap(),
-                );
+                config.insert(key.to_string(), default_fallback_knob(key).unwrap());
             }
             Self {
                 order: Vec::new(),
@@ -3378,7 +3431,11 @@ mod tests {
                 })
                 .collect();
             let groups = self.groups.values().cloned().collect();
-            WallSnapshot { terminals, groups, selection: self.selection.clone() }
+            WallSnapshot {
+                terminals,
+                groups,
+                selection: self.selection.clone(),
+            }
         }
 
         fn has_terminal(&self, id: &str) -> bool {
@@ -3443,7 +3500,10 @@ mod tests {
         fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String> {
             self.terms.remove(id);
             self.order.retain(|x| x != id);
-            Ok(CommandReply::ok(format!("closed {id}"), Some(json!({ "id": id }))))
+            Ok(CommandReply::ok(
+                format!("closed {id}"),
+                Some(json!({ "id": id })),
+            ))
         }
 
         fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String> {
@@ -3468,11 +3528,7 @@ mod tests {
         }
 
         fn select(&mut self, ids: &[String]) -> Result<(), String> {
-            self.selection = ids
-                .iter()
-                .filter(|id| self.is_shown(id))
-                .cloned()
-                .collect();
+            self.selection = ids.iter().filter(|id| self.is_shown(id)).cloned().collect();
             Ok(())
         }
 
@@ -3696,7 +3752,9 @@ mod tests {
                 .groups
                 .get_mut(child)
                 .ok_or_else(|| format!("no group '{child}'"))?;
-            g.parent.take().ok_or_else(|| format!("'{child}' is not nested"))?;
+            g.parent
+                .take()
+                .ok_or_else(|| format!("'{child}' is not nested"))?;
             Ok(())
         }
 
@@ -3873,19 +3931,32 @@ mod tests {
         }
 
         fn terminal_screen_box(&self, _id: &str) -> Result<ScreenBox, String> {
-            Ok(ScreenBox { left: 100.0, top: 50.0, right: 200.0, bottom: 70.0 })
+            Ok(ScreenBox {
+                left: 100.0,
+                top: 50.0,
+                right: 200.0,
+                bottom: 70.0,
+            })
         }
 
         fn group_header_screen_box(&self, gid: &str) -> Result<Option<ScreenBox>, String> {
             if self.groups.contains_key(gid) {
-                Ok(Some(ScreenBox { left: 100.0, top: 50.0, right: 200.0, bottom: 70.0 }))
+                Ok(Some(ScreenBox {
+                    left: 100.0,
+                    top: 50.0,
+                    right: 200.0,
+                    bottom: 70.0,
+                }))
             } else {
                 Ok(None)
             }
         }
 
         fn open_menu(&mut self, target: MenuTarget, at: Point) -> Result<Value, String> {
-            self.menu = Some(OpenMenuRecord { target: target.clone(), at });
+            self.menu = Some(OpenMenuRecord {
+                target: target.clone(),
+                at,
+            });
             Ok(json!({ "target": target, "at": { "x": at.x, "y": at.y } }))
         }
 
@@ -3937,7 +4008,10 @@ mod tests {
             if let Some((existing_id, _)) =
                 self.attached_map.iter().find(|(_, t)| t.as_str() == target)
             {
-                return Ok(AttachOutcome { id: existing_id.clone(), existing: true });
+                return Ok(AttachOutcome {
+                    id: existing_id.clone(),
+                    existing: true,
+                });
             }
             let id = if target.contains('@') {
                 "term-remote-1".to_string()
@@ -3946,7 +4020,10 @@ mod tests {
             };
             self.add_term(&id, false);
             self.attached_map.insert(id.clone(), target.to_string());
-            Ok(AttachOutcome { id, existing: false })
+            Ok(AttachOutcome {
+                id,
+                existing: false,
+            })
         }
 
         fn agent_set_open(&mut self, id: &str, how: &str) -> Result<AgentOpenResult, String> {
@@ -3983,7 +4060,9 @@ mod tests {
                 Some("sess-1".to_string()),
             ));
             entry.1 = side.to_string();
-            Ok(AgentSideResult { side: side.to_string() })
+            Ok(AgentSideResult {
+                side: side.to_string(),
+            })
         }
 
         fn agent_set_filter(
@@ -4001,7 +4080,9 @@ mod tests {
             expanded: bool,
             _categories: &[String],
         ) -> Result<AgentBulkExpandResult, String> {
-            Ok(AgentBulkExpandResult { changed: usize::from(expanded) })
+            Ok(AgentBulkExpandResult {
+                changed: usize::from(expanded),
+            })
         }
 
         fn agent_toggle_event(
@@ -4149,7 +4230,10 @@ mod tests {
             .text
             .contains("no knob matches"));
 
-        assert_eq!(r.execute(["wall.settings"]).text, "OK: settings open, float");
+        assert_eq!(
+            r.execute(["wall.settings"]).text,
+            "OK: settings open, float"
+        );
         assert_eq!(
             r.execute(["wall.settings", "right"]).text,
             "OK: settings open, right"
@@ -4162,7 +4246,10 @@ mod tests {
             .execute(["wall.settings.collapse", "nope"])
             .text
             .starts_with("ERR: no section 'nope'"));
-        assert_eq!(r.execute(["wall.settings", "close"]).text, "OK: settings closed");
+        assert_eq!(
+            r.execute(["wall.settings", "close"]).text,
+            "OK: settings closed"
+        );
     }
 
     // ── Port of verb assertions in tools/wall-menu.test.mjs ──────────────────
@@ -4180,7 +4267,10 @@ mod tests {
         let menu = r.context.menu.as_ref().unwrap();
         assert_eq!(
             menu.target,
-            MenuTarget::Terminal { id: "t1".into(), part: "body".into() }
+            MenuTarget::Terminal {
+                id: "t1".into(),
+                part: "body".into()
+            }
         );
         assert_eq!(menu.at, Point::new(112.0, 62.0));
 
@@ -4254,8 +4344,9 @@ mod tests {
             "ERR: no terminal 'nope'"
         );
 
-        r.context.clipboard_err =
-            Some("the browser refused the clipboard (NotAllowedError: Write permission denied.)".into());
+        r.context.clipboard_err = Some(
+            "the browser refused the clipboard (NotAllowedError: Write permission denied.)".into(),
+        );
         let refused_copy = r.execute(["wall.copy", "t"]);
         assert!(refused_copy
             .text
@@ -4267,8 +4358,7 @@ mod tests {
             .unwrap()
             .starts_with("copy: the browser refused the clipboard"));
 
-        r.context.clipboard_err =
-            Some("the browser refused to read the clipboard".into());
+        r.context.clipboard_err = Some("the browser refused to read the clipboard".into());
         let refused_paste = r.execute(["wall.paste", "t"]);
         assert!(refused_paste
             .text
@@ -4283,10 +4373,7 @@ mod tests {
         let mut r = wall_router();
         r.context.add_term("a", false);
         r.context.add_term("b", false);
-        let gid = r
-            .context
-            .group_create(&["a".into(), "b".into()])
-            .unwrap();
+        let gid = r.context.group_create(&["a".into(), "b".into()]).unwrap();
         r.context
             .group_set_layout(&gid, "split", Some(2), None)
             .unwrap();
@@ -4306,19 +4393,28 @@ mod tests {
         // Focused 'a' in 2-pane split: wall.fullscreen toggle enters group fullscreen.
         r.context.focused_id = Some("a".into());
         let enter_grp = r.execute(["wall.fullscreen", "toggle"]);
-        assert_eq!(enter_grp.text, format!("OK: fullscreen {gid}: 18.0 px a row"));
+        assert_eq!(
+            enter_grp.text,
+            format!("OK: fullscreen {gid}: 18.0 px a row")
+        );
         assert_eq!(r.context.fullscreen.mode, "group");
 
         // wall.fullscreen.pane toggle zooms 'a' solo with returnGroup = gid, then back.
         let zoom_pane = r.execute(["wall.fullscreen.pane", "toggle"]);
         assert_eq!(zoom_pane.text, "OK: fullscreen a: 18.0 px a row");
-        assert_eq!(r.context.fullscreen.return_group.as_deref(), Some(gid.as_str()));
+        assert_eq!(
+            r.context.fullscreen.return_group.as_deref(),
+            Some(gid.as_str())
+        );
 
         let text_up = r.execute(["wall.fullscreen.text", "bigger"]);
         assert_eq!(text_up.text, "OK: fullscreen text 19.8 px a row");
 
         let unzoom_pane = r.execute(["wall.fullscreen.pane", "toggle"]);
-        assert_eq!(unzoom_pane.text, format!("OK: fullscreen {gid}: 18.0 px a row"));
+        assert_eq!(
+            unzoom_pane.text,
+            format!("OK: fullscreen {gid}: 18.0 px a row")
+        );
 
         let exit_fs = r.execute(["wall.fullscreen", "toggle"]);
         assert_eq!(exit_fs.text, "OK: fullscreen off");
@@ -4384,12 +4480,23 @@ mod tests {
             .starts_with("attach: 'dead-agy@laptop-2'"));
 
         let bus_list = r.execute(["wall.bus"]);
-        assert!(bus_list.text.contains("local-agy@laptop-2 waiting · prompt · on gx-local-agy"));
-        assert!(bus_list.text.contains("dead-agy@laptop-2 ended (gone) · no live session"));
-        assert!(!bus_list.text.contains("last seen"), "a live list says nothing of when: {}", bus_list.text);
+        assert!(bus_list
+            .text
+            .contains("local-agy@laptop-2 waiting · prompt · on gx-local-agy"));
+        assert!(bus_list
+            .text
+            .contains("dead-agy@laptop-2 ended (gone) · no live session"));
+        assert!(
+            !bus_list.text.contains("last seen"),
+            "a live list says nothing of when: {}",
+            bus_list.text
+        );
 
         // The feed down: the same list, headed by when it was last seen and why.
-        r.context.bus.stale = Some(crate::sidebar::BusStale { since_ms: 1_795_000_000_000, clock: "14:32".into() });
+        r.context.bus.stale = Some(crate::sidebar::BusStale {
+            since_ms: 1_795_000_000_000,
+            clock: "14:32".into(),
+        });
         r.context.bus.reason = "`agent export --follow` exited with exit status: 1".into();
         let stale_list = r.execute(["wall.bus"]);
         assert!(
@@ -4399,7 +4506,9 @@ mod tests {
             "{}",
             stale_list.text
         );
-        assert!(stale_list.text.contains("local-agy@laptop-2 waiting · prompt · on gx-local-agy"));
+        assert!(stale_list
+            .text
+            .contains("local-agy@laptop-2 waiting · prompt · on gx-local-agy"));
         assert_eq!(stale_list.data.as_ref().unwrap()["stale"]["clock"], "14:32");
         r.context.bus.stale = None;
         r.context.bus.reason = String::new();
@@ -4460,7 +4569,10 @@ mod tests {
         );
 
         // wall.token + relay-auth.test.mjs endpoint / cross-port / cross-host / secret checks
-        let ok_tok = r.execute(["wall.token", "http://localhost:5180/?relay=8080#token=good_tok_1"]);
+        let ok_tok = r.execute([
+            "wall.token",
+            "http://localhost:5180/?relay=8080#token=good_tok_1",
+        ]);
         assert_eq!(ok_tok.text, "OK: relay token updated; reconnecting");
         assert_eq!(r.context.relay_token.as_deref(), Some("good_tok_1"));
 
@@ -4479,10 +4591,7 @@ mod tests {
         assert!(wrong_host.is_err());
         assert!(!wrong_host.text.contains("wrong_host_tok_777"));
 
-        let query_leak = r.execute([
-            "wall.token",
-            "http://localhost:8080/?token=leak_secret_999",
-        ]);
+        let query_leak = r.execute(["wall.token", "http://localhost:8080/?token=leak_secret_999"]);
         assert!(query_leak.is_err());
         assert!(!query_leak.text.contains("leak_secret_999"));
     }
@@ -4540,7 +4649,10 @@ mod tests {
     #[test]
     fn sidebar_mode_is_a_verb_that_leaves_the_placement_alone() {
         let mut r = wall_router();
-        assert_eq!(r.execute(["wall.sidebar", "left"]).text, "OK: sidebar open, left");
+        assert_eq!(
+            r.execute(["wall.sidebar", "left"]).text,
+            "OK: sidebar open, left"
+        );
 
         // Asked with no word, it reports; a store with no mode lists by group.
         let asked = r.execute(["wall.sidebar", "mode"]);
@@ -4566,7 +4678,10 @@ mod tests {
             r.execute(["wall.sidebar", "mode", "group"]).text,
             "OK: sidebar lists by group"
         );
-        assert_eq!(r.context.panel(PanelKind::Sidebar).mode.as_deref(), Some("group"));
+        assert_eq!(
+            r.context.panel(PanelKind::Sidebar).mode.as_deref(),
+            Some("group")
+        );
 
         let bad = r.execute(["wall.sidebar", "mode", "colour"]);
         assert!(
@@ -4575,13 +4690,19 @@ mod tests {
             "{}",
             bad.text
         );
-        assert_eq!(r.context.panel(PanelKind::Sidebar).mode.as_deref(), Some("group"));
+        assert_eq!(
+            r.context.panel(PanelKind::Sidebar).mode.as_deref(),
+            Some("group")
+        );
 
         // Closing and reopening keeps it.
         r.execute(["wall.sidebar", "mode", "host"]);
         r.execute(["wall.sidebar", "close"]);
         r.execute(["wall.sidebar", "open"]);
-        assert_eq!(r.context.panel(PanelKind::Sidebar).mode.as_deref(), Some("host"));
+        assert_eq!(
+            r.context.panel(PanelKind::Sidebar).mode.as_deref(),
+            Some("host")
+        );
     }
 
     #[test]
@@ -4597,7 +4718,10 @@ mod tests {
         let menu = r.context.menu.as_ref().unwrap();
         assert_eq!(
             menu.target,
-            MenuTarget::Terminal { id: "t2".into(), part: "row".into() }
+            MenuTarget::Terminal {
+                id: "t2".into(),
+                part: "row".into()
+            }
         );
         assert_eq!(menu.at, Point::new(40.0, 300.0));
 
@@ -4606,11 +4730,16 @@ mod tests {
         assert_eq!(agent.text, "OK: menu on agent probe@laptop-2 at (50, 360)");
         assert_eq!(
             r.context.menu.as_ref().unwrap().target,
-            MenuTarget::Agent { target: "probe@laptop-2".into() }
+            MenuTarget::Agent {
+                target: "probe@laptop-2".into()
+            }
         );
         // With no place given, the middle of the view.
         r.execute(["wall.menu", "row", "t1"]);
-        assert_eq!(r.context.menu.as_ref().unwrap().at, Point::new(400.0, 300.0));
+        assert_eq!(
+            r.context.menu.as_ref().unwrap().at,
+            Point::new(400.0, 300.0)
+        );
 
         for (line, why) in [
             ("wall.menu row", "name a terminal"),
@@ -4621,14 +4750,22 @@ mod tests {
             ),
         ] {
             let reply = r.execute(line);
-            assert!(reply.is_err() && reply.text.contains(why), "{line}: {}", reply.text);
+            assert!(
+                reply.is_err() && reply.text.contains(why),
+                "{line}: {}",
+                reply.text
+            );
         }
 
         // `view` after the agent opens the Agent View of the terminal the
         // attach reveals or opens.
         let first = r.execute(["wall.attach", "local-agy"]);
         assert_eq!(first.text, "OK: gx-local-agy attaches to local-agy");
-        assert!(!r.context.agent_open.get("gx-local-agy").is_some_and(|v| v.0));
+        assert!(!r
+            .context
+            .agent_open
+            .get("gx-local-agy")
+            .is_some_and(|v| v.0));
         let again = r.execute(["wall.attach", "local-agy", "view"]);
         assert_eq!(
             again.text,
@@ -4637,7 +4774,8 @@ mod tests {
         assert!(r.context.agent_open["gx-local-agy"].0);
         let bad = r.execute(["wall.attach", "local-agy", "big"]);
         assert!(
-            bad.text.contains("attach takes an agent, then `view` or nothing, not 'big'"),
+            bad.text
+                .contains("attach takes an agent, then `view` or nothing, not 'big'"),
             "{}",
             bad.text
         );
@@ -4696,7 +4834,10 @@ mod tests {
 
         // A docked width: said in the reply while the panel is docked, and
         // kept when it floats or closes.
-        assert_eq!(r.execute(["wall.sidebar", "right"]).text, "OK: sidebar open, right");
+        assert_eq!(
+            r.execute(["wall.sidebar", "right"]).text,
+            "OK: sidebar open, right"
+        );
         let wide = r.execute(["wall.sidebar", "width", "320"]);
         assert_eq!(wide.text, "OK: sidebar open, right, 320 px wide");
         assert_eq!(
@@ -4704,15 +4845,24 @@ mod tests {
             json!({ "dockWidth": 320.0 })
         );
         assert_eq!(size(&r, PanelKind::Sidebar).dock_width, Some(320.0));
-        assert_eq!(r.execute(["wall.sidebar", "float"]).text, "OK: sidebar open, float");
-        assert_eq!(r.execute(["wall.sidebar", "close"]).text, "OK: sidebar closed");
+        assert_eq!(
+            r.execute(["wall.sidebar", "float"]).text,
+            "OK: sidebar open, float"
+        );
+        assert_eq!(
+            r.execute(["wall.sidebar", "close"]).text,
+            "OK: sidebar closed"
+        );
         assert_eq!(
             r.execute(["wall.sidebar", "left"]).text,
             "OK: sidebar open, left, 320 px wide"
         );
         // Sizing a panel does not open it.
         r.execute(["wall.help", "close"]);
-        assert_eq!(r.execute(["wall.help", "width", "500"]).text, "OK: help closed");
+        assert_eq!(
+            r.execute(["wall.help", "width", "500"]).text,
+            "OK: help closed"
+        );
         assert_eq!(size(&r, PanelKind::Help).dock_width, Some(500.0));
 
         // A floating size: a width alone, then both; a later width alone
@@ -4732,7 +4882,10 @@ mod tests {
         );
         // The docked width is its own: untouched by the floating size.
         assert_eq!(size(&r, PanelKind::Settings).dock_width, None);
-        assert_eq!(r.execute(["wall.settings", "right"]).text, "OK: settings open, right");
+        assert_eq!(
+            r.execute(["wall.settings", "right"]).text,
+            "OK: settings open, right"
+        );
 
         // `default` puts each back.
         assert_eq!(
@@ -4749,12 +4902,30 @@ mod tests {
 
         // Refused naming the panel and what it takes; nothing changes.
         for (line, why) in [
-            ("wall.sidebar width 50", "the sidebar docks 180 to 1600 px wide, not 50"),
-            ("wall.sidebar width", "width takes a number of px, or default"),
-            ("wall.sidebar width wide", "width takes a number, not 'wide'"),
-            ("wall.status size 10", "the status window floats 300 to 4000 px wide, not 10"),
-            ("wall.status size 500 5", "the status window floats 120 to 4000 px tall, not 5"),
-            ("wall.status size", "size takes a width and a height in px, or default"),
+            (
+                "wall.sidebar width 50",
+                "the sidebar docks 180 to 1600 px wide, not 50",
+            ),
+            (
+                "wall.sidebar width",
+                "width takes a number of px, or default",
+            ),
+            (
+                "wall.sidebar width wide",
+                "width takes a number, not 'wide'",
+            ),
+            (
+                "wall.status size 10",
+                "the status window floats 300 to 4000 px wide, not 10",
+            ),
+            (
+                "wall.status size 500 5",
+                "the status window floats 120 to 4000 px tall, not 5",
+            ),
+            (
+                "wall.status size",
+                "size takes a width and a height in px, or default",
+            ),
             (
                 "wall.help tall",
                 "the help takes toggle|open|close|left|right|float|width|size, not 'tall'",
@@ -4773,7 +4944,10 @@ mod tests {
             "OK: palette 720 x 480"
         );
         assert_eq!(r.context.palette_size.float_width, Some(720.0));
-        assert!(!r.context.palette_open, "sizing the palette does not open it");
+        assert!(
+            !r.context.palette_open,
+            "sizing the palette does not open it"
+        );
         assert_eq!(
             r.execute(["wall.palette", "size", "default"]).text,
             "OK: palette its own size"
@@ -4781,10 +4955,11 @@ mod tests {
         assert!(r.context.palette_size.is_default());
         let refused = r.execute(["wall.palette", "size", "100"]);
         assert!(
-            refused.text.contains("the palette floats 320 to 4000 px wide, not 100"),
+            refused
+                .text
+                .contains("the palette floats 320 to 4000 px wide, not 100"),
             "{}",
             refused.text
         );
     }
 }
-

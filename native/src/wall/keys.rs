@@ -15,7 +15,12 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 /// The modifiers held, from winit's state.
 pub fn mods(state: ModifiersState) -> Mods {
-    Mods { shift: state.shift_key(), ctrl: state.control_key(), alt: state.alt_key(), meta: state.super_key() }
+    Mods {
+        shift: state.shift_key(),
+        ctrl: state.control_key(),
+        alt: state.alt_key(),
+        meta: state.super_key(),
+    }
 }
 
 /// Effective [`Mods`] for a specific key press or release.
@@ -82,7 +87,9 @@ fn non_control_text(s: &str) -> Option<String> {
 fn text_of(logical: &Key, text: Option<&str>) -> Option<String> {
     match logical {
         Key::Named(NamedKey::Space) => Some(" ".to_string()),
-        Key::Character(s) => text.and_then(non_control_text).or_else(|| non_control_text(s)),
+        Key::Character(s) => text
+            .and_then(non_control_text)
+            .or_else(|| non_control_text(s)),
         Key::Unidentified(_) => text.and_then(non_control_text),
         _ => None,
     }
@@ -133,7 +140,9 @@ pub fn key_event(
                     && matches!(&ev.logical_key, Key::Character(c) if !c.is_ascii()));
             if needs_unmodified && !base.is_empty() && !base.chars().any(char::is_control) {
                 let unmod_str = if modifiers.shift_key() {
-                    base.chars().flat_map(char::to_uppercase).collect::<String>()
+                    base.chars()
+                        .flat_map(char::to_uppercase)
+                        .collect::<String>()
                 } else {
                     base.to_string()
                 };
@@ -174,7 +183,10 @@ mod tests {
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::ArrowLeft)), "ArrowLeft");
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::SuperLeft)), "MetaLeft");
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::SuperRight)), "MetaRight");
-        assert_eq!(code_of(PhysicalKey::Code(KeyCode::NumpadEnter)), "NumpadEnter");
+        assert_eq!(
+            code_of(PhysicalKey::Code(KeyCode::NumpadEnter)),
+            "NumpadEnter"
+        );
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::Numpad0)), "Numpad0");
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::F1)), "F1");
         assert_eq!(code_of(PhysicalKey::Code(KeyCode::F20)), "F20");
@@ -200,7 +212,10 @@ mod tests {
         let del = Key::Character(SmolStr::new("\u{7f}"));
         assert_eq!(text_of(&del, Some("\u{7f}")), None);
         assert_eq!(text_of(&Key::Named(NamedKey::Enter), Some("\r")), None);
-        assert_eq!(text_of(&Key::Named(NamedKey::Space), Some(" ")).as_deref(), Some(" "));
+        assert_eq!(
+            text_of(&Key::Named(NamedKey::Space), Some(" ")).as_deref(),
+            Some(" ")
+        );
         assert_eq!(text_of(&Key::Dead(Some('´')), None), None);
     }
 
@@ -231,7 +246,10 @@ mod tests {
         );
         assert_eq!(up.code, "MetaLeft");
         assert_eq!(up.key, "Meta");
-        assert!(!up.mods.meta, "releasing Meta must clear mods.meta before ModifiersChanged");
+        assert!(
+            !up.mods.meta,
+            "releasing Meta must clear mods.meta before ModifiersChanged"
+        );
 
         // Pressing ControlLeft sets mods.ctrl before ModifiersChanged arrives.
         let down = key_from_parts(

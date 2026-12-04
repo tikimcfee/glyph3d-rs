@@ -9,20 +9,33 @@ struct Store(PathBuf);
 
 impl Store {
     fn new(name: &str) -> Store {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("defn-cli-{name}-{}-{nanos}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("defn-cli-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Store(path)
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_defn")).arg("--store").arg(&self.0).args(args).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_defn"))
+            .arg("--store")
+            .arg(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     /// Run, require success, return stdout.
     fn ok(&self, args: &[&str]) -> String {
         let out = self.run(args);
-        assert!(out.status.success(), "defn {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "defn {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -42,7 +55,15 @@ impl Drop for Store {
 #[test]
 fn the_definition_loop_through_the_command_line() {
     let store = Store::new("loop");
-    let run = store.json(&["new", "Letter", "--text", "An ephemeral joy. An ephemeral grief."])["run"].as_str().unwrap().to_string();
+    let run = store.json(&[
+        "new",
+        "Letter",
+        "--text",
+        "An ephemeral joy. An ephemeral grief.",
+    ])["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // The second occurrence, by --nth.
     let asked = store.json(&["expand", &run, "--word", "ephemeral", "--nth", "2"]);
@@ -67,18 +88,33 @@ fn the_definition_loop_through_the_command_line() {
     let asked = store.json(&["expand", &run, "--at", "23"]);
     assert_eq!(asked["request"]["word"], "brief");
     store.ok(&["substitute", &run, "q2", "--text", "short"]);
-    assert_eq!(store.ok(&["show", &run]), "An ephemeral joy. An short grief.\n");
-    assert_eq!(store.ok(&["show", &run, "--at", "0"]), "An ephemeral joy. An ephemeral grief.\n");
+    assert_eq!(
+        store.ok(&["show", &run]),
+        "An ephemeral joy. An short grief.\n"
+    );
+    assert_eq!(
+        store.ok(&["show", &run, "--at", "0"]),
+        "An ephemeral joy. An ephemeral grief.\n"
+    );
 
     let log = store.ok(&["log", &run]);
-    assert!(log.contains("[-ephemeral-]{+brief+}") && log.contains("* v2"), "{log}");
+    assert!(
+        log.contains("[-ephemeral-]{+brief+}") && log.contains("* v2"),
+        "{log}"
+    );
 
     // Back to v1, fork it, and take a different path there.
     store.ok(&["checkout", &run, "1"]);
     let refused = store.run(&["substitute", &run, "q2", "--text", "x"]);
     assert!(!refused.status.success());
-    let fork = store.json(&["fork", &run])["run"].as_str().unwrap().to_string();
-    assert_eq!(store.ok(&["show", &fork]), "An ephemeral joy. An brief grief.\n");
+    let fork = store.json(&["fork", &run])["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        store.ok(&["show", &fork]),
+        "An ephemeral joy. An brief grief.\n"
+    );
     let list = store.json(&["list"]);
     assert_eq!(list.as_array().unwrap().len(), 2);
 }
@@ -88,13 +124,26 @@ fn a_store_dictionary_answers_at_expand_and_is_taken_by_number() {
     let store = Store::new("dictionary");
     let dir = store.0.join("dictionaries");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("webster.json"), r#"{"joy": "1. The passion excited by good. 2. That which causes joy."}"#).unwrap();
+    std::fs::write(
+        dir.join("webster.json"),
+        r#"{"joy": "1. The passion excited by good. 2. That which causes joy."}"#,
+    )
+    .unwrap();
     assert!(store.ok(&["lookup", "Joys"]).contains("webster (joy):"));
-    let run = store.json(&["new", "t", "--text", "An ephemeral joy."])["run"].as_str().unwrap().to_string();
+    let run = store.json(&["new", "t", "--text", "An ephemeral joy."])["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let asked = store.json(&["expand", &run, "--word", "joy"]);
-    assert_eq!(asked["request"]["dictionary"]["senses"][1], "That which causes joy.");
+    assert_eq!(
+        asked["request"]["dictionary"]["senses"][1],
+        "That which causes joy."
+    );
     let pending = store.json(&["pending"]);
-    assert_eq!(pending[0]["dictionary"]["senses"], 2, "the agent is told what the reader already has");
+    assert_eq!(
+        pending[0]["dictionary"]["senses"], 2,
+        "the agent is told what the reader already has"
+    );
     let taken = store.json(&["substitute", &run, "q1", "--dictionary", "2"]);
     assert_eq!(taken["text"], "An ephemeral That which causes joy..");
 }
@@ -102,10 +151,28 @@ fn a_store_dictionary_answers_at_expand_and_is_taken_by_number() {
 #[test]
 fn the_command_line_refuses_ambiguous_or_zero_numbers() {
     let store = Store::new("refusals");
-    let run = store.json(&["new", "t", "--text", "one two"])["run"].as_str().unwrap().to_string();
-    assert!(!store.run(&["expand", &run, "--word", "one", "--at", "4"]).status.success(), "two selections");
-    assert!(!store.run(&["expand", &run, "--at", "0", "--nth", "2"]).status.success(), "--nth without --word");
-    assert!(!store.run(&["expand", &run]).status.success(), "no selection");
+    let run = store.json(&["new", "t", "--text", "one two"])["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !store
+            .run(&["expand", &run, "--word", "one", "--at", "4"])
+            .status
+            .success(),
+        "two selections"
+    );
+    assert!(
+        !store
+            .run(&["expand", &run, "--at", "0", "--nth", "2"])
+            .status
+            .success(),
+        "--nth without --word"
+    );
+    assert!(
+        !store.run(&["expand", &run]).status.success(),
+        "no selection"
+    );
     store.ok(&["expand", &run, "--span", "0", "3"]);
     store.ok(&["answer", &run, "q1", r#"{"substitutes": ["1"]}"#]);
     let zero = store.run(&["substitute", &run, "q1", "--pick", "0"]);

@@ -38,7 +38,13 @@ pub enum Target {
 }
 
 impl Target {
-    pub const ALL: [Target; 5] = [Target::Wall, Target::Repo, Target::File, Target::Agent, Target::Demo];
+    pub const ALL: [Target; 5] = [
+        Target::Wall,
+        Target::Repo,
+        Target::File,
+        Target::Agent,
+        Target::Demo,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -109,7 +115,9 @@ impl Control {
     pub fn section(self) -> Section {
         use Control::*;
         match self {
-            Target | WallNamespace | RepoPath | FocusFile | FilePath | SessionPath => Section::Target,
+            Target | WallNamespace | RepoPath | FocusFile | FilePath | SessionPath => {
+                Section::Target
+            }
             LayoutMode | WrapMode | ZWrapSpacing | RepoEngine | ClusterMode => Section::Layout,
             FieldMode | TextDetail | ShowGlyphs | Greeking | FileBackgrounds | Cull | UiOverlay
             | PresentMode => Section::Graphics,
@@ -169,8 +177,15 @@ pub enum View {
     Toggle(bool),
     /// A number, or `None` when it is the renderer's config default (shown
     /// with that default).
-    Dial { value: Option<f64>, default: f64, unit: &'static str },
-    Text { value: String, placeholder: &'static str },
+    Dial {
+        value: Option<f64>,
+        default: f64,
+        unit: &'static str,
+    },
+    Text {
+        value: String,
+        placeholder: &'static str,
+    },
 }
 
 fn options<T: ValueEnum + PartialEq>(current: &T) -> Vec<Opt> {
@@ -178,7 +193,9 @@ fn options<T: ValueEnum + PartialEq>(current: &T) -> Vec<Opt> {
         .iter()
         .map(|v| Opt {
             name: value_name(v),
-            help: v.to_possible_value().and_then(|p| p.get_help().map(|h| h.to_string())),
+            help: v
+                .to_possible_value()
+                .and_then(|p| p.get_help().map(|h| h.to_string())),
             selected: v == current,
         })
         .collect()
@@ -227,7 +244,8 @@ pub struct Launcher {
 impl Launcher {
     /// Built-in defaults only: reads no file and scans no directory (tests).
     pub fn defaults() -> Self {
-        let defaults = Cli::try_parse_from(["glyph3d-native"]).expect("the CLI parses with no arguments");
+        let defaults =
+            Cli::try_parse_from(["glyph3d-native"]).expect("the CLI parses with no arguments");
         let wall_ns = defaults.wall_ns.clone();
         let mut l = Self {
             cfg: LaunchConfig::default(),
@@ -263,17 +281,24 @@ impl Launcher {
     fn resolve_lod_defaults(&mut self) {
         let lod = crate::config::Settings::with_overrides(self.cfg.settings.clone())
             .map(|s| s.lod)
-            .unwrap_or_else(|_| crate::config::Settings::with_overrides(toml::Table::new()).expect("defaults load").lod);
+            .unwrap_or_else(|_| {
+                crate::config::Settings::with_overrides(toml::Table::new())
+                    .expect("defaults load")
+                    .lod
+            });
         self.lod_defaults = (lod.text_detail_px as f64, lod.show_glyphs_px as f64);
     }
 
     /// (Re)load the config. The scene keys become the target and its path.
     pub fn load(&mut self, explicit: Option<PathBuf>) {
         let path = explicit.or_else(|| {
-            [Path::new("launch_config.toml"), Path::new("../launch_config.toml")]
-                .into_iter()
-                .find(|p| p.is_file())
-                .map(Path::to_path_buf)
+            [
+                Path::new("launch_config.toml"),
+                Path::new("../launch_config.toml"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf)
         });
         self.sessions = None;
         let Some(path) = path else {
@@ -377,20 +402,33 @@ impl Launcher {
             Control::Target => View::Choice(
                 Target::ALL
                     .iter()
-                    .map(|t| Opt { name: t.label().to_string(), help: None, selected: *t == self.target })
+                    .map(|t| Opt {
+                        name: t.label().to_string(),
+                        help: None,
+                        selected: *t == self.target,
+                    })
                     .collect(),
             ),
             Control::WallNamespace => View::Text {
                 value: self.wall_ns.clone(),
                 placeholder: "rs-wall",
             },
-            Control::RepoPath => View::Text { value: self.repo_path.clone(), placeholder: "." },
+            Control::RepoPath => View::Text {
+                value: self.repo_path.clone(),
+                placeholder: ".",
+            },
             Control::FocusFile => View::Text {
                 value: cfg.focus_file.clone().unwrap_or_default(),
                 placeholder: "(all files)",
             },
-            Control::FilePath => View::Text { value: self.file_path.clone(), placeholder: "(this crate's main.rs)" },
-            Control::SessionPath => View::Text { value: self.session_path.clone(), placeholder: "(◄/► picks a recent one)" },
+            Control::FilePath => View::Text {
+                value: self.file_path.clone(),
+                placeholder: "(this crate's main.rs)",
+            },
+            Control::SessionPath => View::Text {
+                value: self.session_path.clone(),
+                placeholder: "(◄/► picks a recent one)",
+            },
             Control::LayoutMode => View::Choice(options(&cfg.layout_mode.unwrap_or(d.layout_mode))),
             Control::WrapMode => View::Choice(options(&cfg.wrap_mode.unwrap_or(d.wrap_mode))),
             Control::ZWrapSpacing => View::Dial {
@@ -399,7 +437,9 @@ impl Launcher {
                 unit: "x em",
             },
             Control::RepoEngine => View::Choice(options(&cfg.repo_engine.unwrap_or(d.repo_engine))),
-            Control::ClusterMode => View::Choice(options(&cfg.cluster_mode.unwrap_or(d.cluster_mode))),
+            Control::ClusterMode => {
+                View::Choice(options(&cfg.cluster_mode.unwrap_or(d.cluster_mode)))
+            }
             Control::FieldMode => View::Choice(options(&cfg.field_mode.unwrap_or(d.field_mode))),
             Control::TextDetail => View::Dial {
                 value: cfg.text_detail_px.map(f64::from),
@@ -412,10 +452,14 @@ impl Launcher {
                 unit: "px/row",
             },
             Control::Greeking => View::Toggle(cfg.greeking.unwrap_or(!d.no_greeking)),
-            Control::FileBackgrounds => View::Toggle(cfg.file_backgrounds.unwrap_or(d.file_backgrounds)),
+            Control::FileBackgrounds => {
+                View::Toggle(cfg.file_backgrounds.unwrap_or(d.file_backgrounds))
+            }
             Control::Cull => View::Toggle(!cfg.no_cull.unwrap_or(d.no_cull)),
             Control::UiOverlay => View::Toggle(!cfg.no_ui.unwrap_or(d.no_ui)),
-            Control::PresentMode => View::Choice(options(&cfg.present_mode.unwrap_or(d.present_mode))),
+            Control::PresentMode => {
+                View::Choice(options(&cfg.present_mode.unwrap_or(d.present_mode)))
+            }
         }
     }
 
@@ -426,7 +470,10 @@ impl Launcher {
         let cfg = &mut self.cfg;
         match self.focus {
             Control::Target => {
-                let i = Target::ALL.iter().position(|t| *t == self.target).unwrap_or(0) as i32;
+                let i = Target::ALL
+                    .iter()
+                    .position(|t| *t == self.target)
+                    .unwrap_or(0) as i32;
                 self.target = Target::ALL[(i + dir).rem_euclid(Target::ALL.len() as i32) as usize];
             }
             Control::RepoPath => {
@@ -444,11 +491,21 @@ impl Launcher {
             }
             Control::SessionPath => self.step_session(dir),
             Control::WallNamespace | Control::FocusFile | Control::FilePath => {}
-            Control::LayoutMode => cfg.layout_mode = Some(step_enum(&cfg.layout_mode.unwrap_or(d.layout_mode), dir)),
-            Control::WrapMode => cfg.wrap_mode = Some(step_enum(&cfg.wrap_mode.unwrap_or(d.wrap_mode), dir)),
-            Control::RepoEngine => cfg.repo_engine = Some(step_enum(&cfg.repo_engine.unwrap_or(d.repo_engine), dir)),
-            Control::ClusterMode => cfg.cluster_mode = Some(step_enum(&cfg.cluster_mode.unwrap_or(d.cluster_mode), dir)),
-            Control::FieldMode => cfg.field_mode = Some(step_enum(&cfg.field_mode.unwrap_or(d.field_mode), dir)),
+            Control::LayoutMode => {
+                cfg.layout_mode = Some(step_enum(&cfg.layout_mode.unwrap_or(d.layout_mode), dir))
+            }
+            Control::WrapMode => {
+                cfg.wrap_mode = Some(step_enum(&cfg.wrap_mode.unwrap_or(d.wrap_mode), dir))
+            }
+            Control::RepoEngine => {
+                cfg.repo_engine = Some(step_enum(&cfg.repo_engine.unwrap_or(d.repo_engine), dir))
+            }
+            Control::ClusterMode => {
+                cfg.cluster_mode = Some(step_enum(&cfg.cluster_mode.unwrap_or(d.cluster_mode), dir))
+            }
+            Control::FieldMode => {
+                cfg.field_mode = Some(step_enum(&cfg.field_mode.unwrap_or(d.field_mode), dir))
+            }
             Control::PresentMode => {
                 cfg.present_mode = Some(step_enum(&cfg.present_mode.unwrap_or(d.present_mode), dir))
             }
@@ -459,14 +516,22 @@ impl Launcher {
                 cfg.z_wrap_spacing = Some(dial(v, dir, 0.05, 0.0, f64::INFINITY));
             }
             Control::TextDetail => {
-                let v = cfg.text_detail_px.map(f64::from).unwrap_or(self.lod_defaults.0);
+                let v = cfg
+                    .text_detail_px
+                    .map(f64::from)
+                    .unwrap_or(self.lod_defaults.0);
                 cfg.text_detail_px = Some(dial(v, dir, 1.0, 1.0, 64.0) as f32);
             }
             Control::ShowGlyphs => {
-                let v = cfg.show_glyphs_px.map(f64::from).unwrap_or(self.lod_defaults.1);
+                let v = cfg
+                    .show_glyphs_px
+                    .map(f64::from)
+                    .unwrap_or(self.lod_defaults.1);
                 cfg.show_glyphs_px = Some(dial(v, dir, 0.25, 0.0, 32.0) as f32);
             }
-            Control::Greeking | Control::FileBackgrounds | Control::Cull | Control::UiOverlay => self.toggle(),
+            Control::Greeking | Control::FileBackgrounds | Control::Cull | Control::UiOverlay => {
+                self.toggle()
+            }
         }
     }
 
@@ -476,7 +541,9 @@ impl Launcher {
         let cfg = &mut self.cfg;
         match self.focus {
             Control::Greeking => cfg.greeking = Some(!cfg.greeking.unwrap_or(!d.no_greeking)),
-            Control::FileBackgrounds => cfg.file_backgrounds = Some(!cfg.file_backgrounds.unwrap_or(d.file_backgrounds)),
+            Control::FileBackgrounds => {
+                cfg.file_backgrounds = Some(!cfg.file_backgrounds.unwrap_or(d.file_backgrounds))
+            }
             Control::Cull => cfg.no_cull = Some(!cfg.no_cull.unwrap_or(d.no_cull)),
             Control::UiOverlay => cfg.no_ui = Some(!cfg.no_ui.unwrap_or(d.no_ui)),
             c if c.is_text_input() => {}
@@ -506,7 +573,11 @@ impl Launcher {
                 agent.sessions()
             });
             let found = match listed {
-                Ok(all) => nest_subagents(&all).into_iter().map(|(top, _)| top.clone()).take(SESSION_PICKS).collect(),
+                Ok(all) => nest_subagents(&all)
+                    .into_iter()
+                    .map(|(top, _)| top.clone())
+                    .take(SESSION_PICKS)
+                    .collect(),
                 Err(e) => {
                     self.session_dirs_report = e;
                     Vec::new()
@@ -519,8 +590,14 @@ impl Launcher {
 
     /// The selected session's title and project, when it is a listed one.
     pub fn session_title(&self) -> Option<String> {
-        let current = crate::launch_config::expand_home(Path::new(&self.session_path)).display().to_string();
-        let s = self.sessions.as_ref()?.iter().find(|s| s.path == current || s.session_id == current)?;
+        let current = crate::launch_config::expand_home(Path::new(&self.session_path))
+            .display()
+            .to_string();
+        let s = self
+            .sessions
+            .as_ref()?
+            .iter()
+            .find(|s| s.path == current || s.session_id == current)?;
         Some(match s.project.as_str() {
             "" => s.title.clone(),
             p => format!("{p} — {}", s.title),
@@ -528,7 +605,9 @@ impl Launcher {
     }
 
     fn step_session(&mut self, dir: i32) {
-        let current = crate::launch_config::expand_home(Path::new(&self.session_path)).display().to_string();
+        let current = crate::launch_config::expand_home(Path::new(&self.session_path))
+            .display()
+            .to_string();
         let paths: Vec<String> = self.sessions().iter().map(|s| s.path.clone()).collect();
         if paths.is_empty() {
             self.status = format!("No sessions in: {}", self.session_dirs_report);
@@ -566,8 +645,14 @@ impl Launcher {
 
     fn scene_config(&self, cwd: Option<&Path>) -> LaunchConfig {
         let abs = |s: &str, fallback: &str| -> PathBuf {
-            let s = if s.trim().is_empty() { fallback } else { s.trim() };
-            let Some(cwd) = cwd else { return PathBuf::from(s) };
+            let s = if s.trim().is_empty() {
+                fallback
+            } else {
+                s.trim()
+            };
+            let Some(cwd) = cwd else {
+                return PathBuf::from(s);
+            };
             let p = crate::launch_config::expand_home(Path::new(s));
             if p.is_absolute() {
                 p
@@ -576,7 +661,11 @@ impl Launcher {
             }
         };
         let mut cfg = self.cfg.clone();
-        if cfg.focus_file.as_deref().is_some_and(|f| f.trim().is_empty()) {
+        if cfg
+            .focus_file
+            .as_deref()
+            .is_some_and(|f| f.trim().is_empty())
+        {
             cfg.focus_file = None;
         }
         match self.target {
@@ -588,7 +677,12 @@ impl Launcher {
                 }
             }
             Target::Repo => cfg.load_repo = Some(abs(&self.repo_path, ".")),
-            Target::File => cfg.render_file = Some(abs(&self.file_path, &crate::cli::default_text_file().display().to_string())),
+            Target::File => {
+                cfg.render_file = Some(abs(
+                    &self.file_path,
+                    &crate::cli::default_text_file().display().to_string(),
+                ))
+            }
             Target::Agent => cfg.agent_session = Some(session_arg(&self.session_path, cwd)),
             Target::Demo => cfg.demo = Some(true),
         }
@@ -626,7 +720,9 @@ impl Launcher {
     /// Where a save goes: the file the options came from, else a new
     /// `launch_config.toml` here (the first place the renderer looks).
     pub fn save_path(&self) -> PathBuf {
-        self.config_source.clone().unwrap_or_else(|| PathBuf::from("launch_config.toml"))
+        self.config_source
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("launch_config.toml"))
     }
 
     /// Save what the launcher changed into the user's config (see `save`).
@@ -656,7 +752,9 @@ fn dial(v: f64, dir: i32, step: f64, lo: f64, hi: f64) -> f64 {
 /// With no `cwd` (a save into the user's own file), as typed.
 fn session_arg(typed: &str, cwd: Option<&Path>) -> String {
     let typed = typed.trim();
-    let Some(cwd) = cwd else { return typed.to_string() };
+    let Some(cwd) = cwd else {
+        return typed.to_string();
+    };
     let p = crate::launch_config::expand_home(Path::new(typed));
     let full = if p.is_absolute() { p } else { cwd.join(p) };
     if !typed.is_empty() && full.is_file() {

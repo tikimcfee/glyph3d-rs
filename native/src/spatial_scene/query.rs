@@ -1,6 +1,6 @@
+use super::{GlobalTransform, LocalBounds, SceneMeshKind, SpatialScene, Visible};
 use bevy_ecs::prelude::*;
 use glam::Vec3;
-use super::{SpatialScene, LocalBounds, GlobalTransform, SceneMeshKind, Visible};
 
 impl SpatialScene {
     /// Compute world-space axis-aligned bounding box (AABB) for an entity and its subtree.
@@ -11,21 +11,23 @@ impl SpatialScene {
         let mut has_bounds = false;
 
         let local_bounds = self.world.get::<LocalBounds>(entity).copied().or_else(|| {
-            self.world.get::<SceneMeshKind>(entity).map(|mesh| match mesh {
-                SceneMeshKind::Quad { size, origin } => LocalBounds {
-                    min: [origin[0], origin[1], 0.0],
-                    max: [origin[0] + size[0], origin[1] + size[1], 0.0],
-                },
-                SceneMeshKind::Box { extents } => {
-                    let hx = extents[0] * 0.5;
-                    let hy = extents[1] * 0.5;
-                    let hz = extents[2] * 0.5;
-                    LocalBounds {
-                        min: [-hx, -hy, -hz],
-                        max: [hx, hy, hz],
+            self.world
+                .get::<SceneMeshKind>(entity)
+                .map(|mesh| match mesh {
+                    SceneMeshKind::Quad { size, origin } => LocalBounds {
+                        min: [origin[0], origin[1], 0.0],
+                        max: [origin[0] + size[0], origin[1] + size[1], 0.0],
+                    },
+                    SceneMeshKind::Box { extents } => {
+                        let hx = extents[0] * 0.5;
+                        let hy = extents[1] * 0.5;
+                        let hz = extents[2] * 0.5;
+                        LocalBounds {
+                            min: [-hx, -hy, -hz],
+                            max: [hx, hy, hz],
+                        }
                     }
-                }
-            })
+                })
         });
 
         if let Some(b) = local_bounds {
@@ -66,19 +68,12 @@ impl SpatialScene {
     /// Raycast against all entities with `LocalBounds` using true Oriented Bounding Box (OBB)
     /// unprojection: unprojects the world ray into entity local space via `world_from_local.inverse()`.
     /// Returns `Some((Entity, world_hit_t))` for the nearest hit entity in front of the ray.
-    pub fn raycast_obb(
-        &mut self,
-        ro: glam::DVec3,
-        rd: glam::DVec3,
-    ) -> Option<(Entity, f64)> {
+    pub fn raycast_obb(&mut self, ro: glam::DVec3, rd: glam::DVec3) -> Option<(Entity, f64)> {
         let mut best: Option<(Entity, f64)> = None;
 
-        let mut query = self.world.query::<(
-            Entity,
-            &GlobalTransform,
-            &LocalBounds,
-            Option<&Visible>,
-        )>();
+        let mut query = self
+            .world
+            .query::<(Entity, &GlobalTransform, &LocalBounds, Option<&Visible>)>();
 
         for (entity, gtf, bounds, vis) in query.iter(&self.world) {
             if let Some(v) = vis {
@@ -97,11 +92,21 @@ impl SpatialScene {
             let ro_local = inv_affine.transform_point3(ro_f32);
             let rd_local = inv_affine.transform_vector3(rd_f32);
 
-            let ro_loc_d = glam::DVec3::new(ro_local.x as f64, ro_local.y as f64, ro_local.z as f64);
-            let rd_loc_d = glam::DVec3::new(rd_local.x as f64, rd_local.y as f64, rd_local.z as f64);
+            let ro_loc_d =
+                glam::DVec3::new(ro_local.x as f64, ro_local.y as f64, ro_local.z as f64);
+            let rd_loc_d =
+                glam::DVec3::new(rd_local.x as f64, rd_local.y as f64, rd_local.z as f64);
 
-            let b_min = glam::DVec3::new(bounds.min[0] as f64, bounds.min[1] as f64, bounds.min[2] as f64);
-            let b_max = glam::DVec3::new(bounds.max[0] as f64, bounds.max[1] as f64, bounds.max[2] as f64);
+            let b_min = glam::DVec3::new(
+                bounds.min[0] as f64,
+                bounds.min[1] as f64,
+                bounds.min[2] as f64,
+            );
+            let b_max = glam::DVec3::new(
+                bounds.max[0] as f64,
+                bounds.max[1] as f64,
+                bounds.max[2] as f64,
+            );
 
             let min = b_min.min(b_max);
             let max = b_min.max(b_max);
@@ -119,12 +124,7 @@ impl SpatialScene {
 
 /// Ray-AABB intersection in double precision.
 #[inline]
-fn ray_aabb_d(
-    ro: glam::DVec3,
-    rd: glam::DVec3,
-    min: glam::DVec3,
-    max: glam::DVec3,
-) -> Option<f64> {
+fn ray_aabb_d(ro: glam::DVec3, rd: glam::DVec3, min: glam::DVec3, max: glam::DVec3) -> Option<f64> {
     let mut tmin = f64::NEG_INFINITY;
     let mut tmax = f64::INFINITY;
 

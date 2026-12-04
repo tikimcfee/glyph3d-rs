@@ -20,7 +20,10 @@ impl Stream {
             "type": "session", "session_id": session_id, "harness": "claude",
             "path": format!("{cwd}/{session_id}.jsonl"), "cwd": cwd, "project": "widget",
         });
-        Self { lines: vec![session.to_string()], seq: 0 }
+        Self {
+            lines: vec![session.to_string()],
+            seq: 0,
+        }
     }
 
     fn event(&mut self, id: &str, op: &str, turn: usize, kind: &str, body: Value) -> &mut Self {
@@ -38,7 +41,13 @@ impl Stream {
 
     /// A typed prompt that opens (or, mid-turn, joins) turn `turn` (1-based).
     pub fn prompt(&mut self, id: &str, turn: usize, text: &str) -> &mut Self {
-        self.event(id, "add", turn, "prompt", json!({ "text": text, "origin": "human" }))
+        self.event(
+            id,
+            "add",
+            turn,
+            "prompt",
+            json!({ "text": text, "origin": "human" }),
+        )
     }
 
     pub fn think(&mut self, id: &str, turn: usize, text: &str) -> &mut Self {
@@ -50,7 +59,14 @@ impl Stream {
     }
 
     /// A tool call added pending, then its result as an update.
-    pub fn tool(&mut self, id: &str, turn: usize, tool: Value, result: Value, update: Value) -> &mut Self {
+    pub fn tool(
+        &mut self,
+        id: &str,
+        turn: usize,
+        tool: Value,
+        result: Value,
+        update: Value,
+    ) -> &mut Self {
         let mut pending = tool.clone();
         pending["result"] = json!({ "status": "pending" });
         self.event(id, "add", turn, "tool", pending);
@@ -75,7 +91,15 @@ impl Stream {
 
     /// An Edit replacing `old` with `new` in `target`, whose result held
     /// the file: its file text is `after`, its patch `hunk`.
-    pub fn edit(&mut self, id: &str, turn: usize, target: &str, (old, new): (&str, &str), after: &str, hunk: Value) -> &mut Self {
+    pub fn edit(
+        &mut self,
+        id: &str,
+        turn: usize,
+        target: &str,
+        (old, new): (&str, &str),
+        after: &str,
+        hunk: Value,
+    ) -> &mut Self {
         self.tool(
             id,
             turn,

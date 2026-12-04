@@ -213,7 +213,11 @@ pub fn reference_layout<T: ResolveGlyph + ?Sized>(
     let mut id = 0usize;
     let tab_cell = trie.resolve(0x09).advance as f64;
     let byte_at = |i: usize| -> u32 {
-        if i < bytes.len() { bytes[i] as u32 } else { 0 }
+        if i < bytes.len() {
+            bytes[i] as u32
+        } else {
+            0
+        }
     };
     while id < bytes.len() {
         let b0 = bytes[id] as u32;
@@ -265,7 +269,11 @@ pub fn reference_layout<T: ResolveGlyph + ?Sized>(
         let mut line_adv_step = advance as f64;
         if cp == 0x09 && tab_width.expands() {
             let reached = line_adv / tab_cell;
-            assert_eq!(reached, reached.round(), "tab stops count whole cells; the line reached {reached} cells");
+            assert_eq!(
+                reached,
+                reached.round(),
+                "tab stops count whole cells; the line reached {reached} cells"
+            );
             let width = tab_width.cells() as f64;
             let spanned = width - reached % width;
             line_adv_step = spanned * tab_cell;
@@ -316,7 +324,11 @@ pub fn fold_leaders(bytes: &[u8], wrap: i32, mode: crate::fold::WrapMode) -> Fol
     let mut cols: Vec<u32> = Vec::new();
     let mut lines: Vec<u32> = Vec::new();
     let byte_at = |i: usize| -> u32 {
-        if i < bytes.len() { bytes[i] as u32 } else { 0 }
+        if i < bytes.len() {
+            bytes[i] as u32
+        } else {
+            0
+        }
     };
     let w = if wrap > 0 { wrap as u32 } else { 0 };
     let mut base_row = 0u32;
@@ -373,7 +385,6 @@ pub fn fold_leaders(bytes: &[u8], wrap: i32, mode: crate::fold::WrapMode) -> Fol
     (leaders, rows, cols, lines)
 }
 
-
 /// Returns true if all bytes in `bytes` are printable ASCII (0x20..=0x7E).
 ///
 /// Uses 16-byte NEON on aarch64 and portable 8-byte SWAR on 64-bit words,
@@ -405,7 +416,8 @@ pub fn is_pure_printable_ascii(bytes: &[u8]) -> bool {
         // SAFETY: `i + 8 <= len`, so the unaligned 8-byte read stays inside `bytes`.
         let w = unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() };
         let has_lt_20 = w.wrapping_sub(0x2020202020202020) & !w & 0x8080808080808080;
-        let has_ge_7f = ((w & 0x7F7F7F7F7F7F7F7F).wrapping_add(0x0101010101010101) | w) & 0x8080808080808080;
+        let has_ge_7f =
+            ((w & 0x7F7F7F7F7F7F7F7F).wrapping_add(0x0101010101010101) | w) & 0x8080808080808080;
         if (has_lt_20 | has_ge_7f) != 0 {
             return false;
         }
@@ -431,7 +443,13 @@ mod tests {
     fn trie() -> BuiltTrie {
         build_glyph_trie(
             (0x20u32..0x7Fu32).chain(std::iter::once(0x0A)),
-            |cp| Some(GlyphMetrics { glyph_id: cp + 1, advance: 0.5, height: 1.0 }),
+            |cp| {
+                Some(GlyphMetrics {
+                    glyph_id: cp + 1,
+                    advance: 0.5,
+                    height: 1.0,
+                })
+            },
             0.61,
             1.25,
         )
@@ -503,12 +521,19 @@ mod tests {
     /// only exercises three values (1229, 2458, 2320).
     #[test]
     fn fu_to_world_is_the_nearest_f32() {
-        assert_eq!(CELL_HEIGHT_WORLD, 1.0, "the exact check below assumes a unit cell");
+        assert_eq!(
+            CELL_HEIGHT_WORLD, 1.0,
+            "the exact check below assumes a unit cell"
+        );
         // An f32 > 0 as m * 2^k exactly.
         let parts = |bits: u32| -> (i128, i32) {
             let e = ((bits >> 23) & 0xFF) as i32;
             let frac = (bits & 0x7F_FFFF) as i128;
-            if e == 0 { (frac, -149) } else { (frac | 0x80_0000, e - 150) }
+            if e == 0 {
+                (frac, -149)
+            } else {
+                (frac | 0x80_0000, e - 150)
+            }
         };
         for em in [2320u32, 2048, 1000] {
             for fu in 0..=u16::MAX as i32 {
@@ -521,7 +546,8 @@ mod tests {
                 let cands = [b - 1, b, b + 1].map(parts);
                 let s = cands.iter().map(|&(_, k)| -k).max().unwrap().max(0);
                 // |m * 2^k - fu/em| * em * 2^s, as an integer.
-                let dist = |(m, k): (i128, i32)| ((m * em as i128) << (k + s)).abs_diff((fu as i128) << s);
+                let dist =
+                    |(m, k): (i128, i32)| ((m * em as i128) << (k + s)).abs_diff((fu as i128) << s);
                 let (d_lo, d, d_hi) = (dist(cands[0]), dist(cands[1]), dist(cands[2]));
                 assert!(
                     d <= d_lo && d <= d_hi,
@@ -540,29 +566,42 @@ mod tests {
         for b in 0u8..=255 {
             let slice = [b];
             let expected = (0x20..=0x7E).contains(&b);
-            assert_eq!(super::is_pure_printable_ascii(&slice), expected, "Byte 0x{b:02X} failed");
+            assert_eq!(
+                super::is_pure_printable_ascii(&slice),
+                expected,
+                "Byte 0x{b:02X} failed"
+            );
         }
 
         // Test lengths from 0 to 64 bytes with all printable
         for len in 0..=64 {
             let vec: Vec<u8> = (0..len).map(|i| 0x20 + (i % 95) as u8).collect();
-            assert!(super::is_pure_printable_ascii(&vec), "Length {len} printable failed");
+            assert!(
+                super::is_pure_printable_ascii(&vec),
+                "Length {len} printable failed"
+            );
 
             // Poison each position with a non-printable byte
             for pos in 0..len {
                 let mut poisoned = vec.clone();
                 poisoned[pos] = 0x09; // tab
-                assert!(!super::is_pure_printable_ascii(&poisoned), "Poison tab at pos {pos}/{len} failed");
+                assert!(
+                    !super::is_pure_printable_ascii(&poisoned),
+                    "Poison tab at pos {pos}/{len} failed"
+                );
 
                 poisoned[pos] = 0x7F; // DEL
-                assert!(!super::is_pure_printable_ascii(&poisoned), "Poison DEL at pos {pos}/{len} failed");
+                assert!(
+                    !super::is_pure_printable_ascii(&poisoned),
+                    "Poison DEL at pos {pos}/{len} failed"
+                );
 
                 poisoned[pos] = 0x80; // High byte
-                assert!(!super::is_pure_printable_ascii(&poisoned), "Poison 0x80 at pos {pos}/{len} failed");
+                assert!(
+                    !super::is_pure_printable_ascii(&poisoned),
+                    "Poison 0x80 at pos {pos}/{len} failed"
+                );
             }
         }
     }
 }
-
-
-

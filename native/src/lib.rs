@@ -12,9 +12,9 @@ pub mod float_tables;
 pub mod fold;
 pub mod glyph_scene;
 pub mod glyph_trie;
-pub mod hyper_oracle;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
+pub mod hyper_oracle;
 pub mod launch_config;
 #[cfg(feature = "launcher")]
 pub mod launcher;
@@ -37,21 +37,22 @@ pub mod wall;
 pub mod windowed;
 
 pub use atlas::default_trie;
-pub use cli::{Op, apply_op, parse_verb};
+pub use cli::{apply_op, parse_verb, Op};
 pub use glyph_scene::{CameraMode, GlyphScene};
 #[cfg(feature = "wgpu")]
 pub use gpu::GpuContext;
 pub use layout::{LayoutEngine, LayoutGlyphs, VerifyLayout};
-pub use scene::{DemoScene, SceneLike};
 #[cfg(feature = "wgpu")]
 pub use scene::SceneRenderer;
+pub use scene::{DemoScene, SceneLike};
 
 pub const OFFSCREEN_WIDTH: u32 = 1600;
 pub const OFFSCREEN_HEIGHT: u32 = 1000;
 
 /// An Agent Carrel's session once read: a rebuild (a deck dial moved)
 /// restages it without running `agent transcript` again.
-pub type CachedAgentSession = std::sync::Arc<std::sync::RwLock<Option<agent_transcript::LoadedSession>>>;
+pub type CachedAgentSession =
+    std::sync::Arc<std::sync::RwLock<Option<agent_transcript::LoadedSession>>>;
 
 /// Which scene a run mode builds.
 #[derive(Clone, Debug)]
@@ -229,7 +230,8 @@ impl Default for SceneCullOptions {
 /// them again. Default: none started.
 #[derive(Clone, Default)]
 pub struct Prefetch {
-    pub walk: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<repo::PrefetchedRepo>>>>,
+    pub walk:
+        std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<repo::PrefetchedRepo>>>>,
     pub atlas: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<atlas::Atlas>>>>,
 }
 
@@ -248,18 +250,39 @@ impl SceneLoad {
     /// A wgpu driver's: its adapter's memory, a device copy of the slots,
     /// and whatever it prefetched.
     pub fn of(ctx: &GpuContext) -> Self {
-        Self { home: budget::SlotHome::of(ctx), prefetch: ctx.prefetch.clone() }
+        Self {
+            home: budget::SlotHome::of(ctx),
+            prefetch: ctx.prefetch.clone(),
+        }
     }
 
     /// A host that draws the scene with its own renderer: the host's
     /// memory, no device copy, nothing prefetched.
     pub fn host() -> Self {
-        Self { home: budget::SlotHome::host(), prefetch: Prefetch::default() }
+        Self {
+            home: budget::SlotHome::host(),
+            prefetch: Prefetch::default(),
+        }
     }
 }
 
-pub fn build_scene(load: &SceneLoad, choice: &SceneChoice, camera_mode: CameraMode, cull: bool) -> Box<dyn SceneLike> {
-    build_scene_impl(load, choice, camera_mode, SceneCullOptions { cull, ..Default::default() }, false).0
+pub fn build_scene(
+    load: &SceneLoad,
+    choice: &SceneChoice,
+    camera_mode: CameraMode,
+    cull: bool,
+) -> Box<dyn SceneLike> {
+    build_scene_impl(
+        load,
+        choice,
+        camera_mode,
+        SceneCullOptions {
+            cull,
+            ..Default::default()
+        },
+        false,
+    )
+    .0
 }
 
 pub fn build_scene_with_options(
@@ -283,7 +306,13 @@ pub fn build_scene_from_staged(
     camera_mode: CameraMode,
     cull: bool,
 ) -> Box<dyn SceneLike> {
-    build_scene_from_staged_mode(atlas, staged, camera_mode, cull, glyph_scene::GlyphFieldMode::default())
+    build_scene_from_staged_mode(
+        atlas,
+        staged,
+        camera_mode,
+        cull,
+        glyph_scene::GlyphFieldMode::default(),
+    )
 }
 
 /// [`build_scene_from_staged`] with the field mode threaded through: the
@@ -297,7 +326,13 @@ pub fn build_scene_from_staged_mode(
     cull: bool,
     field_mode: glyph_scene::GlyphFieldMode,
 ) -> Box<dyn SceneLike> {
-    Box::new(GlyphScene::new(atlas, staged, camera_mode, cull, field_mode))
+    Box::new(GlyphScene::new(
+        atlas,
+        staged,
+        camera_mode,
+        cull,
+        field_mode,
+    ))
 }
 
 /// The PROBED twin of [`build_scene_from_staged_mode`] — installs the Debug
@@ -378,17 +413,28 @@ pub fn build_text_scene(
     cull_opts: SceneCullOptions,
     probe: bool,
 ) -> Result<(Box<dyn SceneLike>, Option<glyph_scene::UiProbe>), String> {
-    let content: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>> =
-        texts.iter().map(|t| (t.rel_path.clone(), std::sync::Arc::new(t.bytes.clone()))).collect();
+    let content: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>> = texts
+        .iter()
+        .map(|t| (t.rel_path.clone(), std::sync::Arc::new(t.bytes.clone())))
+        .collect();
     let offsets = texts.iter().map(|t| t.offset).collect();
     let texts = texts.into_iter().map(|t| (t.rel_path, t.bytes)).collect();
-    let params = repo::RepoParams { field_mode: cull_opts.field_mode, ..*params };
+    let params = repo::RepoParams {
+        field_mode: cull_opts.field_mode,
+        ..*params
+    };
     let loaded = repo::load_texts(texts, offsets, &params, Some(&load.home))?;
     let mut staged = loaded.into_staged(None, &atlas.slot_ink);
     if let Some(pick) = &mut staged.pick {
         pick.content = Some(content);
     }
-    let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull_opts.cull, cull_opts.field_mode);
+    let mut scene = GlyphScene::new(
+        atlas,
+        staged,
+        camera_mode,
+        cull_opts.cull,
+        cull_opts.field_mode,
+    );
     scene.set_probe_cluster_mode(matches!(params.cluster_mode, fold::ClusterMode::Cluster));
     Ok(configure_glyph_scene(scene, &cull_opts, probe))
 }
@@ -405,7 +451,15 @@ fn build_scene_impl(
     let field_mode = cull_opts.field_mode;
     match choice {
         SceneChoice::Demo => (Box::new(scene::DemoScene), None),
-        SceneChoice::Text { file, copies, emoji_sheet, cluster_mode, tab_width, wrap_mode, z_wrap_spacing } => {
+        SceneChoice::Text {
+            file,
+            copies,
+            emoji_sheet,
+            cluster_mode,
+            tab_width,
+            wrap_mode,
+            z_wrap_spacing,
+        } => {
             // A one-file repo load (2026-10-11): HyperLayout, flat paint and
             // whichever field was asked for.
             let params = repo::RepoParams {
@@ -416,7 +470,12 @@ fn build_scene_impl(
                 field_mode,
                 ..Default::default()
             };
-            let prefetched_atlas_handle = load.prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let atlas = std::sync::Arc::new(match prefetched_atlas_handle {
                 Some(handle) => handle.join().expect("prefetched atlas thread panicked"),
                 None => atlas::Atlas::load(emoji_sheet),
@@ -436,7 +495,13 @@ fn build_scene_impl(
             scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
             glyph(scene)
         }
-        SceneChoice::AgentSession { session, agent, emoji_sheet, layout_options, cached_session } => {
+        SceneChoice::AgentSession {
+            session,
+            agent,
+            emoji_sheet,
+            layout_options,
+            cached_session,
+        } => {
             let cached_opt = cached_session.read().ok().and_then(|g| g.clone());
             let loaded = match cached_opt {
                 Some(loaded) => loaded,
@@ -486,8 +551,18 @@ fn build_scene_impl(
                 ..Default::default()
             };
             let t_visual_start = std::time::Instant::now();
-            let prefetched_atlas_handle = load.prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let prefetched_walk_handle = load.prefetch.walk.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let prefetched_walk_handle = load
+                .prefetch
+                .walk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let home = &load.home;
             let (load, atlas, atlas_wall) = std::thread::scope(|s| {
                 let atlas_handle = s.spawn(move || {
@@ -503,7 +578,9 @@ fn build_scene_impl(
                 });
                 let prefetched = if let Some(h) = prefetched_walk_handle {
                     let t_wait = std::time::Instant::now();
-                    let res = h.join().unwrap_or_else(|_| repo::prefetch_repo(dir, params, *strategy));
+                    let res = h
+                        .join()
+                        .unwrap_or_else(|_| repo::prefetch_repo(dir, params, *strategy));
                     log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
                     res
                 } else {
@@ -529,7 +606,13 @@ fn build_scene_impl(
             let staged_dur = t_staged.elapsed();
 
             let t_scene = std::time::Instant::now();
-            let mut scene = GlyphScene::new(std::sync::Arc::new(atlas), staged, camera_mode, cull, field_mode);
+            let mut scene = GlyphScene::new(
+                std::sync::Arc::new(atlas),
+                staged,
+                camera_mode,
+                cull,
+                field_mode,
+            );
             scene.set_probe_layout_mode(*layout_mode);
             scene.set_probe_strategy(*strategy);
             let scene_dur = t_scene.elapsed();

@@ -168,7 +168,10 @@ pub fn socket_path(ns: &str) -> PathBuf {
 #[cfg(unix)]
 pub fn ensure_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Some(parent) = socket_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+    if let Some(parent) = socket_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
         let clean: PathBuf = parent.components().collect();
         if std::fs::symlink_metadata(&clean).is_err() {
             std::fs::DirBuilder::new()
@@ -186,7 +189,10 @@ pub fn ensure_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
 #[cfg(unix)]
 pub fn check_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Some(parent) = socket_path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+    let Some(parent) = socket_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    else {
         return Ok(());
     };
     let clean: PathBuf = parent.components().collect();

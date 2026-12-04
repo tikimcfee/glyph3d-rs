@@ -49,17 +49,34 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
-    pub fn from_entries(name: impl Into<String>, entries: impl IntoIterator<Item = (String, String)>) -> Dictionary {
-        let entries = entries.into_iter().map(|(word, text)| (word.to_lowercase(), text)).collect();
-        Dictionary { name: name.into(), entries }
+    pub fn from_entries(
+        name: impl Into<String>,
+        entries: impl IntoIterator<Item = (String, String)>,
+    ) -> Dictionary {
+        let entries = entries
+            .into_iter()
+            .map(|(word, text)| (word.to_lowercase(), text))
+            .collect();
+        Dictionary {
+            name: name.into(),
+            entries,
+        }
     }
 
     /// A `{word: text}` JSON file, named by its stem.
     pub fn load(path: &Path) -> Result<Dictionary, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read dictionary {}: {e}", path.display()))?;
-        let entries: HashMap<String, String> =
-            serde_json::from_slice(&bytes).map_err(|e| format!("dictionary {} is not a {{word: text}} JSON object: {e}", path.display()))?;
-        let name = path.file_stem().map_or_else(|| path.display().to_string(), |s| s.to_string_lossy().into_owned());
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read dictionary {}: {e}", path.display()))?;
+        let entries: HashMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "dictionary {} is not a {{word: text}} JSON object: {e}",
+                path.display()
+            )
+        })?;
+        let name = path.file_stem().map_or_else(
+            || path.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
         Ok(Dictionary::from_entries(name, entries))
     }
 
@@ -78,7 +95,9 @@ impl Dictionary {
     /// The entry for `word`: the word lowercased, else the first inflection
     /// fallback this dictionary has.
     pub fn lookup(&self, word: &str) -> Option<DictionaryEntry> {
-        let (headword, text) = candidates(word).into_iter().find_map(|c| self.entries.get(&c).map(|text| (c, text)))?;
+        let (headword, text) = candidates(word)
+            .into_iter()
+            .find_map(|c| self.entries.get(&c).map(|text| (c, text)))?;
         let mut senses = split_senses(text);
         if let Some(target) = cross_reference(text) {
             if target != headword {
@@ -87,7 +106,11 @@ impl Dictionary {
                 }
             }
         }
-        Some(DictionaryEntry { source: self.name.clone(), headword, senses })
+        Some(DictionaryEntry {
+            source: self.name.clone(),
+            headword,
+            senses,
+        })
     }
 }
 
@@ -117,7 +140,12 @@ impl Dictionaries {
         if let Some(extra) = std::env::var_os(DICTIONARY_ENV) {
             paths.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
         }
-        Ok(Dictionaries { list: paths.iter().map(|p| Dictionary::load(p)).collect::<Result<_, _>>()? })
+        Ok(Dictionaries {
+            list: paths
+                .iter()
+                .map(|p| Dictionary::load(p))
+                .collect::<Result<_, _>>()?,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -139,7 +167,10 @@ impl Dictionaries {
 /// possessive). Crude by design: a miss costs nothing, the agent remains.
 fn candidates(word: &str) -> Vec<String> {
     let w = word.to_lowercase();
-    let w = w.trim_end_matches("'s").trim_end_matches("\u{2019}s").to_string();
+    let w = w
+        .trim_end_matches("'s")
+        .trim_end_matches("\u{2019}s")
+        .to_string();
     let mut out = vec![w.clone()];
     let mut push = |s: String| {
         if s.chars().count() >= 2 && !out.contains(&s) {
@@ -226,8 +257,13 @@ fn cross_reference(text: &str) -> Option<String> {
     if text.len() > CROSS_REFERENCE_MAX_BYTES {
         return None;
     }
-    let rest = text.strip_prefix("Same as ").or_else(|| text.strip_prefix("See "))?;
-    let target: String = rest.chars().take_while(|c| c.is_alphabetic() || *c == '-').collect();
+    let rest = text
+        .strip_prefix("Same as ")
+        .or_else(|| text.strip_prefix("See "))?;
+    let target: String = rest
+        .chars()
+        .take_while(|c| c.is_alphabetic() || *c == '-')
+        .collect();
     (!target.is_empty()).then(|| target.to_lowercase())
 }
 
@@ -254,17 +290,41 @@ mod tests {
     #[test]
     fn senses_split_at_their_numbers_in_order() {
         let entry = webster().lookup("create").unwrap();
-        assert_eq!(entry.senses, ["Created; composed. [Obs.]", "To bring into being; to form out of nothing.", "To cause; to produce."]);
+        assert_eq!(
+            entry.senses,
+            [
+                "Created; composed. [Obs.]",
+                "To bring into being; to form out of nothing.",
+                "To cause; to produce."
+            ]
+        );
         let study = webster().lookup("study").unwrap();
-        assert_eq!(study.senses.len(), 2, "an out-of-sequence number stays inside its sense: {:?}", study.senses);
+        assert_eq!(
+            study.senses.len(),
+            2,
+            "an out-of-sequence number stays inside its sense: {:?}",
+            study.senses
+        );
         assert!(study.senses[0].ends_with("see 3. below."));
     }
 
     #[test]
     fn inflections_find_their_headword() {
         let d = webster();
-        for (word, headword) in [("Codes", "code"), ("provided", "provide"), ("creating", "create"), ("studies", "study"), ("studied", "study"), ("code's", "code"), ("Provides", "provide")] {
-            assert_eq!(d.lookup(word).map(|e| e.headword), Some(headword.to_string()), "{word}");
+        for (word, headword) in [
+            ("Codes", "code"),
+            ("provided", "provide"),
+            ("creating", "create"),
+            ("studies", "study"),
+            ("studied", "study"),
+            ("code's", "code"),
+            ("Provides", "provide"),
+        ] {
+            assert_eq!(
+                d.lookup(word).map(|e| e.headword),
+                Some(headword.to_string()),
+                "{word}"
+            );
         }
         assert_eq!(d.lookup("software"), None);
     }
@@ -273,7 +333,14 @@ mod tests {
     fn a_bare_cross_reference_is_followed_once() {
         let entry = webster().lookup("program").unwrap();
         assert_eq!(entry.headword, "program");
-        assert_eq!(entry.senses, ["Same as Programme.", "A brief outline of the order to be pursued.", "A preliminary advertisement."]);
+        assert_eq!(
+            entry.senses,
+            [
+                "Same as Programme.",
+                "A brief outline of the order to be pursued.",
+                "A preliminary advertisement."
+            ]
+        );
     }
 
     #[test]
@@ -282,13 +349,22 @@ mod tests {
         let dir = scratch.0.join("dictionaries");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("b-second.json"), r#"{"word": "from the second"}"#).unwrap();
-        std::fs::write(dir.join("a-first.json"), r#"{"word": "from the first", "only": "here"}"#).unwrap();
+        std::fs::write(
+            dir.join("a-first.json"),
+            r#"{"word": "from the first", "only": "here"}"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("notes.txt"), "not a dictionary").unwrap();
         let dictionaries = Dictionaries::load(&dir).unwrap();
         assert_eq!(dictionaries.names(), ["a-first", "b-second"]);
         assert_eq!(dictionaries.lookup("word").unwrap().source, "a-first");
-        assert!(Dictionaries::load(&scratch.0.join("absent")).unwrap().is_empty());
+        assert!(Dictionaries::load(&scratch.0.join("absent"))
+            .unwrap()
+            .is_empty());
         std::fs::write(dir.join("c-bad.json"), "[1, 2]").unwrap();
-        assert!(Dictionaries::load(&dir).err().expect("a bad file is refused").contains("c-bad.json"));
+        assert!(Dictionaries::load(&dir)
+            .err()
+            .expect("a bad file is refused")
+            .contains("c-bad.json"));
     }
 }

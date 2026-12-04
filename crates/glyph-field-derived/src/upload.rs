@@ -2,9 +2,9 @@
 //! `DerivedSlot` (`glyph_field::transcode_host_slots` runs it into host
 //! blocks), and the labels the device copy's buffers carry.
 
-use glyph_field::{GlyphInstance, ItemParamsGpu, SlotRecord, Transcode};
 #[cfg(feature = "wgpu")]
 use glyph_field::UploadLabels;
+use glyph_field::{GlyphInstance, ItemParamsGpu, SlotRecord, Transcode};
 
 use crate::slot::{DerivedSlot, COLOR_OFFSET};
 
@@ -31,28 +31,43 @@ impl Transcode for DerivedTranscode<'_> {
 
     #[inline(always)]
     unsafe fn transcode(&self, src: &GlyphInstance, dst: *mut DerivedSlot) {
-        std::ptr::write(dst, transcode_one(src, self.item_params, self.item_of_group, self.no_items));
+        std::ptr::write(
+            dst,
+            transcode_one(src, self.item_params, self.item_of_group, self.no_items),
+        );
     }
 }
 
 #[cfg(feature = "wgpu")]
-pub const LABELS: UploadLabels = UploadLabels { buffers: "derived glyph instances" };
+pub const LABELS: UploadLabels = UploadLabels {
+    buffers: "derived glyph instances",
+};
 
 #[inline(always)]
-fn transcode_one(inst: &GlyphInstance, item_params: &[ItemParamsGpu], item_of_group: &[u32], no_items: bool) -> DerivedSlot {
+fn transcode_one(
+    inst: &GlyphInstance,
+    item_params: &[ItemParamsGpu],
+    item_of_group: &[u32],
+    no_items: bool,
+) -> DerivedSlot {
     // A load with no items still stages one zeroed record (the slot buffer
     // is never empty) and draws none; it has no item to name, so it takes
     // lane 0. Anywhere else an unnamed group row is a producer's mistake.
     let item_index = match item_of_group.get(inst.group_id as usize).copied() {
         Some(item) if item != glyph_field::NO_ITEM => item,
         _ if no_items => 0,
-        _ => panic!("a host record's group row {} names no single item", inst.group_id),
+        _ => panic!(
+            "a host record's group row {} names no single item",
+            inst.group_id
+        ),
     };
     let wrap_segment = if inst.flags != 0 {
         (inst.flags & 0xFFFF) as u16
     } else if let Some(item) = item_params.get(item_index as usize) {
         if item.z_step.abs() > 1e-6 {
-            ((item.origin_z - inst.pos[2]) / item.z_step).round().max(0.0) as u16
+            ((item.origin_z - inst.pos[2]) / item.z_step)
+                .round()
+                .max(0.0) as u16
         } else {
             0
         }

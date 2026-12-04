@@ -1,7 +1,10 @@
-use bevy_ecs::prelude::*;
-use glam::{Vec3, Quat, Affine3A};
+use super::{
+    GlobalTransform, GlyphGroupBinding, MeshInstance, SceneMeshDraws, SceneMeshKind,
+    SceneMeshMaterial, SpatialScene, Visible,
+};
 use crate::glyph_scene::GroupRow;
-use super::{SpatialScene, SceneMeshDraws, SceneMeshMaterial, GlobalTransform, SceneMeshKind, Visible, MeshInstance, GlyphGroupBinding};
+use bevy_ecs::prelude::*;
+use glam::{Affine3A, Quat, Vec3};
 
 impl SpatialScene {
     /// Return the pre-extracted scene mesh instances ready for GPU dispatch.
@@ -17,17 +20,14 @@ impl SpatialScene {
     /// Extract all visible mesh instances (`Quad` and `Box`) into GPU-ready draw buffers.
     pub fn extract_mesh_instances(&mut self) -> SceneMeshDraws {
         let mut mesh_changed = false;
-        let mut change_query = self.world.query_filtered::<
-            (),
-            (
-                With<SceneMeshKind>,
-                Or<(
-                    Changed<GlobalTransform>,
-                    Changed<SceneMeshMaterial>,
-                    Changed<Visible>,
-                )>,
-            ),
-        >();
+        let mut change_query = self.world.query_filtered::<(), (
+            With<SceneMeshKind>,
+            Or<(
+                Changed<GlobalTransform>,
+                Changed<SceneMeshMaterial>,
+                Changed<Visible>,
+            )>,
+        )>();
         if change_query.iter(&self.world).next().is_some() {
             mesh_changed = true;
         }
@@ -78,9 +78,8 @@ impl SpatialScene {
                     ));
                 }
                 SceneMeshKind::Box { extents } => {
-                    let local_affine = Affine3A::from_scale(
-                        Vec3::new(extents[0], extents[1], extents[2]),
-                    );
+                    let local_affine =
+                        Affine3A::from_scale(Vec3::new(extents[0], extents[1], extents[2]));
                     let world_affine = parent_affine * local_affine;
                     draws.cubes.push(MeshInstance::from_affine(
                         world_affine,
@@ -134,11 +133,9 @@ impl SpatialScene {
 
     /// Populate all entities with a `GlyphGroupBinding` into the GPU `GroupRow` buffer unconditionally.
     pub fn sync_all_to_group_rows(&mut self, groups: &mut [GroupRow]) {
-        let mut query = self.world.query::<(
-            &GlobalTransform,
-            &GlyphGroupBinding,
-            Option<&Visible>,
-        )>();
+        let mut query = self
+            .world
+            .query::<(&GlobalTransform, &GlyphGroupBinding, Option<&Visible>)>();
 
         for (gtf, binding, vis) in query.iter(&self.world) {
             let is_visible = vis.map(|v| v.0).unwrap_or(true);

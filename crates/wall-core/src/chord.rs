@@ -95,8 +95,18 @@ pub const fn chord_keys(platform: Platform) -> &'static [&'static str] {
 /// [`Mods`] carrying the platform's wall chord (with `shift: false`).
 pub const fn chord_mods(platform: Platform) -> Mods {
     match platform {
-        Platform::Mac => Mods { shift: false, ctrl: false, alt: false, meta: true },
-        Platform::Other => Mods { shift: false, ctrl: true, alt: true, meta: false },
+        Platform::Mac => Mods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: true,
+        },
+        Platform::Other => Mods {
+            shift: false,
+            ctrl: true,
+            alt: true,
+            meta: false,
+        },
     }
 }
 
@@ -139,7 +149,11 @@ pub fn parse_zoom_keys(zoom_keys: &str) -> Result<Vec<ZoomKey>, String> {
             "alt" => ZoomKey::Alt,
             "meta" => ZoomKey::Meta,
             "shift" => ZoomKey::Shift,
-            _ => return Err(format!("\"{word}\" is not a modifier (ctrl, alt, meta, shift)")),
+            _ => {
+                return Err(format!(
+                    "\"{word}\" is not a modifier (ctrl, alt, meta, shift)"
+                ))
+            }
         };
         keys.push(key);
     }
@@ -168,7 +182,10 @@ pub fn zoom_wheel_label_keys(platform: Platform, keys: &[ZoomKey]) -> String {
     if keys.is_empty() {
         return "no key".to_string();
     }
-    keys.iter().map(|k| k.label(platform)).collect::<Vec<_>>().join("/")
+    keys.iter()
+        .map(|k| k.label(platform))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Format the `zoomKeys` setting string as the help panel names it (`zoomWheelLabel` in `chord.js`).
@@ -432,8 +449,16 @@ mod tests {
     #[test]
     fn snap_invert_uses_ctrl_only() {
         assert!(!inverts_snap(Mods::default()));
-        assert!(inverts_snap(Mods { ctrl: true, ..Mods::default() }));
-        assert!(!inverts_snap(Mods { alt: true, shift: true, meta: true, ctrl: false }));
+        assert!(inverts_snap(Mods {
+            ctrl: true,
+            ..Mods::default()
+        }));
+        assert!(!inverts_snap(Mods {
+            alt: true,
+            shift: true,
+            meta: true,
+            ctrl: false
+        }));
     }
 
     #[test]
@@ -445,26 +470,88 @@ mod tests {
         let err = parse_zoom_keys("ctrl super").unwrap_err();
         assert_eq!(err, "\"super\" is not a modifier (ctrl, alt, meta, shift)");
 
-        assert_eq!(zoom_wheel_label(Platform::Mac, "ctrl alt meta").unwrap(), "⌃/⌥/⌘");
-        assert_eq!(zoom_wheel_label(Platform::Other, "ctrl alt meta").unwrap(), "Ctrl/Alt/Super");
+        assert_eq!(
+            zoom_wheel_label(Platform::Mac, "ctrl alt meta").unwrap(),
+            "⌃/⌥/⌘"
+        );
+        assert_eq!(
+            zoom_wheel_label(Platform::Other, "ctrl alt meta").unwrap(),
+            "Ctrl/Alt/Super"
+        );
         assert_eq!(zoom_wheel_label(Platform::Mac, "shift").unwrap(), "⇧");
         assert_eq!(zoom_wheel_label(Platform::Other, "shift").unwrap(), "Shift");
         assert_eq!(zoom_wheel_label(Platform::Other, "").unwrap(), "no key");
 
-        assert!(zooms_wheel(Mods { ctrl: true, ..Mods::default() }, "ctrl alt meta").unwrap());
-        assert!(zooms_wheel(Mods { alt: true, ..Mods::default() }, "ctrl alt meta").unwrap());
-        assert!(zooms_wheel(Mods { meta: true, ..Mods::default() }, "ctrl alt meta").unwrap());
-        assert!(!zooms_wheel(Mods { shift: true, ..Mods::default() }, "ctrl alt meta").unwrap());
+        assert!(zooms_wheel(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            "ctrl alt meta"
+        )
+        .unwrap());
+        assert!(zooms_wheel(
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+            "ctrl alt meta"
+        )
+        .unwrap());
+        assert!(zooms_wheel(
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+            "ctrl alt meta"
+        )
+        .unwrap());
+        assert!(!zooms_wheel(
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            "ctrl alt meta"
+        )
+        .unwrap());
         assert!(!zooms_wheel(Mods::default(), "ctrl alt meta").unwrap());
-        assert!(!zooms_wheel(Mods { ctrl: true, ..Mods::default() }, "").unwrap());
+        assert!(!zooms_wheel(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            ""
+        )
+        .unwrap());
     }
 
     #[test]
     fn copy_and_paste_chords_respect_platform_and_keep_sigint_and_ctrl_v() {
-        let cmd_c = key_ev("c", "KeyC", Mods { meta: true, ..Mods::default() });
-        let ctrl_shift_c =
-            key_ev("C", "KeyC", Mods { ctrl: true, shift: true, ..Mods::default() });
-        let ctrl_c = key_ev("c", "KeyC", Mods { ctrl: true, ..Mods::default() });
+        let cmd_c = key_ev(
+            "c",
+            "KeyC",
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_shift_c = key_ev(
+            "C",
+            "KeyC",
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_c = key_ev(
+            "c",
+            "KeyC",
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
 
         assert!(is_copy_chord(Platform::Mac, &cmd_c));
         assert!(!is_copy_chord(Platform::Mac, &ctrl_shift_c));
@@ -474,10 +561,31 @@ mod tests {
         assert!(!is_copy_chord(Platform::Other, &cmd_c));
         assert!(!is_copy_chord(Platform::Other, &ctrl_c));
 
-        let cmd_v = key_ev("v", "KeyV", Mods { meta: true, ..Mods::default() });
-        let ctrl_shift_v =
-            key_ev("V", "KeyV", Mods { ctrl: true, shift: true, ..Mods::default() });
-        let ctrl_v = key_ev("v", "KeyV", Mods { ctrl: true, ..Mods::default() });
+        let cmd_v = key_ev(
+            "v",
+            "KeyV",
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_shift_v = key_ev(
+            "V",
+            "KeyV",
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_v = key_ev(
+            "v",
+            "KeyV",
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
 
         assert!(is_paste_chord(Platform::Mac, &cmd_v));
         assert!(!is_paste_chord(Platform::Mac, &ctrl_shift_v));
@@ -490,12 +598,40 @@ mod tests {
 
     #[test]
     fn focus_history_and_group_cycle_directions() {
-        let ctrl_comma = key_ev(",", "Comma", Mods { ctrl: true, ..Mods::default() });
-        let ctrl_shift_period =
-            key_ev(">", "Period", Mods { ctrl: true, shift: true, ..Mods::default() });
-        let cmd_comma = key_ev(",", "Comma", Mods { meta: true, ..Mods::default() });
-        let ctrl_alt_comma =
-            key_ev(",", "Comma", Mods { ctrl: true, alt: true, ..Mods::default() });
+        let ctrl_comma = key_ev(
+            ",",
+            "Comma",
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_shift_period = key_ev(
+            ">",
+            "Period",
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        let cmd_comma = key_ev(
+            ",",
+            "Comma",
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_alt_comma = key_ev(
+            ",",
+            "Comma",
+            Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        );
 
         assert_eq!(focus_history_dir(&ctrl_comma), Some(CycleDir::Prev));
         assert_eq!(focus_history_dir(&ctrl_comma).unwrap().step(), -1);
@@ -504,15 +640,41 @@ mod tests {
         assert_eq!(focus_history_dir(&cmd_comma), None);
         assert_eq!(focus_history_dir(&ctrl_alt_comma), None);
 
-        let ctrl_lbrack = key_ev("[", "BracketLeft", Mods { ctrl: true, ..Mods::default() });
-        let ctrl_shift_lbrack =
-            key_ev("{", "BracketLeft", Mods { ctrl: true, shift: true, ..Mods::default() });
-        let ctrl_shift_rbrack =
-            key_ev("}", "BracketRight", Mods { ctrl: true, shift: true, ..Mods::default() });
+        let ctrl_lbrack = key_ev(
+            "[",
+            "BracketLeft",
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_shift_lbrack = key_ev(
+            "{",
+            "BracketLeft",
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        let ctrl_shift_rbrack = key_ev(
+            "}",
+            "BracketRight",
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
         let ctrl_alt_shift_lbrack = key_ev(
             "{",
             "BracketLeft",
-            Mods { ctrl: true, alt: true, shift: true, meta: false },
+            Mods {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: false,
+            },
         );
 
         assert_eq!(group_cycle_dir(&ctrl_lbrack), None);
@@ -523,18 +685,52 @@ mod tests {
 
     #[test]
     fn block_selects_and_is_chord_and_chord_label() {
-        assert!(!block_selects(Platform::Mac, Mods { alt: true, ..Mods::default() }));
-        assert!(!block_selects(Platform::Mac, Mods { alt: true, ctrl: true, ..Mods::default() }));
-        assert!(block_selects(Platform::Mac, Mods { alt: true, meta: true, ..Mods::default() }));
-
-        assert!(!block_selects(Platform::Other, Mods { alt: true, ..Mods::default() }));
+        assert!(!block_selects(
+            Platform::Mac,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            }
+        ));
+        assert!(!block_selects(
+            Platform::Mac,
+            Mods {
+                alt: true,
+                ctrl: true,
+                ..Mods::default()
+            }
+        ));
         assert!(block_selects(
+            Platform::Mac,
+            Mods {
+                alt: true,
+                meta: true,
+                ..Mods::default()
+            }
+        ));
+
+        assert!(!block_selects(
             Platform::Other,
-            Mods { alt: true, ctrl: true, ..Mods::default() }
+            Mods {
+                alt: true,
+                ..Mods::default()
+            }
         ));
         assert!(block_selects(
             Platform::Other,
-            Mods { alt: true, meta: true, ..Mods::default() }
+            Mods {
+                alt: true,
+                ctrl: true,
+                ..Mods::default()
+            }
+        ));
+        assert!(block_selects(
+            Platform::Other,
+            Mods {
+                alt: true,
+                meta: true,
+                ..Mods::default()
+            }
         ));
 
         let mac_chord = key_ev("]", "BracketRight", chord_mods(Platform::Mac));
@@ -542,7 +738,12 @@ mod tests {
         let other_with_meta = key_ev(
             "]",
             "BracketRight",
-            Mods { ctrl: true, alt: true, meta: true, shift: false },
+            Mods {
+                ctrl: true,
+                alt: true,
+                meta: true,
+                shift: false,
+            },
         );
         let alt_gr = key_ev("AltGraph", "AltRight", chord_mods(Platform::Other));
 
@@ -557,7 +758,13 @@ mod tests {
         assert_eq!(chord_label(Platform::Mac, &["↵"], true), "⌘⇧↵");
         assert_eq!(chord_label(Platform::Mac, &["[", "]"], false), "⌘[ ⌘]");
         assert_eq!(chord_label(Platform::Other, &["]"], false), "Ctrl+Alt+]");
-        assert_eq!(chord_label(Platform::Other, &["↵"], true), "Ctrl+Alt+Shift+↵");
-        assert_eq!(chord_label(Platform::Other, &["[", "]"], false), "Ctrl+Alt+[ ]");
+        assert_eq!(
+            chord_label(Platform::Other, &["↵"], true),
+            "Ctrl+Alt+Shift+↵"
+        );
+        assert_eq!(
+            chord_label(Platform::Other, &["[", "]"], false),
+            "Ctrl+Alt+[ ]"
+        );
     }
 }

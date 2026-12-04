@@ -2,4 +2,4 @@
 //! so `app.rs` runs every terminal's emulator on its own background thread without any change
 //! outside its import.
 
-pub use term_session::{NAMESPACE, News, Sessions};
+pub use term_session::{News, Sessions, NAMESPACE};

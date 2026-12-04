@@ -54,7 +54,14 @@ fn measure_snapshot_bytes() {
     for i in 0..200 {
         p.terminals.insert(
             format!("t{i}"),
-            TermLayout { x: 1.5, y: -2.5, cols: 80, rows: 24, name: Some(format!("terminal-number-{i}")), hidden: false },
+            TermLayout {
+                x: 1.5,
+                y: -2.5,
+                cols: 80,
+                rows: 24,
+                name: Some(format!("terminal-number-{i}")),
+                hidden: false,
+            },
         );
     }
     p.groups = wall.store().groups().clone();
@@ -62,7 +69,10 @@ fn measure_snapshot_bytes() {
         .terminals
         .iter()
         .map(|(k, t)| {
-            k.capacity() + t.name.as_ref().map_or(0, String::capacity) + std::mem::size_of::<TermLayout>() + 48
+            k.capacity()
+                + t.name.as_ref().map_or(0, String::capacity)
+                + std::mem::size_of::<TermLayout>()
+                + 48
         })
         .sum();
     let groups_json = serde_json::to_vec(&p.groups).unwrap().len();

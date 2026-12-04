@@ -34,10 +34,17 @@ pub struct Similarity {
 }
 
 impl Similarity {
-    pub const IDENTITY: Self = Self { translation: [0.0; 3], scale: 1.0, rotation: [0.0, 0.0, 0.0, 1.0] };
+    pub const IDENTITY: Self = Self {
+        translation: [0.0; 3],
+        scale: 1.0,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+    };
 
     pub fn from_translation(t: [f32; 3]) -> Self {
-        Self { translation: t, ..Self::IDENTITY }
+        Self {
+            translation: t,
+            ..Self::IDENTITY
+        }
     }
 
     /// `parent ∘ child`: the child's frame expressed in the parent's parent.
@@ -77,7 +84,10 @@ pub struct PostScale {
 }
 
 impl PostScale {
-    pub const IDENTITY: Self = Self { xyz: [1.0; 3], _pad: 0.0 };
+    pub const IDENTITY: Self = Self {
+        xyz: [1.0; 3],
+        _pad: 0.0,
+    };
 }
 
 impl Default for PostScale {
@@ -105,7 +115,12 @@ pub struct Appearance {
 }
 
 impl Appearance {
-    pub const IDENTITY: Self = Self { tint: [1.0; 4], blend: 0.0, flags: 0, _pad: [0; 2] };
+    pub const IDENTITY: Self = Self {
+        tint: [1.0; 4],
+        blend: 0.0,
+        flags: 0,
+        _pad: [0; 2],
+    };
 }
 
 impl Default for Appearance {
@@ -123,7 +138,11 @@ fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// `v + 2·q.xyz × (q.xyz × v + q.w·v)`: the form the draw shaders rotate
@@ -164,18 +183,36 @@ mod tests {
             scale: 0.0086,
             rotation: [0.1, -0.2, 0.3, 0.927_361_85],
         };
-        assert_eq!(bits(&Similarity::compose(&Similarity::IDENTITY, &child)), bits(&child));
+        assert_eq!(
+            bits(&Similarity::compose(&Similarity::IDENTITY, &child)),
+            bits(&child)
+        );
     }
 
     #[test]
     fn composition_is_associative_to_rounding() {
-        let a = Similarity { translation: [1.0, 2.0, 3.0], scale: 2.0, rotation: [0.0, 0.0, 0.382_683_43, 0.923_879_5] };
-        let b = Similarity { translation: [-4.0, 0.5, 1.0], scale: 0.5, rotation: [0.258_819, 0.0, 0.0, 0.965_925_8] };
-        let c = Similarity { translation: [7.0, -1.0, 0.25], scale: 3.0, rotation: [0.0, 0.130_526_2, 0.0, 0.991_444_9] };
+        let a = Similarity {
+            translation: [1.0, 2.0, 3.0],
+            scale: 2.0,
+            rotation: [0.0, 0.0, 0.382_683_43, 0.923_879_5],
+        };
+        let b = Similarity {
+            translation: [-4.0, 0.5, 1.0],
+            scale: 0.5,
+            rotation: [0.258_819, 0.0, 0.0, 0.965_925_8],
+        };
+        let c = Similarity {
+            translation: [7.0, -1.0, 0.25],
+            scale: 3.0,
+            rotation: [0.0, 0.130_526_2, 0.0, 0.991_444_9],
+        };
         let l = Similarity::compose(&Similarity::compose(&a, &b), &c);
         let r = Similarity::compose(&a, &Similarity::compose(&b, &c));
         for k in 0..3 {
-            assert!((l.translation[k] - r.translation[k]).abs() < 1e-5, "t{k}: {l:?} vs {r:?}");
+            assert!(
+                (l.translation[k] - r.translation[k]).abs() < 1e-5,
+                "t{k}: {l:?} vs {r:?}"
+            );
         }
         for k in 0..4 {
             assert!((l.rotation[k] - r.rotation[k]).abs() < 1e-6, "q{k}");
@@ -187,15 +224,25 @@ mod tests {
     fn a_world_delta_lands_where_it_was_aimed() {
         // Under a scaled, rotated parent, moving a child by the converted
         // delta moves its world translation by the world delta.
-        let parent = Similarity { translation: [5.0, 0.0, 0.0], scale: 4.0, rotation: [0.0, 0.0, 0.707_106_77, 0.707_106_77] };
+        let parent = Similarity {
+            translation: [5.0, 0.0, 0.0],
+            scale: 4.0,
+            rotation: [0.0, 0.0, 0.707_106_77, 0.707_106_77],
+        };
         let child = Similarity::from_translation([1.0, 1.0, 0.0]);
         let d = [3.0, -2.0, 0.5];
         let local = parent.world_delta_to_local(d);
-        let moved = Similarity { translation: add3(child.translation, local), ..child };
+        let moved = Similarity {
+            translation: add3(child.translation, local),
+            ..child
+        };
         let before = Similarity::compose(&parent, &child).translation;
         let after = Similarity::compose(&parent, &moved).translation;
         for k in 0..3 {
-            assert!((after[k] - before[k] - d[k]).abs() < 1e-5, "axis {k}: {before:?} -> {after:?}");
+            assert!(
+                (after[k] - before[k] - d[k]).abs() < 1e-5,
+                "axis {k}: {before:?} -> {after:?}"
+            );
         }
     }
 }

@@ -679,11 +679,7 @@ impl Terminal {
         } else {
             // Wide -> narrow: drop the tail.
             let sm = self.screen_mut();
-            let head_style = sm
-                .row(py)
-                .cell(px)
-                .map(|c| c.style)
-                .unwrap_or_default();
+            let head_style = sm.row(py).cell(px).map(|c| c.style).unwrap_or_default();
             sm.row_mut(py).cell_mut(px).content = cluster;
             if px + 1 < sm.cols {
                 let tail = sm.row_mut(py).cell_mut(px + 1);

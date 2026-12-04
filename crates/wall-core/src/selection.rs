@@ -217,14 +217,7 @@ impl TerminalSelection {
     /// top-left of `screen`. In [`SelectionMode::Word`] and
     /// [`SelectionMode::Line`], the word or logical line under `(x, y)` is
     /// selected immediately.
-    pub fn start(
-        &mut self,
-        screen: &Screen,
-        x: f64,
-        y: f64,
-        mode: SelectionMode,
-        block: bool,
-    ) {
+    pub fn start(&mut self, screen: &Screen, x: f64, y: f64, mode: SelectionMode, block: bool) {
         self.active = true;
         self.mode = mode;
         self.block = block && mode == SelectionMode::Cell;
@@ -746,7 +739,10 @@ mod tests {
         assert_eq!(WORD_BOUNDARY_DEFAULT, "'\"│`|:;,()[]{}<>$");
         assert_eq!(TERMINAL_SELECTION_DEFAULTS.background, "#cccccc");
         assert_eq!(TERMINAL_SELECTION_DEFAULTS.foreground, "#0a0a1e");
-        assert_eq!(TERMINAL_SELECTION_DEFAULTS.word_chars, WORD_BOUNDARY_DEFAULT);
+        assert_eq!(
+            TERMINAL_SELECTION_DEFAULTS.word_chars,
+            WORD_BOUNDARY_DEFAULT
+        );
     }
 
     #[test]
@@ -891,7 +887,10 @@ mod tests {
 
         let mut dragged = line(0.5);
         dragged.extend(&src, 0.0, 4.5);
-        assert_eq!(dragged.text(&src), "first line\na long one that wraps\n\nlast");
+        assert_eq!(
+            dragged.text(&src),
+            "first line\na long one that wraps\n\nlast"
+        );
     }
 
     #[test]
@@ -908,12 +907,9 @@ mod tests {
     fn screen_wraps_wide_cells_and_clusters_work_together() {
         // Mirrors the emulator TextSource test ("the quick brown fox\r\n一x e\u{0301}!") on a real
         // term_cells::Screen of 10 cols x 4 rows.
-        let mut screen = screen_from_lines(
-            &["the quick ", "brown fox", "", ""],
-            10,
-            &[0],
-            |ch| ch as u32 == 0x4E00,
-        );
+        let mut screen = screen_from_lines(&["the quick ", "brown fox", "", ""], 10, &[0], |ch| {
+            ch as u32 == 0x4E00
+        });
         screen.clusters.push("e\u{0301}".to_owned());
         {
             let row2 = screen.row_mut(2);
@@ -983,8 +979,8 @@ mod tests {
     }
 
     #[test]
-    fn live_vt_selection_follows_scroll_survives_other_edits_and_clears_on_overwrite_margin_or_resize()
-    {
+    fn live_vt_selection_follows_scroll_survives_other_edits_and_clears_on_overwrite_margin_or_resize(
+    ) {
         use glyph_vt::{Theme, Vt};
 
         let pump = |vt: &mut Vt, screen: &mut Screen, sel: &mut TerminalSelection| -> bool {

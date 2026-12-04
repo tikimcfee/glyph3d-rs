@@ -46,7 +46,11 @@ impl Store {
         }
         let data = match std::env::var_os("XDG_DATA_HOME") {
             Some(data) => PathBuf::from(data),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or("neither DEFN_STORE, XDG_DATA_HOME nor HOME is set")?).join(".local/share"),
+            None => PathBuf::from(
+                std::env::var_os("HOME")
+                    .ok_or("neither DEFN_STORE, XDG_DATA_HOME nor HOME is set")?,
+            )
+            .join(".local/share"),
         };
         Ok(data.join("glyph3d/definition-runs"))
     }
@@ -72,7 +76,13 @@ impl Store {
     pub fn new_id(title: &str) -> String {
         let mut slug: String = title
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
             .collect::<String>()
             .split('-')
             .filter(|part| !part.is_empty())
@@ -100,7 +110,13 @@ impl Store {
 
     /// Make a run and write it, refusing to replace a run of the same id.
     pub fn create(&self, title: &str, source: Source, base: String) -> Result<Run, String> {
-        let run = Run::new(Self::new_id(title), title.to_string(), source, base, crate::now_seconds());
+        let run = Run::new(
+            Self::new_id(title),
+            title.to_string(),
+            source,
+            base,
+            crate::now_seconds(),
+        );
         self.write_new(&run)?;
         Ok(run)
     }
@@ -114,7 +130,8 @@ impl Store {
             .create_new(true)
             .open(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        file.write_all(&Self::encode(run)).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        file.write_all(&Self::encode(run))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// Replace a run on disk whole.
@@ -122,7 +139,8 @@ impl Store {
         run.validate()?;
         let path = self.path(&run.id);
         let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&temporary, Self::encode(run)).map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+        fs::write(&temporary, Self::encode(run))
+            .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
         fs::rename(&temporary, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
     }
 
@@ -137,8 +155,11 @@ impl Store {
     /// it, so both move).
     pub fn stamp(&self, id: &str) -> Result<(std::time::SystemTime, u64), String> {
         let path = self.path(id);
-        let metadata = fs::metadata(&path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-        let modified = metadata.modified().map_err(|e| format!("{}: no modification time: {e}", path.display()))?;
+        let metadata =
+            fs::metadata(&path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        let modified = metadata
+            .modified()
+            .map_err(|e| format!("{}: no modification time: {e}", path.display()))?;
         Ok((modified, metadata.len()))
     }
 
@@ -175,16 +196,27 @@ impl Store {
             match matches.as_slice() {
                 [one] => one.to_string(),
                 [] => return Err(format!("no run {id} in {}", self.root.display())),
-                many => return Err(format!("{id} names {} runs: {}", many.len(), many.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))),
+                many => {
+                    return Err(format!(
+                        "{id} names {} runs: {}",
+                        many.len(),
+                        many.iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
             }
         };
         let path = self.path(&id);
         let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let run: Run = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let run: Run =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if run.id != id {
             return Err(format!("{} holds run {}", path.display(), run.id));
         }
-        run.validate().map_err(|e| format!("{}: {e}", path.display()))?;
+        run.validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(run)
     }
 
@@ -195,7 +227,11 @@ impl Store {
             .map(|id| {
                 let run = self.load(id)?;
                 Ok(RunSummary {
-                    pending: run.requests.iter().filter(|r| r.expansion.is_none()).count(),
+                    pending: run
+                        .requests
+                        .iter()
+                        .filter(|r| r.expansion.is_none())
+                        .count(),
                     id: run.id,
                     title: run.title,
                     created_at: run.created_at,
@@ -204,7 +240,11 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        summaries.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        summaries.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(summaries)
     }
 
@@ -218,7 +258,11 @@ impl Store {
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 let metadata = entry.metadata().ok()?;
-                Some((entry.file_name().into_string().ok()?, metadata.modified().ok(), metadata.len()))
+                Some((
+                    entry.file_name().into_string().ok()?,
+                    metadata.modified().ok(),
+                    metadata.len(),
+                ))
             })
             .collect();
         entries.sort();
@@ -228,7 +272,11 @@ impl Store {
     /// Block until at least one request is pending, then return them all;
     /// after `timeout` with none, return none. Looks every `poll`, and reads
     /// the runs only when the directory's fingerprint moved.
-    pub fn wait_for_pending(&self, timeout: Option<std::time::Duration>, poll: std::time::Duration) -> Result<Vec<(String, Request)>, String> {
+    pub fn wait_for_pending(
+        &self,
+        timeout: Option<std::time::Duration>,
+        poll: std::time::Duration,
+    ) -> Result<Vec<(String, Request)>, String> {
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut seen = None;
         loop {
@@ -253,7 +301,12 @@ impl Store {
         let mut pending = Vec::new();
         for id in self.ids()? {
             let run = self.load(&id)?;
-            pending.extend(run.requests.into_iter().filter(|r| r.expansion.is_none()).map(|r| (run.id.clone(), r)));
+            pending.extend(
+                run.requests
+                    .into_iter()
+                    .filter(|r| r.expansion.is_none())
+                    .map(|r| (run.id.clone(), r)),
+            );
         }
         Ok(pending)
     }
@@ -271,7 +324,11 @@ pub(crate) mod tests {
 
     impl ScratchDir {
         pub(crate) fn new(name: &str) -> ScratchDir {
-            let path = std::env::temp_dir().join(format!("definition-engine-{name}-{}-{}", std::process::id(), Store::new_id("t")));
+            let path = std::env::temp_dir().join(format!(
+                "definition-engine-{name}-{}-{}",
+                std::process::id(),
+                Store::new_id("t")
+            ));
             fs::create_dir_all(&path).unwrap();
             ScratchDir(path)
         }
@@ -287,10 +344,13 @@ pub(crate) mod tests {
     fn a_run_round_trips_and_is_found_by_prefix() {
         let scratch = ScratchDir::new("round-trip");
         let store = Store::open(&scratch.0).unwrap();
-        let mut run = store.create("A Title!", Source::Inline, "one two".into()).unwrap();
+        let mut run = store
+            .create("A Title!", Source::Inline, "one two".into())
+            .unwrap();
         assert!(run.id.starts_with("a-title-"), "{}", run.id);
         let q = run.expand(Span { start: 0, end: 3 }, 1).unwrap().id.clone();
-        run.substitute(&q, Choice::Text { text: "1".into() }, 2).unwrap();
+        run.substitute(&q, Choice::Text { text: "1".into() }, 2)
+            .unwrap();
         store.save(&run).unwrap();
         let loaded = store.load("a-title").unwrap();
         assert_eq!(loaded, run);
@@ -304,11 +364,15 @@ pub(crate) mod tests {
         let store = Store::open(&scratch.0).unwrap();
         let run = store.create("x", Source::Inline, "text".into()).unwrap();
         let path = store.path(&run.id);
-        let mut tampered: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut tampered: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         tampered["head"] = 3.into();
         fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         let error = store.load(&run.id).unwrap_err();
-        assert!(error.contains(&path.display().to_string()) && error.contains("head 3"), "{error}");
+        assert!(
+            error.contains(&path.display().to_string()) && error.contains("head 3"),
+            "{error}"
+        );
         assert!(store.load("../etc").is_err());
     }
 
@@ -317,7 +381,12 @@ pub(crate) mod tests {
         let scratch = ScratchDir::new("wait");
         let store = Store::open(&scratch.0).unwrap();
         let run = store.create("w", Source::Inline, "a word".into()).unwrap();
-        let quiet = store.wait_for_pending(Some(std::time::Duration::from_millis(50)), std::time::Duration::from_millis(5)).unwrap();
+        let quiet = store
+            .wait_for_pending(
+                Some(std::time::Duration::from_millis(50)),
+                std::time::Duration::from_millis(5),
+            )
+            .unwrap();
         assert!(quiet.is_empty());
 
         let root = scratch.0.clone();
@@ -328,7 +397,12 @@ pub(crate) mod tests {
             run.expand(Span { start: 2, end: 6 }, 1).unwrap();
             store.save(&run).unwrap();
         });
-        let woken = store.wait_for_pending(Some(std::time::Duration::from_secs(10)), std::time::Duration::from_millis(5)).unwrap();
+        let woken = store
+            .wait_for_pending(
+                Some(std::time::Duration::from_secs(10)),
+                std::time::Duration::from_millis(5),
+            )
+            .unwrap();
         reader.join().unwrap();
         assert_eq!(woken.len(), 1);
         assert_eq!(woken[0].1.word, "word");
@@ -339,7 +413,9 @@ pub(crate) mod tests {
         let scratch = ScratchDir::new("pending");
         let store = Store::open(&scratch.0).unwrap();
         for title in ["first", "second"] {
-            let mut run = store.create(title, Source::Inline, "a word".into()).unwrap();
+            let mut run = store
+                .create(title, Source::Inline, "a word".into())
+                .unwrap();
             run.expand(Span { start: 2, end: 6 }, 1).unwrap();
             store.save(&run).unwrap();
         }

@@ -182,7 +182,12 @@ pub struct ScreenBox {
 impl ScreenBox {
     /// Construct from explicit edges (`left`, `top`, `right`, `bottom`).
     pub const fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     /// Construct from top-left corner and size (`width`, `height`), y down.
@@ -333,7 +338,8 @@ impl WallCamera {
 
     /// World rectangle currently visible inside the viewport.
     pub fn visible_rect(&self) -> Rect {
-        self.pose.visible_rect(self.bounds.width, self.bounds.height)
+        self.pose
+            .visible_rect(self.bounds.width, self.bounds.height)
     }
 
     /// Pan the camera by a screen-space delta `(dx_px, dy_px)` in pixels.
@@ -400,7 +406,13 @@ impl WallCamera {
     /// viewport with fill fraction `margin` (e.g. [`DEFAULT_FIT_MARGIN`]) and
     /// zoom ceiling `max_zoom` (`f64::INFINITY` for uncapped).
     pub fn fit_target(&self, rect: Rect, margin: f64, max_zoom: f64) -> CameraPose {
-        crate::layout::fit_rect(rect, self.bounds.width, self.bounds.height, margin, max_zoom)
+        crate::layout::fit_rect(
+            rect,
+            self.bounds.width,
+            self.bounds.height,
+            margin,
+            max_zoom,
+        )
     }
 
     /// Begin easing exponentially toward `target`, cancelling any wheel glide.
@@ -495,7 +507,10 @@ mod tests {
         let large = Rect::from_top_left(0.0, 0.0, 2000.0, 1000.0);
         assert_eq!(cam.fit_target(large, 1.0, 3.0).zoom, 0.5);
         assert!(
-            (cam.fit_target(small, DEFAULT_FIT_MARGIN, f64::INFINITY).zoom - 5.0 * 0.94).abs()
+            (cam.fit_target(small, DEFAULT_FIT_MARGIN, f64::INFINITY)
+                .zoom
+                - 5.0 * 0.94)
+                .abs()
                 < 1e-12
         );
     }

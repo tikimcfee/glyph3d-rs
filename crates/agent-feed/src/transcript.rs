@@ -716,7 +716,14 @@ impl TranscriptFollower {
                 thread::Builder::new()
                     .name(format!("agent-feed-tx-{}", session.session_id))
                     .spawn(move || {
-                        run_transcript_follow(cli_bg, path, from_cursor, inner_bg, child_bg, wake_bg)
+                        run_transcript_follow(
+                            cli_bg,
+                            path,
+                            from_cursor,
+                            inner_bg,
+                            child_bg,
+                            wake_bg,
+                        )
                     })
                     .expect("spawning agent-feed-tx thread must succeed"),
             )
@@ -736,7 +743,10 @@ impl TranscriptFollower {
 
     /// Snapshot current session metadata, ordered entries, `has_earlier`, and follow status.
     pub fn snapshot(&self) -> TranscriptSnapshot {
-        let guard = self.inner.lock().expect("transcript follower mutex poisoned");
+        let guard = self
+            .inner
+            .lock()
+            .expect("transcript follower mutex poisoned");
         let session = guard
             .state
             .session()
@@ -768,7 +778,10 @@ impl TranscriptFollower {
     /// Returns `Ok(prepended_count)`, or `Ok(0)` immediately if `!has_earlier`.
     pub fn load_earlier(&self) -> Result<usize, String> {
         let (session, oldest_at, has_earlier) = {
-            let guard = self.inner.lock().expect("transcript follower mutex poisoned");
+            let guard = self
+                .inner
+                .lock()
+                .expect("transcript follower mutex poisoned");
             (
                 guard.resolved_session.clone(),
                 guard.state.oldest_at(),
@@ -790,7 +803,10 @@ impl TranscriptFollower {
         )?;
 
         let added = {
-            let mut guard = self.inner.lock().expect("transcript follower mutex poisoned");
+            let mut guard = self
+                .inner
+                .lock()
+                .expect("transcript follower mutex poisoned");
             guard.state.apply_earlier_lines(&win.lines)?
         };
         (self.wake)();
@@ -800,7 +816,10 @@ impl TranscriptFollower {
     /// Stop the `agent transcript --follow` child process and background reader thread.
     pub fn stop(&self) {
         {
-            let mut guard = self.inner.lock().expect("transcript follower mutex poisoned");
+            let mut guard = self
+                .inner
+                .lock()
+                .expect("transcript follower mutex poisoned");
             guard.stopped = true;
             guard.following = false;
         }
@@ -1128,7 +1147,9 @@ fn run_line_follow(
 
     {
         let stopped = inner.lock().expect("line follower mutex poisoned").stopped;
-        let mut slot = child_slot.lock().expect("line follower child mutex poisoned");
+        let mut slot = child_slot
+            .lock()
+            .expect("line follower child mutex poisoned");
         if stopped {
             let _ = child.kill();
         }
@@ -1215,10 +1236,8 @@ mod tests {
     impl Scratch {
         fn new(label: &str) -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "agent-feed-tx-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("agent-feed-tx-{label}-{}-{n}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -1283,16 +1302,16 @@ mod tests {
             (b"abc\n", 10, None),
             (b"abc", 2, None), // no complete line at all
             // offsets: 0="aaa\n"(4), 4="bbb\n"(4), 8="ccc\n"(4), len=12
-            (b"aaa\nbbb\nccc\n", 4, Some(4)),  // target=8 -> window at 8 -> prev line at 4
-            (b"aaa\nbbb\nccc\n", 5, Some(4)),  // target=7 -> first start >=7 is 8 -> prev at 4
-            (b"aaa\nbbb\nccc\n", 8, Some(0)),  // target=4 -> window at 4 -> prev line at 0
-            (b"aaa\nbbb\nccc\n", 9, None),     // target=3 -> first start >=3 is 4 -> prev at 0 -> wait: starts=[0,4,8], target=3 -> idx=1 (4), starts[0]=0!
-            (b"aaa\nbbb\nccc\n", 12, None),    // n >= size -> None
+            (b"aaa\nbbb\nccc\n", 4, Some(4)), // target=8 -> window at 8 -> prev line at 4
+            (b"aaa\nbbb\nccc\n", 5, Some(4)), // target=7 -> first start >=7 is 8 -> prev at 4
+            (b"aaa\nbbb\nccc\n", 8, Some(0)), // target=4 -> window at 4 -> prev line at 0
+            (b"aaa\nbbb\nccc\n", 9, None), // target=3 -> first start >=3 is 4 -> prev at 0 -> wait: starts=[0,4,8], target=3 -> idx=1 (4), starts[0]=0!
+            (b"aaa\nbbb\nccc\n", 12, None), // n >= size -> None
             // Trailing partial line ignored as incomplete:
             // offsets: 0="aaa\n"(4), 4="bbb\n"(4), 8="partial" (no '\n'), len=15
             (b"aaa\nbbb\npartial", 3, Some(0)), // target=12, no complete line >=12 -> last complete is 4 -> prev is 0
             (b"aaa\nbbb\npartial", 11, Some(0)),
-            (b"aaa\nbbb\npartial", 12, None),    // target=3 -> idx=1(4)? Wait: let's check against brute_tail_from!
+            (b"aaa\nbbb\npartial", 12, None), // target=3 -> idx=1(4)? Wait: let's check against brute_tail_from!
         ];
 
         // Verify explicit cases against brute_tail_from and tail_from:
@@ -1564,7 +1583,11 @@ mod tests {
             total_prepended += follower.load_earlier().unwrap();
         }
         assert_eq!(total_prepended, 2);
-        assert_eq!(follower.load_earlier().unwrap(), 0, "no-op once has_earlier is false");
+        assert_eq!(
+            follower.load_earlier().unwrap(),
+            0,
+            "no-op once has_earlier is false"
+        );
 
         let full_snap = follower.snapshot();
         assert!(!full_snap.has_earlier);
@@ -1654,12 +1677,11 @@ mod tests {
             !snap.following && snap.ended_error.is_some()
         });
         let snap = follower.snapshot();
-        assert!(
-            snap.ended_error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("corrupt transcript tail")
-        );
+        assert!(snap
+            .ended_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("corrupt transcript tail"));
         assert!(wakes.load(Ordering::SeqCst) >= 1);
     }
 

@@ -13,11 +13,11 @@ use crate::gpu::GpuContext;
 use crate::scene::{self, SceneLike};
 
 #[cfg(feature = "egui-ui")]
+use super::ui::{EguiUi, PANEL_VERBS};
+#[cfg(feature = "egui-ui")]
 use crate::relayout::RelayoutRequest;
 #[cfg(feature = "egui-ui")]
 use crate::scene::SceneKey;
-#[cfg(feature = "egui-ui")]
-use super::ui::{EguiUi, PANEL_VERBS};
 
 /// A `[ui]` colour setting (sRGB 0-255) as an egui colour.
 #[cfg(feature = "egui-ui")]
@@ -134,13 +134,22 @@ pub(super) fn cam_pose_arg(eye: [f32; 3], yaw: f32, pitch: f32) -> String {
 /// field-mode self-test, so the two read the same numbers.
 #[cfg(feature = "egui-ui")]
 fn hud_line(snap: &crate::glyph_scene::UiProbeState, fps: f32) -> String {
-    let mode = snap.field_mode.map(|m| m.to_string()).unwrap_or_else(|| "n/a".to_string());
-    let strategy = snap.strategy.map(|s| s.to_string()).unwrap_or_else(|| "n/a".to_string());
+    let mode = snap
+        .field_mode
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "n/a".to_string());
+    let strategy = snap
+        .strategy
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "n/a".to_string());
     let mut line = format!(
         "field {mode} | engine {strategy} | segments {} ({} hidden) | backdrops {} | cull {:.2} ms | fps {fps:.1}",
         snap.segments, snap.hidden_segments, snap.cull_backdrops, snap.cull_cpu_ms
     );
-    line += &format!(" | instances {} in {} draw ranges", snap.cull_instances, snap.cull_ranges);
+    line += &format!(
+        " | instances {} in {} draw ranges",
+        snap.cull_instances, snap.cull_ranges
+    );
     // What is selected and what the verbs address, in the field's own key.
     if let Some(sel) = &snap.selection {
         line += &format!(" | selection {sel}");
@@ -190,7 +199,11 @@ impl WindowState {
             return;
         }
         self.saw_device_delta = false;
-        if self.window.set_cursor_grab(CursorGrabMode::Confined).is_ok() {
+        if self
+            .window
+            .set_cursor_grab(CursorGrabMode::Confined)
+            .is_ok()
+        {
             self.window.set_cursor_visible(false);
             log::info!("mouse-look: pointer grabbed (confined)");
         } else if self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
@@ -241,7 +254,12 @@ impl WindowState {
     /// target is Rgba and skips this). Called after the final queue.submit
     /// and before present; the blocking wait stalls the loop for one frame,
     /// which is fine for an on-demand capture.
-    pub(super) fn capture_to_png(&self, ctx: &GpuContext, frame: &wgpu::SurfaceTexture, path: &std::path::Path) {
+    pub(super) fn capture_to_png(
+        &self,
+        ctx: &GpuContext,
+        frame: &wgpu::SurfaceTexture,
+        path: &std::path::Path,
+    ) {
         let (w, h) = (self.config.width, self.config.height);
         let unpadded_bpr = w * 4;
         let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -252,9 +270,11 @@ impl WindowState {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("windowed shot copy"), // Stage L (O2)
-        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("windowed shot copy"), // Stage L (O2)
+            });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &frame.texture,
@@ -270,18 +290,32 @@ impl WindowState {
                     rows_per_image: Some(h),
                 },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         ctx.queue.submit([encoder.finish()]);
 
         let slice = readback.slice(..);
-        glyph_field::map_read(&ctx.device, &slice, crate::config::settings().gpu.wait_limit(), "the windowed shot's readback");
+        glyph_field::map_read(
+            &ctx.device,
+            &slice,
+            crate::config::settings().gpu.wait_limit(),
+            "the windowed shot's readback",
+        );
 
-        let data = slice.get_mapped_range().expect("windowed-shot range not mapped");
+        let data = slice
+            .get_mapped_range()
+            .expect("windowed-shot range not mapped");
         let mut pixels = Vec::with_capacity((unpadded_bpr * h) as usize);
         for row in 0..h {
             let start = (row * padded_bpr) as usize;
-            for px in data[start..start + unpadded_bpr as usize].as_chunks::<4>().0 {
+            for px in data[start..start + unpadded_bpr as usize]
+                .as_chunks::<4>()
+                .0
+            {
                 // BGRA → RGBA swizzle.
                 pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
@@ -344,10 +378,14 @@ impl WindowState {
         #[cfg(feature = "egui-ui")]
         match self.zspace_selftest {
             1 if self.time() > 3.0 => {
-                let seed = self.ui_probe.as_ref().and_then(|p| p.borrow().z_wrap_spacing);
+                let seed = self
+                    .ui_probe
+                    .as_ref()
+                    .and_then(|p| p.borrow().z_wrap_spacing);
                 match seed {
                     Some(seed) => {
-                        let before_extent = self.ui_probe.as_ref().and_then(|p| p.borrow().z_extent);
+                        let before_extent =
+                            self.ui_probe.as_ref().and_then(|p| p.borrow().z_extent);
                         println!(
                             "ZSPACE-SELFTEST before: z_wrap_spacing={seed:.2} instances={} z_extent={before_extent:?}",
                             self.scene.instance_count()
@@ -438,18 +476,34 @@ impl WindowState {
         #[cfg(feature = "egui-ui")]
         if self.grab_selftest != 0 && self.time() > 3.0 && self.frames_total.is_multiple_of(4) {
             let step = self.grab_selftest;
-            let hud = |state: &Self| state.ui_probe.as_ref().map(|p| hud_line(&p.borrow(), state.ui_fps)).unwrap_or_default();
+            let hud = |state: &Self| {
+                state
+                    .ui_probe
+                    .as_ref()
+                    .map(|p| hud_line(&p.borrow(), state.ui_fps))
+                    .unwrap_or_default()
+            };
             let spec = std::env::var("GLYPH_GRAB_SELFTEST").unwrap_or_default();
             let mut parts = spec.split(':');
             let file = parts.next().filter(|f| *f != "1").unwrap_or("").to_string();
             let dx: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
             let dy: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(400.0);
-            let (cx, cy) = (self.config.width as f32 * 0.5, self.config.height as f32 * 0.5);
+            let (cx, cy) = (
+                self.config.width as f32 * 0.5,
+                self.config.height as f32 * 0.5,
+            );
             const DRAG_STEPS: u8 = 10;
             match step {
                 1 => {
-                    let cmd = crate::glyph_scene::PickCommand::RowCol { file, row: 0, col: 0 };
-                    let line = self.scene.apply_pick(&cmd).unwrap_or_else(|| "scene does not support picks".to_string());
+                    let cmd = crate::glyph_scene::PickCommand::RowCol {
+                        file,
+                        row: 0,
+                        col: 0,
+                    };
+                    let line = self
+                        .scene
+                        .apply_pick(&cmd)
+                        .unwrap_or_else(|| "scene does not support picks".to_string());
                     println!("GRAB-SELFTEST step 1 (pick {cmd:?}): {line}");
                     // Park the cursor before grabbing: a drag's delta is
                     // measured from wherever the cursor last was.
@@ -462,11 +516,17 @@ impl WindowState {
                 s if s < 3 + DRAG_STEPS => {
                     let k = f32::from(s - 2) / f32::from(DRAG_STEPS);
                     self.scene.on_cursor(cx + dx * k, cy + dy * k);
-                    println!("GRAB-SELFTEST step {s} (drag to {:+.0},{:+.0} px): hud {}", dx * k, dy * k, hud(self));
+                    println!(
+                        "GRAB-SELFTEST step {s} (drag to {:+.0},{:+.0} px): hud {}",
+                        dx * k,
+                        dy * k,
+                        hud(self)
+                    );
                 }
                 s if s == 3 + DRAG_STEPS => {
                     self.scene.on_key(SceneKey::G, true);
-                    let verb = crate::parse_verb("move-group 0 0 0").expect("selftest verb literal must parse like the CLI");
+                    let verb = crate::parse_verb("move-group 0 0 0")
+                        .expect("selftest verb literal must parse like the CLI");
                     let line = self.scene.apply_verb(&verb).unwrap_or_default();
                     println!("GRAB-SELFTEST step {s} (g, released): {line}");
                 }
@@ -504,9 +564,11 @@ impl WindowState {
         };
         let view = frame.texture.create_view(&Default::default());
 
-        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("windowed frame"), // Stage L (O2)
-        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("windowed frame"), // Stage L (O2)
+            });
         self.renderer.render(
             ctx,
             &mut encoder,
@@ -1476,7 +1538,11 @@ impl WindowState {
                     } else {
                         self.profile.summary()
                     },
-                    if cpu.is_empty() { "—".to_string() } else { cpu },
+                    if cpu.is_empty() {
+                        "—".to_string()
+                    } else {
+                        cpu
+                    },
                 )
             } else {
                 String::new()

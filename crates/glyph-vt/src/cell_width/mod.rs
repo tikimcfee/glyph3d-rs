@@ -456,7 +456,7 @@ mod tests {
         // are Cf, so they do not vanish from the screen.
         assert_eq!(char_width(0x0600), 1); // Arabic number sign
         assert_eq!(char_width(0x110BD), 1); // Kaithi number sign
-        // Emoji modifiers are Extend but paint as a colour patch alone.
+                                            // Emoji modifiers are Extend but paint as a colour patch alone.
         assert_eq!(char_width(0x1F3FB), 2);
     }
 
@@ -480,14 +480,17 @@ mod tests {
     fn break_combining_marks() {
         // GB9: e + combining acute is one cluster.
         assert!(joins('e' as u32, 0x0301));
-        assert_eq!(clusters(&['e' as u32, 0x0301]), vec![vec!['e' as u32, 0x0301]]);
+        assert_eq!(
+            clusters(&['e' as u32, 0x0301]),
+            vec![vec!['e' as u32, 0x0301]]
+        );
         // Several marks in a row keep extending it.
         let cps = ['e' as u32, 0x0301, 0x0308, 'x' as u32];
         assert_eq!(clusters(&cps).len(), 2);
         assert_eq!(cluster_widths(&cps), vec![1, 1]);
         // GB9a: a spacing mark attaches to the base.
         assert!(joins(0x0915, 0x093E)); // ka + vowel sign aa
-        // GB9b: a prepend attaches to what follows.
+                                        // GB9b: a prepend attaches to what follows.
         assert!(joins(0x0600, 0x0661)); // Arabic number sign + digit one
     }
 
@@ -510,7 +513,7 @@ mod tests {
         // But not the other way around.
         assert!(!joins(0x1161, 0x1100)); // V then L
         assert!(!joins(0x11A8, 0x1161)); // T then V
-        // A full syllable spelled in jamo is one cluster, one cell.
+                                         // A full syllable spelled in jamo is one cluster, one cell.
         let cps = [0x1100, 0x1161, 0x11A8];
         assert_eq!(clusters(&cps).len(), 1);
         assert_eq!(cluster_widths(&cps), vec![2]);
@@ -548,7 +551,10 @@ mod tests {
         assert_eq!(clusters(&[0x1F1E6, 0x1F1E7]).len(), 1);
         assert_eq!(clusters(&[0x1F1E6, 0x1F1E7, 0x1F1E8]).len(), 2);
         assert_eq!(clusters(&[0x1F1E6, 0x1F1E7, 0x1F1E8, 0x1F1E9]).len(), 2);
-        assert_eq!(clusters(&[0x1F1E6, 0x1F1E7, 0x1F1E8, 0x1F1E9, 0x1F1EA]).len(), 3);
+        assert_eq!(
+            clusters(&[0x1F1E6, 0x1F1E7, 0x1F1E8, 0x1F1E9, 0x1F1EA]).len(),
+            3
+        );
         // A flag is two cells wide; so is a lone half of one.
         assert_eq!(cluster_widths(&[0x1F1E6, 0x1F1E7, 0x1F1E8]), vec![2, 2]);
         // Text either side does not confuse the parity.
@@ -611,7 +617,11 @@ mod tests {
             );
         }
         // The trailing `_` breaks.
-        assert!(grapheme_break(cps[cps.len() - 2], cps[cps.len() - 1], &mut state));
+        assert!(grapheme_break(
+            cps[cps.len() - 2],
+            cps[cps.len() - 1],
+            &mut state
+        ));
 
         assert_eq!(clusters(&cps).len(), 2);
         assert_eq!(cluster_widths(&cps), vec![2, 1]);

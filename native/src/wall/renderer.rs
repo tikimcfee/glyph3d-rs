@@ -9,12 +9,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::wall::WorldRect;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
-use crate::wall::WorldRect;
 use glyph_font::FamilyId;
 use term_cells::{CursorShape, Screen};
 use wgpu::util::DeviceExt;
@@ -24,14 +24,14 @@ use crate::gpu::GpuContext;
 
 use super::camera::WallCamera;
 use super::cell::{
-    CellGpu, CellLinkHover, CellSelection, apply_hover_link_to_cell, apply_selection_to_cell,
-    dirty_row_ranges_with_overlays, pack_cell_resolved, snap_row_span_to_wide,
+    apply_hover_link_to_cell, apply_selection_to_cell, dirty_row_ranges_with_overlays,
+    pack_cell_resolved, snap_row_span_to_wide, CellGpu, CellLinkHover, CellSelection,
 };
 use super::glyphs::GlyphSource;
-use super::labels::{Label, LabelGlyphGpu, LabelHeight, pack_label_glyphs};
-use super::metrics::{CellMetrics, sanitize_scale};
-use super::paper::{PaperStyle, WallPaperUniform, build_paper_uniform};
-use super::shapes::{Shape, ShapeFrameUniform, ShapeGpu, expand_shape};
+use super::labels::{pack_label_glyphs, Label, LabelGlyphGpu, LabelHeight};
+use super::metrics::{sanitize_scale, CellMetrics};
+use super::paper::{build_paper_uniform, PaperStyle, WallPaperUniform};
+use super::shapes::{expand_shape, Shape, ShapeFrameUniform, ShapeGpu};
 
 /// Depth texture format expected by [`WallRenderer`] (reverse-Z, clear 0.0).
 pub const WALL_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -456,7 +456,11 @@ fn compact_shader_error(name: &str, full: &str) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("invalid WGSL");
-    let stripped = line.strip_prefix(name).and_then(|s| s.strip_prefix(':')).map(str::trim).unwrap_or(line);
+    let stripped = line
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix(':'))
+        .map(str::trim)
+        .unwrap_or(line);
     let mut out = format!("shader {name}: {stripped}");
     if out.len() > 140 {
         let mut end = 137;
@@ -1146,13 +1150,7 @@ impl WallRenderer {
             ],
         });
 
-        let shared_bg = make_shared_bg(
-            device,
-            &shared_bgl,
-            &frame_buf,
-            &glyphs,
-            &emoji_sampler,
-        );
+        let shared_bg = make_shared_bg(device, &shared_bgl, &frame_buf, &glyphs, &emoji_sampler);
 
         let term_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wall terminal bgl"),
@@ -1489,7 +1487,8 @@ impl WallRenderer {
 
     /// Measure the unclipped world width of `text` drawn at `height` under `zoom`.
     pub fn measure_label_width(&mut self, text: &str, height: LabelHeight, zoom: f32) -> f32 {
-        self.glyphs.measure_label_width(text, height.resolve_world(zoom))
+        self.glyphs
+            .measure_label_width(text, height.resolve_world(zoom))
     }
 
     pub fn style(&self) -> &WallStyle {
@@ -1522,11 +1521,7 @@ impl WallRenderer {
     ///
     /// Returns `(needs_redraw, next_poll_deadline)`. When `GLYPH_WALL_SHADER_DIR` is unset,
     /// returns `(false, None)` immediately without touching the filesystem or scheduling timers.
-    pub fn poll_shaders(
-        &mut self,
-        device: &wgpu::Device,
-        now: Instant,
-    ) -> (bool, Option<Instant>) {
+    pub fn poll_shaders(&mut self, device: &wgpu::Device, now: Instant) -> (bool, Option<Instant>) {
         let Some(watcher) = self.shader_watcher.as_mut() else {
             return (false, None);
         };
@@ -1818,10 +1813,13 @@ impl WallRenderer {
             cursor_color: screen.cursor_color,
             far_tint,
             square_top: u32::from(draw.square_top),
-            panel_size: draw.frame_size.map_or([0.0; 2], |s| [s.x.max(0.0), s.y.max(0.0)]),
+            panel_size: draw
+                .frame_size
+                .map_or([0.0; 2], |s| [s.x.max(0.0), s.y.max(0.0)]),
             _pad3: [0; 2],
         };
-        let uniform_bytes: [u8; std::mem::size_of::<TerminalUniform>()] = bytemuck::cast(term_uniform);
+        let uniform_bytes: [u8; std::mem::size_of::<TerminalUniform>()] =
+            bytemuck::cast(term_uniform);
         if gpu.last_uniform != Some(uniform_bytes) {
             queue.write_buffer(&gpu.uniform_buf, 0, &uniform_bytes);
             gpu.last_uniform = Some(uniform_bytes);
@@ -1939,7 +1937,8 @@ impl WallRenderer {
                     }
                     gpu.row_has_bg[r] = any_bg;
                 }
-                let byte_offset = (range.start * cols_usize * std::mem::size_of::<CellGpu>()) as u64;
+                let byte_offset =
+                    (range.start * cols_usize * std::mem::size_of::<CellGpu>()) as u64;
                 queue.write_buffer(
                     &gpu.cells_buf,
                     byte_offset,
@@ -2022,7 +2021,11 @@ impl WallRenderer {
                 let raw_idx = raw_shapes.len();
                 let z = gpu.z;
                 raw_shapes.push(gpu);
-                pending.push((z, if opaque { 0 } else { 2 }, Pending::Shape { opaque, raw_idx }));
+                pending.push((
+                    z,
+                    if opaque { 0 } else { 2 },
+                    Pending::Shape { opaque, raw_idx },
+                ));
             });
         }
         for (i, far_lod) in visible_terminals {
@@ -2030,12 +2033,19 @@ impl WallRenderer {
         }
         let label_family = self.glyphs.family();
         for label in frame.labels {
-            pack_label_glyphs(self.metrics, self.glyphs.atlas_mut(), label_family, label, camera.zoom, |gpu| {
-                let raw_idx = raw_labels.len();
-                let z = gpu.z;
-                raw_labels.push(gpu);
-                pending.push((z, 3, Pending::Label(raw_idx)));
-            });
+            pack_label_glyphs(
+                self.metrics,
+                self.glyphs.atlas_mut(),
+                label_family,
+                label,
+                camera.zoom,
+                |gpu| {
+                    let raw_idx = raw_labels.len();
+                    let z = gpu.z;
+                    raw_labels.push(gpu);
+                    pending.push((z, 3, Pending::Label(raw_idx)));
+                },
+            );
         }
         // Flush any newly encoded cell, label, or sparse emoji glyphs to the GPU textures and
         // rebuild the shared bind group if any backing texture grew.
@@ -2098,7 +2108,8 @@ impl WallRenderer {
                                 continue;
                             }
                         }
-                        self.draw_runs.push(DrawRun::ShapesOpaque(gpu_idx..gpu_idx + 1));
+                        self.draw_runs
+                            .push(DrawRun::ShapesOpaque(gpu_idx..gpu_idx + 1));
                     } else {
                         if let Some(DrawRun::ShapesBlend(r)) = self.draw_runs.last_mut() {
                             if r.end == gpu_idx {
@@ -2106,7 +2117,8 @@ impl WallRenderer {
                                 continue;
                             }
                         }
-                        self.draw_runs.push(DrawRun::ShapesBlend(gpu_idx..gpu_idx + 1));
+                        self.draw_runs
+                            .push(DrawRun::ShapesBlend(gpu_idx..gpu_idx + 1));
                     }
                 }
                 Pending::Terminal { idx, far_lod } => {
@@ -2130,14 +2142,18 @@ impl WallRenderer {
                             Vec2::new(screen_rect.min.x, screen_rect.max.y - size.y.max(0.0)),
                             Vec2::new(screen_rect.min.x + size.x.max(0.0), screen_rect.max.y),
                         );
-                        Some((screen_clip(camera, viewport, r), [viewport.0.max(1), viewport.1.max(1)]))
+                        Some((
+                            screen_clip(camera, viewport, r),
+                            [viewport.0.max(1), viewport.1.max(1)],
+                        ))
                     });
                     // Sub-terminal row culling against the visible world rect.
                     let rows = u32::from(draw.screen.rows);
                     let row_range = if far_lod || rows == 0 {
                         0..rows
                     } else {
-                        let cell_h = (self.metrics.cell_height * sanitize_scale(draw.scale)).max(1e-6);
+                        let cell_h =
+                            (self.metrics.cell_height * sanitize_scale(draw.scale)).max(1e-6);
                         let top_y = draw.position.y;
                         // Row r spans [top_y - (r+1)*cell_h, top_y - r*cell_h].
                         let r0 = ((top_y - visible_world.max.y) / cell_h).floor().max(0.0) as u32;
@@ -2146,7 +2162,12 @@ impl WallRenderer {
                         let r1 = r1.clamp(r0, rows);
                         r0..r1
                     };
-                    self.draw_runs.push(DrawRun::Terminal { idx, far_lod, row_range, clip });
+                    self.draw_runs.push(DrawRun::Terminal {
+                        idx,
+                        far_lod,
+                        row_range,
+                        clip,
+                    });
                 }
                 Pending::Label(raw_idx) => {
                     let gpu_idx = self.label_scratch.len() as u32;
@@ -2251,11 +2272,7 @@ impl WallRenderer {
     /// Record draw calls for the prepared `frame` into an existing render pass.
     /// The pass's colour attachment must match `color_format` and its depth
     /// attachment must be [`WALL_DEPTH_FORMAT`] (reverse-Z, cleared to 0.0).
-    pub fn record_into_pass<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        frame: &WallFrame<'_>,
-    ) {
+    pub fn record_into_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, frame: &WallFrame<'_>) {
         if self.draw_paper {
             pass.set_pipeline(&self.paper_pipeline);
             pass.set_bind_group(0, &self.paper_bg, &[]);
@@ -2290,7 +2307,12 @@ impl WallRenderer {
                     pass.draw_indexed(0..6, 0, range.clone());
                     shared_bound = false;
                 }
-                DrawRun::Terminal { idx, far_lod, row_range, clip } => {
+                DrawRun::Terminal {
+                    idx,
+                    far_lod,
+                    row_range,
+                    clip,
+                } => {
                     let Some(cp) = &self.cell_pipelines else {
                         continue;
                     };
@@ -2452,7 +2474,10 @@ impl WallRenderer {
         overlay(&mut pass);
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal pass helper shared by render and render_over")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper shared by render and render_over"
+    )]
     fn render_pass_impl(
         &mut self,
         device: &wgpu::Device,
@@ -2465,7 +2490,11 @@ impl WallRenderer {
     ) -> UploadStats {
         let stats = self.prepare(device, queue, (target.width, target.height), camera, frame);
         let (color_load, depth_load, depth_store) = match clear {
-            Some(c) => (wgpu::LoadOp::Clear(c), wgpu::LoadOp::Clear(0.0), wgpu::StoreOp::Discard),
+            Some(c) => (
+                wgpu::LoadOp::Clear(c),
+                wgpu::LoadOp::Clear(0.0),
+                wgpu::StoreOp::Discard,
+            ),
             None => (wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2555,12 +2584,24 @@ pub fn render_wall_to_png(
     frames: u32,
     path: &Path,
 ) {
-    render_wall_to_png_with_overlay(ctx, renderer, camera, frame, viewport, frames, path, |_, _| {});
+    render_wall_to_png_with_overlay(
+        ctx,
+        renderer,
+        camera,
+        frame,
+        viewport,
+        frames,
+        path,
+        |_, _| {},
+    );
 }
 
 /// Render a wall frame offscreen into a PNG at `path`, invoking `overlay` after
 /// the wall's render pass on the final frame (e.g. to paint `WallUi` over the scene).
-#[expect(clippy::too_many_arguments, reason = "offscreen capture helper extending render_wall_to_png with an overlay hook")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "offscreen capture helper extending render_wall_to_png with an overlay hook"
+)]
 pub fn render_wall_to_png_with_overlay(
     ctx: &GpuContext,
     renderer: &mut WallRenderer,
@@ -2997,8 +3038,15 @@ mod tests {
                 square_top: false,
                 frame_size: None,
             };
-            let list = if reverse_input { [near, far] } else { [far, near] };
-            let frame = WallFrame { terminals: &list, ..Default::default() };
+            let list = if reverse_input {
+                [near, far]
+            } else {
+                [far, near]
+            };
+            let frame = WallFrame {
+                terminals: &list,
+                ..Default::default()
+            };
             let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
             let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
             let got = [px[center_idx], px[center_idx + 1], px[center_idx + 2]];
@@ -3052,9 +3100,20 @@ mod tests {
             &ctx.queue,
             vp,
             &cam,
-            &WallFrame { terminals: &[make_draw(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&screen, true)],
+                ..Default::default()
+            },
         );
-        assert_eq!(s1, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 8, write_calls: 1 });
+        assert_eq!(
+            s1,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 8,
+                write_calls: 1
+            }
+        );
         assert_eq!(renderer.cached_terminal_count(), 1);
 
         // Frame 2: unchanged generation -> zero row uploads.
@@ -3063,9 +3122,20 @@ mod tests {
             &ctx.queue,
             vp,
             &cam,
-            &WallFrame { terminals: &[make_draw(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&screen, true)],
+                ..Default::default()
+            },
         );
-        assert_eq!(s2, UploadStats { terminals_drawn: 1, terminals_uploaded: 0, rows_uploaded: 0, write_calls: 0 });
+        assert_eq!(
+            s2,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 0,
+                rows_uploaded: 0,
+                write_calls: 0
+            }
+        );
 
         // Frame 3: edit rows 1, 2 (contiguous) and row 5 (disjoint) -> 3 rows, 2 writes.
         screen.row_mut(1)[0].bg = rgb(0x00, 0xd0, 0x40);
@@ -3079,9 +3149,20 @@ mod tests {
             &ctx.queue,
             vp,
             &cam,
-            &WallFrame { terminals: &[make_draw(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&screen, true)],
+                ..Default::default()
+            },
         );
-        assert_eq!(s3, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 3, write_calls: 2 });
+        assert_eq!(
+            s3,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 3,
+                write_calls: 2
+            }
+        );
 
         // Verify all 4 cursor states render into expected cell regions (Block, Bar, Underline, Hollow).
         let cell_w = renderer.metrics().cell_width;
@@ -3114,23 +3195,38 @@ mod tests {
             &ctx,
             &mut renderer,
             &cell_cam,
-            &WallFrame { terminals: &[make_draw(&cursor_screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&cursor_screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert!(sample_g(&px_block, center_px.x, center_px.y) > 80, "focused block interior should be lit");
+        assert!(
+            sample_g(&px_block, center_px.x, center_px.y) > 80,
+            "focused block interior should be lit"
+        );
 
         // 2. Unfocused Hollow: border is lit green, interior center stays dark.
         let px_hollow = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cell_cam,
-            &WallFrame { terminals: &[make_draw(&cursor_screen, false)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&cursor_screen, false)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert!(sample_g(&px_hollow, left_px.x, left_px.y) > 80, "hollow cursor edge should be lit");
-        assert!(sample_g(&px_hollow, center_px.x, center_px.y) < 10, "hollow cursor centre must stay dark");
+        assert!(
+            sample_g(&px_hollow, left_px.x, left_px.y) > 80,
+            "hollow cursor edge should be lit"
+        );
+        assert!(
+            sample_g(&px_hollow, center_px.x, center_px.y) < 10,
+            "hollow cursor centre must stay dark"
+        );
 
         // 3. Focused Bar: left edge lit, right side dark.
         cursor_screen.cursor.shape = CursorShape::Bar;
@@ -3138,12 +3234,21 @@ mod tests {
             &ctx,
             &mut renderer,
             &cell_cam,
-            &WallFrame { terminals: &[make_draw(&cursor_screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&cursor_screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert!(sample_g(&px_bar, left_px.x, left_px.y) > 100, "bar cursor left edge should be lit");
-        assert!(sample_g(&px_bar, right_px.x, right_px.y) < 10, "bar cursor right side must stay dark");
+        assert!(
+            sample_g(&px_bar, left_px.x, left_px.y) > 100,
+            "bar cursor left edge should be lit"
+        );
+        assert!(
+            sample_g(&px_bar, right_px.x, right_px.y) < 10,
+            "bar cursor right side must stay dark"
+        );
 
         // 4. Focused Underline: bottom edge lit, upper interior dark.
         cursor_screen.cursor.shape = CursorShape::Underline;
@@ -3151,12 +3256,21 @@ mod tests {
             &ctx,
             &mut renderer,
             &cell_cam,
-            &WallFrame { terminals: &[make_draw(&cursor_screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make_draw(&cursor_screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert!(sample_g(&px_ul, bottom_px.x, bottom_px.y) > 100, "underline cursor bottom should be lit");
-        assert!(sample_g(&px_ul, top_mid_px.x, top_mid_px.y) < 10, "underline cursor top must stay dark");
+        assert!(
+            sample_g(&px_ul, bottom_px.x, bottom_px.y) > 100,
+            "underline cursor bottom should be lit"
+        );
+        assert!(
+            sample_g(&px_ul, top_mid_px.x, top_mid_px.y) < 10,
+            "underline cursor top must stay dark"
+        );
 
         assert!(renderer.remove_terminal(42));
         assert_eq!(renderer.cached_terminal_count(), 0);
@@ -3201,7 +3315,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam_both,
-            &WallFrame { paper: Some(&paper), ..Default::default() },
+            &WallFrame {
+                paper: Some(&paper),
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -3209,15 +3326,21 @@ mod tests {
         let on_minor = sample(&px_both, &cam_both, Vec2::new(4.0, 2.0));
         let on_bg = sample(&px_both, &cam_both, Vec2::new(2.0, 2.0));
         assert!(
-            on_major[0].abs_diff(0x90) <= 1 && on_major[1].abs_diff(0xb0) <= 1 && on_major[2].abs_diff(0xd0) <= 1,
+            on_major[0].abs_diff(0x90) <= 1
+                && on_major[1].abs_diff(0xb0) <= 1
+                && on_major[2].abs_diff(0xd0) <= 1,
             "expected major line #90b0d0, got {on_major:?}"
         );
         assert!(
-            on_minor[0].abs_diff(0x20) <= 1 && on_minor[1].abs_diff(0x40) <= 1 && on_minor[2].abs_diff(0x80) <= 1,
+            on_minor[0].abs_diff(0x20) <= 1
+                && on_minor[1].abs_diff(0x40) <= 1
+                && on_minor[2].abs_diff(0x80) <= 1,
             "expected minor line #204080, got {on_minor:?}"
         );
         assert!(
-            on_bg[0].abs_diff(0x07) <= 1 && on_bg[1].abs_diff(0x08) <= 1 && on_bg[2].abs_diff(0x0b) <= 1,
+            on_bg[0].abs_diff(0x07) <= 1
+                && on_bg[1].abs_diff(0x08) <= 1
+                && on_bg[2].abs_diff(0x0b) <= 1,
             "expected paper background #07080b, got {on_bg:?}"
         );
 
@@ -3227,18 +3350,25 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam_major,
-            &WallFrame { paper: Some(&paper), ..Default::default() },
+            &WallFrame {
+                paper: Some(&paper),
+                ..Default::default()
+            },
             w,
             h,
         );
         let on_major2 = sample(&px_major, &cam_major, Vec2::new(0.0, 2.0));
         let on_hidden_minor = sample(&px_major, &cam_major, Vec2::new(4.0, 2.0));
         assert!(
-            on_major2[0].abs_diff(0x90) <= 1 && on_major2[1].abs_diff(0xb0) <= 1 && on_major2[2].abs_diff(0xd0) <= 1,
+            on_major2[0].abs_diff(0x90) <= 1
+                && on_major2[1].abs_diff(0xb0) <= 1
+                && on_major2[2].abs_diff(0xd0) <= 1,
             "expected major line still #90b0d0 at zoom 1.0, got {on_major2:?}"
         );
         assert!(
-            on_hidden_minor[0].abs_diff(0x07) <= 1 && on_hidden_minor[1].abs_diff(0x08) <= 1 && on_hidden_minor[2].abs_diff(0x0b) <= 1,
+            on_hidden_minor[0].abs_diff(0x07) <= 1
+                && on_hidden_minor[1].abs_diff(0x08) <= 1
+                && on_hidden_minor[2].abs_diff(0x0b) <= 1,
             "minor line must hard-switch off to #07080b (never fade), got {on_hidden_minor:?}"
         );
     }
@@ -3352,12 +3482,16 @@ mod tests {
 
         // Backdrop outside terminal is bright yellow.
         let outside_backdrop = sample(Vec2::new(4.0, 3.0));
-        assert!(outside_backdrop[0] > 200 && outside_backdrop[1] > 180 && outside_backdrop[2] < 50,
-            "backdrop outside terminal should be yellow, got {outside_backdrop:?}");
+        assert!(
+            outside_backdrop[0] > 200 && outside_backdrop[1] > 180 && outside_backdrop[2] < 50,
+            "backdrop outside terminal should be yellow, got {outside_backdrop:?}"
+        );
         // Inside terminal + translucent red overlay: blue terminal shows through (NOT yellow backdrop!).
         let inside_term = sample(Vec2::new(0.0, 0.0));
-        assert!(inside_term[2] > 90 && inside_term[0] > 60 && inside_term[1] < 60,
-            "translucent red tint should blend over blue terminal, got {inside_term:?}");
+        assert!(
+            inside_term[2] > 90 && inside_term[0] > 60 && inside_term[1] < 60,
+            "translucent red tint should blend over blue terminal, got {inside_term:?}"
+        );
 
         // Along the top border of the dashed red rect (y = 2.0, 1px inside), we must see BOTH
         // bright red dash pixels AND non-red gap pixels!
@@ -3373,17 +3507,29 @@ mod tests {
                 gaps += 1;
             }
         }
-        assert!(dashes > 10 && gaps > 10, "dashed border must show both dashes ({dashes}) and gaps ({gaps})");
+        assert!(
+            dashes > 10 && gaps > 10,
+            "dashed border must show both dashes ({dashes}) and gaps ({gaps})"
+        );
 
         // Leader midpoint and anchor dot are bright green.
         let leader_mid = sample(Vec2::new(7.5, 0.0));
         let leader_dot = sample(Vec2::new(9.0, 0.0));
-        assert!(leader_mid[1] > 200, "leader line should be green, got {leader_mid:?}");
-        assert!(leader_dot[1] > 200, "leader dot should be green, got {leader_dot:?}");
+        assert!(
+            leader_mid[1] > 200,
+            "leader line should be green, got {leader_mid:?}"
+        );
+        assert!(
+            leader_dot[1] > 200,
+            "leader dot should be green, got {leader_dot:?}"
+        );
 
         // Polygon interior is blue.
         let poly_mid = sample(Vec2::new(-7.5, 0.0));
-        assert!(poly_mid[2] > 180, "polygon fill should be blue, got {poly_mid:?}");
+        assert!(
+            poly_mid[2] > 180,
+            "polygon fill should be blue, got {poly_mid:?}"
+        );
     }
 
     /// Verifies non-terminal Slug labels render at world height, stay constant
@@ -3435,14 +3581,23 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { labels: &[clipped], ..Default::default() },
+            &WallFrame {
+                labels: &[clipped],
+                ..Default::default()
+            },
             w,
             h,
         );
         let left_lit = count_green_px(&px_clip, 0..clip_x_px);
         let right_lit = count_green_px(&px_clip, (clip_x_px + 1)..w);
-        assert!(left_lit > 100, "clipped label should draw inside clip rect ({left_lit} px)");
-        assert_eq!(right_lit, 0, "clipped label must draw zero pixels past clip.max.x");
+        assert!(
+            left_lit > 100,
+            "clipped label should draw inside clip rect ({left_lit} px)"
+        );
+        assert_eq!(
+            right_lit, 0,
+            "clipped label must draw zero pixels past clip.max.x"
+        );
 
         // 2. ScreenPx label: same pixel count at zoom 12.0 and zoom 48.0 (constant pixel size).
         let px_label = Label::new(
@@ -3456,7 +3611,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &WallCamera::new(Vec2::new(3.0, -1.0), 12.0),
-            &WallFrame { labels: std::slice::from_ref(&px_label), ..Default::default() },
+            &WallFrame {
+                labels: std::slice::from_ref(&px_label),
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -3464,13 +3622,19 @@ mod tests {
             &ctx,
             &mut renderer,
             &WallCamera::new(Vec2::new(0.75, -0.25), 48.0),
-            &WallFrame { labels: &[px_label], ..Default::default() },
+            &WallFrame {
+                labels: &[px_label],
+                ..Default::default()
+            },
             w,
             h,
         );
         let n12 = count_green_px(&px_z12, 0..w);
         let n48 = count_green_px(&px_z48, 0..w);
-        assert!(n12 > 100 && n48 > 100, "ScreenPx label should draw at both zooms ({n12}, {n48})");
+        assert!(
+            n12 > 100 && n48 > 100,
+            "ScreenPx label should draw at both zooms ({n12}, {n48})"
+        );
         let ratio = n12 as f32 / n48 as f32;
         assert!(
             (ratio - 1.0).abs() < 0.08,
@@ -3530,7 +3694,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[half], ..Default::default() },
+            &WallFrame {
+                terminals: &[half],
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -3547,13 +3714,23 @@ mod tests {
 
         // Red fill at scaled cell (4, 2) must be bright red; unscaled (8, 4) lies outside the 0.5x panel!
         let fill_half = sample(m_half.cell_rect(origin, 4, 2, 1).center());
-        assert!(fill_half[0] > 200 && fill_half[2] < 50, "0.5x fill should be red, got {fill_half:?}");
+        assert!(
+            fill_half[0] > 200 && fill_half[2] < 50,
+            "0.5x fill should be red, got {fill_half:?}"
+        );
         let outside_half = sample(m_full.cell_rect(origin, 8, 4, 1).center());
-        assert_eq!(outside_half, [0, 0, 0], "outside 0.5x panel must stay black, got {outside_half:?}");
+        assert_eq!(
+            outside_half,
+            [0, 0, 0],
+            "outside 0.5x panel must stay black, got {outside_half:?}"
+        );
 
         // Green focused block cursor sits at scaled cell (1, 1).
         let cursor_half = sample(m_half.cell_rect(origin, 1, 1, 1).center());
-        assert!(cursor_half[1] > 120, "0.5x focused block cursor should light green, got {cursor_half:?}");
+        assert!(
+            cursor_half[1] > 120,
+            "0.5x focused block cursor should light green, got {cursor_half:?}"
+        );
     }
 
     /// Verifies runtime font faces (regular/bold/italic/bold-italic draw distinct
@@ -3580,7 +3757,10 @@ mod tests {
         let neon_metrics = renderer.metrics();
         assert_eq!(
             renderer.font_family(),
-            renderer.glyphs().family_id(MONASPACE_NEON_FAMILY).expect("neon")
+            renderer
+                .glyphs()
+                .family_id(MONASPACE_NEON_FAMILY)
+                .expect("neon")
         );
 
         let render_char = |renderer: &mut WallRenderer, ch: char, cell_attrs: u16| -> Vec<u8> {
@@ -3616,7 +3796,10 @@ mod tests {
                 &ctx,
                 renderer,
                 &cam,
-                &WallFrame { terminals: &[draw], ..Default::default() },
+                &WallFrame {
+                    terminals: &[draw],
+                    ..Default::default()
+                },
                 64,
                 96,
             )
@@ -3628,7 +3811,10 @@ mod tests {
         let px_bi = render_char(&mut renderer, 'R', attrs::BOLD | attrs::ITALIC);
         let lit = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[0] > 80).count();
         assert!(lit(&px_reg) > 50, "regular glyph should draw");
-        assert!(lit(&px_bold) > lit(&px_reg), "bold should have more lit ink pixels than regular");
+        assert!(
+            lit(&px_bold) > lit(&px_reg),
+            "bold should have more lit ink pixels than regular"
+        );
         assert_ne!(px_reg, px_ital, "italic face must differ from regular");
         assert_ne!(px_bold, px_bi, "bold-italic face must differ from bold");
 
@@ -3663,7 +3849,10 @@ mod tests {
             &ctx.queue,
             (128, 128),
             &cam,
-            &WallFrame { terminals: &[draw_cached], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw_cached],
+                ..Default::default()
+            },
         );
         assert_eq!(s_before.rows_uploaded, 1);
 
@@ -3694,9 +3883,15 @@ mod tests {
             &ctx.queue,
             (128, 128),
             &cam,
-            &WallFrame { terminals: &[draw_cached2], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw_cached2],
+                ..Default::default()
+            },
         );
-        assert_eq!(s_after.rows_uploaded, 1, "family switch must repack cached terminals");
+        assert_eq!(
+            s_after.rows_uploaded, 1,
+            "family switch must repack cached terminals"
+        );
         assert!(renderer.set_font_family(MONASPACE_ARGON_FAMILY));
         assert!(!renderer.set_font_family("nonexistent-family"));
     }
@@ -3793,15 +3988,27 @@ mod tests {
         assert_eq!(d0, Some(t0 + Duration::from_millis(530)));
         assert!(blink.visible);
 
-        let d1 = blink.update(&[make(1, &screen, true)], 530, t0 + Duration::from_millis(529));
+        let d1 = blink.update(
+            &[make(1, &screen, true)],
+            530,
+            t0 + Duration::from_millis(529),
+        );
         assert_eq!(d1, Some(t0 + Duration::from_millis(530)));
         assert!(blink.visible);
 
-        let d2 = blink.update(&[make(1, &screen, true)], 530, t0 + Duration::from_millis(530));
+        let d2 = blink.update(
+            &[make(1, &screen, true)],
+            530,
+            t0 + Duration::from_millis(530),
+        );
         assert_eq!(d2, Some(t0 + Duration::from_millis(1060)));
         assert!(!blink.visible);
 
-        let d3 = blink.update(&[make(1, &screen, true)], 530, t0 + Duration::from_millis(1060));
+        let d3 = blink.update(
+            &[make(1, &screen, true)],
+            530,
+            t0 + Duration::from_millis(1060),
+        );
         assert_eq!(d3, Some(t0 + Duration::from_millis(1590)));
         assert!(blink.visible);
 
@@ -3905,7 +4112,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -3916,9 +4126,18 @@ mod tests {
             c[0].abs_diff(0x0d) <= 3 && c[1].abs_diff(0x10) <= 3 && c[2].abs_diff(0x17) <= 3
         });
         let magenta_ink = count_matching(&px_solid, |c| c[0] > 180 && c[2] > 180 && c[1] < 80);
-        assert!(solid_green > 500, "focused block cursor must fill solid #6ee7a0 ({solid_green} px)");
-        assert!(dark_ink > 100, "glyph over solid block cursor must draw in default_bg #0d1017 ({dark_ink} px)");
-        assert_eq!(magenta_ink, 0, "glyph over solid block cursor must not draw in cell fg");
+        assert!(
+            solid_green > 500,
+            "focused block cursor must fill solid #6ee7a0 ({solid_green} px)"
+        );
+        assert!(
+            dark_ink > 100,
+            "glyph over solid block cursor must draw in default_bg #0d1017 ({dark_ink} px)"
+        );
+        assert_eq!(
+            magenta_ink, 0,
+            "glyph over solid block cursor must not draw in cell fg"
+        );
 
         // 2. Explicit cell bg (#1830b0): glyph draws in cell's own bg over solid green cursor.
         screen.row_mut(0)[0].bg = rgb(0x18, 0x30, 0xb0);
@@ -3927,14 +4146,20 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
         let blue_ink = count_matching(&px_cell_bg, |c| {
             c[0].abs_diff(0x18) <= 3 && c[1].abs_diff(0x30) <= 3 && c[2].abs_diff(0xb0) <= 3
         });
-        assert!(blue_ink > 100, "glyph over solid block cursor must draw in explicit cell.bg ({blue_ink} px)");
+        assert!(
+            blue_ink > 100,
+            "glyph over solid block cursor must draw in explicit cell.bg ({blue_ink} px)"
+        );
         screen.row_mut(0)[0].bg = 0;
         screen.touch_row(0);
 
@@ -3944,14 +4169,20 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, true)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, true)],
+                ..Default::default()
+            },
             w,
             h,
         );
         let orange_cursor = count_matching(&px_orange, |c| {
             c[0].abs_diff(0xff) <= 3 && c[1].abs_diff(0x55) <= 3 && c[2] <= 3
         });
-        assert!(orange_cursor > 500, "Screen::cursor_color must override style cursor colour ({orange_cursor} px)");
+        assert!(
+            orange_cursor > 500,
+            "Screen::cursor_color must override style cursor colour ({orange_cursor} px)"
+        );
         screen.cursor_color = 0;
 
         // 4. Bar, Underline, and Unfocused Hollow leave glyph fg magenta untouched.
@@ -3965,7 +4196,10 @@ mod tests {
                 &ctx,
                 &mut renderer,
                 &cam,
-                &WallFrame { terminals: &[make(&screen, focused)], ..Default::default() },
+                &WallFrame {
+                    terminals: &[make(&screen, focused)],
+                    ..Default::default()
+                },
                 w,
                 h,
             );
@@ -3987,16 +4221,17 @@ mod tests {
         assert_eq!(deadline, Some(t0 + Duration::from_millis(500)));
         assert!(renderer.cursor_blink_visible());
 
-        let _ = renderer.next_cursor_blink(
-            std::slice::from_ref(&draw),
-            t0 + Duration::from_millis(500),
-        );
+        let _ = renderer
+            .next_cursor_blink(std::slice::from_ref(&draw), t0 + Duration::from_millis(500));
         assert!(!renderer.cursor_blink_visible());
         let px_off = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[draw], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw],
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -4007,7 +4242,10 @@ mod tests {
             c[0].abs_diff(0xe0) <= 3 && c[1].abs_diff(0x20) <= 3 && c[2].abs_diff(0xe0) <= 3
         });
         assert_eq!(green_when_off, 0, "blink-off must hide the block cursor");
-        assert!(magenta_when_off > 100, "blink-off must restore normal glyph fg ({magenta_when_off} px)");
+        assert!(
+            magenta_when_off > 100,
+            "blink-off must restore normal glyph fg ({magenta_when_off} px)"
+        );
     }
 
     /// Verifies text selection highlighting: linear and block cell ranges,
@@ -4062,10 +4300,7 @@ mod tests {
         let m = renderer.metrics();
         let w = 480u32;
         let h = 400u32;
-        let cam = WallCamera::new(
-            Vec2::new(5.0 * m.cell_width, -2.5 * m.cell_height),
-            64.0,
-        );
+        let cam = WallCamera::new(Vec2::new(5.0 * m.cell_width, -2.5 * m.cell_height), 64.0);
 
         let count_cell = |px: &[u8], col: u16, row: u16, pred: fn([u8; 3]) -> bool| -> usize {
             let rect = m.cell_rect(Vec2::ZERO, col, row, 1);
@@ -4093,7 +4328,10 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, None)],
+                ..Default::default()
+            },
         );
         assert_eq!(s0.rows_uploaded, 5);
         assert_eq!(s0.write_calls, 1);
@@ -4105,9 +4343,20 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(lin))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(lin))],
+                ..Default::default()
+            },
         );
-        assert_eq!(s1, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 3, write_calls: 1 });
+        assert_eq!(
+            s1,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 3,
+                write_calls: 1
+            }
+        );
 
         // Steady frame with identical selection uploads 0 rows.
         let s1_idle = renderer.prepare(
@@ -4115,7 +4364,10 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(lin))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(lin))],
+                ..Default::default()
+            },
         );
         assert_eq!(s1_idle.rows_uploaded, 0);
         assert_eq!(s1_idle.write_calls, 0);
@@ -4125,24 +4377,50 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(lin))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(lin))],
+                ..Default::default()
+            },
             w,
             h,
         );
-        let is_sel_bg = |c: [u8; 3]| c[0].abs_diff(0xcc) <= 3 && c[1].abs_diff(0xcc) <= 3 && c[2].abs_diff(0xcc) <= 3;
-        let is_sel_fg = |c: [u8; 3]| c[0].abs_diff(0x0a) <= 3 && c[1].abs_diff(0x0a) <= 3 && c[2].abs_diff(0x1e) <= 3;
-        let is_orig_fg = |c: [u8; 3]| c[0].abs_diff(0xe0) <= 3 && c[1].abs_diff(0x30) <= 3 && c[2].abs_diff(0xe0) <= 3;
+        let is_sel_bg = |c: [u8; 3]| {
+            c[0].abs_diff(0xcc) <= 3 && c[1].abs_diff(0xcc) <= 3 && c[2].abs_diff(0xcc) <= 3
+        };
+        let is_sel_fg = |c: [u8; 3]| {
+            c[0].abs_diff(0x0a) <= 3 && c[1].abs_diff(0x0a) <= 3 && c[2].abs_diff(0x1e) <= 3
+        };
+        let is_orig_fg = |c: [u8; 3]| {
+            c[0].abs_diff(0xe0) <= 3 && c[1].abs_diff(0x30) <= 3 && c[2].abs_diff(0xe0) <= 3
+        };
 
         // Selected cells: (1, 5), (2, 0) [interior full row], (3, 4).
         for (col, row) in [(5, 1), (0, 2), (4, 3)] {
-            assert!(count_cell(&px_lin, col, row, is_sel_bg) > 100, "cell ({col},{row}) should have #cccccc selection fill");
-            assert!(count_cell(&px_lin, col, row, is_sel_fg) > 40, "cell ({col},{row}) should have #0a0a1e selection fg");
-            assert_eq!(count_cell(&px_lin, col, row, is_orig_fg), 0, "cell ({col},{row}) should override orig fg");
+            assert!(
+                count_cell(&px_lin, col, row, is_sel_bg) > 100,
+                "cell ({col},{row}) should have #cccccc selection fill"
+            );
+            assert!(
+                count_cell(&px_lin, col, row, is_sel_fg) > 40,
+                "cell ({col},{row}) should have #0a0a1e selection fg"
+            );
+            assert_eq!(
+                count_cell(&px_lin, col, row, is_orig_fg),
+                0,
+                "cell ({col},{row}) should override orig fg"
+            );
         }
         // Unselected cells: (0, 0), (2, 1) [before start_col], (6, 3) [at end_col].
         for (col, row) in [(0, 0), (2, 1), (6, 3)] {
-            assert_eq!(count_cell(&px_lin, col, row, is_sel_bg), 0, "unselected cell ({col},{row}) must not have selection fill");
-            assert!(count_cell(&px_lin, col, row, is_orig_fg) > 40, "unselected cell ({col},{row}) must keep original fg");
+            assert_eq!(
+                count_cell(&px_lin, col, row, is_sel_bg),
+                0,
+                "unselected cell ({col},{row}) must not have selection fill"
+            );
+            assert!(
+                count_cell(&px_lin, col, row, is_orig_fg) > 40,
+                "unselected cell ({col},{row}) must keep original fg"
+            );
         }
 
         // 3. Extend drag right on row 3 -> ONLY 1 row (row 3) uploaded!
@@ -4152,9 +4430,20 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(lin_ext))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(lin_ext))],
+                ..Default::default()
+            },
         );
-        assert_eq!(s2, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 1, write_calls: 1 });
+        assert_eq!(
+            s2,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 1,
+                write_calls: 1
+            }
+        );
 
         // 4. "keep" foreground mode (`foreground: None`): custom blue fill + original magenta fg preserved!
         let keep_sel = lin_ext.with_colors(rgb(0x28, 0x48, 0xa8), None);
@@ -4163,20 +4452,34 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(keep_sel))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(keep_sel))],
+                ..Default::default()
+            },
         );
         assert_eq!(s3.rows_uploaded, 3);
         let px_keep = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(keep_sel))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(keep_sel))],
+                ..Default::default()
+            },
             w,
             h,
         );
-        let is_blue_bg = |c: [u8; 3]| c[0].abs_diff(0x28) <= 3 && c[1].abs_diff(0x48) <= 3 && c[2].abs_diff(0xa8) <= 3;
-        assert!(count_cell(&px_keep, 5, 2, is_blue_bg) > 100, "keep mode should paint selection background");
-        assert!(count_cell(&px_keep, 5, 2, is_orig_fg) > 40, "keep mode must preserve cell's original magenta fg");
+        let is_blue_bg = |c: [u8; 3]| {
+            c[0].abs_diff(0x28) <= 3 && c[1].abs_diff(0x48) <= 3 && c[2].abs_diff(0xa8) <= 3
+        };
+        assert!(
+            count_cell(&px_keep, 5, 2, is_blue_bg) > 100,
+            "keep mode should paint selection background"
+        );
+        assert!(
+            count_cell(&px_keep, 5, 2, is_orig_fg) > 40,
+            "keep mode must preserve cell's original magenta fg"
+        );
 
         // 5. Column-block selection: rows 0..=2, cols 2..5 only.
         let blk = CellSelection::block(0, 2, 2, 5);
@@ -4184,13 +4487,27 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, Some(blk))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, Some(blk))],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert!(count_cell(&px_blk, 3, 1, is_sel_bg) > 100, "inside block must be selected");
-        assert_eq!(count_cell(&px_blk, 1, 1, is_sel_bg), 0, "left of block must stay unselected");
-        assert_eq!(count_cell(&px_blk, 5, 1, is_sel_bg), 0, "right of block must stay unselected");
+        assert!(
+            count_cell(&px_blk, 3, 1, is_sel_bg) > 100,
+            "inside block must be selected"
+        );
+        assert_eq!(
+            count_cell(&px_blk, 1, 1, is_sel_bg),
+            0,
+            "left of block must stay unselected"
+        );
+        assert_eq!(
+            count_cell(&px_blk, 5, 1, is_sel_bg),
+            0,
+            "right of block must stay unselected"
+        );
 
         // 6. Clearing selection re-uploads ONLY rows 0..=2 (3 rows) and restores original pixels.
         let s_clear = renderer.prepare(
@@ -4198,19 +4515,40 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(&screen, None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, None)],
+                ..Default::default()
+            },
         );
-        assert_eq!(s_clear, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 3, write_calls: 1 });
+        assert_eq!(
+            s_clear,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 3,
+                write_calls: 1
+            }
+        );
         let px_clear = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(&screen, None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(&screen, None)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert_eq!(count_cell(&px_clear, 3, 1, is_sel_bg), 0, "cleared selection must restore original background");
-        assert!(count_cell(&px_clear, 3, 1, is_orig_fg) > 40, "cleared selection must restore original fg");
+        assert_eq!(
+            count_cell(&px_clear, 3, 1, is_sel_bg),
+            0,
+            "cleared selection must restore original background"
+        );
+        assert!(
+            count_cell(&px_clear, 3, 1, is_orig_fg) > 40,
+            "cleared selection must restore original fg"
+        );
     }
 
     #[test]
@@ -4225,19 +4563,28 @@ mod tests {
         );
         // With watcher disabled, poll_shaders is a zero-work no-op.
         renderer.set_shader_watch_dir(None);
-        assert_eq!(renderer.poll_shaders(&ctx.device, Instant::now()), (false, None));
+        assert_eq!(
+            renderer.poll_shaders(&ctx.device, Instant::now()),
+            (false, None)
+        );
         assert!(renderer.shader_error_notice().is_none());
 
         // Stage all three shaders in a temporary watch directory.
-        let tmp = std::env::temp_dir().join(format!(
-            "glyph3d-shader-reload-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("glyph3d-shader-reload-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create temp shader dir");
         let cells_src = include_str!("../shaders/wall_cells.wgsl");
-        std::fs::write(tmp.join("wall_paper.wgsl"), include_str!("../shaders/wall_paper.wgsl")).unwrap();
-        std::fs::write(tmp.join("wall_shapes.wgsl"), include_str!("../shaders/wall_shapes.wgsl")).unwrap();
+        std::fs::write(
+            tmp.join("wall_paper.wgsl"),
+            include_str!("../shaders/wall_paper.wgsl"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("wall_shapes.wgsl"),
+            include_str!("../shaders/wall_shapes.wgsl"),
+        )
+        .unwrap();
         std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
 
         renderer.set_shader_watch_dir(Some(tmp.clone()));
@@ -4270,7 +4617,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &draws, ..Default::default() },
+            &WallFrame {
+                terminals: &draws,
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -4283,9 +4633,13 @@ mod tests {
             "let final_rgb = mix(srgb_to_output(vec3<f32>(0.0, 0.8, 0.2)), in.border_color.rgb, rim);",
             1,
         );
-        assert_ne!(green_src, cells_src, "expected final_rgb line in wall_cells.wgsl");
+        assert_ne!(
+            green_src, cells_src,
+            "expected final_rgb line in wall_cells.wgsl"
+        );
         std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
-        let (dirty, next) = renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL);
+        let (dirty, next) =
+            renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL);
         assert!(dirty, "valid edit must trigger reload");
         assert!(next.is_some());
         assert!(renderer.shader_error_notice().is_none());
@@ -4294,58 +4648,78 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &draws, ..Default::default() },
+            &WallFrame {
+                terminals: &draws,
+                ..Default::default()
+            },
             w,
             h,
         );
         let c1 = center_rgb(&px1);
-        assert!(c1[1] > 180 && c1[0] < 30, "reloaded shader should draw green panel, got {c1:?}");
+        assert!(
+            c1[1] > 180 && c1[0] < 30,
+            "reloaded shader should draw green panel, got {c1:?}"
+        );
 
         // 2. Broken WGSL: keep green pipeline intact, expose error notice, and do not re-dirty on repeat poll.
         std::fs::write(tmp.join("wall_cells.wgsl"), "fn broken( { !!!").unwrap();
-        let (dirty_err, _) = renderer.poll_shaders(
-            &ctx.device,
-            Instant::now() + SHADER_POLL_INTERVAL * 3,
-        );
+        let (dirty_err, _) =
+            renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 3);
         assert!(dirty_err, "new shader error should dirty notice");
-        let notice = renderer.shader_error_notice().expect("error notice should be set");
-        assert!(notice.contains("wall_cells.wgsl"), "notice should name shader: {notice}");
-
-        let (dirty_repeat, _) = renderer.poll_shaders(
-            &ctx.device,
-            Instant::now() + SHADER_POLL_INTERVAL * 5,
+        let notice = renderer
+            .shader_error_notice()
+            .expect("error notice should be set");
+        assert!(
+            notice.contains("wall_cells.wgsl"),
+            "notice should name shader: {notice}"
         );
-        assert!(!dirty_repeat, "unchanged broken file must not spam redraws/errors");
+
+        let (dirty_repeat, _) =
+            renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 5);
+        assert!(
+            !dirty_repeat,
+            "unchanged broken file must not spam redraws/errors"
+        );
 
         let px2 = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &draws, ..Default::default() },
+            &WallFrame {
+                terminals: &draws,
+                ..Default::default()
+            },
             w,
             h,
         );
         let c2 = center_rgb(&px2);
-        assert!(c2[1] > 180 && c2[0] < 30, "old green pipeline must stay active on error, got {c2:?}");
+        assert!(
+            c2[1] > 180 && c2[0] < 30,
+            "old green pipeline must stay active on error, got {c2:?}"
+        );
 
         // 3. Fix back to original: clears notice and restores dark blue panel.
         std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
-        let (dirty_fix, _) = renderer.poll_shaders(
-            &ctx.device,
-            Instant::now() + SHADER_POLL_INTERVAL * 7,
-        );
+        let (dirty_fix, _) =
+            renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 7);
         assert!(dirty_fix, "fixed shader must reload and clear notice");
         assert!(renderer.shader_error_notice().is_none());
         let px3 = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &draws, ..Default::default() },
+            &WallFrame {
+                terminals: &draws,
+                ..Default::default()
+            },
             w,
             h,
         );
         let c3 = center_rgb(&px3);
-        assert!(c3[2] > c3[1] && c3[1] < 40, "restored shader should draw dark blue again, got {c3:?}");
+        assert!(
+            c3[2] > c3[1] && c3[1] < 40,
+            "restored shader should draw dark blue again, got {c3:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4382,7 +4756,12 @@ mod tests {
         let w = 640u32;
         let h = 160u32;
         let m = renderer.metrics();
-        let bounds = m.panel_rect(Vec2::ZERO, screen.cols, screen.rows, renderer.style().panel_padding);
+        let bounds = m.panel_rect(
+            Vec2::ZERO,
+            screen.cols,
+            screen.rows,
+            renderer.style().panel_padding,
+        );
         let cam = WallCamera::frame_rect(bounds, (w, h), 1.05);
         let draw = TerminalDraw {
             id: 1,
@@ -4402,7 +4781,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[draw], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw],
+                ..Default::default()
+            },
             w,
             h,
         );
@@ -4417,7 +4799,10 @@ mod tests {
         };
         let count_cell = |col: u16, pred: fn([u8; 3]) -> bool| -> usize {
             let p0 = cam.world_to_screen(Vec2::new(f32::from(col) * m.cell_width, 0.0), (w, h));
-            let p1 = cam.world_to_screen(Vec2::new(f32::from(col + 1) * m.cell_width, -m.cell_height), (w, h));
+            let p1 = cam.world_to_screen(
+                Vec2::new(f32::from(col + 1) * m.cell_width, -m.cell_height),
+                (w, h),
+            );
             let x0 = (p0.x.ceil() as u32).min(w);
             let x1 = (p1.x.floor() as u32).min(w);
             let y0 = (p0.y.ceil() as u32).min(h);
@@ -4446,17 +4831,26 @@ mod tests {
         let bold_red = cell_center_rgb(4);
         let panel = cell_center_rgb(5);
 
-        assert!(close(plain, [0xcc, 0xcc, 0xcc]), "default fg must be #cccccc, got {plain:?}");
+        assert!(
+            close(plain, [0xcc, 0xcc, 0xcc]),
+            "default fg must be #cccccc, got {plain:?}"
+        );
         assert!(
             close(dim, [0x6b, 0x6b, 0x75]),
             "sRGB 50% dim of #cccccc on #0a0a1e must be #6b6b75 (not linear #969697), got {dim:?}"
         );
-        assert!(close(blue, [0x1a, 0x1a, 0xe6]), "ANSI blue must be #1a1ae6, got {blue:?}");
+        assert!(
+            close(blue, [0x1a, 0x1a, 0xe6]),
+            "ANSI blue must be #1a1ae6, got {blue:?}"
+        );
         assert!(
             close(bold_red, [0xb3, 0x1a, 0x1a]),
             "bold ANSI red with bold_is_bright=false must stay #b31a1a, got {bold_red:?}"
         );
-        assert!(close(panel, [0x0a, 0x0a, 0x1e]), "panel bg must be #0a0a1e, got {panel:?}");
+        assert!(
+            close(panel, [0x0a, 0x0a, 0x1e]),
+            "panel bg must be #0a0a1e, got {panel:?}"
+        );
 
         // Col 2: dim inverse 'M' -> #cccccc fill + #6b6b75 ink (not washed-out linear #969697).
         let dim_inv_fill = count_cell(2, |c| {
@@ -4465,8 +4859,14 @@ mod tests {
         let dim_inv_ink = count_cell(2, |c| {
             c[0].abs_diff(0x6b) <= 3 && c[1].abs_diff(0x6b) <= 3 && c[2].abs_diff(0x75) <= 3
         });
-        assert!(dim_inv_fill > 200, "dim inverse fill must be #cccccc ({dim_inv_fill} px)");
-        assert!(dim_inv_ink > 80, "dim inverse ink must be #6b6b75 ({dim_inv_ink} px)");
+        assert!(
+            dim_inv_fill > 200,
+            "dim inverse fill must be #cccccc ({dim_inv_fill} px)"
+        );
+        assert!(
+            dim_inv_ink > 80,
+            "dim inverse ink must be #6b6b75 ({dim_inv_ink} px)"
+        );
 
         // Col 6: focused block cursor uses Theme::default().cursor (#6ee7a0) with #0a0a1e ink.
         let cursor_fill = count_cell(6, |c| {
@@ -4475,8 +4875,14 @@ mod tests {
         let cursor_ink = count_cell(6, |c| {
             c[0].abs_diff(0x0a) <= 3 && c[1].abs_diff(0x0a) <= 3 && c[2].abs_diff(0x1e) <= 3
         });
-        assert!(cursor_fill > 200, "focused block cursor must be #6ee7a0 ({cursor_fill} px)");
-        assert!(cursor_ink > 80, "glyph over focused cursor must be #0a0a1e ({cursor_ink} px)");
+        assert!(
+            cursor_fill > 200,
+            "focused block cursor must be #6ee7a0 ({cursor_fill} px)"
+        );
+        assert!(
+            cursor_ink > 80,
+            "glyph over focused cursor must be #0a0a1e ({cursor_ink} px)"
+        );
     }
 
     /// Wide & combining edge cases at the right margin and inside wide cells:
@@ -4512,31 +4918,103 @@ mod tests {
 
         // Row 0: normal wide outline 'W' (width=2, font-covered across both columns) at cols 1..3
         // and an orphan wide outline 'W' (width=2) in the last column (col 9).
-        screen.row_mut(0)[1] = term_cells::Cell { content: 'W' as u32, fg, bg: 0, ul: 0, attrs: 0, width: 2, _pad: 0 };
-        screen.row_mut(0)[2] = term_cells::Cell { content: 0, fg: 0, bg: 0, ul: 0, attrs: 0, width: 0, _pad: 0 };
-        screen.row_mut(0)[9] = term_cells::Cell { content: 'W' as u32, fg: cyan, bg: 0, ul: 0, attrs: 0, width: 2, _pad: 0 };
+        screen.row_mut(0)[1] = term_cells::Cell {
+            content: 'W' as u32,
+            fg,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 2,
+            _pad: 0,
+        };
+        screen.row_mut(0)[2] = term_cells::Cell {
+            content: 0,
+            fg: 0,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 0,
+            _pad: 0,
+        };
+        screen.row_mut(0)[9] = term_cells::Cell {
+            content: 'W' as u32,
+            fg: cyan,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 2,
+            _pad: 0,
+        };
         screen.touch_row(0);
 
         // Row 1: orphan wide colour emoji '🚀' (width=2) at last column (col 9).
-        screen.row_mut(1)[9] = term_cells::Cell { content: '🚀' as u32, fg, bg: 0, ul: 0, attrs: 0, width: 2, _pad: 0 };
+        screen.row_mut(1)[9] = term_cells::Cell {
+            content: '🚀' as u32,
+            fg,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 2,
+            _pad: 0,
+        };
         screen.touch_row(1);
 
         // Row 2: combining cluster 'e\u{0301}' (width=1) at last column (col 9).
         let cid = term_cells::CLUSTER_BASE + screen.clusters.len() as u32;
         screen.clusters.push("e\u{0301}".to_string());
-        screen.row_mut(2)[9] = term_cells::Cell { content: cid, fg: magenta, bg: 0, ul: 0, attrs: 0, width: 1, _pad: 0 };
+        screen.row_mut(2)[9] = term_cells::Cell {
+            content: cid,
+            fg: magenta,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 1,
+            _pad: 0,
+        };
         screen.touch_row(2);
 
         // Row 3: two wide outline 'W' cells (width=2) at cols 2..4 and 6..8 for split-selection checks.
         for head in [2usize, 6usize] {
-            screen.row_mut(3)[head] = term_cells::Cell { content: 'W' as u32, fg: cyan, bg: 0, ul: 0, attrs: 0, width: 2, _pad: 0 };
-            screen.row_mut(3)[head + 1] = term_cells::Cell { content: 0, fg: 0, bg: 0, ul: 0, attrs: 0, width: 0, _pad: 0 };
+            screen.row_mut(3)[head] = term_cells::Cell {
+                content: 'W' as u32,
+                fg: cyan,
+                bg: 0,
+                ul: 0,
+                attrs: 0,
+                width: 2,
+                _pad: 0,
+            };
+            screen.row_mut(3)[head + 1] = term_cells::Cell {
+                content: 0,
+                fg: 0,
+                bg: 0,
+                ul: 0,
+                attrs: 0,
+                width: 0,
+                _pad: 0,
+            };
         }
         screen.touch_row(3);
 
         // Row 4: wide outline 'W' (width=2) at cols 3..5 with focused block cursor landing on TRAILING half col 4!
-        screen.row_mut(4)[3] = term_cells::Cell { content: 'W' as u32, fg: cyan, bg: 0, ul: 0, attrs: 0, width: 2, _pad: 0 };
-        screen.row_mut(4)[4] = term_cells::Cell { content: 0, fg: 0, bg: 0, ul: 0, attrs: 0, width: 0, _pad: 0 };
+        screen.row_mut(4)[3] = term_cells::Cell {
+            content: 'W' as u32,
+            fg: cyan,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 2,
+            _pad: 0,
+        };
+        screen.row_mut(4)[4] = term_cells::Cell {
+            content: 0,
+            fg: 0,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+            width: 0,
+            _pad: 0,
+        };
         screen.touch_row(4);
         screen.cursor = term_cells::Cursor {
             col: 4,
@@ -4571,16 +5049,32 @@ mod tests {
             square_top: false,
             frame_size: None,
         };
-        let frame = WallFrame { terminals: &[draw], ..Default::default() };
+        let frame = WallFrame {
+            terminals: &[draw],
+            ..Default::default()
+        };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
 
         if let Ok(path) = std::env::var("GLYPH_WALL_EDGE_SHOT") {
             if !path.is_empty() {
-                render_wall_to_png(&ctx, &mut renderer, &cam, &frame, (w, h), 1, Path::new(&path));
+                render_wall_to_png(
+                    &ctx,
+                    &mut renderer,
+                    &cam,
+                    &frame,
+                    (w, h),
+                    1,
+                    Path::new(&path),
+                );
             }
         }
 
-        let count_rect = |x0_w: f32, x1_w: f32, y_top_w: f32, y_bot_w: f32, pred: fn([u8; 3]) -> bool| -> usize {
+        let count_rect = |x0_w: f32,
+                          x1_w: f32,
+                          y_top_w: f32,
+                          y_bot_w: f32,
+                          pred: fn([u8; 3]) -> bool|
+         -> usize {
             let p0 = cam.world_to_screen(Vec2::new(x0_w, y_top_w), (w, h));
             let p1 = cam.world_to_screen(Vec2::new(x1_w, y_bot_w), (w, h));
             let x0 = (p0.x.ceil() as u32).min(w);
@@ -4612,22 +5106,39 @@ mod tests {
         let is_magenta = |c: [u8; 3]| c[0] > 180 && c[2] > 180 && c[1] < 120;
         let is_non_bg_non_border = |c: [u8; 3]| {
             // Outside panel: clear colour (#0e1016) or dark navy panel (#0a0a1e).
-            let is_panel = c[0].abs_diff(0x0a) <= 4 && c[1].abs_diff(0x0a) <= 4 && c[2].abs_diff(0x1e) <= 4;
-            let is_clear = c[0].abs_diff(0x0e) <= 4 && c[1].abs_diff(0x10) <= 4 && c[2].abs_diff(0x16) <= 4;
+            let is_panel =
+                c[0].abs_diff(0x0a) <= 4 && c[1].abs_diff(0x0a) <= 4 && c[2].abs_diff(0x1e) <= 4;
+            let is_clear =
+                c[0].abs_diff(0x0e) <= 4 && c[1].abs_diff(0x10) <= 4 && c[2].abs_diff(0x16) <= 4;
             let is_green_border = c[1] > 150 && c[0] < 140 && c[2] > 100 && c[2] < 200;
             !is_panel && !is_clear && !is_green_border
         };
-        let is_sel_bg = |c: [u8; 3]| c[0].abs_diff(0xcc) <= 3 && c[1].abs_diff(0xcc) <= 3 && c[2].abs_diff(0xcc) <= 3;
-        let is_dark_ink = |c: [u8; 3]| c[0].abs_diff(0x0a) <= 4 && c[1].abs_diff(0x0a) <= 4 && c[2].abs_diff(0x1e) <= 4;
-        let is_cursor = |c: [u8; 3]| c[0].abs_diff(0x6e) <= 4 && c[1].abs_diff(0xe7) <= 4 && c[2].abs_diff(0xa0) <= 4;
+        let is_sel_bg = |c: [u8; 3]| {
+            c[0].abs_diff(0xcc) <= 3 && c[1].abs_diff(0xcc) <= 3 && c[2].abs_diff(0xcc) <= 3
+        };
+        let is_dark_ink = |c: [u8; 3]| {
+            c[0].abs_diff(0x0a) <= 4 && c[1].abs_diff(0x0a) <= 4 && c[2].abs_diff(0x1e) <= 4
+        };
+        let is_cursor = |c: [u8; 3]| {
+            c[0].abs_diff(0x6e) <= 4 && c[1].abs_diff(0xe7) <= 4 && c[2].abs_diff(0xa0) <= 4
+        };
 
         let grid_right = f32::from(cols) * m.cell_width;
         let outside_right = grid_right + pad + m.cell_width;
 
         // 1. Last-column wide '漢' (row 0, col 9): visible inside col 9, ZERO cyan bleed past grid_right.
-        assert!(count_cell(9, 0, is_cyan) > 80, "last-column wide '漢' should draw inside col 9");
+        assert!(
+            count_cell(9, 0, is_cyan) > 80,
+            "last-column wide '漢' should draw inside col 9"
+        );
         assert_eq!(
-            count_rect(grid_right + 0.02, outside_right, 0.0, -m.cell_height, is_cyan),
+            count_rect(
+                grid_right + 0.02,
+                outside_right,
+                0.0,
+                -m.cell_height,
+                is_cyan
+            ),
             0,
             "last-column wide '漢' must clip at grid_right and never bleed past the right margin"
         );
@@ -4638,7 +5149,13 @@ mod tests {
             "last-column emoji '🚀' should draw inside col 9"
         );
         assert_eq!(
-            count_rect(grid_right + 0.02, outside_right, -m.cell_height, -2.0 * m.cell_height, is_non_bg_non_border),
+            count_rect(
+                grid_right + 0.02,
+                outside_right,
+                -m.cell_height,
+                -2.0 * m.cell_height,
+                is_non_bg_non_border
+            ),
             0,
             "last-column emoji '🚀' must clip at grid_right and never bleed past the right margin"
         );
@@ -4649,7 +5166,13 @@ mod tests {
             "last-column combining cluster should draw visibly inside col 9"
         );
         assert_eq!(
-            count_rect(grid_right + 0.02, outside_right, -2.0 * m.cell_height, -3.0 * m.cell_height, is_magenta),
+            count_rect(
+                grid_right + 0.02,
+                outside_right,
+                -2.0 * m.cell_height,
+                -3.0 * m.cell_height,
+                is_magenta
+            ),
             0,
             "last-column combining cluster must not bleed past grid_right"
         );
@@ -4715,17 +5238,58 @@ mod tests {
         let green = rgb(0x6e, 0xe7, 0xa0);
         let fg = screen.default_fg;
 
-        super::super::test_pattern::write_run(&mut screen, 0, 1, "see ", super::super::test_pattern::RunStyle::fg(fg));
-        super::super::test_pattern::write_run(&mut screen, 0, 5, "https://glyph3d.dev/wall", super::super::test_pattern::RunStyle::fg(cyan));
-        super::super::test_pattern::write_run(&mut screen, 1, 1, "wrapped link: ", super::super::test_pattern::RunStyle::fg(fg));
-        super::super::test_pattern::write_run(&mut screen, 1, 15, "https://example.o", super::super::test_pattern::RunStyle::fg(green));
-        super::super::test_pattern::write_run(&mut screen, 2, 0, "rg/docs/rendering", super::super::test_pattern::RunStyle::fg(green));
-        super::super::test_pattern::write_run(&mut screen, 3, 1, "plain text row (no link)", super::super::test_pattern::RunStyle::fg(fg));
+        super::super::test_pattern::write_run(
+            &mut screen,
+            0,
+            1,
+            "see ",
+            super::super::test_pattern::RunStyle::fg(fg),
+        );
+        super::super::test_pattern::write_run(
+            &mut screen,
+            0,
+            5,
+            "https://glyph3d.dev/wall",
+            super::super::test_pattern::RunStyle::fg(cyan),
+        );
+        super::super::test_pattern::write_run(
+            &mut screen,
+            1,
+            1,
+            "wrapped link: ",
+            super::super::test_pattern::RunStyle::fg(fg),
+        );
+        super::super::test_pattern::write_run(
+            &mut screen,
+            1,
+            15,
+            "https://example.o",
+            super::super::test_pattern::RunStyle::fg(green),
+        );
+        super::super::test_pattern::write_run(
+            &mut screen,
+            2,
+            0,
+            "rg/docs/rendering",
+            super::super::test_pattern::RunStyle::fg(green),
+        );
+        super::super::test_pattern::write_run(
+            &mut screen,
+            3,
+            1,
+            "plain text row (no link)",
+            super::super::test_pattern::RunStyle::fg(fg),
+        );
 
         let m = renderer.metrics();
         let w = 960u32;
         let h = 240u32;
-        let bounds = m.panel_rect(Vec2::ZERO, screen.cols, screen.rows, renderer.style().panel_padding);
+        let bounds = m.panel_rect(
+            Vec2::ZERO,
+            screen.cols,
+            screen.rows,
+            renderer.style().panel_padding,
+        );
         let cam = WallCamera::frame_rect(bounds, (w, h), 1.08);
 
         let make = |hover_link: Option<CellLinkHover>| TerminalDraw {
@@ -4749,7 +5313,10 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(None)],
+                ..Default::default()
+            },
         );
         assert_eq!(s0.rows_uploaded, 4);
 
@@ -4760,9 +5327,20 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(Some(link0))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(Some(link0))],
+                ..Default::default()
+            },
         );
-        assert_eq!(s1, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 1, write_calls: 1 });
+        assert_eq!(
+            s1,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 1,
+                write_calls: 1
+            }
+        );
 
         // Steady frame with same hover_link uploads 0 rows.
         let s1_idle = renderer.prepare(
@@ -4770,14 +5348,29 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(Some(link0))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(Some(link0))],
+                ..Default::default()
+            },
         );
         assert_eq!(s1_idle.rows_uploaded, 0);
 
         // Count ink pixels in the underline band below the baseline (bottom 15% of cell height).
         let count_ul_band = |px: &[u8], col: u16, row: u16, pred: fn([u8; 3]) -> bool| -> usize {
-            let p0 = cam.world_to_screen(Vec2::new(f32::from(col) * m.cell_width, -(f32::from(row) + 0.85) * m.cell_height), (w, h));
-            let p1 = cam.world_to_screen(Vec2::new(f32::from(col + 1) * m.cell_width, -f32::from(row + 1) * m.cell_height), (w, h));
+            let p0 = cam.world_to_screen(
+                Vec2::new(
+                    f32::from(col) * m.cell_width,
+                    -(f32::from(row) + 0.85) * m.cell_height,
+                ),
+                (w, h),
+            );
+            let p1 = cam.world_to_screen(
+                Vec2::new(
+                    f32::from(col + 1) * m.cell_width,
+                    -f32::from(row + 1) * m.cell_height,
+                ),
+                (w, h),
+            );
             let x0 = (p0.x.ceil() as u32).min(w);
             let x1 = (p1.x.floor() as u32).min(w);
             let y0 = (p0.y.ceil() as u32).min(h);
@@ -4793,21 +5386,35 @@ mod tests {
             }
             n
         };
-        let is_cyan = |c: [u8; 3]| c[0].abs_diff(0x7d) <= 15 && c[1].abs_diff(0xcf) <= 15 && c[2] > 220;
+        let is_cyan =
+            |c: [u8; 3]| c[0].abs_diff(0x7d) <= 15 && c[1].abs_diff(0xcf) <= 15 && c[2] > 220;
         let is_amber = |c: [u8; 3]| c[0] > 210 && c[1] > 150 && c[2] < 130;
 
         let px_row0 = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(Some(link0))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(Some(link0))],
+                ..Default::default()
+            },
             w,
             h,
         );
         // Col 5 ('h') and col 13 ('l') have cyan hover underline; col 2 ('e' in "see") has none.
-        assert!(count_ul_band(&px_row0, 5, 0, is_cyan) > 12, "hovered URL start cell should draw cyan underline");
-        assert!(count_ul_band(&px_row0, 13, 0, is_cyan) > 12, "hovered URL interior cell should draw cyan underline");
-        assert_eq!(count_ul_band(&px_row0, 2, 0, is_cyan), 0, "unhovered cell before URL must have no cyan underline");
+        assert!(
+            count_ul_band(&px_row0, 5, 0, is_cyan) > 12,
+            "hovered URL start cell should draw cyan underline"
+        );
+        assert!(
+            count_ul_band(&px_row0, 13, 0, is_cyan) > 12,
+            "hovered URL interior cell should draw cyan underline"
+        );
+        assert_eq!(
+            count_ul_band(&px_row0, 2, 0, is_cyan),
+            0,
+            "unhovered cell before URL must have no cyan underline"
+        );
 
         // 3. Move hover to multi-row wrapped URL (1,15)..(2,17) with custom amber underline colour ->
         //    ONLY rows 0..3 (3 rows: old row 0 + new rows 1..=2) uploaded; row 3 untouched!
@@ -4817,22 +5424,58 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(Some(link_wrap))], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(Some(link_wrap))],
+                ..Default::default()
+            },
         );
-        assert_eq!(s2, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 3, write_calls: 1 });
+        assert_eq!(
+            s2,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 3,
+                write_calls: 1
+            }
+        );
 
-        let wrap_frame = WallFrame { terminals: &[make(Some(link_wrap))], ..Default::default() };
+        let wrap_frame = WallFrame {
+            terminals: &[make(Some(link_wrap))],
+            ..Default::default()
+        };
         let px_wrap = render_rgba_bytes(&ctx, &mut renderer, &cam, &wrap_frame, w, h);
         if let Ok(path) = std::env::var("GLYPH_WALL_LINK_SHOT") {
             if !path.is_empty() {
-                render_wall_to_png(&ctx, &mut renderer, &cam, &wrap_frame, (w, h), 1, Path::new(&path));
+                render_wall_to_png(
+                    &ctx,
+                    &mut renderer,
+                    &cam,
+                    &wrap_frame,
+                    (w, h),
+                    1,
+                    Path::new(&path),
+                );
             }
         }
         // Row 0 underline is gone; rows 1 (col 16) and 2 (col 4) show amber underline!
-        assert_eq!(count_ul_band(&px_wrap, 5, 0, is_cyan), 0, "clearing row 0 hover must remove its underline");
-        assert!(count_ul_band(&px_wrap, 16, 1, is_amber) > 12, "wrapped hover link row 1 must draw amber underline");
-        assert!(count_ul_band(&px_wrap, 4, 2, is_amber) > 12, "wrapped hover link row 2 must draw amber underline");
-        assert_eq!(count_ul_band(&px_wrap, 10, 1, is_amber), 0, "cells before wrapped link must not underline");
+        assert_eq!(
+            count_ul_band(&px_wrap, 5, 0, is_cyan),
+            0,
+            "clearing row 0 hover must remove its underline"
+        );
+        assert!(
+            count_ul_band(&px_wrap, 16, 1, is_amber) > 12,
+            "wrapped hover link row 1 must draw amber underline"
+        );
+        assert!(
+            count_ul_band(&px_wrap, 4, 2, is_amber) > 12,
+            "wrapped hover link row 2 must draw amber underline"
+        );
+        assert_eq!(
+            count_ul_band(&px_wrap, 10, 1, is_amber),
+            0,
+            "cells before wrapped link must not underline"
+        );
 
         // 4. Clearing hover link uploads ONLY rows 1..3 (2 rows) and removes underline cleanly.
         let s3 = renderer.prepare(
@@ -4840,19 +5483,41 @@ mod tests {
             &ctx.queue,
             (w, h),
             &cam,
-            &WallFrame { terminals: &[make(None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(None)],
+                ..Default::default()
+            },
         );
-        assert_eq!(s3, UploadStats { terminals_drawn: 1, terminals_uploaded: 1, rows_uploaded: 2, write_calls: 1 });
+        assert_eq!(
+            s3,
+            UploadStats {
+                terminals_drawn: 1,
+                terminals_uploaded: 1,
+                rows_uploaded: 2,
+                write_calls: 1
+            }
+        );
         let px_clear = render_rgba_bytes(
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { terminals: &[make(None)], ..Default::default() },
+            &WallFrame {
+                terminals: &[make(None)],
+                ..Default::default()
+            },
             w,
             h,
         );
-        assert_eq!(count_ul_band(&px_clear, 16, 1, is_amber), 0, "cleared hover link must leave zero underline");
-        assert_eq!(count_ul_band(&px_clear, 4, 2, is_amber), 0, "cleared hover link row 2 must leave zero underline");
+        assert_eq!(
+            count_ul_band(&px_clear, 16, 1, is_amber),
+            0,
+            "cleared hover link must leave zero underline"
+        );
+        assert_eq!(
+            count_ul_band(&px_clear, 4, 2, is_amber),
+            0,
+            "cleared hover link row 2 must leave zero underline"
+        );
     }
 
     /// Scrolled-back terminal state:
@@ -4875,14 +5540,19 @@ mod tests {
         // Simulate g3d-termd's `repaint::view` payload: historical lines + `\x1b[0m\x1b[?25l`.
         let mut vt_stream = String::from("\x1b[?1049l\x1b[!p\x1b[H\x1b[2J");
         for i in 1..=10 {
-            vt_stream.push_str(&format!("HISTLINE_{i:02}  scrolled history output from earlier build"));
+            vt_stream.push_str(&format!(
+                "HISTLINE_{i:02}  scrolled history output from earlier build"
+            ));
             if i < 10 {
                 vt_stream.push_str("\r\n");
             }
         }
         vt_stream.push_str("\x1b[5;12H\x1b[0m\x1b[?25l");
         let screen = super::super::replay::replay_screen(vt_stream.as_bytes(), 60, 10);
-        assert!(!screen.cursor.visible, "termd scrollback view must hide the cursor via DECTCEM");
+        assert!(
+            !screen.cursor.visible,
+            "termd scrollback view must hide the cursor via DECTCEM"
+        );
 
         let m = renderer.metrics();
         let pad = renderer.style().panel_padding;
@@ -4942,7 +5612,15 @@ mod tests {
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
         if let Ok(path) = std::env::var("GLYPH_WALL_SCROLL_SHOT") {
             if !path.is_empty() {
-                render_wall_to_png(&ctx, &mut renderer, &cam, &frame, (w, h), 1, Path::new(&path));
+                render_wall_to_png(
+                    &ctx,
+                    &mut renderer,
+                    &cam,
+                    &frame,
+                    (w, h),
+                    1,
+                    Path::new(&path),
+                );
             }
         }
 
@@ -4970,24 +5648,47 @@ mod tests {
             Vec2::new(11.0 * m.cell_width, -5.0 * m.cell_height),
             Vec2::new(12.0 * m.cell_width, -4.0 * m.cell_height),
         );
-        let is_cursor = |c: [u8; 3]| c[0].abs_diff(0x6e) <= 6 && c[1].abs_diff(0xe7) <= 6 && c[2].abs_diff(0xa0) <= 6;
-        assert_eq!(count_rect(cur_rect, is_cursor), 0, "hidden scrollback cursor must draw 0 cursor pixels");
+        let is_cursor = |c: [u8; 3]| {
+            c[0].abs_diff(0x6e) <= 6 && c[1].abs_diff(0xe7) <= 6 && c[2].abs_diff(0xa0) <= 6
+        };
+        assert_eq!(
+            count_rect(cur_rect, is_cursor),
+            0,
+            "hidden scrollback cursor must draw 0 cursor pixels"
+        );
 
         // 2. Top-right pill shows #1a3026 fill and #8ef0b8 text (strictly brighter than #356b4f border g=107).
-        let is_pill_bg = |c: [u8; 3]| c[0].abs_diff(0x1a) <= 4 && c[1].abs_diff(0x30) <= 4 && c[2].abs_diff(0x26) <= 4;
+        let is_pill_bg = |c: [u8; 3]| {
+            c[0].abs_diff(0x1a) <= 4 && c[1].abs_diff(0x30) <= 4 && c[2].abs_diff(0x26) <= 4
+        };
         let is_pill_fg = |c: [u8; 3]| c[1] >= 135 && c[2] >= 95 && c[1] > c[0] + 35;
         let bg_px = count_rect(pill_rect, is_pill_bg);
         let fg_px = count_rect(pill_rect, is_pill_fg);
-        assert!(bg_px > 100, "scrollback pill must draw #1a3026 fill (got {bg_px} px)");
-        assert!(fg_px >= 25, "scrollback pill must draw #8ef0b8 text (got {fg_px} px)");
+        assert!(
+            bg_px > 100,
+            "scrollback pill must draw #1a3026 fill (got {bg_px} px)"
+        );
+        assert!(
+            fg_px >= 25,
+            "scrollback pill must draw #8ef0b8 text (got {fg_px} px)"
+        );
 
         // 3. Right-edge thumb appears along the right inside edge of body_rect.
         let right_strip = WorldRect::new(
-            Vec2::new(body_rect.max.x - 8.0 / cam.zoom, body_rect.min.y + 4.0 / cam.zoom),
-            Vec2::new(body_rect.max.x - 2.0 / cam.zoom, body_rect.max.y - 4.0 / cam.zoom),
+            Vec2::new(
+                body_rect.max.x - 8.0 / cam.zoom,
+                body_rect.min.y + 4.0 / cam.zoom,
+            ),
+            Vec2::new(
+                body_rect.max.x - 2.0 / cam.zoom,
+                body_rect.max.y - 4.0 / cam.zoom,
+            ),
         );
         let is_thumb = |c: [u8; 3]| c[1] > 120 && c[1] > c[0] + 30;
-        assert!(count_rect(right_strip, is_thumb) > 30, "scrollback right-edge thumb must be visible");
+        assert!(
+            count_rect(right_strip, is_thumb) > 30,
+            "scrollback right-edge thumb must be visible"
+        );
     }
 
     /// Cell-renderer parity regressions:
@@ -5048,7 +5749,12 @@ mod tests {
         screen.touch_row(1);
 
         let m = renderer.metrics();
-        let bounds = m.panel_rect(Vec2::ZERO, screen.cols, screen.rows, renderer.style().panel_padding);
+        let bounds = m.panel_rect(
+            Vec2::ZERO,
+            screen.cols,
+            screen.rows,
+            renderer.style().panel_padding,
+        );
         let w = 640u32;
         let h = 280u32;
         let cam = WallCamera::frame_rect(bounds, (w, h), 1.15);
@@ -5066,11 +5772,15 @@ mod tests {
             square_top: false,
             frame_size: None,
         };
-        let frame = WallFrame { terminals: &[draw], ..Default::default() };
+        let frame = WallFrame {
+            terminals: &[draw],
+            ..Default::default()
+        };
         let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
 
         let sample = |col: f32, row: f32| -> [u8; 3] {
-            let p = cam.world_to_screen(Vec2::new(col * m.cell_width, -row * m.cell_height), (w, h));
+            let p =
+                cam.world_to_screen(Vec2::new(col * m.cell_width, -row * m.cell_height), (w, h));
             let x = (p.x.round() as u32).min(w - 1);
             let y = (p.y.round() as u32).min(h - 1);
             let i = ((y * w + x) * 4) as usize;
@@ -5115,7 +5825,10 @@ mod tests {
                 }
             }
         }
-        assert!(rocket_ink > 150, "rocket emoji must draw inside centred box (got {rocket_ink} px)");
+        assert!(
+            rocket_ink > 150,
+            "rocket emoji must draw inside centred box (got {rocket_ink} px)"
+        );
     }
 
     #[test]
@@ -5151,7 +5864,10 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { paper: Some(&paper), ..Default::default() },
+            &WallFrame {
+                paper: Some(&paper),
+                ..Default::default()
+            },
             128,
             128,
         );
@@ -5195,7 +5911,11 @@ mod tests {
             &ctx,
             &mut renderer,
             &cam,
-            &WallFrame { paper: Some(&paper), terminals: &draws, ..Default::default() },
+            &WallFrame {
+                paper: Some(&paper),
+                terminals: &draws,
+                ..Default::default()
+            },
             128,
             128,
         );
@@ -5253,7 +5973,10 @@ mod tests {
                 frame_size: None,
             },
         ];
-        let frame = WallFrame { terminals: &draws, ..Default::default() };
+        let frame = WallFrame {
+            terminals: &draws,
+            ..Default::default()
+        };
 
         // Camera centered on terminal 1: terminal 2 at x=500 is off-screen and culled.
         let cam1 = WallCamera::new(Vec2::ZERO, 16.0);
@@ -5269,7 +5992,11 @@ mod tests {
         assert_eq!(st2.terminals_drawn, 1);
         assert_eq!(renderer.last_culled_terminals(), 1);
         assert_eq!(st2.terminals_uploaded, 1);
-        assert_eq!(renderer.cached_terminal_count(), 2, "culled terminal 1 GPU buffer must remain cached");
+        assert_eq!(
+            renderer.cached_terminal_count(),
+            2,
+            "culled terminal 1 GPU buffer must remain cached"
+        );
 
         // Pan back to terminal 1: already cached, so zero cell rows re-upload!
         let st3 = renderer.prepare(&ctx.device, &ctx.queue, (256, 256), &cam1, &frame);
@@ -5339,12 +6066,18 @@ mod tests {
                 frame_size: None,
             },
         ];
-        let frame = WallFrame { terminals: &draws, ..Default::default() };
+        let frame = WallFrame {
+            terminals: &draws,
+            ..Default::default()
+        };
         let far_cam = WallCamera::new(Vec2::ZERO, 0.5);
         let st_far = renderer.prepare(&ctx.device, &ctx.queue, (256, 256), &far_cam, &frame);
         assert_eq!(st_far.terminals_drawn, 2);
         assert_eq!(renderer.last_far_lod_terminals(), 2);
-        assert_eq!(st_far.terminals_uploaded, 0, "far-LOD must not pack/upload cell rows");
+        assert_eq!(
+            st_far.terminals_uploaded, 0,
+            "far-LOD must not pack/upload cell rows"
+        );
         assert_eq!(st_far.rows_uploaded, 0);
 
         let px = render_rgba_bytes(&ctx, &mut renderer, &far_cam, &frame, 256, 256);

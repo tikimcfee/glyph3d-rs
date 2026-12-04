@@ -70,11 +70,23 @@ fn map_box(s: &Similarity, b: &Aabb) -> Aabb {
     if s.rotation == [0.0, 0.0, 0.0, 1.0] {
         // No rotation (every library node): scale about the origin, then
         // translate. Prefilter boxes only, padded where they are tested.
-        let (lo, hi) = if s.scale >= 0.0 { (b[0], b[1]) } else { (b[1], b[0]) };
+        let (lo, hi) = if s.scale >= 0.0 {
+            (b[0], b[1])
+        } else {
+            (b[1], b[0])
+        };
         let t = s.translation;
         return [
-            [lo[0] * s.scale + t[0], lo[1] * s.scale + t[1], lo[2] * s.scale + t[2]],
-            [hi[0] * s.scale + t[0], hi[1] * s.scale + t[1], hi[2] * s.scale + t[2]],
+            [
+                lo[0] * s.scale + t[0],
+                lo[1] * s.scale + t[1],
+                lo[2] * s.scale + t[2],
+            ],
+            [
+                hi[0] * s.scale + t[0],
+                hi[1] * s.scale + t[1],
+                hi[2] * s.scale + t[2],
+            ],
         ];
     }
     let c = [0, 1, 2].map(|k| (b[0][k] + b[1][k]) * 0.5 * s.scale);
@@ -82,7 +94,10 @@ fn map_box(s: &Similarity, b: &Aabb) -> Aabb {
     let rc = glyph_scene_graph::transform::rotate(s.rotation, c);
     let re = rotated_extent(s.rotation, e);
     let wc = [0, 1, 2].map(|k| s.translation[k] + rc[k]);
-    [[wc[0] - re[0], wc[1] - re[1], wc[2] - re[2]], [wc[0] + re[0], wc[1] + re[1], wc[2] + re[2]]]
+    [
+        [wc[0] - re[0], wc[1] - re[1], wc[2] - re[2]],
+        [wc[0] + re[0], wc[1] + re[1], wc[2] + re[2]],
+    ]
 }
 
 /// Grow a box by a margin that dwarfs every rounding a subtree box and a
@@ -90,7 +105,10 @@ fn map_box(s: &Similarity, b: &Aabb) -> Aabb {
 fn padded(b: &Aabb) -> Aabb {
     let mag = (0..3).fold(0.0f32, |m, k| m.max(b[0][k].abs()).max(b[1][k].abs()));
     let pad = mag * 1e-4 + 1e-3;
-    [[b[0][0] - pad, b[0][1] - pad, b[0][2] - pad], [b[1][0] + pad, b[1][1] + pad, b[1][2] + pad]]
+    [
+        [b[0][0] - pad, b[0][1] - pad, b[0][2] - pad],
+        [b[1][0] + pad, b[1][1] + pad, b[1][2] + pad],
+    ]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,7 +242,13 @@ impl TreeCull {
     /// The tree cull for the library rooted at `root`, segment i being
     /// `seg_nodes[i]`'s — the node of the group row its view draws with, as
     /// the scene asks the view registry (`crate::views`).
-    pub(super) fn new(t: &mut NodeTables, root: NodeHandle, seg_nodes: &[NodeHandle], cull: &CullState, group_rgb: &[[f32; 4]]) -> Self {
+    pub(super) fn new(
+        t: &mut NodeTables,
+        root: NodeHandle,
+        seg_nodes: &[NodeHandle],
+        cull: &CullState,
+        group_rgb: &[[f32; 4]],
+    ) -> Self {
         t.ensure_order();
         let n_seg = cull.segments.len();
         let (r0, rn) = t.subtree_range(root).expect("the library root is live");
@@ -258,7 +282,11 @@ impl TreeCull {
         let mut q_of_seg = vec![NONE; n_seg];
         let mut loose = Vec::new();
         for (i, qs) in q_of_seg.iter_mut().enumerate() {
-            match seg_nodes.get(i).filter(|h| t.is_live(**h)).map(|h| q_of_slot[h.index() as usize]) {
+            match seg_nodes
+                .get(i)
+                .filter(|h| t.is_live(**h))
+                .map(|h| q_of_slot[h.index() as usize])
+            {
                 Some(q) if q != NONE => {
                     *qs = q;
                     nodes[q as usize].seg = i as u32;
@@ -291,9 +319,18 @@ impl TreeCull {
                 nodes[q].seg == NONE && nodes[q + 1].size as usize == size - 1 && nodes[q + 1].path
             };
         }
-        debug_assert!(nodes.iter().enumerate().all(|(q, n)| pos[n.slot as usize] == r0 + q as u32));
+        debug_assert!(nodes
+            .iter()
+            .enumerate()
+            .all(|(q, n)| pos[n.slot as usize] == r0 + q as u32));
         let moved_tint = (0..n_seg)
-            .map(|i| backdrop_tint(cull.base_tint[i], cull.orig_group_rgb[i], group_rgb.get(i).copied().unwrap_or([1.0; 4])))
+            .map(|i| {
+                backdrop_tint(
+                    cull.base_tint[i],
+                    cull.orig_group_rgb[i],
+                    group_rgb.get(i).copied().unwrap_or([1.0; 4]),
+                )
+            })
             .collect();
         let mut this = Self {
             root,
@@ -329,7 +366,13 @@ impl TreeCull {
     /// on them. The cull is unchanged by it: a box is only the walk's
     /// prefilter, and a larger one hands the exact test more candidates
     /// (`tests::the_tree_cull_draws_what_the_flat_cull_draws_over_synced_boxes`).
-    pub(super) fn with_own_box(mut self, t: &NodeTables, nodes: &[NodeHandle], b: Aabb, cull: &CullState) -> Self {
+    pub(super) fn with_own_box(
+        mut self,
+        t: &NodeTables,
+        nodes: &[NodeHandle],
+        b: Aabb,
+        cull: &CullState,
+    ) -> Self {
         self.own_box = b;
         for h in nodes {
             if let Some(&q) = self.q_of_slot.get(h.index() as usize) {
@@ -374,7 +417,13 @@ impl TreeCull {
             let (lo, hi) = (cull.local_min[i], cull.local_max[i]);
             let a = [0, 1, 2].map(|k| lo[k] * post[k]);
             let z = [0, 1, 2].map(|k| hi[k] * post[k]);
-            union(&mut b, &[[a[0].min(z[0]), a[1].min(z[1]), a[2].min(z[2])], [a[0].max(z[0]), a[1].max(z[1]), a[2].max(z[2])]]);
+            union(
+                &mut b,
+                &[
+                    [a[0].min(z[0]), a[1].min(z[1]), a[2].min(z[2])],
+                    [a[0].max(z[0]), a[1].max(z[1]), a[2].max(z[2])],
+                ],
+            );
         }
         let local = t.local_rows();
         for c in t.child_slots(node.slot) {
@@ -451,7 +500,11 @@ impl TreeCull {
                 n.subtree_moved = true;
                 dirty.push(q);
                 let p = t.parent_slot(n.slot);
-                q = if p == NONE { NONE } else { self.q_of_slot.get(p as usize).copied().unwrap_or(NONE) };
+                q = if p == NONE {
+                    NONE
+                } else {
+                    self.q_of_slot.get(p as usize).copied().unwrap_or(NONE)
+                };
             }
         }
         self.pending.clear();
@@ -472,7 +525,14 @@ impl TreeCull {
 
     /// This frame's cull: the flat cull's draws, from a walk that visits
     /// only the subtrees the frustum reaches.
-    pub(super) fn cull(&mut self, t: &NodeTables, cull: &CullState, view: &CullView, chunk_cap: u32, chunk_count: u32) -> PhaseDraws {
+    pub(super) fn cull(
+        &mut self,
+        t: &NodeTables,
+        cull: &CullState,
+        view: &CullView,
+        chunk_cap: u32,
+        chunk_count: u32,
+    ) -> PhaseDraws {
         let t0 = std::time::Instant::now();
         self.refit(t, cull);
         self.cands.clear();
@@ -494,7 +554,10 @@ impl TreeCull {
             while self.stack.last().is_some_and(|s| s.0 <= q) {
                 self.stack.pop();
             }
-            let (pw, pm, pin, pe) = self.stack.last().map_or((base, false, false, 0), |s| (s.1, s.2, s.3, s.4));
+            let (pw, pm, pin, pe) = self
+                .stack
+                .last()
+                .map_or((base, false, false, 0), |s| (s.1, s.2, s.3, s.4));
             let node = &mut self.nodes[q as usize];
             if is_empty(&node.bounds) {
                 q += node.size;
@@ -515,8 +578,20 @@ impl TreeCull {
                 (w, wb)
             };
             let m = pm || node.moved;
-            let side = if pin { Side::Inside } else { classify(&wb, &view.planes) };
-            let (size, seg, slot, subtree_moved, lo, hi, path) = (node.size, node.seg, node.slot, node.subtree_moved, node.seg_lo, node.seg_hi, node.path);
+            let side = if pin {
+                Side::Inside
+            } else {
+                classify(&wb, &view.planes)
+            };
+            let (size, seg, slot, subtree_moved, lo, hi, path) = (
+                node.size,
+                node.seg,
+                node.slot,
+                node.subtree_moved,
+                node.seg_lo,
+                node.seg_hi,
+                node.path,
+            );
             if side == Side::Outside {
                 q += size;
                 continue;
@@ -528,7 +603,8 @@ impl TreeCull {
                     self.stamp[si as usize] = frame;
                     self.geom[si as usize] = None;
                 }
-                self.cands.extend_from_slice(&self.dfs_segs[lo as usize..hi as usize]);
+                self.cands
+                    .extend_from_slice(&self.dfs_segs[lo as usize..hi as usize]);
                 q += size;
                 continue;
             }
@@ -568,7 +644,8 @@ impl TreeCull {
                 self.geom[seg as usize] = geom;
                 self.cands.push(seg);
             }
-            self.stack.push((q + size, w, m, side == Side::Inside, chain));
+            self.stack
+                .push((q + size, w, m, side == Side::Inside, chain));
             q += 1;
         }
         // Segment order (the blend order): a sort when few, a scan of the
@@ -576,7 +653,8 @@ impl TreeCull {
         let n_seg = self.stamp.len();
         if self.cands.len() * 8 > n_seg {
             self.cands.clear();
-            self.cands.extend((0..n_seg as u32).filter(|&i| self.stamp[i as usize] == frame));
+            self.cands
+                .extend((0..n_seg as u32).filter(|&i| self.stamp[i as usize] == frame));
         } else {
             self.cands.sort_unstable();
         }
@@ -590,14 +668,49 @@ impl TreeCull {
             }
             let seg = &cull.segments[i];
             match geom {
-                None => acc.segment(view, seg.min, seg.max, seg.tint, seg.slot_base, seg.slot_count, Blocks::World(&seg.blocks), cull.em_scale.get(i).copied().unwrap_or(1.0)),
+                None => acc.segment(
+                    view,
+                    seg.min,
+                    seg.max,
+                    seg.tint,
+                    seg.slot_base,
+                    seg.slot_count,
+                    Blocks::World(&seg.blocks),
+                    cull.em_scale.get(i).copied().unwrap_or(1.0),
+                ),
                 Some((o, s)) => {
                     let (lo, hi) = (cull.local_min[i], cull.local_max[i]);
-                    let min = [lo[0] * s[0] + o[0], lo[1] * s[1] + o[1], lo[2] * s[2] + o[2]];
-                    let max = [hi[0] * s[0] + o[0], hi[1] * s[1] + o[1], hi[2] * s[2] + o[2]];
-                    let tint = if self.synced[i] { seg.tint } else { self.moved_tint[i] };
-                    let blocks: &[BlockCull] = cull.local_blocks.get(i).map_or(&[], |b| b.as_slice());
-                    acc.segment(view, min, max, tint, seg.slot_base, seg.slot_count, Blocks::Local { blocks, offset: o, scale: s }, s[1]);
+                    let min = [
+                        lo[0] * s[0] + o[0],
+                        lo[1] * s[1] + o[1],
+                        lo[2] * s[2] + o[2],
+                    ];
+                    let max = [
+                        hi[0] * s[0] + o[0],
+                        hi[1] * s[1] + o[1],
+                        hi[2] * s[2] + o[2],
+                    ];
+                    let tint = if self.synced[i] {
+                        seg.tint
+                    } else {
+                        self.moved_tint[i]
+                    };
+                    let blocks: &[BlockCull] =
+                        cull.local_blocks.get(i).map_or(&[], |b| b.as_slice());
+                    acc.segment(
+                        view,
+                        min,
+                        max,
+                        tint,
+                        seg.slot_base,
+                        seg.slot_count,
+                        Blocks::Local {
+                            blocks,
+                            offset: o,
+                            scale: s,
+                        },
+                        s[1],
+                    );
                 }
             }
         }
@@ -613,7 +726,9 @@ mod tests {
     use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
     use super::{backdrop_tint, TreeCull};
-    use crate::glyph_scene::cull::{cull_segments, frustum_planes, BlockCull, CullState, CullView, PhaseDraws, SegCull};
+    use crate::glyph_scene::cull::{
+        cull_segments, frustum_planes, BlockCull, CullState, CullView, PhaseDraws, SegCull,
+    };
     use crate::library::plan::LibFile;
     use crate::library::{Form, FormCmd, Library, Page};
 
@@ -621,7 +736,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn unit(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32
         }
         fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -630,7 +748,9 @@ mod tests {
     }
 
     fn same(a: &PhaseDraws, b: &PhaseDraws) -> bool {
-        a.glyph_ranges == b.glyph_ranges && bytemuck::cast_slice::<_, u8>(&a.backdrops) == bytemuck::cast_slice::<_, u8>(&b.backdrops)
+        a.glyph_ranges == b.glyph_ranges
+            && bytemuck::cast_slice::<_, u8>(&a.backdrops)
+                == bytemuck::cast_slice::<_, u8>(&b.backdrops)
     }
 
     /// The library's tree cull against the flat cull it replaces (2026-10-10):
@@ -647,24 +767,43 @@ mod tests {
     fn the_tree_cull_draws_what_the_flat_cull_draws_over_synced_boxes() {
         let s = &crate::config::settings().library;
         let mut r = Lcg(0x7EE_C011);
-        let dirs = ["", "src/", "src/core/", "src/core/deep/", "docs/", "tools/gen/", "tools/", "a/b/c/"];
+        let dirs = [
+            "",
+            "src/",
+            "src/core/",
+            "src/core/deep/",
+            "docs/",
+            "tools/gen/",
+            "tools/",
+            "a/b/c/",
+        ];
         let files: Vec<LibFile> = (0..120)
             .map(|i| {
                 let (w, h, d) = (r.range(2.0, 400.0), r.range(1.0, 900.0), r.range(0.0, 60.0));
-                LibFile { rel_path: format!("{}f{i:03}.rs", dirs[i % dirs.len()]), ink_min: [0.0, -h, -d], ink_max: [w, 0.0, 0.0] }
+                LibFile {
+                    rel_path: format!("{}f{i:03}.rs", dirs[i % dirs.len()]),
+                    ink_min: [0.0, -h, -d],
+                    ink_max: [w, 0.0, 0.0],
+                }
             })
             .collect();
         let mut lib = Library::new(files.clone(), s);
         let mut t = NodeTables::default();
-        let root = t.insert(None, Similarity::IDENTITY, Appearance::IDENTITY).unwrap();
+        let root = t
+            .insert(None, Similarity::IDENTITY, Appearance::IDENTITY)
+            .unwrap();
         // The load rows from a scratch tree, as apply_library makes them.
         let mut scratch = NodeTables::default();
         let sn = lib.insert_nodes(&mut scratch, None, None);
-        let tints: Vec<[f32; 3]> = (0..files.len()).map(|i| [0.2 + 0.005 * i as f32, 0.6, 0.9]).collect();
+        let tints: Vec<[f32; 3]> = (0..files.len())
+            .map(|i| [0.2 + 0.005 * i as f32, 0.6, 0.9])
+            .collect();
         let groups = crate::library::seated_rows(&scratch, &sn, &tints);
         let file_nodes: Vec<NodeHandle> = (0..files.len())
             .map(|i| {
-                let h = t.insert(Some(root), Similarity::IDENTITY, Appearance::IDENTITY).unwrap();
+                let h = t
+                    .insert(Some(root), Similarity::IDENTITY, Appearance::IDENTITY)
+                    .unwrap();
                 t.set_group_row(h, Some(i as u32)).unwrap();
                 h
             })
@@ -680,11 +819,18 @@ mod tests {
             .map(|(i, (f, g))| {
                 let (o, sc) = ([g.cols[0][0], g.cols[0][1], g.cols[0][2]], g.cols[3][0]);
                 let w = |p: [f32; 3]| [o[0] + p[0] * sc, o[1] + p[1] * sc, o[2] + p[2] * sc];
-                let count = if i % 9 == 4 { 0 } else { 600 + (i as u32 % 5) * 400 };
+                let count = if i % 9 == 4 {
+                    0
+                } else {
+                    600 + (i as u32 % 5) * 400
+                };
                 let nb = count / 512;
                 let blocks = (0..nb)
                     .map(|b| {
-                        let (y0, y1) = (f.ink_min[1] * b as f32 / nb as f32, f.ink_min[1] * (b + 1) as f32 / nb as f32);
+                        let (y0, y1) = (
+                            f.ink_min[1] * b as f32 / nb as f32,
+                            f.ink_min[1] * (b + 1) as f32 / nb as f32,
+                        );
                         BlockCull {
                             min: w([f.ink_min[0] - 0.5, y1 - 0.5, f.ink_min[2] - 0.2]),
                             max: w([f.ink_max[0] + 0.8, y0 + 0.8, f.ink_max[2] + 0.2]),
@@ -710,17 +856,34 @@ mod tests {
         let mut cull = CullState::new(&segments, &groups, &segment_rows);
         cull.backdrop_at_front = true;
         let rgb: Vec<[f32; 4]> = groups.iter().map(|g| g.cols[2]).collect();
-        let mut tree = TreeCull::new(&mut t, lib.nodes.as_ref().unwrap().root, &file_nodes, &cull, &rgb);
+        let mut tree = TreeCull::new(
+            &mut t,
+            lib.nodes.as_ref().unwrap().root,
+            &file_nodes,
+            &cull,
+            &rgb,
+        );
         // The same cull with page faces in the sheets' boxes (what a library
         // with regions builds): a box is only the walk's prefilter, so the
         // draws must not move (2026-10-10).
         let face = [[-30.0, -40.0, -0.05], [30.0, 40.0, -0.05]];
         let sheets = lib.nodes.as_ref().unwrap().sheet.clone();
-        let mut boxed = TreeCull::new(&mut t, lib.nodes.as_ref().unwrap().root, &file_nodes, &cull, &rgb).with_own_box(&t, &sheets, face, &cull);
+        let mut boxed = TreeCull::new(
+            &mut t,
+            lib.nodes.as_ref().unwrap().root,
+            &file_nodes,
+            &cull,
+            &rgb,
+        )
+        .with_own_box(&t, &sheets, face, &cull);
         // The flat reference: the bevy-era segment table, synced per moved file.
         let mut flat = cull.segments.clone();
         let mut flat_em = cull.em_scale.clone();
-        let sync = |t: &mut NodeTables, moved: &[NodeHandle], flat: &mut Vec<SegCull>, flat_em: &mut Vec<f32>, cull: &CullState| {
+        let sync = |t: &mut NodeTables,
+                    moved: &[NodeHandle],
+                    flat: &mut Vec<SegCull>,
+                    flat_em: &mut Vec<f32>,
+                    cull: &CullState| {
             let mut hit = Vec::new();
             t.resolve_subtrees(moved, |_, row, w, _| {
                 if let Some(g) = row {
@@ -738,17 +901,32 @@ mod tests {
                     b.max = [0, 1, 2].map(|k| lb.max[k] * s[k] + o[k]);
                 }
                 flat_em[i] = s[1];
-                seg.tint = backdrop_tint(cull.base_tint[i], cull.orig_group_rgb[i], groups[i].cols[2]);
+                seg.tint =
+                    backdrop_tint(cull.base_tint[i], cull.orig_group_rgb[i], groups[i].cols[2]);
             }
         };
         let mut checked = 0;
         let mut culled_some = 0;
-        let mut check = |t: &mut NodeTables, tree: &mut TreeCull, boxed: &mut TreeCull, flat: &[SegCull], flat_em: &[f32], r: &mut Lcg, what: &str| {
+        let mut check = |t: &mut NodeTables,
+                         tree: &mut TreeCull,
+                         boxed: &mut TreeCull,
+                         flat: &[SegCull],
+                         flat_em: &[f32],
+                         r: &mut Lcg,
+                         what: &str| {
             t.ensure_order();
             for k in 0..100 {
                 let far = k % 3 == 0;
-                let dist = if far { r.range(2000.0, 12000.0) } else { r.range(20.0, 900.0) };
-                let target = Vec3::new(r.range(-300.0, 300.0), r.range(-900.0, 50.0), r.range(-200.0, 20.0));
+                let dist = if far {
+                    r.range(2000.0, 12000.0)
+                } else {
+                    r.range(20.0, 900.0)
+                };
+                let target = Vec3::new(
+                    r.range(-300.0, 300.0),
+                    r.range(-900.0, 50.0),
+                    r.range(-200.0, 20.0),
+                );
                 let dir = Vec3::new(r.range(-0.6, 0.6), r.range(-0.5, 0.5), 1.0).normalize();
                 let eye = target + dir * dist;
                 let view_m = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
@@ -766,24 +944,44 @@ mod tests {
                 };
                 let want = cull_segments(flat, &cull.hidden, flat_em, &view, 1 << 20, 4);
                 let got = tree.cull(t, &cull, &view, 1 << 20, 4);
-                assert!(same(&want, &got), "{what}, camera {k}: flat {} ranges / {} backdrops, tree {} / {}", want.glyph_ranges.len(), want.backdrops.len(), got.glyph_ranges.len(), got.backdrops.len());
+                assert!(
+                    same(&want, &got),
+                    "{what}, camera {k}: flat {} ranges / {} backdrops, tree {} / {}",
+                    want.glyph_ranges.len(),
+                    want.backdrops.len(),
+                    got.glyph_ranges.len(),
+                    got.backdrops.len()
+                );
                 let got = boxed.cull(t, &cull, &view, 1 << 20, 4);
                 assert!(same(&want, &got), "{what}, camera {k}, page faces in the sheets' boxes: flat {} ranges / {} backdrops, tree {} / {}", want.glyph_ranges.len(), want.backdrops.len(), got.glyph_ranges.len(), got.backdrops.len());
                 checked += 1;
                 culled_some += usize::from(tree.last_walk.1 < flat.len());
             }
         };
-        check(&mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "seated");
+        check(
+            &mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "seated",
+        );
         // A file dragged before anything else moved: its sheet and mount
         // never moved, so only the file's own flag says its stored box is
         // stale (the chain arm must look below the chain's head).
         let f0 = lib.nodes.as_ref().unwrap().file[3];
-        let d0 = t.parent_world(f0).unwrap().world_delta_to_local([90.0, -40.0, 2.0]);
+        let d0 = t
+            .parent_world(f0)
+            .unwrap()
+            .world_delta_to_local([90.0, -40.0, 2.0]);
         t.set_local(f0, Similarity::from_translation(d0)).unwrap();
         tree.note_moved(f0.index());
         boxed.note_moved(f0.index());
         sync(&mut t, &[f0], &mut flat, &mut flat_em, &cull);
-        check(&mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "a file dragged at rest");
+        check(
+            &mut t,
+            &mut tree,
+            &mut boxed,
+            &flat,
+            &flat_em,
+            &mut r,
+            "a file dragged at rest",
+        );
         // A whole-library form change, sampled mid-ease.
         lib.form(&t, None, FormCmd::Set(Form::Splay));
         for _ in 0..6 {
@@ -794,22 +992,52 @@ mod tests {
             }
             sync(&mut t, &tick.moved, &mut flat, &mut flat_em, &cull);
         }
-        check(&mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "mid splay");
+        check(
+            &mut t,
+            &mut tree,
+            &mut boxed,
+            &flat,
+            &flat_em,
+            &mut r,
+            "mid splay",
+        );
         // A directory dragged far off (its old bounds no longer cover it),
         // and a file dragged under its scaled mount.
         let zone = lib.zone_node("dir:src/core").unwrap();
         let l = t.local(zone).unwrap();
-        t.set_local(zone, Similarity { translation: [l.translation[0] + 700.0, l.translation[1] - 250.0, l.translation[2] + 15.0], ..l }).unwrap();
+        t.set_local(
+            zone,
+            Similarity {
+                translation: [
+                    l.translation[0] + 700.0,
+                    l.translation[1] - 250.0,
+                    l.translation[2] + 15.0,
+                ],
+                ..l
+            },
+        )
+        .unwrap();
         tree.note_moved(zone.index());
         boxed.note_moved(zone.index());
         sync(&mut t, &[zone], &mut flat, &mut flat_em, &cull);
         let f = lib.nodes.as_ref().unwrap().file[7];
-        let d = t.parent_world(f).unwrap().world_delta_to_local([-120.0, 33.0, 4.0]);
+        let d = t
+            .parent_world(f)
+            .unwrap()
+            .world_delta_to_local([-120.0, 33.0, 4.0]);
         t.set_local(f, Similarity::from_translation(d)).unwrap();
         tree.note_moved(f.index());
         boxed.note_moved(f.index());
         sync(&mut t, &[f], &mut flat, &mut flat_em, &cull);
-        check(&mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "after the drags");
+        check(
+            &mut t,
+            &mut tree,
+            &mut boxed,
+            &flat,
+            &flat_em,
+            &mut r,
+            "after the drags",
+        );
         lib.page(&t, None, Page::Next);
         for _ in 0..4 {
             let tick = lib.tick(&mut t, 1.0 / 60.0).unwrap();
@@ -819,8 +1047,19 @@ mod tests {
             }
             sync(&mut t, &tick.moved, &mut flat, &mut flat_em, &cull);
         }
-        check(&mut t, &mut tree, &mut boxed, &flat, &flat_em, &mut r, "mid page turn");
+        check(
+            &mut t,
+            &mut tree,
+            &mut boxed,
+            &flat,
+            &flat_em,
+            &mut r,
+            "mid page turn",
+        );
         assert_eq!(checked, 500);
-        assert!(culled_some > 100, "the cameras must exercise the subtree cull ({culled_some} of 500 dropped segments)");
+        assert!(
+            culled_some > 100,
+            "the cameras must exercise the subtree cull ({culled_some} of 500 dropped segments)"
+        );
     }
 }

@@ -136,11 +136,7 @@ impl Drop for PumpScope {
         let Some(shared) = &self.shared else {
             return;
         };
-        let elapsed_ns = self
-            .start
-            .elapsed()
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64;
+        let elapsed_ns = self.start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         shared.in_pump_marker_ns.store(0, Ordering::Release);
         let mut inner = shared.inner.lock().expect("perf mutex poisoned");
         inner.pending_pump_ns = inner.pending_pump_ns.saturating_add(elapsed_ns);
@@ -155,7 +151,9 @@ fn env_truthy(name: &str) -> bool {
 }
 
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok())
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 /// Total user + system CPU time consumed by this process across all threads, in nanoseconds.
@@ -175,7 +173,10 @@ fn process_cpu_ns() -> Option<u64> {
         fn clock_gettime(clk_id: std::os::raw::c_int, tp: *mut Timespec) -> std::os::raw::c_int;
     }
 
-    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `CLOCK_PROCESS_CPUTIME_ID` is a valid POSIX process CPU clock id on macOS and
     // Linux, and `&mut ts` is a valid, aligned writable `timespec` pointer for the call.
     let rc = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
@@ -267,7 +268,8 @@ fn format_summary_from_inner(
     } else {
         0.0
     };
-    let cpu_field = proc_cpu_ns.map_or_else(|| "na".to_owned(), |ns| format!("{:.3}", ns_to_ms(ns)));
+    let cpu_field =
+        proc_cpu_ns.map_or_else(|| "na".to_owned(), |ns| format!("{:.3}", ns_to_ms(ns)));
     let w = inner.worst;
 
     let mut line = format!(
@@ -448,9 +450,10 @@ impl WallPerf {
         self.shared.occluded_skips.fetch_add(1, Ordering::Relaxed);
         let w = width.max(1);
         let h = height.max(1);
-        let needs_alloc = self.occluded_backing.as_ref().is_none_or(|b| {
-            b.format != format || b.width != w || b.height != h
-        });
+        let needs_alloc = self
+            .occluded_backing
+            .as_ref()
+            .is_none_or(|b| b.format != format || b.width != w || b.height != h);
         if needs_alloc {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("wall-perf occluded target"),
@@ -532,10 +535,7 @@ impl WallPerf {
                 crate::config::settings().gpu.wait_limit(),
                 "wall-perf occluded frame",
             );
-            let gpu_wait = cpu_done
-                .elapsed()
-                .as_nanos()
-                .min(u128::from(u64::MAX)) as u64;
+            let gpu_wait = cpu_done.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             (cpu_done, gpu_wait)
         } else {
             (Instant::now(), 0u64)
@@ -609,13 +609,16 @@ impl WallPerf {
         };
         let mut inner = self.shared.inner.lock().expect("perf mutex poisoned");
         let now = Instant::now();
-        let wall = inner.opened_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let wall = inner
+            .opened_at
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
         let now_cpu = process_cpu_ns();
         let proc_cpu_ns = now_cpu
             .zip(inner.opened_cpu_ns)
             .map(|(end, start)| end.saturating_sub(start));
         let frames = inner.frames_recorded;
-        let out = format_summary_from_inner(&inner, frames, wall, proc_cpu_ns, None, started, occluded);
+        let out =
+            format_summary_from_inner(&inner, frames, wall, proc_cpu_ns, None, started, occluded);
         if reset {
             inner.opened_at = Some(now);
             inner.opened_cpu_ns = now_cpu;
@@ -790,10 +793,13 @@ mod tests {
             0,
         );
         assert!(summary.starts_with("wall-perf: frames=20 wall_ms=1000.00 fps=20.00 "));
-        assert!(summary.contains("pump_ms=p50:1.000,p95:1.900,max:2.000,sum:21.00,wakes:20,wake_hz:20.0"));
+        assert!(summary
+            .contains("pump_ms=p50:1.000,p95:1.900,max:2.000,sum:21.00,wakes:20,wake_hz:20.0"));
         assert!(summary.contains("draw_ms=p50:0.500,p95:0.950,max:1.000,sum:10.50"));
         assert!(summary.contains("wait_ms=p50:15.000,p95:15.000,max:15.000,sum:300.00"));
-        assert!(summary.contains("worst_ms=total:18.000,idx:19,acq:15.000,render:0.800,submit:0.200,pump:2.000,rows:48"));
+        assert!(summary.contains(
+            "worst_ms=total:18.000,idx:19,acq:15.000,render:0.800,submit:0.200,pump:2.000,rows:48"
+        ));
         assert!(summary.contains("proc_cpu_ms=42.500"));
         assert!(summary.contains("uploads=drawn:80,uploaded:40,rows:960,writes:40"));
         assert!(summary.contains("stalled=0 occluded=0"));

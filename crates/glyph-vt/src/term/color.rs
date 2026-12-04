@@ -199,7 +199,10 @@ mod tests {
             parse_color_spec("rgb:ffff/0000/8080"),
             Some(Rgb::new(255, 0, 0x80))
         );
-        assert_eq!(parse_color_spec("rgbi:1.0/0.0/0.5"), Some(Rgb::new(255, 0, 128)));
+        assert_eq!(
+            parse_color_spec("rgbi:1.0/0.0/0.5"),
+            Some(Rgb::new(255, 0, 128))
+        );
     }
 
     #[test]

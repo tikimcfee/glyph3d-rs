@@ -241,7 +241,10 @@ impl TabWidth {
         if (1..=Self::MAX_CELLS).contains(&cells) {
             Ok(TabWidth(cells))
         } else {
-            Err(format!("a tab stop must be 1..={} cells wide, got {cells}", Self::MAX_CELLS))
+            Err(format!(
+                "a tab stop must be 1..={} cells wide, got {cells}",
+                Self::MAX_CELLS
+            ))
         }
     }
 
@@ -281,7 +284,10 @@ impl std::fmt::Display for TabWidth {
 impl std::str::FromStr for TabWidth {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let cells: u32 = s.trim().parse().map_err(|_| format!("a tab width is a whole number of cells, got {s:?}"))?;
+        let cells: u32 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("a tab width is a whole number of cells, got {s:?}"))?;
         Self::new(cells)
     }
 }
@@ -964,7 +970,11 @@ pub(crate) fn paginate(slots: &mut Slots, id: usize, item: &Item, page_stride_x:
     if cols > 0 {
         x_page = col / cols; // exact
     }
-    let pages_wide = if item.pages_wide > 1 { item.pages_wide } else { 1 };
+    let pages_wide = if item.pages_wide > 1 {
+        item.pages_wide
+    } else {
+        1
+    };
     let band = y_page / pages_wide;
     // The SAME rule the fold's Z used, terminator case included: paginate
     // recomputes Z from the COL lane, so a divergence here would put a
@@ -972,8 +982,7 @@ pub(crate) fn paginate(slots: &mut Slots, id: usize, item: &Item, page_stride_x:
     // Z is the DEPTH fan, so it reads the SEGMENT index, not the row
     // contribution — under WrapBack those differ and the segments are all z has
     // left. The ROW lane it reads above already carries the mode.
-    let wrap_segment =
-        wrap_segment_of(col, item.wrap_width, slots.flags(id) & F_NEWLINE != 0);
+    let wrap_segment = wrap_segment_of(col, item.wrap_width, slots.flags(id) & F_NEWLINE != 0);
     let line_height = item.line_height;
 
     slots.lm[id * 4] =
@@ -1126,7 +1135,15 @@ pub fn run_pipeline<T: ResolveGlyph + ?Sized>(
     let cell_advance = trie.resolve(0x09).advance;
     let mut item_bounds = vec![0.0f64; items.len() * 8];
     for (index, item) in items.iter().enumerate() {
-        layout_item(bytes, &mut slots, item, cell_advance, &mut item_bounds, index * 8, !page_active(item));
+        layout_item(
+            bytes,
+            &mut slots,
+            item,
+            cell_advance,
+            &mut item_bounds,
+            index * 8,
+            !page_active(item),
+        );
     }
 
     // ── paginate: stride DERIVED from the fold's own scalar 7 ─────────────────
@@ -1176,7 +1193,13 @@ mod tests {
     fn trie() -> BuiltTrie {
         build_glyph_trie(
             (0x20u32..0x7Fu32).chain(std::iter::once(0x0A)),
-            |cp| Some(GlyphMetrics { glyph_id: cp + 1, advance: 0.5, height: 1.0 }),
+            |cp| {
+                Some(GlyphMetrics {
+                    glyph_id: cp + 1,
+                    advance: 0.5,
+                    height: 1.0,
+                })
+            },
             0.61,
             1.25,
         )
@@ -1217,7 +1240,11 @@ mod tests {
         // 0x80 is a stray continuation byte — a non-leader.
         let bytes = [b'A', 0x80, b'B'];
         let r = run_pipeline(&bytes, &t, &[paged_item(bytes.len())]);
-        assert_eq!(r.slots.flags(1) & F_LEADER, 0, "byte 1 must be a non-leader");
+        assert_eq!(
+            r.slots.flags(1) & F_LEADER,
+            0,
+            "byte 1 must be a non-leader"
+        );
         assert_eq!(
             (r.slots.x(1), r.slots.y(1), r.slots.z(1), r.slots.base_x(1)),
             (0.0, 0.0, 0.0, 0.0),
@@ -1267,10 +1294,14 @@ mod tests {
             ra.slots.y(3),
             "row 0 and row 1 share a page and must separate by line_height"
         );
-        assert!(ra.slots.row(last) >= a.page_rows, "the last row must reach page 2");
+        assert!(
+            ra.slots.row(last) >= a.page_rows,
+            "the last row must reach page 2"
+        );
         let unpaginated = (a.origin_y - ra.slots.row(last) as f64 * a.line_height) as f32;
         assert_ne!(
-            ra.slots.y(last), unpaginated,
+            ra.slots.y(last),
+            unpaginated,
             "the y_page term must have remapped the second page"
         );
     }
@@ -1356,7 +1387,9 @@ mod tests {
         // ANTI-VACUITY on that second claim: the table must contain a row where
         // the two modes actually differ, or "always 1" is agreeing with WrapDown.
         assert!(
-            table.iter().any(|&(n, w, _)| rows_for_line(n, w, WrapMode::Down) > 1),
+            table
+                .iter()
+                .any(|&(n, w, _)| rows_for_line(n, w, WrapMode::Down) > 1),
             "the table must contain a line that WrapDown folds"
         );
     }
@@ -1417,7 +1450,9 @@ mod tests {
         // ANTI-VACUITY: some column in the table must have a NONZERO segment, or
         // "WrapBack returns 0" is indistinguishable from "so does WrapDown here".
         assert!(
-            table.iter().any(|&(col, wrap, _)| wrap_segment_of(col, wrap, false) > 0),
+            table
+                .iter()
+                .any(|&(col, wrap, _)| wrap_segment_of(col, wrap, false) > 0),
             "the table must contain a column past the first segment"
         );
     }
@@ -1466,13 +1501,24 @@ mod tests {
                 "line {line} must start at row {want}, not {}",
                 r.slots.row(start)
             );
-            assert_eq!(r.slots.col(start), 0, "line {line}'s first glyph is column 0");
+            assert_eq!(
+                r.slots.col(start),
+                0,
+                "line {line}'s first glyph is column 0"
+            );
         }
         // ANTI-VACUITY: the sweep must really have reached the wide lines.
-        assert_eq!(line_starts.len(), 10, "wide.txt has 9 newline-terminated lines");
+        assert_eq!(
+            line_starts.len(),
+            10,
+            "wide.txt has 9 newline-terminated lines"
+        );
 
         // TOTAL_ROWS (bounds lane 6) counts the rows the file actually reaches.
-        assert_eq!(r.item_bounds[6], 3967.0, "TOTAL_ROWS: 1467 + 2500 for the last line");
+        assert_eq!(
+            r.item_bounds[6], 3967.0,
+            "TOTAL_ROWS: 1467 + 2500 for the last line"
+        );
     }
 
     /// Self-consistency at the seam the fix has TWO halves for: the newline's
@@ -1504,7 +1550,11 @@ mod tests {
             r.slots.row(last_glyph),
             "the newline must ride the row it closes"
         );
-        assert_eq!(r.slots.row(newline), 1, "8 cells at wrap 4 end on line-local row 1");
+        assert_eq!(
+            r.slots.row(newline),
+            1,
+            "8 cells at wrap 4 end on line-local row 1"
+        );
         assert_eq!(
             r.slots.y(newline).to_bits(),
             r.slots.y(last_glyph).to_bits(),
@@ -1521,7 +1571,10 @@ mod tests {
         // The box's lower edge is the deepest row the file reaches, and the
         // phantom used to drag it one line_height further.
         assert_eq!(r.item_bounds[6], 5.0, "TOTAL_ROWS = 2 + 2 + 1");
-        assert_eq!(r.item_bounds[1], -4.0, "box min Y = -(last row) * line_height");
+        assert_eq!(
+            r.item_bounds[1], -4.0,
+            "box min Y = -(last row) * line_height"
+        );
     }
 
     /// An EMPTY line still occupies the row it sits on — the floor of one in
@@ -1617,10 +1670,17 @@ mod tests {
         // ANTI-VACUITY: Z must really vary with the segment here, or the
         // equality above is about a constant.
         assert_eq!(r.slots.z(0), 2.0, "segment 0 sits at origin_z");
-        assert_ne!(r.slots.z(0), r.slots.z(last_glyph), "segments must separate in Z");
+        assert_ne!(
+            r.slots.z(0),
+            r.slots.z(last_glyph),
+            "segments must separate in Z"
+        );
         // And the box's near edge follows: with the phantom, the newline
         // reached a segment no glyph occupies and dragged min Z with it.
-        assert_eq!(r.item_bounds[2], 1.5, "box min Z = the deepest segment a cell reaches");
+        assert_eq!(
+            r.item_bounds[2], 1.5,
+            "box min Z = the deepest segment a cell reaches"
+        );
     }
 
     // ── Tab stops (2026-10-11) ─────────────────────────────────────────────
@@ -1687,27 +1747,58 @@ mod tests {
             let tab_width = TabWidth::new(width).unwrap();
             let item = tab_item(bytes.len(), ClusterMode::Leader, 0, tab_width);
             let fold = run_pipeline(bytes, &*trie, &[item]);
-            let reference = crate::text::reference_layout(&*trie, bytes, [item.origin_x, item.origin_y, item.origin_z], item.line_height, tab_width);
-            let leaders: Vec<usize> = (0..bytes.len()).filter(|&id| fold.slots.flags(id) & F_LEADER != 0).collect();
-            assert_eq!(leaders.len(), reference.len(), "width {width}: record count");
+            let reference = crate::text::reference_layout(
+                &*trie,
+                bytes,
+                [item.origin_x, item.origin_y, item.origin_z],
+                item.line_height,
+                tab_width,
+            );
+            let leaders: Vec<usize> = (0..bytes.len())
+                .filter(|&id| fold.slots.flags(id) & F_LEADER != 0)
+                .collect();
+            assert_eq!(
+                leaders.len(),
+                reference.len(),
+                "width {width}: record count"
+            );
             for (&id, r) in leaders.iter().zip(&reference) {
                 let s = &fold.slots;
                 assert_eq!(
-                    (s.x(id).to_bits(), s.y(id).to_bits(), s.z(id).to_bits(), s.advance(id).to_bits(), s.height(id).to_bits()),
-                    (r.x.to_bits(), r.y.to_bits(), r.z.to_bits(), r.advance.to_bits(), r.height.to_bits()),
+                    (
+                        s.x(id).to_bits(),
+                        s.y(id).to_bits(),
+                        s.z(id).to_bits(),
+                        s.advance(id).to_bits(),
+                        s.height(id).to_bits()
+                    ),
+                    (
+                        r.x.to_bits(),
+                        r.y.to_bits(),
+                        r.z.to_bits(),
+                        r.advance.to_bits(),
+                        r.height.to_bits()
+                    ),
                     "width {width}: byte {id} measures (fold x {} adv {} | reference x {} adv {})",
                     s.x(id),
                     s.advance(id),
                     r.x,
                     r.advance
                 );
-                assert_eq!((s.gi[id], s.row(id) as u32, s.col(id) as u32), (r.glyph_id, r.row, r.col), "width {width}: byte {id} counts");
+                assert_eq!(
+                    (s.gi[id], s.row(id) as u32, s.col(id) as u32),
+                    (r.glyph_id, r.row, r.col),
+                    "width {width}: byte {id} counts"
+                );
                 if width > 1 && bytes[id] == b'\t' && s.advance(id) != trie.resolve(0x09).advance {
                     moved += 1;
                 }
             }
         }
-        assert!(moved > 30, "the stops never spanned more than one cell: {moved}");
+        assert!(
+            moved > 30,
+            "the stops never spanned more than one cell: {moved}"
+        );
     }
 
     /// Past one cell the oracle has nothing to say about a tab, but it has
@@ -1725,7 +1816,11 @@ mod tests {
         let bytes = TABBED.as_bytes();
         let mut compared = 0usize;
         for cluster in [ClusterMode::Leader, ClusterMode::Cluster] {
-            let one = run_pipeline(bytes, &*trie, &[tab_item(bytes.len(), cluster, 0, TabWidth::ONE_CELL)]);
+            let one = run_pipeline(
+                bytes,
+                &*trie,
+                &[tab_item(bytes.len(), cluster, 0, TabWidth::ONE_CELL)],
+            );
             for width in [2u32, 4, 5, 8] {
                 let tab_width = TabWidth::new(width).unwrap();
                 // Expand: each tab becomes the spaces to its stop, the line's
@@ -1749,16 +1844,32 @@ mod tests {
                         line_cells += (one.slots.advance(id) / cell).round() as u64;
                     }
                 }
-                let tabbed = run_pipeline(bytes, &*trie, &[tab_item(bytes.len(), cluster, 0, tab_width)]);
-                let spaced = run_pipeline(&expanded, &*trie, &[tab_item(expanded.len(), cluster, 0, TabWidth::ONE_CELL)]);
+                let tabbed = run_pipeline(
+                    bytes,
+                    &*trie,
+                    &[tab_item(bytes.len(), cluster, 0, tab_width)],
+                );
+                let spaced = run_pipeline(
+                    &expanded,
+                    &*trie,
+                    &[tab_item(expanded.len(), cluster, 0, TabWidth::ONE_CELL)],
+                );
                 for (id, at) in at_of.iter().enumerate() {
                     let Some(at) = *at else { continue };
                     if tabbed.slots.flags(id) & F_LEADER == 0 {
                         continue;
                     }
                     assert_eq!(
-                        (tabbed.slots.x(id).to_bits(), tabbed.slots.y(id).to_bits(), tabbed.slots.gi[id]),
-                        (spaced.slots.x(at).to_bits(), spaced.slots.y(at).to_bits(), spaced.slots.gi[at]),
+                        (
+                            tabbed.slots.x(id).to_bits(),
+                            tabbed.slots.y(id).to_bits(),
+                            tabbed.slots.gi[id]
+                        ),
+                        (
+                            spaced.slots.x(at).to_bits(),
+                            spaced.slots.y(at).to_bits(),
+                            spaced.slots.gi[at]
+                        ),
                         "{cluster:?} width {width}: byte {id} (spaced byte {at}) x {} vs {}",
                         tabbed.slots.x(id),
                         spaced.slots.x(at)
@@ -1778,6 +1889,15 @@ mod tests {
         // The test trie: letters 0.5 wide, the tab (a miss) 0.61.
         let t = trie();
         let bytes = b"ab\tc";
-        let _ = run_pipeline(bytes, &t, &[tab_item(bytes.len(), ClusterMode::Leader, 0, TabWidth::new(4).unwrap())]);
+        let _ = run_pipeline(
+            bytes,
+            &t,
+            &[tab_item(
+                bytes.len(),
+                ClusterMode::Leader,
+                0,
+                TabWidth::new(4).unwrap(),
+            )],
+        );
     }
 }

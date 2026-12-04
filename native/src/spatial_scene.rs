@@ -5,20 +5,20 @@
 //! as first-class ECS entities with true 3D affine transforms, automatic hierarchical
 //! forward propagation, OBB raycasting, and decoupled render extraction.
 
+use crate::glyph_scene::mesh::MeshInstance;
 use bevy_ecs::prelude::*;
 use bevy_transform::prelude::*;
 use bevy_transform::systems::{
     mark_dirty_trees, propagate_parent_transforms, sync_simple_transforms,
     StaticTransformOptimizations,
 };
-use crate::glyph_scene::mesh::MeshInstance;
 
-mod query;
-mod spawner;
-mod sync;
 pub mod agent_carrel;
 pub mod alignment;
 pub mod deck;
+mod query;
+mod spawner;
+mod sync;
 pub mod turn_card;
 pub mod workdesk;
 
@@ -173,7 +173,6 @@ impl SpatialScene {
         self.update_transforms_animated(None);
     }
 }
-
 
 #[cfg(test)]
 mod tests;

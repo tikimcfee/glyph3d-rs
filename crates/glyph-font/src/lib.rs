@@ -49,16 +49,13 @@ pub use constants::{
 pub use emoji::{EmojiSheetError, EmojiSheetIndex, EmojiSource};
 pub use encode::{
     compute_bbox, encode_composite_part_curves, encode_glyph, encode_raw_curves,
-    extract_raw_curves, is_cff_face, reverse_curves, CompositePart, Curve, CurveBBox,
-    EncodedGlyph, OutlineCollector, PackedCurve,
+    extract_raw_curves, is_cff_face, reverse_curves, CompositePart, Curve, CurveBBox, EncodedGlyph,
+    OutlineCollector, PackedCurve,
 };
 pub use families::{
     bundled_family_spec, cousine_family_spec, default_font_chain, default_font_chain_lazy,
     fallback_font_chain, monaspace_family_spec, FaceSpec, FontSource, FontSpec, Variation,
     DEFAULT_FONT_FAMILY, MONASPACE_ARGON_FAMILY, MONASPACE_NEON_FAMILY,
-};
-pub use system::{
-    normalize_family_key, resolve_family_chain, resolve_family_spec, system_font_dirs,
 };
 pub use metrics::{
     compute_cell_metrics, compute_sprite_metrics, derive_char_size, snap_cell_dimension, CharSize,
@@ -68,4 +65,7 @@ pub use metrics::{
 pub use sprites::{
     encode_sprite, is_sprite_codepoint, sprite_outline, SpriteMetrics, SpriteOutline,
     SPRITE_VERSION,
+};
+pub use system::{
+    normalize_family_key, resolve_family_chain, resolve_family_spec, system_font_dirs,
 };

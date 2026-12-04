@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use glyph_vt::{Theme, Vt};
 use term_cells::Screen;
-use term_session::{
-    ConnectOptions, HubOptions, Role, SessionHub, SpawnOptions, Target, TermInfo,
-};
+use term_session::{ConnectOptions, HubOptions, Role, SessionHub, SpawnOptions, Target, TermInfo};
 use termd_client::Termd;
 
 const EXPECTED_FIXTURE_COUNT: usize = 29;
@@ -251,12 +249,8 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
     fs::create_dir_all(&markers_dir).expect("create markers dir");
 
     let wake_sig = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(
-        &scratch.target(),
-        HubOptions::default(),
-        wake_sig.waker(),
-    )
-    .expect("open scratch termd");
+    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake_sig.waker())
+        .expect("open scratch termd");
     let late_hub = SessionHub::connect_with(
         &scratch.target(),
         HubOptions {
@@ -371,7 +365,11 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
         } else {
             println!(
                 "DIFF       {stem:<22} live={} · repaint differs: {}",
-                if live_diffs.is_empty() { "exact" } else { "DIFF" },
+                if live_diffs.is_empty() {
+                    "exact"
+                } else {
+                    "DIFF"
+                },
                 repaint_diffs.join(" ; ")
             );
             repaint_diff_summary.push((stem.clone(), repaint_diffs));

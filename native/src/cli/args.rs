@@ -1,8 +1,8 @@
-use std::path::{Path, PathBuf};
-use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use super::ops::{build_ops, parse_verb, Op};
 use super::parsers::*;
 use crate::glyph_scene::Verb;
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
+use std::path::{Path, PathBuf};
 
 /// Windowed presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -150,7 +150,12 @@ pub struct Cli {
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub copies: u32,
     /// Camera magnification for offscreen
-    #[arg(long, value_name = "F", default_value_t = 1.0, allow_negative_numbers = true)]
+    #[arg(
+        long,
+        value_name = "F",
+        default_value_t = 1.0,
+        allow_negative_numbers = true
+    )]
     pub zoom: f32,
     /// The colour-emoji sheet every glyph scene loads (default:
     /// assets/atlas/emoji-sheet.bin, baked from the vendored Noto Color Emoji).
@@ -291,10 +296,20 @@ pub struct Cli {
     /// Stage K (K6): windowed only — capture the frame after N frames have
     /// rendered (requires --screenshot-out; the app KEEPS RUNNING afterward —
     /// unlike --screenshot it never exits)
-    #[arg(long, value_name = "N", requires = "screenshot_out", conflicts_with = "screenshot")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "screenshot_out",
+        conflicts_with = "screenshot"
+    )]
     pub screenshot_frame: Option<u64>,
     /// Stage K (K6): windowed only — PNG path for --screenshot-frame
-    #[arg(long, value_name = "PATH", requires = "screenshot_frame", conflicts_with = "screenshot")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "screenshot_frame",
+        conflicts_with = "screenshot"
+    )]
     pub screenshot_out: Option<PathBuf>,
     /// Generate shell completions for SHELL and exit
     #[arg(long, value_name = "SHELL")]
@@ -415,7 +430,11 @@ pub fn parse_cli_from(matches: clap::ArgMatches) -> Result<Cli, String> {
 
     // A path typed with `~` (or written so in a config) names the home dir.
     if let Some(session) = &cli.agent_session {
-        cli.agent_session = Some(crate::launch_config::expand_home(Path::new(session)).to_string_lossy().into_owned());
+        cli.agent_session = Some(
+            crate::launch_config::expand_home(Path::new(session))
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
 
     Ok(cli)
@@ -427,7 +446,11 @@ pub fn parse_cli_from(matches: clap::ArgMatches) -> Result<Cli, String> {
 /// Until C27 (2026-10-10) they merged one by one, so a file's `load_repo`
 /// outranked a typed `--render-file` (the scene precedence is demo > session
 /// > repo > file, `Cli::action`).
-fn merge_launch_config(cli: &mut Cli, matches: &clap::ArgMatches, cfg: crate::launch_config::LaunchConfig) {
+fn merge_launch_config(
+    cli: &mut Cli,
+    matches: &clap::ArgMatches,
+    cfg: crate::launch_config::LaunchConfig,
+) {
     let typed = |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
     // `under!(key)`: the file's value where the flag of the same name was not
     // typed; `Some` for a field the CLI holds as an Option.
@@ -502,4 +525,3 @@ pub fn parse_cli() -> Cli {
 pub fn default_text_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")
 }
-

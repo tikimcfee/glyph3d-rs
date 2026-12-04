@@ -231,10 +231,7 @@ fn row_wraps_into_next(screen: &Screen, r: usize) -> bool {
 #[inline]
 fn cell_width(screen: &Screen, row: usize, col: usize) -> u8 {
     let cols = screen.cols as usize;
-    screen
-        .cells
-        .get(row * cols + col)
-        .map_or(1, |c| c.width)
+    screen.cells.get(row * cols + col).map_or(1, |c| c.width)
 }
 
 #[inline]
@@ -387,12 +384,7 @@ fn plain_url_at_cell(screen: &Screen, target_row: usize, target_col: usize) -> O
                 byte_range_to_cells(&entries, idx, trimmed_end, cols)
             {
                 if cell_in_span(
-                    target_row,
-                    target_col,
-                    start_row,
-                    start_col,
-                    end_row,
-                    end_col,
+                    target_row, target_col, start_row, start_col, end_row, end_col,
                 ) {
                     return Some(HoveredLink {
                         start_row,
@@ -429,7 +421,10 @@ const fn is_url_body_char(ch: char) -> bool {
     if ch.is_whitespace() || (ch as u32) <= 0x1F || (ch as u32) == 0x7F {
         return false;
     }
-    !matches!(ch, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^')
+    !matches!(
+        ch,
+        '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^'
+    )
 }
 
 /// Trim trailing sentence punctuation and unbalanced closing brackets (`)`, `]`).
@@ -563,7 +558,9 @@ mod tests {
         assert!(is_allowed_url_scheme("http://localhost:8080/path?q=1#frag"));
         assert!(is_allowed_url_scheme("HTTPS://EXAMPLE.COM/A"));
         assert!(is_allowed_url_scheme("mailto:ivan@example.com"));
-        assert!(is_allowed_url_scheme("MAILTO:user+tag@sub.example.org?subject=hi"));
+        assert!(is_allowed_url_scheme(
+            "MAILTO:user+tag@sub.example.org?subject=hi"
+        ));
 
         // Rejected schemes & malformed URLs.
         assert!(!is_allowed_url_scheme("file:///etc/passwd"));
@@ -599,19 +596,32 @@ mod tests {
         let l0 = link_at_cell(&s, 0, 10).expect("https link");
         assert_eq!(l0.url, "https://example.com/a/b");
         assert_eq!(l0.kind, LinkKind::PlainUrl);
-        assert_eq!((l0.start_row, l0.start_col, l0.end_row, l0.end_col), (0, 5, 0, 28));
-        assert_eq!(link_at_cell(&s, 0, 4), None, "opening paren is not part of link");
+        assert_eq!(
+            (l0.start_row, l0.start_col, l0.end_row, l0.end_col),
+            (0, 5, 0, 28)
+        );
+        assert_eq!(
+            link_at_cell(&s, 0, 4),
+            None,
+            "opening paren is not part of link"
+        );
         assert_eq!(link_at_cell(&s, 0, 28), None, "closing paren is trimmed");
 
         // Row 1: balanced parens preserved inside URL.
         let l1 = link_at_cell(&s, 1, 20).expect("wiki link");
         assert_eq!(l1.url, "https://en.wikipedia.org/wiki/Rust_(lang)");
-        assert_eq!((l1.start_row, l1.start_col, l1.end_row, l1.end_col), (1, 5, 1, 46));
+        assert_eq!(
+            (l1.start_row, l1.start_col, l1.end_row, l1.end_col),
+            (1, 5, 1, 46)
+        );
 
         // Row 2: mailto with trailing comma trimmed.
         let l2 = link_at_cell(&s, 2, 12).expect("mailto link");
         assert_eq!(l2.url, "mailto:dev@glyph3d.dev");
-        assert_eq!((l2.start_row, l2.start_col, l2.end_row, l2.end_col), (2, 8, 2, 30));
+        assert_eq!(
+            (l2.start_row, l2.start_col, l2.end_row, l2.end_col),
+            (2, 8, 2, 30)
+        );
 
         // Row 3: file:// rejected and mid-word `foohttps://` ignored.
         assert_eq!(link_at_cell(&s, 3, 12), None);
@@ -708,12 +718,29 @@ mod tests {
                 ("https://a.co", false),
             ],
         );
-        screen.hyperlinks.push("https://glyph3d.dev/direct".to_owned());
+        screen
+            .hyperlinks
+            .push("https://glyph3d.dev/direct".to_owned());
         screen.hyperlinks.push("file:///etc/passwd".to_owned());
         screen.link_spans = vec![
-            term_cells::LinkSpan { row: 0, start_col: 6, end_col: 12, link_id: 0 },
-            term_cells::LinkSpan { row: 1, start_col: 0, end_col: 4, link_id: 0 },
-            term_cells::LinkSpan { row: 2, start_col: 0, end_col: 12, link_id: 1 },
+            term_cells::LinkSpan {
+                row: 0,
+                start_col: 6,
+                end_col: 12,
+                link_id: 0,
+            },
+            term_cells::LinkSpan {
+                row: 1,
+                start_col: 0,
+                end_col: 4,
+                link_id: 0,
+            },
+            term_cells::LinkSpan {
+                row: 2,
+                start_col: 0,
+                end_col: 12,
+                link_id: 1,
+            },
         ];
 
         assert_eq!(ScreenView::hyperlink_at(&screen, 0, 5), None);

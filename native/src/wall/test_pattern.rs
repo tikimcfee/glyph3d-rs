@@ -3,10 +3,10 @@
 
 use glam::Vec2;
 use glyph_font::{FamilyId, FontAtlas};
-use term_cells::{CLUSTER_BASE, Cell, Cursor, CursorShape, Screen, attrs, rgb};
+use term_cells::{attrs, rgb, Cell, Cursor, CursorShape, Screen, CLUSTER_BASE};
 
 use super::cell::CellSelection;
-use super::labels::{Label, LabelHeight, measure_label_width};
+use super::labels::{measure_label_width, Label, LabelHeight};
 use super::metrics::{CellMetrics, WorldRect};
 use super::paper::PaperStyle;
 use super::shapes::{Corners, DashStyle, LeaderShape, PolygonShape, RectShape, Shape};
@@ -23,7 +23,12 @@ pub struct RunStyle {
 
 impl RunStyle {
     pub const fn fg(fg: u32) -> Self {
-        Self { fg, bg: 0, ul: 0, attrs: 0 }
+        Self {
+            fg,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+        }
     }
 
     pub const fn with_bg(mut self, bg: u32) -> Self {
@@ -81,7 +86,13 @@ pub fn write_run(screen: &mut Screen, row: u16, mut col: u16, text: &str, style:
 }
 
 /// Write a multi-codepoint cluster (e.g. ZWJ emoji sequence) as a 2-column cell.
-pub fn write_cluster(screen: &mut Screen, row: u16, col: u16, cluster: &str, style: RunStyle) -> u16 {
+pub fn write_cluster(
+    screen: &mut Screen,
+    row: u16,
+    col: u16,
+    cluster: &str,
+    style: RunStyle,
+) -> u16 {
     if col + 1 >= screen.cols {
         return col;
     }
@@ -162,7 +173,13 @@ pub fn build_primary_screen() -> Screen {
     let blue = rgb(0x3d, 0x59, 0xa1);
 
     // Row 0: title banner
-    write_run(&mut s, 0, 1, "glyph3d wall cell renderer ", RunStyle::fg(cyan).with_attrs(attrs::BOLD));
+    write_run(
+        &mut s,
+        0,
+        1,
+        "glyph3d wall cell renderer ",
+        RunStyle::fg(cyan).with_attrs(attrs::BOLD),
+    );
     write_run(&mut s, 0, 28, "--wall-test-pattern", RunStyle::fg(green));
 
     // Row 2: palette text colours
@@ -180,11 +197,23 @@ pub fn build_primary_screen() -> Screen {
     c = write_run(&mut s, 4, c, "Fills: ", RunStyle::fg(fg));
     c = write_run(&mut s, 4, c, " ADDED ", RunStyle::fg(dark).with_bg(green));
     c = write_run(&mut s, 4, c, " ", RunStyle::fg(fg));
-    c = write_run(&mut s, 4, c, " REMOVED ", RunStyle::fg(rgb(0xff, 0xff, 0xff)).with_bg(rgb(0xb8, 0x2d, 0x45)));
+    c = write_run(
+        &mut s,
+        4,
+        c,
+        " REMOVED ",
+        RunStyle::fg(rgb(0xff, 0xff, 0xff)).with_bg(rgb(0xb8, 0x2d, 0x45)),
+    );
     c = write_run(&mut s, 4, c, " ", RunStyle::fg(fg));
     c = write_run(&mut s, 4, c, " INFO ", RunStyle::fg(dark).with_bg(cyan));
     c = write_run(&mut s, 4, c, " ", RunStyle::fg(fg));
-    write_run(&mut s, 4, c, " #24283b ", RunStyle::fg(fg).with_bg(rgb(0x24, 0x28, 0x3b)));
+    write_run(
+        &mut s,
+        4,
+        c,
+        " #24283b ",
+        RunStyle::fg(fg).with_bg(rgb(0x24, 0x28, 0x3b)),
+    );
 
     // Row 6: underline styles (single, double, curly)
     c = 1;
@@ -210,9 +239,9 @@ pub fn build_primary_screen() -> Screen {
         6,
         c,
         "curly spell",
-        RunStyle::fg(fg)
-            .with_ul(red)
-            .with_attrs((attrs::UNDERLINE_CURLY << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR),
+        RunStyle::fg(fg).with_ul(red).with_attrs(
+            (attrs::UNDERLINE_CURLY << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR,
+        ),
     );
 
     // Row 8: dotted, dashed, coloured underline
@@ -239,25 +268,49 @@ pub fn build_primary_screen() -> Screen {
         8,
         c,
         "sgr58 cyan",
-        RunStyle::fg(fg)
-            .with_ul(cyan)
-            .with_attrs((attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR),
+        RunStyle::fg(fg).with_ul(cyan).with_attrs(
+            (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR,
+        ),
     );
 
     // Row 10: strikethrough, overline, dim
     c = 1;
     c = write_run(&mut s, 10, c, "Styles: ", RunStyle::fg(fg));
-    c = write_run(&mut s, 10, c, "strikethrough", RunStyle::fg(red).with_attrs(attrs::STRIKE));
+    c = write_run(
+        &mut s,
+        10,
+        c,
+        "strikethrough",
+        RunStyle::fg(red).with_attrs(attrs::STRIKE),
+    );
     c = write_run(&mut s, 10, c, "  ", RunStyle::fg(fg));
-    c = write_run(&mut s, 10, c, "overline run", RunStyle::fg(green).with_attrs(attrs::OVERLINE));
+    c = write_run(
+        &mut s,
+        10,
+        c,
+        "overline run",
+        RunStyle::fg(green).with_attrs(attrs::OVERLINE),
+    );
     c = write_run(&mut s, 10, c, "  ", RunStyle::fg(fg));
-    write_run(&mut s, 10, c, "dim faint text", RunStyle::fg(fg).with_attrs(attrs::DIM));
+    write_run(
+        &mut s,
+        10,
+        c,
+        "dim faint text",
+        RunStyle::fg(fg).with_attrs(attrs::DIM),
+    );
 
     // Row 12: varied sparse emoji (single, adjacent full-bleed squares, flag, skin tone,
     // keycap, VS16 vs VS15 heart, ZWJ family + curly underline, adjacent cell fill)
     c = 1;
     c = write_run(&mut s, 12, c, "Emoji: ", RunStyle::fg(fg));
-    c = write_run(&mut s, 12, c, "🚀", RunStyle::fg(fg).with_bg(rgb(0x28, 0x34, 0x57)));
+    c = write_run(
+        &mut s,
+        12,
+        c,
+        "🚀",
+        RunStyle::fg(fg).with_bg(rgb(0x28, 0x34, 0x57)),
+    );
     c = write_run(&mut s, 12, c, "X", RunStyle::fg(dark).with_bg(green));
     c = write_run(&mut s, 12, c, " 🐀🔥🎉🦀🌈🍕🟥🟦 ", RunStyle::fg(fg));
     c = write_cluster(&mut s, 12, c, "\u{1F1FA}\u{1F1F8}", RunStyle::fg(fg));
@@ -274,7 +327,9 @@ pub fn build_primary_screen() -> Screen {
         RunStyle::fg(fg)
             .with_bg(rgb(0x1f, 0x3b, 0x32))
             .with_ul(yellow)
-            .with_attrs((attrs::UNDERLINE_CURLY << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR),
+            .with_attrs(
+                (attrs::UNDERLINE_CURLY << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR,
+            ),
     );
     write_run(&mut s, 12, c, " zwj", RunStyle::fg(fg));
 
@@ -282,8 +337,20 @@ pub fn build_primary_screen() -> Screen {
     c = 1;
     c = write_run(&mut s, 14, c, "Faces: ", RunStyle::fg(fg));
     c = write_run(&mut s, 14, c, "Regular ", RunStyle::fg(fg));
-    c = write_run(&mut s, 14, c, "Bold ", RunStyle::fg(cyan).with_attrs(attrs::BOLD));
-    c = write_run(&mut s, 14, c, "Italic ", RunStyle::fg(yellow).with_attrs(attrs::ITALIC));
+    c = write_run(
+        &mut s,
+        14,
+        c,
+        "Bold ",
+        RunStyle::fg(cyan).with_attrs(attrs::BOLD),
+    );
+    c = write_run(
+        &mut s,
+        14,
+        c,
+        "Italic ",
+        RunStyle::fg(yellow).with_attrs(attrs::ITALIC),
+    );
     c = write_run(
         &mut s,
         14,
@@ -294,22 +361,46 @@ pub fn build_primary_screen() -> Screen {
     c = write_run(&mut s, 14, c, "caf", RunStyle::fg(green));
     c = write_narrow_cluster(&mut s, 14, c, "e\u{0301}", RunStyle::fg(green));
     c = write_run(&mut s, 14, c, " ", RunStyle::fg(fg));
-    c = write_narrow_cluster(&mut s, 14, c, "x\u{0301}", RunStyle::fg(orange).with_attrs(attrs::BOLD));
+    c = write_narrow_cluster(
+        &mut s,
+        14,
+        c,
+        "x\u{0301}",
+        RunStyle::fg(orange).with_attrs(attrs::BOLD),
+    );
     c = write_run(&mut s, 14, c, " ", RunStyle::fg(fg));
     c = write_narrow_cluster(&mut s, 14, c, "q\u{0308}\u{0304}", RunStyle::fg(cyan));
     c = write_run(&mut s, 14, c, " ", RunStyle::fg(fg));
-    write_narrow_cluster(&mut s, 14, c, "n\u{0303}", RunStyle::fg(red).with_attrs(attrs::ITALIC));
+    write_narrow_cluster(
+        &mut s,
+        14,
+        c,
+        "n\u{0303}",
+        RunStyle::fg(red).with_attrs(attrs::ITALIC),
+    );
 
     // Rows 16..18: seamless box drawing (light/double/heavy), blocks, shades, and powerline glyphs
     c = 1;
     c = write_run(&mut s, 16, c, "╭───┬───╮ ╔═══╗ ┏━━━┓ ", RunStyle::fg(cyan));
     c = write_run(&mut s, 16, c, "████", RunStyle::fg(green));
     c = write_run(&mut s, 16, c, "▓▒░ ", RunStyle::fg(yellow));
-    c = write_run(&mut s, 16, c, " main ", RunStyle::fg(dark).with_bg(cyan).with_attrs(attrs::BOLD));
+    c = write_run(
+        &mut s,
+        16,
+        c,
+        " main ",
+        RunStyle::fg(dark).with_bg(cyan).with_attrs(attrs::BOLD),
+    );
     c = write_run(&mut s, 16, c, "\u{E0B0}", RunStyle::fg(cyan).with_bg(blue));
     c = write_run(&mut s, 16, c, " wall ", RunStyle::fg(fg).with_bg(blue));
     c = write_run(&mut s, 16, c, "\u{E0B0}", RunStyle::fg(blue).with_bg(green));
-    c = write_run(&mut s, 16, c, " ok ", RunStyle::fg(dark).with_bg(green).with_attrs(attrs::BOLD));
+    c = write_run(
+        &mut s,
+        16,
+        c,
+        " ok ",
+        RunStyle::fg(dark).with_bg(green).with_attrs(attrs::BOLD),
+    );
     write_run(&mut s, 16, c, "\u{E0B0}", RunStyle::fg(green));
 
     c = 1;
@@ -319,7 +410,13 @@ pub fn build_primary_screen() -> Screen {
     c = write_run(&mut s, 17, c, "▁▂▃▄▅▆▇█ ", RunStyle::fg(green));
     c = write_run(&mut s, 17, c, "\u{E0B2}", RunStyle::fg(magenta));
     c = write_run(&mut s, 17, c, " neon ", RunStyle::fg(dark).with_bg(magenta));
-    c = write_run(&mut s, 17, c, "\u{E0B3}", RunStyle::fg(dark).with_bg(magenta));
+    c = write_run(
+        &mut s,
+        17,
+        c,
+        "\u{E0B3}",
+        RunStyle::fg(dark).with_bg(magenta),
+    );
     c = write_run(&mut s, 17, c, " utf8 ", RunStyle::fg(dark).with_bg(magenta));
     write_run(&mut s, 17, c, "\u{E0B0}", RunStyle::fg(magenta));
 
@@ -327,7 +424,13 @@ pub fn build_primary_screen() -> Screen {
     c = write_run(&mut s, 18, c, "╰───┴───╯ ╚═══╝ ┗━━━┛ ", RunStyle::fg(cyan));
     c = write_run(&mut s, 18, c, "████", RunStyle::fg(green));
     c = write_run(&mut s, 18, c, "░▒▓ ", RunStyle::fg(yellow));
-    write_run(&mut s, 18, c, "zero-seam sprites \u{E0B1} powerline", RunStyle::fg(fg));
+    write_run(
+        &mut s,
+        18,
+        c,
+        "zero-seam sprites \u{E0B1} powerline",
+        RunStyle::fg(fg),
+    );
 
     // Row 20: prompt + cursor on 'w'
     c = 1;
@@ -432,12 +535,28 @@ pub fn build_overlapping_test_pattern(metrics: CellMetrics) -> Vec<TestPatternTe
     let blue = rgb(0x82, 0xaa, 0xff);
     let teal = rgb(0x4f, 0xd6, 0xbe);
     let coral = rgb(0xff, 0x75, 0x7f);
-    write_run(&mut back, 0, 1, "Terminal 1 (z = 1.0, selected, in group)", RunStyle::fg(blue));
+    write_run(
+        &mut back,
+        0,
+        1,
+        "Terminal 1 (z = 1.0, selected, in group)",
+        RunStyle::fg(blue),
+    );
     write_run(&mut back, 2, 1, "Hollow cursor -> ", RunStyle::fg(fg1));
     write_run(&mut back, 2, 18, "unfocused cell", RunStyle::fg(teal));
-    write_run(&mut back, 4, 1, "Overlapped lower-right by z=3 primary:", RunStyle::fg(fg1).with_attrs(attrs::DIM));
+    write_run(
+        &mut back,
+        4,
+        1,
+        "Overlapped lower-right by z=3 primary:",
+        RunStyle::fg(fg1).with_attrs(attrs::DIM),
+    );
     for r in 6..12u16 {
-        let bg = if r % 2 == 0 { rgb(0x22, 0x2c, 0x45) } else { rgb(0x2c, 0x1f, 0x38) };
+        let bg = if r % 2 == 0 {
+            rgb(0x22, 0x2c, 0x45)
+        } else {
+            rgb(0x2c, 0x1f, 0x38)
+        };
         write_run(
             &mut back,
             r,
@@ -462,8 +581,20 @@ pub fn build_overlapping_test_pattern(metrics: CellMetrics) -> Vec<TestPatternTe
     let fg2 = mid.default_fg;
     let amber = rgb(0xf0, 0xb4, 0x5a);
     let mint = rgb(0x6e, 0xe7, 0xa0);
-    write_run(&mut mid, 0, 1, "Terminal 2 (scale = 0.5, in group)", RunStyle::fg(amber));
-    write_run(&mut mid, 2, 1, "Half-scale cells, fills, lines & cursor", RunStyle::fg(fg2));
+    write_run(
+        &mut mid,
+        0,
+        1,
+        "Terminal 2 (scale = 0.5, in group)",
+        RunStyle::fg(amber),
+    );
+    write_run(
+        &mut mid,
+        2,
+        1,
+        "Half-scale cells, fills, lines & cursor",
+        RunStyle::fg(fg2),
+    );
     write_run(&mut mid, 4, 1, "Cursor: ", RunStyle::fg(fg2));
     write_run(&mut mid, 4, 9, "half-scale hollow", RunStyle::fg(mint));
     write_run(&mut mid, 6, 1, "Mixed: ", RunStyle::fg(fg2));
@@ -614,7 +745,11 @@ pub fn build_test_pattern_chrome(
     terminals: &[ChromeTerminalInfo<'_>],
 ) -> TestPatternChrome {
     let paper = PaperStyle::default();
-    let safe_zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 20.0 };
+    let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        20.0
+    };
     let bar_h = (TITLE_BAR_PX / safe_zoom).min(TITLE_BAR_MAX_WORLD);
 
     let mut shapes = Vec::new();
@@ -775,7 +910,10 @@ pub fn build_test_pattern_chrome(
         labels.push(
             Label::new(
                 text,
-                Vec2::new(pill.min.x + pad_x_px / safe_zoom, pill.center().y + 0.5 * text_h_world),
+                Vec2::new(
+                    pill.min.x + pad_x_px / safe_zoom,
+                    pill.center().y + 0.5 * text_h_world,
+                ),
                 LabelHeight::ScreenPx(label_px),
                 srgb_hex(0xc4ccd8, 1.0),
                 12.0,

@@ -44,7 +44,9 @@ struct Probe {
 }
 
 /// The parts of a presented frame [`KeyLatency::phases`] times, in order.
-pub const PHASES: [&str; 8] = ["frame", "prep", "acquire", "chrome", "render", "ui", "submit", "present"];
+pub const PHASES: [&str; 8] = [
+    "frame", "prep", "acquire", "chrome", "render", "ui", "submit", "present",
+];
 
 /// The probe and its samples.
 #[derive(Debug, Default)]
@@ -85,7 +87,13 @@ impl KeyLatency {
             }
         }
         self.counts.keys += 1;
-        self.probe = Some(Probe { id: id.to_owned(), generation, sent: now, echoed: None, stale: 0 });
+        self.probe = Some(Probe {
+            id: id.to_owned(),
+            generation,
+            sent: now,
+            echoed: None,
+            stale: 0,
+        });
     }
 
     /// The window took in what the sessions published; `generation_of` is a
@@ -191,12 +199,20 @@ impl KeyLatency {
         if n == 0 {
             return "phases n=0".to_string();
         }
-        let mut out = format!("phases n={n} ui_reused={} ui_ran={} (ms p50/p95/max)", self.ui_reused, self.ui_ran);
+        let mut out = format!(
+            "phases n={n} ui_reused={} ui_ran={} (ms p50/p95/max)",
+            self.ui_reused, self.ui_ran
+        );
         for (i, name) in PHASES.iter().enumerate() {
             let mut v: Vec<f32> = self.phase_ms.iter().map(|p| p[i]).collect();
             v.sort_by(f32::total_cmp);
             let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
-            out.push_str(&format!(" {name}={:.2}/{:.2}/{:.2}", at(0.5), at(0.95), v[n - 1]));
+            out.push_str(&format!(
+                " {name}={:.2}/{:.2}/{:.2}",
+                at(0.5),
+                at(0.95),
+                v[n - 1]
+            ));
         }
         if !self.dt_ms.is_empty() {
             let mut dt = self.dt_ms.clone();
@@ -232,7 +248,9 @@ impl KeyLatency {
     pub fn report(&self) -> String {
         let n = self.samples.len();
         let c = &self.counts;
-        let rate = c.since.map_or(0.0, |t| c.presented as f64 / t.elapsed().as_secs_f64().max(1e-3));
+        let rate = c.since.map_or(0.0, |t| {
+            c.presented as f64 / t.elapsed().as_secs_f64().max(1e-3)
+        });
         if n == 0 {
             return format!(
                 "latency n=0 keys={} echoes={} given_up={} offscreen_frames={} presented={} ({rate:.1}/s)",
@@ -240,7 +258,11 @@ impl KeyLatency {
             );
         }
         let part = |f: fn(&Sample) -> Duration| {
-            let mut v: Vec<f64> = self.samples.iter().map(|s| f(s).as_secs_f64() * 1e3).collect();
+            let mut v: Vec<f64> = self
+                .samples
+                .iter()
+                .map(|s| f(s).as_secs_f64() * 1e3)
+                .collect();
             v.sort_by(f64::total_cmp);
             let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
             format!("{:.2}/{:.2}/{:.2}", at(0.5), at(0.95), v[v.len() - 1])
@@ -287,7 +309,9 @@ mod tests {
             "{said}"
         );
         lat.reset();
-        assert!(lat.report().starts_with("latency n=0 keys=0 echoes=0 given_up=0 offscreen_frames=0 presented=0 "));
+        assert!(lat
+            .report()
+            .starts_with("latency n=0 keys=0 echoes=0 given_up=0 offscreen_frames=0 presented=0 "));
     }
 
     #[test]
@@ -298,6 +322,8 @@ mod tests {
         lat.pumped(t0 + ECHO_GIVE_UP, |_| Some(1));
         lat.frame_started(t0 + ECHO_GIVE_UP);
         lat.frame_done(t0 + ECHO_GIVE_UP, true);
-        assert!(lat.report().starts_with("latency n=0 keys=1 echoes=0 given_up=1 offscreen_frames=0 presented=1 "));
+        assert!(lat
+            .report()
+            .starts_with("latency n=0 keys=1 echoes=0 given_up=1 offscreen_frames=0 presented=1 "));
     }
 }

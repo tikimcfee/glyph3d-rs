@@ -1,15 +1,15 @@
 use bevy_ecs::prelude::*;
 
-use super::{SpatialScene, ChildOf, LocalBounds, Transform, SceneMeshMaterial, GlyphGroupBinding, SceneMeshKind, LayoutZoneEntity, FileCard};
+use super::{
+    ChildOf, FileCard, GlyphGroupBinding, LayoutZoneEntity, LocalBounds, SceneMeshKind,
+    SceneMeshMaterial, SpatialScene, Transform,
+};
 
 impl SpatialScene {
     /// Spawn a root organizational transform entity.
     pub fn spawn_root(&mut self, name: impl Into<String>) -> Entity {
         self.world
-            .spawn((
-                Transform::IDENTITY,
-                Name::new(name.into()),
-            ))
+            .spawn((Transform::IDENTITY, Name::new(name.into())))
             .id()
     }
 
@@ -21,11 +21,7 @@ impl SpatialScene {
         name: impl Into<String>,
     ) -> Entity {
         self.world
-            .spawn((
-                transform,
-                ChildOf(parent),
-                Name::new(name.into()),
-            ))
+            .spawn((transform, ChildOf(parent), Name::new(name.into())))
             .id()
     }
 
@@ -85,7 +81,10 @@ impl SpatialScene {
     }
 
     /// Spawn a code file card entity with glyph group binding.
-    #[expect(clippy::too_many_arguments, reason = "a spawn constructor: its parameters are the card's fields")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a spawn constructor: its parameters are the card's fields"
+    )]
     pub fn spawn_file_card(
         &mut self,
         parent: Entity,

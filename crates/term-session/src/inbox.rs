@@ -46,7 +46,9 @@ impl SessionInbox {
         let weight = event_byte_weight(&event);
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         // Always admit the first item when empty so a single large REPAINT (> max_bytes) never deadlocks.
-        while !guard.closed && !guard.items.is_empty() && guard.queued_bytes + weight > self.max_bytes
+        while !guard.closed
+            && !guard.items.is_empty()
+            && guard.queued_bytes + weight > self.max_bytes
         {
             guard = self.not_full.wait(guard).expect("inbox mutex poisoned");
         }

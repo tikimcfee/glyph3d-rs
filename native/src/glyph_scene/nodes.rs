@@ -84,7 +84,10 @@ pub(crate) fn upload_runs(rows: &[u32], len: u32) -> Vec<Range<u32>> {
     match plan_upload(rows, len) {
         UploadPlan::None => Vec::new(),
         UploadPlan::Full => std::iter::once(0..len).collect(),
-        UploadPlan::Runs(runs) => runs.into_iter().map(|(first, n)| first..first + n).collect(),
+        UploadPlan::Runs(runs) => runs
+            .into_iter()
+            .map(|(first, n)| first..first + n)
+            .collect(),
     }
 }
 
@@ -95,13 +98,18 @@ pub(crate) fn run_rows(runs: &[Range<u32>]) -> usize {
 
 #[cfg(feature = "wgpu")]
 /// Write `runs` of a host table `data` (`row_bytes` a row) into `buffer`.
-pub(super) fn write_runs(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[u8], row_bytes: usize, runs: &[Range<u32>]) {
+pub(super) fn write_runs(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    data: &[u8],
+    row_bytes: usize,
+    runs: &[Range<u32>],
+) {
     for r in runs {
         let (a, b) = (r.start as usize * row_bytes, r.end as usize * row_bytes);
         queue.write_buffer(buffer, a as u64, &data[a..b]);
     }
 }
-
 
 /// A row's columns as (local, post scale, appearance). A uniform scale (all
 /// three bit-equal) is the inherited uniform scale with post 1; anything
@@ -111,16 +119,34 @@ fn decompose(row: &GroupRow) -> (Similarity, [f32; 3], Appearance) {
     let c = &row.cols;
     let s = [c[3][0], c[3][1], c[3][2]];
     let uniform = s[0].to_bits() == s[1].to_bits() && s[1].to_bits() == s[2].to_bits();
-    let local = Similarity { translation: [c[0][0], c[0][1], c[0][2]], scale: if uniform { s[0] } else { 1.0 }, rotation: c[1] };
+    let local = Similarity {
+        translation: [c[0][0], c[0][1], c[0][2]],
+        scale: if uniform { s[0] } else { 1.0 },
+        rotation: c[1],
+    };
     let post = if uniform { [1.0; 3] } else { s };
-    (local, post, Appearance { tint: c[2], blend: c[3][3], ..Appearance::IDENTITY })
+    (
+        local,
+        post,
+        Appearance {
+            tint: c[2],
+            blend: c[3][3],
+            ..Appearance::IDENTITY
+        },
+    )
 }
 
 /// The appearance columns an external writer put in a row (bit patterns,
 /// so the change test is exact).
 fn ext_appearance(row: &GroupRow) -> [u32; 5] {
     let c = &row.cols;
-    [c[2][0].to_bits(), c[2][1].to_bits(), c[2][2].to_bits(), c[2][3].to_bits(), c[3][3].to_bits()]
+    [
+        c[2][0].to_bits(),
+        c[2][1].to_bits(),
+        c[2][2].to_bits(),
+        c[2][3].to_bits(),
+        c[3][3].to_bits(),
+    ]
 }
 
 pub(crate) struct GroupNodes {
@@ -161,7 +187,9 @@ impl GroupNodes {
 
     fn cpu_only(groups: &[GroupRow]) -> Self {
         let mut tables = NodeTables::default();
-        let root = tables.insert(None, Similarity::IDENTITY, Appearance::IDENTITY).expect("a fresh pool accepts a root");
+        let root = tables
+            .insert(None, Similarity::IDENTITY, Appearance::IDENTITY)
+            .expect("a fresh pool accepts a root");
         let mut this = Self {
             tables: RefCell::new(tables),
             rows: RefCell::new(Vec::with_capacity(groups.len())),
@@ -189,7 +217,9 @@ impl GroupNodes {
         self.unsent.get_mut().push(gid);
         let (local, post, app) = decompose(row);
         let t = &mut self.tables.get_mut();
-        let h = t.insert(Some(self.root), local, app).expect("the root is live");
+        let h = t
+            .insert(Some(self.root), local, app)
+            .expect("the root is live");
         if post != [1.0; 3] {
             t.set_post_scale(h, post).expect("just inserted");
         }
@@ -222,12 +252,28 @@ impl GroupNodes {
     /// Move group `gid` by a WORLD-space delta: converted into its parent's
     /// frame (the identity root today, where the conversion is exact).
     pub(crate) fn translate(&mut self, gid: u32, d: [f32; 3]) -> bool {
-        let Some(&h) = self.nodes.get(gid as usize) else { return false };
+        let Some(&h) = self.nodes.get(gid as usize) else {
+            return false;
+        };
         let t = &mut self.tables.get_mut();
-        let dl = t.parent_world(h).expect("group nodes stay live").world_delta_to_local(d);
+        let dl = t
+            .parent_world(h)
+            .expect("group nodes stay live")
+            .world_delta_to_local(d);
         let l = t.local(h).expect("group nodes stay live");
-        let moved = [l.translation[0] + dl[0], l.translation[1] + dl[1], l.translation[2] + dl[2]];
-        t.set_local(h, Similarity { translation: moved, ..l }).expect("live");
+        let moved = [
+            l.translation[0] + dl[0],
+            l.translation[1] + dl[1],
+            l.translation[2] + dl[2],
+        ];
+        t.set_local(
+            h,
+            Similarity {
+                translation: moved,
+                ..l
+            },
+        )
+        .expect("live");
         true
     }
 
@@ -250,19 +296,37 @@ impl GroupNodes {
 
     /// Tint group `gid` (the appearance table only).
     pub(crate) fn set_tint(&mut self, gid: u32, rgb: [f32; 3]) -> bool {
-        let Some(&h) = self.nodes.get(gid as usize) else { return false };
+        let Some(&h) = self.nodes.get(gid as usize) else {
+            return false;
+        };
         let t = &mut self.tables.get_mut();
         let a = t.appearance(h).expect("live");
-        t.set_appearance(h, Appearance { tint: [rgb[0], rgb[1], rgb[2], a.tint[3]], ..a }).expect("live");
+        t.set_appearance(
+            h,
+            Appearance {
+                tint: [rgb[0], rgb[1], rgb[2], a.tint[3]],
+                ..a
+            },
+        )
+        .expect("live");
         true
     }
 
     /// Set group `gid`'s own alpha (hide = 0, show = 1).
     pub(crate) fn set_alpha(&mut self, gid: u32, alpha: f32) -> bool {
-        let Some(&h) = self.nodes.get(gid as usize) else { return false };
+        let Some(&h) = self.nodes.get(gid as usize) else {
+            return false;
+        };
         let t = &mut self.tables.get_mut();
         let a = t.appearance(h).expect("live");
-        t.set_appearance(h, Appearance { tint: [a.tint[0], a.tint[1], a.tint[2], alpha], ..a }).expect("live");
+        t.set_appearance(
+            h,
+            Appearance {
+                tint: [a.tint[0], a.tint[1], a.tint[2], alpha],
+                ..a
+            },
+        )
+        .expect("live");
         true
     }
 
@@ -272,8 +336,12 @@ impl GroupNodes {
     /// row from the tables. The writer overwrote what the GPU holds, so the
     /// row goes up whatever it rebuilds to.
     pub(crate) fn adopt(&mut self, gid: u32) {
-        let Some(&h) = self.nodes.get(gid as usize) else { return };
-        let Some(row) = self.rows.get_mut().get(gid as usize).copied() else { return };
+        let Some(&h) = self.nodes.get(gid as usize) else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut().get(gid as usize).copied() else {
+            return;
+        };
         let (local, post, app) = decompose(&row);
         let ext = ext_appearance(&row);
         let t = &mut self.tables.get_mut();
@@ -296,13 +364,21 @@ impl GroupNodes {
         let mut row = self.row(gid)?;
         let t = self.tables.borrow();
         let (w, alpha) = t.world(h).expect("live");
-        write_row(&mut row, &w, alpha, t.post_scale(h).expect("live").xyz, &t.appearance(h).expect("live"));
+        write_row(
+            &mut row,
+            &w,
+            alpha,
+            t.post_scale(h).expect("live").xyz,
+            &t.appearance(h).expect("live"),
+        );
         Some(row)
     }
 
     /// Rebuild group `gid`'s row from the tables (`composed_row`), at once.
     pub(crate) fn rebuild_row(&mut self, gid: u32) {
-        let Some(new) = self.composed_row(gid) else { return };
+        let Some(new) = self.composed_row(gid) else {
+            return;
+        };
         let row = &mut self.rows.get_mut()[gid as usize];
         if bytemuck::bytes_of(row) != bytemuck::bytes_of(&new) {
             *row = new;
@@ -325,8 +401,12 @@ impl GroupNodes {
         let mut changed = std::mem::take(&mut *self.unsent.borrow_mut());
         let (post, app) = (t.post_rows(), t.appearance_rows());
         for slot in plan.slots(&t) {
-            let Some(gid) = t.slot_group_row(slot) else { continue };
-            let Some(row) = rows.get_mut(gid as usize) else { continue };
+            let Some(gid) = t.slot_group_row(slot) else {
+                continue;
+            };
+            let Some(row) = rows.get_mut(gid as usize) else {
+                continue;
+            };
             let (w, alpha) = t.resolved_world(slot);
             if write_row(row, w, *alpha, post[slot as usize].xyz, &app[slot as usize]) {
                 changed.push(gid);
@@ -344,7 +424,11 @@ impl GroupNodes {
             self.generation.set(self.generation.get() + 1);
         }
         let bytes = run_rows(&runs) * std::mem::size_of::<GroupRow>();
-        let cost = UploadCost { rows: changed.len(), bytes, ms: t0.elapsed().as_secs_f64() * 1e3 };
+        let cost = UploadCost {
+            rows: changed.len(),
+            bytes,
+            ms: t0.elapsed().as_secs_f64() * 1e3,
+        };
         self.last_flush.set((cost, plan.resolved));
         (plan, runs)
     }
@@ -417,7 +501,10 @@ impl GroupNodes {
         let t = self.tables.borrow();
         let (w, _) = t.world(h).ok()?;
         let p = t.post_scale(h).ok()?.xyz;
-        Some((w.translation, [p[0] * w.scale, p[1] * w.scale, p[2] * w.scale]))
+        Some((
+            w.translation,
+            [p[0] * w.scale, p[1] * w.scale, p[2] * w.scale],
+        ))
     }
 
     /// The rows of a move, between frames: every node in the subtrees of
@@ -436,8 +523,12 @@ impl GroupNodes {
         });
         let mut out = Vec::with_capacity(hits.len());
         for (gid, w, alpha, _) in hits {
-            let Some(&h) = self.nodes.get(gid as usize) else { continue };
-            let Some(row) = rows.get_mut(gid as usize) else { continue };
+            let Some(&h) = self.nodes.get(gid as usize) else {
+                continue;
+            };
+            let Some(row) = rows.get_mut(gid as usize) else {
+                continue;
+            };
             let p = t.post_scale(h).expect("live").xyz;
             let a = t.appearance(h).expect("live");
             if write_row(row, &w, alpha, p, &a) {
@@ -454,7 +545,12 @@ impl GroupNodes {
 /// are). Returns whether the row's bytes changed.
 fn write_row(row: &mut GroupRow, w: &Similarity, alpha: f32, p: [f32; 3], a: &Appearance) -> bool {
     let old = *row;
-    row.cols[0] = [w.translation[0], w.translation[1], w.translation[2], row.cols[0][3]];
+    row.cols[0] = [
+        w.translation[0],
+        w.translation[1],
+        w.translation[2],
+        row.cols[0][3],
+    ];
     row.cols[1] = w.rotation;
     row.cols[2] = [a.tint[0], a.tint[1], a.tint[2], alpha];
     row.cols[3] = [p[0] * w.scale, p[1] * w.scale, p[2] * w.scale, a.blend];
@@ -473,11 +569,20 @@ pub(crate) fn read_buffer(ctx: &crate::gpu::GpuContext, src: &wgpu::Buffer, byte
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test readback") });
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test readback"),
+        });
     encoder.copy_buffer_to_buffer(src, 0, &staging, 0, size);
     ctx.queue.submit([encoder.finish()]);
     let slice = staging.slice(..);
-    glyph_field::map_read(&ctx.device, &slice, crate::config::settings().gpu.wait_limit(), "a test's buffer readback");
+    glyph_field::map_read(
+        &ctx.device,
+        &slice,
+        crate::config::settings().gpu.wait_limit(),
+        "a test's buffer readback",
+    );
     let out = slice.get_mapped_range().expect("test readback: range")[..bytes as usize].to_vec();
     staging.unmap();
     out
@@ -488,14 +593,41 @@ mod tests {
     use super::*;
 
     fn row(t: [f32; 3], q: [f32; 4], tint: [f32; 4], s: [f32; 3], blend: f32) -> GroupRow {
-        GroupRow { cols: [[t[0], t[1], t[2], 0.0], q, tint, [s[0], s[1], s[2], blend], [1.0, -1.0, 1.0, 0.0], [0.1, 0.2, 0.3, 0.4]] }
+        GroupRow {
+            cols: [
+                [t[0], t[1], t[2], 0.0],
+                q,
+                tint,
+                [s[0], s[1], s[2], blend],
+                [1.0, -1.0, 1.0, 0.0],
+                [0.1, 0.2, 0.3, 0.4],
+            ],
+        }
     }
 
     fn rows() -> Vec<GroupRow> {
         vec![
-            row([12.5, -167.8, 3.0], [0.0, 0.0, 0.0, 1.0], [0.82, 0.71, 0.55, 1.0], [1.0; 3], 0.0),
-            row([0.0, 0.1, -20.0], [0.1, -0.2, 0.3, 0.927_361_85], [1.0, 1.0, 1.0, 0.0], [0.0086; 3], 1.0),
-            row([7.0, 7.0, 7.0], [0.0, 0.0, 0.0, 1.0], [0.3, 0.6, 0.9, 1.0], [2.0, 0.5, 1.0], 0.0),
+            row(
+                [12.5, -167.8, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.82, 0.71, 0.55, 1.0],
+                [1.0; 3],
+                0.0,
+            ),
+            row(
+                [0.0, 0.1, -20.0],
+                [0.1, -0.2, 0.3, 0.927_361_85],
+                [1.0, 1.0, 1.0, 0.0],
+                [0.0086; 3],
+                1.0,
+            ),
+            row(
+                [7.0, 7.0, 7.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.3, 0.6, 0.9, 1.0],
+                [2.0, 0.5, 1.0],
+                0.0,
+            ),
         ]
     }
 
@@ -510,7 +642,11 @@ mod tests {
         let mut n = GroupNodes::cpu_only(&rows);
         for (gid, r) in rows.iter().enumerate() {
             let back = n.composed_row(gid as u32).unwrap();
-            assert_eq!(bytemuck::bytes_of(&back), bytemuck::bytes_of(r), "row {gid}");
+            assert_eq!(
+                bytemuck::bytes_of(&back),
+                bytemuck::bytes_of(r),
+                "row {gid}"
+            );
         }
         let mut old = rows.clone();
         old[0].cols[0][0] += -12.7;
@@ -530,7 +666,11 @@ mod tests {
         for (gid, want) in old.iter().enumerate() {
             n.rebuild_row(gid as u32);
             let got = n.row(gid as u32).unwrap();
-            assert_eq!(bytemuck::bytes_of(&got), bytemuck::bytes_of(want), "row {gid} after the verbs");
+            assert_eq!(
+                bytemuck::bytes_of(&got),
+                bytemuck::bytes_of(want),
+                "row {gid} after the verbs"
+            );
         }
         assert!(!n.translate(9, [1.0; 3]), "an unknown group is refused");
     }
@@ -555,42 +695,81 @@ mod tests {
         let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test group table"),
             size: 48 * 96,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         ctx.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&rows));
         let mut n = GroupNodes::new(&rows);
         let flush = |n: &GroupNodes| {
             let (plan, runs) = n.prepare();
-            write_runs(&ctx.queue, &buf, bytemuck::cast_slice(&n.rows()), std::mem::size_of::<GroupRow>(), &runs);
+            write_runs(
+                &ctx.queue,
+                &buf,
+                bytemuck::cast_slice(&n.rows()),
+                std::mem::size_of::<GroupRow>(),
+                &runs,
+            );
             (plan.resolved, n.last_flush().0)
         };
         let (resolved, up) = flush(&n);
-        assert_eq!((resolved, up.rows, up.bytes), (41, 0, 0), "the root and every row resolve to the bits they had");
+        assert_eq!(
+            (resolved, up.rows, up.bytes),
+            (41, 0, 0),
+            "the root and every row resolve to the bits they had"
+        );
         n.translate(10, [1.5, -2.0, 0.25]);
         n.set_tint(12, [0.25, 0.5, 0.75]);
         let (_, up) = flush(&n);
-        assert_eq!((up.rows, up.bytes), (2, 3 * 96), "rows 10 and 12, one run across row 11");
+        assert_eq!(
+            (up.rows, up.bytes),
+            (2, 3 * 96),
+            "rows 10 and 12, one run across row 11"
+        );
         // A verb rebuilds its row at once (the readers see it before the
         // flush); the flush still sends it, once.
         n.translate(20, [0.0, 3.0, 0.0]);
         n.rebuild_row(20);
-        assert_eq!(n.row(20).unwrap().cols[0][1], rows[20].cols[0][1] + 3.0, "the table holds the move before the flush");
+        assert_eq!(
+            n.row(20).unwrap().cols[0][1],
+            rows[20].cols[0][1] + 3.0,
+            "the table holds the move before the flush"
+        );
         let (_, up) = flush(&n);
-        assert_eq!((up.rows, up.bytes), (1, 96), "a row rebuilt between frames goes up at the flush");
+        assert_eq!(
+            (up.rows, up.bytes),
+            (1, 96),
+            "a row rebuilt between frames goes up at the flush"
+        );
         let mut extra = GroupRow::identity([4.0, 5.0, 6.0]);
         extra.cols[5] = [0.9, 0.1, 0.2, 1.0];
         n.push_row(&extra);
         let (_, up) = flush(&n);
-        assert_eq!((up.rows, up.bytes), (1, 96), "an allocated row goes up whole");
+        assert_eq!(
+            (up.rows, up.bytes),
+            (1, 96),
+            "an allocated row goes up whole"
+        );
         assert_eq!(flush(&n).1.bytes, 0, "a settled frame uploads nothing");
         let back: Vec<GroupRow> = bytemuck::cast_slice(&read_buffer(&ctx, &buf, 41 * 96)).to_vec();
         for (gid, got) in back.iter().enumerate() {
             let want = n.row(gid as u32).unwrap();
-            assert_eq!(bytemuck::bytes_of(got), bytemuck::bytes_of(&want), "row {gid} on the GPU");
-            assert_eq!(bytemuck::bytes_of(&want), bytemuck::bytes_of(&n.composed_row(gid as u32).unwrap()), "row {gid} is the tree's");
+            assert_eq!(
+                bytemuck::bytes_of(got),
+                bytemuck::bytes_of(&want),
+                "row {gid} on the GPU"
+            );
+            assert_eq!(
+                bytemuck::bytes_of(&want),
+                bytemuck::bytes_of(&n.composed_row(gid as u32).unwrap()),
+                "row {gid} is the tree's"
+            );
         }
-        assert_eq!(back[40].cols[5], extra.cols[5], "the background is the row's own");
+        assert_eq!(
+            back[40].cols[5], extra.cols[5],
+            "the background is the row's own"
+        );
     }
 
     /// E4: an external writer that moves a group carries its transform in,
@@ -609,15 +788,27 @@ mod tests {
         synced.cols[0] = [40.0, 2.0, -3.0, 0.0];
         n.external_rows()[0] = synced;
         n.adopt(0);
-        assert_eq!(n.row(0).unwrap().cols[0], [40.0, 2.0, -3.0, 0.0], "the move is taken");
-        assert_eq!(n.row(0).unwrap().cols[2], [1.0, 0.0, 0.0, 0.0], "the verb's tint and hide survive");
+        assert_eq!(
+            n.row(0).unwrap().cols[0],
+            [40.0, 2.0, -3.0, 0.0],
+            "the move is taken"
+        );
+        assert_eq!(
+            n.row(0).unwrap().cols[2],
+            [1.0, 0.0, 0.0, 0.0],
+            "the verb's tint and hide survive"
+        );
         // The writer hides the group itself (its sync writes alpha 0, scale 0).
         let mut hidden = synced;
         hidden.cols[2] = [0.0; 4];
         hidden.cols[3] = [0.0; 4];
         n.external_rows()[0] = hidden;
         n.adopt(0);
-        assert_eq!(n.row(0).unwrap().cols[2], [0.0; 4], "a change the writer made lands");
+        assert_eq!(
+            n.row(0).unwrap().cols[2],
+            [0.0; 4],
+            "a change the writer made lands"
+        );
         assert_eq!(n.len(), 3);
     }
 
@@ -635,22 +826,53 @@ mod tests {
         let root = n.root();
         let (g0, g2) = (n.node(0).unwrap(), n.node(2).unwrap());
         let t = n.tables_mut();
-        let parent = t.insert(Some(root), Similarity { scale: 0.25, ..Similarity::from_translation([3.0, -4.0, 5.0]) }, Appearance::IDENTITY).unwrap();
+        let parent = t
+            .insert(
+                Some(root),
+                Similarity {
+                    scale: 0.25,
+                    ..Similarity::from_translation([3.0, -4.0, 5.0])
+                },
+                Appearance::IDENTITY,
+            )
+            .unwrap();
         t.reparent(g0, Some(parent)).unwrap();
         t.reparent(g2, Some(parent)).unwrap();
         n.defer_rows(&[parent]);
         n.defer_rows(&[parent, g0]);
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&n.rows()), bytemuck::cast_slice::<_, u8>(&rows), "deferred: nothing written yet");
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&n.rows()),
+            bytemuck::cast_slice::<_, u8>(&rows),
+            "deferred: nothing written yet"
+        );
         assert_eq!(n.sync_rows(), 2, "each moved group's row once");
         let groups = n.rows().clone();
         for gid in 0..3u32 {
             let want = n.composed_row(gid).unwrap();
-            assert_eq!(bytemuck::bytes_of(&groups[gid as usize]), bytemuck::bytes_of(&want), "row {gid}");
+            assert_eq!(
+                bytemuck::bytes_of(&groups[gid as usize]),
+                bytemuck::bytes_of(&want),
+                "row {gid}"
+            );
         }
         assert_ne!(groups[0].cols[0], rows[0].cols[0], "the nested row moved");
         assert_eq!(n.sync_rows(), 0, "nothing waits after a sync");
         let off = n.world_offset_scale(2).unwrap();
-        assert_eq!(off.0, [groups[2].cols[0][0], groups[2].cols[0][1], groups[2].cols[0][2]]);
-        assert_eq!(off.1, [groups[2].cols[3][0], groups[2].cols[3][1], groups[2].cols[3][2]]);
+        assert_eq!(
+            off.0,
+            [
+                groups[2].cols[0][0],
+                groups[2].cols[0][1],
+                groups[2].cols[0][2]
+            ]
+        );
+        assert_eq!(
+            off.1,
+            [
+                groups[2].cols[3][0],
+                groups[2].cols[3][1],
+                groups[2].cols[3][2]
+            ]
+        );
     }
 }

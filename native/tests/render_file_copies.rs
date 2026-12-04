@@ -64,7 +64,9 @@ fn quadrant_diff(a: &image::RgbaImage, b: &image::RgbaImage, right: bool, bottom
     let (w, h) = a.dimensions();
     let xs = if right { w / 2..w } else { 0..w / 2 };
     let ys = if bottom { h / 2..h } else { 0..h / 2 };
-    ys.flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| a.get_pixel(x, y) != b.get_pixel(x, y)).count()
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| a.get_pixel(x, y) != b.get_pixel(x, y))
+        .count()
 }
 
 #[test]
@@ -73,10 +75,19 @@ fn copies_tile_in_every_field() {
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     for field in glyph_field::GlyphFieldMode::ALL.map(|m| m.as_str()) {
         let mode = ["--field-mode", field];
-        let one = render(&[&mode[..], &POSE_ON_THE_GAP[..]].concat(), &dir.join(format!("one-{field}.png")));
-        let four =
-            render(&[&mode[..], &POSE_ON_THE_GAP[..], &["--copies", "4"]].concat(), &dir.join(format!("four-{field}.png")));
-        assert_eq!(quadrant_diff(&four, &one, false, false), 0, "{field}: copy 0 is not where the lone file is");
+        let one = render(
+            &[&mode[..], &POSE_ON_THE_GAP[..]].concat(),
+            &dir.join(format!("one-{field}.png")),
+        );
+        let four = render(
+            &[&mode[..], &POSE_ON_THE_GAP[..], &["--copies", "4"]].concat(),
+            &dir.join(format!("four-{field}.png")),
+        );
+        assert_eq!(
+            quadrant_diff(&four, &one, false, false),
+            0,
+            "{field}: copy 0 is not where the lone file is"
+        );
         for (right, bottom) in [(true, false), (false, true), (true, true)] {
             assert!(
                 quadrant_diff(&four, &one, right, bottom) > 1000,
@@ -101,8 +112,14 @@ fn tabs_take_the_render_file_default() {
     let four = frame("4", &["--tab-width", "4"]);
     let one = frame("1", &["--tab-width", "1"]);
     let n = differing(&default, &four);
-    assert_eq!(n, 0, "--render-file's default differs from --tab-width 4 in {n} px: its default must be 4 cells");
+    assert_eq!(
+        n, 0,
+        "--render-file's default differs from --tab-width 4 in {n} px: its default must be 4 cells"
+    );
     let n = differing(&four, &one);
-    assert!(n > 500, "--tab-width 4 and 1 differ in only {n} px: the width does not reach --render-file's load");
+    assert!(
+        n > 500,
+        "--tab-width 4 and 1 differ in only {n} px: the width does not reach --render-file's load"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -149,7 +149,10 @@ fn all_29_vt_conformance_fixtures_are_chunk_invariant() {
         // 4. Subsequent `fill` with no new bytes is a strict no-op.
         let prev_gen = screen_chunked.generation;
         let prev_rows = screen_chunked.row_gen.clone();
-        assert!(!vt_chunked.fill(&mut screen_chunked), "{name}: idle fill reported change");
+        assert!(
+            !vt_chunked.fill(&mut screen_chunked),
+            "{name}: idle fill reported change"
+        );
         assert_eq!(screen_chunked.generation, prev_gen);
         assert_eq!(screen_chunked.row_gen, prev_rows);
 

@@ -33,7 +33,9 @@ pub struct SplitError {
 impl SplitError {
     /// Construct an error carrying the message text.
     pub fn new(message: impl Into<String>) -> SplitError {
-        SplitError { message: message.into() }
+        SplitError {
+            message: message.into(),
+        }
     }
 
     /// Diagnostic message describing why the operation failed.
@@ -201,7 +203,9 @@ pub struct PaneMap {
 
 impl PaneMap {
     pub const fn new() -> PaneMap {
-        PaneMap { entries: Vec::new() }
+        PaneMap {
+            entries: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -302,13 +306,7 @@ fn collect_leaves(tree: &SplitNode, out: &mut Vec<String>) {
 /// Cut leaf `at` in two along `dir`: `at` keeps one half and `id` takes the
 /// other — after `at` (right of it or below it) when `side` is
 /// [`InsertSide::After`], or before it when [`InsertSide::Before`].
-pub fn insert(
-    tree: &SplitNode,
-    at: &str,
-    id: &str,
-    dir: SplitDir,
-    side: InsertSide,
-) -> SplitNode {
+pub fn insert(tree: &SplitNode, at: &str, id: &str, dir: SplitDir, side: InsertSide) -> SplitNode {
     match tree {
         SplitNode::Leaf { id: leaf_id } => {
             if leaf_id != at {
@@ -398,10 +396,14 @@ pub fn dock(
     }
     let rest = remove(tree, id);
     let Some(rest) = rest else {
-        return Err(SplitError::new(format!("no panes '{id}' and '{at}' to dock")));
+        return Err(SplitError::new(format!(
+            "no panes '{id}' and '{at}' to dock"
+        )));
     };
     if !leaves(&rest).iter().any(|leaf| leaf == at) {
-        return Err(SplitError::new(format!("no panes '{id}' and '{at}' to dock")));
+        return Err(SplitError::new(format!(
+            "no panes '{id}' and '{at}' to dock"
+        )));
     }
     let (dir, insert_side) = dock_spec(side);
     Ok(insert(&rest, at, id, dir, insert_side))
@@ -434,10 +436,7 @@ pub fn drop_zone(rect: Rect, point: Point) -> DropZone {
 
 /// Build an even split tree from `ids` arranged in rows of `columns` panes,
 /// each child taking `1 / n` of its chain (what a tiled group becomes as a split).
-pub fn from_members<S: AsRef<str>>(
-    ids: &[S],
-    columns: usize,
-) -> Result<SplitNode, SplitError> {
+pub fn from_members<S: AsRef<str>>(ids: &[S], columns: usize) -> Result<SplitNode, SplitError> {
     if ids.is_empty() {
         return Err(SplitError::new("a split needs at least one terminal"));
     }
@@ -824,8 +823,18 @@ pub fn same_shape(a: &SplitNode, b: &SplitNode) -> bool {
     match (a, b) {
         (SplitNode::Leaf { id: x }, SplitNode::Leaf { id: y }) => x == y,
         (
-            SplitNode::Branch { dir: da, a: aa, b: ab, .. },
-            SplitNode::Branch { dir: db, a: ba, b: bb, .. },
+            SplitNode::Branch {
+                dir: da,
+                a: aa,
+                b: ab,
+                ..
+            },
+            SplitNode::Branch {
+                dir: db,
+                a: ba,
+                b: bb,
+                ..
+            },
         ) => da == db && same_shape(aa, ba) && same_shape(ab, bb),
         _ => false,
     }
@@ -928,7 +937,12 @@ mod tests {
 
     /// Mirror `R(minX, maxX, minY, maxY)` from `tools/wall-split.test.mjs`.
     fn rect(min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Rect {
-        Rect { min_x, min_y, max_x, max_y }
+        Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
     }
 
     fn assert_close(actual: f64, expected: f64) {
@@ -1107,22 +1121,10 @@ mod tests {
         );
         let ps = panes(&tree, rect(0.0, 101.0, -61.0, 0.0), 1.0);
 
-        assert_eq!(
-            neighbor(&ps, "a", Direction::Right),
-            Some("b".to_owned())
-        );
-        assert_eq!(
-            neighbor(&ps, "b", Direction::Down),
-            Some("c".to_owned())
-        );
-        assert_eq!(
-            neighbor(&ps, "c", Direction::Up),
-            Some("b".to_owned())
-        );
-        assert_eq!(
-            neighbor(&ps, "c", Direction::Left),
-            Some("a".to_owned())
-        );
+        assert_eq!(neighbor(&ps, "a", Direction::Right), Some("b".to_owned()));
+        assert_eq!(neighbor(&ps, "b", Direction::Down), Some("c".to_owned()));
+        assert_eq!(neighbor(&ps, "c", Direction::Up), Some("b".to_owned()));
+        assert_eq!(neighbor(&ps, "c", Direction::Left), Some("a".to_owned()));
         assert_eq!(neighbor(&ps, "a", Direction::Left), None);
     }
 
@@ -1136,10 +1138,16 @@ mod tests {
         assert_eq!(ps.get("d"), Some(&rect(50.0, 100.0, -60.0, -30.0)));
         assert_eq!(ps.get("e"), Some(&rect(0.0, 100.0, -90.0, -60.0)));
 
-        assert_eq!(check_tree(&tree, &["e", "d", "c", "b", "a"]).unwrap(), &tree);
+        assert_eq!(
+            check_tree(&tree, &["e", "d", "c", "b", "a"]).unwrap(),
+            &tree
+        );
 
         let mismatch = check_tree(&tree, &["a", "b"]).unwrap_err();
-        assert!(mismatch.message().contains("not its members"), "got: {mismatch}");
+        assert!(
+            mismatch.message().contains("not its members"),
+            "got: {mismatch}"
+        );
 
         let bad_ratio = check_tree(
             &SplitNode::branch(
@@ -1230,14 +1238,29 @@ mod tests {
         assert!(self_err.message().contains("itself"), "got: {self_err}");
 
         let missing_err = dock(&tree, "a", "z", Direction::Left).unwrap_err();
-        assert!(missing_err.message().contains("no panes"), "got: {missing_err}");
+        assert!(
+            missing_err.message().contains("no panes"),
+            "got: {missing_err}"
+        );
 
         let pane_rect = rect(0.0, 100.0, -100.0, 0.0);
-        assert_eq!(drop_zone(pane_rect, Point::new(50.0, -50.0)), DropZone::Center);
-        assert_eq!(drop_zone(pane_rect, Point::new(10.0, -50.0)), DropZone::Left);
-        assert_eq!(drop_zone(pane_rect, Point::new(90.0, -40.0)), DropZone::Right);
+        assert_eq!(
+            drop_zone(pane_rect, Point::new(50.0, -50.0)),
+            DropZone::Center
+        );
+        assert_eq!(
+            drop_zone(pane_rect, Point::new(10.0, -50.0)),
+            DropZone::Left
+        );
+        assert_eq!(
+            drop_zone(pane_rect, Point::new(90.0, -40.0)),
+            DropZone::Right
+        );
         assert_eq!(drop_zone(pane_rect, Point::new(40.0, -5.0)), DropZone::Up);
-        assert_eq!(drop_zone(pane_rect, Point::new(60.0, -95.0)), DropZone::Down);
+        assert_eq!(
+            drop_zone(pane_rect, Point::new(60.0, -95.0)),
+            DropZone::Down
+        );
     }
 
     #[test]

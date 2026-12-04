@@ -121,7 +121,12 @@ fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Ve
     }
 }
 
-fn paint_item_prefix(painter: &egui::Painter, rect: egui::Rect, item: &PaletteItem, color: egui::Color32) {
+fn paint_item_prefix(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    item: &PaletteItem,
+    color: egui::Color32,
+) {
     let c = rect.center();
     match &item.kind {
         PaletteItemKind::Group { .. } => {
@@ -249,7 +254,10 @@ pub fn show(
     // The scrim, then the box, over every other chrome panel: they share its
     // tier, where egui stacks by what was raised last.
     for salt in [SCRIM_ID_SALT, MODAL_ID_SALT] {
-        ctx.move_to_top(egui::LayerId::new(super::layer::CHROME, egui::Id::new(salt)));
+        ctx.move_to_top(egui::LayerId::new(
+            super::layer::CHROME,
+            egui::Id::new(salt),
+        ));
     }
     let area_resp = egui::Area::new(egui::Id::new(MODAL_ID_SALT))
         .order(super::layer::CHROME)
@@ -352,10 +360,8 @@ pub fn show(
                 if state.palette.mode == PaletteMode::Find {
                     let items = state.palette.items(&input.snapshot);
                     state.item_count = items.len();
-                    state.palette.selected = state
-                        .palette
-                        .selected
-                        .min(items.len().saturating_sub(1));
+                    state.palette.selected =
+                        state.palette.selected.min(items.len().saturating_sub(1));
 
                     let list_h = held_height.map(|h| {
                         (box_top + h - resize::FLOAT_RIM_PX - ui.cursor().top()).max(40.0)
@@ -448,8 +454,7 @@ pub fn show(
                                         );
                                     }
 
-                                    let label_max_w =
-                                        (detail_left - 12.0 - label_x).max(24.0);
+                                    let label_max_w = (detail_left - 12.0 - label_x).max(24.0);
                                     let label_galley = layout_elided(
                                         ui.painter(),
                                         &item.label,
@@ -614,9 +619,10 @@ mod tests {
             egui::vec2(800.0, 600.0),
             egui::vec2(1920.0, 1080.0),
         ] {
-            let full = crate::wall::ui::headless_pass(&ctx, raw_with_events(size, Vec::new()), |ui| {
-                show(ui.ctx(), &mut state, &empty_input, &mut out);
-            });
+            let full =
+                crate::wall::ui::headless_pass(&ctx, raw_with_events(size, Vec::new()), |ui| {
+                    show(ui.ctx(), &mut state, &empty_input, &mut out);
+                });
             assert!(state.wants_keyboard());
             assert!(
                 !full.shapes.is_empty(),
@@ -626,9 +632,13 @@ mod tests {
 
         // Unmatched query renders the "no match" row rather than nothing.
         state.palette.set_query("zzzz-nonexistent-query");
-        let full = crate::wall::ui::headless_pass(&ctx, raw_with_events(egui::vec2(800.0, 600.0), Vec::new()), |ui| {
-            show(ui.ctx(), &mut state, &empty_input, &mut out);
-        });
+        let full = crate::wall::ui::headless_pass(
+            &ctx,
+            raw_with_events(egui::vec2(800.0, 600.0), Vec::new()),
+            |ui| {
+                show(ui.ctx(), &mut state, &empty_input, &mut out);
+            },
+        );
         assert!(!full.shapes.is_empty());
         assert!(out.is_empty());
     }
@@ -642,7 +652,8 @@ mod tests {
         let mut out = Vec::new();
 
         // Type "bg-worker" and press Enter in a single frame -> reveals hidden terminal t2 and closes!
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             raw_with_events(
                 egui::vec2(1024.0, 768.0),
                 vec![
@@ -658,7 +669,8 @@ mod tests {
         // Re-open: ArrowDown from index 0 ("Backend" group) to index 1 ("t1"), then Enter -> reveals t1.
         out.clear();
         state.open_find();
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             raw_with_events(
                 egui::vec2(1024.0, 768.0),
                 vec![key_press(egui::Key::ArrowDown), key_press(egui::Key::Enter)],
@@ -672,7 +684,8 @@ mod tests {
         // second Escape closes the palette!
         out.clear();
         state.open_find();
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             raw_with_events(
                 egui::vec2(1024.0, 768.0),
                 vec![egui::Event::Text("lead".to_string())],
@@ -682,15 +695,23 @@ mod tests {
         assert_eq!(state.palette.query, "lead");
         assert!(state.open);
 
-        let _ = crate::wall::ui::headless_pass(&ctx, 
-            raw_with_events(egui::vec2(1024.0, 768.0), vec![key_press(egui::Key::Escape)]),
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
+            raw_with_events(
+                egui::vec2(1024.0, 768.0),
+                vec![key_press(egui::Key::Escape)],
+            ),
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
         assert_eq!(state.palette.query, "");
         assert!(state.open, "first Escape clears non-empty search");
 
-        let _ = crate::wall::ui::headless_pass(&ctx, 
-            raw_with_events(egui::vec2(1024.0, 768.0), vec![key_press(egui::Key::Escape)]),
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
+            raw_with_events(
+                egui::vec2(1024.0, 768.0),
+                vec![key_press(egui::Key::Escape)],
+            ),
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
         assert!(!state.open, "second Escape closes palette");
@@ -705,7 +726,8 @@ mod tests {
         input: &PaletteInput,
         out: &mut Vec<String>,
     ) {
-        let _ = crate::wall::ui::headless_pass(ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            ctx,
             raw_with_events(
                 vp,
                 vec![
@@ -720,7 +742,8 @@ mod tests {
             ),
             |ui| show(ui.ctx(), state, input, out),
         );
-        let _ = crate::wall::ui::headless_pass(ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            ctx,
             raw_with_events(
                 vp,
                 vec![egui::Event::PointerButton {
@@ -751,7 +774,14 @@ mod tests {
         }
 
         // Box top = 700 * 0.14 = 98; input height = ~40 + 1px border => row 0 sits around y = 152, x = 500.
-        click_at(&ctx, vp, egui::pos2(500.0, 152.0), &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp,
+            egui::pos2(500.0, 152.0),
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.group.frame g1"]);
         assert!(!state.open);
 
@@ -763,7 +793,14 @@ mod tests {
                 show(ui.ctx(), &mut state, &input, &mut out);
             });
         }
-        click_at(&ctx, vp, egui::pos2(10.0, 10.0), &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp,
+            egui::pos2(10.0, 10.0),
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert!(!state.open);
         assert!(out.is_empty());
     }

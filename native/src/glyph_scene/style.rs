@@ -47,7 +47,12 @@ impl GlyphScene {
             return 0;
         };
 
-        let colors = crate::layout_hyper::resolve_spans_to_slot_colors(file_bytes, spans, trie, cluster_mode);
+        let colors = crate::layout_hyper::resolve_spans_to_slot_colors(
+            file_bytes,
+            spans,
+            trie,
+            cluster_mode,
+        );
         let to_write = colors.len().min(slot_count as usize);
         self.write_slot_colors(slot_base, &colors[..to_write]);
         to_write
@@ -70,8 +75,10 @@ impl GlyphScene {
         for (view, info) in pctx.files.iter().enumerate() {
             if let Some(runs) = map.get(&info.rel_path) {
                 files += 1;
-                if let FileStyle::Ok { colored: c, unstyled: u } =
-                    self.style_file(view as u32, runs, None)
+                if let FileStyle::Ok {
+                    colored: c,
+                    unstyled: u,
+                } = self.style_file(view as u32, runs, None)
                 {
                     colored += c;
                     unstyled += u;
@@ -94,10 +101,7 @@ impl GlyphScene {
     /// load-bearing in the renderer. Mismatches are DROPPED and counted, never
     /// translated. Structure/decorations planes are accepted and ignored until
     /// their stages ship (the anti-sprawl law: one walk, fields arrive later).
-    pub fn apply_surface_updates(
-        &self,
-        updates: &[crate::seam::SurfaceUpdate],
-    ) -> String {
+    pub fn apply_surface_updates(&self, updates: &[crate::seam::SurfaceUpdate]) -> String {
         let Some(pctx) = &self.pick else {
             return "seam: no pick context (repo scenes only) — ignored".to_string();
         };
@@ -112,7 +116,10 @@ impl GlyphScene {
             };
             files += 1;
             match self.style_file(view as u32, &update.style, Some(update.version)) {
-                FileStyle::Ok { colored: c, unstyled: u } => {
+                FileStyle::Ok {
+                    colored: c,
+                    unstyled: u,
+                } => {
                     colored += c;
                     unstyled += u;
                 }
@@ -217,8 +224,11 @@ impl GlyphScene {
                     .map(|l| crate::repo::line_of_byte(l.0, &starts))
                     .collect();
                 let compacted = crate::repo::compact_folds(&records, folds, &lines);
-                let bytes_at: Vec<usize> =
-                    compacted.kept_ix.iter().map(|&ix| leaders[ix as usize].0).collect();
+                let bytes_at: Vec<usize> = compacted
+                    .kept_ix
+                    .iter()
+                    .map(|&ix| leaders[ix as usize].0)
+                    .collect();
                 (compacted.records, bytes_at)
             }
             None => (records, leaders.iter().map(|l| l.0).collect()),
@@ -232,17 +242,18 @@ impl GlyphScene {
         // not leave the previous version's colors on the glyphs between runs.
         let chunk_capacity = self.field.chunk_capacity();
         let mut batches: Vec<(u32, Vec<GlyphPlacement>)> = Vec::new();
-        let push = |slot: u32, inst: GlyphPlacement, batches: &mut Vec<(u32, Vec<GlyphPlacement>)>| {
-            match batches.last_mut() {
-                Some((start, insts))
-                    if *start + insts.len() as u32 == slot
-                        && *start / chunk_capacity == slot / chunk_capacity =>
-                {
-                    insts.push(inst);
+        let push =
+            |slot: u32, inst: GlyphPlacement, batches: &mut Vec<(u32, Vec<GlyphPlacement>)>| {
+                match batches.last_mut() {
+                    Some((start, insts))
+                        if *start + insts.len() as u32 == slot
+                            && *start / chunk_capacity == slot / chunk_capacity =>
+                    {
+                        insts.push(inst);
+                    }
+                    _ => batches.push((slot, vec![inst])),
                 }
-                _ => batches.push((slot, vec![inst])),
-            }
-        };
+            };
         let mut run_ix = 0usize;
         let mut slot = self.views.slots(view).start;
         let group_row = self.views.group_row(view);
@@ -325,7 +336,10 @@ fn parse_highlight_sidecar(
         if parts.next().is_some() {
             return Err(bad("extra field"));
         }
-        let start: usize = start.trim().parse().map_err(|_| bad("start not a number"))?;
+        let start: usize = start
+            .trim()
+            .parse()
+            .map_err(|_| bad("start not a number"))?;
         let end: usize = end.trim().parse().map_err(|_| bad("end not a number"))?;
         let hex = rgb.trim().trim_start_matches('#');
         if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -336,10 +350,12 @@ fn parse_highlight_sidecar(
             u8::from_str_radix(&hex[2..4], 16).map_err(|_| bad("color not rrggbb hex"))?,
             u8::from_str_radix(&hex[4..6], 16).map_err(|_| bad("color not rrggbb hex"))?,
         ];
-        map.entry(rel.to_string()).or_default().push(crate::seam::StyleRun {
-            range: start..end,
-            rgb,
-        });
+        map.entry(rel.to_string())
+            .or_default()
+            .push(crate::seam::StyleRun {
+                range: start..end,
+                rgb,
+            });
     }
     // style_file's merge walk needs each file's runs byte-ascending; a sidecar
     // is hand- or tool-written in any order, and an out-of-order run was

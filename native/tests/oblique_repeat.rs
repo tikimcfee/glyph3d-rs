@@ -41,7 +41,14 @@ const POSE: [&str; 6] = ["--cam-pose", "30", "-120", "60", "0", "-12"];
 fn repeat(mode: &str, out: &Path) -> (u32, u32, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_glyph3d-native"))
         .env("GLYPH_REPEAT_CHECK", "1")
-        .args(["--load-repo", "fixtures/g-pick-repo", "--frames", FRAMES, "--field-mode", mode])
+        .args([
+            "--load-repo",
+            "fixtures/g-pick-repo",
+            "--frames",
+            FRAMES,
+            "--field-mode",
+            mode,
+        ])
         .args(POSE)
         .arg("--screenshot")
         .arg(out)
@@ -53,8 +60,13 @@ fn repeat(mode: &str, out: &Path) -> (u32, u32, String) {
         "glyph3d-native failed ({mode}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let lines: Vec<&str> = stdout.lines().filter(|l| l.starts_with("repeat:")).collect();
-    let summary = lines.last().unwrap_or_else(|| panic!("no repeat summary ({mode}):\n{stdout}"));
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("repeat:"))
+        .collect();
+    let summary = lines
+        .last()
+        .unwrap_or_else(|| panic!("no repeat summary ({mode}):\n{stdout}"));
     // "repeat: 12 frames, N differ from frame 0"
     let words: Vec<&str> = summary.split_whitespace().collect();
     let frames: u32 = words[1].parse().expect("frame count");
@@ -76,7 +88,10 @@ fn a_still_oblique_frame_repeats_in_one_process_in_every_mode() {
     let img = image::open(&out).expect("read the screenshot").to_rgba8();
     let bg = *img.get_pixel(0, 0);
     let ink = img.pixels().filter(|p| **p != bg).count();
-    assert!(ink > 300_000, "{mode}: the pose shows the corpus: {ink} non-background px");
+    assert!(
+        ink > 300_000,
+        "{mode}: the pose shows the corpus: {ink} non-background px"
+    );
     assert_eq!(
         differ, 0,
         "{mode}: {differ} of {frames} frames differ from frame 0 in one process at the oblique pose \

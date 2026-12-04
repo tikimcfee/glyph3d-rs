@@ -5,10 +5,7 @@ use crate::layout::{GlyphRecord, InkExtent, ItemParams, PageExtent};
 /// Deterministic per-file re-layout for picking and folds: re-run the
 /// pure-Rust layout over `bytes` with the EXACT ItemParams the file was staged
 /// with (the atlas trie, as every load uses).
-pub fn rederive_cached(
-    bytes: &[u8],
-    item: &ItemParams,
-) -> std::io::Result<Vec<GlyphRecord>> {
+pub fn rederive_cached(bytes: &[u8], item: &ItemParams) -> std::io::Result<Vec<GlyphRecord>> {
     let trie = crate::default_trie();
     let records = crate::layout_hyper::rederive_item_records(bytes, item, &trie);
     Ok(records)
@@ -51,7 +48,12 @@ pub fn compact_folds(
     let mut fold_first_row = 0u32;
     let mut fold_last_row = 0u32;
 
-    let mut page = PageExtent { right: 0.0, bottom: 0.0, z_min: 0.0, z_max: 0.0 };
+    let mut page = PageExtent {
+        right: 0.0,
+        bottom: 0.0,
+        z_min: 0.0,
+        z_max: 0.0,
+    };
     let mut ink_min = [f32::INFINITY; 3];
     let mut ink_max = [f32::NEG_INFINITY; 3];
     let mut first_kept = true;
@@ -87,9 +89,21 @@ pub fn compact_folds(
 
         // Extents over the kept stream — the engine's documented formulas.
         page.right = page.right.max(r.x() + r.advance());
-        page.bottom = if first_kept { r.y() } else { page.bottom.min(r.y()) };
-        page.z_min = if first_kept { r.z() } else { page.z_min.min(r.z()) };
-        page.z_max = if first_kept { r.z() } else { page.z_max.max(r.z()) };
+        page.bottom = if first_kept {
+            r.y()
+        } else {
+            page.bottom.min(r.y())
+        };
+        page.z_min = if first_kept {
+            r.z()
+        } else {
+            page.z_min.min(r.z())
+        };
+        page.z_max = if first_kept {
+            r.z()
+        } else {
+            page.z_max.max(r.z())
+        };
         ink_min[0] = ink_min[0].min(r.x());
         ink_max[0] = ink_max[0].max(r.x() + r.advance());
         ink_min[1] = ink_min[1].min(r.y() - r.height() * 0.5);
@@ -103,6 +117,9 @@ pub fn compact_folds(
         kept_ix,
         dropped,
         page,
-        ink: InkExtent { min: ink_min, max: ink_max },
+        ink: InkExtent {
+            min: ink_min,
+            max: ink_max,
+        },
     }
 }

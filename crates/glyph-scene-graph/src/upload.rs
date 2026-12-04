@@ -73,7 +73,11 @@ fn fill_gaps(runs: Vec<(u32, u32)>, max: usize) -> Vec<(u32, u32)> {
     if runs.len() <= max {
         return runs;
     }
-    let mut gaps: Vec<(u32, usize)> = runs.windows(2).enumerate().map(|(k, w)| (w[1].0 - (w[0].0 + w[0].1), k)).collect();
+    let mut gaps: Vec<(u32, usize)> = runs
+        .windows(2)
+        .enumerate()
+        .map(|(k, w)| (w[1].0 - (w[0].0 + w[0].1), k))
+        .collect();
     gaps.sort_unstable();
     let mut fill = vec![false; runs.len()];
     for &(_, k) in gaps.iter().take(runs.len() - max) {
@@ -101,13 +105,20 @@ mod tests {
         assert_eq!(plan_upload(&[], 100), UploadPlan::None);
         // Adjacent rows and gaps up to RUN_GAP join one run.
         assert_eq!(plan_upload(&[5], 1000), UploadPlan::Runs(vec![(5, 1)]));
-        assert_eq!(plan_upload(&[5, 6, 7, 10, 20], 1000), UploadPlan::Runs(vec![(5, 6), (20, 1)]));
+        assert_eq!(
+            plan_upload(&[5, 6, 7, 10, 20], 1000),
+            UploadPlan::Runs(vec![(5, 6), (20, 1)])
+        );
         // MAX_RUNS runs stay apart; one more fills the smallest gap.
         let spaced: Vec<u32> = (0..MAX_RUNS as u32).map(|k| k * 100).collect();
-        assert!(matches!(plan_upload(&spaced, 100_000), UploadPlan::Runs(r) if r.len() == MAX_RUNS));
+        assert!(
+            matches!(plan_upload(&spaced, 100_000), UploadPlan::Runs(r) if r.len() == MAX_RUNS)
+        );
         let mut spaced: Vec<u32> = (0..=MAX_RUNS as u32).map(|k| k * 100).collect();
         spaced[3] = 205;
-        let UploadPlan::Runs(runs) = plan_upload(&spaced, 100_000) else { panic!("runs") };
+        let UploadPlan::Runs(runs) = plan_upload(&spaced, 100_000) else {
+            panic!("runs")
+        };
         assert_eq!(runs.len(), MAX_RUNS);
         assert_eq!(runs[2], (200, 6), "rows 200 and 205 share the smallest gap");
         // Past 15 % of the table: the whole table, even if the rows are adjacent.

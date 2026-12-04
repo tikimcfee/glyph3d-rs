@@ -211,8 +211,14 @@ impl AgentGraph {
 
     /// Remove the link `from` → `to` (either way round). Whether there was one.
     pub fn unlink(&mut self, from: &str, to: &str) -> bool {
-        let a = self.links.remove(&(from.to_string(), to.to_string())).is_some();
-        let b = self.links.remove(&(to.to_string(), from.to_string())).is_some();
+        let a = self
+            .links
+            .remove(&(from.to_string(), to.to_string()))
+            .is_some();
+        let b = self
+            .links
+            .remove(&(to.to_string(), from.to_string()))
+            .is_some();
         a || b
     }
 
@@ -254,7 +260,9 @@ impl AgentGraph {
             node_seen.insert(a.target.as_str());
             nodes.push(GraphNode {
                 id: a.target.clone(),
-                terminal: agent_terminal.get(a.target.as_str()).map(|t| (*t).to_string()),
+                terminal: agent_terminal
+                    .get(a.target.as_str())
+                    .map(|t| (*t).to_string()),
                 status: a.status.clone(),
                 agent: true,
             });
@@ -341,26 +349,53 @@ mod tests {
 
     fn fleet() -> Vec<FleetNode> {
         vec![
-            FleetNode { target: "lead@m2".into(), parent: None, status: Some("idle".into()) },
-            FleetNode { target: "ui@m2".into(), parent: Some("lead@m2".into()), status: Some("processing".into()) },
-            FleetNode { target: "far@hub".into(), parent: None, status: None },
+            FleetNode {
+                target: "lead@m2".into(),
+                parent: None,
+                status: Some("idle".into()),
+            },
+            FleetNode {
+                target: "ui@m2".into(),
+                parent: Some("lead@m2".into()),
+                status: Some("processing".into()),
+            },
+            FleetNode {
+                target: "far@hub".into(),
+                parent: None,
+                status: None,
+            },
         ]
     }
 
     fn terminals() -> Vec<WallTerminal> {
         vec![
-            WallTerminal { id: "t1".into(), agent: Some("lead@m2".into()) },
-            WallTerminal { id: "t2".into(), agent: Some("ui@m2".into()) },
-            WallTerminal { id: "t3".into(), agent: None },
-            WallTerminal { id: "t4".into(), agent: Some("gone@m2".into()) },
+            WallTerminal {
+                id: "t1".into(),
+                agent: Some("lead@m2".into()),
+            },
+            WallTerminal {
+                id: "t2".into(),
+                agent: Some("ui@m2".into()),
+            },
+            WallTerminal {
+                id: "t3".into(),
+                agent: None,
+            },
+            WallTerminal {
+                id: "t4".into(),
+                agent: Some("gone@m2".into()),
+            },
         ]
     }
 
     #[test]
     fn nodes_are_the_fleets_agents_and_the_walls_terminals_one_each() {
         let v = AgentGraph::default().view(&fleet(), &terminals());
-        let ids: Vec<(&str, Option<&str>, bool)> =
-            v.nodes.iter().map(|n| (n.id.as_str(), n.terminal.as_deref(), n.agent)).collect();
+        let ids: Vec<(&str, Option<&str>, bool)> = v
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.terminal.as_deref(), n.agent))
+            .collect();
         assert_eq!(
             ids,
             [
@@ -374,24 +409,56 @@ mod tests {
         // The spawn edge is read off the fleet, and lands on both terminals.
         assert_eq!(v.edges.len(), 1);
         let e = &v.edges[0];
-        assert_eq!((e.kind, e.from.as_str(), e.to.as_str()), (EdgeKind::Spawn, "lead@m2", "ui@m2"));
-        assert_eq!((e.from_terminal.as_deref(), e.to_terminal.as_deref()), (Some("t1"), Some("t2")));
+        assert_eq!(
+            (e.kind, e.from.as_str(), e.to.as_str()),
+            (EdgeKind::Spawn, "lead@m2", "ui@m2")
+        );
+        assert_eq!(
+            (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
+            (Some("t1"), Some("t2"))
+        );
     }
 
     #[test]
     fn messages_count_up_keep_the_last_preview_and_pulse_only_when_live() {
         let mut g = AgentGraph::default();
-        assert_eq!(g.note_message("lead@m2", "far@hub", "old news", Some("2026-11-28T10:00:00Z"), None), 1);
+        assert_eq!(
+            g.note_message(
+                "lead@m2",
+                "far@hub",
+                "old news",
+                Some("2026-11-28T10:00:00Z"),
+                None
+            ),
+            1
+        );
         let text = format!("lead:  {}\n", "x".repeat(200));
-        assert_eq!(g.note_message("lead@m2", "far@hub", &text, None, Some(1000.0)), 2);
+        assert_eq!(
+            g.note_message("lead@m2", "far@hub", &text, None, Some(1000.0)),
+            2
+        );
         let v = g.view(&fleet(), &terminals());
-        let e = v.edges.iter().find(|e| e.kind == EdgeKind::Message).unwrap();
+        let e = v
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Message)
+            .unwrap();
         assert_eq!(e.count, 2);
-        assert_eq!(e.last_at.as_deref(), Some("2026-11-28T10:00:00Z"), "kept when the next has none");
+        assert_eq!(
+            e.last_at.as_deref(),
+            Some("2026-11-28T10:00:00Z"),
+            "kept when the next has none"
+        );
         let label = e.label.as_deref().unwrap();
         assert_eq!(label.chars().count(), PREVIEW_CHARS);
-        assert!(label.starts_with("lead: xxx") && label.ends_with('…'), "{label}");
-        assert_eq!((e.from_terminal.as_deref(), e.to_terminal.as_deref()), (Some("t1"), None));
+        assert!(
+            label.starts_with("lead: xxx") && label.ends_with('…'),
+            "{label}"
+        );
+        assert_eq!(
+            (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
+            (Some("t1"), None)
+        );
         assert_eq!(e.pulse(1000.0), 1.0);
         assert!((e.pulse(1000.0 + PULSE_MS / 2.0) - 0.5).abs() < 1e-9);
         assert_eq!(e.pulse(1000.0 + PULSE_MS), 0.0);
@@ -411,7 +478,10 @@ mod tests {
         let v = g.view(&fleet(), &terminals());
         let e = v.edges.iter().find(|e| e.kind == EdgeKind::Link).unwrap();
         assert_eq!(e.label.as_deref(), Some("waits on"));
-        assert_eq!((e.from_terminal.as_deref(), e.to_terminal.as_deref()), (Some("t3"), Some("t2")));
+        assert_eq!(
+            (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
+            (Some("t3"), Some("t2"))
+        );
         assert!(g.unlink("ui@m2", "t3"));
         assert!(!g.unlink("ui@m2", "t3"));
         g.link("a", "b", "");

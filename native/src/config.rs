@@ -98,13 +98,15 @@ impl LayoutSettings {
     /// [`Self::tab_width_cells`] as the layout's type (validated when the
     /// settings load).
     pub fn tab_width(&self) -> crate::fold::TabWidth {
-        crate::fold::TabWidth::new(self.tab_width_cells).expect("[layout] tab_width_cells is validated at load")
+        crate::fold::TabWidth::new(self.tab_width_cells)
+            .expect("[layout] tab_width_cells is validated at load")
     }
 
     /// [`Self::render_file_tab_width_cells`] as the layout's type (validated
     /// when the settings load).
     pub fn render_file_tab_width(&self) -> crate::fold::TabWidth {
-        crate::fold::TabWidth::new(self.render_file_tab_width_cells).expect("[layout] render_file_tab_width_cells is validated at load")
+        crate::fold::TabWidth::new(self.render_file_tab_width_cells)
+            .expect("[layout] render_file_tab_width_cells is validated at load")
     }
 }
 
@@ -508,8 +510,8 @@ impl Settings {
 
     /// The compiled defaults with `overrides` deep-merged over them.
     pub fn with_overrides(mut overrides: toml::Table) -> Result<Self, String> {
-        let mut table: toml::Table = toml::from_str(DEFAULTS_TOML)
-            .map_err(|e| format!("config/defaults.toml: {e}"))?;
+        let mut table: toml::Table =
+            toml::from_str(DEFAULTS_TOML).map_err(|e| format!("config/defaults.toml: {e}"))?;
         rename_old_keys(&mut overrides);
         merge(&mut table, overrides);
         Self::deserialize_table(table)
@@ -527,17 +529,36 @@ impl Settings {
         if !(1..=86_400).contains(&s.gpu.wait_timeout_secs) {
             return Err("[gpu] wait_timeout_secs must be 1..=86400".into());
         }
-        crate::fold::TabWidth::new(s.layout.tab_width_cells).map_err(|e| format!("[layout] tab_width_cells: {e}"))?;
+        crate::fold::TabWidth::new(s.layout.tab_width_cells)
+            .map_err(|e| format!("[layout] tab_width_cells: {e}"))?;
         crate::fold::TabWidth::new(s.layout.render_file_tab_width_cells)
             .map_err(|e| format!("[layout] render_file_tab_width_cells: {e}"))?;
         let l = &s.library;
-        if !(l.page_w > 0.0 && l.page_h > 0.0 && l.max_upscale > 0.0 && l.splay_aspect > 0.0 && l.aspect > 0.0) {
-            return Err("[library] page_w, page_h, max_upscale, splay_aspect and aspect must be > 0".into());
+        if !(l.page_w > 0.0
+            && l.page_h > 0.0
+            && l.max_upscale > 0.0
+            && l.splay_aspect > 0.0
+            && l.aspect > 0.0)
+        {
+            return Err(
+                "[library] page_w, page_h, max_upscale, splay_aspect and aspect must be > 0".into(),
+            );
         }
-        if !(l.gap >= 0.0 && l.lerp >= 0.0 && l.settle >= 0.0 && l.dir_gap >= 0.0 && l.depth_z >= 0.0) {
+        if !(l.gap >= 0.0
+            && l.lerp >= 0.0
+            && l.settle >= 0.0
+            && l.dir_gap >= 0.0
+            && l.depth_z >= 0.0)
+        {
             return Err("[library] gap, lerp, settle, dir_gap and depth_z must be >= 0".into());
         }
-        if !(l.region_pad >= 0.0 && l.region_z_pad >= 0.0 && l.region_pad_step >= 0.0 && l.region_pad_min >= 0.0 && l.region_min_thickness >= 0.0 && l.region_edge_px >= 0.0) {
+        if !(l.region_pad >= 0.0
+            && l.region_z_pad >= 0.0
+            && l.region_pad_step >= 0.0
+            && l.region_pad_min >= 0.0
+            && l.region_min_thickness >= 0.0
+            && l.region_edge_px >= 0.0)
+        {
             return Err("[library] region_pad, region_z_pad, region_pad_step, region_pad_min, region_min_thickness and region_edge_px must be >= 0".into());
         }
         Ok(s)
@@ -619,10 +640,17 @@ mod tests {
         let over: toml::Table = toml::from_str("[lod]\nmin_px = 2.5\n").unwrap();
         let s = Settings::with_overrides(over).unwrap();
         assert_eq!(s.lod.show_glyphs_px, 2.5f32);
-        assert_eq!(s.lod.text_detail_px, 10.0f32, "an untouched key keeps its default");
+        assert_eq!(
+            s.lod.text_detail_px, 10.0f32,
+            "an untouched key keeps its default"
+        );
         // Both spellings: the new key wins, the old is dropped.
-        let both: toml::Table = toml::from_str("[lod]\nmin_px = 2.5\nshow_glyphs_px = 3.0\n").unwrap();
-        assert_eq!(Settings::with_overrides(both).unwrap().lod.show_glyphs_px, 3.0f32);
+        let both: toml::Table =
+            toml::from_str("[lod]\nmin_px = 2.5\nshow_glyphs_px = 3.0\n").unwrap();
+        assert_eq!(
+            Settings::with_overrides(both).unwrap().lod.show_glyphs_px,
+            3.0f32
+        );
     }
 
     /// `[layout] tab_width_cells` and `render_file_tab_width_cells` override
@@ -631,17 +659,38 @@ mod tests {
     #[test]
     fn layout_tab_width_overrides_and_refuses_zero() {
         let s = Settings::defaults().unwrap();
-        assert_eq!((s.layout.tab_width().cells(), s.layout.render_file_tab_width().cells()), (1, 4));
+        assert_eq!(
+            (
+                s.layout.tab_width().cells(),
+                s.layout.render_file_tab_width().cells()
+            ),
+            (1, 4)
+        );
         let over: toml::Table = toml::from_str("[layout]\ntab_width_cells = 4\n").unwrap();
         let s = Settings::with_overrides(over).unwrap();
-        assert_eq!((s.layout.tab_width().cells(), s.layout.render_file_tab_width().cells()), (4, 4));
-        let over: toml::Table = toml::from_str("[layout]\nrender_file_tab_width_cells = 8\n").unwrap();
+        assert_eq!(
+            (
+                s.layout.tab_width().cells(),
+                s.layout.render_file_tab_width().cells()
+            ),
+            (4, 4)
+        );
+        let over: toml::Table =
+            toml::from_str("[layout]\nrender_file_tab_width_cells = 8\n").unwrap();
         let s = Settings::with_overrides(over).unwrap();
-        assert_eq!((s.layout.tab_width().cells(), s.layout.render_file_tab_width().cells()), (1, 8));
+        assert_eq!(
+            (
+                s.layout.tab_width().cells(),
+                s.layout.render_file_tab_width().cells()
+            ),
+            (1, 8)
+        );
         for key in ["tab_width_cells", "render_file_tab_width_cells"] {
             for bad in ["0", "65"] {
-                let over: toml::Table = toml::from_str(&format!("[layout]\n{key} = {bad}\n")).unwrap();
-                let err = Settings::with_overrides(over).expect_err("an unlayable tab width must be refused");
+                let over: toml::Table =
+                    toml::from_str(&format!("[layout]\n{key} = {bad}\n")).unwrap();
+                let err = Settings::with_overrides(over)
+                    .expect_err("an unlayable tab width must be refused");
                 assert!(err.contains(&format!("[layout] {key}:")), "{err}");
             }
         }
@@ -669,16 +718,31 @@ mod tests {
         assert_eq!(c.fov_y_deg, 40f32);
         assert_eq!((c.frame_margin, c.frame_pad), (1.08f32, 2.0f32));
         assert_eq!(c.look_sensitivity, 0.0022f32);
-        assert_eq!((c.fly_speed, c.fly_speed_min, c.fly_speed_max), (0.4f32, 0.005f32, 8.0f32));
+        assert_eq!(
+            (c.fly_speed, c.fly_speed_min, c.fly_speed_max),
+            (0.4f32, 0.005f32, 8.0f32)
+        );
         assert_eq!((c.fly_scroll_step, c.fly_damping), (1.15f32, 10.0f32));
         assert_eq!(c.fly_near, 0.05f32);
-        assert_eq!((c.fly_far_fit, c.fly_far_min, c.fly_far_max), (4.0f32, 20_000.0f32, 100_000.0f32));
+        assert_eq!(
+            (c.fly_far_fit, c.fly_far_min, c.fly_far_max),
+            (4.0f32, 20_000.0f32, 100_000.0f32)
+        );
         assert_eq!(c.fly_pitch_limit, 1.55f32);
-        assert_eq!((c.front_near_fraction, c.front_far_factor), (0.01f32, 20.0f32));
-        assert_eq!((c.orbit_radius_fit, c.orbit_rate, c.orbit_height_fraction), (1.05f32, 0.12f32, 0.18f32));
+        assert_eq!(
+            (c.front_near_fraction, c.front_far_factor),
+            (0.01f32, 20.0f32)
+        );
+        assert_eq!(
+            (c.orbit_radius_fit, c.orbit_rate, c.orbit_height_fraction),
+            (1.05f32, 0.12f32, 0.18f32)
+        );
         assert_eq!(s.glyph_scene.selection_tint, [1.0f32, 0.85, 0.25, 0.45]);
         let q = &s.quad_demo;
-        assert_eq!((q.orbit_radius, q.orbit_height, q.orbit_rate), (950.0f32, 620.0f32, 0.15f32));
+        assert_eq!(
+            (q.orbit_radius, q.orbit_height, q.orbit_rate),
+            (950.0f32, 620.0f32, 0.15f32)
+        );
         assert_eq!((q.fov_y_deg, q.near, q.far), (60f32, 1.0f32, 5000.0f32));
 
         let r = &s.repo;
@@ -717,21 +781,54 @@ mod tests {
         assert_eq!(r.extension_tint_fallback, [0.75f32, 0.75, 0.75]);
 
         let a = &s.agent_cards;
-        assert_eq!(a.default_banners, [[0.20f32, 0.36, 0.60, 0.95], [0.18, 0.52, 0.35, 0.95]]);
+        assert_eq!(
+            a.default_banners,
+            [[0.20f32, 0.36, 0.60, 0.95], [0.18, 0.52, 0.35, 0.95]]
+        );
         assert_eq!(a.mind_page, [0.08f32, 0.10, 0.14, 0.90]);
         assert_eq!(a.impact_page, [0.10f32, 0.12, 0.17, 0.90]);
         assert_eq!(a.spine, [0.18f32, 0.22, 0.30, 0.75]);
         let b = &a.banners;
-        assert_eq!(b.user_prompt, [[0.22f32, 0.38, 0.65, 0.95], [0.18, 0.28, 0.48, 0.95]]);
-        assert_eq!(b.thinking, [[0.48f32, 0.36, 0.15, 0.95], [0.38, 0.28, 0.12, 0.95]]);
-        assert_eq!(b.file_read, [[0.15f32, 0.38, 0.58, 0.95], [0.12, 0.30, 0.48, 0.95]]);
-        assert_eq!(b.file_edit, [[0.65f32, 0.38, 0.12, 0.95], [0.55, 0.30, 0.10, 0.95]]);
-        assert_eq!(b.file_write, [[0.15f32, 0.55, 0.30, 0.95], [0.12, 0.45, 0.25, 0.95]]);
-        assert_eq!(b.command, [[0.28f32, 0.28, 0.32, 0.95], [0.20, 0.20, 0.24, 0.95]]);
-        assert_eq!(b.tool_invocation, [[0.25f32, 0.35, 0.45, 0.95], [0.18, 0.26, 0.35, 0.95]]);
-        assert_eq!(b.assistant_response, [[0.18f32, 0.48, 0.38, 0.95], [0.14, 0.38, 0.30, 0.95]]);
-        assert_eq!(b.system, [[0.40f32, 0.22, 0.50, 0.95], [0.32, 0.18, 0.40, 0.95]]);
-        assert_eq!(b.noise, [[0.16f32, 0.17, 0.20, 0.85], [0.13, 0.14, 0.16, 0.85]]);
+        assert_eq!(
+            b.user_prompt,
+            [[0.22f32, 0.38, 0.65, 0.95], [0.18, 0.28, 0.48, 0.95]]
+        );
+        assert_eq!(
+            b.thinking,
+            [[0.48f32, 0.36, 0.15, 0.95], [0.38, 0.28, 0.12, 0.95]]
+        );
+        assert_eq!(
+            b.file_read,
+            [[0.15f32, 0.38, 0.58, 0.95], [0.12, 0.30, 0.48, 0.95]]
+        );
+        assert_eq!(
+            b.file_edit,
+            [[0.65f32, 0.38, 0.12, 0.95], [0.55, 0.30, 0.10, 0.95]]
+        );
+        assert_eq!(
+            b.file_write,
+            [[0.15f32, 0.55, 0.30, 0.95], [0.12, 0.45, 0.25, 0.95]]
+        );
+        assert_eq!(
+            b.command,
+            [[0.28f32, 0.28, 0.32, 0.95], [0.20, 0.20, 0.24, 0.95]]
+        );
+        assert_eq!(
+            b.tool_invocation,
+            [[0.25f32, 0.35, 0.45, 0.95], [0.18, 0.26, 0.35, 0.95]]
+        );
+        assert_eq!(
+            b.assistant_response,
+            [[0.18f32, 0.48, 0.38, 0.95], [0.14, 0.38, 0.30, 0.95]]
+        );
+        assert_eq!(
+            b.system,
+            [[0.40f32, 0.22, 0.50, 0.95], [0.32, 0.18, 0.40, 0.95]]
+        );
+        assert_eq!(
+            b.noise,
+            [[0.16f32, 0.17, 0.20, 0.85], [0.13, 0.14, 0.16, 0.85]]
+        );
         let w = &a.workdesk;
         assert_eq!(w.read, [0.15f32, 0.35, 0.55, 0.90]);
         assert_eq!(w.edit, [0.60f32, 0.40, 0.15, 0.90]);
@@ -760,7 +857,11 @@ mod tests {
         for (i, (a, x)) in all.iter().enumerate() {
             for (b, y) in &all[i + 1..] {
                 let d2: i32 = (0..3).map(|c| (x[c] as i32 - y[c] as i32).pow(2)).sum();
-                assert!(d2 >= 45 * 45, "{a} and {b} are too close ({:.1} < 45)", (d2 as f32).sqrt());
+                assert!(
+                    d2 >= 45 * 45,
+                    "{a} and {b} are too close ({:.1} < 45)",
+                    (d2 as f32).sqrt()
+                );
             }
         }
     }
@@ -777,19 +878,28 @@ mod tests {
     /// a day is refused at load, naming the key.
     #[test]
     fn gpu_wait_timeout_overrides_and_refuses_out_of_range() {
-        assert_eq!(Settings::defaults().unwrap().gpu.wait_limit(), std::time::Duration::from_secs(60));
+        assert_eq!(
+            Settings::defaults().unwrap().gpu.wait_limit(),
+            std::time::Duration::from_secs(60)
+        );
         let over: toml::Table = toml::from_str("[gpu]\nwait_timeout_secs = 5\n").unwrap();
-        assert_eq!(Settings::with_overrides(over).unwrap().gpu.wait_limit(), std::time::Duration::from_secs(5));
+        assert_eq!(
+            Settings::with_overrides(over).unwrap().gpu.wait_limit(),
+            std::time::Duration::from_secs(5)
+        );
         for bad in ["0", "86401"] {
-            let over: toml::Table = toml::from_str(&format!("[gpu]\nwait_timeout_secs = {bad}\n")).unwrap();
-            let err = Settings::with_overrides(over).expect_err("an out-of-range wait limit must be refused");
+            let over: toml::Table =
+                toml::from_str(&format!("[gpu]\nwait_timeout_secs = {bad}\n")).unwrap();
+            let err = Settings::with_overrides(over)
+                .expect_err("an out-of-range wait limit must be refused");
             assert!(err.contains("wait_timeout_secs"), "{err}");
         }
     }
 
     #[test]
     fn override_merges_over_defaults() {
-        let over: toml::Table = toml::from_str("[glyph_scene]\nclear_color = [1.0, 0.0, 0.0, 1.0]\n").unwrap();
+        let over: toml::Table =
+            toml::from_str("[glyph_scene]\nclear_color = [1.0, 0.0, 0.0, 1.0]\n").unwrap();
         let s = Settings::with_overrides(over).unwrap();
         assert_eq!(s.glyph_scene.clear_color, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(s.quad_demo, Settings::defaults().unwrap().quad_demo);
@@ -797,11 +907,18 @@ mod tests {
 
     #[test]
     fn unknown_override_key_is_an_error_naming_it() {
-        let over: toml::Table = toml::from_str("[glyph_scene]\nclear_colour = [1.0, 0.0, 0.0, 1.0]\n").unwrap();
+        let over: toml::Table =
+            toml::from_str("[glyph_scene]\nclear_colour = [1.0, 0.0, 0.0, 1.0]\n").unwrap();
         let err = Settings::with_overrides(over).unwrap_err();
-        assert!(err.contains("clear_colour"), "error should name the key: {err}");
+        assert!(
+            err.contains("clear_colour"),
+            "error should name the key: {err}"
+        );
         let over: toml::Table = toml::from_str("[glyph_scen]\n").unwrap();
         let err = Settings::with_overrides(over).unwrap_err();
-        assert!(err.contains("glyph_scen"), "error should name the section: {err}");
+        assert!(
+            err.contains("glyph_scen"),
+            "error should name the section: {err}"
+        );
     }
 }

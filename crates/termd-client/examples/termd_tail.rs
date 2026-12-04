@@ -68,7 +68,11 @@ fn main() {
 
     eprintln!(
         "[termd_tail] {} `{}` (handle {}, pid {}, {}x{}) at {}",
-        if created.created { "created" } else { "adopted" },
+        if created.created {
+            "created"
+        } else {
+            "adopted"
+        },
         created.id,
         sub.handle,
         created.pid,
@@ -130,7 +134,12 @@ fn main() {
             Event::Reconnected { generation, .. } => {
                 eprintln!("\n[termd_tail] reconnected (brain generation {generation:?})");
             }
-            Event::Exit { handle, code, signal, .. } if handle == sub.handle => {
+            Event::Exit {
+                handle,
+                code,
+                signal,
+                ..
+            } if handle == sub.handle => {
                 eprintln!("\n[termd_tail] `{term_id}` exited (code={code:?}, signal={signal:?})");
             }
             Event::Closed { handle } if handle == sub.handle => {

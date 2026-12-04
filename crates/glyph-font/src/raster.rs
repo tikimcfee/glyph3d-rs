@@ -18,7 +18,13 @@ fn rot90(v: [f32; 2]) -> [f32; 2] {
 
 /// Evaluate one horizontal Slug ray's signed coverage contribution for a single quadratic curve
 /// shifted into sample-relative coordinates (`p - uv`), matching `compute_coverage` in WGSL.
-pub fn compute_coverage(inv_diameter: f32, dilate: f32, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> f32 {
+pub fn compute_coverage(
+    inv_diameter: f32,
+    dilate: f32,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+) -> f32 {
     let all_above = p0[1] > 0.0 && p1[1] > 0.0 && p2[1] > 0.0;
     let all_below = p0[1] < 0.0 && p1[1] < 0.0 && p2[1] < 0.0;
     if all_above || all_below {
@@ -194,7 +200,11 @@ pub fn measure_ink(curves: &[PackedCurve], width: usize, height: usize) -> InkSu
 
 /// Write an 8-bit grayscale image in binary PGM (`P5`) format.
 pub fn write_pgm(path: &Path, width: usize, height: usize, pixels: &[u8]) -> std::io::Result<()> {
-    assert_eq!(pixels.len(), width * height, "PGM pixel buffer length mismatch");
+    assert_eq!(
+        pixels.len(),
+        width * height,
+        "PGM pixel buffer length mismatch"
+    );
     let mut file = std::fs::File::create(path)?;
     write!(file, "P5\n{width} {height}\n255\n")?;
     file.write_all(pixels)?;

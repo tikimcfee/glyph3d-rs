@@ -60,7 +60,11 @@ impl Expansion {
     /// anywhere: an empty substitute would delete the word, and an empty
     /// definition is a card with nothing on it.
     pub fn validate(&self) -> Result<(), String> {
-        if self.definitions.is_empty() && self.translations.is_empty() && self.related.is_empty() && self.substitutes.is_empty() {
+        if self.definitions.is_empty()
+            && self.translations.is_empty()
+            && self.related.is_empty()
+            && self.substitutes.is_empty()
+        {
             return Err("an expansion needs at least one definition, translation, related topic or substitute".into());
         }
         let blank = |what: &str, index: usize| Err(format!("{what} {index} is empty"));
@@ -114,7 +118,10 @@ mod tests {
     #[test]
     fn empty_expansions_and_blank_entries_are_refused() {
         assert!(Expansion::default().validate().is_err());
-        let blank = Expansion { substitutes: vec!["  ".into()], ..Default::default() };
+        let blank = Expansion {
+            substitutes: vec!["  ".into()],
+            ..Default::default()
+        };
         assert!(blank.validate().unwrap_err().contains("substitute 0"));
     }
 }

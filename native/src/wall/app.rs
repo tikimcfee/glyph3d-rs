@@ -38,7 +38,10 @@ use wall_core::pointer::{Buttons, GestureKind, PointerEvent, WheelEvent, DRAG_SL
 use wall_core::scroll::DeltaMode;
 use wall_core::status::TermdState;
 use wall_core::store::FullscreenMode;
-use wall_core::wall::{screen_lookup, CharWidths, ScreenFillDelta, TerminalAppeared, Wall, WallFrame as Described, WallOptions as RulesOptions};
+use wall_core::wall::{
+    screen_lookup, CharWidths, ScreenFillDelta, TerminalAppeared, Wall, WallFrame as Described,
+    WallOptions as RulesOptions,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -51,7 +54,9 @@ use crate::gpu::GpuContext;
 use super::camera::WallCamera;
 use super::cell::{CellLinkHover, CellSelection};
 use super::labels::Label;
-use super::renderer::{TerminalDraw, WallFrame, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT};
+use super::renderer::{
+    TerminalDraw, WallFrame, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT,
+};
 use super::session::{News, Sessions};
 use super::shapes::Shape;
 #[cfg(feature = "egui-ui")]
@@ -72,7 +77,9 @@ fn panel_pad(inset_px: f64) -> f32 {
 
 /// [`panel_pad`] of `wall`'s knob, or of its default before a wall is open.
 fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
-    panel_pad(wall.map_or(wall_core::config::TERMINAL_INSET_DEFAULT, |w| w.config().terminal_inset))
+    panel_pad(wall.map_or(wall_core::config::TERMINAL_INSET_DEFAULT, |w| {
+        w.config().terminal_inset
+    }))
 }
 /// Maximum pointer drift in logical px between clicks counted as a double click
 /// (interval comes live from `wall.config().click_repeat_ms`).
@@ -123,11 +130,13 @@ impl Terminals {
     fn scrollback(&self, id: &str) -> Option<super::describe::TerminalScrollback> {
         match self {
             Terminals::Connecting | Terminals::Fixed(_) => None,
-            Terminals::Live(s) => s.scrollback(id).map(|sb| super::describe::TerminalScrollback {
-                offset: sb.offset,
-                max: sb.max,
-                viewing: sb.viewing,
-            }),
+            Terminals::Live(s) => s
+                .scrollback(id)
+                .map(|sb| super::describe::TerminalScrollback {
+                    offset: sb.offset,
+                    max: sb.max,
+                    viewing: sb.viewing,
+                }),
         }
     }
 }
@@ -190,11 +199,7 @@ impl LinuxPrimaryClipboard {
         }
         if let Some(x11) = &mut self.x11 {
             use arboard::{LinuxClipboardKind, SetExtLinux};
-            if let Err(e) = x11
-                .set()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text(text)
-            {
+            if let Err(e) = x11.set().clipboard(LinuxClipboardKind::Primary).text(text) {
                 log::warn!("primary selection write failed: {e}");
             }
         }
@@ -375,7 +380,11 @@ fn adopt_returned_termd(
     };
     log::info!("termd came back ({} terminal(s))", live_ids.len());
     let welcome = sessions.hub().welcome();
-    wall.on_termd_welcome(welcome.instance.as_deref().unwrap_or(""), &welcome.features, epoch_now_ms());
+    wall.on_termd_welcome(
+        welcome.instance.as_deref().unwrap_or(""),
+        &welcome.features,
+        epoch_now_ms(),
+    );
     wall.dismiss_termd_lost();
     if !live_ids.is_empty() {
         wall.set_live_terminals(&live_ids);
@@ -384,7 +393,8 @@ fn adopt_returned_termd(
     for id in &live_ids {
         match sessions.adopt(id) {
             Ok((cols, rows)) => {
-                let mut appeared = TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
+                let mut appeared =
+                    TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
                 if let Some(title) = sessions.default_title_for(id) {
                     appeared = appeared.with_title(title);
                 }
@@ -447,7 +457,8 @@ impl RenderIds {
 
     /// Keep only `live_ids`, freeing cached GPU buffers for terminals absent after reconnect.
     fn retain_live(&mut self, live_ids: &[String], renderer: Option<&mut WallRenderer>) {
-        self.ids.retain(|id, _| live_ids.iter().any(|live| live == id));
+        self.ids
+            .retain(|id, _| live_ids.iter().any(|live| live == id));
         if let Some(r) = renderer {
             r.retain_terminals(|rid| self.ids.values().any(|&live_rid| live_rid == rid));
         }
@@ -467,7 +478,11 @@ fn parse_css_hex(s: &str) -> Option<u32> {
 /// `#rrggbb` (or `#rgb`) as packed opaque sRGB RGBA8; anything else is magenta.
 fn css_rgb_u32(s: &str) -> u32 {
     let v = parse_css_hex(s).unwrap_or(0xff00ff);
-    term_cells::rgb(((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+    term_cells::rgb(
+        ((v >> 16) & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        (v & 0xff) as u8,
+    )
 }
 
 fn v2(p: Point) -> Vec2 {
@@ -587,7 +602,17 @@ fn open_external_url(url: &str) {
 fn screen_text(s: &Screen) -> String {
     let mut out = String::new();
     for r in 0..s.rows {
-        let line: String = s.row(r).iter().map(|c| if c.content == 0 { " ".into() } else { s.content_str(c).into_owned() }).collect();
+        let line: String = s
+            .row(r)
+            .iter()
+            .map(|c| {
+                if c.content == 0 {
+                    " ".into()
+                } else {
+                    s.content_str(c).into_owned()
+                }
+            })
+            .collect();
         let line = line.trim_end();
         if !line.is_empty() {
             out.push_str(line);
@@ -824,14 +849,24 @@ impl App {
     fn redraw(&self) {
         if let Some(g) = &self.gfx {
             if !self.occluded {
-                self.wakes.redraw_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.wakes
+                    .redraw_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             g.window.request_redraw();
         }
     }
 
     fn pointer(&self, button: Option<Button>) -> PointerEvent {
-        PointerEvent { pointer_id: 1, x: self.cursor.x, y: self.cursor.y, button, buttons: Buttons(self.buttons), mods: self.mods(), time_ms: self.now_ms() }
+        PointerEvent {
+            pointer_id: 1,
+            x: self.cursor.x,
+            y: self.cursor.y,
+            button,
+            buttons: Buttons(self.buttons),
+            mods: self.mods(),
+            time_ms: self.now_ms(),
+        }
     }
 
     fn render_id(&mut self, id: &str) -> u64 {
@@ -846,10 +881,13 @@ impl App {
         if ui_outcome.consumed {
             return true;
         }
-        self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| {
-            pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
-                == PointerTarget::Ui
-        })
+        self.gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| {
+                pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
+                    == PointerTarget::Ui
+            })
     }
 
     /// Pull the connected daemon's live `status` document (or `WELCOME` metadata
@@ -875,9 +913,7 @@ impl App {
                 let terms: Vec<serde_json::Value> = sessions
                     .ids()
                     .map(|id| {
-                        let (cols, rows) = sessions
-                            .screen(id)
-                            .map_or((0, 0), |s| (s.cols, s.rows));
+                        let (cols, rows) = sessions.screen(id).map_or((0, 0), |s| (s.cols, s.rows));
                         serde_json::json!({ "id": id, "cols": cols, "rows": rows })
                     })
                     .collect();
@@ -899,13 +935,16 @@ impl App {
         let opts = self.opts.take().expect("the window opens once");
         self.exit_after = opts.exit_after;
         self.persistent_ns.clone_from(&opts.namespace);
-        self.run_mode_info = (opts.namespace.is_some() && opts.exit_after.is_none())
-            .then(super::run_mode::detect);
+        self.run_mode_info =
+            (opts.namespace.is_some() && opts.exit_after.is_none()).then(super::run_mode::detect);
 
         let proxy_ctl = self.proxy.clone();
         let gate_ctl = self.wakes.clone();
         let control_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if !gate_ctl.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if !gate_ctl
+                .pending
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
                 let _ = proxy_ctl.send_event(Wake);
             }
         });
@@ -944,8 +983,12 @@ impl App {
         let proxy_sess = self.proxy.clone();
         let gate_sess = self.wakes.clone();
         let session_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if !gate_sess.redraw_armed.load(std::sync::atomic::Ordering::SeqCst)
-                && !gate_sess.pending.swap(true, std::sync::atomic::Ordering::SeqCst)
+            if !gate_sess
+                .redraw_armed
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !gate_sess
+                    .pending
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = proxy_sess.send_event(Wake);
             }
@@ -963,8 +1006,14 @@ impl App {
         let store = store_dir();
         let window = {
             let _s = super::startup::span("window_create");
-            let (win_attrs, restore_fullscreen) = self.win.prepare_open(event_loop, &store, opts.namespace.as_deref());
-            let w = Arc::new(event_loop.create_window(win_attrs).expect("window creation failed"));
+            let (win_attrs, restore_fullscreen) =
+                self.win
+                    .prepare_open(event_loop, &store, opts.namespace.as_deref());
+            let w = Arc::new(
+                event_loop
+                    .create_window(win_attrs)
+                    .expect("window creation failed"),
+            );
             if restore_fullscreen {
                 w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
@@ -973,9 +1022,18 @@ impl App {
         };
         let (surface, format, config, depth) = {
             let _s = super::startup::span("surface_configure");
-            let surface = self.ctx.instance.create_surface(window.clone()).expect("surface creation failed");
+            let surface = self
+                .ctx
+                .instance
+                .create_surface(window.clone())
+                .expect("surface creation failed");
             let caps = surface.get_capabilities(&self.ctx.adapter);
-            let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.is_srgb())
+                .unwrap_or(caps.formats[0]);
             let size = window.inner_size();
             let present_mode = {
                 let want = std::env::var("GLYPH_WALL_PRESENT_MODE").ok();
@@ -1016,12 +1074,23 @@ impl App {
                 view_formats: vec![],
             };
             surface.configure(&self.ctx.device, &config);
-            let depth = crate::scene::create_depth(&self.ctx.device, WALL_DEPTH_FORMAT, config.width, config.height);
+            let depth = crate::scene::create_depth(
+                &self.ctx.device,
+                WALL_DEPTH_FORMAT,
+                config.width,
+                config.height,
+            );
             (surface, format, config, depth)
         };
 
         let mut renderer = if self.exit_after.is_some() {
-            WallRenderer::new(&self.ctx.device, &self.ctx.queue, &opts.emoji_sheet, format, WallStyle::default())
+            WallRenderer::new(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &opts.emoji_sheet,
+                format,
+                WallStyle::default(),
+            )
         } else {
             WallRenderer::new_fast(
                 &self.ctx.device,
@@ -1039,13 +1108,25 @@ impl App {
         renderer.style_mut().panel_padding = pad / cell_scale;
         #[cfg(target_os = "linux")]
         let linux_primary = LinuxPrimaryClipboard::new(&window);
-        let sf = self.win.finish_open(&window, WallStyle::default(), renderer.style_mut());
+        let sf = self
+            .win
+            .finish_open(&window, WallStyle::default(), renderer.style_mut());
 
         // The rules, at the renderer's cell size and the window's viewport.
-        let namespace = opts.namespace.clone().unwrap_or_else(|| "pattern".to_string());
+        let namespace = opts
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "pattern".to_string());
         let rules = RulesOptions {
-            geometry: CellGeometry::with_padding(f64::from(metrics.cell_width * cell_scale), f64::from(metrics.cell_height * cell_scale), f64::from(pad), f64::from(pad)),
-            char_widths: CharWidths::from_unit_width(f64::from(metrics.cell_width / metrics.cell_height)),
+            geometry: CellGeometry::with_padding(
+                f64::from(metrics.cell_width * cell_scale),
+                f64::from(metrics.cell_height * cell_scale),
+                f64::from(pad),
+                f64::from(pad),
+            ),
+            char_widths: CharWidths::from_unit_width(f64::from(
+                metrics.cell_width / metrics.cell_height,
+            )),
             platform: Platform::host(),
             viewport: Size::new(f64::from(config.width) / sf, f64::from(config.height) / sf),
             scale_factor: sf,
@@ -1054,7 +1135,11 @@ impl App {
         };
         let mut wall = {
             let _s = super::startup::span("wall_store_load");
-            if opts.namespace.is_some() { Wall::open(store, namespace.clone(), rules) } else { Wall::in_memory(rules) }
+            if opts.namespace.is_some() {
+                Wall::open(store, namespace.clone(), rules)
+            } else {
+                Wall::in_memory(rules)
+            }
         };
         wall.set_history(Box::new(wall_history::LinearHistory::new()));
         if let Some(info) = &self.run_mode_info {
@@ -1065,7 +1150,10 @@ impl App {
             Terminals::Connecting
         } else {
             let screen = super::test_pattern::build_primary_screen();
-            wall.terminal_appeared(TerminalAppeared::new("pattern", u32::from(screen.cols), u32::from(screen.rows)).with_title(screen.title.clone()));
+            wall.terminal_appeared(
+                TerminalAppeared::new("pattern", u32::from(screen.cols), u32::from(screen.rows))
+                    .with_title(screen.title.clone()),
+            );
             wall.run("wall.fit");
             Terminals::Fixed(BTreeMap::from([("pattern".to_string(), screen)]))
         };
@@ -1095,17 +1183,22 @@ impl App {
             self.draw(true);
         }
         let launch_cfg = crate::launch_config::LaunchConfig::load_or_default();
-        let agent_opts = super::agents::WallAgentsOptions::from_launch_config(&launch_cfg).unwrap_or_else(|e| {
-            log::warn!("{e}");
-            super::agents::WallAgentsOptions::default()
-        });
+        let agent_opts = super::agents::WallAgentsOptions::from_launch_config(&launch_cfg)
+            .unwrap_or_else(|e| {
+                log::warn!("{e}");
+                super::agents::WallAgentsOptions::default()
+            });
         // An attach terminal runs the `agent` this wall's own feed runs, when that is a
         // binary the wall found: one CLI and one store for what is listed and what is
         // attached (a configured `agent_binary` included), and a test's stub CLI the only
         // one its terminals can reach. A bare name (nothing found) is left to the terminal.
         if let Some(wall) = &mut self.wall {
             let program = &agent_opts.cli.program;
-            wall.set_agent_program(program.is_absolute().then(|| program.to_string_lossy().into_owned()));
+            wall.set_agent_program(
+                program
+                    .is_absolute()
+                    .then(|| program.to_string_lossy().into_owned()),
+            );
         }
         // The focus goes out through the same `agent` (`wall.focus.publish`; off by default).
         if let (Some(ns), None) = (&opts.namespace, opts.exit_after) {
@@ -1115,7 +1208,10 @@ impl App {
                 Arc::clone(&session_wake),
             ));
         }
-        self.agents = Some(super::agents::WallAgents::with_options(agent_opts, session_wake));
+        self.agents = Some(super::agents::WallAgents::with_options(
+            agent_opts,
+            session_wake,
+        ));
         self.poll_pending_termd();
         self.sync_macos_option_as_alt();
         self.perf.mark_opened(&self.proxy);
@@ -1133,7 +1229,9 @@ impl App {
             Ok(mut ready) => {
                 let welcome = ready.sessions.hub().welcome().clone();
                 if let Some(wall) = &self.wall {
-                    ready.sessions.set_bold_is_bright(wall.config().bold_is_bright);
+                    ready
+                        .sessions
+                        .set_bold_is_bright(wall.config().bold_is_bright);
                 }
                 let agents_extra = ready.sessions.is_extra_connected("agents");
                 let mut appeared_list = Vec::with_capacity(ready.adopted.len());
@@ -1174,7 +1272,10 @@ impl App {
                         let f = wall.frame();
                         let bar = f.title_bars.iter().find(|b| b.terminal_id == hover_id)?;
                         let sb = f.camera.to_screen_box(bar.rect, f.viewport.w, f.viewport.h);
-                        Some(Point::new(0.5 * (sb.left + sb.right), 0.5 * (sb.top + sb.bottom)))
+                        Some(Point::new(
+                            0.5 * (sb.left + sb.right),
+                            0.5 * (sb.top + sb.bottom),
+                        ))
                     });
                     if let Some(pt) = hover_pt {
                         self.cursor = pt;
@@ -1207,9 +1308,16 @@ impl App {
             let ui_text_focus = {
                 #[cfg(feature = "egui-ui")]
                 {
-                    self.wall.as_ref().is_some_and(|w| self.panels.wants_keyboard(w))
-                        || self.agents.as_ref().is_some_and(|a| a.panel_state().wants_keyboard)
-                        || g.ui.as_ref().is_some_and(|ui| ui.context().egui_wants_keyboard_input())
+                    self.wall
+                        .as_ref()
+                        .is_some_and(|w| self.panels.wants_keyboard(w))
+                        || self
+                            .agents
+                            .as_ref()
+                            .is_some_and(|a| a.panel_state().wants_keyboard)
+                        || g.ui
+                            .as_ref()
+                            .is_some_and(|ui| ui.context().egui_wants_keyboard_input())
                 }
                 #[cfg(not(feature = "egui-ui"))]
                 {
@@ -1244,21 +1352,37 @@ impl App {
         if self.is_ime_composing() {
             return;
         }
-        let (Some(g), Some(terms)) = (&self.gfx, &self.terms) else { return };
+        let (Some(g), Some(terms)) = (&self.gfx, &self.terms) else {
+            return;
+        };
         #[cfg(feature = "egui-ui")]
-        if g.ui.as_ref().is_some_and(|ui| ui.context().egui_wants_keyboard_input()) {
+        if g.ui
+            .as_ref()
+            .is_some_and(|ui| ui.context().egui_wants_keyboard_input())
+        {
             return;
         }
-        let Some(focused) = described.terminals.iter().find(|t| t.focused) else { return };
-        let Some(screen) = terms.screen(&focused.id) else { return };
-        let sb = described.camera.to_screen_box(focused.body_rect, described.viewport.w, described.viewport.h);
-        let pad_px = f64::from(wall_panel_pad(self.wall.as_ref())) * focused.scale * described.camera.zoom;
+        let Some(focused) = described.terminals.iter().find(|t| t.focused) else {
+            return;
+        };
+        let Some(screen) = terms.screen(&focused.id) else {
+            return;
+        };
+        let sb = described.camera.to_screen_box(
+            focused.body_rect,
+            described.viewport.w,
+            described.viewport.h,
+        );
+        let pad_px =
+            f64::from(wall_panel_pad(self.wall.as_ref())) * focused.scale * described.camera.zoom;
         let inner_w = ((sb.right - sb.left) - 2.0 * pad_px).max(1.0);
         let inner_h = ((sb.bottom - sb.top) - 2.0 * pad_px).max(1.0);
         let cw = (inner_w / f64::from(screen.cols.max(1))).max(1.0);
         let ch = (inner_h / f64::from(screen.rows.max(1))).max(1.0);
-        let cx = (sb.left + pad_px + f64::from(screen.cursor.col) * cw).clamp(0.0, described.viewport.w.max(1.0));
-        let cy = (sb.top + pad_px + f64::from(screen.cursor.row) * ch).clamp(0.0, described.viewport.h.max(1.0));
+        let cx = (sb.left + pad_px + f64::from(screen.cursor.col) * cw)
+            .clamp(0.0, described.viewport.w.max(1.0));
+        let cy = (sb.top + pad_px + f64::from(screen.cursor.row) * ch)
+            .clamp(0.0, described.viewport.h.max(1.0));
         let area = (
             cx.round() as i32,
             cy.round() as i32,
@@ -1278,7 +1402,9 @@ impl App {
     /// renderer and cell geometry, re-wrapping terminals to preserve panel footprints.
     fn sync_font_and_text_knobs(&mut self, changed_key: Option<&str>) {
         let now_ms = self.now_ms();
-        let (Some(g), Some(wall)) = (&mut self.gfx, &mut self.wall) else { return };
+        let (Some(g), Some(wall)) = (&mut self.gfx, &mut self.wall) else {
+            return;
+        };
         wall.set_now_ms(now_ms);
         let cfg = wall.config();
         let family = cfg.font_family.clone();
@@ -1297,20 +1423,31 @@ impl App {
         style.dim_alpha = cfg.dim_alpha as f32;
 
         // The inset is geometry too: the panels keep their size and refit.
-        let font_changed = matches!(changed_key, None | Some("fontFamily" | "fontSize" | "lineHeight" | "terminalInset"));
+        let font_changed = matches!(
+            changed_key,
+            None | Some("fontFamily" | "fontSize" | "lineHeight" | "terminalInset")
+        );
         if !font_changed {
             return;
         }
         if matches!(changed_key, None | Some("fontFamily")) {
-            if let Err(err) = g.renderer.reload_font(&self.ctx.device, &self.ctx.queue, &family, line_height) {
+            if let Err(err) =
+                g.renderer
+                    .reload_font(&self.ctx.device, &self.ctx.queue, &family, line_height)
+            {
                 let kept = g.renderer.glyphs().active_family_name().to_string();
                 log::warn!("wall font '{family}': {err}; keeping '{kept}'");
-                wall.notify(&format!("font '{family}' is not installed — keeping {kept}"));
+                wall.notify(&format!(
+                    "font '{family}' is not installed — keeping {kept}"
+                ));
                 return;
             }
         } else if changed_key == Some("lineHeight") {
             let active = g.renderer.glyphs().active_family_name().to_string();
-            if let Err(err) = g.renderer.reload_font(&self.ctx.device, &self.ctx.queue, &active, line_height) {
+            if let Err(err) =
+                g.renderer
+                    .reload_font(&self.ctx.device, &self.ctx.queue, &active, line_height)
+            {
                 log::warn!("wall lineHeight {line_height} reload failed: {err}");
                 return;
             }
@@ -1493,7 +1630,12 @@ impl App {
                             .switching
                             .as_ref()
                             .is_some_and(|s| s.progress.is_none())
-                            .then(|| format!("wall.mode report started in g3d --ns {} terminal {id}", super::run_mode::HOST_NS)),
+                            .then(|| {
+                                format!(
+                                    "wall.mode report started in g3d --ns {} terminal {id}",
+                                    super::run_mode::HOST_NS
+                                )
+                            }),
                         Err(e) => Some(format!("wall.mode failed {e}")),
                     };
                     if let Some(line) = line {
@@ -1522,22 +1664,42 @@ impl App {
             }
             other => other,
         };
-        let (Some(wall), Some(terms)) = (&mut self.wall, &mut self.terms) else { return };
+        let (Some(wall), Some(terms)) = (&mut self.wall, &mut self.terms) else {
+            return;
+        };
         match effect {
             WallEffect::Redraw => {
                 self.redraw();
             }
             WallEffect::SetCursor { cursor } => {
-                self.win.set_cursor(self.gfx.as_ref().map(|g| g.window.as_ref()), cursor);
+                self.win
+                    .set_cursor(self.gfx.as_ref().map(|g| g.window.as_ref()), cursor);
             }
             other => {
-                let Terminals::Live(sessions) = terms else { return };
+                let Terminals::Live(sessions) = terms else {
+                    return;
+                };
                 match other {
-                    WallEffect::SpawnTerminal { argv, cols, rows, .. } => {
-                        revive_gone_termd(wall, sessions, &mut self.render_ids, self.gfx.as_mut().map(|g| &mut g.renderer));
-                        match sessions.spawn(argv, cols.min(u32::from(u16::MAX)) as u16, rows.min(u32::from(u16::MAX)) as u16) {
+                    WallEffect::SpawnTerminal {
+                        argv, cols, rows, ..
+                    } => {
+                        revive_gone_termd(
+                            wall,
+                            sessions,
+                            &mut self.render_ids,
+                            self.gfx.as_mut().map(|g| &mut g.renderer),
+                        );
+                        match sessions.spawn(
+                            argv,
+                            cols.min(u32::from(u16::MAX)) as u16,
+                            rows.min(u32::from(u16::MAX)) as u16,
+                        ) {
                             Ok((id, cols, rows)) => {
-                                wall.terminal_appeared(TerminalAppeared::new(id, u32::from(cols), u32::from(rows)));
+                                wall.terminal_appeared(TerminalAppeared::new(
+                                    id,
+                                    u32::from(cols),
+                                    u32::from(rows),
+                                ));
                             }
                             Err(e) => {
                                 log::error!("the wall could not start a terminal: {e}");
@@ -1546,10 +1708,16 @@ impl App {
                         }
                         self.refresh_termd_status();
                     }
-                    WallEffect::ReattachTerminal { id, fallback_argv, cols, rows } => {
+                    WallEffect::ReattachTerminal {
+                        id,
+                        fallback_argv,
+                        cols,
+                        rows,
+                    } => {
                         match sessions.reattach(&id) {
                             Ok((c, r)) => {
-                                let mut appeared = TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r));
+                                let mut appeared =
+                                    TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r));
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
@@ -1559,14 +1727,23 @@ impl App {
                                 log::info!("local reattach of {id} unavailable ({e}); falling back to attach shell wrapper");
                                 // Only here: a reattach that works is in the agents' own
                                 // namespace and needs no daemon in the wall's.
-                                revive_gone_termd(wall, sessions, &mut self.render_ids, self.gfx.as_mut().map(|g| &mut g.renderer));
+                                revive_gone_termd(
+                                    wall,
+                                    sessions,
+                                    &mut self.render_ids,
+                                    self.gfx.as_mut().map(|g| &mut g.renderer),
+                                );
                                 match sessions.spawn(
                                     Some(fallback_argv),
                                     cols.min(u32::from(u16::MAX)) as u16,
                                     rows.min(u32::from(u16::MAX)) as u16,
                                 ) {
                                     Ok((spawn_id, c, r)) => {
-                                        wall.terminal_appeared(TerminalAppeared::new(spawn_id, u32::from(c), u32::from(r)));
+                                        wall.terminal_appeared(TerminalAppeared::new(
+                                            spawn_id,
+                                            u32::from(c),
+                                            u32::from(r),
+                                        ));
                                     }
                                     Err(err) => {
                                         log::error!("the wall could not attach terminal: {err}");
@@ -1581,11 +1758,16 @@ impl App {
                         sessions.kill(&id);
                         self.refresh_termd_status();
                     }
-                    WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(&id, cols.min(u32::from(u16::MAX)) as u16, rows.min(u32::from(u16::MAX)) as u16),
+                    WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(
+                        &id,
+                        cols.min(u32::from(u16::MAX)) as u16,
+                        rows.min(u32::from(u16::MAX)) as u16,
+                    ),
                     WallEffect::SendKey { id, key } => {
                         if key.action != wall_core::keymap::TerminalKeyAction::Release {
                             if let Some(screen) = sessions.screen(&id) {
-                                self.latency.key_sent(&id, screen.generation, Instant::now());
+                                self.latency
+                                    .key_sent(&id, screen.generation, Instant::now());
                             }
                         }
                         sessions.key(&id, &key);
@@ -1593,7 +1775,9 @@ impl App {
                     WallEffect::PasteTerminal { id, text } => sessions.paste(&id, &text),
                     WallEffect::SendMouse { id, event } => sessions.mouse(&id, &event),
                     // wall-core emits +lines for up-into-history; Sessions::scroll takes negative for up.
-                    WallEffect::ScrollTerminal { id, lines, cell } => sessions.scroll(&id, lines.saturating_neg(), cell.x, cell.y),
+                    WallEffect::ScrollTerminal { id, lines, cell } => {
+                        sessions.scroll(&id, lines.saturating_neg(), cell.x, cell.y)
+                    }
                     WallEffect::ScrollTerminalLive { id } => sessions.scroll_live(&id),
                     WallEffect::RefreshTerminal { id } => sessions.repaint(&id),
                     _ => {}
@@ -1608,7 +1792,11 @@ impl App {
             return;
         }
         let mut ran = false;
-        while let Some(request) = self.control.as_ref().and_then(wall_control::Server::try_recv) {
+        while let Some(request) = self
+            .control
+            .as_ref()
+            .and_then(wall_control::Server::try_recv)
+        {
             let (line, responder) = request.into_parts();
             // A command can change what a panel shows; moving the camera, or
             // only reading, cannot.
@@ -1684,10 +1872,16 @@ impl App {
                         #[cfg(feature = "egui-ui")]
                         let ui_pointer = {
                             let over = self.buttons == 0
-                                && self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| {
-                                    pointer_target(ui.is_active(), ui.context(), Point::new(x, y), self.buttons)
-                                        == PointerTarget::Ui
-                                });
+                                && self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(
+                                    |ui| {
+                                        pointer_target(
+                                            ui.is_active(),
+                                            ui.context(),
+                                            Point::new(x, y),
+                                            self.buttons,
+                                        ) == PointerTarget::Ui
+                                    },
+                                );
                             if self.buttons == 0 {
                                 if let Some(g) = &mut self.gfx {
                                     g.ensure_ui(&self.ctx.device)
@@ -1716,7 +1910,9 @@ impl App {
                 }
                 Some("app.shot") => {
                     match argv.get(1) {
-                        Some(path) if argv.len() == 2 => self.pending_shot = Some((PathBuf::from(path), responder)),
+                        Some(path) if argv.len() == 2 => {
+                            self.pending_shot = Some((PathBuf::from(path), responder))
+                        }
                         _ => {
                             responder.send("ERR: usage: app.shot <path.png>");
                         }
@@ -1771,16 +1967,18 @@ impl App {
                     let reply = match &self.wall {
                         Some(wall) => {
                             let snap = wall.model().snapshot();
-                            let notice = snap.notice.or_else(|| wall.status_notice().map(|n| n.text));
+                            let notice =
+                                snap.notice.or_else(|| wall.status_notice().map(|n| n.text));
                             let terms_desc: Vec<_> = snap
                                 .terminals
                                 .iter()
                                 .map(|t| {
-                                    let pos = wall
-                                        .model()
-                                        .terminal(&t.id)
-                                        .map_or((0.0, 0.0), |e| {
-                                            ((e.position.x * 10.0).round() / 10.0, (e.position.y * 10.0).round() / 10.0)
+                                    let pos =
+                                        wall.model().terminal(&t.id).map_or((0.0, 0.0), |e| {
+                                            (
+                                                (e.position.x * 10.0).round() / 10.0,
+                                                (e.position.y * 10.0).round() / 10.0,
+                                            )
                                         });
                                     (t.id.clone(), t.name.clone(), pos, (t.cols, t.rows))
                                 })
@@ -1809,7 +2007,9 @@ impl App {
                                 Some("close") => false,
                                 Some("toggle") | None => !wall.palette_open(),
                                 Some(other) => {
-                                    responder.send(format!("ERR: takes toggle|open|close, not '{other}'"));
+                                    responder.send(format!(
+                                        "ERR: takes toggle|open|close, not '{other}'"
+                                    ));
                                     continue;
                                 }
                             };
@@ -1897,10 +2097,11 @@ impl App {
         let dir = store_dir();
         let export_path = std::path::Path::new(&argv[1]);
         let source_scope = argv.get(2).map(String::as_str);
-        let report = match wall_core::import::import_browser_file(export_path, source_scope, &dir, &ns) {
-            Ok(r) => r,
-            Err(msg) => return format!("ERR: {msg}"),
-        };
+        let report =
+            match wall_core::import::import_browser_file(export_path, source_scope, &dir, &ns) {
+                Ok(r) => r,
+                Err(msg) => return format!("ERR: {msg}"),
+            };
         if let Some(g) = &self.gfx {
             let was_connected = self
                 .wall
@@ -1948,7 +2149,14 @@ impl App {
                             String::new(),
                             term_cells::Modes::default(),
                         ),
-                        |s| (u32::from(s.cols), u32::from(s.rows), s.title.clone(), s.modes),
+                        |s| {
+                            (
+                                u32::from(s.cols),
+                                u32::from(s.rows),
+                                s.title.clone(),
+                                s.modes,
+                            )
+                        },
                     );
                     wall.terminal_appeared(
                         TerminalAppeared::adopted(id.clone(), cols, rows)
@@ -1987,7 +2195,9 @@ impl App {
             let (sess_changed, news) = sessions.pump();
             changed = sess_changed;
             if changed {
-                self.latency.pumped(Instant::now(), |id| sessions.screen(id).map(|s| s.generation));
+                self.latency.pumped(Instant::now(), |id| {
+                    sessions.screen(id).map(|s| s.generation)
+                });
             }
             wall.set_agents_extra_connected(sessions.is_extra_connected("agents"));
             // Catch metadata-only scrollback updates (`ViewReply` offset/max or
@@ -2029,17 +2239,34 @@ impl App {
             }
             for n in news {
                 match n {
-                    News::Filled { id, resized, scrolled_top, within_margins, rewritten_cols } => {
+                    News::Filled {
+                        id,
+                        resized,
+                        scrolled_top,
+                        within_margins,
+                        rewritten_cols,
+                    } => {
                         super::startup::mark_once("first_repaint_applied");
                         if let Some(screen) = sessions.screen(&id) {
                             if let Some(agents) = &mut self.agents {
-                                agents.note_terminal_scrolled(&id, scrolled_top, resized, within_margins, screen.modes.alt_screen);
+                                agents.note_terminal_scrolled(
+                                    &id,
+                                    scrolled_top,
+                                    resized,
+                                    within_margins,
+                                    screen.modes.alt_screen,
+                                );
                             }
                             let gen_before = wall.model().generation();
                             let meta_changed = wall.terminal_screen_filled(
                                 &id,
                                 screen,
-                                ScreenFillDelta { resized, scrolled_top, within_margins, rewritten_cols: &rewritten_cols },
+                                ScreenFillDelta {
+                                    resized,
+                                    scrolled_top,
+                                    within_margins,
+                                    rewritten_cols: &rewritten_cols,
+                                },
                             );
                             heard |= meta_changed;
                             if wall.model().generation() != gen_before {
@@ -2063,7 +2290,8 @@ impl App {
                     }
                     News::Ended { id } => {
                         wall.terminal_ended(&id);
-                        self.render_ids.remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                        self.render_ids
+                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
                         heard = true;
                         ui_heard = true;
                         ended_any = true;
@@ -2111,7 +2339,8 @@ impl App {
             for id in sessions.take_external_appeared() {
                 match sessions.adopt(&id) {
                     Ok((cols, rows)) => {
-                        let mut appeared = TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
+                        let mut appeared =
+                            TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
                         if let Some(title) = sessions.default_title_for(&id) {
                             appeared = appeared.with_title(title);
                         }
@@ -2165,21 +2394,37 @@ impl App {
 
     fn resize(&mut self, width: u32, height: u32) {
         let Some(g) = &mut self.gfx else { return };
-        let Some(sync) = self.win.on_resize(&g.window, width, height, g.renderer.style_mut(), self.wall.as_mut()) else {
+        let Some(sync) = self.win.on_resize(
+            &g.window,
+            width,
+            height,
+            g.renderer.style_mut(),
+            self.wall.as_mut(),
+        ) else {
             return;
         };
         g.config.width = sync.physical_width;
         g.config.height = sync.physical_height;
         g.surface.configure(&self.ctx.device, &g.config);
-        g.depth = crate::scene::create_depth(&self.ctx.device, WALL_DEPTH_FORMAT, sync.physical_width, sync.physical_height);
+        g.depth = crate::scene::create_depth(
+            &self.ctx.device,
+            WALL_DEPTH_FORMAT,
+            sync.physical_width,
+            sync.physical_height,
+        );
         self.apply_effects();
         self.redraw();
     }
 
     /// The wall's description of a frame as the renderer's draw lists.
-    #[expect(clippy::too_many_lines, reason = "one arm per kind of thing the wall describes; splitting it scatters the mapping")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per kind of thing the wall describes; splitting it scatters the mapping"
+    )]
     fn draw(&mut self, to_surface: bool) {
-        self.wakes.redraw_armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.wakes
+            .redraw_armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.key_echo_at = None;
 
         // Acquire the swapchain drawable BEFORE pumping sessions, ticking animations,
@@ -2222,14 +2467,19 @@ impl App {
 
         self.pump(false);
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f64().min(1.0 / 30.0);
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f64()
+            .min(1.0 / 30.0);
         self.last_tick = now;
         self.latency.frame_started(now);
         let now_ms = self.now_ms();
         let Some(wall) = &mut self.wall else { return };
         let moving = wall.tick(dt, now_ms);
-        if matches!(wall.termd().state(), TermdState::Restarting | TermdState::Unreachable)
-            && matches!(&self.terms, Some(Terminals::Live(s)) if s.is_reconnect_socket_absent())
+        if matches!(
+            wall.termd().state(),
+            TermdState::Restarting | TermdState::Unreachable
+        ) && matches!(&self.terms, Some(Terminals::Live(s)) if s.is_reconnect_socket_absent())
         {
             wall.on_termd_socket_absent(epoch_now_ms());
         }
@@ -2254,15 +2504,21 @@ impl App {
             .collect();
         let ime_preedit = self.active_ime_preedit().map(str::to_owned);
         #[cfg(feature = "egui-ui")]
-        let ime_in_panel = self.wall.as_ref().is_some_and(|w| self.panels.wants_keyboard(w));
+        let ime_in_panel = self
+            .wall
+            .as_ref()
+            .is_some_and(|w| self.panels.wants_keyboard(w));
         #[cfg(not(feature = "egui-ui"))]
         let ime_in_panel = false;
         let t_prepped = Instant::now();
 
-        let (Some(g), Some(terms)) = (&mut self.gfx, &self.terms) else { return };
+        let (Some(g), Some(terms)) = (&mut self.gfx, &self.terms) else {
+            return;
+        };
         let need_offscreen = self.pending_shot.is_some()
             || self.perf.is_enabled()
-            || (self.exit_after == Some(self.frames + 1) && std::env::var_os("GLYPH_WALL_SHOT").is_some());
+            || (self.exit_after == Some(self.frames + 1)
+                && std::env::var_os("GLYPH_WALL_SHOT").is_some());
         #[cfg(feature = "egui-ui")]
         let need_ui = (!to_surface && self.exit_after.is_none())
             || g.ui.as_ref().is_some_and(WallUi::has_pending_input)
@@ -2279,16 +2535,26 @@ impl App {
         let sf = self.win.scale_factor() as f32;
         // The wall's camera is in logical pixels per world unit; the
         // renderer's is in physical ones.
-        let camera = WallCamera::new(Vec2::new(described.camera.x as f32, described.camera.y as f32), described.camera.zoom as f32 * sf);
+        let camera = WallCamera::new(
+            Vec2::new(described.camera.x as f32, described.camera.y as f32),
+            described.camera.zoom as f32 * sf,
+        );
         let viewport = (g.config.width, g.config.height);
 
         let mut draws: Vec<TerminalDraw<'_>> = Vec::with_capacity(described.terminals.len());
         // A body under a title bar keeps its top corners square; the bar rounds them.
-        let barred: std::collections::HashSet<&str> =
-            described.title_bars.iter().filter(|b| b.rect.height() > 0.0).map(|b| b.terminal_id.as_str()).collect();
-        g.renderer.style_mut().panel_corner_radius_px = (described.corner_radius * f64::from(sf)) as f32;
+        let barred: std::collections::HashSet<&str> = described
+            .title_bars
+            .iter()
+            .filter(|b| b.rect.height() > 0.0)
+            .map(|b| b.terminal_id.as_str())
+            .collect();
+        g.renderer.style_mut().panel_corner_radius_px =
+            (described.corner_radius * f64::from(sf)) as f32;
         for (t, (_, render_id)) in described.terminals.iter().zip(&ids) {
-            let Some(screen) = terms.screen(&t.id) else { continue };
+            let Some(screen) = terms.screen(&t.id) else {
+                continue;
+            };
             let (focused, border_color) = self.win.terminal_draw_focus(t.focused, t.hovered);
             draws.push(TerminalDraw {
                 id: *render_id,
@@ -2321,7 +2587,10 @@ impl App {
                     )
                 }),
                 square_top: barred.contains(t.id.as_str()),
-                frame_size: Some(Vec2::new(t.body_rect.width() as f32, t.body_rect.height() as f32)),
+                frame_size: Some(Vec2::new(
+                    t.body_rect.width() as f32,
+                    t.body_rect.height() as f32,
+                )),
             });
         }
 
@@ -2337,7 +2606,11 @@ impl App {
         let paper = {
             let metrics = g.renderer.metrics();
             let family = g.renderer.font_family();
-            let mut fonts = super::chrome::ChromeFonts::new(metrics, g.renderer.glyphs_mut().atlas_mut(), family);
+            let mut fonts = super::chrome::ChromeFonts::new(
+                metrics,
+                g.renderer.glyphs_mut().atlas_mut(),
+                family,
+            );
             let paper = super::describe::describe_frame_chrome_with_options(
                 &described,
                 &camera,
@@ -2356,14 +2629,23 @@ impl App {
                     if let Some(focused) = described.terminals.iter().find(|t| t.focused) {
                         if let Some(screen) = terms.screen(&focused.id) {
                             let scale = g.cell_scale * focused.scale as f32;
-                            let cell_size = Vec2::new(metrics.cell_width * scale, metrics.cell_height * scale);
+                            let cell_size =
+                                Vec2::new(metrics.cell_width * scale, metrics.cell_height * scale);
                             let cursor_top_left = Vec2::new(
-                                focused.cell_origin.x as f32 + f32::from(screen.cursor.col) * cell_size.x,
-                                focused.cell_origin.y as f32 - f32::from(screen.cursor.row) * cell_size.y,
+                                focused.cell_origin.x as f32
+                                    + f32::from(screen.cursor.col) * cell_size.x,
+                                focused.cell_origin.y as f32
+                                    - f32::from(screen.cursor.row) * cell_size.y,
                             );
                             let body_rect = super::metrics::WorldRect::new(
-                                Vec2::new(focused.body_rect.min_x as f32, focused.body_rect.min_y as f32),
-                                Vec2::new(focused.body_rect.max_x as f32, focused.body_rect.max_y as f32),
+                                Vec2::new(
+                                    focused.body_rect.min_x as f32,
+                                    focused.body_rect.min_y as f32,
+                                ),
+                                Vec2::new(
+                                    focused.body_rect.max_x as f32,
+                                    focused.body_rect.max_y as f32,
+                                ),
                             );
                             super::chrome::push_ime_preedit(
                                 &mut shapes,
@@ -2391,18 +2673,42 @@ impl App {
         }
         self.scrollback_pills = pill_hits;
         let t_chromed = Instant::now();
-        let wall_frame = WallFrame { paper: Some(&paper), terminals: &draws, shapes: &shapes, labels: &labels };
+        let wall_frame = WallFrame {
+            paper: Some(&paper),
+            terminals: &draws,
+            shapes: &shapes,
+            labels: &labels,
+        };
         self.blink_repaint_at = g.renderer.next_cursor_blink(&draws, Instant::now());
         let view = frame
             .as_ref()
             .map(|f| f.texture.create_view(&Default::default()))
-            .or_else(|| self.perf.occluded_view(&self.ctx.device, g.config.format, g.config.width, g.config.height));
-        let mut encoder = view.as_ref().map(|_| self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("wall frame") }));
+            .or_else(|| {
+                self.perf.occluded_view(
+                    &self.ctx.device,
+                    g.config.format,
+                    g.config.width,
+                    g.config.height,
+                )
+            });
+        let mut encoder = view.as_ref().map(|_| {
+            self.ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wall frame"),
+                })
+        });
         // Prepare wall GPU buffers before running UI so `DebugHudInput` sees this frame's
         // upload stats, then encode any offscreen egui pass FIRST so the main swapchain pass
         // can composite the UI in a single pass with zero `LoadOp::Load` and discarded depth.
         let stats = if view.is_some() {
-            g.renderer.prepare(&self.ctx.device, &self.ctx.queue, viewport, &camera, &wall_frame)
+            g.renderer.prepare(
+                &self.ctx.device,
+                &self.ctx.queue,
+                viewport,
+                &camera,
+                &wall_frame,
+            )
         } else {
             super::renderer::UploadStats::default()
         };
@@ -2423,19 +2729,28 @@ impl App {
         #[cfg(feature = "egui-ui")]
         let mut panel_egui_keys = false;
         #[cfg(feature = "egui-ui")]
-        let agents_open = self.wall.as_ref().zip(self.agents.as_ref()).is_some_and(|(w, a)| a.has_open_views(w));
+        let agents_open = self
+            .wall
+            .as_ref()
+            .zip(self.agents.as_ref())
+            .is_some_and(|(w, a)| a.has_open_views(w));
         #[cfg(feature = "egui-ui")]
         let mut ui_painted_on_gpu = false;
         #[cfg(feature = "egui-ui")]
         let mut paint_ui_in_pass = false;
         #[cfg(feature = "egui-ui")]
         let mut ui_painted = {
-            let skip_bootstrap_ui =
-                self.frames == 0 && to_surface && self.exit_after.is_none() && self.pending_shot.is_none();
+            let skip_bootstrap_ui = self.frames == 0
+                && to_surface
+                && self.exit_after.is_none()
+                && self.pending_shot.is_none();
             let ui_needed = !skip_bootstrap_ui
                 && (self.hud_open
                     || agents_open
-                    || self.wall.as_ref().is_some_and(|w| self.panels.any_open(w, &described))
+                    || self
+                        .wall
+                        .as_ref()
+                        .is_some_and(|w| self.panels.any_open(w, &described))
                     || g.ui.as_ref().is_some_and(WallUi::is_active)
                     || g.ui.as_ref().is_some_and(WallUi::has_pending_input));
             // Reuse the cached offscreen egui texture whenever nothing any panel
@@ -2446,23 +2761,29 @@ impl App {
             let over_ui = g.ui.as_ref().is_some_and(|ui| {
                 ui.context().dragged_id().is_some()
                     || (self.buttons == 0
-                        && pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons) == PointerTarget::Ui)
+                        && pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
+                            == PointerTarget::Ui)
             });
             let generation = self.wall.as_ref().map_or(0, |w| w.model().generation());
             let palette_open = described.palette_open || self.panels.palette_open();
             let preview_gen = if palette_open {
-                self.wall.as_ref().map_or(0, |w| w.model().preview_generation())
+                self.wall
+                    .as_ref()
+                    .map_or(0, |w| w.model().preview_generation())
             } else {
                 0
             };
             let camera_matters = agents_open || self.panels.follows_camera(&described);
-            let same_inputs = self.ui_kept_for.as_ref().is_some_and(|(gen, pgen, epoch, moving, kept)| {
-                *gen == generation
-                    && *pgen == preview_gen
-                    && *epoch == self.ui_epoch
-                    && *moving == canvas_moving
-                    && ui_frame_matches(kept, &described, camera_matters, canvas_moving)
-            });
+            let same_inputs =
+                self.ui_kept_for
+                    .as_ref()
+                    .is_some_and(|(gen, pgen, epoch, moving, kept)| {
+                        *gen == generation
+                            && *pgen == preview_gen
+                            && *epoch == self.ui_epoch
+                            && *moving == canvas_moving
+                            && ui_frame_matches(kept, &described, camera_matters, canvas_moving)
+                    });
             let reused = if ui_needed
                 && same_inputs
                 && !self.hud_open
@@ -2490,10 +2811,23 @@ impl App {
                     .zip(&ids)
                     .filter_map(|(t, (_, render_id))| {
                         let s = terms.screen(&t.id)?;
-                        Some(HudTerminalInfo { id: *render_id, title: &t.id, cols: s.cols, rows: s.rows, scale: t.scale as f32, focused: t.focused })
+                        Some(HudTerminalInfo {
+                            id: *render_id,
+                            title: &t.id,
+                            cols: s.cols,
+                            rows: s.rows,
+                            scale: t.scale as f32,
+                            focused: t.focused,
+                        })
                     })
                     .collect();
-                let hud_input = DebugHudInput { camera_zoom: camera.zoom, camera_center: camera.center, viewport, stats, terminals: &hud_terms };
+                let hud_input = DebugHudInput {
+                    camera_zoom: camera.zoom,
+                    camera_center: camera.center,
+                    viewport,
+                    stats,
+                    terminals: &hud_terms,
+                };
                 let hud_open = &mut self.hud_open;
                 let panels = &mut self.panels;
                 let wall_ref = self.wall.as_ref();
@@ -2522,15 +2856,24 @@ impl App {
                     ui_painted_on_gpu = true;
                 }
                 if ui_painted_on_gpu {
-                    self.ui_kept_for = Some((generation, preview_gen, self.ui_epoch, canvas_moving, Box::new(described.clone())));
+                    self.ui_kept_for = Some((
+                        generation,
+                        preview_gen,
+                        self.ui_epoch,
+                        canvas_moving,
+                        Box::new(described.clone()),
+                    ));
                 } else {
                     self.ui_kept_for = None;
                 }
                 self.ui_rerun_at = ui_frame.repaint_after.map(|d| Instant::now() + d);
                 match ui_frame.repaint_after {
                     Some(delay) if delay.is_zero() => {
-                        self.ui_repaint_at = Some(Instant::now() + std::time::Duration::from_millis(16));
-                        self.wakes.redraw_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.ui_repaint_at =
+                            Some(Instant::now() + std::time::Duration::from_millis(16));
+                        self.wakes
+                            .redraw_armed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         g.window.request_redraw();
                     }
                     Some(delay) => self.ui_repaint_at = Some(Instant::now() + delay),
@@ -2553,26 +2896,42 @@ impl App {
         // Record the wall scene AND cached UI composite into ONE single swapchain pass
         // (zero `LoadOp::Load`, depth discarded at pass end).
         if let (Some(v), Some(enc)) = (&view, &mut encoder) {
-            let target = WallTarget { color_view: v, depth_view: &g.depth, width: g.config.width, height: g.config.height };
+            let target = WallTarget {
+                color_view: v,
+                depth_view: &g.depth,
+                width: g.config.width,
+                height: g.config.height,
+            };
             let ui_ref = {
                 #[cfg(feature = "egui-ui")]
-                { if paint_ui_in_pass { g.ui.as_ref() } else { None } }
-                #[cfg(not(feature = "egui-ui"))]
-                { None::<&()> }
-            };
-            g.renderer.record_prepared_with_overlay(enc, &target, &wall_frame, |pass| {
-                #[cfg(feature = "egui-ui")]
-                if let Some(ui) = ui_ref {
-                    ui.record_composite_into_pass(pass);
+                {
+                    if paint_ui_in_pass {
+                        g.ui.as_ref()
+                    } else {
+                        None
+                    }
                 }
                 #[cfg(not(feature = "egui-ui"))]
-                let _ = (pass, ui_ref);
-            });
+                {
+                    None::<&()>
+                }
+            };
+            g.renderer
+                .record_prepared_with_overlay(enc, &target, &wall_frame, |pass| {
+                    #[cfg(feature = "egui-ui")]
+                    if let Some(ui) = ui_ref {
+                        ui.record_composite_into_pass(pass);
+                    }
+                    #[cfg(not(feature = "egui-ui"))]
+                    let _ = (pass, ui_ref);
+                });
         }
         let t_encoded = Instant::now();
         if let Some(enc) = encoder {
             let presented = frame.is_some();
-            let t_submitted = self.perf.submit_and_record(&self.ctx, enc, frame, (now, t_acq, t_post_acq), stats);
+            let t_submitted =
+                self.perf
+                    .submit_and_record(&self.ctx, enc, frame, (now, t_acq, t_post_acq), stats);
             let t_end = Instant::now();
             self.latency.frame_done(t_end, presented);
             let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f32() * 1e3;
@@ -2597,29 +2956,49 @@ impl App {
         // A counted run can keep its last frame: GLYPH_WALL_SHOT=path.png
         // draws the same frame once more offscreen and saves it.
         let asked = self.pending_shot.take();
-        let counted = (self.exit_after == Some(self.frames + 1)).then(|| std::env::var("GLYPH_WALL_SHOT").ok().map(PathBuf::from)).flatten();
+        let counted = (self.exit_after == Some(self.frames + 1))
+            .then(|| std::env::var("GLYPH_WALL_SHOT").ok().map(PathBuf::from))
+            .flatten();
         if asked.is_some() || counted.is_some() {
             g.renderer.wait_for_pipelines();
             for path in asked.iter().map(|(p, _)| p.clone()).chain(counted) {
-                super::renderer::render_wall_to_png_with_overlay(&self.ctx, &mut g.renderer, &camera, &wall_frame, viewport, 1, &path, |enc, color_view| {
-                    #[cfg(feature = "egui-ui")]
-                    if let Some(ui) = g.ui.as_mut() {
-                        if !ui_painted_on_gpu {
-                            if let Some(painted) = ui_painted.as_mut() {
-                                ui.paint(&self.ctx.device, &self.ctx.queue, enc, color_view, painted);
-                                ui_painted_on_gpu = true;
+                super::renderer::render_wall_to_png_with_overlay(
+                    &self.ctx,
+                    &mut g.renderer,
+                    &camera,
+                    &wall_frame,
+                    viewport,
+                    1,
+                    &path,
+                    |enc, color_view| {
+                        #[cfg(feature = "egui-ui")]
+                        if let Some(ui) = g.ui.as_mut() {
+                            if !ui_painted_on_gpu {
+                                if let Some(painted) = ui_painted.as_mut() {
+                                    ui.paint(
+                                        &self.ctx.device,
+                                        &self.ctx.queue,
+                                        enc,
+                                        color_view,
+                                        painted,
+                                    );
+                                    ui_painted_on_gpu = true;
+                                } else if ui.has_offscreen_frame(viewport) {
+                                    ui.composite(enc, color_view);
+                                }
                             } else if ui.has_offscreen_frame(viewport) {
                                 ui.composite(enc, color_view);
                             }
-                        } else if ui.has_offscreen_frame(viewport) {
-                            ui.composite(enc, color_view);
                         }
-                    }
-                    #[cfg(not(feature = "egui-ui"))]
-                    let _ = (enc, color_view);
-                });
+                        #[cfg(not(feature = "egui-ui"))]
+                        let _ = (enc, color_view);
+                    },
+                );
                 // The window's surface is BGRA; the PNG writer assumed RGBA.
-                if matches!(g.config.format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm) {
+                if matches!(
+                    g.config.format,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
+                ) {
                     if let Ok(img) = image::open(&path) {
                         let mut rgba = img.to_rgba8();
                         for px in rgba.pixels_mut() {
@@ -2656,7 +3035,9 @@ impl App {
                             status_opened = true;
                         }
                         let reply = match &mut self.agents {
-                            Some(agents) => agents.run_verb_with_screens(&mut wall, verb.as_str(), &lookup),
+                            Some(agents) => {
+                                agents.run_verb_with_screens(&mut wall, verb.as_str(), &lookup)
+                            }
                             None => wall.run_with_screens(verb.as_str(), &lookup),
                         };
                         self.panels.record_verb_reply(verb, &reply.text);
@@ -2697,7 +3078,10 @@ impl App {
         }
         let Some(wall) = &mut self.wall else { return };
         if self.frames == 10 {
-            let n = std::env::var("GLYPH_WALL_SPAWN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            let n = std::env::var("GLYPH_WALL_SPAWN")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
             for _ in 0..n {
                 wall.run("wall.spawn");
             }
@@ -2716,8 +3100,21 @@ impl App {
                 let terms = self.terms.as_ref();
                 let lookup = screen_lookup(|id| terms.and_then(|t| t.screen(id)));
                 for ch in text.chars() {
-                    let (key, typed) = if ch == '\n' { ("Enter".to_string(), None) } else { (ch.to_string(), Some(ch.to_string())) };
-                    wall.key(&KeyEvent { code: String::new(), key, text: typed, pressed: true, ..KeyEvent::default() }, &lookup);
+                    let (key, typed) = if ch == '\n' {
+                        ("Enter".to_string(), None)
+                    } else {
+                        (ch.to_string(), Some(ch.to_string()))
+                    };
+                    wall.key(
+                        &KeyEvent {
+                            code: String::new(),
+                            key,
+                            text: typed,
+                            pressed: true,
+                            ..KeyEvent::default()
+                        },
+                        &lookup,
+                    );
                 }
             }
         }
@@ -2802,7 +3199,8 @@ impl App {
             }
             if let Some(f) = factor {
                 wall.pinch(self.cursor.x, self.cursor.y, f);
-                self.camera_gesture_until = Some(Instant::now() + std::time::Duration::from_millis(150));
+                self.camera_gesture_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(150));
             }
         }
         self.apply_effects();
@@ -2874,7 +3272,8 @@ impl App {
         };
         if let Some(wall) = &mut self.wall {
             wall.wheel(&ev);
-            self.camera_gesture_until = Some(Instant::now() + std::time::Duration::from_millis(150));
+            self.camera_gesture_until =
+                Some(Instant::now() + std::time::Duration::from_millis(150));
         }
         self.apply_effects();
         self.redraw();
@@ -2902,10 +3301,13 @@ impl App {
             return;
         }
         let now_ms = self.now_ms();
-        let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else { return };
+        let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else {
+            return;
+        };
         wall.set_now_ms(now_ms);
         #[cfg(feature = "egui-ui")]
-        if key.pressed && key.code == "Escape" && !key.mods.ctrl && !key.mods.alt && !key.mods.meta {
+        if key.pressed && key.code == "Escape" && !key.mods.ctrl && !key.mods.alt && !key.mods.meta
+        {
             if self.panels.close_open_on_escape(wall) {
                 self.apply_effects();
                 self.sync_macos_option_as_alt();
@@ -2935,7 +3337,10 @@ impl App {
         });
         let lookup = screen_lookup(|id| terms.screen(id));
         let had_selection = |w: &Wall, id: &str| w.terminal(id).is_some_and(|t| t.has_selection);
-        let selected_before = wall.model().focused_id().is_some_and(|id| had_selection(wall, id));
+        let selected_before = wall
+            .model()
+            .focused_id()
+            .is_some_and(|id| had_selection(wall, id));
         let decision = wall.key(&key, &lookup);
         // A key that only goes to a terminal changes nothing the wall draws until
         // the program answers; drawing now would put a frame without the echo in
@@ -2944,16 +3349,31 @@ impl App {
         // does, and a modifier can change what a hovered link looks like).
         let quiet_release = !key.pressed
             && !decision.releases_close_hold()
-            && !matches!(decision, wall_core::keymap::KeyDecision::Chord { .. } | wall_core::keymap::KeyDecision::Copy { .. } | wall_core::keymap::KeyDecision::Palette)
+            && !matches!(
+                decision,
+                wall_core::keymap::KeyDecision::Chord { .. }
+                    | wall_core::keymap::KeyDecision::Copy { .. }
+                    | wall_core::keymap::KeyDecision::Palette
+            )
             && !is_modifier_code(&key.code);
-        let echo_draws = (matches!(&decision, wall_core::keymap::KeyDecision::TerminalKey { .. }) && !selected_before) || quiet_release;
+        let echo_draws = (matches!(
+            &decision,
+            wall_core::keymap::KeyDecision::TerminalKey { .. }
+        ) && !selected_before)
+            || quiet_release;
         if let Some(prev) = saved_focus {
             if prev != FieldFocus::None && wall.palette_open() {
                 wall.set_field_focus(prev);
             }
         }
         #[cfg(feature = "egui-ui")]
-        if matches!(decision, KeyDecision::Chord { blur_field: true, .. }) {
+        if matches!(
+            decision,
+            KeyDecision::Chord {
+                blur_field: true,
+                ..
+            }
+        ) {
             self.panels.blur_docked_inputs();
             if let Some(ui) = self.gfx.as_ref().and_then(|g| g.ui.as_ref()) {
                 ui.surrender_focus();
@@ -3010,7 +3430,9 @@ impl App {
         if cleaned.is_empty() {
             return;
         }
-        let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else { return };
+        let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else {
+            return;
+        };
         let lookup = screen_lookup(|id| terms.screen(id));
         let mut rest = cleaned.as_str();
         while !rest.is_empty() {
@@ -3022,8 +3444,8 @@ impl App {
             rest = &rest[end..];
             let key_name = match chunk {
                 "Shift" | "Control" | "Alt" | "Meta" | "AltGraph" | "CapsLock" | "NumLock"
-                | "ScrollLock" | "Fn" | "FnLock" | "Hyper" | "Super" | "Symbol"
-                | "SymbolLock" | "Dead" | "Process" | "Unidentified" | "Escape" => " ".to_string(),
+                | "ScrollLock" | "Fn" | "FnLock" | "Hyper" | "Super" | "Symbol" | "SymbolLock"
+                | "Dead" | "Process" | "Unidentified" | "Escape" => " ".to_string(),
                 other => other.to_string(),
             };
             let ev = KeyEvent {
@@ -3068,10 +3490,13 @@ impl App {
         if self.buttons != 0 {
             return false;
         }
-        self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| {
-            pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
-                == PointerTarget::Ui
-        })
+        self.gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| {
+                pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
+                    == PointerTarget::Ui
+            })
     }
 
     fn script_move(&mut self, x: f64, y: f64, run_ui_pass: bool) {
@@ -3167,11 +3592,21 @@ impl App {
             let wall_chord_bypass =
                 !menu_open && chord_bypasses_panel_input(Platform::host(), &mapped);
             !wall_chord_bypass
-                && (self.wall.as_ref().is_some_and(|w| self.panels.wants_keyboard(w))
-                    || self.agents.as_ref().is_some_and(|a| a.panel_state().wants_keyboard)
-                    || self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| {
-                        ui.is_active() && ui.context().egui_wants_keyboard_input()
-                    }))
+                && (self
+                    .wall
+                    .as_ref()
+                    .is_some_and(|w| self.panels.wants_keyboard(w))
+                    || self
+                        .agents
+                        .as_ref()
+                        .is_some_and(|a| a.panel_state().wants_keyboard)
+                    || self
+                        .gfx
+                        .as_ref()
+                        .and_then(|g| g.ui.as_ref())
+                        .is_some_and(|ui| {
+                            ui.is_active() && ui.context().egui_wants_keyboard_input()
+                        }))
         };
         #[cfg(not(feature = "egui-ui"))]
         let panels_want_keys = false;
@@ -3185,8 +3620,12 @@ impl App {
                     if let Some(g) = &mut self.gfx {
                         let ekey = super::ui::winit_key_to_egui(k.physical, &k.logical);
                         let emods = super::ui::winit_mods_to_egui(self.modifiers);
-                        g.ensure_ui(&self.ctx.device)
-                            .push_script_key(ekey, true, emods, k.text.as_deref());
+                        g.ensure_ui(&self.ctx.device).push_script_key(
+                            ekey,
+                            true,
+                            emods,
+                            k.text.as_deref(),
+                        );
                     }
                     self.draw(false);
                     #[cfg(feature = "egui-ui")]
@@ -3206,8 +3645,12 @@ impl App {
                     if let Some(g) = &mut self.gfx {
                         let ekey = super::ui::winit_key_to_egui(k.physical, &k.logical);
                         let emods = super::ui::winit_mods_to_egui(self.modifiers);
-                        g.ensure_ui(&self.ctx.device)
-                            .push_script_key(ekey, true, emods, k.text.as_deref());
+                        g.ensure_ui(&self.ctx.device).push_script_key(
+                            ekey,
+                            true,
+                            emods,
+                            k.text.as_deref(),
+                        );
                     }
                     self.draw(false);
                     self.modifiers = prev;
@@ -3222,8 +3665,12 @@ impl App {
                         let eff = self.modifiers | k.mods;
                         let ekey = super::ui::winit_key_to_egui(k.physical, &k.logical);
                         let emods = super::ui::winit_mods_to_egui(eff);
-                        g.ensure_ui(&self.ctx.device)
-                            .push_script_key(ekey, true, emods, k.text.as_deref());
+                        g.ensure_ui(&self.ctx.device).push_script_key(
+                            ekey,
+                            true,
+                            emods,
+                            k.text.as_deref(),
+                        );
                     }
                     self.draw(false);
                     if modifier_bit_of_physical(k.physical).is_none() {
@@ -3251,8 +3698,22 @@ impl App {
                 ScriptKeyPhase::Tap => {
                     let prev = self.modifiers;
                     self.modifiers |= k.mods;
-                    let down = super::keys::key_from_parts(k.physical, &k.logical, k.text.as_deref(), ElementState::Pressed, false, self.modifiers);
-                    let up = super::keys::key_from_parts(k.physical, &k.logical, None, ElementState::Released, false, self.modifiers);
+                    let down = super::keys::key_from_parts(
+                        k.physical,
+                        &k.logical,
+                        k.text.as_deref(),
+                        ElementState::Pressed,
+                        false,
+                        self.modifiers,
+                    );
+                    let up = super::keys::key_from_parts(
+                        k.physical,
+                        &k.logical,
+                        None,
+                        ElementState::Released,
+                        false,
+                        self.modifiers,
+                    );
                     self.key_input(down);
                     self.key_input(up);
                     self.modifiers = prev;
@@ -3261,7 +3722,14 @@ impl App {
                 ScriptKeyPhase::Repeat => {
                     let prev = self.modifiers;
                     self.modifiers |= k.mods;
-                    let rep = super::keys::key_from_parts(k.physical, &k.logical, k.text.as_deref(), ElementState::Pressed, true, self.modifiers);
+                    let rep = super::keys::key_from_parts(
+                        k.physical,
+                        &k.logical,
+                        k.text.as_deref(),
+                        ElementState::Pressed,
+                        true,
+                        self.modifiers,
+                    );
                     self.key_input(rep);
                     self.modifiers = prev;
                     "OK: key repeat"
@@ -3273,7 +3741,14 @@ impl App {
                     let eff = self.modifiers | k.mods;
                     let prev = self.modifiers;
                     self.modifiers = eff;
-                    let down = super::keys::key_from_parts(k.physical, &k.logical, k.text.as_deref(), ElementState::Pressed, false, self.modifiers);
+                    let down = super::keys::key_from_parts(
+                        k.physical,
+                        &k.logical,
+                        k.text.as_deref(),
+                        ElementState::Pressed,
+                        false,
+                        self.modifiers,
+                    );
                     self.key_input(down);
                     if modifier_bit_of_physical(k.physical).is_none() {
                         self.modifiers = prev | k.mods;
@@ -3284,7 +3759,14 @@ impl App {
                     if let Some(bit) = modifier_bit_of_physical(k.physical) {
                         self.modifiers.remove(bit);
                     }
-                    let up = super::keys::key_from_parts(k.physical, &k.logical, None, ElementState::Released, false, self.modifiers);
+                    let up = super::keys::key_from_parts(
+                        k.physical,
+                        &k.logical,
+                        None,
+                        ElementState::Released,
+                        false,
+                        self.modifiers,
+                    );
                     self.key_input(up);
                     "OK: key up"
                 }
@@ -3313,7 +3795,8 @@ impl App {
                 match &mut self.wall {
                     Some(wall) => {
                         let described = wall.frame();
-                        let mut out = super::script::format_where(&described, self.cursor, wall.platform());
+                        let mut out =
+                            super::script::format_where(&described, self.cursor, wall.platform());
                         out.push_str(&format!(
                             "\npaper grid_show={} grid_minor={}",
                             described.paper.grid_show, described.paper.grid.grid_minor
@@ -3323,10 +3806,16 @@ impl App {
                         // (to the end of the line).
                         // The `agent` binary an attach terminal runs (the wall's own feed's),
                         // or `unresolved` when the terminal is left to look one up.
-                        out.push_str(&format!("\nagent_cli {}", wall.agent_program().unwrap_or("unresolved")));
+                        out.push_str(&format!(
+                            "\nagent_cli {}",
+                            wall.agent_program().unwrap_or("unresolved")
+                        ));
                         // A terminal's text inset in world units (`terminalInset`): a cell's
                         // screen rect is its terminal's rect less this times zoom on each side.
-                        out.push_str(&format!("\ninset world={:.4}", panel_pad(wall.config().terminal_inset)));
+                        out.push_str(&format!(
+                            "\ninset world={:.4}",
+                            panel_pad(wall.config().terminal_inset)
+                        ));
                         if let Some(fp) = &self.focus_publisher {
                             out.push('\n');
                             out.push_str(&fp.where_line(wall));
@@ -3334,7 +3823,9 @@ impl App {
                         out.push_str(&format!(
                             "\ntermd state={} left={} says={}",
                             wall.termd().state().as_str(),
-                            wall.termd().left().map_or("none", wall_core::status::ExitReason::as_str),
+                            wall.termd()
+                                .left()
+                                .map_or("none", wall_core::status::ExitReason::as_str),
                             wall_core::status::empty_daemon_message(wall.termd()),
                         ));
                         if let Some(g) = &self.gfx {
@@ -3362,11 +3853,21 @@ impl App {
             }
             ScriptCommand::Down { button, mods } => {
                 self.script_down(button, mods);
-                format!("OK: down {} at ({:.2}, {:.2})", button_label(button), self.cursor.x, self.cursor.y)
+                format!(
+                    "OK: down {} at ({:.2}, {:.2})",
+                    button_label(button),
+                    self.cursor.x,
+                    self.cursor.y
+                )
             }
             ScriptCommand::Up { button, mods } => {
                 self.script_up(button, mods);
-                format!("OK: up {} at ({:.2}, {:.2})", button_label(button), self.cursor.x, self.cursor.y)
+                format!(
+                    "OK: up {} at ({:.2}, {:.2})",
+                    button_label(button),
+                    self.cursor.x,
+                    self.cursor.y
+                )
             }
             ScriptCommand::Click { x, y, button, mods } => {
                 self.last_release = None;
@@ -3394,7 +3895,15 @@ impl App {
                 self.last_release = None;
                 format!("OK: tplclick at ({x:.2}, {y:.2})")
             }
-            ScriptCommand::Drag { x0, y0, x1, y1, steps, button, mods } => {
+            ScriptCommand::Drag {
+                x0,
+                y0,
+                x1,
+                y1,
+                steps,
+                button,
+                mods,
+            } => {
                 let prev = self.modifiers;
                 self.modifiers = mods;
                 self.last_release = None;
@@ -3408,9 +3917,21 @@ impl App {
                 }
                 self.script_up(button, Some(mods));
                 self.modifiers = prev;
-                format!("OK: dragged {} ({x0:.2}, {y0:.2}) -> ({x1:.2}, {y1:.2}) in {steps} steps", button_label(button))
+                format!(
+                    "OK: dragged {} ({x0:.2}, {y0:.2}) -> ({x1:.2}, {y1:.2}) in {steps} steps",
+                    button_label(button)
+                )
             }
-            ScriptCommand::Wheel { x, y, dx, dy, unit, phase, dt_ms, mods } => {
+            ScriptCommand::Wheel {
+                x,
+                y,
+                dx,
+                dy,
+                unit,
+                phase,
+                dt_ms,
+                mods,
+            } => {
                 use super::script::ScriptScrollUnit;
                 if let Some(dt) = dt_ms {
                     self.clock_offset_ms += dt;
@@ -3484,7 +4005,12 @@ impl App {
                 self.modifiers = prev;
                 format!("OK: wheel_seq {n} step(s) at ({x:.2}, {y:.2})")
             }
-            ScriptCommand::Pinch { x, y, amount, phase } => {
+            ScriptCommand::Pinch {
+                x,
+                y,
+                amount,
+                phase,
+            } => {
                 use super::script::ScriptPinchAmount;
                 self.script_move(x, y, true);
                 #[cfg(feature = "egui-ui")]
@@ -3505,7 +4031,10 @@ impl App {
                     self.move_cursor(x, y);
                 }
                 self.smart_zoom();
-                format!("OK: doubletap at ({:.2}, {:.2})", self.cursor.x, self.cursor.y)
+                format!(
+                    "OK: doubletap at ({:.2}, {:.2})",
+                    self.cursor.x, self.cursor.y
+                )
             }
             ScriptCommand::Drop { at, paths } => {
                 if let Some((x, y)) = at {
@@ -3574,7 +4103,8 @@ impl App {
                     }
                     ScriptClipboard::Set(text) => {
                         if !self.use_memory_clipboard {
-                            "ERR: app.clipboard set requires GLYPH_WALL_CLIPBOARD=memory".to_string()
+                            "ERR: app.clipboard set requires GLYPH_WALL_CLIPBOARD=memory"
+                                .to_string()
                         } else {
                             self.last_copied = Some(text.clone());
                             self.memory_clipboard = Some(text);
@@ -3625,7 +4155,8 @@ impl App {
                     return;
                 }
             } else if let Some(pressed_tid) = self.pressed_scrollback_pill.take() {
-                let still_inside = self.hit_scrollback_pill(ev.x, ev.y) == Some(pressed_tid.as_str());
+                let still_inside =
+                    self.hit_scrollback_pill(ev.x, ev.y) == Some(pressed_tid.as_str());
                 if still_inside {
                     if let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) {
                         let lookup = screen_lookup(|id| terms.screen(id));
@@ -3675,7 +4206,9 @@ impl App {
         }
         let mut new_primary: Option<String> = None;
         {
-            let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else { return };
+            let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) else {
+                return;
+            };
             let lookup = screen_lookup(|id| terms.screen(id));
             if pressed {
                 #[cfg(feature = "egui-ui")]
@@ -3710,7 +4243,11 @@ impl App {
                     }
                     let here = Point::new(ev.x, ev.y);
                     let click_repeat_ms = wall.config().click_repeat_ms;
-                    let double = self.last_release.is_some_and(|(t, p)| ev.time_ms - t <= click_repeat_ms && (p.x - here.x).abs() <= DOUBLE_CLICK_PX && (p.y - here.y).abs() <= DOUBLE_CLICK_PX);
+                    let double = self.last_release.is_some_and(|(t, p)| {
+                        ev.time_ms - t <= click_repeat_ms
+                            && (p.x - here.x).abs() <= DOUBLE_CLICK_PX
+                            && (p.y - here.y).abs() <= DOUBLE_CLICK_PX
+                    });
                     if double {
                         wall.pointer_double_click(&ev);
                         self.last_release = None;
@@ -3736,14 +4273,20 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _wake: Wake) {
-        self.wakes.pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.wakes
+            .pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.perf.record_wake();
         if self.perf.should_exit_on_wake(self.quit) {
             event_loop.exit();
             return;
         }
         self.poll_pending_termd();
-        if self.gfx.as_mut().is_some_and(|g| g.renderer.poll_ready_pipelines()) {
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_ready_pipelines())
+        {
             self.redraw();
         }
         self.serve_control();
@@ -3757,7 +4300,11 @@ impl ApplicationHandler<Wake> for App {
         }
         #[cfg(feature = "egui-ui")]
         let wall_chord_bypass = match &event {
-            WindowEvent::KeyboardInput { event: kev, is_synthetic: false, .. } => {
+            WindowEvent::KeyboardInput {
+                event: kev,
+                is_synthetic: false,
+                ..
+            } => {
                 let menu_open = self.wall.as_ref().is_some_and(|w| w.menu().is_some());
                 let opt_alt = self
                     .wall
@@ -3769,8 +4316,14 @@ impl ApplicationHandler<Wake> for App {
             _ => false,
         };
         #[cfg(feature = "egui-ui")]
-        let panels_want_keys = self.wall.as_ref().is_some_and(|w| self.panels.wants_keyboard(w))
-            || self.agents.as_ref().is_some_and(|a| a.panel_state().wants_keyboard);
+        let panels_want_keys = self
+            .wall
+            .as_ref()
+            .is_some_and(|w| self.panels.wants_keyboard(w))
+            || self
+                .agents
+                .as_ref()
+                .is_some_and(|a| a.panel_state().wants_keyboard);
         #[cfg(feature = "egui-ui")]
         let egui_wants_keys = self
             .gfx
@@ -3783,7 +4336,9 @@ impl ApplicationHandler<Wake> for App {
         #[cfg(feature = "egui-ui")]
         let terminal_only_key = matches!(
             event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) | WindowEvent::Ime(_)
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::Ime(_)
         ) && !panels_want_keys
             && !egui_wants_keys;
         #[cfg(not(feature = "egui-ui"))]
@@ -3801,9 +4356,14 @@ impl ApplicationHandler<Wake> for App {
             self.ui_epoch += 1;
         }
         #[cfg(feature = "egui-ui")]
-        let pointer_over_ui = self.gfx.as_ref().and_then(|g| g.ui.as_ref()).is_some_and(|ui| {
-            pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons) == PointerTarget::Ui
-        });
+        let pointer_over_ui = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| {
+                pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
+                    == PointerTarget::Ui
+            });
         #[cfg(feature = "egui-ui")]
         let egui_dragging = self
             .gfx
@@ -3815,14 +4375,23 @@ impl ApplicationHandler<Wake> for App {
         // told, or it smooths a scroll nothing of its own takes and asks to
         // repaint every frame while it does. Canvas drags likewise stay out of
         // egui so a canvas press/drag never holds egui's pointer state open.
-        let canvas_gesture = matches!(event, WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. })
-            && !pointer_over_ui;
+        let canvas_gesture = matches!(
+            event,
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+        ) && !pointer_over_ui;
         #[cfg(feature = "egui-ui")]
-        let canvas_drag_move = self.buttons != 0 && matches!(event, WindowEvent::CursorMoved { .. });
+        let canvas_drag_move =
+            self.buttons != 0 && matches!(event, WindowEvent::CursorMoved { .. });
         #[cfg(feature = "egui-ui")]
         let canvas_mouse_event = match event {
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => !pointer_over_ui,
-            WindowEvent::MouseInput { state: ElementState::Released, .. } => self.buttons != 0 && !egui_dragging,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => !pointer_over_ui,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } => self.buttons != 0 && !egui_dragging,
             _ => false,
         };
         #[cfg(feature = "egui-ui")]
@@ -3831,12 +4400,16 @@ impl ApplicationHandler<Wake> for App {
             && !canvas_drag_move
             && !canvas_mouse_event
             && !matches!(event, WindowEvent::RedrawRequested)
-            && (!matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_))
-                || panels_want_keys
+            && (!matches!(
+                event,
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+            ) || panels_want_keys
                 || egui_wants_keys);
         #[cfg(feature = "egui-ui")]
         let ui_outcome = match (&mut self.gfx, feed_ui) {
-            (Some(g), true) => g.ui.as_mut().map_or_else(UiEventOutcome::default, |ui| ui.on_window_event(&g.window, &event)),
+            (Some(g), true) => g.ui.as_mut().map_or_else(UiEventOutcome::default, |ui| {
+                ui.on_window_event(&g.window, &event)
+            }),
             _ => UiEventOutcome::default(),
         };
         #[cfg(feature = "egui-ui")]
@@ -3871,7 +4444,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if occluded {
-                    self.wakes.redraw_armed.store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.wakes
+                        .redraw_armed
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     self.redraw();
                 }
@@ -3919,14 +4494,18 @@ impl ApplicationHandler<Wake> for App {
                         return;
                     }
                     self.mouse(state, button);
-                } else if button_of(button).is_some_and(|b| (self.buttons & Buttons::from_button(b).0) != 0) {
+                } else if button_of(button)
+                    .is_some_and(|b| (self.buttons & Buttons::from_button(b).0) != 0)
+                {
                     // Only releases matching an active wall press reach the wall,
                     // keeping wall drags whole without leaking UI button clicks.
                     self.mouse(state, button);
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } if !ui_pointer => self.wheel(delta, phase),
-            WindowEvent::PinchGesture { delta, phase, .. } if !ui_pointer => self.pinch(delta, phase),
+            WindowEvent::PinchGesture { delta, phase, .. } if !ui_pointer => {
+                self.pinch(delta, phase)
+            }
             WindowEvent::DoubleTapGesture { .. } if !ui_pointer => self.smart_zoom(),
             // Terminals on the wall sit strictly axis-aligned; two-finger rotation is a no-op.
             WindowEvent::RotationGesture { .. } => {}
@@ -3946,8 +4525,16 @@ impl ApplicationHandler<Wake> for App {
                 self.redraw();
             }
             WindowEvent::Ime(ime) if !ui_keys => self.ime(&ime),
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-                if self.win.handle_os_fullscreen_key(&event, self.modifiers, self.gfx.as_ref().map(|g| g.window.as_ref())) {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                if self.win.handle_os_fullscreen_key(
+                    &event,
+                    self.modifiers,
+                    self.gfx.as_ref().map(|g| g.window.as_ref()),
+                ) {
                     return;
                 }
                 if !ui_keys {
@@ -3995,7 +4582,11 @@ impl ApplicationHandler<Wake> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         const COVERED_TICK: std::time::Duration = std::time::Duration::from_millis(32);
         self.poll_pending_termd();
-        if self.gfx.as_mut().is_some_and(|g| g.renderer.poll_ready_pipelines()) {
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_ready_pipelines())
+        {
             self.redraw();
         }
         self.serve_control();
@@ -4046,11 +4637,7 @@ impl ApplicationHandler<Wake> for App {
             } else {
                 self.redraw();
                 if self.animating || counted {
-                    let (perf_exit, cf) = self.perf.control_flow(
-                        self.frames,
-                        self.animating,
-                        None,
-                    );
+                    let (perf_exit, cf) = self.perf.control_flow(self.frames, self.animating, None);
                     if perf_exit {
                         event_loop.exit();
                     } else {
@@ -4114,7 +4701,9 @@ impl ApplicationHandler<Wake> for App {
                 next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
             }
         }
-        let (perf_exit, cf) = self.perf.control_flow(self.frames, self.animating, next_repaint);
+        let (perf_exit, cf) = self
+            .perf
+            .control_flow(self.frames, self.animating, next_repaint);
         if perf_exit {
             event_loop.exit();
         } else {
@@ -4127,7 +4716,16 @@ impl ApplicationHandler<Wake> for App {
 fn is_modifier_code(code: &str) -> bool {
     matches!(
         code,
-        "ShiftLeft" | "ShiftRight" | "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight" | "CapsLock" | "Fn"
+        "ShiftLeft"
+            | "ShiftRight"
+            | "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "MetaLeft"
+            | "MetaRight"
+            | "CapsLock"
+            | "Fn"
     )
 }
 
@@ -4142,7 +4740,9 @@ const AMBIENT_TICK: std::time::Duration = std::time::Duration::from_millis(66);
 
 /// Open the wall and run until its window closes.
 pub fn run(ctx: GpuContext, opts: WallOptions) {
-    let event_loop = EventLoop::<Wake>::with_user_event().build().expect("event loop creation failed");
+    let event_loop = EventLoop::<Wake>::with_user_event()
+        .build()
+        .expect("event loop creation failed");
     let now = Instant::now();
     let mut app = App {
         gfx: None,
@@ -4223,8 +4823,19 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         if let (Some(wall), Some(terms)) = (&mut app.wall, &app.terms) {
             let described = wall.frame();
             for t in &described.terminals {
-                let Some(s) = terms.screen(&t.id) else { continue };
-                println!("--- terminal {} ({}x{}) at ({:.1}, {:.1}) z {:.1}{}", t.id, s.cols, s.rows, t.cell_origin.x, t.cell_origin.y, t.z, if t.focused { " focused" } else { "" });
+                let Some(s) = terms.screen(&t.id) else {
+                    continue;
+                };
+                println!(
+                    "--- terminal {} ({}x{}) at ({:.1}, {:.1}) z {:.1}{}",
+                    t.id,
+                    s.cols,
+                    s.rows,
+                    t.cell_origin.x,
+                    t.cell_origin.y,
+                    t.z,
+                    if t.focused { " focused" } else { "" }
+                );
                 print!("{}", screen_text(s));
             }
         }
@@ -4277,7 +4888,10 @@ mod render_id_tests {
             &ctx.queue,
             vp,
             &cam,
-            &WallFrame { terminals: &[draw(r1, -2.0), draw(r2, 2.0)], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw(r1, -2.0), draw(r2, 2.0)],
+                ..Default::default()
+            },
         );
         assert_eq!(renderer.cached_terminal_count(), 2);
 
@@ -4295,7 +4909,10 @@ mod render_id_tests {
             &ctx.queue,
             vp,
             &cam,
-            &WallFrame { terminals: &[draw(r2, -2.0), draw(r3, 2.0)], ..Default::default() },
+            &WallFrame {
+                terminals: &[draw(r2, -2.0), draw(r3, 2.0)],
+                ..Default::default()
+            },
         );
         assert_eq!(renderer.cached_terminal_count(), 2);
 
@@ -4333,8 +4950,10 @@ mod tests {
                     if ui.is_sizing_pass() {
                         ui.ctx().request_discard("test_panel initial sizing");
                     }
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(248.0, 800.0), egui::Sense::click_and_drag());
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(248.0, 800.0),
+                        egui::Sense::click_and_drag(),
+                    );
                     ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
                 });
         });
@@ -4524,11 +5143,11 @@ mod pointer_fidelity_tests {
             (TouchPhase::Started, 0.0, 0.0, 1000.0),
             (TouchPhase::Moved, -60.0, -10.0, 1008.0),
             (TouchPhase::Moved, -60.0, -10.0, 1016.0),
-            (TouchPhase::Ended, 0.0, 0.0, 1024.0),       // fingers lift
+            (TouchPhase::Ended, 0.0, 0.0, 1024.0), // fingers lift
             (TouchPhase::Started, -50.0, -24.0, 1032.0), // macOS momentumPhase == Began!
-            (TouchPhase::Moved, -40.0, -30.0, 1040.0),   // t1 is now squarely under cursor!
+            (TouchPhase::Moved, -40.0, -30.0, 1040.0), // t1 is now squarely under cursor!
             (TouchPhase::Moved, -20.0, -30.0, 1048.0),
-            (TouchPhase::Ended, 0.0, 0.0, 1056.0),       // momentum ends
+            (TouchPhase::Ended, 0.0, 0.0, 1056.0), // momentum ends
         ];
         for (phase, pt_x, pt_y, t_ms) in flick_and_momentum {
             if let Some((dx, dy, mode)) = convert_scroll_delta(
@@ -4692,13 +5311,12 @@ mod pointer_fidelity_tests {
             "expected 1.12x zoom step per mouse notch, got {:.6}",
             z1 / z0
         );
-        assert!(
-            (anchor_after.x - anchor_before.x).hypot(anchor_after.y - anchor_before.y) < 1e-4
-        );
+        assert!((anchor_after.x - anchor_before.x).hypot(anchor_after.y - anchor_before.y) < 1e-4);
     }
 
     #[test]
-    fn pinch_uses_exponential_browser_rate_keeps_anchor_and_stays_positive_on_large_outward_deltas() {
+    fn pinch_uses_exponential_browser_rate_keeps_anchor_and_stays_positive_on_large_outward_deltas()
+    {
         assert_eq!(pinch_zoom_factor(0.0, TouchPhase::Started), None);
         assert_eq!(pinch_zoom_factor(0.2, TouchPhase::Cancelled), None);
 
@@ -4843,7 +5461,12 @@ mod pointer_fidelity_tests {
 /// canvas-only churn (15 Hz `graph_edges` pulses, `ambient`, `animating`,
 /// `paper`, `map_labels`, `drop_preview`, and `camera` when `!camera_matters`).
 #[cfg(feature = "egui-ui")]
-fn ui_frame_matches(a: &Described, b: &Described, camera_matters: bool, canvas_moving: bool) -> bool {
+fn ui_frame_matches(
+    a: &Described,
+    b: &Described,
+    camera_matters: bool,
+    canvas_moving: bool,
+) -> bool {
     if a.viewport != b.viewport
         || a.scale_factor != b.scale_factor
         || a.corner_radius != b.corner_radius

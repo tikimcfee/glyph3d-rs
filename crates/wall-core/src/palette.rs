@@ -15,9 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::chord::chord_label;
 use crate::config::GroupLayout;
 use crate::input::Platform;
-use crate::sidebar::{
-    bus_attachable, bus_hosts, resolve_agent_on_wall, AgentStatus, BusSnapshot,
-};
+use crate::sidebar::{bus_attachable, bus_hosts, resolve_agent_on_wall, AgentStatus, BusSnapshot};
 
 /// Case-insensitive subsequence match score (`score` in `wall/Palette.jsx`):
 /// returns the total number of skipped characters between consecutive matched
@@ -510,10 +508,7 @@ fn build_actions(
                     id: format!("add:{}", g.id),
                     label: format!("add \"{}\" to \"{}\"", foc.name, g.name),
                     detail: g.id.clone(),
-                    effect: run_cmd(
-                        ["wall.group.add", g.id.as_str(), foc.id.as_str()],
-                        true,
-                    ),
+                    effect: run_cmd(["wall.group.add", g.id.as_str(), foc.id.as_str()], true),
                 });
             }
         }
@@ -541,11 +536,7 @@ fn build_actions(
             if group.layout == GroupLayout::Tile {
                 out.push(RawAction {
                     id: "cols+".to_string(),
-                    label: format!(
-                        "\"{}\": tile in {} columns",
-                        group.name,
-                        group.columns + 1
-                    ),
+                    label: format!("\"{}\": tile in {} columns", group.name, group.columns + 1),
                     detail: group.id.clone(),
                     effect: run_cmd(["wall.group.columns", group.id.as_str(), "+1"], false),
                 });
@@ -670,7 +661,10 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
         }
     } else {
         for t in &snap.terminals {
-            let grp = t.group.as_deref().and_then(|gid| group_by_id.get(gid).copied());
+            let grp = t
+                .group
+                .as_deref()
+                .and_then(|gid| group_by_id.get(gid).copied());
             let hay = format!(
                 "{} {} {} {}",
                 t.name,
@@ -679,12 +673,7 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
                 t.preview
             );
             if let Some(s) = subsequence_score(query, &hay) {
-                listed.push(make_terminal_item(
-                    t,
-                    0,
-                    grp.map(|g| g.name.as_str()),
-                    s,
-                ));
+                listed.push(make_terminal_item(t, 0, grp.map(|g| g.name.as_str()), s));
             }
         }
         for g in &snap.groups {
@@ -854,7 +843,8 @@ impl Palette {
                         .find(|g| &g.id == id)
                         .map(|g| g.name.as_str()),
                 };
-                name.unwrap_or("find a terminal, group or agent…").to_string()
+                name.unwrap_or("find a terminal, group or agent…")
+                    .to_string()
             }
             PaletteMode::Find => "find a terminal, group or agent…".to_string(),
         }

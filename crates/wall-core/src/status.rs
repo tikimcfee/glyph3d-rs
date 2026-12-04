@@ -645,8 +645,7 @@ impl TermdStatus {
     /// `now_ms - since_ms >= grace_ms` (pass [`DEFAULT_RESTART_GRACE_MS`]).
     /// Returns `true` if the state flipped.
     pub fn tick_grace(&mut self, now_ms: u64, grace_ms: u64) -> bool {
-        if self.state == TermdState::Restarting
-            && now_ms.saturating_sub(self.since_ms) >= grace_ms
+        if self.state == TermdState::Restarting && now_ms.saturating_sub(self.since_ms) >= grace_ms
         {
             self.transition(TermdState::Unreachable, true, now_ms);
             return true;
@@ -1414,7 +1413,11 @@ mod tests {
         // restart grace, no wait for a reconnect to find the socket gone.
         for (why, phrase, left) in [
             (Some("stop"), "termd stopped", ExitReason::Stop),
-            (Some("sigterm"), "termd ended by SIGTERM", ExitReason::Sigterm),
+            (
+                Some("sigterm"),
+                "termd ended by SIGTERM",
+                ExitReason::Sigterm,
+            ),
             // A word a later minor adds, and a daemon that says none: on purpose, unsaid.
             (Some("reboot"), "termd left on purpose", ExitReason::Unsaid),
             (None, "termd left on purpose", ExitReason::Unsaid),
@@ -1426,7 +1429,8 @@ mod tests {
             assert!(notice_for(&status, status.since_ms(), 30_000, 400).is_none());
             status.on_gone(30_001);
             assert_eq!(status.state(), TermdState::Lost, "{why:?}");
-            let lost = notice_for(&status, status.since_ms(), 30_001, 400).expect("the outage notice");
+            let lost =
+                notice_for(&status, status.since_ms(), 30_001, 400).expect("the outage notice");
             assert_eq!(lost.kind, NoticeKind::Lost);
             assert_eq!(lost.tone, StatusTone::Red);
             assert!(lost.dismiss);
@@ -1450,7 +1454,9 @@ mod tests {
         let mut status = TermdStatus::default();
         status.on_status_json(live(&["t1"]), 10_000).unwrap();
         status.on_status_json(live(&[]), 10_150).unwrap();
-        status.on_status_json(exiting(Some("stop")), 10_200).unwrap();
+        status
+            .on_status_json(exiting(Some("stop")), 10_200)
+            .unwrap();
         status.on_gone(10_201);
         assert_eq!(status.state(), TermdState::Lost);
         assert_eq!(status.lost().unwrap().left, Some(ExitReason::Stop));
@@ -1460,7 +1466,9 @@ mod tests {
         let mut status = TermdStatus::default();
         status.on_status_json(live(&["t1"]), 10_000).unwrap();
         status.on_status_json(live(&[]), 12_000).unwrap();
-        status.on_status_json(exiting(Some("idle")), 312_000).unwrap();
+        status
+            .on_status_json(exiting(Some("idle")), 312_000)
+            .unwrap();
         status.on_gone(312_001);
         assert_eq!(status.state(), TermdState::Absent);
         assert!(status.lost().is_none());
@@ -1475,7 +1483,9 @@ mod tests {
         let mut status = TermdStatus::default();
         status.on_status_json(live(&["t1"]), 10_000).unwrap();
         status.on_status_json(live(&[]), 10_500).unwrap();
-        status.on_status_json(exiting(Some("idle")), 11_000).unwrap();
+        status
+            .on_status_json(exiting(Some("idle")), 11_000)
+            .unwrap();
         status.on_gone(11_001);
         assert_eq!(status.state(), TermdState::Absent);
         assert!(notice_for(&status, status.since_ms(), 11_001, 400).is_none());
@@ -1483,7 +1493,9 @@ mod tests {
         // A stop of a namespace that held nothing is no outage either.
         let mut status = TermdStatus::default();
         status.on_status_json(live(&[]), 10_000).unwrap();
-        status.on_status_json(exiting(Some("stop")), 20_000).unwrap();
+        status
+            .on_status_json(exiting(Some("stop")), 20_000)
+            .unwrap();
         status.on_gone(20_001);
         assert_eq!(status.state(), TermdState::Absent);
         assert!(notice_for(&status, status.since_ms(), 20_001, 400).is_none());
@@ -1506,7 +1518,10 @@ mod tests {
             plain.text,
             "termd lost: the shells in namespace \"rs-wall\" are gone · a new terminal starts a fresh termd"
         );
-        assert_eq!(empty_daemon_message(&status), "the namespace is gone · ns rs-wall");
+        assert_eq!(
+            empty_daemon_message(&status),
+            "the namespace is gone · ns rs-wall"
+        );
     }
 
     #[test]

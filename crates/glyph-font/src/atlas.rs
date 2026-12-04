@@ -92,15 +92,31 @@ pub enum FontError {
     /// Requested font family is neither bundled nor installed on the system.
     FamilyNotFound(String),
     /// Failed to read a font file from disk.
-    Io { name: String, source: std::io::Error },
+    Io {
+        name: String,
+        source: std::io::Error,
+    },
     /// Failed to parse font bytes with `ttf-parser`.
-    Parse { name: String, error: ttf_parser::FaceParsingError },
+    Parse {
+        name: String,
+        error: ttf_parser::FaceParsingError,
+    },
     /// A face specified neither a file/bytes source nor variation axes.
     EmptyFaceSpec { name: String },
     /// Requested variation axis does not exist on the font (or the font is not variable).
-    UnknownAxis { name: String, tag: String, available: Vec<String> },
+    UnknownAxis {
+        name: String,
+        tag: String,
+        available: Vec<String>,
+    },
     /// Requested variation value lies outside the axis's `[min, max]` range or is not finite.
-    AxisOutOfRange { name: String, tag: String, value: f32, min: f32, max: f32 },
+    AxisOutOfRange {
+        name: String,
+        tag: String,
+        value: f32,
+        min: f32,
+        max: f32,
+    },
 }
 
 impl fmt::Display for FontError {
@@ -108,7 +124,10 @@ impl fmt::Display for FontError {
         match self {
             Self::EmptyChain => write!(f, "font chain has no fonts"),
             Self::DuplicateFamily(id) => {
-                write!(f, "duplicate font family '{id}' (a family has one primary font)")
+                write!(
+                    f,
+                    "duplicate font family '{id}' (a family has one primary font)"
+                )
             }
             Self::FamilyNotFound(name) => {
                 write!(f, "font family '{name}' is not installed")
@@ -116,9 +135,16 @@ impl fmt::Display for FontError {
             Self::Io { name, source } => write!(f, "failed to read font '{name}': {source}"),
             Self::Parse { name, error } => write!(f, "failed to parse font '{name}': {error}"),
             Self::EmptyFaceSpec { name } => {
-                write!(f, "face '{name}' must provide a font source or variation axes")
+                write!(
+                    f,
+                    "face '{name}' must provide a font source or variation axes"
+                )
             }
-            Self::UnknownAxis { name, tag, available } => {
+            Self::UnknownAxis {
+                name,
+                tag,
+                available,
+            } => {
                 if available.is_empty() {
                     write!(f, "font '{name}' has no '{tag}' axis (not a variable font)")
                 } else {
@@ -129,8 +155,17 @@ impl fmt::Display for FontError {
                     )
                 }
             }
-            Self::AxisOutOfRange { name, tag, value, min, max } => {
-                write!(f, "font '{name}': {tag} = {value} is outside axis range [{min}, {max}]")
+            Self::AxisOutOfRange {
+                name,
+                tag,
+                value,
+                min,
+                max,
+            } => {
+                write!(
+                    f,
+                    "font '{name}': {tag} = {value} is outside axis range [{min}, {max}]"
+                )
             }
         }
     }
@@ -368,33 +403,35 @@ impl FontAtlas {
             .filter_map(|(i, s)| s.family.is_none().then_some(i))
             .collect();
 
-        let make_family =
-            |primary: usize, id: Option<String>, fonts: &[FontEntry]| -> Result<Family, FontError> {
-                let mut route = Vec::with_capacity(1 + fallbacks.len());
-                route.push(primary);
-                for &fb in &fallbacks {
-                    if fb != primary {
-                        route.push(fb);
-                    }
+        let make_family = |primary: usize,
+                           id: Option<String>,
+                           fonts: &[FontEntry]|
+         -> Result<Family, FontError> {
+            let mut route = Vec::with_capacity(1 + fallbacks.len());
+            route.push(primary);
+            for &fb in &fallbacks {
+                if fb != primary {
+                    route.push(fb);
                 }
-                let include_gap = specs[primary].include_line_gap;
-                let line_height_scale = specs[primary].line_height_scale;
-                let metrics_cell = OnceLock::new();
-                if let Some(Some(font)) = fonts[primary].loaded.get() {
-                    let face =
-                        parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)?;
-                    let m = FamilyMetrics::from_face_scaled(&face, include_gap, line_height_scale);
-                    let _ = metrics_cell.set(m);
-                }
-                Ok(Family {
-                    id,
-                    primary,
-                    include_line_gap: include_gap,
-                    line_height_scale,
-                    route,
-                    metrics: metrics_cell,
-                })
-            };
+            }
+            let include_gap = specs[primary].include_line_gap;
+            let line_height_scale = specs[primary].line_height_scale;
+            let metrics_cell = OnceLock::new();
+            if let Some(Some(font)) = fonts[primary].loaded.get() {
+                let face =
+                    parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)?;
+                let m = FamilyMetrics::from_face_scaled(&face, include_gap, line_height_scale);
+                let _ = metrics_cell.set(m);
+            }
+            Ok(Family {
+                id,
+                primary,
+                include_line_gap: include_gap,
+                line_height_scale,
+                route,
+                metrics: metrics_cell,
+            })
+        };
 
         let mut families = Vec::new();
         families.push(make_family(0, specs[0].family.clone(), &fonts)?);
@@ -402,7 +439,10 @@ impl FontAtlas {
             let Some(ref id) = spec.family else {
                 continue;
             };
-            if families.iter().any(|f| f.id.as_deref() == Some(id.as_str())) {
+            if families
+                .iter()
+                .any(|f| f.id.as_deref() == Some(id.as_str()))
+            {
                 return Err(FontError::DuplicateFamily(id.clone()));
             }
             families.push(make_family(i, Some(id.clone()), &fonts)?);
@@ -610,7 +650,9 @@ impl FontAtlas {
         let fam_idx = family.0;
         let face_bits = face as u8;
         if codepoint < 128 {
-            let table_idx = fam_idx.saturating_mul(4).saturating_add(usize::from(face_bits));
+            let table_idx = fam_idx
+                .saturating_mul(4)
+                .saturating_add(usize::from(face_bits));
             if let Some(table) = self.ascii_cache.get(table_idx) {
                 let cached = table[codepoint as usize];
                 if cached != u32::MAX {
@@ -647,7 +689,9 @@ impl FontAtlas {
         };
         self.lookup_cache.insert(key, slot);
         if codepoint < 128 {
-            let table_idx = fam_idx.saturating_mul(4).saturating_add(usize::from(face_bits));
+            let table_idx = fam_idx
+                .saturating_mul(4)
+                .saturating_add(usize::from(face_bits));
             if let Some(table) = self.ascii_cache.get_mut(table_idx) {
                 table[codepoint as usize] = slot;
             }
@@ -1023,7 +1067,12 @@ impl FontAtlas {
     }
 
     /// Resolve `(family, face, codepoint)` to `(font_index, gid)` without encoding or allocating.
-    fn resolve_font_glyph(&self, fam_idx: usize, face: Face, codepoint: u32) -> Option<(usize, u16)> {
+    fn resolve_font_glyph(
+        &self,
+        fam_idx: usize,
+        face: Face,
+        codepoint: u32,
+    ) -> Option<(usize, u16)> {
         let upright_idx = self.route_upright(fam_idx, codepoint)?;
         let upright_gid = self.ensure_font(upright_idx)?.glyph_id(codepoint)?;
 
@@ -1096,13 +1145,7 @@ impl FontAtlas {
 
     /// Write packed curves and a glyph-map entry `[curve_start, curves.len(), mode, arg]` for a
     /// slot previously obtained from [`Self::allocate_slot`].
-    pub fn insert_outline_slot(
-        &mut self,
-        slot: Slot,
-        curves: &[PackedCurve],
-        mode: u32,
-        arg: u32,
-    ) {
+    pub fn insert_outline_slot(&mut self, slot: Slot, curves: &[PackedCurve], mode: u32, arg: u32) {
         self.buffer.write_outline_slot(slot, curves, mode, arg);
     }
 
@@ -1344,16 +1387,17 @@ fn parse_and_vary<'a>(
         for var in variations {
             let tag = Tag::from_bytes(&var.tag);
             let tag_str = String::from_utf8_lossy(&var.tag).into_owned();
-            let axis = axes.iter().find(|a| a.tag == tag).ok_or_else(|| {
-                FontError::UnknownAxis {
-                    name: name.to_owned(),
-                    tag: tag_str.clone(),
-                    available: axes
-                        .iter()
-                        .map(|a| String::from_utf8_lossy(&a.tag.to_bytes()).into_owned())
-                        .collect(),
-                }
-            })?;
+            let axis =
+                axes.iter()
+                    .find(|a| a.tag == tag)
+                    .ok_or_else(|| FontError::UnknownAxis {
+                        name: name.to_owned(),
+                        tag: tag_str.clone(),
+                        available: axes
+                            .iter()
+                            .map(|a| String::from_utf8_lossy(&a.tag.to_bytes()).into_owned())
+                            .collect(),
+                    })?;
             if !var.value.is_finite() || var.value < axis.min_value || var.value > axis.max_value {
                 return Err(FontError::AxisOutOfRange {
                     name: name.to_owned(),

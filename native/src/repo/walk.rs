@@ -6,18 +6,34 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub const SKIP_DIRS: &[&str] = &[
-    ".git", ".svn", ".hg", "node_modules", "target", ".pixi", "dist", "build", "out",
-    ".next", ".nuxt", ".cache", "coverage", "__pycache__", ".idea", ".vscode",
-    ".turbo", ".vercel", "tmp", "temp",
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "target",
+    ".pixi",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".cache",
+    "coverage",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+    ".turbo",
+    ".vercel",
+    "tmp",
+    "temp",
 ];
 
 pub const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "js", "jsx", "ts", "tsx", "mjs", "cjs", "go", "py", "mojo", "c", "h", "cpp",
-    "hpp", "cc", "hh", "cs", "java", "kt", "swift", "rb", "md", "markdown", "json",
-    "jsonc", "toml", "yaml", "yml", "xml", "wgsl", "glsl", "vert", "frag", "metal",
-    "css", "scss", "html", "htm", "sh", "bash", "zsh", "fish", "lock", "txt", "sql",
-    "lua", "zig", "ex", "exs", "hs", "ml", "clj", "scala", "php", "pl", "r", "jl",
-    "nim", "d", "vue", "svelte",
+    "rs", "js", "jsx", "ts", "tsx", "mjs", "cjs", "go", "py", "mojo", "c", "h", "cpp", "hpp", "cc",
+    "hh", "cs", "java", "kt", "swift", "rb", "md", "markdown", "json", "jsonc", "toml", "yaml",
+    "yml", "xml", "wgsl", "glsl", "vert", "frag", "metal", "css", "scss", "html", "htm", "sh",
+    "bash", "zsh", "fish", "lock", "txt", "sql", "lua", "zig", "ex", "exs", "hs", "ml", "clj",
+    "scala", "php", "pl", "r", "jl", "nim", "d", "vue", "svelte",
 ];
 
 /// One walked source file.
@@ -73,7 +89,12 @@ impl RepoFile {
             .map(|i| rel_path[..i].to_string())
             .unwrap_or_default();
         let newline_count = memchr::memchr_iter(b'\n', &bytes).count();
-        RepoFile { rel_path, dir, bytes, newline_count }
+        RepoFile {
+            rel_path,
+            dir,
+            bytes,
+            newline_count,
+        }
     }
 }
 

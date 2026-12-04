@@ -65,10 +65,22 @@ pub fn plan(view: &GraphView, max_depth: usize) -> Vec<TeamPlan> {
     let mut out = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     // Roots first; then whatever a cycle left unreached, once each.
-    let roots: Vec<&str> = agents.iter().copied().filter(|a| !has_parent.contains(a)).collect();
+    let roots: Vec<&str> = agents
+        .iter()
+        .copied()
+        .filter(|a| !has_parent.contains(a))
+        .collect();
     for a in roots.into_iter().chain(agents.iter().copied()) {
         if !seen.contains(a) {
-            walk(a, 1, max_depth.max(1), &children, &terminal, &mut seen, &mut out);
+            walk(
+                a,
+                1,
+                max_depth.max(1),
+                &children,
+                &terminal,
+                &mut seen,
+                &mut out,
+            );
         }
     }
     out
@@ -98,10 +110,22 @@ fn walk<'a>(
         .into_iter()
         .collect();
     for c in children.get(agent).into_iter().flatten() {
-        cells.extend(walk(c, child_level, max_depth, children, terminal, seen, out));
+        cells.extend(walk(
+            c,
+            child_level,
+            max_depth,
+            children,
+            terminal,
+            seen,
+            out,
+        ));
     }
     if can_lead && cells.len() >= 2 {
-        out.push(TeamPlan { lead: agent.to_string(), cells, level });
+        out.push(TeamPlan {
+            lead: agent.to_string(),
+            cells,
+            level,
+        });
         vec![TeamCell::Team(agent.to_string())]
     } else {
         cells
@@ -133,7 +157,10 @@ mod tests {
         }
         let terminals: Vec<WallTerminal> = shown
             .iter()
-            .map(|a| WallTerminal { id: format!("t-{a}"), agent: Some((*a).to_owned()) })
+            .map(|a| WallTerminal {
+                id: format!("t-{a}"),
+                agent: Some((*a).to_owned()),
+            })
             .collect();
         AgentGraph::default().view(&fleet, &terminals)
     }
@@ -144,12 +171,24 @@ mod tests {
 
     #[test]
     fn a_lead_and_what_it_spawned_make_a_team_a_sub_team_one_cell() {
-        let v = view(&[("lead", "ui"), ("ui", "helper"), ("lead", "db"), ("lead", "gone")], &["lead", "ui", "helper", "db", "solo"]);
+        let v = view(
+            &[
+                ("lead", "ui"),
+                ("ui", "helper"),
+                ("lead", "db"),
+                ("lead", "gone"),
+            ],
+            &["lead", "ui", "helper", "db", "solo"],
+        );
         let plans = plan(&v, 3);
         assert_eq!(
             plans,
             vec![
-                TeamPlan { lead: "ui".into(), cells: vec![term("ui"), term("helper")], level: 2 },
+                TeamPlan {
+                    lead: "ui".into(),
+                    cells: vec![term("ui"), term("helper")],
+                    level: 2
+                },
                 TeamPlan {
                     lead: "lead".into(),
                     cells: vec![term("lead"), TeamCell::Team("ui".into()), term("db")],
@@ -165,7 +204,11 @@ mod tests {
         let v = view(&[("lead", "mid"), ("mid", "kid")], &["lead", "kid"]);
         assert_eq!(
             plan(&v, 3),
-            vec![TeamPlan { lead: "lead".into(), cells: vec![term("lead"), term("kid")], level: 1 }]
+            vec![TeamPlan {
+                lead: "lead".into(),
+                cells: vec![term("lead"), term("kid")],
+                level: 1
+            }]
         );
         // A lone agent with one spawned agent off the wall is no team.
         assert!(plan(&view(&[("a", "b")], &["a"]), 3).is_empty());
@@ -178,8 +221,16 @@ mod tests {
         assert_eq!(
             plans,
             vec![
-                TeamPlan { lead: "b".into(), cells: vec![term("b"), term("c"), term("d")], level: 2 },
-                TeamPlan { lead: "a".into(), cells: vec![term("a"), TeamCell::Team("b".into())], level: 1 },
+                TeamPlan {
+                    lead: "b".into(),
+                    cells: vec![term("b"), term("c"), term("d")],
+                    level: 2
+                },
+                TeamPlan {
+                    lead: "a".into(),
+                    cells: vec![term("a"), TeamCell::Team("b".into())],
+                    level: 1
+                },
             ]
         );
         assert!(plans.iter().all(|p| p.level <= 2));

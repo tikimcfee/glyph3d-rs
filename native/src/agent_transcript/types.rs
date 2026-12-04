@@ -20,7 +20,10 @@ impl AgentSession {
     /// The session's beats, one per event, in event order. A file beat's
     /// shown text is the event's own `file` text where rmuxai carries it,
     /// else the revision the engine holds for that beat.
-    pub fn linearize_events(&self, revision_engine: Option<&RevisionEngine>) -> Vec<TranscriptEvent> {
+    pub fn linearize_events(
+        &self,
+        revision_engine: Option<&RevisionEngine>,
+    ) -> Vec<TranscriptEvent> {
         self.events
             .iter()
             .enumerate()
@@ -29,7 +32,10 @@ impl AgentSession {
                 let revision_text = |path: &str| {
                     revision_engine
                         .and_then(|re| re.history(path))
-                        .and_then(|h| h.revision_for_event(index).or_else(|| h.revision_for_turn(turn_index)))
+                        .and_then(|h| {
+                            h.revision_for_event(index)
+                                .or_else(|| h.revision_for_turn(turn_index))
+                        })
                         .map(|r| r.text.as_ref().clone())
                 };
                 let kind = match &event.body {
@@ -39,9 +45,18 @@ impl AgentSession {
                         command: Some(p.command.clone()).filter(|c| !c.is_empty()),
                         images: p.images.len(),
                     },
-                    EventBody::Think(t) => TranscriptEventKind::Thinking { thought: t.text.clone(), redacted: t.redacted },
-                    EventBody::Say(s) => TranscriptEventKind::AssistantResponse { message: s.text.clone(), is_final: s.is_final },
-                    EventBody::System(s) => TranscriptEventKind::System { subtype: s.subtype.clone(), text: s.text.clone() },
+                    EventBody::Think(t) => TranscriptEventKind::Thinking {
+                        thought: t.text.clone(),
+                        redacted: t.redacted,
+                    },
+                    EventBody::Say(s) => TranscriptEventKind::AssistantResponse {
+                        message: s.text.clone(),
+                        is_final: s.is_final,
+                    },
+                    EventBody::System(s) => TranscriptEventKind::System {
+                        subtype: s.subtype.clone(),
+                        text: s.text.clone(),
+                    },
                     EventBody::Tool(tool) => match FileActionRecord::from_tool(&event.id, tool) {
                         Some(record) => match record.action {
                             FileActionKind::Read => TranscriptEventKind::FileRead {
@@ -65,7 +80,10 @@ impl AgentSession {
                                 file_path: record.file_path.clone(),
                                 content: match &record.file {
                                     Some(f) => Some(f.text.clone()),
-                                    None => record.written.clone().or_else(|| revision_text(&record.file_path)),
+                                    None => record
+                                        .written
+                                        .clone()
+                                        .or_else(|| revision_text(&record.file_path)),
                                 },
                                 action_record: record,
                             },
@@ -102,7 +120,10 @@ impl AgentSession {
 
 /// A tool's result text, when it has any.
 fn tool_output(tool: &ToolEvent) -> Option<String> {
-    tool.result.as_ref().map(|r| r.output.clone()).filter(|o| !o.is_empty())
+    tool.result
+        .as_ref()
+        .map(|r| r.output.clone())
+        .filter(|o| !o.is_empty())
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values, slicing safely on a character boundary.
@@ -181,18 +202,32 @@ impl FileActionRecord {
             file: tool.file.clone(),
             hunks: patch_hunks(tool),
             added_removed,
-            replacements: if action == FileActionKind::Edit { input_replacements(&tool.input) } else { Vec::new() },
-            written: if action == FileActionKind::Write { input_text(&tool.input, &["content", "CodeContent", "Content"]) } else { None },
+            replacements: if action == FileActionKind::Edit {
+                input_replacements(&tool.input)
+            } else {
+                Vec::new()
+            },
+            written: if action == FileActionKind::Write {
+                input_text(&tool.input, &["content", "CodeContent", "Content"])
+            } else {
+                None
+            },
         })
     }
 }
 
 /// `meta.patch`: the result's structuredPatch hunks, as rmuxai keeps them.
 fn patch_hunks(tool: &ToolEvent) -> Vec<DiffHunkRecord> {
-    let Some(patch) = tool.meta.as_ref().and_then(|m| m.get("patch")).and_then(|p| p.as_array()) else {
+    let Some(patch) = tool
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("patch"))
+        .and_then(|p| p.as_array())
+    else {
         return Vec::new();
     };
-    let num = |h: &serde_json::Value, k: &str| h.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let num =
+        |h: &serde_json::Value, k: &str| h.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     patch
         .iter()
         .map(|h| DiffHunkRecord {
@@ -203,7 +238,11 @@ fn patch_hunks(tool: &ToolEvent) -> Vec<DiffHunkRecord> {
             lines: h
                 .get("lines")
                 .and_then(|l| l.as_array())
-                .map(|l| l.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default(),
         })
         .collect()
@@ -211,7 +250,8 @@ fn patch_hunks(tool: &ToolEvent) -> Vec<DiffHunkRecord> {
 
 /// The first of `keys` set to a string in a tool's input.
 fn input_text(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| input.get(*k)?.as_str().map(str::to_string))
+    keys.iter()
+        .find_map(|k| input.get(*k)?.as_str().map(str::to_string))
 }
 
 /// An edit's replacements, from its input, read by the keys rmuxai's tool
@@ -229,8 +269,16 @@ fn input_replacements(input: &serde_json::Value) -> Vec<Replacement> {
             let s = |k: &str| e.get(k).and_then(|v| v.as_str()).map(str::to_string);
             let b = |k: &str| e.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
             match (s("old_string"), s("new_string")) {
-                (Some(old), Some(new)) => Some(Replacement { old, new, all: b("replace_all") }),
-                _ => Some(Replacement { old: s("TargetContent")?, new: s("ReplacementContent")?, all: b("AllowMultiple") }),
+                (Some(old), Some(new)) => Some(Replacement {
+                    old,
+                    new,
+                    all: b("replace_all"),
+                }),
+                _ => Some(Replacement {
+                    old: s("TargetContent")?,
+                    new: s("ReplacementContent")?,
+                    all: b("AllowMultiple"),
+                }),
             }
         })
         .collect()
@@ -288,7 +336,11 @@ impl TranscriptEvent {
     /// the transcript doesn't say.
     pub fn turn_label(&self) -> String {
         match &self.turn {
-            Some(t) if t.index > 0 => format!("Turn {}{}", t.index, if t.derived { " (derived)" } else { "" }),
+            Some(t) if t.index > 0 => format!(
+                "Turn {}{}",
+                t.index,
+                if t.derived { " (derived)" } else { "" }
+            ),
             _ => "Turn ?".to_string(),
         }
     }
@@ -351,10 +403,7 @@ pub enum TranscriptEventKind {
     },
     /// A harness record: turn timing, compaction, an API error, an
     /// interrupt, a model fallback.
-    System {
-        subtype: String,
-        text: String,
-    },
+    System { subtype: String, text: String },
 }
 
 /// A status worth a tag in a one-line summary (ok says nothing).
@@ -390,7 +439,11 @@ impl TranscriptEventKind {
                 format!("Thinking: {}", truncate_with_ellipsis(first, 55))
             }
             Self::FileRead { file_path, .. } => format!("Read: {}", file_name(file_path)),
-            Self::FileEdit { file_path, action_record, .. } => {
+            Self::FileEdit {
+                file_path,
+                action_record,
+                ..
+            } => {
                 let diff_note = match action_record.added_removed {
                     Some((added, removed)) => format!(" (+{added} -{removed})"),
                     None => String::new(),
@@ -398,12 +451,29 @@ impl TranscriptEventKind {
                 format!("Edit: {}{diff_note}", file_name(file_path))
             }
             Self::FileWrite { file_path, .. } => format!("Write: {}", file_name(file_path)),
-            Self::Command { command_line, status, .. } => {
+            Self::Command {
+                command_line,
+                status,
+                ..
+            } => {
                 let first = command_line.lines().next().unwrap_or("").trim();
-                format!("$ {}{}", truncate_with_ellipsis(first, 50), status_tag(*status))
+                format!(
+                    "$ {}{}",
+                    truncate_with_ellipsis(first, 50),
+                    status_tag(*status)
+                )
             }
-            Self::ToolInvocation { name, action, status, .. } => {
-                let label = if action == super::events::ACTION_NOISE { "Noise" } else { "Tool" };
+            Self::ToolInvocation {
+                name,
+                action,
+                status,
+                ..
+            } => {
+                let label = if action == super::events::ACTION_NOISE {
+                    "Noise"
+                } else {
+                    "Tool"
+                };
                 format!("{label}: {name}{}", status_tag(*status))
             }
             Self::AssistantResponse { message, .. } => {

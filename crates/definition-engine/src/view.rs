@@ -93,7 +93,11 @@ impl Metrics {
     /// A text's estimated width: its longest line in cells, capped at the
     /// wrap width.
     fn width_of(&self, text: &str) -> f32 {
-        let longest = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        let longest = text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
         longest.min(self.wrap_columns) as f32 * self.cell_width
     }
 }
@@ -131,7 +135,10 @@ pub struct View {
 /// The request [`OPTIONS`] shows: the newest made against the head that no
 /// step has taken.
 pub fn focus(run: &Run) -> Option<&crate::run::Request> {
-    run.requests.iter().rev().find(|r| r.version == run.head && r.applied.is_none())
+    run.requests
+        .iter()
+        .rev()
+        .find(|r| r.version == run.head && r.applied.is_none())
 }
 
 /// Lay `run` out. `status` is a line the host wants shown (the last
@@ -139,7 +146,11 @@ pub fn focus(run: &Run) -> Option<&crate::run::Request> {
 pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
     let passage = run.head_text();
     let gap = metrics.gap();
-    let mut panels = vec![Panel { name: PASSAGE.into(), text: passage.clone(), offset: [0.0, 0.0, 0.0] }];
+    let mut panels = vec![Panel {
+        name: PASSAGE.into(),
+        text: passage.clone(),
+        offset: [0.0, 0.0, 0.0],
+    }];
 
     // The options panel, line by line, noting which lines take what.
     let mut lines: Vec<String> = Vec::new();
@@ -148,7 +159,10 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
     match focused {
         None => lines.push("tap a word to define it".into()),
         Some(request) => {
-            lines.push(format!("{}  {}{}{}", request.id, MARK.0, request.word, MARK.1));
+            lines.push(format!(
+                "{}  {}{}{}",
+                request.id, MARK.0, request.word, MARK.1
+            ));
             lines.push(request.marked_context_with(MARK.0, MARK.1));
             // A dictionary's senses first: they are there the moment the word is.
             if let Some(entry) = &request.dictionary {
@@ -166,21 +180,29 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
                 }
                 None => lines.push("waiting for an answer…".into()),
                 Some(expansion) => {
-                    let mut section = |title: &str, entries: Vec<(String, Choice)>, lines: &mut Vec<String>| {
-                        if entries.is_empty() {
-                            return;
-                        }
-                        lines.push(String::new());
-                        lines.push(title.into());
-                        for (text, choice) in entries {
-                            option_lines.push((lines.len(), choice));
-                            lines.push(text);
-                        }
-                    };
+                    let mut section =
+                        |title: &str, entries: Vec<(String, Choice)>, lines: &mut Vec<String>| {
+                            if entries.is_empty() {
+                                return;
+                            }
+                            lines.push(String::new());
+                            lines.push(title.into());
+                            for (text, choice) in entries {
+                                option_lines.push((lines.len(), choice));
+                                lines.push(text);
+                            }
+                        };
                     let substitutes = expansion.substitutes.iter().enumerate();
                     section(
                         "take one:",
-                        substitutes.map(|(index, s)| (format!("  {}. {s}", index + 1), Choice::Substitute { index })).collect(),
+                        substitutes
+                            .map(|(index, s)| {
+                                (
+                                    format!("  {}. {s}", index + 1),
+                                    Choice::Substitute { index },
+                                )
+                            })
+                            .collect(),
                         &mut lines,
                     );
                     let definitions = expansion.definitions.iter().enumerate();
@@ -188,7 +210,11 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
                         "definitions:",
                         definitions
                             .map(|(index, d)| {
-                                let pos = d.part_of_speech.as_ref().map(|p| format!("({p}) ")).unwrap_or_default();
+                                let pos = d
+                                    .part_of_speech
+                                    .as_ref()
+                                    .map(|p| format!("({p}) "))
+                                    .unwrap_or_default();
                                 (format!("  {pos}{}", d.text), Choice::Definition { index })
                             })
                             .collect(),
@@ -197,13 +223,25 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
                     let translations = expansion.translations.iter().enumerate();
                     section(
                         "translations:",
-                        translations.map(|(index, t)| (format!("  [{}] {}", t.language, t.text), Choice::Translation { index })).collect(),
+                        translations
+                            .map(|(index, t)| {
+                                (
+                                    format!("  [{}] {}", t.language, t.text),
+                                    Choice::Translation { index },
+                                )
+                            })
+                            .collect(),
                         &mut lines,
                     );
                     if !expansion.related.is_empty() {
                         lines.push(String::new());
                         lines.push("related:".into());
-                        lines.extend(expansion.related.iter().map(|t| format!("  - {} ({})", t.name, t.category)));
+                        lines.extend(
+                            expansion
+                                .related
+                                .iter()
+                                .map(|t| format!("  - {} ({})", t.name, t.category)),
+                        );
                     }
                 }
             }
@@ -222,13 +260,27 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
 
     // The card stack: one per version, newest in front.
     let mut card_texts = Vec::with_capacity(run.tip() + 1);
-    card_texts.push((0, word_wrap(&format!("v0  base\n{}", run.title), CARD_COLUMNS)));
+    card_texts.push((
+        0,
+        word_wrap(&format!("v0  base\n{}", run.title), CARD_COLUMNS),
+    ));
     for (index, step) in run.steps.iter().enumerate() {
-        let before = run.text_at(index).expect("a validated run replays every version");
-        let card = format!("v{}  {} → {}\n{}", index + 1, step.removed, step.inserted, step.card(&before));
+        let before = run
+            .text_at(index)
+            .expect("a validated run replays every version");
+        let card = format!(
+            "v{}  {} → {}\n{}",
+            index + 1,
+            step.removed,
+            step.inserted,
+            step.card(&before)
+        );
         card_texts.push((index + 1, word_wrap(&card, CARD_COLUMNS)));
     }
-    let stack_width = card_texts.iter().map(|(_, text)| metrics.width_of(text) + 2.0 * metrics.cell_width).fold(0.0, f32::max);
+    let stack_width = card_texts
+        .iter()
+        .map(|(_, text)| metrics.width_of(text) + 2.0 * metrics.cell_width)
+        .fold(0.0, f32::max);
     let tip = run.tip();
     let mut cards = Vec::with_capacity(card_texts.len());
     for (version, text) in card_texts {
@@ -238,11 +290,20 @@ pub fn compose(run: &Run, status: Option<&str>, metrics: Metrics) -> View {
         panels.push(Panel {
             name: name.clone(),
             text: format!("{marker}{text}"),
-            offset: [-(stack_width + gap), behind * 2.0 * metrics.line_height, -behind * 3.0 * metrics.line_height],
+            offset: [
+                -(stack_width + gap),
+                behind * 2.0 * metrics.line_height,
+                -behind * 3.0 * metrics.line_height,
+            ],
         });
         cards.push((name, version));
     }
-    View { panels, focus: focused.map(|r| r.id.clone()), option_lines, cards }
+    View {
+        panels,
+        focus: focused.map(|r| r.id.clone()),
+        option_lines,
+        cards,
+    }
 }
 
 impl View {
@@ -255,20 +316,35 @@ impl View {
             let text = &self.panels.iter().find(|p| p.name == OPTIONS)?.text;
             let line = text.get(..byte)?.matches('\n').count();
             let (_, choice) = self.option_lines.iter().find(|(at, _)| *at == line)?;
-            return Some(Action::Take { request: self.focus.clone()?, choice: choice.clone() });
+            return Some(Action::Take {
+                request: self.focus.clone()?,
+                choice: choice.clone(),
+            });
         }
-        self.cards.iter().find(|(card, _)| card == name).map(|&(_, version)| Action::Checkout(version))
+        self.cards
+            .iter()
+            .find(|(card, _)| card == name)
+            .map(|&(_, version)| Action::Checkout(version))
     }
 }
 
 /// Apply a tap to the run. Expanding is refused off the tip: an answer to
 /// it could never be taken there (a substitution is made at the tip). An
 /// expansion carries the first of `dictionaries` that knows the word.
-pub fn apply(run: &mut Run, action: Action, now: u64, dictionaries: &crate::dictionary::Dictionaries) -> Result<(), String> {
+pub fn apply(
+    run: &mut Run,
+    action: Action,
+    now: u64,
+    dictionaries: &crate::dictionary::Dictionaries,
+) -> Result<(), String> {
     match action {
         Action::Expand(span) => {
             if run.head != run.tip() {
-                return Err(format!("reading v{} of {}: tap the front card to return, or fork this version", run.head, run.tip()));
+                return Err(format!(
+                    "reading v{} of {}: tap the front card to return, or fork this version",
+                    run.head,
+                    run.tip()
+                ));
             }
             run.expand_with(span, now, dictionaries).map(|_| ())
         }
@@ -284,11 +360,19 @@ mod tests {
     use crate::text::find_word;
     use crate::Expansion;
 
-    const METRICS: Metrics = Metrics { cell_width: 0.5, line_height: 1.25, wrap_columns: 100 };
-    static NONE: std::sync::LazyLock<crate::dictionary::Dictionaries> = std::sync::LazyLock::new(Default::default);
+    const METRICS: Metrics = Metrics {
+        cell_width: 0.5,
+        line_height: 1.25,
+        wrap_columns: 100,
+    };
+    static NONE: std::sync::LazyLock<crate::dictionary::Dictionaries> =
+        std::sync::LazyLock::new(Default::default);
 
     fn panel<'a>(view: &'a View, name: &str) -> &'a Panel {
-        view.panels.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no panel {name}"))
+        view.panels
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("no panel {name}"))
     }
 
     fn answered() -> Expansion {
@@ -301,17 +385,29 @@ mod tests {
 
     #[test]
     fn the_whole_loop_by_taps() {
-        let mut run = Run::new("r".into(), "Letter".into(), Source::Inline, "An ephemeral joy.".into(), 1);
+        let mut run = Run::new(
+            "r".into(),
+            "Letter".into(),
+            Source::Inline,
+            "An ephemeral joy.".into(),
+            1,
+        );
         let view = compose(&run, None, METRICS);
         assert_eq!(panel(&view, OPTIONS).text, "tap a word to define it");
 
         // A tap inside "ephemeral" asks for it.
         let tap = view.action(&run, PASSAGE, 6).expect("a word");
-        assert_eq!(tap, Action::Expand(find_word("An ephemeral joy.", "ephemeral", 1).unwrap()));
+        assert_eq!(
+            tap,
+            Action::Expand(find_word("An ephemeral joy.", "ephemeral", 1).unwrap())
+        );
         apply(&mut run, tap, 2, &NONE).unwrap();
         let view = compose(&run, None, METRICS);
         assert!(panel(&view, OPTIONS).text.contains("waiting for an answer"));
-        assert!(panel(&view, OPTIONS).text.contains("An «ephemeral» joy."), "the word marked in its sentence, in glyphs the atlas draws");
+        assert!(
+            panel(&view, OPTIONS).text.contains("An «ephemeral» joy."),
+            "the word marked in its sentence, in glyphs the atlas draws"
+        );
 
         // The agent answers; the options panel lists them, one line each.
         run.answer("q1", answered(), 3).unwrap();
@@ -320,60 +416,124 @@ mod tests {
         let brief = options.find("2. brief").expect(options);
         assert_eq!(
             view.action(&run, OPTIONS, brief + 3),
-            Some(Action::Take { request: "q1".into(), choice: Choice::Substitute { index: 1 } })
+            Some(Action::Take {
+                request: "q1".into(),
+                choice: Choice::Substitute { index: 1 }
+            })
         );
         let spanish = options.find("efímero").unwrap();
-        assert_eq!(view.action(&run, OPTIONS, spanish).unwrap(), Action::Take { request: "q1".into(), choice: Choice::Translation { index: 0 } });
-        assert_eq!(view.action(&run, OPTIONS, options.find("take one").unwrap()), None, "a heading takes nothing");
-        assert_eq!(view.action(&run, OPTIONS, options.find("impermanence").unwrap()), None, "related topics are not substitutes");
+        assert_eq!(
+            view.action(&run, OPTIONS, spanish).unwrap(),
+            Action::Take {
+                request: "q1".into(),
+                choice: Choice::Translation { index: 0 }
+            }
+        );
+        assert_eq!(
+            view.action(&run, OPTIONS, options.find("take one").unwrap()),
+            None,
+            "a heading takes nothing"
+        );
+        assert_eq!(
+            view.action(&run, OPTIONS, options.find("impermanence").unwrap()),
+            None,
+            "related topics are not substitutes"
+        );
 
         let take = view.action(&run, OPTIONS, brief).unwrap();
         apply(&mut run, take, 4, &NONE).unwrap();
         assert_eq!(run.head_text(), "An brief joy.");
         let view = compose(&run, None, METRICS);
-        assert_eq!(panel(&view, OPTIONS).text, "tap a word to define it", "the taken request leaves focus");
+        assert_eq!(
+            panel(&view, OPTIONS).text,
+            "tap a word to define it",
+            "the taken request leaves focus"
+        );
 
         // Two cards; the front one is the head's, and a tap on the back one
         // checks the base out.
         let front = panel(&view, "card-v1.txt");
         let back = panel(&view, "card-v0.txt");
-        assert!(front.text.starts_with("▶ v1  ephemeral → brief"), "{}", front.text);
-        assert!(back.offset[2] < front.offset[2] && back.offset[1] > front.offset[1], "older cards sit further back and higher");
-        assert_eq!(view.action(&run, "card-v0.txt", 0), Some(Action::Checkout(0)));
+        assert!(
+            front.text.starts_with("▶ v1  ephemeral → brief"),
+            "{}",
+            front.text
+        );
+        assert!(
+            back.offset[2] < front.offset[2] && back.offset[1] > front.offset[1],
+            "older cards sit further back and higher"
+        );
+        assert_eq!(
+            view.action(&run, "card-v0.txt", 0),
+            Some(Action::Checkout(0))
+        );
         apply(&mut run, Action::Checkout(0), 5, &NONE).unwrap();
         assert_eq!(run.head_text(), "An ephemeral joy.");
 
         // Off the tip a tap on a word is refused, and says how to get back.
         let view = compose(&run, None, METRICS);
         let tap = view.action(&run, PASSAGE, 6).unwrap();
-        assert!(apply(&mut run, tap, 6, &NONE).unwrap_err().contains("front card"));
+        assert!(apply(&mut run, tap, 6, &NONE)
+            .unwrap_err()
+            .contains("front card"));
     }
 
     #[test]
     fn a_dictionary_answers_before_the_agent_and_its_senses_are_taps() {
-        let webster = crate::dictionary::Dictionaries::new(vec![crate::dictionary::Dictionary::from_entries(
-            "webster",
-            [("joy".to_string(), "1. The passion excited by\n good. 2. That which causes joy.".to_string())],
-        )]);
-        let mut run = Run::new("r".into(), "t".into(), Source::Inline, "An ephemeral joy.".into(), 1);
+        let webster = crate::dictionary::Dictionaries::new(vec![
+            crate::dictionary::Dictionary::from_entries(
+                "webster",
+                [(
+                    "joy".to_string(),
+                    "1. The passion excited by\n good. 2. That which causes joy.".to_string(),
+                )],
+            ),
+        ]);
+        let mut run = Run::new(
+            "r".into(),
+            "t".into(),
+            Source::Inline,
+            "An ephemeral joy.".into(),
+            1,
+        );
         let view = compose(&run, None, METRICS);
         let tap = view.action(&run, PASSAGE, 14).expect("joy");
         apply(&mut run, tap, 2, &webster).unwrap();
         let view = compose(&run, None, METRICS);
         let options = &panel(&view, OPTIONS).text;
-        assert!(options.contains("webster (joy):") && options.contains("the agent may add more"), "{options}");
+        assert!(
+            options.contains("webster (joy):") && options.contains("the agent may add more"),
+            "{options}"
+        );
         assert!(!options.contains("waiting for an answer"));
         let second = options.find("That which causes joy.").unwrap();
-        assert_eq!(view.action(&run, OPTIONS, second), Some(Action::Take { request: "q1".into(), choice: Choice::Dictionary { index: 1 } }));
-        let first = options.find("The passion excited by good.").expect("one line: whitespace collapsed");
+        assert_eq!(
+            view.action(&run, OPTIONS, second),
+            Some(Action::Take {
+                request: "q1".into(),
+                choice: Choice::Dictionary { index: 1 }
+            })
+        );
+        let first = options
+            .find("The passion excited by good.")
+            .expect("one line: whitespace collapsed");
         let take = view.action(&run, OPTIONS, first).unwrap();
         apply(&mut run, take, 3, &webster).unwrap();
-        assert_eq!(run.head_text(), "An ephemeral The passion excited by good..");
+        assert_eq!(
+            run.head_text(),
+            "An ephemeral The passion excited by good.."
+        );
     }
 
     #[test]
     fn panels_do_not_overlap_by_their_estimates() {
-        let mut run = Run::new("r".into(), "t".into(), Source::Inline, "a short passage\nwith a much longer second line than the first".into(), 1);
+        let mut run = Run::new(
+            "r".into(),
+            "t".into(),
+            Source::Inline,
+            "a short passage\nwith a much longer second line than the first".into(),
+            1,
+        );
         run.expand(Span { start: 0, end: 1 }, 1).unwrap();
         let view = compose(&run, Some("a status line"), METRICS);
         let passage = panel(&view, PASSAGE);
@@ -381,24 +541,52 @@ mod tests {
         assert!(options.offset[0] >= METRICS.width_of(&passage.text) + METRICS.gap() - 1e-6);
         assert!(options.text.ends_with("a status line"));
         let card = panel(&view, "card-v0.txt");
-        assert!(card.offset[0] + METRICS.width_of(&card.text) < 0.0, "the stack ends left of the passage");
+        assert!(
+            card.offset[0] + METRICS.width_of(&card.text) < 0.0,
+            "the stack ends left of the passage"
+        );
     }
 
     #[test]
     fn cards_wrap_at_their_width_and_keep_their_words() {
         assert_eq!(word_wrap("one two three", 7), "one two\nthree");
         assert_eq!(word_wrap("a\nbb cc", 4), "a\nbb\ncc");
-        assert_eq!(word_wrap("abcdefghij", 4), "abcd\nefgh\nij", "a word past a row is cut");
+        assert_eq!(
+            word_wrap("abcdefghij", 4),
+            "abcd\nefgh\nij",
+            "a word past a row is cut"
+        );
         let long = "x ".repeat(60);
-        assert!(word_wrap(&long, CARD_COLUMNS).lines().all(|line| line.chars().count() <= CARD_COLUMNS));
+        assert!(word_wrap(&long, CARD_COLUMNS)
+            .lines()
+            .all(|line| line.chars().count() <= CARD_COLUMNS));
 
-        let mut run = Run::new("r".into(), "t".into(), Source::Inline, format!("{} word {}", "lead ".repeat(30), "tail ".repeat(30)), 1);
+        let mut run = Run::new(
+            "r".into(),
+            "t".into(),
+            Source::Inline,
+            format!("{} word {}", "lead ".repeat(30), "tail ".repeat(30)),
+            1,
+        );
         let span = find_word(&run.head_text(), "word", 1).unwrap();
         run.expand(span, 1).unwrap();
-        run.substitute("q1", Choice::Text { text: "term".into() }, 2).unwrap();
+        run.substitute(
+            "q1",
+            Choice::Text {
+                text: "term".into(),
+            },
+            2,
+        )
+        .unwrap();
         let view = compose(&run, None, METRICS);
         let card = panel(&view, "card-v1.txt");
-        assert!(card.text.lines().all(|line| line.chars().count() <= CARD_COLUMNS + 2), "{}", card.text);
+        assert!(
+            card.text
+                .lines()
+                .all(|line| line.chars().count() <= CARD_COLUMNS + 2),
+            "{}",
+            card.text
+        );
         assert!(card.text.contains("[-word-]{+term+}"));
     }
 

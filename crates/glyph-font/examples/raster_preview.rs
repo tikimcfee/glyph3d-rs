@@ -32,8 +32,12 @@ fn main() {
     let specs = default_font_chain(&fonts_dir);
     let mut atlas = FontAtlas::load(&specs).expect("load default fonts");
     let cousine = atlas.family_id(DEFAULT_FONT_FAMILY).expect("cousine");
-    let neon = atlas.family_id(MONASPACE_NEON_FAMILY).expect("monaspace-neon");
-    let argon = atlas.family_id(MONASPACE_ARGON_FAMILY).expect("monaspace-argon");
+    let neon = atlas
+        .family_id(MONASPACE_NEON_FAMILY)
+        .expect("monaspace-neon");
+    let argon = atlas
+        .family_id(MONASPACE_ARGON_FAMILY)
+        .expect("monaspace-argon");
 
     let text_cells = || {
         vec![

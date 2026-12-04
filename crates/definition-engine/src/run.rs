@@ -79,7 +79,12 @@ impl Request {
     /// The context with the word between `open` and `close`.
     pub fn marked_context_with(&self, open: &str, close: &str) -> String {
         let end = self.word_offset + self.word.len();
-        format!("{}{open}{}{close}{}", &self.context[..self.word_offset], self.word, &self.context[end..])
+        format!(
+            "{}{open}{}{close}{}",
+            &self.context[..self.word_offset],
+            self.word,
+            &self.context[end..]
+        )
     }
 }
 
@@ -87,13 +92,23 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Choice {
-    Substitute { index: usize },
-    Definition { index: usize },
-    Translation { index: usize },
+    Substitute {
+        index: usize,
+    },
+    Definition {
+        index: usize,
+    },
+    Translation {
+        index: usize,
+    },
     /// One of the dictionary's senses.
-    Dictionary { index: usize },
+    Dictionary {
+        index: usize,
+    },
     /// The reader's own text.
-    Text { text: String },
+    Text {
+        text: String,
+    },
 }
 
 /// One diff: a card on the run's stack.
@@ -137,7 +152,17 @@ pub struct Run {
 
 impl Run {
     pub fn new(id: String, title: String, source: Source, base: String, now: u64) -> Run {
-        Run { format: RUN_FORMAT, id, title, created_at: now, source, base, steps: Vec::new(), head: 0, requests: Vec::new() }
+        Run {
+            format: RUN_FORMAT,
+            id,
+            title,
+            created_at: now,
+            source,
+            base,
+            steps: Vec::new(),
+            head: 0,
+            requests: Vec::new(),
+        }
     }
 
     /// The newest version's number.
@@ -148,7 +173,11 @@ impl Run {
     /// The text of version `version`.
     pub fn text_at(&self, version: usize) -> Result<String, String> {
         if version > self.tip() {
-            return Err(format!("run {} has versions 0..={}, not {version}", self.id, self.tip()));
+            return Err(format!(
+                "run {} has versions 0..={}, not {version}",
+                self.id,
+                self.tip()
+            ));
         }
         let mut text = self.base.clone();
         for step in &self.steps[..version] {
@@ -158,16 +187,23 @@ impl Run {
     }
 
     pub fn head_text(&self) -> String {
-        self.text_at(self.head).expect("a validated run's head is one of its versions")
+        self.text_at(self.head)
+            .expect("a validated run's head is one of its versions")
     }
 
     pub fn request(&self, id: &str) -> Result<&Request, String> {
-        self.requests.iter().find(|r| r.id == id).ok_or_else(|| format!("run {} has no request {id}", self.id))
+        self.requests
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("run {} has no request {id}", self.id))
     }
 
     fn request_mut(&mut self, id: &str) -> Result<&mut Request, String> {
         let run = self.id.clone();
-        self.requests.iter_mut().find(|r| r.id == id).ok_or_else(|| format!("run {run} has no request {id}"))
+        self.requests
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("run {run} has no request {id}"))
     }
 
     /// Ask for the expansion of `span` of the head text.
@@ -197,7 +233,12 @@ impl Run {
 
     /// [`Run::expand`], with the first of `dictionaries` that knows the word
     /// attaching its senses to the request.
-    pub fn expand_with(&mut self, span: Span, now: u64, dictionaries: &crate::dictionary::Dictionaries) -> Result<&Request, String> {
+    pub fn expand_with(
+        &mut self,
+        span: Span,
+        now: u64,
+        dictionaries: &crate::dictionary::Dictionaries,
+    ) -> Result<&Request, String> {
         let index = {
             let request = self.expand(span, now)?;
             let entry = dictionaries.lookup(&request.word);
@@ -214,7 +255,10 @@ impl Run {
         expansion.validate()?;
         let request = self.request_mut(request)?;
         if let Some(step) = &request.applied {
-            return Err(format!("request {} was already taken by step {step}", request.id));
+            return Err(format!(
+                "request {} was already taken by step {step}",
+                request.id
+            ));
         }
         request.expansion = Some(expansion);
         request.answered_at = Some(now);
@@ -242,7 +286,9 @@ impl Run {
             ));
         }
         if let Some(step) = &found.applied {
-            return Err(format!("request {request} was already taken by step {step}"));
+            return Err(format!(
+                "request {request} was already taken by step {step}"
+            ));
         }
         let inserted = match &choice {
             Choice::Text { text } => text.clone(),
@@ -250,19 +296,38 @@ impl Run {
                 let senses = found.dictionary.as_ref().map_or(&[][..], |d| &d.senses[..]);
                 senses
                     .get(*index)
-                    .ok_or_else(|| format!("request {request} has {} dictionary senses, no index {index}", senses.len()))?
+                    .ok_or_else(|| {
+                        format!(
+                            "request {request} has {} dictionary senses, no index {index}",
+                            senses.len()
+                        )
+                    })?
                     .clone()
             }
             other => {
-                let expansion = found.expansion.as_ref().ok_or_else(|| format!("request {request} has no answer yet; only --text can stand in for it"))?;
+                let expansion = found.expansion.as_ref().ok_or_else(|| {
+                    format!("request {request} has no answer yet; only --text can stand in for it")
+                })?;
                 let pick = |kind: &str, index: usize, len: usize| -> Result<usize, String> {
-                    (index < len).then_some(index).ok_or_else(|| format!("request {request} has {len} {kind}, no index {index}"))
+                    (index < len).then_some(index).ok_or_else(|| {
+                        format!("request {request} has {len} {kind}, no index {index}")
+                    })
                 };
                 match *other {
-                    Choice::Substitute { index } => expansion.substitutes[pick("substitutes", index, expansion.substitutes.len())?].clone(),
-                    Choice::Definition { index } => expansion.definitions[pick("definitions", index, expansion.definitions.len())?].text.clone(),
-                    Choice::Translation { index } => expansion.translations[pick("translations", index, expansion.translations.len())?].text.clone(),
-                    Choice::Text { .. } | Choice::Dictionary { .. } => unreachable!("matched above"),
+                    Choice::Substitute { index } => expansion.substitutes
+                        [pick("substitutes", index, expansion.substitutes.len())?]
+                    .clone(),
+                    Choice::Definition { index } => expansion.definitions
+                        [pick("definitions", index, expansion.definitions.len())?]
+                    .text
+                    .clone(),
+                    Choice::Translation { index } => expansion.translations
+                        [pick("translations", index, expansion.translations.len())?]
+                    .text
+                    .clone(),
+                    Choice::Text { .. } | Choice::Dictionary { .. } => {
+                        unreachable!("matched above")
+                    }
                 }
             }
         };
@@ -285,7 +350,11 @@ impl Run {
     /// Read an earlier (or later) version. Nothing is dropped.
     pub fn checkout(&mut self, version: usize) -> Result<(), String> {
         if version > self.tip() {
-            return Err(format!("run {} has versions 0..={}, not {version}", self.id, self.tip()));
+            return Err(format!(
+                "run {} has versions 0..={}, not {version}",
+                self.id,
+                self.tip()
+            ));
         }
         self.head = version;
         Ok(())
@@ -298,7 +367,11 @@ impl Run {
     /// it was made against, so every kept request's step is kept with it.
     pub fn fork(&self, version: usize, id: String, title: String, now: u64) -> Result<Run, String> {
         if version > self.tip() {
-            return Err(format!("run {} has versions 0..={}, not {version}", self.id, self.tip()));
+            return Err(format!(
+                "run {} has versions 0..={}, not {version}",
+                self.id,
+                self.tip()
+            ));
         }
         let requests = self
             .requests
@@ -306,7 +379,16 @@ impl Run {
             .filter(|r| r.version < version || (r.version == version && r.applied.is_none()))
             .cloned()
             .collect();
-        let mut fork = Run::new(id, title, Source::Fork(ForkPoint { run: self.id.clone(), version }), self.base.clone(), now);
+        let mut fork = Run::new(
+            id,
+            title,
+            Source::Fork(ForkPoint {
+                run: self.id.clone(),
+                version,
+            }),
+            self.base.clone(),
+            now,
+        );
         fork.steps = self.steps[..version].to_vec();
         fork.head = version;
         fork.requests = requests;
@@ -317,15 +399,24 @@ impl Run {
     /// The invariants a run read from disk must hold before it is replayed.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != RUN_FORMAT {
-            return Err(format!("run {} is format {}; this engine reads format {RUN_FORMAT}", self.id, self.format));
+            return Err(format!(
+                "run {} is format {}; this engine reads format {RUN_FORMAT}",
+                self.id, self.format
+            ));
         }
         if self.head > self.tip() {
-            return Err(format!("run {}: head {} is past the tip {}", self.id, self.head, self.tip()));
+            return Err(format!(
+                "run {}: head {} is past the tip {}",
+                self.id,
+                self.head,
+                self.tip()
+            ));
         }
         let mut text = self.base.clone();
         let mut versions = vec![text.clone()];
         for (index, step) in self.steps.iter().enumerate() {
-            let span = Span::checked(&text, step.span.start, step.span.end).map_err(|e| format!("run {} step {}: {e}", self.id, step.id))?;
+            let span = Span::checked(&text, step.span.start, step.span.end)
+                .map_err(|e| format!("run {} step {}: {e}", self.id, step.id))?;
             if span.of(&text) != step.removed {
                 return Err(format!(
                     "run {} step {}: version {index} has {:?} where the step removed {:?}",
@@ -335,26 +426,51 @@ impl Run {
                     step.removed
                 ));
             }
-            let request = self.request(&step.request).map_err(|e| format!("step {}: {e}", step.id))?;
+            let request = self
+                .request(&step.request)
+                .map_err(|e| format!("step {}: {e}", step.id))?;
             if request.applied.as_deref() != Some(step.id.as_str()) || request.version != index {
-                return Err(format!("run {} step {}: request {} does not record it at version {index}", self.id, step.id, request.id));
+                return Err(format!(
+                    "run {} step {}: request {} does not record it at version {index}",
+                    self.id, step.id, request.id
+                ));
             }
             text.replace_range(span.start..span.end, &step.inserted);
             versions.push(text.clone());
         }
         for request in &self.requests {
-            let version = versions
-                .get(request.version)
-                .ok_or_else(|| format!("run {} request {}: version {} does not exist", self.id, request.id, request.version))?;
-            let span = Span::checked(version, request.span.start, request.span.end).map_err(|e| format!("run {} request {}: {e}", self.id, request.id))?;
+            let version = versions.get(request.version).ok_or_else(|| {
+                format!(
+                    "run {} request {}: version {} does not exist",
+                    self.id, request.id, request.version
+                )
+            })?;
+            let span = Span::checked(version, request.span.start, request.span.end)
+                .map_err(|e| format!("run {} request {}: {e}", self.id, request.id))?;
             if span.of(version) != request.word {
-                return Err(format!("run {} request {}: version {} has {:?}, not {:?}", self.id, request.id, request.version, span.of(version), request.word));
+                return Err(format!(
+                    "run {} request {}: version {} has {:?}, not {:?}",
+                    self.id,
+                    request.id,
+                    request.version,
+                    span.of(version),
+                    request.word
+                ));
             }
-            if request.context.get(request.word_offset..).is_none_or(|rest| !rest.starts_with(&request.word)) {
-                return Err(format!("run {} request {}: its context does not hold the word at {}", self.id, request.id, request.word_offset));
+            if request
+                .context
+                .get(request.word_offset..)
+                .is_none_or(|rest| !rest.starts_with(&request.word))
+            {
+                return Err(format!(
+                    "run {} request {}: its context does not hold the word at {}",
+                    self.id, request.id, request.word_offset
+                ));
             }
             if let Some(expansion) = &request.expansion {
-                expansion.validate().map_err(|e| format!("run {} request {}: {e}", self.id, request.id))?;
+                expansion
+                    .validate()
+                    .map_err(|e| format!("run {} request {}: {e}", self.id, request.id))?;
             }
         }
         Ok(())
@@ -368,7 +484,10 @@ mod tests {
 
     fn answered(substitutes: &[&str], definition: &str) -> Expansion {
         Expansion {
-            definitions: vec![crate::Sense { text: definition.into(), part_of_speech: None }],
+            definitions: vec![crate::Sense {
+                text: definition.into(),
+                part_of_speech: None,
+            }],
             substitutes: substitutes.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
@@ -384,17 +503,24 @@ mod tests {
         let span = find_word(&run.head_text(), "ephemeral", 1).unwrap();
         let q1 = run.expand(span, 2).unwrap().id.clone();
         assert_eq!(run.request(&q1).unwrap().context, "An ephemeral joy.");
-        assert_eq!(run.request(&q1).unwrap().marked_context(), "An ⟦ephemeral⟧ joy.");
-        run.answer(&q1, answered(&["fleeting"], "lasting a very short time"), 3).unwrap();
-        run.substitute(&q1, Choice::Definition { index: 0 }, 4).unwrap();
+        assert_eq!(
+            run.request(&q1).unwrap().marked_context(),
+            "An ⟦ephemeral⟧ joy."
+        );
+        run.answer(&q1, answered(&["fleeting"], "lasting a very short time"), 3)
+            .unwrap();
+        run.substitute(&q1, Choice::Definition { index: 0 }, 4)
+            .unwrap();
         assert_eq!(run.head_text(), "An lasting a very short time joy.");
 
         // Select inside what the substitution put there.
         let span = find_word(&run.head_text(), "short", 1).unwrap();
         let q2 = run.expand(span, 5).unwrap().id.clone();
         assert_eq!(run.request(&q2).unwrap().version, 1);
-        run.answer(&q2, answered(&["brief"], "of small extent"), 6).unwrap();
-        run.substitute(&q2, Choice::Substitute { index: 0 }, 7).unwrap();
+        run.answer(&q2, answered(&["brief"], "of small extent"), 6)
+            .unwrap();
+        run.substitute(&q2, Choice::Substitute { index: 0 }, 7)
+            .unwrap();
         assert_eq!(run.head_text(), "An lasting a very brief time joy.");
         assert_eq!(run.text_at(0).unwrap(), "An ephemeral joy.");
         run.validate().unwrap();
@@ -405,13 +531,24 @@ mod tests {
         let mut run = run("one two");
         let q1 = run.expand(Span { start: 0, end: 3 }, 1).unwrap().id.clone();
         let q2 = run.expand(Span { start: 4, end: 7 }, 1).unwrap().id.clone();
-        run.substitute(&q1, Choice::Text { text: "1".into() }, 2).unwrap();
+        run.substitute(&q1, Choice::Text { text: "1".into() }, 2)
+            .unwrap();
         // q2's span was taken from version 0; the text has moved.
-        assert!(run.substitute(&q2, Choice::Text { text: "2".into() }, 3).unwrap_err().contains("version 0"));
-        assert!(run.substitute(&q1, Choice::Text { text: "x".into() }, 3).is_err(), "taken twice");
+        assert!(run
+            .substitute(&q2, Choice::Text { text: "2".into() }, 3)
+            .unwrap_err()
+            .contains("version 0"));
+        assert!(
+            run.substitute(&q1, Choice::Text { text: "x".into() }, 3)
+                .is_err(),
+            "taken twice"
+        );
         run.checkout(0).unwrap();
         let q3 = run.expand(Span { start: 0, end: 3 }, 4).unwrap().id.clone();
-        assert!(run.substitute(&q3, Choice::Text { text: "uno".into() }, 5).unwrap_err().contains("fork"));
+        assert!(run
+            .substitute(&q3, Choice::Text { text: "uno".into() }, 5)
+            .unwrap_err()
+            .contains("fork"));
         assert_eq!(run.tip(), 1, "checkout dropped nothing");
     }
 
@@ -419,10 +556,19 @@ mod tests {
     fn a_choice_past_the_answers_is_refused() {
         let mut run = run("word");
         let q1 = run.expand(Span { start: 0, end: 4 }, 1).unwrap().id.clone();
-        assert!(run.substitute(&q1, Choice::Substitute { index: 0 }, 2).unwrap_err().contains("no answer"));
-        run.answer(&q1, answered(&["term"], "a unit of language"), 2).unwrap();
-        assert!(run.substitute(&q1, Choice::Substitute { index: 1 }, 3).unwrap_err().contains("no index 1"));
-        assert!(run.substitute(&q1, Choice::Translation { index: 0 }, 3).is_err());
+        assert!(run
+            .substitute(&q1, Choice::Substitute { index: 0 }, 2)
+            .unwrap_err()
+            .contains("no answer"));
+        run.answer(&q1, answered(&["term"], "a unit of language"), 2)
+            .unwrap();
+        assert!(run
+            .substitute(&q1, Choice::Substitute { index: 1 }, 3)
+            .unwrap_err()
+            .contains("no index 1"));
+        assert!(run
+            .substitute(&q1, Choice::Translation { index: 0 }, 3)
+            .is_err());
     }
 
     #[test]
@@ -437,11 +583,21 @@ mod tests {
         assert_eq!(q.dictionary.as_ref().map(|d| d.senses.len()), Some(2));
         assert!(q.expansion.is_none(), "still pending for an agent");
         let q = q.id.clone();
-        assert!(run.substitute(&q, Choice::Dictionary { index: 2 }, 2).unwrap_err().contains("2 dictionary senses"));
-        run.substitute(&q, Choice::Dictionary { index: 1 }, 2).unwrap();
+        assert!(run
+            .substitute(&q, Choice::Dictionary { index: 2 }, 2)
+            .unwrap_err()
+            .contains("2 dictionary senses"));
+        run.substitute(&q, Choice::Dictionary { index: 1 }, 2)
+            .unwrap();
         assert_eq!(run.head_text(), "An ephemeral That which causes joy..");
         let span = find_word(&run.head_text(), "ephemeral", 1).unwrap();
-        assert!(run.expand_with(span, 3, &dictionaries).unwrap().dictionary.is_none(), "a word no dictionary knows");
+        assert!(
+            run.expand_with(span, 3, &dictionaries)
+                .unwrap()
+                .dictionary
+                .is_none(),
+            "a word no dictionary knows"
+        );
     }
 
     #[test]
@@ -450,33 +606,54 @@ mod tests {
         for (word, with) in [("a", "A"), ("b", "B"), ("c", "C")] {
             let span = find_word(&run.head_text(), word, 1).unwrap();
             let q = run.expand(span, 1).unwrap().id.clone();
-            run.substitute(&q, Choice::Text { text: with.into() }, 2).unwrap();
+            run.substitute(&q, Choice::Text { text: with.into() }, 2)
+                .unwrap();
         }
         let fork = run.fork(1, "f".into(), "fork".into(), 3).unwrap();
         assert_eq!(fork.head_text(), "A b c");
         assert_eq!(fork.steps.len(), 1);
-        assert_eq!(fork.requests.len(), 1, "requests against later versions stay behind");
-        assert_eq!(fork.source, Source::Fork(ForkPoint { run: "r".into(), version: 1 }));
+        assert_eq!(
+            fork.requests.len(),
+            1,
+            "requests against later versions stay behind"
+        );
+        assert_eq!(
+            fork.source,
+            Source::Fork(ForkPoint {
+                run: "r".into(),
+                version: 1
+            })
+        );
     }
 
     #[test]
     fn a_tampered_run_is_refused() {
         let mut run = run("one two");
         let q = run.expand(Span { start: 0, end: 3 }, 1).unwrap().id.clone();
-        run.substitute(&q, Choice::Text { text: "1".into() }, 2).unwrap();
+        run.substitute(&q, Choice::Text { text: "1".into() }, 2)
+            .unwrap();
         run.validate().unwrap();
 
         let mut moved = run.clone();
         moved.steps[0].span.start = 1;
-        assert!(moved.validate().is_err(), "span no longer covers what it removed");
+        assert!(
+            moved.validate().is_err(),
+            "span no longer covers what it removed"
+        );
 
         let mut rebased = run.clone();
         rebased.base = "uno two".into();
-        assert!(rebased.validate().is_err(), "base no longer holds the removed word");
+        assert!(
+            rebased.validate().is_err(),
+            "base no longer holds the removed word"
+        );
 
         let mut misplaced = run.clone();
         misplaced.requests[0].word_offset = 1;
-        assert!(misplaced.validate().unwrap_err().contains("context"), "the word is not where its offset says");
+        assert!(
+            misplaced.validate().unwrap_err().contains("context"),
+            "the word is not where its offset says"
+        );
 
         let mut future = run.clone();
         future.format = RUN_FORMAT + 1;
@@ -488,7 +665,17 @@ mod tests {
         let mut run = run("Intro. The quick fox ran.\nNext.");
         let span = find_word(&run.head_text(), "quick", 1).unwrap();
         let q = run.expand(span, 1).unwrap().id.clone();
-        run.substitute(&q, Choice::Text { text: "swift".into() }, 2).unwrap();
-        assert_eq!(run.steps[0].card(&run.text_at(0).unwrap()), "The [-quick-]{+swift+} fox ran.");
+        run.substitute(
+            &q,
+            Choice::Text {
+                text: "swift".into(),
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            run.steps[0].card(&run.text_at(0).unwrap()),
+            "The [-quick-]{+swift+} fox ran."
+        );
     }
 }

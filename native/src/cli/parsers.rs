@@ -33,7 +33,8 @@ pub fn parse_tab_width(s: &str) -> Result<fold::TabWidth, String> {
 
 /// Parse strategy string into `Strategy`.
 pub fn parse_strategy(s: &str) -> crate::repo::Strategy {
-    s.parse().unwrap_or_else(|e| panic!("--repo-engine: {e} (clap should have refused it)"))
+    s.parse()
+        .unwrap_or_else(|e| panic!("--repo-engine: {e} (clap should have refused it)"))
 }
 
 /// `--cluster-mode` -> the layout parameter. Delegates to ClusterMode's FromStr.
@@ -50,14 +51,22 @@ pub fn parse_layout_mode(s: &str) -> crate::repo::RepoLayoutMode {
 
 /// Parse comma-separated RGBA float string into `[f32; 4]`
 pub fn parse_rgba(s: &str) -> Result<[f32; 4], String> {
-    let clean = s.trim().trim_start_matches('[').trim_end_matches(']').trim_matches('"');
+    let clean = s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_matches('"');
     let parts: Vec<&str> = clean.split(',').map(|p| p.trim()).collect();
     if parts.len() != 4 {
-        return Err(format!("expected 4 comma-separated floats [r,g,b,a], got '{s}'"));
+        return Err(format!(
+            "expected 4 comma-separated floats [r,g,b,a], got '{s}'"
+        ));
     }
     let mut out = [0.0f32; 4];
     for (i, p) in parts.iter().enumerate() {
-        out[i] = p.parse::<f32>().map_err(|e| format!("invalid float '{p}': {e}"))?;
+        out[i] = p
+            .parse::<f32>()
+            .map_err(|e| format!("invalid float '{p}': {e}"))?;
     }
     Ok(out)
 }
@@ -65,7 +74,9 @@ pub fn parse_rgba(s: &str) -> Result<[f32; 4], String> {
 /// Parse `COLSxROWS` (e.g. `80x24`) for `--wall-size`.
 pub fn parse_wall_size(s: &str) -> Result<(u16, u16), String> {
     let Some((c, r)) = s.split_once(['x', 'X']) else {
-        return Err(format!("--wall-size: expected COLSxROWS (e.g. 80x24), got {s:?}"));
+        return Err(format!(
+            "--wall-size: expected COLSxROWS (e.g. 80x24), got {s:?}"
+        ));
     };
     let cols: u16 = c
         .trim()
@@ -76,7 +87,9 @@ pub fn parse_wall_size(s: &str) -> Result<(u16, u16), String> {
         .parse()
         .map_err(|_| format!("--wall-size: invalid row count in {s:?}"))?;
     if cols == 0 || rows == 0 {
-        return Err(format!("--wall-size: cols and rows must both be >= 1, got {cols}x{rows}"));
+        return Err(format!(
+            "--wall-size: cols and rows must both be >= 1, got {cols}x{rows}"
+        ));
     }
     Ok((cols, rows))
 }

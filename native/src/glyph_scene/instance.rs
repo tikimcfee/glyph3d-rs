@@ -86,7 +86,11 @@ mod layout_tests {
     /// Rust and encase agree at 104 B.
     #[test]
     fn frame_uniform_size_and_offsets() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 104, "repr(C) size (align-4 arrays: no tail pad)");
+        assert_eq!(
+            std::mem::size_of::<FrameUniform>(),
+            104,
+            "repr(C) size (align-4 arrays: no tail pad)"
+        );
         let expected = [
             ("view_proj", 0),
             ("eye", 64),
@@ -98,7 +102,11 @@ mod layout_tests {
             ("_pad1", 100),
         ];
         for (i, (name, off)) in expected.iter().enumerate() {
-            assert_eq!(FrameUniform::METADATA.offset(i), *off as u64, "field {name} offset");
+            assert_eq!(
+                FrameUniform::METADATA.offset(i),
+                *off as u64,
+                "field {name} offset"
+            );
         }
         // Encase uniform-space size agrees with repr(C); both are ≥ the WGSL
         // block's 64 B minimum binding size.
@@ -107,7 +115,11 @@ mod layout_tests {
 
     #[test]
     fn params_size_and_alignment() {
-        assert_eq!(std::mem::size_of::<Params>(), 64, "Params must be 64 B (16-byte multiple)");
+        assert_eq!(
+            std::mem::size_of::<Params>(),
+            64,
+            "Params must be 64 B (16-byte multiple)"
+        );
         assert_eq!(std::mem::align_of::<Params>(), 4);
     }
 }

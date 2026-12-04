@@ -8,9 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use wall_control::{
-    format_command_line, paths, send_one, Client, Error, Server, Target, WakeFn,
-};
+use wall_control::{format_command_line, paths, send_one, Client, Error, Server, Target, WakeFn};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -491,7 +489,10 @@ fn wallctl_binary_runs_single_verbs_refusals_and_stdin_batches() {
         .output()
         .unwrap();
     assert!(ok_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&ok_out.stdout), "OK: split right #1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&ok_out.stdout),
+        "OK: split right #1\n"
+    );
 
     // 2. Refused verb -> prints `ERR: ...` refusal and exits 1.
     let err_out = Command::new(bin)

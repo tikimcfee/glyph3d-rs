@@ -54,10 +54,16 @@ fn emoji_sheet_index_matches_baked_atlas_cells() {
     //   '🚀' (U+1F680) -> baked slot 4759 -> [0, 0, 1, 958]
     //   ZWJ family U+1F468 U+200D U+1F469 U+200D U+1F467 -> baked slot 6819
     assert_eq!(index.cell_for("🐀"), Some(487));
-    assert_eq!(read_baked_glyphmap_entry(3839), [0, 0, GLYPH_MODE_BITMAP, 487]);
+    assert_eq!(
+        read_baked_glyphmap_entry(3839),
+        [0, 0, GLYPH_MODE_BITMAP, 487]
+    );
 
     assert_eq!(index.cell_for("🚀"), Some(958));
-    assert_eq!(read_baked_glyphmap_entry(4759), [0, 0, GLYPH_MODE_BITMAP, 958]);
+    assert_eq!(
+        read_baked_glyphmap_entry(4759),
+        [0, 0, GLYPH_MODE_BITMAP, 958]
+    );
 
     let zwj_family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
     let baked_family = read_baked_glyphmap_entry(6819);
@@ -66,12 +72,18 @@ fn emoji_sheet_index_matches_baked_atlas_cells() {
 
     // Flags, skin tones, keycaps (with or without VS16), and VS16 heart.
     assert!(index.cell_for("\u{1F1FA}\u{1F1F8}").is_some(), "US flag");
-    assert!(index.cell_for("\u{1F44D}\u{1F3FD}").is_some(), "thumbs up medium skin tone");
+    assert!(
+        index.cell_for("\u{1F44D}\u{1F3FD}").is_some(),
+        "thumbs up medium skin tone"
+    );
     let keycap_vs16 = index.cell_for("1\u{FE0F}\u{20E3}");
     let keycap_plain = index.cell_for("1\u{20E3}");
     assert!(keycap_vs16.is_some());
     assert_eq!(keycap_vs16, keycap_plain);
-    assert!(index.cell_for("\u{2764}\u{FE0F}").is_some(), "VS16 red heart");
+    assert!(
+        index.cell_for("\u{2764}\u{FE0F}").is_some(),
+        "VS16 red heart"
+    );
 
     // NotoColorEmoji carries a bitmap cell for ASCII '1' (one of the 117 text-default overlaps
     // documented in FORMAT.md) — proving the outline-first test in FontAtlas has teeth.
@@ -126,17 +138,25 @@ fn emoji_routing_precedence_and_closure_source() {
     let heart_outline = atlas.glyph(cousine, Face::Regular, '❤');
     let heart_color = atlas.cluster(cousine, Face::Regular, "\u{2764}\u{FE0F}");
     let heart_text = atlas.cluster(cousine, Face::Regular, "\u{2764}\u{FE0E}");
-    assert!(atlas.is_bitmap_slot(heart_color), "VS16 heart must draw colour emoji");
+    assert!(
+        atlas.is_bitmap_slot(heart_color),
+        "VS16 heart must draw colour emoji"
+    );
     assert_eq!(atlas.map_entry(heart_color)[2], GLYPH_MODE_BITMAP);
-    assert_eq!(heart_text, heart_outline, "VS15 heart must draw monochrome outline");
+    assert_eq!(
+        heart_text, heart_outline,
+        "VS15 heart must draw monochrome outline"
+    );
     assert_eq!(atlas.map_entry(heart_text)[2], GLYPH_MODE_OUTLINE);
 
     // 4. BMP emoji uncovered by any outline font (e.g. '✅' U+2705 or '✨' U+2728 or '⌚' U+231A)
     //    routes to a colour-emoji bitmap slot.
-    let uncovered_bmp = ['⌚', '⌛', '✅', '✨', '❌', '❓'].into_iter().find(|&ch| {
-        let s = atlas.glyph(cousine, Face::Regular, ch);
-        atlas.is_bitmap_slot(s)
-    });
+    let uncovered_bmp = ['⌚', '⌛', '✅', '✨', '❌', '❓']
+        .into_iter()
+        .find(|&ch| {
+            let s = atlas.glyph(cousine, Face::Regular, ch);
+            atlas.is_bitmap_slot(s)
+        });
     assert!(
         uncovered_bmp.is_some(),
         "expected at least one uncovered BMP emoji to fall through to the bitmap sheet"
@@ -213,18 +233,32 @@ fn resolve_cell_handles_all_terminal_cell_classes() {
 
     assert_eq!(
         atlas.resolve_cell(neon, &screen, &screen.row(0)[0]),
-        ResolvedCell { slot: BLANK_SLOT, span_cols: 1 }
+        ResolvedCell {
+            slot: BLANK_SLOT,
+            span_cols: 1
+        }
     );
     assert_eq!(
         atlas.resolve_cell(neon, &screen, &screen.row(0)[1]),
-        ResolvedCell { slot: BLANK_SLOT, span_cols: 1 }
+        ResolvedCell {
+            slot: BLANK_SLOT,
+            span_cols: 1
+        }
     );
 
     let r_reg = atlas.resolve_cell(neon, &screen, &screen.row(0)[2]);
     let r_bold = atlas.resolve_cell(neon, &screen, &screen.row(0)[3]);
     let r_ital = atlas.resolve_cell(neon, &screen, &screen.row(0)[4]);
     let r_bi = atlas.resolve_cell(neon, &screen, &screen.row(0)[5]);
-    assert_eq!((r_reg.span_cols, r_bold.span_cols, r_ital.span_cols, r_bi.span_cols), (1, 1, 1, 1));
+    assert_eq!(
+        (
+            r_reg.span_cols,
+            r_bold.span_cols,
+            r_ital.span_cols,
+            r_bi.span_cols
+        ),
+        (1, 1, 1, 1)
+    );
     assert_eq!(
         std::collections::HashSet::from([r_reg.slot, r_bold.slot, r_ital.slot, r_bi.slot]).len(),
         4,
@@ -238,16 +272,24 @@ fn resolve_cell_handles_all_terminal_cell_classes() {
 
     let r_rocket = atlas.resolve_cell(neon, &screen, &screen.row(0)[7]);
     assert_eq!(r_rocket.span_cols, 2);
-    assert_eq!(atlas.map_entry(r_rocket.slot), [0, 0, GLYPH_MODE_BITMAP, 958]);
+    assert_eq!(
+        atlas.map_entry(r_rocket.slot),
+        [0, 0, GLYPH_MODE_BITMAP, 958]
+    );
 
     // Trailing half of wide cell always yields (BLANK_SLOT, 0).
     assert_eq!(
         atlas.resolve_cell(neon, &screen, &screen.row(0)[8]),
-        ResolvedCell { slot: BLANK_SLOT, span_cols: 0 }
+        ResolvedCell {
+            slot: BLANK_SLOT,
+            span_cols: 0
+        }
     );
 
     // Row 1: cluster entries (ZWJ family, bold composite x́, italic NFC é, VS16 ❤️, VS15 ❤︎, OOB).
-    screen.clusters.push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_owned());
+    screen
+        .clusters
+        .push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_owned());
     screen.clusters.push("x\u{0301}".to_owned());
     screen.clusters.push("e\u{0301}".to_owned());
     screen.clusters.push("\u{2764}\u{FE0F}".to_owned());
@@ -285,6 +327,9 @@ fn resolve_cell_handles_all_terminal_cell_classes() {
 
     assert_eq!(
         atlas.resolve_cell(neon, &screen, &screen.row(1)[6]),
-        ResolvedCell { slot: BLANK_SLOT, span_cols: 1 }
+        ResolvedCell {
+            slot: BLANK_SLOT,
+            span_cols: 1
+        }
     );
 }

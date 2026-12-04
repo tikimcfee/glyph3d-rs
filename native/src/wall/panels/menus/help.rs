@@ -10,7 +10,7 @@ use wall_core::chord::chord_label;
 use wall_core::dock::{DockLayout, DockSide, PanelKind, PanelSize};
 use wall_core::geom::Point;
 use wall_core::input::Platform;
-use wall_core::keymap::{HelpGroup, search_help};
+use wall_core::keymap::{search_help, HelpGroup};
 
 use crate::wall::panels::resize::{self, ResizeSpec, ResizeState};
 
@@ -218,9 +218,7 @@ pub fn show(
                         }
                     }
                     egui::Event::PointerButton {
-                        pos,
-                        pressed: true,
-                        ..
+                        pos, pressed: true, ..
                     } => {
                         clicked_pos = Some(*pos);
                     }
@@ -228,14 +226,16 @@ pub fn show(
                 }
             }
             if chord_slash_pressed || escape_pressed {
-                i.events.retain(|ev| !matches!(
-                    ev,
-                    egui::Event::Key {
-                        key: egui::Key::Escape | egui::Key::Slash,
-                        pressed: true,
-                        ..
-                    }
-                ));
+                i.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Escape | egui::Key::Slash,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
             }
         });
 
@@ -274,8 +274,12 @@ pub fn show(
 
     // Advance or finish an active floating-header drag before drawing.
     if let Some(mut drag) = state.drag {
-        let (pointer_pos, primary_down) =
-            ctx.input(|i| (i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()), i.pointer.primary_down()));
+        let (pointer_pos, primary_down) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.pointer.primary_down(),
+            )
+        });
         if let Some(pos) = pointer_pos {
             drag.current_pos = egui::pos2(
                 (pos.x - drag.grab_offset.x).max(0.0),
@@ -338,7 +342,14 @@ pub fn show(
                 draw_header(ui, state, input, live_pos, out);
                 let search_rect = draw_search_bar(ui, search_id, &mut state.query);
                 state.last_search_rect = Some(search_rect);
-                draw_sections_body(ui, &shown, &input.sections, &state.query, fixed_height, max_height);
+                draw_sections_body(
+                    ui,
+                    &shown,
+                    &input.sections,
+                    &state.query,
+                    fixed_height,
+                    max_height,
+                );
             });
 
             // Docked panels carry a single 1px border on their canvas-facing edge.
@@ -459,7 +470,14 @@ fn draw_header(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if dock_button(ui, "wall_help_btn_close", "×", false, &close_tip, &mut buttons_left_x) {
+                    if dock_button(
+                        ui,
+                        "wall_help_btn_close",
+                        "×",
+                        false,
+                        &close_tip,
+                        &mut buttons_left_x,
+                    ) {
                         out.push("wall.help close".to_owned());
                     }
                     if dock_button(
@@ -511,10 +529,8 @@ fn draw_header(
         } else {
             head_rect.right()
         };
-        let drag_rect = egui::Rect::from_min_max(
-            head_rect.min,
-            egui::pos2(drag_right, head_rect.max.y),
-        );
+        let drag_rect =
+            egui::Rect::from_min_max(head_rect.min, egui::pos2(drag_right, head_rect.max.y));
         state.header_drag_rect = Some(drag_rect);
         let head_resp = ui.interact(
             drag_rect,
@@ -769,8 +785,8 @@ impl SaturatingSubF32 for f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wall_core::dock::{DOCK_WIDTHS, DockPanel, DockState, dock_layout};
-    use wall_core::keymap::{HelpVerb, help_sections};
+    use wall_core::dock::{dock_layout, DockPanel, DockState, DOCK_WIDTHS};
+    use wall_core::keymap::{help_sections, HelpVerb};
 
     fn sample_sections() -> Vec<HelpGroup> {
         let verbs = [
@@ -788,11 +804,7 @@ mod tests {
         help_sections(Platform::Mac, "ctrl alt meta", &verbs).expect("valid zoom keys")
     }
 
-    fn make_raw_input_at(
-        size: (f32, f32),
-        time: f64,
-        events: Vec<egui::Event>,
-    ) -> egui::RawInput {
+    fn make_raw_input_at(size: (f32, f32), time: f64, events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -840,7 +852,7 @@ mod tests {
                     dock_rect: HelpPanelInput::dock_rect_for(side, &dock, viewport),
                     platform: Platform::Mac,
                     sections: sections.clone(),
-    size: Default::default(),
+                    size: Default::default(),
                 };
                 let ctx = egui::Context::default();
                 let mut state = HelpPanelState::default();
@@ -871,7 +883,7 @@ mod tests {
             dock_rect: None,
             platform: Platform::Mac,
             sections: sample_sections(),
-    size: Default::default(),
+            size: Default::default(),
         };
         let ctx = egui::Context::default();
         let mut state = HelpPanelState::default();
@@ -881,7 +893,10 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input((1024.0, 768.0), vec![egui::Event::Text("nonexistentword".to_owned())]),
+            make_raw_input(
+                (1024.0, 768.0),
+                vec![egui::Event::Text("nonexistentword".to_owned())],
+            ),
         );
         assert!(wants);
         assert!(out_type.is_empty());
@@ -958,7 +973,7 @@ mod tests {
             dock_rect: None,
             platform: Platform::Mac,
             sections: sample_sections(),
-    size: Default::default(),
+            size: Default::default(),
         };
         let ctx = egui::Context::default();
         let mut state = HelpPanelState::default();
@@ -997,7 +1012,11 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input_at((1024.0, 768.0), 0.2, vec![egui::Event::PointerMoved(drop_at)]),
+            make_raw_input_at(
+                (1024.0, 768.0),
+                0.2,
+                vec![egui::Event::PointerMoved(drop_at)],
+            ),
         );
         assert!(out_move.is_empty());
 
@@ -1025,7 +1044,11 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input_at((1024.0, 768.0), 1.0, vec![egui::Event::PointerMoved(right_pos)]),
+            make_raw_input_at(
+                (1024.0, 768.0),
+                1.0,
+                vec![egui::Event::PointerMoved(right_pos)],
+            ),
         );
         let (_, out_right, _) = run_frame(
             &ctx,
@@ -1056,7 +1079,11 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input_at((1024.0, 768.0), 2.0, vec![egui::Event::PointerMoved(close_pos)]),
+            make_raw_input_at(
+                (1024.0, 768.0),
+                2.0,
+                vec![egui::Event::PointerMoved(close_pos)],
+            ),
         );
         let (_, out_close, _) = run_frame(
             &ctx,
@@ -1093,12 +1120,16 @@ mod tests {
             dock_rect: None,
             platform: Platform::Other,
             sections: vec![],
-    size: Default::default(),
+            size: Default::default(),
         };
         let ctx = egui::Context::default();
         let mut state = HelpPanelState::default();
-        let (wants, out, full) =
-            run_frame(&ctx, &mut state, &input, make_raw_input((640.0, 480.0), vec![]));
+        let (wants, out, full) = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input((640.0, 480.0), vec![]),
+        );
         assert!(wants);
         assert!(out.is_empty());
         assert!(!full.shapes.is_empty());

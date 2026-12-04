@@ -26,12 +26,24 @@ fn choice_names(l: &Launcher, c: Control) -> Vec<String> {
 #[test]
 fn every_value_enum_is_offered_whole() {
     let l = Launcher::defaults();
-    assert_eq!(choice_names(&l, Control::LayoutMode), names::<RepoLayoutMode>());
+    assert_eq!(
+        choice_names(&l, Control::LayoutMode),
+        names::<RepoLayoutMode>()
+    );
     assert_eq!(choice_names(&l, Control::WrapMode), names::<WrapMode>());
     assert_eq!(choice_names(&l, Control::RepoEngine), names::<Strategy>());
-    assert_eq!(choice_names(&l, Control::ClusterMode), names::<ClusterMode>());
-    assert_eq!(choice_names(&l, Control::FieldMode), names::<GlyphFieldMode>());
-    assert_eq!(choice_names(&l, Control::PresentMode), names::<PresentMode>());
+    assert_eq!(
+        choice_names(&l, Control::ClusterMode),
+        names::<ClusterMode>()
+    );
+    assert_eq!(
+        choice_names(&l, Control::FieldMode),
+        names::<GlyphFieldMode>()
+    );
+    assert_eq!(
+        choice_names(&l, Control::PresentMode),
+        names::<PresentMode>()
+    );
 }
 
 /// Untouched, a control shows what the renderer would run with no
@@ -49,7 +61,11 @@ fn untouched_controls_show_the_cli_defaults() {
     assert_eq!(l.view(Control::Cull), View::Toggle(true));
     // The LOD dials show the config's [lod] defaults until moved.
     match l.view(Control::TextDetail) {
-        View::Dial { value: None, default, .. } => assert_eq!(default, 10.0),
+        View::Dial {
+            value: None,
+            default,
+            ..
+        } => assert_eq!(default, 10.0),
         other => panic!("{other:?}"),
     }
 }
@@ -60,9 +76,17 @@ fn focus_skips_controls_the_target_does_not_use() {
     l.target = Target::Wall;
     l.focus = Control::Target;
     l.focus_next(1);
-    assert_eq!(l.focus, Control::WallNamespace, "wall target offers its namespace");
+    assert_eq!(
+        l.focus,
+        Control::WallNamespace,
+        "wall target offers its namespace"
+    );
     l.focus_next(1);
-    assert_eq!(l.focus, Control::Target, "wall skips glyph-scene layout and LOD controls");
+    assert_eq!(
+        l.focus,
+        Control::Target,
+        "wall skips glyph-scene layout and LOD controls"
+    );
     l.target = Target::File;
     l.focus = Control::Target;
     l.focus_next(1);
@@ -77,7 +101,11 @@ fn focus_skips_controls_the_target_does_not_use() {
     assert_eq!(l.focus, Control::Target);
     // A repo's controls are all reached, in order, and then focus wraps.
     l.target = Target::Repo;
-    let repo: Vec<Control> = Control::ALL.iter().copied().filter(|c| l.is_applicable(*c)).collect();
+    let repo: Vec<Control> = Control::ALL
+        .iter()
+        .copied()
+        .filter(|c| l.is_applicable(*c))
+        .collect();
     assert!(!repo.contains(&Control::FilePath) && !repo.contains(&Control::SessionPath));
     let mut seen = vec![l.focus];
     for _ in 0..repo.len() {
@@ -95,14 +123,26 @@ fn choices_cycle_both_ways_and_dials_clamp() {
     // (2026-10-31): a step stays on it. Present mode cycles three.
     l.focus = Control::FieldMode;
     l.step(1);
-    assert_eq!(l.cfg.field_mode, Some(GlyphFieldMode::Derived), "one choice: a step stays on it");
+    assert_eq!(
+        l.cfg.field_mode,
+        Some(GlyphFieldMode::Derived),
+        "one choice: a step stays on it"
+    );
     l.focus = Control::PresentMode;
     l.step(-1);
-    assert_eq!(l.cfg.present_mode, Some(PresentMode::Immediate), "from the default, fifo, it wraps back");
+    assert_eq!(
+        l.cfg.present_mode,
+        Some(PresentMode::Immediate),
+        "from the default, fifo, it wraps back"
+    );
     l.step(1);
     assert_eq!(l.cfg.present_mode, Some(PresentMode::Fifo));
     l.toggle();
-    assert_eq!(l.cfg.present_mode, Some(PresentMode::Mailbox), "space steps a choice forward");
+    assert_eq!(
+        l.cfg.present_mode,
+        Some(PresentMode::Mailbox),
+        "space steps a choice forward"
+    );
 
     l.focus = Control::ZWrapSpacing;
     l.step(1);
@@ -110,7 +150,11 @@ fn choices_cycle_both_ways_and_dials_clamp() {
     for _ in 0..100 {
         l.step(1);
     }
-    assert_eq!(l.cfg.z_wrap_spacing, Some(5.2), "no ceiling (it was 2.0 until 2026-10-24)");
+    assert_eq!(
+        l.cfg.z_wrap_spacing,
+        Some(5.2),
+        "no ceiling (it was 2.0 until 2026-10-24)"
+    );
     for _ in 0..200 {
         l.step(-1);
     }
@@ -118,7 +162,11 @@ fn choices_cycle_both_ways_and_dials_clamp() {
 
     l.focus = Control::TextDetail;
     l.step(1);
-    assert_eq!(l.cfg.text_detail_px, Some(11.0), "a dial starts from the default it shows");
+    assert_eq!(
+        l.cfg.text_detail_px,
+        Some(11.0),
+        "a dial starts from the default it shows"
+    );
 
     l.focus = Control::Cull;
     l.toggle();
@@ -138,7 +186,10 @@ fn repo_presets_cycle_from_the_config_or_the_built_ins() {
     l.adopt(LaunchConfig::from_toml_str("repo_presets = [\"a\", \"b\", \"c\"]\n").unwrap());
     l.repo_path = "elsewhere".into();
     l.step(-1);
-    assert_eq!(l.repo_path, "c", "an unlisted path steps back to the last preset");
+    assert_eq!(
+        l.repo_path, "c",
+        "an unlisted path steps back to the last preset"
+    );
 }
 
 /// A config's scene keys become the target and its path; the launch puts
@@ -147,26 +198,46 @@ fn repo_presets_cycle_from_the_config_or_the_built_ins() {
 fn scene_keys_become_the_target_and_only_it_is_written() {
     let mut l = Launcher::defaults();
     l.adopt(
-        LaunchConfig::from_toml_str("load_repo = \"/r\"\nrender_file = \"/f.rs\"\nfocus_file = \"alpha\"\n").unwrap(),
+        LaunchConfig::from_toml_str(
+            "load_repo = \"/r\"\nrender_file = \"/f.rs\"\nfocus_file = \"alpha\"\n",
+        )
+        .unwrap(),
     );
-    assert_eq!(l.target, Target::Repo, "repo outranks file, as in Cli::action");
+    assert_eq!(
+        l.target,
+        Target::Repo,
+        "repo outranks file, as in Cli::action"
+    );
     assert_eq!(l.file_path, "/f.rs");
     let repo = l.launch_config(Path::new("/cwd"));
     assert_eq!(repo.load_repo, Some(PathBuf::from("/r")));
-    assert_eq!((repo.render_file, repo.focus_file.as_deref()), (None, Some("alpha")));
+    assert_eq!(
+        (repo.render_file, repo.focus_file.as_deref()),
+        (None, Some("alpha"))
+    );
 
     l.target = Target::Wall;
     let wall = l.launch_config(Path::new("/cwd"));
-    assert_eq!((wall.wall, wall.load_repo, wall.render_file, wall.focus_file), (Some(true), None, None, None));
+    assert_eq!(
+        (wall.wall, wall.load_repo, wall.render_file, wall.focus_file),
+        (Some(true), None, None, None)
+    );
 
     l.target = Target::File;
     let file = l.launch_config(Path::new("/cwd"));
-    assert_eq!((file.load_repo, file.render_file, file.focus_file), (None, Some(PathBuf::from("/f.rs")), None));
+    assert_eq!(
+        (file.load_repo, file.render_file, file.focus_file),
+        (None, Some(PathBuf::from("/f.rs")), None)
+    );
 
     l.target = Target::Repo;
     l.repo_path = "native/fixtures/g-pick-repo".into();
     let rel = l.launch_config(Path::new("/cwd"));
-    assert_eq!(rel.load_repo, Some(PathBuf::from("/cwd/native/fixtures/g-pick-repo")), "made absolute");
+    assert_eq!(
+        rel.load_repo,
+        Some(PathBuf::from("/cwd/native/fixtures/g-pick-repo")),
+        "made absolute"
+    );
 
     l.adopt(LaunchConfig::from_toml_str("demo = true\nagent_session = \"/s.jsonl\"\n").unwrap());
     assert_eq!(l.target, Target::Demo);
@@ -176,10 +247,16 @@ fn scene_keys_become_the_target_and_only_it_is_written() {
     // rmuxai resolves (an id, a prefix, an agent's name), passed as typed.
     l.target = Target::Agent;
     l.session_path = "3f34adff".into();
-    assert_eq!(l.launch_config(Path::new("/cwd")).agent_session.as_deref(), Some("3f34adff"));
+    assert_eq!(
+        l.launch_config(Path::new("/cwd")).agent_session.as_deref(),
+        Some("3f34adff")
+    );
     l.session_path = "Cargo.toml".into();
     let here = std::env::current_dir().unwrap();
-    assert_eq!(l.launch_config(&here).agent_session, Some(here.join("Cargo.toml").display().to_string()));
+    assert_eq!(
+        l.launch_config(&here).agent_session,
+        Some(here.join("Cargo.toml").display().to_string())
+    );
 }
 
 /// The launch carries the whole loaded file, not just the keys the
@@ -211,11 +288,18 @@ fn a_launch_saves_changes_and_remembers_the_repo() {
     let dir = std::env::temp_dir().join(format!("test_launcher_save_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("launch_config.toml");
-    std::fs::write(&path, "# mine\nwrap_mode = \"back\"\nagent_session = \"~/s.jsonl\"\n").unwrap();
+    std::fs::write(
+        &path,
+        "# mine\nwrap_mode = \"back\"\nagent_session = \"~/s.jsonl\"\n",
+    )
+    .unwrap();
 
     let mut l = Launcher::open(Some(path.clone()));
     assert_eq!(l.target, Target::Agent);
-    assert!(!l.save().unwrap(), "nothing changed: the file is not rewritten (~ kept as typed)");
+    assert!(
+        !l.save().unwrap(),
+        "nothing changed: the file is not rewritten (~ kept as typed)"
+    );
 
     l.target = Target::Repo;
     l.repo_path = "~/src/linux".into();
@@ -226,16 +310,27 @@ fn a_launch_saves_changes_and_remembers_the_repo() {
     let back = LaunchConfig::from_toml_str(&text).unwrap();
     assert!(text.starts_with("# mine\nwrap_mode = \"back\"\n"), "{text}");
     assert_eq!(back.present_mode, Some(PresentMode::Mailbox));
-    assert_eq!(back.load_repo, Some(PathBuf::from("~/src/linux")), "saved as typed, not absolute");
+    assert_eq!(
+        back.load_repo,
+        Some(PathBuf::from("~/src/linux")),
+        "saved as typed, not absolute"
+    );
     assert_eq!(back.agent_session, None, "the scene is the one launched");
     assert_eq!(
         back.repo_presets,
-        Some(vec![".".into(), "native/fixtures/g-pick-repo".into(), "~/src/linux".into()]),
+        Some(vec![
+            ".".into(),
+            "native/fixtures/g-pick-repo".into(),
+            "~/src/linux".into()
+        ]),
     );
 
     // Reopened, the launcher is where it was left.
     let again = Launcher::open(Some(path.clone()));
-    assert_eq!((again.target, again.repo_path.as_str()), (Target::Repo, "~/src/linux"));
+    assert_eq!(
+        (again.target, again.repo_path.as_str()),
+        (Target::Repo, "~/src/linux")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -249,12 +344,19 @@ fn remembered_repos_are_capped_oldest_first_keeping_the_built_ins() {
     }
     let presets = l.cfg.repo_presets.clone().unwrap();
     assert_eq!(presets.len(), 16);
-    assert_eq!(&presets[..2], &[".".to_string(), "native/fixtures/g-pick-repo".to_string()]);
+    assert_eq!(
+        &presets[..2],
+        &[".".to_string(), "native/fixtures/g-pick-repo".to_string()]
+    );
     assert_eq!(presets[2], "/r6");
     assert_eq!(presets[15], "/r19");
     l.repo_path = "/r19".into();
     l.remember_repo();
-    assert_eq!(l.cfg.repo_presets.unwrap().len(), 16, "a known repo is not added twice");
+    assert_eq!(
+        l.cfg.repo_presets.unwrap().len(),
+        16,
+        "a known repo is not added twice"
+    );
 }
 
 /// A config that does not load is shown, never swallowed (the old TUI
@@ -298,14 +400,22 @@ fn the_written_file_builds_the_plan_the_flags_build() {
     let _ = std::fs::remove_file(&tmp);
     let from_flags = parse(&[
         "glyph3d-native",
-        "--load-repo", "/repo",
-        "--focus-file", "alpha",
-        "--field-mode", "derived",
-        "--wrap-mode", "down",
-        "--layout-mode", "carrel",
-        "--repo-engine", "direct",
-        "--present-mode", "mailbox",
-        "--text-detail-px", "12",
+        "--load-repo",
+        "/repo",
+        "--focus-file",
+        "alpha",
+        "--field-mode",
+        "derived",
+        "--wrap-mode",
+        "down",
+        "--layout-mode",
+        "carrel",
+        "--repo-engine",
+        "direct",
+        "--present-mode",
+        "mailbox",
+        "--text-detail-px",
+        "12",
         "--no-cull",
         "--no-greeking",
     ]);
@@ -314,13 +424,27 @@ fn the_written_file_builds_the_plan_the_flags_build() {
 
 #[test]
 fn launcher_wanted_only_on_explicit_flag_and_wall_target_launches_wall() {
-    let bare = Cli::command().try_get_matches_from(["glyph3d-native"]).unwrap();
-    assert!(!super::wanted(&bare), "a bare run opens the wall, not the launcher");
-    let explicit = Cli::command().try_get_matches_from(["glyph3d-native", "--launcher"]).unwrap();
-    assert!(super::wanted(&explicit), "--launcher still opens the launcher");
+    let bare = Cli::command()
+        .try_get_matches_from(["glyph3d-native"])
+        .unwrap();
+    assert!(
+        !super::wanted(&bare),
+        "a bare run opens the wall, not the launcher"
+    );
+    let explicit = Cli::command()
+        .try_get_matches_from(["glyph3d-native", "--launcher"])
+        .unwrap();
+    assert!(
+        super::wanted(&explicit),
+        "--launcher still opens the launcher"
+    );
 
     let mut l = Launcher::defaults();
-    assert_eq!(l.target, Target::Repo, "--launcher keeps Repo as its initial selection");
+    assert_eq!(
+        l.target,
+        Target::Repo,
+        "--launcher keeps Repo as its initial selection"
+    );
     l.target = Target::Wall;
     assert_eq!(l.wall_ns, "rs-wall");
 
@@ -342,5 +466,8 @@ fn launcher_wanted_only_on_explicit_flag_and_wall_target_launches_wall() {
     std::fs::write(&tmp, l.launch_config(Path::new("/cwd")).to_toml_string()).unwrap();
     let reopened = Launcher::open(Some(tmp.clone()));
     let _ = std::fs::remove_file(&tmp);
-    assert_eq!((reopened.target, reopened.wall_ns.as_str()), (Target::Wall, "scratch-ns"));
+    assert_eq!(
+        (reopened.target, reopened.wall_ns.as_str()),
+        (Target::Wall, "scratch-ns")
+    );
 }

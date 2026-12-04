@@ -54,9 +54,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3};
 use glyph_scene_graph::{FramePlan, NodeHandle, NodeTables, Similarity, NONE};
 
-use super::nodes::{run_rows, upload_runs};
 #[cfg(feature = "wgpu")]
 use super::nodes::write_runs;
+use super::nodes::{run_rows, upload_runs};
 use super::tree_cull::{is_empty, Aabb, TreeCull};
 use crate::library::plan::Plan;
 use crate::library::LibNodes;
@@ -127,7 +127,11 @@ pub(super) fn region_box(b: &Aabb, depth: u32, spec: &RegionSpec) -> Option<Aabb
 /// A region's colour at `depth` of a tree whose deepest region is at
 /// `max_depth`: linear rgb on the gradient, fill opacity in alpha.
 pub(super) fn region_color(depth: u32, max_depth: u32, spec: &RegionSpec) -> [f32; 4] {
-    let t = if max_depth > 1 { (depth.max(1) - 1) as f32 / (max_depth - 1) as f32 } else { 0.0 };
+    let t = if max_depth > 1 {
+        (depth.max(1) - 1) as f32 / (max_depth - 1) as f32
+    } else {
+        0.0
+    };
     let c = [0, 1, 2].map(|k| spec.color_a[k] + (spec.color_b[k] - spec.color_a[k]) * t);
     let a = (spec.opacity * spec.opacity_decay.powi(depth.max(1) as i32 - 1)).max(spec.min_opacity);
     [c[0], c[1], c[2], a]
@@ -167,14 +171,25 @@ struct RegionParamsGpu {
     _pad: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<RegionInstance>() == 64, "library_regions.wgsl draws 64 B instances");
-const _: () = assert!(std::mem::size_of::<RegionParamsGpu>() == 32, "RegionParams in library_regions.wgsl is 32 B");
+const _: () = assert!(
+    std::mem::size_of::<RegionInstance>() == 64,
+    "library_regions.wgsl draws 64 B instances"
+);
+const _: () = assert!(
+    std::mem::size_of::<RegionParamsGpu>() == 32,
+    "RegionParams in library_regions.wgsl is 32 B"
+);
 
 /// The region box `lo..hi` (its directory's frame) under the directory's
 /// world `w`: three axes scaled by the box (glam's `Mat3::from_quat` times
 /// the world scale, as the page faces) and its centre carried through the
 /// world.
-pub(super) fn region_instance(w: &Similarity, lo: [f32; 3], hi: [f32; 3], color: [f32; 4]) -> RegionInstance {
+pub(super) fn region_instance(
+    w: &Similarity,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    color: [f32; 4],
+) -> RegionInstance {
     let (s, q) = (w.scale, w.rotation);
     let size = [0, 1, 2].map(|k| hi[k] - lo[k]);
     let centre = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
@@ -198,9 +213,19 @@ pub(super) fn region_instance(w: &Similarity, lo: [f32; 3], hi: [f32; 3], color:
 /// The ray `ro + t·rd` in the frame of a node whose world is `w` (same t).
 fn ray_to_local(w: &Similarity, ro: DVec3, rd: DVec3) -> (DVec3, DVec3) {
     let q = w.rotation;
-    let inv = DQuat::from_xyzw(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])).inverse();
+    let inv = DQuat::from_xyzw(
+        f64::from(q[0]),
+        f64::from(q[1]),
+        f64::from(q[2]),
+        f64::from(q[3]),
+    )
+    .inverse();
     let s = f64::from(w.scale);
-    let t = DVec3::new(f64::from(w.translation[0]), f64::from(w.translation[1]), f64::from(w.translation[2]));
+    let t = DVec3::new(
+        f64::from(w.translation[0]),
+        f64::from(w.translation[1]),
+        f64::from(w.translation[2]),
+    );
     ((inv * (ro - t)) / s, (inv * rd) / s)
 }
 
@@ -243,9 +268,15 @@ impl RegionTable {
                 kids[p].push(i as u32);
             }
         }
-        let mut order: Vec<u32> = (0..n_dirs as u32).filter(|&i| plan.dirs[i as usize].parent.is_some()).collect();
+        let mut order: Vec<u32> = (0..n_dirs as u32)
+            .filter(|&i| plan.dirs[i as usize].parent.is_some())
+            .collect();
         order.sort_by_key(|&i| (depth_of[i as usize], i));
-        let max_depth = order.iter().map(|&i| depth_of[i as usize]).max().unwrap_or(1);
+        let max_depth = order
+            .iter()
+            .map(|&i| depth_of[i as usize])
+            .max()
+            .unwrap_or(1);
         let slot_count = nodes.dir.iter().map(|h| h.index() + 1).max().unwrap_or(0) as usize;
         let mut region_of_dir = vec![NONE; n_dirs];
         let mut region_of_slot = vec![NONE; slot_count];
@@ -270,7 +301,9 @@ impl RegionTable {
             region_of_slot[slot as usize] = r as u32;
             let depth = depth_of[d as usize];
             let color = region_color(depth, max_depth, &spec);
-            let b = tree.bounds_of_slot(slot).and_then(|b| region_box(&b, depth, &spec));
+            let b = tree
+                .bounds_of_slot(slot)
+                .and_then(|b| region_box(&b, depth, &spec));
             this.dir.push(d);
             this.slot.push(slot);
             this.depth.push(depth);
@@ -317,12 +350,18 @@ impl RegionTable {
         tree.take_refits(&mut self.scratch);
         for k in 0..self.scratch.len() {
             let slot = self.scratch[k];
-            let r = self.region_of_slot.get(slot as usize).copied().unwrap_or(NONE);
+            let r = self
+                .region_of_slot
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(NONE);
             if r == NONE {
                 continue;
             }
             let ri = r as usize;
-            let b = tree.bounds_of_slot(slot).and_then(|b| region_box(&b, self.depth[ri], &self.spec));
+            let b = tree
+                .bounds_of_slot(slot)
+                .and_then(|b| region_box(&b, self.depth[ri], &self.spec));
             if b == self.boxes[ri] {
                 continue;
             }
@@ -352,22 +391,38 @@ impl RegionTable {
         let root = *self.dir_nodes.first()?;
         let w0 = t.world(root).ok()?.0;
         let local = t.local_rows();
-        let mut stack: Vec<(u32, Similarity)> =
-            self.kids[0].iter().map(|&k| (k, Similarity::compose(&w0, &local[self.dir_nodes[k as usize].index() as usize]))).collect();
+        let mut stack: Vec<(u32, Similarity)> = self.kids[0]
+            .iter()
+            .map(|&k| {
+                (
+                    k,
+                    Similarity::compose(&w0, &local[self.dir_nodes[k as usize].index() as usize]),
+                )
+            })
+            .collect();
         let mut best: Option<(u32, f64, u32)> = None;
         while let Some((d, w)) = stack.pop() {
             let r = self.region_of_dir[d as usize];
-            let Some(b) = self.boxes.get(r as usize).copied().flatten() else { continue };
+            let Some(b) = self.boxes.get(r as usize).copied().flatten() else {
+                continue;
+            };
             let (o, v) = ray_to_local(&w, ro, rd);
             let lo = DVec3::new(f64::from(b[0][0]), f64::from(b[0][1]), f64::from(b[0][2]));
             let hi = DVec3::new(f64::from(b[1][0]), f64::from(b[1][1]), f64::from(b[1][2]));
-            let Some(tt) = super::pick::ray_aabb(o, v, lo, hi) else { continue };
+            let Some(tt) = super::pick::ray_aabb(o, v, lo, hi) else {
+                continue;
+            };
             let depth = self.depth[r as usize];
-            if best.is_none_or(|(bd, bt, br)| depth > bd || (depth == bd && (tt < bt || (tt == bt && r > br)))) {
+            if best.is_none_or(|(bd, bt, br)| {
+                depth > bd || (depth == bd && (tt < bt || (tt == bt && r > br)))
+            }) {
                 best = Some((depth, tt, r));
             }
             for &k in &self.kids[d as usize] {
-                stack.push((k, Similarity::compose(&w, &local[self.dir_nodes[k as usize].index() as usize])));
+                stack.push((
+                    k,
+                    Similarity::compose(&w, &local[self.dir_nodes[k as usize].index() as usize]),
+                ));
             }
         }
         best.map(|(_, tt, r)| (r, tt))
@@ -443,14 +498,21 @@ impl LibraryRegions {
 
 #[cfg(feature = "wgpu")]
 impl RegionsGpu {
-    pub(super) fn new(device: &wgpu::Device, camera_buf: &wgpu::Buffer, color_format: wgpu::TextureFormat, regions: &LibraryRegions) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        camera_buf: &wgpu::Buffer,
+        color_format: wgpu::TextureFormat,
+        regions: &LibraryRegions,
+    ) -> Self {
         use wgpu::util::DeviceExt;
         let count = regions.count;
         let params_cpu = regions.params_cpu;
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("library region instances"),
             size: u64::from(count.max(1)) * std::mem::size_of::<RegionInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -460,24 +522,39 @@ impl RegionsGpu {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("library_regions.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/library_regions.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/library_regions.wgsl").into(),
+            ),
         });
         let uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         };
         let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("library regions render bgl"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), uniform(4, wgpu::ShaderStages::VERTEX)],
+            entries: &[
+                uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                uniform(4, wgpu::ShaderStages::VERTEX),
+            ],
         });
         let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("library regions render bg"),
             layout: &render_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: camera_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: camera_buf.as_entire_binding(),
+                },
             ],
         });
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -523,17 +600,40 @@ impl RegionsGpu {
             multiview_mask: None,
             cache: None,
         });
-        RegionsGpu { count, params_cpu, params, picked_written: Cell::new(NONE), instances, render, render_bg }
+        RegionsGpu {
+            count,
+            params_cpu,
+            params,
+            picked_written: Cell::new(NONE),
+            instances,
+            render,
+            render_bg,
+        }
     }
 
     /// Write `runs` (`LibraryRegions::prepare`'s) of the host `image` into
     /// the instance buffer, and the picked region into the uniform if it
     /// moved (a frame carries all three).
-    pub(super) fn upload(&self, queue: &wgpu::Queue, image: &[RegionInstance], picked: Option<usize>, runs: &[Range<u32>]) {
-        write_runs(queue, &self.instances, bytemuck::cast_slice(image), std::mem::size_of::<RegionInstance>(), runs);
+    pub(super) fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        image: &[RegionInstance],
+        picked: Option<usize>,
+        runs: &[Range<u32>],
+    ) {
+        write_runs(
+            queue,
+            &self.instances,
+            bytemuck::cast_slice(image),
+            std::mem::size_of::<RegionInstance>(),
+            runs,
+        );
         let picked = picked.map_or(NONE, |r| r as u32);
         if picked != self.picked_written.get() {
-            let p = RegionParamsGpu { picked, ..self.params_cpu };
+            let p = RegionParamsGpu {
+                picked,
+                ..self.params_cpu
+            };
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             self.picked_written.set(picked);
         }
@@ -563,7 +663,12 @@ impl LibraryRegions {
     /// refits, recompose the regions whose box changed or whose directory
     /// the frame's resolve (`plan`) reached, and plan the runs the changed
     /// instances go up in. A settled frame does nothing.
-    pub(super) fn prepare(&self, tree: &mut TreeCull, t: &NodeTables, plan: Option<&FramePlan>) -> (RegionCost, Vec<Range<u32>>) {
+    pub(super) fn prepare(
+        &self,
+        tree: &mut TreeCull,
+        t: &NodeTables,
+        plan: Option<&FramePlan>,
+    ) -> (RegionCost, Vec<Range<u32>>) {
         let t0 = std::time::Instant::now();
         let mut cost = RegionCost::default();
         if self.count == 0 {
@@ -578,7 +683,13 @@ impl LibraryRegions {
             dirty.clear();
             dirty.extend(0..self.count);
         } else if let Some(plan) = plan {
-            dirty.extend(plan.slots(t).filter_map(|s| table.region_of_slot.get(s as usize).copied().filter(|&r| r != NONE)));
+            dirty.extend(plan.slots(t).filter_map(|s| {
+                table
+                    .region_of_slot
+                    .get(s as usize)
+                    .copied()
+                    .filter(|&r| r != NONE)
+            }));
         }
         dirty.sort_unstable();
         dirty.dedup();
@@ -610,7 +721,12 @@ impl LibraryRegions {
     /// The draw's dials (the uniform less the picked index and count).
     pub(super) fn params(&self) -> RegionParams {
         let p = &self.params_cpu;
-        RegionParams { edge_opacity: p.edge_opacity, edge_px: p.edge_px, picked_opacity: p.picked_opacity, picked_edge_opacity: p.picked_edge_opacity }
+        RegionParams {
+            edge_opacity: p.edge_opacity,
+            edge_px: p.edge_px,
+            picked_opacity: p.picked_opacity,
+            picked_edge_opacity: p.picked_edge_opacity,
+        }
     }
 }
 

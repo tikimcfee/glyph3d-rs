@@ -40,8 +40,21 @@ pub(crate) fn note(id: &str, line: impl FnOnce() -> String) {
         return;
     };
     let t = T0.get_or_init(Instant::now).elapsed().as_secs_f64();
-    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join(format!("{safe}.trace"))) {
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{safe}.trace")))
+    {
         let _ = writeln!(f, "{t:.4} {}", line());
     }
 }

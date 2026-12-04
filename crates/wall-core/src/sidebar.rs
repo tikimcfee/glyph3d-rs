@@ -776,7 +776,10 @@ fn row_name(name: &str, host: &str) -> String {
     if host.is_empty() {
         return name.to_string();
     }
-    match name.strip_suffix(host).and_then(|rest| rest.strip_suffix('@')) {
+    match name
+        .strip_suffix(host)
+        .and_then(|rest| rest.strip_suffix('@'))
+    {
         Some(bare) if !bare.is_empty() => bare.to_string(),
         _ => name.to_string(),
     }
@@ -787,11 +790,7 @@ fn build_terminal_part(t: &SidebarTerminal, in_group: bool) -> TerminalPart {
         id: t.id.clone(),
         in_group,
         agent_view_open: t.agent_view_open,
-        agent_toggle_cmd: vec![
-            "wall.agent".to_string(),
-            t.id.clone(),
-            "toggle".to_string(),
-        ],
+        agent_toggle_cmd: vec!["wall.agent".to_string(), t.id.clone(), "toggle".to_string()],
         leave_group_cmd: in_group.then(|| vec!["wall.group.remove".to_string(), t.id.clone()]),
         visibility_cmd: vec![
             if t.hidden { "wall.show" } else { "wall.hide" }.to_string(),
@@ -1019,9 +1018,13 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
         let local = host == local_host;
         let host_label = host_label(&host);
         let tooltip = match (agent, t.attached.as_deref()) {
-            (Some(a), _) => {
-                build_agent_tooltip(a, bus_attachable(a.attached), Some(&t.id), true, input.bus.stale.as_ref())
-            }
+            (Some(a), _) => build_agent_tooltip(
+                a,
+                bus_attachable(a.attached),
+                Some(&t.id),
+                true,
+                input.bus.stale.as_ref(),
+            ),
             (None, Some(target)) if !target.is_empty() => format!("attached to {target}"),
             _ => String::new(),
         };
@@ -1073,7 +1076,13 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
                 hidden: false,
                 focused: on_wall.is_some() && on_wall.as_deref() == focused,
                 interactive: attachable || on_wall.is_some(),
-                tooltip: build_agent_tooltip(a, attachable, on_wall.as_deref(), false, input.bus.stale.as_ref()),
+                tooltip: build_agent_tooltip(
+                    a,
+                    attachable,
+                    on_wall.as_deref(),
+                    false,
+                    input.bus.stale.as_ref(),
+                ),
                 click_cmd: vec!["wall.attach".to_string(), a.target.clone()],
                 menu_cmd: if attachable || on_wall.is_some() {
                     vec![
@@ -1109,7 +1118,11 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
                     host_counts(&members),
                 )));
                 if !collapsed {
-                    rows.extend(members.into_iter().map(|d| SidebarRow::Entry(d.row.clone())));
+                    rows.extend(
+                        members
+                            .into_iter()
+                            .map(|d| SidebarRow::Entry(d.row.clone())),
+                    );
                 }
             }
             let mut rest: Vec<&Draft> = drafts.iter().filter(|d| d.group == NO_GROUP).collect();
@@ -1292,7 +1305,12 @@ mod tests {
                 term("t1", "shell", Some("g-1"), None),
                 // The wall names an attach terminal after its target.
                 term("gx-lead", "lead@laptop-2", Some("g-1"), None),
-                term("t3", "linux-gate@workstation", Some("g-1"), Some("linux-gate@workstation")),
+                term(
+                    "t3",
+                    "linux-gate@workstation",
+                    Some("g-1"),
+                    Some("linux-gate@workstation"),
+                ),
                 logs,
                 term("t5", "bench", Some("g-2"), Some("bench@workstation")),
                 // An `@` that is not this row's host is the terminal's own name.
@@ -1393,13 +1411,19 @@ mod tests {
         assert_eq!(rest.kind, SectionKind::NoGroup);
         assert_eq!(rest.label, "no group");
         assert_eq!(rest.count, 5);
-        assert_eq!(rest.count_label, "5 (laptop-2 3, alpha-box 1, workstation 1)");
+        assert_eq!(
+            rest.count_label,
+            "5 (laptop-2 3, alpha-box 1, workstation 1)"
+        );
         assert_eq!(rest.count_short, "laptop-2 3, alpha-box 1, workstation 1");
 
         // A member's chip is its group's colour; the header above names the group.
         let t1 = entry(&model, "t:t1");
         let chip = t1.chip.as_ref().expect("a member carries a chip");
-        assert_eq!((chip.id.as_str(), chip.color, chip.show_name), ("g-1", build.color, false));
+        assert_eq!(
+            (chip.id.as_str(), chip.color, chip.show_name),
+            ("g-1", build.color, false)
+        );
         assert!(t1.local && t1.host_tag.is_none() && t1.tooltip.is_empty());
         assert!(entry(&model, "t:t6").chip.is_none());
         assert!(entry(&model, "a:probe@laptop-2").chip.is_none());
@@ -1502,7 +1526,10 @@ mod tests {
         assert_eq!(lead.click_cmd, vec!["wall.reveal", "gx-lead"]);
         let tools = lead.terminal.as_ref().unwrap();
         assert_eq!(tools.close_cmd, vec!["wall.close", "gx-lead"]);
-        assert_eq!(tools.agent_toggle_cmd, vec!["wall.agent", "gx-lead", "toggle"]);
+        assert_eq!(
+            tools.agent_toggle_cmd,
+            vec!["wall.agent", "gx-lead", "toggle"]
+        );
         let badge = lead.agent.as_ref().unwrap();
         assert_eq!(badge.status, AgentStatus::Processing);
         assert_eq!(badge.data_status, "processing");
@@ -1659,7 +1686,10 @@ mod tests {
             panic!("expected g1 group row");
         };
         assert_eq!(g1.name, "Backend");
-        assert_eq!(g1.member_count, 2, "a member that is no terminal is not counted");
+        assert_eq!(
+            g1.member_count, 2,
+            "a member that is no terminal is not counted"
+        );
         assert_eq!(g1.count_label, "2 (this host 2)");
         assert_eq!(g1.count_short, "this host 2");
         assert!(!g1.collapsed);
@@ -1711,7 +1741,10 @@ mod tests {
             panic!("expected g2 group row");
         };
         assert!(g2.collapsed);
-        assert_eq!(g2.count_label, "1 (this host 1)", "a folded group still counts");
+        assert_eq!(
+            g2.count_label, "1 (this host 1)",
+            "a folded group still counts"
+        );
         assert_eq!(g2.layout_badge, "free");
         assert!(g2.cols_dec_cmd.is_none());
         assert!(g2.cols_inc_cmd.is_none());
@@ -1835,11 +1868,17 @@ mod tests {
     fn a_list_from_a_feed_that_is_down_says_when_it_was_last_seen() {
         let live = build_sidebar(&fleet(SidebarMode::Group));
         assert_eq!(live.agents_stale, None);
-        assert!(!entry(&live, "t:gx-lead+lead@laptop-2").tooltip.contains("as of"));
+        assert!(!entry(&live, "t:gx-lead+lead@laptop-2")
+            .tooltip
+            .contains("as of"));
 
         let mut input = fleet(SidebarMode::Group);
-        input.bus.reason = "`agent export --follow` exited with exit status: 1: the bus is down".to_string();
-        input.bus.stale = Some(BusStale { since_ms: 1_795_000_000_000, clock: "14:32".to_string() });
+        input.bus.reason =
+            "`agent export --follow` exited with exit status: 1: the bus is down".to_string();
+        input.bus.stale = Some(BusStale {
+            since_ms: 1_795_000_000_000,
+            clock: "14:32".to_string(),
+        });
         let stale = build_sidebar(&input);
         assert_eq!(
             stale.agents_stale,
@@ -1851,7 +1890,11 @@ mod tests {
         // The same rows in the same order: what was last known is still listed.
         assert_eq!(stale.tokens(), live.tokens());
         // Every agent's hover says its status is as of then, merged into a terminal or not.
-        for token in ["t:gx-lead+lead@laptop-2", "t:t7+worker@workstation", "a:reviewer@laptop-2"] {
+        for token in [
+            "t:gx-lead+lead@laptop-2",
+            "t:t7+worker@workstation",
+            "a:reviewer@laptop-2",
+        ] {
             let tip = &entry(&stale, token).tooltip;
             assert!(
                 tip.ends_with("as of 14:32: the agents feed is down"),
@@ -1866,7 +1909,10 @@ mod tests {
         let empty = build_sidebar(&input);
         assert_eq!(empty.agents_stale, None);
         assert_eq!(
-            empty.agents_empty.as_ref().and_then(|e| e.reason.as_deref()),
+            empty
+                .agents_empty
+                .as_ref()
+                .and_then(|e| e.reason.as_deref()),
             Some(input.bus.reason.as_str())
         );
     }
@@ -1884,7 +1930,10 @@ mod tests {
             );
         }
         assert_eq!(SidebarMode::parse("hosts"), None);
-        assert_eq!(SidebarMode::Host.verb(), vec!["wall.sidebar", "mode", "host"]);
+        assert_eq!(
+            SidebarMode::Host.verb(),
+            vec!["wall.sidebar", "mode", "host"]
+        );
     }
 
     #[test]
@@ -1893,7 +1942,10 @@ mod tests {
         assert_eq!(row_name("coder@laptop-2", "workstation"), "coder@laptop-2");
         assert_eq!(row_name("a@b@workstation", "workstation"), "a@b");
         // Not a suffix of a longer host, not without the `@`, never down to nothing.
-        assert_eq!(row_name("coder@big-workstation", "workstation"), "coder@big-workstation");
+        assert_eq!(
+            row_name("coder@big-workstation", "workstation"),
+            "coder@big-workstation"
+        );
         assert_eq!(row_name("workstation", "workstation"), "workstation");
         assert_eq!(row_name("@workstation", "workstation"), "@workstation");
         // An unnamed local host ends no name.

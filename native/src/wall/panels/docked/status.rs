@@ -172,9 +172,12 @@ pub fn show(
         state.trouble_since_ms.unwrap_or(input.now_ms)
     };
     if input.show_notice {
-        if let Some(notice) =
-            notice_for(&input.status, since_ms, input.now_ms, input.restart_notice_ms)
-        {
+        if let Some(notice) = notice_for(
+            &input.status,
+            since_ms,
+            input.now_ms,
+            input.restart_notice_ms,
+        ) {
             state.notice_dismiss_rect = show_notice_impl(ctx, &notice, input.chrome_inset, out);
         }
     }
@@ -257,10 +260,7 @@ pub fn show_chip_ui(
                 .rect_filled(rect, egui::CornerRadius::same(4), HOVER_ROW_BG);
         }
         ui.painter().galley(
-            egui::pos2(
-                rect.left() + 6.0,
-                rect.center().y - galley.size().y * 0.5,
-            ),
+            egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
             galley,
             text_color,
         );
@@ -294,7 +294,9 @@ fn show_notice_impl(
     let span_left = viewport.left() + chrome_inset.0;
     let span_right = (viewport.right() - chrome_inset.1).max(span_left + 80.0);
     let center_x = (span_left + span_right) * 0.5;
-    let max_w = (span_right - span_left).max(80.0).min((viewport.width() - 32.0).max(80.0));
+    let max_w = (span_right - span_left)
+        .max(80.0)
+        .min((viewport.width() - 32.0).max(80.0));
     let color = tone_color(notice.tone);
     let mut dismiss_rect = None;
 
@@ -410,7 +412,11 @@ pub fn show_window(
     // A floating panel has a 1 px border, drawn outside what it holds: the
     // size set on it is the box with its border, so what it holds is that
     // much smaller (a drag would otherwise grow it 2 px on every release).
-    let rim = if side == PanelSide::Float { resize::FLOAT_RIM_PX } else { 0.0 };
+    let rim = if side == PanelSide::Float {
+        resize::FLOAT_RIM_PX
+    } else {
+        0.0
+    };
     let width = width - 2.0 * rim;
     let max_height = max_height - 2.0 * rim;
 
@@ -579,9 +585,11 @@ pub fn show_window(
                                 match input.status.doc() {
                                     None => {
                                         let r = ui.label(
-                                            egui::RichText::new(empty_daemon_message(&input.status))
-                                                .font(egui::FontId::monospace(12.0))
-                                                .color(MUTED),
+                                            egui::RichText::new(empty_daemon_message(
+                                                &input.status,
+                                            ))
+                                            .font(egui::FontId::monospace(12.0))
+                                            .color(MUTED),
                                         );
                                         measured_content_w = r.rect.width();
                                     }
@@ -602,10 +610,8 @@ pub fn show_window(
                                             &doc.errors,
                                             input.errors_shown,
                                         );
-                                        measured_content_w = daemon_w
-                                            .max(terms_w)
-                                            .max(leftovers_w)
-                                            .max(errors_w);
+                                        measured_content_w =
+                                            daemon_w.max(terms_w).max(leftovers_w).max(errors_w);
                                     }
                                 }
                             });
@@ -623,13 +629,19 @@ pub fn show_window(
             match side {
                 PanelSide::Left => {
                     ui.painter().line_segment(
-                        [egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())],
+                        [
+                            egui::pos2(r.right(), r.top()),
+                            egui::pos2(r.right(), r.bottom()),
+                        ],
                         egui::Stroke::new(1.0, BORDER),
                     );
                 }
                 PanelSide::Right => {
                     ui.painter().line_segment(
-                        [egui::pos2(r.left(), r.top()), egui::pos2(r.left(), r.bottom())],
+                        [
+                            egui::pos2(r.left(), r.top()),
+                            egui::pos2(r.left(), r.bottom()),
+                        ],
                         egui::Stroke::new(1.0, BORDER),
                     );
                 }
@@ -686,11 +698,9 @@ fn render_daemon_section(
     );
     let left_galley = ui.fonts_mut(|f| f.layout_job(left_job));
     let uptime_str = format!("up {}", format_span(now_ms.saturating_sub(d.started_at)));
-    let right_galley = ui.painter().layout_no_wrap(
-        uptime_str,
-        egui::FontId::monospace(12.0),
-        MUTED,
-    );
+    let right_galley =
+        ui.painter()
+            .layout_no_wrap(uptime_str, egui::FontId::monospace(12.0), MUTED);
     let natural_row1_w = left_galley.size().x + 24.0 + right_galley.size().x;
     let alloc_w = row_width.max(natural_row1_w);
     let row1_h = left_galley.size().y.max(right_galley.size().y).max(16.0);
@@ -1128,7 +1138,8 @@ mod tests {
             egui::vec2(viewport.0, viewport.1),
         ));
         let had_no_events = events.is_empty();
-        let mut full = crate::wall::ui::headless_pass(ctx, 
+        let mut full = crate::wall::ui::headless_pass(
+            ctx,
             egui::RawInput {
                 screen_rect,
                 events,
@@ -1141,7 +1152,8 @@ mod tests {
         );
         // Settle newly created `egui::Area` sizing passes on zero-event inspection frames.
         if had_no_events {
-            full = crate::wall::ui::headless_pass(ctx, 
+            full = crate::wall::ui::headless_pass(
+                ctx,
                 egui::RawInput {
                     screen_rect,
                     ..Default::default()
@@ -1277,7 +1289,9 @@ mod tests {
         ));
         input.chip_pos = Some(egui::pos2(600.0, 10.0));
         // Only t1 is on the wall; t2 is an external session in the same namespace.
-        input.wall_names.insert("t1".to_string(), "main shell".to_string());
+        input
+            .wall_names
+            .insert("t1".to_string(), "main shell".to_string());
 
         // Warm-up layout passes.
         run_frame(&ctx, Vec::new(), (1280.0, 900.0), &mut state, &input);
@@ -1327,8 +1341,8 @@ mod tests {
             }
             shapes.iter().find_map(|cs| walk(&cs.shape, &mut pred))
         }
-        let (ms_pos, ms_size) =
-            find_text_pos(&full.shapes, |s| s == "main shell").expect("main shell row must be painted");
+        let (ms_pos, ms_size) = find_text_pos(&full.shapes, |s| s == "main shell")
+            .expect("main shell row must be painted");
         let row_pt = ms_pos + ms_size * 0.5;
         let row_out = click_at(&ctx, row_pt, (1280.0, 900.0), &mut state, &input);
         assert_eq!(row_out, vec!["wall.reveal t1"]);
@@ -1346,7 +1360,8 @@ mod tests {
         );
 
         // Locate the notice's text rect so we click its `×` dismiss button just to the right of the text.
-        let full_notice = crate::wall::ui::headless_pass(&ctx, 
+        let full_notice = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1359,8 +1374,9 @@ mod tests {
                 show(root_ui.ctx(), &mut state, &input, &mut unused);
             },
         );
-        let (nt_pos, nt_size) = find_text_pos(&full_notice.shapes, |s| s.starts_with("termd lost:"))
-            .expect("lost notice text must be painted");
+        let (nt_pos, nt_size) =
+            find_text_pos(&full_notice.shapes, |s| s.starts_with("termd lost:"))
+                .expect("lost notice text must be painted");
         let dismiss_pt = egui::pos2(nt_pos.x + nt_size.x + 18.0, nt_pos.y + nt_size.y * 0.5);
         let dismiss_out = click_at(&ctx, dismiss_pt, (1280.0, 900.0), &mut state, &input);
         assert_eq!(dismiss_out, vec!["wall.status.dismiss"]);
@@ -1390,7 +1406,9 @@ mod tests {
         for _ in 0..20 {
             run_frame(&ctx, Vec::new(), (1600.0, 1000.0), &mut state, &input);
         }
-        let after = state.float_width.expect("floating status keeps float_width");
+        let after = state
+            .float_width
+            .expect("floating status keeps float_width");
         assert!(
             (after - settled).abs() < 0.01,
             "float_width crept from {settled} to {after}"

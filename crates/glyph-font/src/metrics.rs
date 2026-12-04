@@ -129,9 +129,8 @@ impl LineMetrics {
         if raw.underline_thickness_fu <= 0 || em <= 0.0 {
             return None;
         }
-        let to_cell_y = |units: f64| -> f32 {
-            ((units - extents.descender) / em).clamp(0.0, 1.0) as f32
-        };
+        let to_cell_y =
+            |units: f64| -> f32 { ((units - extents.descender) / em).clamp(0.0, 1.0) as f32 };
         let ul_center = raw.underline_top_fu as f64 - raw.underline_thickness_fu as f64 * 0.5;
         let strike_center = match (raw.strikeout_top_fu, raw.strikeout_size_fu) {
             (Some(top), Some(size)) if size > 0 => top as f64 - size as f64 * 0.5,

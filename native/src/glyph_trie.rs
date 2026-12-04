@@ -219,7 +219,10 @@ where
         if !any {
             continue; // nothing resolved — leave it pointing at missing
         }
-        let key = (e.clone(), m.iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
+        let key = (
+            e.clone(),
+            m.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),
+        );
         let slot = match seen.get(&key) {
             Some(&s) => s,
             None => {
@@ -253,7 +256,11 @@ mod tests {
     use super::*;
 
     fn flat(cp: u32) -> Option<GlyphMetrics> {
-        Some(GlyphMetrics { glyph_id: (cp & 0xFF) + 1, advance: 0.5, height: 1.0 })
+        Some(GlyphMetrics {
+            glyph_id: (cp & 0xFF) + 1,
+            advance: 0.5,
+            height: 1.0,
+        })
     }
 
     /// LANDMINE 1, pinned. Storage indices come from `built.len()` in
@@ -286,7 +293,10 @@ mod tests {
         // Same low byte, same flat metrics => byte-identical blocks.
         let t = build_glyph_trie([0x0141, 0x0241], |_| flat(0x41), 0.61, 1.25);
         assert_eq!(t.block_index[0x01], 1);
-        assert_eq!(t.block_index[0x02], 1, "identical content must dedup to one slot");
+        assert_eq!(
+            t.block_index[0x02], 1,
+            "identical content must dedup to one slot"
+        );
         assert_eq!(t.block_count, 2, "missing + one shared block");
         assert_eq!(t.mapped, 2, "both codepoints still counted as mapped");
     }
@@ -295,9 +305,17 @@ mod tests {
     /// shared missing block rather than allocating an all-missing copy.
     #[test]
     fn a_wholly_unresolved_block_allocates_nothing() {
-        let t = build_glyph_trie([0x0041, 0x4E00], |cp| if cp == 0x41 { flat(cp) } else { None }, 0.61, 1.25);
+        let t = build_glyph_trie(
+            [0x0041, 0x4E00],
+            |cp| if cp == 0x41 { flat(cp) } else { None },
+            0.61,
+            1.25,
+        );
         assert_eq!(t.block_count, 2);
-        assert_eq!(t.block_index[0x4E], 0, "unresolved block must point at missing");
+        assert_eq!(
+            t.block_index[0x4E], 0,
+            "unresolved block must point at missing"
+        );
         assert_eq!(t.mapped, 1);
     }
 
@@ -324,12 +342,20 @@ mod tests {
         let t = build_glyph_trie([0x0041, 0x0040], fixture_metrics_stub, 0.61, 1.25);
         assert_eq!(t.lookup(0x41).flags & FLAG_MISSING, 0);
         let at = t.lookup(0x40);
-        assert_eq!(at.flags & FLAG_MISSING, FLAG_MISSING, "'@' is deliberately unmapped");
+        assert_eq!(
+            at.flags & FLAG_MISSING,
+            FLAG_MISSING,
+            "'@' is deliberately unmapped"
+        );
         assert_eq!(at.advance, 0.61);
     }
 
     fn fixture_metrics_stub(cp: u32) -> Option<GlyphMetrics> {
-        if cp == 0x40 { None } else { flat(cp) }
+        if cp == 0x40 {
+            None
+        } else {
+            flat(cp)
+        }
     }
 
     /// The out-of-range contract this tree settled in 0ae7010, which the JS

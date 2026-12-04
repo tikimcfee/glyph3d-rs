@@ -54,7 +54,10 @@ fn a_move_a_name_and_a_hide_undo_and_redo_one_verb_at_a_time() {
     assert_eq!(wall.store().name("t1"), None);
     ok(&mut wall, "wall.undo");
     assert_eq!(at(&wall, "t1"), start);
-    assert!(wall.run("wall.undo").is_err(), "nothing older than the wall as it was");
+    assert!(
+        wall.run("wall.undo").is_err(),
+        "nothing older than the wall as it was"
+    );
 
     ok(&mut wall, "wall.redo");
     assert_eq!(at(&wall, "t1"), (40.0, -10.0));
@@ -77,7 +80,11 @@ fn undoing_a_resize_asks_termd_for_the_old_size_whatever_termd_rounded_to() {
     wall.terminal_resized("t1", 80, 24);
     assert_eq!(size(&wall, "t1"), (80, 24));
     let redo = wall.run("wall.redo");
-    assert!(!redo.is_err(), "settling termd answer leaves redo: {}", redo.text);
+    assert!(
+        !redo.is_err(),
+        "settling termd answer leaves redo: {}",
+        redo.text
+    );
     let again = asked(&mut wall);
     assert_eq!(again.len(), 1);
     assert!(again[0].1 == 99 || again[0].1 == 100, "{again:?}");
@@ -91,7 +98,10 @@ fn a_closed_terminal_is_a_barrier_undo_steps_over() {
     assert!(wall.model().terminal("t1").is_none());
     ok(&mut wall, "wall.undo");
     assert_ne!(at(&wall, "t2"), (70.0, 0.0));
-    assert!(wall.model().terminal("t1").is_none(), "a closed terminal does not come back");
+    assert!(
+        wall.model().terminal("t1").is_none(),
+        "a closed terminal does not come back"
+    );
 }
 
 #[test]
@@ -107,8 +117,18 @@ fn an_agents_burst_undoes_as_one_and_the_history_says_whose_it_was() {
     let log = wall.run("wall.history 10 agent");
     assert!(!log.is_err(), "{}", log.text);
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
-    assert_eq!(whats, ["wall.rename t2 logs", "terminal.move t2 20 0", "terminal.move t1 10 0"]);
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        whats,
+        [
+            "wall.rename t2 logs",
+            "terminal.move t2 20 0",
+            "terminal.move t1 10 0"
+        ]
+    );
 
     ok(&mut wall, "wall.undo");
     assert_eq!(at(&wall, "t1"), (5.0, 0.0));
@@ -164,7 +184,11 @@ fn undo_steps_over_a_move_of_a_terminal_since_closed() {
     ok(&mut wall, "terminal.move t1 90 0");
     wall.terminal_ended("t1");
     let reply = wall.run("wall.undo");
-    assert!(!reply.is_err(), "one undo reaches the t2 move: {}", reply.text);
+    assert!(
+        !reply.is_err(),
+        "one undo reaches the t2 move: {}",
+        reply.text
+    );
     assert_eq!(at(&wall, "t2"), t2_start);
 }
 
@@ -178,7 +202,10 @@ fn a_close_as_a_verb_is_a_barrier_not_the_persons_step() {
     wall.terminal_ended("t1");
     let log = wall.run("wall.history 20 person");
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
     assert!(!whats.contains(&"wall.close t1"), "{whats:?}");
 }
 
@@ -198,7 +225,10 @@ fn a_font_change_is_no_ones_step() {
     }
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
-    assert!(wall.run("wall.undo").is_err(), "the font change is not undoable");
+    assert!(
+        wall.run("wall.undo").is_err(),
+        "the font change is not undoable"
+    );
 }
 
 #[test]
@@ -212,8 +242,18 @@ fn an_undo_mid_burst_leaves_the_agents_group_open() {
     ok(&mut wall, "wall.history.end agent x");
     let log = wall.run("wall.history 10 agent");
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
-    assert_eq!(whats, ["terminal.move t1 30 0", "terminal.move t1 20 0", "terminal.move t1 10 0"]);
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        whats,
+        [
+            "terminal.move t1 30 0",
+            "terminal.move t1 20 0",
+            "terminal.move t1 10 0"
+        ]
+    );
     // What the agent did after the undo is one step.
     let start = at(&wall_with(&["t1"]), "t1");
     ok(&mut wall, "wall.undo");
@@ -254,9 +294,15 @@ fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
     ok(&mut wall, "wall.undo"); // the rename
     assert_eq!(wall.store().name("t1"), None);
     let g = wall.groups().group(&gid).expect("the split is still there");
-    assert!(g.members.contains(&"t1".to_string()) && g.members.contains(&"t2".to_string()), "{g:?}");
+    assert!(
+        g.members.contains(&"t1".to_string()) && g.members.contains(&"t2".to_string()),
+        "{g:?}"
+    );
     assert_eq!(at(&wall, "t2"), t2_at, "the new pane stays where it is");
-    assert!(asked(&mut wall).is_empty(), "nothing in the split is resized back");
+    assert!(
+        asked(&mut wall).is_empty(),
+        "nothing in the split is resized back"
+    );
 }
 
 #[test]
@@ -270,8 +316,18 @@ fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is()
     let t1_now = at(&wall, "t1");
     let reply = wall.run("wall.undo");
     assert!(reply.is_err(), "{}", reply.text);
-    assert!(reply.text.contains("passed over: person: terminal.move t1 40 0"), "{}", reply.text);
-    assert!(reply.text.contains("nothing else to undo"), "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("passed over: person: terminal.move t1 40 0"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply.text.contains("nothing else to undo"),
+        "{}",
+        reply.text
+    );
     assert_eq!(at(&wall, "t1"), t1_now);
     // The next step starts from the wall as it is, not the passed-over state.
     ok(&mut wall, "wall.rename t1 build");
@@ -298,9 +354,21 @@ fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
 
     ok(&mut wall, "wall.undo");
     assert_eq!(wall.store().group_of("t1"), Some(g1.as_str()));
-    assert_eq!(wall.store().group(&g2).unwrap().members, before[&g2].members);
     assert_eq!(
-        wall_core::split::leaves(&wall.store().group(&g2).unwrap().split.as_ref().unwrap().tree),
+        wall.store().group(&g2).unwrap().members,
+        before[&g2].members
+    );
+    assert_eq!(
+        wall_core::split::leaves(
+            &wall
+                .store()
+                .group(&g2)
+                .unwrap()
+                .split
+                .as_ref()
+                .unwrap()
+                .tree
+        ),
         ["t3", "t4"]
     );
     ok(&mut wall, "wall.redo");
@@ -321,10 +389,18 @@ fn nesting_a_group_undoes_and_redoes_whole() {
     ok(&mut wall, &format!("wall.group.nest {g2} {g1}"));
     let nested = wall.store().groups().clone();
     assert_eq!(nested[g2].parent.as_deref(), Some(g1));
-    assert_ne!(wall.terminal("t3").unwrap().position, t3_before, "t3 moved into g1's cell");
+    assert_ne!(
+        wall.terminal("t3").unwrap().position,
+        t3_before,
+        "t3 moved into g1's cell"
+    );
 
     ok(&mut wall, "wall.undo");
-    assert_eq!(wall.store().groups(), &before, "one step takes the nest back whole");
+    assert_eq!(
+        wall.store().groups(),
+        &before,
+        "one step takes the nest back whole"
+    );
     assert_eq!(wall.terminal("t3").unwrap().position, t3_before);
 
     ok(&mut wall, "wall.redo");
@@ -335,7 +411,10 @@ fn nesting_a_group_undoes_and_redoes_whole() {
     assert!(wall.store().group(g1).unwrap().members.is_empty());
     ok(&mut wall, "wall.undo");
     ok(&mut wall, "wall.redo");
-    assert!(wall.store().group(g1).is_some(), "the container is restored");
+    assert!(
+        wall.store().group(g1).is_some(),
+        "the container is restored"
+    );
     assert_eq!(wall.store().group(g2).unwrap().parent.as_deref(), Some(g1));
 }
 
@@ -350,7 +429,10 @@ fn undo_past_a_tile_members_close_keeps_the_tile() {
     let g = wall.store().group(&gid).expect("the tile is still there");
     assert_eq!(g.members, ["t1", "t2"]);
     assert_eq!(g.columns, 2, "the columns change was undone");
-    assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), ["t1", "t2"]);
+    assert_eq!(
+        wall_core::split::leaves(&g.split.as_ref().unwrap().tree),
+        ["t1", "t2"]
+    );
 }
 
 #[test]
@@ -364,7 +446,11 @@ fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
 
     ok(&mut wall, "wall.fullscreen on t1");
     let fs_asks = asked(&mut wall);
-    assert_eq!(fs_asks.len(), 1, "entering fullscreen resizes t1: {fs_asks:?}");
+    assert_eq!(
+        fs_asks.len(),
+        1,
+        "entering fullscreen resizes t1: {fs_asks:?}"
+    );
     let (_, fs_cols, fs_rows) = fs_asks[0];
     assert_ne!((fs_cols, fs_rows), (100, 30));
 
@@ -382,7 +468,10 @@ fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
 
     let log = wall.run("wall.history 20 person");
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
     assert_eq!(
         whats,
         ["wall.rename t1 focus", "terminal.resize t1 100 30"],
@@ -398,7 +487,10 @@ fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
     wall.terminal_resized("t1", 80, 24);
-    assert!(wall.run("wall.undo").is_err(), "no fullscreen step left to undo");
+    assert!(
+        wall.run("wall.undo").is_err(),
+        "no fullscreen step left to undo"
+    );
 
     // Redo asks for 100x30, never the fullscreen size.
     ok(&mut wall, "wall.redo");
@@ -425,10 +517,16 @@ fn leaving_fullscreen_group_with_pending_fullscreen_resize_never_records_fullscr
 
     let log = wall.run("wall.history 20 person");
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
     assert_eq!(
         whats,
-        [format!("wall.ungroup {gid}"), "wall.group t1 t2".to_string()],
+        [
+            format!("wall.ungroup {gid}"),
+            "wall.group t1 t2".to_string()
+        ],
         "entering group fullscreen must not record a step: {whats:?}"
     );
 
@@ -436,13 +534,19 @@ fn leaving_fullscreen_group_with_pending_fullscreen_resize_never_records_fullscr
     ok(&mut wall, "terminal.move t1 15 15");
     asked(&mut wall);
     ok(&mut wall, "wall.undo");
-    assert_eq!(asked(&mut wall), [], "undoing move must not re-ask fullscreen size");
+    assert_eq!(
+        asked(&mut wall),
+        [],
+        "undoing move must not re-ask fullscreen size"
+    );
 
     // Undoing ungroup must not ask termd for the fullscreen size either.
     ok(&mut wall, "wall.undo");
     let undo_asks = asked(&mut wall);
     assert!(
-        undo_asks.iter().all(|(_, c, r)| (*c, *r) != (fs_cols, fs_rows)),
+        undo_asks
+            .iter()
+            .all(|(_, c, r)| (*c, *r) != (fs_cols, fs_rows)),
         "undo asked for fullscreen size: {undo_asks:?}"
     );
 }
@@ -484,7 +588,10 @@ fn a_verb_that_closes_and_moves_undoes_the_move_and_notes_the_unrestored_close()
     let t3_start = at(&wall, "t3");
 
     // 1. Compound verb that closes t1 AND moves t2 in one step.
-    let replies = wall.run_batch("close t1 and move t2", &["wall.close t1", "terminal.move t2 50 0"]);
+    let replies = wall.run_batch(
+        "close t1 and move t2",
+        &["wall.close t1", "terminal.move t2 50 0"],
+    );
     assert!(replies.iter().all(|r| !r.is_err()), "{replies:?}");
     assert!(wall.model().terminal("t1").is_none());
     assert_eq!(at(&wall, "t2"), (50.0, 0.0));
@@ -508,9 +615,14 @@ fn a_verb_that_closes_and_moves_undoes_the_move_and_notes_the_unrestored_close()
     let undo_reply = wall.run("wall.undo");
     assert!(!undo_reply.is_err(), "{}", undo_reply.text);
     assert_eq!(at(&wall, "t2"), t2_start, "survivor t2 must move back");
-    assert!(wall.model().terminal("t1").is_none(), "closed terminal t1 must stay closed");
     assert!(
-        undo_reply.text.contains("closed terminal(s) not restored: t1"),
+        wall.model().terminal("t1").is_none(),
+        "closed terminal t1 must stay closed"
+    );
+    assert!(
+        undo_reply
+            .text
+            .contains("closed terminal(s) not restored: t1"),
         "undo should report that t1 was not restored: {}",
         undo_reply.text
     );
@@ -534,9 +646,14 @@ fn a_verb_that_closes_and_moves_undoes_the_move_and_notes_the_unrestored_close()
     let burst_undo = wall.run("wall.undo");
     assert!(!burst_undo.is_err(), "{}", burst_undo.text);
     assert_eq!(at(&wall, "t3"), t3_start, "survivor t3 must move back");
-    assert!(wall.model().terminal("t2").is_none(), "closed terminal t2 must stay closed");
     assert!(
-        burst_undo.text.contains("closed terminal(s) not restored: t2"),
+        wall.model().terminal("t2").is_none(),
+        "closed terminal t2 must stay closed"
+    );
+    assert!(
+        burst_undo
+            .text
+            .contains("closed terminal(s) not restored: t2"),
         "burst undo should report unrestored t2: {}",
         burst_undo.text
     );
@@ -552,8 +669,14 @@ fn pure_wall_close_in_a_three_member_group_stays_a_barrier() {
 
     let log = wall.run("wall.history 20 person");
     let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
-    let whats: Vec<&str> = entries.iter().map(|e| e["what"].as_str().unwrap()).collect();
-    assert!(!whats.contains(&"wall.close t1"), "pure close must stay a barrier: {whats:?}");
+    let whats: Vec<&str> = entries
+        .iter()
+        .map(|e| e["what"].as_str().unwrap())
+        .collect();
+    assert!(
+        !whats.contains(&"wall.close t1"),
+        "pure close must stay a barrier: {whats:?}"
+    );
 
     // Undo reaches the rename directly instead of a no-op close step.
     ok(&mut wall, "wall.undo");
@@ -621,13 +744,19 @@ fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
             mods,
             time_ms: 0.0,
         };
-        wall.pointer_down(&ev(from, Some(Button::Left), Buttons::LEFT, Mods::default()), &NoScreens);
+        wall.pointer_down(
+            &ev(from, Some(Button::Left), Buttons::LEFT, Mods::default()),
+            &NoScreens,
+        );
         for k in 1..=3 {
             let f = f64::from(k) / 3.0;
             let p = Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f);
             wall.pointer_move(&ev(p, None, Buttons::LEFT, nest_mods), &NoScreens);
         }
-        wall.pointer_up(&ev(to, Some(Button::Left), Buttons::NONE, nest_mods), &NoScreens);
+        wall.pointer_up(
+            &ev(to, Some(Button::Left), Buttons::NONE, nest_mods),
+            &NoScreens,
+        );
     };
 
     let mut wall = wall_with(&["t1", "t2", "t3"]);
@@ -658,12 +787,28 @@ fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
     );
 
     drag_bar(&mut wall, "t3", outside);
-    assert_eq!(wall.groups().group_of("t3"), None, "t3 left its nested group");
+    assert_eq!(
+        wall.groups().group_of("t3"),
+        None,
+        "t3 left its nested group"
+    );
     assert!(wall.groups().group(&g2).is_none(), "nested group g2 pruned");
 
     // One undo puts t3 back inside nested g2 inside g1 at its pre-drag spot.
     ok(&mut wall, "wall.undo");
-    assert_eq!(wall.groups().group_of("t3").as_deref(), Some(g2.as_str()), "t3 restored to g2");
-    assert_eq!(wall.groups().parent_of(&g2), Some(g1.as_str()), "g2 restored inside g1");
-    assert_eq!(at(&wall, "t3"), t3_before, "t3 returned to its pre-drag position");
+    assert_eq!(
+        wall.groups().group_of("t3").as_deref(),
+        Some(g2.as_str()),
+        "t3 restored to g2"
+    );
+    assert_eq!(
+        wall.groups().parent_of(&g2),
+        Some(g1.as_str()),
+        "g2 restored inside g1"
+    );
+    assert_eq!(
+        at(&wall, "t3"),
+        t3_before,
+        "t3 returned to its pre-drag position"
+    );
 }

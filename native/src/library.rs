@@ -68,7 +68,11 @@ pub enum LibraryVerb {
 impl LibraryVerb {
     /// `word` is the verb's first token, `args` the rest.
     pub fn parse(word: &str, args: &[&str]) -> Result<Self, String> {
-        let arg = |i: usize, what: &str| args.get(i).copied().ok_or_else(|| format!("{word}: missing {what}"));
+        let arg = |i: usize, what: &str| {
+            args.get(i)
+                .copied()
+                .ok_or_else(|| format!("{word}: missing {what}"))
+        };
         Ok(match word {
             "page-next" => LibraryVerb::Page(Page::Next),
             "page-prev" => LibraryVerb::Page(Page::Prev),
@@ -119,7 +123,11 @@ impl LibraryVerb {
 /// uniform scale, the directory tint at alpha 1, blend 0 — the columns
 /// `sync_all_to_group_rows` used to write off bevy's GlobalTransform, bit
 /// for bit (`tests::the_tree_resolves_the_rows_bevy_composed`).
-pub fn seated_rows(t: &glyph_scene_graph::NodeTables, nodes: &LibNodes, tints: &[[f32; 3]]) -> Vec<crate::glyph_scene::GroupRow> {
+pub fn seated_rows(
+    t: &glyph_scene_graph::NodeTables,
+    nodes: &LibNodes,
+    tints: &[[f32; 3]],
+) -> Vec<crate::glyph_scene::GroupRow> {
     nodes
         .file
         .iter()

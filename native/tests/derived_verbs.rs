@@ -18,7 +18,14 @@ use std::process::Command;
 
 const REPO: &str = "fixtures/g-pick-repo";
 /// The `a` of `alpha` on `    let alpha = 1;` (row 3 col 8 of alpha.rs).
-const PICK: [&str; 6] = ["--pick-file", "alpha.rs", "--pick-row", "3", "--pick-col", "8"];
+const PICK: [&str; 6] = [
+    "--pick-file",
+    "alpha.rs",
+    "--pick-row",
+    "3",
+    "--pick-col",
+    "8",
+];
 
 fn native_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -42,14 +49,22 @@ fn render(mode: &str, verb: Option<&str>, out: &Path) -> (Vec<u8>, String) {
     if let Some(v) = verb {
         cmd.args(["--verb", v]);
     }
-    let output = cmd.arg("--screenshot").arg(out).output().expect("spawn glyph3d-native");
+    let output = cmd
+        .arg("--screenshot")
+        .arg(out)
+        .output()
+        .expect("spawn glyph3d-native");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
         output.status.success(),
         "glyph3d-native failed ({mode}, {verb:?}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let reply = stdout.lines().find(|l| l.starts_with("verb ")).unwrap_or("").to_string();
+    let reply = stdout
+        .lines()
+        .find(|l| l.starts_with("verb "))
+        .unwrap_or("")
+        .to_string();
     (std::fs::read(out).expect("read the screenshot"), reply)
 }
 
@@ -60,18 +75,48 @@ fn derived_glyph_verbs_reply_not_representable_and_apply_nothing_they_cannot() {
 
     // Derived: a y-only nudge and a scale are refused in the reply and move
     // no pixel; the x component of a nudge still applies.
-    let (y_nudge, reply) = render("derived", Some("nudge-glyph 0 0.5 0"), &dir.join("derived-nudge-y.png"));
+    let (y_nudge, reply) = render(
+        "derived",
+        Some("nudge-glyph 0 0.5 0"),
+        &dir.join("derived-nudge-y.png"),
+    );
     println!("derived nudge y: {reply}");
-    assert!(reply.contains("not representable"), "the Derived reply refuses the y nudge: {reply:?}");
-    assert!(y_nudge == plain_derived, "a y-only nudge applies nothing in Derived");
+    assert!(
+        reply.contains("not representable"),
+        "the Derived reply refuses the y nudge: {reply:?}"
+    );
+    assert!(
+        y_nudge == plain_derived,
+        "a y-only nudge applies nothing in Derived"
+    );
 
-    let (scaled, reply) = render("derived", Some("scale-glyph 2"), &dir.join("derived-scale.png"));
+    let (scaled, reply) = render(
+        "derived",
+        Some("scale-glyph 2"),
+        &dir.join("derived-scale.png"),
+    );
     println!("derived scale: {reply}");
-    assert!(reply.contains("not representable"), "the Derived reply refuses the scale: {reply:?}");
-    assert!(scaled == plain_derived, "scale-glyph applies nothing in Derived");
+    assert!(
+        reply.contains("not representable"),
+        "the Derived reply refuses the scale: {reply:?}"
+    );
+    assert!(
+        scaled == plain_derived,
+        "scale-glyph applies nothing in Derived"
+    );
 
-    let (x_nudge, reply) = render("derived", Some("nudge-glyph 0.5 0.5 0"), &dir.join("derived-nudge-xy.png"));
+    let (x_nudge, reply) = render(
+        "derived",
+        Some("nudge-glyph 0.5 0.5 0"),
+        &dir.join("derived-nudge-xy.png"),
+    );
     println!("derived nudge xy: {reply}");
-    assert!(reply.contains("not representable") && reply.contains("x -> "), "x applies, y is refused: {reply:?}");
-    assert!(x_nudge != plain_derived, "the x component of a nudge still moves the glyph in Derived");
+    assert!(
+        reply.contains("not representable") && reply.contains("x -> "),
+        "x applies, y is refused: {reply:?}"
+    );
+    assert!(
+        x_nudge != plain_derived,
+        "the x component of a nudge still moves the glyph in Derived"
+    );
 }

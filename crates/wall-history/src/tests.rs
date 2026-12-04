@@ -1,15 +1,25 @@
 use super::*;
+use wall_core::config::GroupLayout;
 use wall_core::history::TermLayout;
 use wall_core::store::WallGroup;
-use wall_core::config::GroupLayout;
 
 fn term(x: f64, cols: u32) -> TermLayout {
-    TermLayout { x, y: 0.0, cols, rows: 24, name: None, hidden: false }
+    TermLayout {
+        x,
+        y: 0.0,
+        cols,
+        rows: 24,
+        name: None,
+        hidden: false,
+    }
 }
 
 fn layout(terms: &[(&str, TermLayout)]) -> LayoutProjection {
     LayoutProjection {
-        terminals: terms.iter().map(|(id, t)| (id.to_string(), t.clone())).collect(),
+        terminals: terms
+            .iter()
+            .map(|(id, t)| (id.to_string(), t.clone()))
+            .collect(),
         groups: Default::default(),
     }
 }
@@ -49,12 +59,28 @@ fn a_move_undoes_and_redoes_and_an_unchanged_layout_makes_no_step() {
 #[test]
 fn termds_rounded_answer_is_part_of_the_next_steps_before_and_undo_returns_to_the_ask_before() {
     let mut h = LinearHistory::new();
-    h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
-    h.record(&layout(&[("t1", term(0.0, 100))]), "wall.resize t1 100 24", &ivan());
-    assert!(!h.record(&layout(&[("t1", term(0.0, 99))]), "termd answered", &Actor::System("termd".into())));
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    h.record(
+        &layout(&[("t1", term(0.0, 100))]),
+        "wall.resize t1 100 24",
+        &ivan(),
+    );
+    assert!(!h.record(
+        &layout(&[("t1", term(0.0, 99))]),
+        "termd answered",
+        &Actor::System("termd".into())
+    ));
     assert_eq!(h.depth(), (1, 0));
     assert_eq!(undo(&mut h).unwrap().terminals["t1"].cols, 80);
-    assert!(!h.record(&layout(&[("t1", term(0.0, 80))]), "undo applied", &Actor::System("apply".into())));
+    assert!(!h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "undo applied",
+        &Actor::System("apply".into())
+    ));
     assert_eq!(h.depth(), (0, 1), "settling an undo leaves redo alone");
     assert_eq!(redo(&mut h).unwrap().terminals["t1"].cols, 100);
 }
@@ -62,11 +88,23 @@ fn termds_rounded_answer_is_part_of_the_next_steps_before_and_undo_returns_to_th
 #[test]
 fn an_agents_burst_is_one_step_and_the_log_says_who_did_what() {
     let mut h = LinearHistory::new();
-    h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
-    h.record(&layout(&[("t1", term(5.0, 80))]), "wall.move t1 5 0", &ivan());
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    h.record(
+        &layout(&[("t1", term(5.0, 80))]),
+        "wall.move t1 5 0",
+        &ivan(),
+    );
     h.begin(&bot()).unwrap();
     for x in [10.0, 20.0, 30.0] {
-        h.record(&layout(&[("t1", term(x, 80))]), &format!("wall.move t1 {x} 0"), &bot());
+        h.record(
+            &layout(&[("t1", term(x, 80))]),
+            &format!("wall.move t1 {x} 0"),
+            &bot(),
+        );
     }
     h.end();
     assert_eq!(h.depth(), (2, 0));
@@ -76,7 +114,14 @@ fn an_agents_burst_is_one_step_and_the_log_says_who_did_what() {
 
     let mine = h.log(10, Some("agent"));
     let whats: Vec<&str> = mine.iter().map(|e| e.what.as_str()).collect();
-    assert_eq!(whats, ["wall.move t1 30 0", "wall.move t1 20 0", "wall.move t1 10 0"]);
+    assert_eq!(
+        whats,
+        [
+            "wall.move t1 30 0",
+            "wall.move t1 20 0",
+            "wall.move t1 10 0"
+        ]
+    );
     assert!(h.log(100, None).iter().any(|e| e.by == "undo"));
 }
 
@@ -93,7 +138,10 @@ fn undoing_a_burst_takes_back_the_persons_steps_made_during_it_and_says_so() {
     assert_eq!(h.depth(), (1, 0));
     let undone = h.undo().unwrap().unwrap();
     assert_eq!(undone.layout, two(0.0, 0.0));
-    assert_eq!(undone.said, "agent:wall-agent's burst (2 change(s)), and 1 change(s) by person made during it");
+    assert_eq!(
+        undone.said,
+        "agent:wall-agent's burst (2 change(s)), and 1 change(s) by person made during it"
+    );
     assert_eq!(redo(&mut h), Some(two(20.0, 5.0)));
 }
 
@@ -124,10 +172,18 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
         l
     };
     let mut h = LinearHistory::new();
-    h.record(&with(&["a", "b"], &["c"], 0.0), "start", &Actor::System("start".into()));
+    h.record(
+        &with(&["a", "b"], &["c"], 0.0),
+        "start",
+        &Actor::System("start".into()),
+    );
     h.begin(&bot()).unwrap();
     h.record(&with(&["a"], &["c", "b"], 0.0), "move b to g2", &bot());
-    h.record(&with(&["a"], &["c", "b", "f"], 0.0), "drag f into g2", &ivan());
+    h.record(
+        &with(&["a"], &["c", "b", "f"], 0.0),
+        "drag f into g2",
+        &ivan(),
+    );
     h.record(&with(&["a"], &["c", "b", "f"], 9.0), "move b", &bot());
     for _ in 0..3 {
         let Some(l) = undo(&mut h) else { break };
@@ -163,11 +219,19 @@ fn every_undo_reverts_exactly_the_newest_step_and_redo_keeps_them_all() {
 #[test]
 fn undo_inside_an_open_burst_is_a_plain_undo_and_the_burst_folds_what_remains() {
     let mut h = LinearHistory::new();
-    h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
     h.begin(&bot()).unwrap();
     h.record(&layout(&[("t1", term(10.0, 80))]), "m1", &bot());
     assert_eq!(undo(&mut h).unwrap().terminals["t1"].x, 0.0);
-    h.record(&layout(&[("t1", term(0.0, 80))]), "undo applied", &Actor::System("apply".into()));
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "undo applied",
+        &Actor::System("apply".into()),
+    );
     h.record(&layout(&[("t1", term(20.0, 80))]), "m2", &bot());
     h.record(&layout(&[("t1", term(30.0, 80))]), "m3", &bot());
     h.end();
@@ -178,11 +242,23 @@ fn undo_inside_an_open_burst_is_a_plain_undo_and_the_burst_folds_what_remains() 
 #[test]
 fn another_begin_ends_an_open_burst_and_the_log_says_whose() {
     let mut h = LinearHistory::new();
-    h.record(&layout(&[("t1", term(0.0, 80))]), "start", &Actor::System("start".into()));
+    h.record(
+        &layout(&[("t1", term(0.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
     h.begin(&Actor::Agent("x".into())).unwrap();
-    h.record(&layout(&[("t1", term(10.0, 80))]), "m1", &Actor::Agent("x".into()));
+    h.record(
+        &layout(&[("t1", term(10.0, 80))]),
+        "m1",
+        &Actor::Agent("x".into()),
+    );
     h.begin(&Actor::Agent("y".into())).unwrap();
-    h.record(&layout(&[("t1", term(20.0, 80))]), "m2", &Actor::Agent("y".into()));
+    h.record(
+        &layout(&[("t1", term(20.0, 80))]),
+        "m2",
+        &Actor::Agent("y".into()),
+    );
     h.end();
     assert_eq!(h.depth(), (2, 0));
     assert!(h
@@ -194,9 +270,21 @@ fn another_begin_ends_an_open_burst_and_the_log_says_whose() {
 #[test]
 fn a_closed_terminal_is_a_barrier_and_undo_steps_over_it() {
     let mut h = LinearHistory::new();
-    h.record(&layout(&[("t1", term(0.0, 80)), ("t2", term(50.0, 80))]), "start", &Actor::System("start".into()));
-    h.record(&layout(&[("t1", term(0.0, 80)), ("t2", term(70.0, 80))]), "move t2", &ivan());
-    assert!(!h.record(&layout(&[("t2", term(70.0, 80))]), "t1 ended", &Actor::System("terminals".into())));
+    h.record(
+        &layout(&[("t1", term(0.0, 80)), ("t2", term(50.0, 80))]),
+        "start",
+        &Actor::System("start".into()),
+    );
+    h.record(
+        &layout(&[("t1", term(0.0, 80)), ("t2", term(70.0, 80))]),
+        "move t2",
+        &ivan(),
+    );
+    assert!(!h.record(
+        &layout(&[("t2", term(70.0, 80))]),
+        "t1 ended",
+        &Actor::System("terminals".into())
+    ));
     let back = undo(&mut h).unwrap();
     assert_eq!(back.terminals["t2"].x, 50.0);
 }
@@ -262,8 +350,12 @@ fn terminals_coming_and_going_are_logged_apart_from_the_change_they_came_with() 
 fn the_steps_kept_are_capped_by_their_snapshots_memory() {
     let mut h = LinearHistory::new();
     let big = |x: f64| {
-        let terms: Vec<(String, TermLayout)> = (0..400).map(|i| (format!("t{i}"), term(x, 80))).collect();
-        LayoutProjection { terminals: terms.into_iter().collect(), groups: Default::default() }
+        let terms: Vec<(String, TermLayout)> =
+            (0..400).map(|i| (format!("t{i}"), term(x, 80))).collect();
+        LayoutProjection {
+            terminals: terms.into_iter().collect(),
+            groups: Default::default(),
+        }
     };
     h.record(&big(0.0), "start", &Actor::System("start".into()));
     for i in 1..=500 {
@@ -271,7 +363,11 @@ fn the_steps_kept_are_capped_by_their_snapshots_memory() {
     }
     let (kept, _) = h.depth();
     assert!(kept < 500 && kept > 50, "kept {kept}");
-    assert_eq!(undo(&mut h).unwrap().terminals["t0"].x, 499.0, "the newest steps are the ones kept");
+    assert_eq!(
+        undo(&mut h).unwrap().terminals["t0"].x,
+        499.0,
+        "the newest steps are the ones kept"
+    );
 }
 
 #[test]
@@ -356,7 +452,10 @@ fn a_step_that_both_closes_and_moves_restores_survivors_and_notes_the_close() {
         log_after_record,
         [
             ("person".to_string(), "close t1 and move t2".to_string()),
-            ("sys:terminals".to_string(), "close t1 and move t2".to_string()),
+            (
+                "sys:terminals".to_string(),
+                "close t1 and move t2".to_string()
+            ),
             ("sys:terminals".to_string(), "start".to_string()),
         ]
     );

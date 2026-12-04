@@ -10,9 +10,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::cell::Cell;
 
-use super::GroupRow;
 #[cfg(feature = "wgpu")]
 use super::target::SCENE_SAMPLE_COUNT;
+use super::GroupRow;
 
 // The LOD threshold and backdrop gain are settings: `[lod] min_px` and
 // `[lod] backdrop_gain` in config/defaults.toml, which carries their
@@ -171,7 +171,16 @@ pub(super) fn cull_segments(
             continue;
         }
         let em = em_scale.get(si).copied().unwrap_or(1.0);
-        acc.segment(view, seg.min, seg.max, seg.tint, seg.slot_base, seg.slot_count, Blocks::World(&seg.blocks), em);
+        acc.segment(
+            view,
+            seg.min,
+            seg.max,
+            seg.tint,
+            seg.slot_base,
+            seg.slot_count,
+            Blocks::World(&seg.blocks),
+            em,
+        );
     }
     acc.finish()
 }
@@ -184,7 +193,11 @@ pub(super) fn cull_segments(
 /// frustum, instead of re-syncing every block of every moved file).
 pub(super) enum Blocks<'a> {
     World(&'a [BlockCull]),
-    Local { blocks: &'a [BlockCull], offset: [f32; 3], scale: [f32; 3] },
+    Local {
+        blocks: &'a [BlockCull],
+        offset: [f32; 3],
+        scale: [f32; 3],
+    },
 }
 
 impl Blocks<'_> {
@@ -198,11 +211,23 @@ impl Blocks<'_> {
     fn for_each(&self, mut f: impl FnMut(&BlockCull)) {
         match self {
             Blocks::World(bs) => bs.iter().for_each(f),
-            Blocks::Local { blocks, offset: o, scale: s } => {
+            Blocks::Local {
+                blocks,
+                offset: o,
+                scale: s,
+            } => {
                 for lb in *blocks {
                     f(&BlockCull {
-                        min: [lb.min[0] * s[0] + o[0], lb.min[1] * s[1] + o[1], lb.min[2] * s[2] + o[2]],
-                        max: [lb.max[0] * s[0] + o[0], lb.max[1] * s[1] + o[1], lb.max[2] * s[2] + o[2]],
+                        min: [
+                            lb.min[0] * s[0] + o[0],
+                            lb.min[1] * s[1] + o[1],
+                            lb.min[2] * s[2] + o[2],
+                        ],
+                        max: [
+                            lb.max[0] * s[0] + o[0],
+                            lb.max[1] * s[1] + o[1],
+                            lb.max[2] * s[2] + o[2],
+                        ],
                         slot_base: lb.slot_base,
                         slot_count: lb.slot_count,
                     })
@@ -224,12 +249,20 @@ pub(super) struct CullAcc {
 
 impl CullAcc {
     pub(super) fn new(chunk_cap: u32, chunk_count: u32) -> Self {
-        Self { draws: (0..chunk_count).map(|_| Vec::new()).collect(), backdrops: Vec::new(), chunk_cap, chunk_count }
+        Self {
+            draws: (0..chunk_count).map(|_| Vec::new()).collect(),
+            backdrops: Vec::new(),
+            chunk_cap,
+            chunk_count,
+        }
     }
 
     /// Frustum + LOD for one (non-hidden) segment: its world box, backdrop
     /// tint, slot range, blocks and em scale (`CullState::em_scale`).
-    #[expect(clippy::too_many_arguments, reason = "the segment's fields, unbundled so a computed box needs no SegCull")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the segment's fields, unbundled so a computed box needs no SegCull"
+    )]
     pub(super) fn segment(
         &mut self,
         view: &CullView,
@@ -300,7 +333,11 @@ impl CullAcc {
                 // wrap staircase sat behind its own face, and the page read
                 // BLANK until a pick drew its glyphs into the selection mask
                 // (2026-10-10, Ivan on the kernel tree).
-                let z = if backdrop_at_front { seg_max[2] } else { seg_min[2] };
+                let z = if backdrop_at_front {
+                    seg_max[2]
+                } else {
+                    seg_min[2]
+                };
                 self.backdrops.push(BackdropInst {
                     min: [seg_min[0], seg_min[1]],
                     max: [seg_max[0], seg_max[1]],
@@ -327,20 +364,44 @@ impl CullAcc {
             blocks.for_each(|block| {
                 let mut block_visible = true;
                 for pl in planes {
-                    let px = if pl[0] >= 0.0 { block.max[0] } else { block.min[0] };
-                    let py = if pl[1] >= 0.0 { block.max[1] } else { block.min[1] };
-                    let pz = if pl[2] >= 0.0 { block.max[2] } else { block.min[2] };
+                    let px = if pl[0] >= 0.0 {
+                        block.max[0]
+                    } else {
+                        block.min[0]
+                    };
+                    let py = if pl[1] >= 0.0 {
+                        block.max[1]
+                    } else {
+                        block.min[1]
+                    };
+                    let pz = if pl[2] >= 0.0 {
+                        block.max[2]
+                    } else {
+                        block.min[2]
+                    };
                     if pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0 {
                         block_visible = false;
                         break;
                     }
                 }
                 if block_visible && block.slot_count > 0 {
-                    add_slot_range(draws, block.slot_base, block.slot_base + block.slot_count, chunk_cap, chunk_count);
+                    add_slot_range(
+                        draws,
+                        block.slot_base,
+                        block.slot_base + block.slot_count,
+                        chunk_cap,
+                        chunk_count,
+                    );
                 }
             });
         } else if slot_count > 0 {
-            add_slot_range(&mut self.draws, slot_base, slot_base + slot_count, chunk_cap, chunk_count);
+            add_slot_range(
+                &mut self.draws,
+                slot_base,
+                slot_base + slot_count,
+                chunk_cap,
+                chunk_count,
+            );
         }
     }
 
@@ -354,7 +415,10 @@ impl CullAcc {
             .enumerate()
             .flat_map(|(c, rs)| rs.into_iter().map(move |r| (c as u32, r)))
             .collect();
-        PhaseDraws { backdrops: self.backdrops, glyph_ranges }
+        PhaseDraws {
+            backdrops: self.backdrops,
+            glyph_ranges,
+        }
     }
 }
 
@@ -469,8 +533,11 @@ pub(super) struct BackdropGpu {
 }
 
 impl CullState {
-    pub(super) fn new(segments: &[SegCull], groups: &[GroupRow], segment_group_rows: &[Option<u32>]) -> Self {
-
+    pub(super) fn new(
+        segments: &[SegCull],
+        groups: &[GroupRow],
+        segment_group_rows: &[Option<u32>],
+    ) -> Self {
         // Stage G: derive the local (pre-TRS) segment AABBs: local = (world −
         // group offset) / group scale. Every group but a library file's is
         // at scale 1 at staging, where this is the old `world − offset` bit
@@ -486,7 +553,11 @@ impl CullState {
         let mut orig_group_rgb = Vec::with_capacity(segments.len());
         let mut em_scale = Vec::with_capacity(segments.len());
         for (i, seg) in segments.iter().enumerate() {
-            let group = segment_group_rows.get(i).copied().flatten().and_then(|g| groups.get(g as usize));
+            let group = segment_group_rows
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|g| groups.get(g as usize));
             let off = group
                 .map(|g| [g.cols[0][0], g.cols[0][1], g.cols[0][2]])
                 .unwrap_or([0.0, 0.0, 0.0]);
@@ -495,13 +566,29 @@ impl CullState {
                 .filter(|s| s.iter().all(|&c| c > 0.0))
                 .unwrap_or([1.0, 1.0, 1.0]);
             em_scale.push(sc[1]);
-            local_min.push([(seg.min[0] - off[0]) / sc[0], (seg.min[1] - off[1]) / sc[1], (seg.min[2] - off[2]) / sc[2]]);
-            local_max.push([(seg.max[0] - off[0]) / sc[0], (seg.max[1] - off[1]) / sc[1], (seg.max[2] - off[2]) / sc[2]]);
+            local_min.push([
+                (seg.min[0] - off[0]) / sc[0],
+                (seg.min[1] - off[1]) / sc[1],
+                (seg.min[2] - off[2]) / sc[2],
+            ]);
+            local_max.push([
+                (seg.max[0] - off[0]) / sc[0],
+                (seg.max[1] - off[1]) / sc[1],
+                (seg.max[2] - off[2]) / sc[2],
+            ]);
             let mut lblks = Vec::with_capacity(seg.blocks.len());
             for b in &seg.blocks {
                 lblks.push(BlockCull {
-                    min: [(b.min[0] - off[0]) / sc[0], (b.min[1] - off[1]) / sc[1], (b.min[2] - off[2]) / sc[2]],
-                    max: [(b.max[0] - off[0]) / sc[0], (b.max[1] - off[1]) / sc[1], (b.max[2] - off[2]) / sc[2]],
+                    min: [
+                        (b.min[0] - off[0]) / sc[0],
+                        (b.min[1] - off[1]) / sc[1],
+                        (b.min[2] - off[2]) / sc[2],
+                    ],
+                    max: [
+                        (b.max[0] - off[0]) / sc[0],
+                        (b.max[1] - off[1]) / sc[1],
+                        (b.max[2] - off[2]) / sc[2],
+                    ],
                     slot_base: b.slot_base,
                     slot_count: b.slot_count,
                 });
@@ -575,16 +662,17 @@ impl BackdropGpu {
         // front-on camera pitched down. LessEqual rather than Less keeps
         // every coplanar fragment passing, so within a z=0 page the blend
         // order is exactly what it was.
-        let ro_storage = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let ro_storage =
+            |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
         let backdrop_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop bgl"),
             entries: &[
@@ -674,7 +762,11 @@ impl BackdropGpu {
             cache: None,
         });
 
-        Self { insts_buf: backdrop_insts_buf, pipeline: backdrop_pipeline, bind_group: backdrop_bind_group }
+        Self {
+            insts_buf: backdrop_insts_buf,
+            pipeline: backdrop_pipeline,
+            bind_group: backdrop_bind_group,
+        }
     }
 }
 
@@ -692,15 +784,28 @@ mod cull_depth_tests {
         let p_rev = glam::camera::rh::proj::directx::perspective(fov, aspect, far, near);
         let v_near = p_rev.project_point3(Vec3::new(0.0, 0.0, -near));
         let v_far = p_rev.project_point3(Vec3::new(0.0, 0.0, -far));
-        assert!((v_near.z - 1.0).abs() < 1e-4, "near z must be 1.0, got {}", v_near.z);
-        assert!((v_far.z - 0.0).abs() < 1e-4, "far z must be 0.0, got {}", v_far.z);
+        assert!(
+            (v_near.z - 1.0).abs() < 1e-4,
+            "near z must be 1.0, got {}",
+            v_near.z
+        );
+        assert!(
+            (v_far.z - 0.0).abs() < 1e-4,
+            "far z must be 0.0, got {}",
+            v_far.z
+        );
 
         // Frustum planes check: a point at z = -500 (inside frustum)
         let planes = frustum_planes(&p_rev);
         let pt_inside = Vec3::new(0.0, 0.0, -500.0);
         for (i, pl) in planes.iter().enumerate() {
             let dist = pl[0] * pt_inside.x + pl[1] * pt_inside.y + pl[2] * pt_inside.z + pl[3];
-            assert!(dist >= 0.0, "plane {} should contain pt_inside, dist = {}", i, dist);
+            assert!(
+                dist >= 0.0,
+                "plane {} should contain pt_inside, dist = {}",
+                i,
+                dist
+            );
         }
 
         // A point behind the camera (z = +10) must be culled
@@ -713,14 +818,22 @@ mod cull_depth_tests {
         // A point beyond far plane (z = -2000) must be culled
         let pt_beyond_far = Vec3::new(0.0, 0.0, -2000.0);
         let culled_far = planes.iter().any(|pl| {
-            pl[0] * pt_beyond_far.x + pl[1] * pt_beyond_far.y + pl[2] * pt_beyond_far.z + pl[3] < 0.0
+            pl[0] * pt_beyond_far.x + pl[1] * pt_beyond_far.y + pl[2] * pt_beyond_far.z + pl[3]
+                < 0.0
         });
         assert!(culled_far, "point beyond far plane must be culled");
     }
 
     /// A segment somewhere in space, with the tint the cull path never reads.
     fn seg(min: [f32; 3], max: [f32; 3]) -> SegCull {
-        SegCull { min, max, slot_base: 0, slot_count: 16, tint: [0.0; 4], blocks: Vec::new() }
+        SegCull {
+            min,
+            max,
+            slot_base: 0,
+            slot_count: 16,
+            tint: [0.0; 4],
+            blocks: Vec::new(),
+        }
     }
 
     /// A frustum that keeps everything except what is behind the near plane,
@@ -815,7 +928,10 @@ mod cull_depth_tests {
         let unscaled = cull_segments(std::slice::from_ref(&s), &[false], &[1.0], &v, 1024, 1);
         assert!(!drew_glyphs(&unscaled) && !unscaled.backdrops.is_empty());
         let scaled = cull_segments(std::slice::from_ref(&s), &[false], &[4.0], &v, 1024, 1);
-        assert!(drew_glyphs(&scaled), "an em 4x larger on screen was judged at 1x: the LOD ignores the group scale");
+        assert!(
+            drew_glyphs(&scaled),
+            "an em 4x larger on screen was judged at 1x: the LOD ignores the group scale"
+        );
         // Absent (an empty slice, every caller before the library) is 1.
         let absent = cull_segments(&[s], &[false], &[], &v, 1024, 1);
         assert_eq!(drew_glyphs(&absent), drew_glyphs(&unscaled));
@@ -846,7 +962,10 @@ mod cull_depth_tests {
         v.backdrop_at_front = true;
         let d = cull_segments(&[s], &[false], &[], &v, 1024, 1);
         assert_eq!(d.backdrops.len(), 1);
-        assert_eq!(d.backdrops[0].depth[0], -40.0, "a library backdrop must sit on the segment's front (seg.max[2])");
+        assert_eq!(
+            d.backdrops[0].depth[0], -40.0,
+            "a library backdrop must sit on the segment's front (seg.max[2])"
+        );
     }
 
     #[test]
@@ -858,7 +977,11 @@ mod cull_depth_tests {
 
         let d = cull_segments(std::slice::from_ref(&s), &[false], &[], &v, 1024, 1);
         assert!(drew_glyphs(&d), "glyphs must be drawn in near mode");
-        assert_eq!(d.backdrops.len(), 1, "background quad must be emitted behind glyphs");
+        assert_eq!(
+            d.backdrops.len(),
+            1,
+            "background quad must be emitted behind glyphs"
+        );
         assert_eq!(d.backdrops[0].rgba, [0.2, 0.3, 0.4, 0.5]);
         assert_eq!(d.backdrops[0].depth[0], -5.0 - 0.02);
 
@@ -889,7 +1012,11 @@ mod cull_depth_tests {
         s3.slot_base = 300;
         s3.slot_count = 50;
         let d2 = cull_segments(&[s1, s3], &[false, false], &[], &v, 1024, 1);
-        assert_eq!(d2.glyph_ranges.len(), 2, "gapped segments must remain separate");
+        assert_eq!(
+            d2.glyph_ranges.len(),
+            2,
+            "gapped segments must remain separate"
+        );
         assert_eq!(d2.glyph_ranges[0], (0, 0..100));
         assert_eq!(d2.glyph_ranges[1], (0, 300..350));
     }
@@ -1011,4 +1138,3 @@ mod cull_depth_tests {
         assert!(!drew_glyphs(&d));
     }
 }
-

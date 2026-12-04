@@ -614,7 +614,11 @@ impl WallStore {
 
         let attached: BTreeMap<String, String> = field("attached")
             .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
-            .map(|m| m.into_iter().filter(|(_, target)| !target.is_empty()).collect())
+            .map(|m| {
+                m.into_iter()
+                    .filter(|(_, target)| !target.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
 
         let hidden: BTreeSet<String> = field("hidden")
@@ -771,7 +775,10 @@ impl WallStore {
 
     /// Custom name given to terminal `id`, if any.
     pub fn name(&self, id: &str) -> Option<&str> {
-        self.names.get(id).map(String::as_str).filter(|s| !s.is_empty())
+        self.names
+            .get(id)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     /// Set custom `name` for terminal `id` (whitespace-only or empty clears it).
@@ -818,7 +825,8 @@ impl WallStore {
         let before = self.teamed.len();
         let mut changed = false;
         if let Some(leads) = keep_leads {
-            self.teamed.retain(|id| id.strip_prefix("team:").is_none_or(|l| leads.contains(l)));
+            self.teamed
+                .retain(|id| id.strip_prefix("team:").is_none_or(|l| leads.contains(l)));
             changed = self.teamed.len() != before;
         }
         for id in ids {
@@ -938,8 +946,7 @@ impl WallStore {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let live_set: BTreeSet<String> =
-            live.into_iter().map(|s| s.as_ref().to_string()).collect();
+        let live_set: BTreeSet<String> = live.into_iter().map(|s| s.as_ref().to_string()).collect();
         let mut known: BTreeSet<String> = BTreeSet::new();
         known.extend(self.positions.keys().cloned());
         known.extend(self.names.keys().cloned());
@@ -947,7 +954,12 @@ impl WallStore {
         known.extend(self.hidden.iter().cloned());
         known.extend(self.fullscreen_text.keys().cloned());
         known.extend(self.agent_views.keys().cloned());
-        known.extend(self.teamed.iter().filter(|id| !id.starts_with("team:")).cloned());
+        known.extend(
+            self.teamed
+                .iter()
+                .filter(|id| !id.starts_with("team:"))
+                .cloned(),
+        );
         if let Some(ref fs) = self.fullscreen {
             if let Some(ref id) = fs.id {
                 if !id.is_empty() {
@@ -1588,7 +1600,10 @@ mod tests {
 
         // A store written before the sidebar had a mode lists by group, and
         // a mode it does not know is ignored, not a reason to drop the rest.
-        let path = back.path().expect("a disk-backed store has a path").to_owned();
+        let path = back
+            .path()
+            .expect("a disk-backed store has a path")
+            .to_owned();
         let mut root: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["sidebar"]["mode"], "host");
@@ -1723,7 +1738,9 @@ mod tests {
         s.mark_teamed::<&str>(&[], Some(&leads));
         assert!(!s.teamed("team:gone@host-a"), "a lead not kept is dropped");
         let mut reloaded = WallStore::open(&dir.0, "rs-wall");
-        assert!(reloaded.teamed("t1") && reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a"));
+        assert!(
+            reloaded.teamed("t1") && reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a")
+        );
         reloaded.prune(["t2"]);
         assert!(!reloaded.teamed("t1"), "an ended terminal is forgotten");
         assert!(reloaded.teamed("t2") && reloaded.teamed("team:ui@host-a"));
@@ -1737,8 +1754,12 @@ mod tests {
         let tree = SplitNode::Branch {
             dir: SplitDir::Row,
             ratio: 0.5,
-            a: Box::new(SplitNode::Leaf { id: "t1".to_string() }),
-            b: Box::new(SplitNode::Leaf { id: "t2".to_string() }),
+            a: Box::new(SplitNode::Leaf {
+                id: "t1".to_string(),
+            }),
+            b: Box::new(SplitNode::Leaf {
+                id: "t2".to_string(),
+            }),
         };
         s.set_group(
             "g-1",
@@ -1774,11 +1795,21 @@ mod tests {
         let mut saved = BTreeMap::new();
         saved.insert(
             "t1".to_string(),
-            SavedCanvasPane { cols: 80, rows: 24, x: 0.0, y: 0.0 },
+            SavedCanvasPane {
+                cols: 80,
+                rows: 24,
+                x: 0.0,
+                y: 0.0,
+            },
         );
         saved.insert(
             "t2".to_string(),
-            SavedCanvasPane { cols: 80, rows: 24, x: 50.0, y: 0.0 },
+            SavedCanvasPane {
+                cols: 80,
+                rows: 24,
+                x: 50.0,
+                y: 0.0,
+            },
         );
         s.set_fullscreen(Some(FullscreenState {
             mode: Some(FullscreenMode::Group),
@@ -1788,7 +1819,11 @@ mod tests {
             solo_override: None,
             canvas: None,
             saved: Some(saved),
-            camera: CameraPose { x: 0.0, y: 0.0, zoom: 4.0 },
+            camera: CameraPose {
+                x: 0.0,
+                y: 0.0,
+                zoom: 4.0,
+            },
             line_px: 16.0,
             entry_line_px: 14.0,
             zoom_scale: Some(1.0),
@@ -1835,7 +1870,9 @@ mod tests {
         assert_eq!(reloaded.prune(["t1"]), vec!["t2"]);
         assert_eq!(
             reloaded.group("g-1").unwrap().split.as_ref().unwrap().tree,
-            SplitNode::Leaf { id: "t1".to_string() }
+            SplitNode::Leaf {
+                id: "t1".to_string()
+            }
         );
         assert!(!reloaded
             .fullscreen()
@@ -1907,7 +1944,10 @@ mod tests {
         // On disk: only what was set, under each panel's own key.
         let text = fs::read_to_string(back.path().unwrap()).unwrap();
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(doc["sidebar"]["size"], serde_json::json!({ "dockWidth": 320.0 }));
+        assert_eq!(
+            doc["sidebar"]["size"],
+            serde_json::json!({ "dockWidth": 320.0 })
+        );
         assert_eq!(
             doc["settings"]["size"],
             serde_json::json!({ "floatWidth": 760.0, "floatHeight": 540.0 })
@@ -1927,12 +1967,20 @@ mod tests {
         assert!(hand.sidebar().open);
         assert_eq!(
             hand.sidebar().size,
-            PanelSize { dock_width: None, float_width: Some(400.0), float_height: None }
+            PanelSize {
+                dock_width: None,
+                float_width: Some(400.0),
+                float_height: None
+            }
         );
         assert_eq!(hand.settings_panel().size, PanelSize::default());
         assert_eq!(
             hand.palette_size(),
-            PanelSize { dock_width: None, float_width: None, float_height: Some(300.0) }
+            PanelSize {
+                dock_width: None,
+                float_width: None,
+                float_height: Some(300.0)
+            }
         );
 
         // A store written before sizes existed reads as the defaults.

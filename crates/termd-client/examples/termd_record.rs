@@ -220,7 +220,9 @@ impl ScratchDaemonGuard {
             request_timeout: Duration::from_secs(3),
             reconnect_window: Duration::from_millis(100),
         };
-        if let Ok(cleaner) = Termd::connect_with(&self.target(), "termd-record-stop", opts, Box::new(|| {})) {
+        if let Ok(cleaner) =
+            Termd::connect_with(&self.target(), "termd-record-stop", opts, Box::new(|| {}))
+        {
             let _ = cleaner.stop();
         }
         let sock = self.dir.join(format!("termd-{}.sock", self.ns));
@@ -300,7 +302,9 @@ fn run(args: Args) -> Result<(), String> {
         });
 
     let mut env_base = BTreeMap::new();
-    for key in ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE"] {
+    for key in [
+        "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE",
+    ] {
         if let Ok(val) = std::env::var(key) {
             env_base.insert(key.to_owned(), val);
         }

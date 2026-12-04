@@ -5,16 +5,16 @@
 //! - Right: [`Workdesk`] of [`FileRevisionStack`]s cascading along -Z.
 //! - Bidirectional linkage: selecting a turn focuses its touched file revisions.
 
-use bevy_ecs::prelude::*;
-use bevy_transform::prelude::*;
-use glam::Vec3;
-use crate::agent_transcript::AgentSession;
-use crate::revision::RevisionEngine;
 use super::{
     deck::{Deck, DeckMode},
     workdesk::{FileRevisionStack, Workdesk},
     ChildOf, SpatialScene,
 };
+use crate::agent_transcript::AgentSession;
+use crate::revision::RevisionEngine;
+use bevy_ecs::prelude::*;
+use bevy_transform::prelude::*;
+use glam::Vec3;
 
 use serde::{Deserialize, Serialize};
 
@@ -499,7 +499,10 @@ impl SpatialScene {
         let target_beat = target_beat.min(total_items - 1);
 
         if old_slot_to_beat.contains(&target_beat) {
-            let slot = old_slot_to_beat.iter().position(|&b| b == target_beat).unwrap();
+            let slot = old_slot_to_beat
+                .iter()
+                .position(|&b| b == target_beat)
+                .unwrap();
             if let Some(mut deck) = self.world.get_mut::<Deck>(deck_e) {
                 deck.set_active_page(slot, old_slot_to_beat.len());
             }
@@ -521,7 +524,10 @@ impl SpatialScene {
             new_slot_to_beat.push(chrono_idx);
         }
 
-        let slot = new_slot_to_beat.iter().position(|&b| b == target_beat).unwrap_or(0);
+        let slot = new_slot_to_beat
+            .iter()
+            .position(|&b| b == target_beat)
+            .unwrap_or(0);
         if let Some(mut deck) = self.world.get_mut::<Deck>(deck_e) {
             deck.set_active_page(slot, new_slot_to_beat.len());
         }
@@ -543,7 +549,8 @@ impl SpatialScene {
         session: &AgentSession,
         revision_engine: &RevisionEngine,
     ) {
-        let workdesk_e = if let Some(mut carrel) = self.world.get_mut::<AgentCarrel>(carrel_entity) {
+        let workdesk_e = if let Some(mut carrel) = self.world.get_mut::<AgentCarrel>(carrel_entity)
+        {
             carrel.active_beat = beat_index;
             carrel.workdesk_entity
         } else {
@@ -565,8 +572,13 @@ impl SpatialScene {
             if let Some(target_file) = event.file_path() {
                 if let Some(&stack_e) = desk_comp.file_stacks.get(target_file) {
                     if let Some(history) = revision_engine.history(target_file) {
-                        if let Some(rev) = history.revision_for_event(beat_index).or_else(|| history.revision_for_turn(event.turn_index)) {
-                            if let Some(mut stack) = self.world.get_mut::<FileRevisionStack>(stack_e) {
+                        if let Some(rev) = history
+                            .revision_for_event(beat_index)
+                            .or_else(|| history.revision_for_turn(event.turn_index))
+                        {
+                            if let Some(mut stack) =
+                                self.world.get_mut::<FileRevisionStack>(stack_e)
+                            {
                                 stack.active_revision = rev.revision_index;
                             }
                         }
@@ -576,8 +588,13 @@ impl SpatialScene {
                 // Otherwise synchronize all files to their state at this beat
                 for (file_path, &stack_e) in &desk_comp.file_stacks {
                     if let Some(history) = revision_engine.history(file_path) {
-                        if let Some(rev) = history.revision_for_event(beat_index).or_else(|| history.revision_for_turn(event.turn_index)) {
-                            if let Some(mut stack) = self.world.get_mut::<FileRevisionStack>(stack_e) {
+                        if let Some(rev) = history
+                            .revision_for_event(beat_index)
+                            .or_else(|| history.revision_for_turn(event.turn_index))
+                        {
+                            if let Some(mut stack) =
+                                self.world.get_mut::<FileRevisionStack>(stack_e)
+                            {
                                 stack.active_revision = rev.revision_index;
                             }
                         }
@@ -594,12 +611,17 @@ impl SpatialScene {
         session: &AgentSession,
         revision_engine: &RevisionEngine,
     ) -> usize {
-        let (cur_turn, turn_cnt) = if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
-            (carrel.active_turn, carrel.turn_count)
+        let (cur_turn, turn_cnt) =
+            if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
+                (carrel.active_turn, carrel.turn_count)
+            } else {
+                return 0;
+            };
+        let next_turn = if turn_cnt == 0 {
+            0
         } else {
-            return 0;
+            (cur_turn + 1) % turn_cnt
         };
-        let next_turn = if turn_cnt == 0 { 0 } else { (cur_turn + 1) % turn_cnt };
         self.carrel_set_turn(carrel_entity, next_turn, session, revision_engine);
         next_turn
     }
@@ -611,12 +633,17 @@ impl SpatialScene {
         session: &AgentSession,
         revision_engine: &RevisionEngine,
     ) -> usize {
-        let (cur_turn, turn_cnt) = if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
-            (carrel.active_turn, carrel.turn_count)
+        let (cur_turn, turn_cnt) =
+            if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
+                (carrel.active_turn, carrel.turn_count)
+            } else {
+                return 0;
+            };
+        let prev_turn = if turn_cnt == 0 {
+            0
         } else {
-            return 0;
+            (cur_turn + turn_cnt - 1) % turn_cnt
         };
-        let prev_turn = if turn_cnt == 0 { 0 } else { (cur_turn + turn_cnt - 1) % turn_cnt };
         self.carrel_set_turn(carrel_entity, prev_turn, session, revision_engine);
         prev_turn
     }

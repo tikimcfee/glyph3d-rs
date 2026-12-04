@@ -11,9 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::paths::{current_uid, ensure_socket_parent, verify_peer_uid, Target};
-use crate::wire::{
-    read_request_line, write_reply_frame, Error, InboundLine, MAX_REQUEST_BYTES,
-};
+use crate::wire::{read_request_line, write_reply_frame, Error, InboundLine, MAX_REQUEST_BYTES};
 
 /// Callback invoked on a background connection thread each time a new [`Request`] is
 /// queued for the wall's main thread (matches `Arc<dyn Fn() + Send + Sync>` in `native`).
@@ -91,10 +89,7 @@ impl ServerBuilder {
     /// Bind the control socket (taking over a dead stale socket if present, or refusing
     /// if a live wall already listens there) and start the accept thread.
     pub fn bind(self) -> Result<Server, Error> {
-        let socket_path = self
-            .target
-            .resolve_socket()
-            .map_err(Error::InvalidTarget)?;
+        let socket_path = self.target.resolve_socket().map_err(Error::InvalidTarget)?;
         let owner_uid = current_uid();
         ensure_socket_parent(&socket_path, owner_uid)?;
 

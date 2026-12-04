@@ -38,7 +38,10 @@ impl HostSlots {
     /// Zeroed blocks for `len` slots, ready to be written in place
     /// ([`Self::block_words_mut`]) before any renderer holds them.
     pub fn zeroed(len: usize, block_slots: usize, slot_words: usize) -> Self {
-        assert!(block_slots > 0 && slot_words > 0, "a block holds at least one slot of at least one word");
+        assert!(
+            block_slots > 0 && slot_words > 0,
+            "a block holds at least one slot of at least one word"
+        );
         let stored = len.max(1);
         let blocks: Vec<Arc<[u32]>> = (0..stored.div_ceil(block_slots))
             .map(|k| {
@@ -48,7 +51,13 @@ impl HostSlots {
             })
             .collect();
         let versions = vec![0; blocks.len()];
-        Self { blocks, versions, block_slots, slot_words, len }
+        Self {
+            blocks,
+            versions,
+            block_slots,
+            slot_words,
+            len,
+        }
     }
 
     pub fn blocks(&self) -> &[Arc<[u32]>] {
@@ -90,14 +99,20 @@ impl HostSlots {
     pub fn block_words_mut(&mut self) -> Vec<&mut [u32]> {
         self.blocks
             .iter_mut()
-            .map(|b| Arc::get_mut(b).expect("a block is written in place only before anything else holds it"))
+            .map(|b| {
+                Arc::get_mut(b)
+                    .expect("a block is written in place only before anything else holds it")
+            })
             .collect()
     }
 
     /// Write `words` into slot `slot` from word `word` on (they must stay
     /// inside the slot), copying the block first if anything else holds it.
     pub fn write(&mut self, slot: u32, word: usize, words: &[u32]) {
-        assert!(word + words.len() <= self.slot_words, "a slot write stays inside its slot");
+        assert!(
+            word + words.len() <= self.slot_words,
+            "a slot write stays inside its slot"
+        );
         let (k, at) = self.locate(slot);
         let block = Arc::make_mut(&mut self.blocks[k]);
         block[at + word..at + word + words.len()].copy_from_slice(words);
@@ -113,8 +128,15 @@ impl HostSlots {
     /// The block holding `slot` and the slot's first word in it.
     fn locate(&self, slot: u32) -> (usize, usize) {
         let slot = slot as usize;
-        assert!(slot < self.len.max(1), "slot {slot} past the field's {} slots", self.len);
-        (slot / self.block_slots, (slot % self.block_slots) * self.slot_words)
+        assert!(
+            slot < self.len.max(1),
+            "slot {slot} past the field's {} slots",
+            self.len
+        );
+        (
+            slot / self.block_slots,
+            (slot % self.block_slots) * self.slot_words,
+        )
     }
 }
 
@@ -125,11 +147,17 @@ mod tests {
     #[test]
     fn blocks_cover_the_slots_and_only_the_last_is_short() {
         let slots = HostSlots::zeroed(10, 4, 5);
-        let lens: Vec<usize> = (0..slots.blocks().len()).map(|k| slots.block_len(k)).collect();
+        let lens: Vec<usize> = (0..slots.blocks().len())
+            .map(|k| slots.block_len(k))
+            .collect();
         assert_eq!(lens, [4, 4, 2]);
         assert_eq!(slots.blocks()[2].len(), 10, "two slots of five words");
         let empty = HostSlots::zeroed(0, 4, 5);
-        assert_eq!((empty.len(), empty.blocks().len(), empty.block_len(0)), (0, 1, 1), "an empty field stores one zeroed slot");
+        assert_eq!(
+            (empty.len(), empty.blocks().len(), empty.block_len(0)),
+            (0, 1, 1),
+            "an empty field stores one zeroed slot"
+        );
     }
 
     #[test]
@@ -137,17 +165,30 @@ mod tests {
         let mut slots = HostSlots::zeroed(8, 4, 5);
         let held: Vec<Arc<[u32]>> = slots.blocks().to_vec();
         slots.write(5, 3, &[7, 9]);
-        assert!(Arc::ptr_eq(&held[0], &slots.blocks()[0]), "the untouched block is the same allocation");
-        assert!(!Arc::ptr_eq(&held[1], &slots.blocks()[1]), "the written block is a fresh one");
+        assert!(
+            Arc::ptr_eq(&held[0], &slots.blocks()[0]),
+            "the untouched block is the same allocation"
+        );
+        assert!(
+            !Arc::ptr_eq(&held[1], &slots.blocks()[1]),
+            "the written block is a fresh one"
+        );
         // Slot 5 is block 1's second slot: its word 3 is word 5 + 3.
         assert_eq!(held[1][5 + 3], 0, "the holder's copy is unchanged");
         assert_eq!(slots.slot(5), [0, 0, 0, 7, 9]);
         drop(held);
         let before = Arc::as_ptr(&slots.blocks()[1]);
         slots.write(4, 0, &[1]);
-        assert!(std::ptr::addr_eq(before, Arc::as_ptr(&slots.blocks()[1])), "an unshared block is written in place");
+        assert!(
+            std::ptr::addr_eq(before, Arc::as_ptr(&slots.blocks()[1])),
+            "an unshared block is written in place"
+        );
         assert_eq!(slots.slot(4), [1, 0, 0, 0, 0]);
         // In place or copied, the written block's version moves and only its.
-        assert_eq!((slots.version(0), slots.version(1)), (0, 2), "two writes into block 1, none into block 0");
+        assert_eq!(
+            (slots.version(0), slots.version(1)),
+            (0, 2),
+            "two writes into block 1, none into block 0"
+        );
     }
 }

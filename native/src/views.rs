@@ -91,7 +91,11 @@ pub struct Views {
 
 impl Views {
     pub fn new(rows: Vec<View>) -> Self {
-        let group_rows = rows.iter().map(|v| v.group_row as usize + 1).max().unwrap_or(0);
+        let group_rows = rows
+            .iter()
+            .map(|v| v.group_row as usize + 1)
+            .max()
+            .unwrap_or(0);
         let mut group_view_starts = vec![0u32; group_rows + 1];
         for v in &rows {
             group_view_starts[v.group_row as usize + 1] += 1;
@@ -106,7 +110,11 @@ impl Views {
             views_by_group_row[*at as usize] = view as u32;
             *at += 1;
         }
-        let segments = rows.iter().map(|v| v.segment as usize + 1).max().unwrap_or(0);
+        let segments = rows
+            .iter()
+            .map(|v| v.segment as usize + 1)
+            .max()
+            .unwrap_or(0);
         let mut first_group_row: Vec<u32> = vec![NO_VIEW; segments];
         let mut shared = vec![true; segments];
         for v in &rows {
@@ -117,9 +125,18 @@ impl Views {
                 shared[s] = false;
             }
         }
-        let group_row_of_segment =
-            first_group_row.iter().zip(&shared).map(|(&g, &one)| (g != NO_VIEW && one).then_some(g)).collect();
-        Self { rows, group_view_starts, views_by_group_row, group_row_of_segment, nodes: Vec::new() }
+        let group_row_of_segment = first_group_row
+            .iter()
+            .zip(&shared)
+            .map(|(&g, &one)| (g != NO_VIEW && one).then_some(g))
+            .collect();
+        Self {
+            rows,
+            group_view_starts,
+            views_by_group_row,
+            group_row_of_segment,
+            nodes: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -131,7 +148,9 @@ impl Views {
     }
 
     fn row(&self, view: u32) -> &View {
-        self.rows.get(view as usize).unwrap_or_else(|| panic!("view {view} is not registered ({} views)", self.rows.len()))
+        self.rows
+            .get(view as usize)
+            .unwrap_or_else(|| panic!("view {view} is not registered ({} views)", self.rows.len()))
     }
 
     /// The group row view `view` draws with.
@@ -165,7 +184,10 @@ impl Views {
     /// no view draws with: a spare, or one a glyph verb allocated).
     pub fn views_drawn_with(&self, group_row: u32) -> &[u32] {
         let g = group_row as usize;
-        match (self.group_view_starts.get(g), self.group_view_starts.get(g + 1)) {
+        match (
+            self.group_view_starts.get(g),
+            self.group_view_starts.get(g + 1),
+        ) {
             (Some(&lo), Some(&hi)) => &self.views_by_group_row[lo as usize..hi as usize],
             _ => &[],
         }
@@ -175,7 +197,10 @@ impl Views {
     /// view sits under it or views of several rows do (a cover segment,
     /// whose box is world space and follows no one group).
     pub fn group_row_of_segment(&self, segment: u32) -> Option<u32> {
-        self.group_row_of_segment.get(segment as usize).copied().flatten()
+        self.group_row_of_segment
+            .get(segment as usize)
+            .copied()
+            .flatten()
     }
 
     /// The segments that follow group row `group_row`: each segment of a
@@ -197,7 +222,10 @@ impl Views {
     /// lane written from its group row — the one place that lane is set.
     pub fn item_table(&self) -> Vec<ItemParamsGpu> {
         (0..self.rows.len() as u32)
-            .map(|view| ItemParamsGpu { group: self.group_row(view), ..self.row(view).recipe })
+            .map(|view| ItemParamsGpu {
+                group: self.group_row(view),
+                ..self.row(view).recipe
+            })
             .collect()
     }
 
@@ -222,19 +250,27 @@ impl Views {
         self.nodes = (0..self.rows.len() as u32)
             .map(|view| {
                 let group_row = self.group_row(view);
-                node_of_group_row(group_row).unwrap_or_else(|| panic!("view {view}'s group row {group_row} has no node"))
+                node_of_group_row(group_row)
+                    .unwrap_or_else(|| panic!("view {view}'s group row {group_row} has no node"))
             })
             .collect();
     }
 
     /// View `view`'s node (after [`Views::attach_nodes`]).
     pub fn node(&self, view: u32) -> NodeHandle {
-        *self.nodes.get(view as usize).unwrap_or_else(|| panic!("view {view} has no node (attach_nodes not run?)"))
+        *self
+            .nodes
+            .get(view as usize)
+            .unwrap_or_else(|| panic!("view {view} has no node (attach_nodes not run?)"))
     }
 
     /// Every view's node, in view order (after [`Views::attach_nodes`]).
     pub fn nodes(&self) -> &[NodeHandle] {
-        assert_eq!(self.nodes.len(), self.rows.len(), "attach_nodes runs before the nodes are read");
+        assert_eq!(
+            self.nodes.len(),
+            self.rows.len(),
+            "attach_nodes runs before the nodes are read"
+        );
         &self.nodes
     }
 }
@@ -247,7 +283,11 @@ mod tests {
         View {
             buffer: 0,
             bytes: 0..10,
-            recipe: ItemParamsGpu { line_height: 1.25, group: 999, ..Default::default() },
+            recipe: ItemParamsGpu {
+                line_height: 1.25,
+                group: 999,
+                ..Default::default()
+            },
             group_row,
             segment,
             slots: 0..0,
@@ -261,21 +301,59 @@ mod tests {
     /// cover segment two views of different rows share.
     #[test]
     fn the_registry_answers_by_field_not_by_index() {
-        let views = Views::new(vec![view(3, 0), view(2, 1), view(1, 2), view(2, 3), view(1, 3)]);
-        assert_eq!((0..5).map(|v| views.group_row(v)).collect::<Vec<_>>(), [3, 2, 1, 2, 1]);
-        assert_eq!(views.views_drawn_with(0), &[] as &[u32], "the spare row draws nothing");
+        let views = Views::new(vec![
+            view(3, 0),
+            view(2, 1),
+            view(1, 2),
+            view(2, 3),
+            view(1, 3),
+        ]);
+        assert_eq!(
+            (0..5).map(|v| views.group_row(v)).collect::<Vec<_>>(),
+            [3, 2, 1, 2, 1]
+        );
+        assert_eq!(
+            views.views_drawn_with(0),
+            &[] as &[u32],
+            "the spare row draws nothing"
+        );
         assert_eq!(views.views_drawn_with(2), &[1, 3]);
         assert_eq!(views.views_drawn_with(3), &[0]);
-        assert_eq!(views.views_drawn_with(77), &[] as &[u32], "a verb-allocated row past the load");
+        assert_eq!(
+            views.views_drawn_with(77),
+            &[] as &[u32],
+            "a verb-allocated row past the load"
+        );
         assert_eq!(views.group_row_of_segment(0), Some(3));
-        assert_eq!(views.group_row_of_segment(3), None, "two group rows under one segment");
+        assert_eq!(
+            views.group_row_of_segment(3),
+            None,
+            "two group rows under one segment"
+        );
         assert_eq!(views.group_row_of_segment(9), None);
         assert_eq!(views.segments_following(3), [0]);
-        assert_eq!(views.segments_following(2), [1], "the shared segment 3 follows neither of its rows");
+        assert_eq!(
+            views.segments_following(2),
+            [1],
+            "the shared segment 3 follows neither of its rows"
+        );
         assert_eq!(views.segments_following(0), [] as [u32; 0]);
         let table = views.item_table();
-        assert_eq!(table.iter().map(|p| p.group).collect::<Vec<_>>(), [3, 2, 1, 2, 1], "the group lane is the registry's, never the recipe's");
+        assert_eq!(
+            table.iter().map(|p| p.group).collect::<Vec<_>>(),
+            [3, 2, 1, 2, 1],
+            "the group lane is the registry's, never the recipe's"
+        );
         assert!(table.iter().all(|p| p.line_height == 1.25));
-        assert_eq!(views.item_of_group_rows(5), [glyph_field::NO_ITEM, glyph_field::NO_ITEM, glyph_field::NO_ITEM, 0, glyph_field::NO_ITEM]);
+        assert_eq!(
+            views.item_of_group_rows(5),
+            [
+                glyph_field::NO_ITEM,
+                glyph_field::NO_ITEM,
+                glyph_field::NO_ITEM,
+                0,
+                glyph_field::NO_ITEM
+            ]
+        );
     }
 }

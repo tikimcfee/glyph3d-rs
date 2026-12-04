@@ -5,7 +5,7 @@
 //! consumed by `native/src/shaders/wall_paper.wgsl`.
 
 use bytemuck::{Pod, Zeroable};
-use wall_core::snap::{GridLevels, GridSpec, grid_levels};
+use wall_core::snap::{grid_levels, GridLevels, GridSpec};
 
 use crate::config::WallSettings;
 
@@ -127,11 +127,22 @@ pub fn build_paper_uniform(
 
     Some(WallPaperUniform {
         origin: [origin_x, origin_y],
-        half_buf: [viewport.0.max(1) as f32 * 0.5, viewport.1.max(1) as f32 * 0.5],
+        half_buf: [
+            viewport.0.max(1) as f32 * 0.5,
+            viewport.1.max(1) as f32 * 0.5,
+        ],
         zoom: camera.zoom,
         half_line,
-        minor_step: if levels.minor { paper.minor_spacing } else { 0.0 },
-        major_step: if levels.major { major_step_f64 as f32 } else { 0.0 },
+        minor_step: if levels.minor {
+            paper.minor_spacing
+        } else {
+            0.0
+        },
+        major_step: if levels.major {
+            major_step_f64 as f32
+        } else {
+            0.0
+        },
         minor_color: paper.minor_color,
         major_color: paper.major_color,
         target_is_srgb: u32::from(target_is_srgb),
@@ -178,10 +189,15 @@ mod tests {
         assert_eq!(major_only.major_step, 20.0);
 
         // Major just below floor (20 * 0.29 = 5.8 < 6): whole grid hidden.
-        assert!(build_paper_uniform(&paper, &WallCamera::new(Vec2::ZERO, 0.29), vp, true).is_none());
+        assert!(
+            build_paper_uniform(&paper, &WallCamera::new(Vec2::ZERO, 0.29), vp, true).is_none()
+        );
 
         // Grid explicitly disabled -> None even when zoomed in.
-        let off = PaperStyle { show: false, ..paper };
+        let off = PaperStyle {
+            show: false,
+            ..paper
+        };
         assert!(build_paper_uniform(&off, &WallCamera::new(Vec2::ZERO, 24.0), vp, true).is_none());
     }
 
@@ -196,6 +212,10 @@ mod tests {
         let cam = WallCamera::new(Vec2::new(100_003.5, -27.25), 10.0);
         let u = build_paper_uniform(&paper, &cam, (800, 600), true).expect("grid draws");
         assert!((u.origin[0] - 3.5).abs() < 1e-4, "origin.x={}", u.origin[0]);
-        assert!((u.origin[1] - 12.75).abs() < 1e-4, "origin.y={}", u.origin[1]);
+        assert!(
+            (u.origin[1] - 12.75).abs() < 1e-4,
+            "origin.y={}",
+            u.origin[1]
+        );
     }
 }

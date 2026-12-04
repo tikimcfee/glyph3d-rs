@@ -28,7 +28,10 @@ use definition_engine::text::{find_word, word_at};
 use definition_engine::{now_seconds, Choice, Expansion, Source, Span, Store};
 
 #[derive(Parser)]
-#[command(name = "defn", about = "The definition engine: select a word, expand it, substitute, recurse.")]
+#[command(
+    name = "defn",
+    about = "The definition engine: select a word, expand it, substitute, recurse."
+)]
 struct Cli {
     /// The store directory (default: $DEFN_STORE, else
     /// $XDG_DATA_HOME/glyph3d/definition-runs).
@@ -90,7 +93,11 @@ enum Command {
         timeout: Option<f64>,
     },
     /// Answer a request with an expansion's JSON (inline, else stdin).
-    Answer { run: String, request: String, expansion: Option<String> },
+    Answer {
+        run: String,
+        request: String,
+        expansion: Option<String>,
+    },
     /// A request's answers, numbered from 1.
     Options { run: String, request: String },
     /// Put one answer (or --text) in the selected word's place.
@@ -157,12 +164,17 @@ fn main() -> ExitCode {
 }
 
 fn print_json(value: &impl serde::Serialize) {
-    println!("{}", serde_json::to_string_pretty(value).expect("output serializes"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("output serializes")
+    );
 }
 
 /// A 1-based number from the command line as a 0-based index.
 fn index_from(number: usize, what: &str) -> Result<usize, String> {
-    number.checked_sub(1).ok_or_else(|| format!("{what} counts from 1"))
+    number
+        .checked_sub(1)
+        .ok_or_else(|| format!("{what} counts from 1"))
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -177,8 +189,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let (source, base) = match (text, file) {
                 (Some(text), None) => (Source::Inline, text),
                 (None, Some(path)) => {
-                    let base = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                    (Source::File { path: path.display().to_string() }, base)
+                    let base = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                    (
+                        Source::File {
+                            path: path.display().to_string(),
+                        },
+                        base,
+                    )
                 }
                 _ => unreachable!("clap requires exactly one of --text and --file"),
             };
@@ -195,7 +213,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 print_json(&summaries);
             } else {
                 for s in summaries {
-                    println!("{}  v{}/{}  {} pending  {}", s.id, s.head, s.tip, s.pending, s.title);
+                    println!(
+                        "{}  v{}/{}  {} pending  {}",
+                        s.id, s.head, s.tip, s.pending, s.title
+                    );
                 }
             }
         }
@@ -204,7 +225,9 @@ fn run(cli: Cli) -> Result<(), String> {
             let version = at.unwrap_or(run.head);
             let text = run.text_at(version)?;
             if json {
-                print_json(&serde_json::json!({ "run": run.id, "version": version, "tip": run.tip(), "text": text }));
+                print_json(
+                    &serde_json::json!({ "run": run.id, "version": version, "tip": run.tip(), "text": text }),
+                );
             } else {
                 print!("{text}");
                 if !text.ends_with('\n') {
@@ -212,24 +235,44 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Command::Expand { run, word, nth, at, span } => {
+        Command::Expand {
+            run,
+            word,
+            nth,
+            at,
+            span,
+        } => {
             let mut run = store.load(&run)?;
             let text = run.head_text();
             let span = match (word, at, span) {
                 (Some(word), None, None) => {
                     let nth = nth.unwrap_or(1);
-                    find_word(&text, &word, nth).ok_or_else(|| format!("version {} has no whole word {word:?} (occurrence {nth})", run.head))?
+                    find_word(&text, &word, nth).ok_or_else(|| {
+                        format!(
+                            "version {} has no whole word {word:?} (occurrence {nth})",
+                            run.head
+                        )
+                    })?
                 }
-                (None, Some(at), None) => word_at(&text, at).ok_or_else(|| format!("byte {at} of version {} is not inside a word", run.head))?,
+                (None, Some(at), None) => word_at(&text, at).ok_or_else(|| {
+                    format!("byte {at} of version {} is not inside a word", run.head)
+                })?,
                 (None, None, Some(span)) => Span::checked(&text, span[0], span[1])?,
                 _ => unreachable!("clap requires exactly one selection"),
             };
-            let request = run.expand_with(span, now_seconds(), &store.dictionaries()?)?.clone();
+            let request = run
+                .expand_with(span, now_seconds(), &store.dictionaries()?)?
+                .clone();
             store.save(&run)?;
             if json {
                 print_json(&serde_json::json!({ "run": run.id, "request": request }));
             } else {
-                println!("{}  {:?}  in: {}", request.id, request.word, request.marked_context());
+                println!(
+                    "{}  {:?}  in: {}",
+                    request.id,
+                    request.word,
+                    request.marked_context()
+                );
             }
         }
         Command::Pending { wait, timeout } => {
@@ -262,21 +305,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Command::Answer { run, request, expansion: body } => {
+        Command::Answer {
+            run,
+            request,
+            expansion: body,
+        } => {
             let body = match body {
                 Some(body) => body,
                 None => {
                     let mut body = String::new();
-                    std::io::stdin().read_to_string(&mut body).map_err(|e| format!("cannot read stdin: {e}"))?;
+                    std::io::stdin()
+                        .read_to_string(&mut body)
+                        .map_err(|e| format!("cannot read stdin: {e}"))?;
                     body
                 }
             };
-            let expansion: Expansion = serde_json::from_str(&body).map_err(|e| format!("the expansion is not valid: {e}"))?;
+            let expansion: Expansion = serde_json::from_str(&body)
+                .map_err(|e| format!("the expansion is not valid: {e}"))?;
             let mut run = store.load(&run)?;
             run.answer(&request, expansion, now_seconds())?;
             store.save(&run)?;
             if json {
-                print_json(&serde_json::json!({ "run": run.id, "request": request, "answered": true }));
+                print_json(
+                    &serde_json::json!({ "run": run.id, "request": request, "answered": true }),
+                );
             } else {
                 println!("{request} answered");
             }
@@ -288,7 +340,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 print_json(request);
                 return Ok(());
             }
-            println!("{}  {:?}  in: {}", request.id, request.word, request.marked_context());
+            println!(
+                "{}  {:?}  in: {}",
+                request.id,
+                request.word,
+                request.marked_context()
+            );
             if let Some(entry) = &request.dictionary {
                 println!("  {} ({}) (--dictionary N):", entry.source, entry.headword);
                 for (i, sense) in entry.senses.iter().enumerate() {
@@ -304,12 +361,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("  taken by {step}");
             }
         }
-        Command::Substitute { run, request, choice } => {
-            let choice = match (choice.pick, choice.definition, choice.translation, choice.dictionary_sense, choice.text) {
-                (Some(n), None, None, None, None) => Choice::Substitute { index: index_from(n, "--pick")? },
-                (None, Some(n), None, None, None) => Choice::Definition { index: index_from(n, "--definition")? },
-                (None, None, Some(n), None, None) => Choice::Translation { index: index_from(n, "--translation")? },
-                (None, None, None, Some(n), None) => Choice::Dictionary { index: index_from(n, "--dictionary")? },
+        Command::Substitute {
+            run,
+            request,
+            choice,
+        } => {
+            let choice = match (
+                choice.pick,
+                choice.definition,
+                choice.translation,
+                choice.dictionary_sense,
+                choice.text,
+            ) {
+                (Some(n), None, None, None, None) => Choice::Substitute {
+                    index: index_from(n, "--pick")?,
+                },
+                (None, Some(n), None, None, None) => Choice::Definition {
+                    index: index_from(n, "--definition")?,
+                },
+                (None, None, Some(n), None, None) => Choice::Translation {
+                    index: index_from(n, "--translation")?,
+                },
+                (None, None, None, Some(n), None) => Choice::Dictionary {
+                    index: index_from(n, "--dictionary")?,
+                },
                 (None, None, None, None, Some(text)) => Choice::Text { text },
                 _ => unreachable!("clap requires exactly one choice"),
             };
@@ -317,9 +392,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let step = run.substitute(&request, choice, now_seconds())?.clone();
             store.save(&run)?;
             if json {
-                print_json(&serde_json::json!({ "run": run.id, "step": step, "version": run.head, "text": run.head_text() }));
+                print_json(
+                    &serde_json::json!({ "run": run.id, "step": step, "version": run.head, "text": run.head_text() }),
+                );
             } else {
-                println!("{}  v{}  {:?} -> {:?}", step.id, run.head, step.removed, step.inserted);
+                println!(
+                    "{}  v{}  {:?} -> {:?}",
+                    step.id, run.head, step.removed, step.inserted
+                );
             }
         }
         Command::Log { run } => {
@@ -330,7 +410,13 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             for (version, step) in run.steps.iter().enumerate() {
                 let marker = if version + 1 == run.head { "*" } else { " " };
-                println!("{marker} v{}  {} ({})  {}", version + 1, step.id, step.request, step.card(&run.text_at(version)?));
+                println!(
+                    "{marker} v{}  {} ({})  {}",
+                    version + 1,
+                    step.id,
+                    step.request,
+                    step.card(&run.text_at(version)?)
+                );
             }
             if run.head == 0 {
                 println!("* v0  (base)");
@@ -341,7 +427,9 @@ fn run(cli: Cli) -> Result<(), String> {
             run.checkout(version)?;
             store.save(&run)?;
             if json {
-                print_json(&serde_json::json!({ "run": run.id, "version": run.head, "tip": run.tip() }));
+                print_json(
+                    &serde_json::json!({ "run": run.id, "version": run.head, "tip": run.tip() }),
+                );
             } else {
                 println!("{} at v{} of {}", run.id, run.head, run.tip());
             }
@@ -353,7 +441,9 @@ fn run(cli: Cli) -> Result<(), String> {
             let fork = parent.fork(version, Store::new_id(&title), title, now_seconds())?;
             store.write_new(&fork)?;
             if json {
-                print_json(&serde_json::json!({ "run": fork.id, "from": parent.id, "version": version }));
+                print_json(
+                    &serde_json::json!({ "run": fork.id, "from": parent.id, "version": version }),
+                );
             } else {
                 println!("{}", fork.id);
             }

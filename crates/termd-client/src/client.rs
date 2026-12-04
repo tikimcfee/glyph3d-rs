@@ -96,10 +96,16 @@ impl std::fmt::Display for Error {
             Error::Wire(err) => write!(f, "{err}"),
             Error::Protocol(msg) => write!(f, "protocol: {msg}"),
             Error::Timeout { op, timeout } => write!(f, "termd `{op}` timed out after {timeout:?}"),
-            Error::Disconnected { restart: true, message } => {
+            Error::Disconnected {
+                restart: true,
+                message,
+            } => {
                 write!(f, "termd restarting: {message}")
             }
-            Error::Disconnected { restart: false, message } => {
+            Error::Disconnected {
+                restart: false,
+                message,
+            } => {
                 write!(f, "termd disconnected: {message}")
             }
             Error::Start(msg) => write!(f, "{msg}"),
@@ -120,11 +126,27 @@ impl From<io::Error> for Error {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Raw PTY bytes starting at byte cursor `seq`.
-    Output { handle: u32, seq: u64, bytes: Vec<u8> },
+    Output {
+        handle: u32,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
     /// Full VT screen redraw up to `seq` (`view` is true when showing scrollback).
-    Repaint { handle: u32, seq: u64, cols: u16, rows: u16, view: bool, bytes: Vec<u8> },
+    Repaint {
+        handle: u32,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        view: bool,
+        bytes: Vec<u8>,
+    },
     /// Owner resized the terminal; output from `seq` onward was produced at `(cols, rows)`.
-    Size { handle: u32, cols: u16, rows: u16, seq: u64 },
+    Size {
+        handle: u32,
+        cols: u16,
+        rows: u16,
+        seq: u64,
+    },
     /// Program changed its window title (`OSC 0` / `OSC 2`), or initial title on subscribe.
     Title { handle: u32, title: String },
     /// Terminal input/screen mode flags changed, or initial modes on subscribe.
@@ -147,18 +169,30 @@ pub enum Event {
     /// also requests a fresh repaint automatically).
     Lagged { handle: u32, dropped: u64, seq: u64 },
     /// Terminal's program exited at output position `seq`.
-    Exit { handle: u32, code: Option<i32>, signal: Option<String>, seq: u64 },
+    Exit {
+        handle: u32,
+        code: Option<i32>,
+        signal: Option<String>,
+        seq: u64,
+    },
     /// Terminal has been torn down; `handle` will produce no further frames.
     Closed { handle: u32 },
     /// Asynchronous terminal-scoped error (e.g. `read_only`, `input_full`, `panic`).
-    TermError { handle: u32, code: String, message: String },
+    TermError {
+        handle: u32,
+        code: String,
+        message: String,
+    },
     /// Pushed daemon status document from `status_follow`.
     Status(serde_json::Value),
     /// Daemon upgrade requested on this connection failed; the existing brain continues.
     UpgradeFailed { message: String },
     /// Client rode a daemon restart (`ERROR restart` when `restart` is true, or an unexpected
     /// drop), re-subscribed active terminals, and requested repaints.
-    Reconnected { restart: bool, generation: Option<u64> },
+    Reconnected {
+        restart: bool,
+        generation: Option<u64>,
+    },
     /// Connection ended permanently (namespace stopped, instance changed, or reconnect timed out).
     /// When the namespace left on purpose (`ERROR exiting`, protocol 1.6), `message` is the
     /// daemon's own.
@@ -179,7 +213,8 @@ pub fn namespace_left(exit_reason: Option<&str>) -> String {
     let word = exit_reason.filter(|r| {
         !r.is_empty()
             && r.len() <= 32
-            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     });
     match (word, NAMESPACE_LEFT.split_once(':')) {
         (Some(word), Some((head, tail))) => format!("{head} ({word}):{tail}"),
@@ -259,7 +294,11 @@ impl Shared {
 
     fn max_frame_bytes(&self) -> usize {
         let val = self.max_frame.load(Ordering::Relaxed) as usize;
-        if val > 0 { val } else { frame::DEFAULT_MAX_FRAME }
+        if val > 0 {
+            val
+        } else {
+            frame::DEFAULT_MAX_FRAME
+        }
     }
 }
 
@@ -275,19 +314,29 @@ pub struct TermdHandle {
 impl TermdHandle {
     /// Latest `WELCOME` handshake received from the daemon (updated across reconnects).
     pub fn welcome(&self) -> Welcome {
-        self.shared.welcome.lock().expect("welcome mutex poisoned").clone()
+        self.shared
+            .welcome
+            .lock()
+            .expect("welcome mutex poisoned")
+            .clone()
     }
 
     /// Adjusts the per-request reply timeout for subsequent calls.
     pub fn set_request_timeout(&self, timeout: Duration) {
-        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
-        self.shared.request_timeout_ms.store(millis, Ordering::Relaxed);
+        let millis = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.shared
+            .request_timeout_ms
+            .store(millis, Ordering::Relaxed);
     }
 
     /// Adjusts how long the reader thread tries to reconnect after a brain restart or drop.
     pub fn set_reconnect_window(&self, window: Duration) {
         let millis = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-        self.shared.reconnect_window_ms.store(millis, Ordering::Relaxed);
+        self.shared
+            .reconnect_window_ms
+            .store(millis, Ordering::Relaxed);
     }
 
     /// Lists all live terminals in the connected namespace.
@@ -323,12 +372,18 @@ impl TermdHandle {
         let create_bytes = frame::encode_json(
             ty::REQUEST,
             0,
-            &WireRequest { req: req_create, op: WireOp::Create(create_opts) },
+            &WireRequest {
+                req: req_create,
+                op: WireOp::Create(create_opts),
+            },
         );
         let sub_bytes = frame::encode_json(
             ty::REQUEST,
             0,
-            &WireRequest { req: req_sub, op: WireOp::Subscribe(sub_opts) },
+            &WireRequest {
+                req: req_sub,
+                op: WireOp::Subscribe(sub_opts),
+            },
         );
 
         let max_frame = self.shared.max_frame_bytes();
@@ -353,7 +408,10 @@ impl TermdHandle {
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected { restart, message: msg.clone() });
+                return Err(Error::Disconnected {
+                    restart,
+                    message: msg.clone(),
+                });
             }
             state.pending.insert(req_create, create_tx);
             state.pending.insert(req_sub, sub_tx);
@@ -363,7 +421,10 @@ impl TermdHandle {
             let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
             match writer_guard.as_mut() {
                 Some(stream) => stream.write_all(&combined),
-                None => Err(io::Error::new(io::ErrorKind::NotConnected, "socket reconnecting")),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "socket reconnecting",
+                )),
             }
         };
 
@@ -375,7 +436,10 @@ impl TermdHandle {
                 state.fatal.clone()
             };
             if let Some((restart, msg)) = fatal {
-                return Err(Error::Disconnected { restart, message: msg });
+                return Err(Error::Disconnected {
+                    restart,
+                    message: msg,
+                });
             }
             return Err(Error::Io(io_err));
         }
@@ -384,14 +448,19 @@ impl TermdHandle {
                           req: u64,
                           op_name: &'static str|
          -> Result<Vec<u8>, Error> {
-            let remaining = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(1));
+            let remaining = timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1));
             match rx.recv_timeout(remaining) {
                 Ok(Ok(payload)) => Ok(payload),
                 Ok(Err(err)) => Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                     state.pending.remove(&req);
-                    Err(Error::Timeout { op: op_name, timeout })
+                    Err(Error::Timeout {
+                        op: op_name,
+                        timeout,
+                    })
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
             }
@@ -526,7 +595,10 @@ impl TermdHandle {
 
     /// Requests a fresh `REPAINT` frame on `handle` (`mode: "raw"` subscriptions only).
     pub fn repaint(&self, handle: u32) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Repaint { handle, history_rows: None })?;
+        let _: EmptyReply = self.request(WireOp::Repaint {
+            handle,
+            history_rows: None,
+        })?;
         Ok(())
     }
 
@@ -542,7 +614,11 @@ impl TermdHandle {
             View::Delta(rows) => (Some(rows), None),
             View::Live => (None, Some(true)),
         };
-        self.request(WireOp::View { handle, delta, live })
+        self.request(WireOp::View {
+            handle,
+            delta,
+            live,
+        })
     }
 
     /// Sends one W3C key event for `g3d-termd` to encode against the terminal's live modes.
@@ -583,7 +659,11 @@ impl TermdHandle {
             let chunk = &remaining[..cut];
             offset += cut;
             let has_more = offset < text.len();
-            let allow = if offset == cut && allow_unsafe { Some(true) } else { None };
+            let allow = if offset == cut && allow_unsafe {
+                Some(true)
+            } else {
+                None
+            };
             let result: Result<WrittenReply, Error> = self.request(WireOp::Paste {
                 handle,
                 text: chunk,
@@ -642,7 +722,10 @@ impl TermdHandle {
 
     /// Kills terminal `id` starting with `signal` (`"HUP"`, `"TERM"`, or `"KILL"`).
     pub fn kill_with_signal(&self, id: &str, signal: &str) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Kill { id, signal: Some(signal) })?;
+        let _: EmptyReply = self.request(WireOp::Kill {
+            id,
+            signal: Some(signal),
+        })?;
         Ok(())
     }
 
@@ -695,7 +778,10 @@ impl TermdHandle {
     fn disconnected_err(&self) -> Error {
         let state = self.shared.conn.lock().expect("conn mutex poisoned");
         if let Some((restart, ref msg)) = state.fatal {
-            Error::Disconnected { restart, message: msg.clone() }
+            Error::Disconnected {
+                restart,
+                message: msg.clone(),
+            }
         } else {
             Error::Disconnected {
                 restart: false,
@@ -710,7 +796,10 @@ impl TermdHandle {
         let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
         while state.reconnecting {
             if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected { restart, message: msg.clone() });
+                return Err(Error::Disconnected {
+                    restart,
+                    message: msg.clone(),
+                });
             }
             if self.shared.closed_by_client.load(Ordering::Acquire) {
                 return Err(Error::Disconnected {
@@ -724,12 +813,18 @@ impl TermdHandle {
                     message: "timed out waiting for termd reconnect".into(),
                 });
             };
-            let (next_state, _) =
-                self.shared.conn_cv.wait_timeout(state, remaining).expect("conn mutex poisoned");
+            let (next_state, _) = self
+                .shared
+                .conn_cv
+                .wait_timeout(state, remaining)
+                .expect("conn mutex poisoned");
             state = next_state;
         }
         if let Some((restart, ref msg)) = state.fatal {
-            return Err(Error::Disconnected { restart, message: msg.clone() });
+            return Err(Error::Disconnected {
+                restart,
+                message: msg.clone(),
+            });
         }
         Ok(())
     }
@@ -757,7 +852,10 @@ impl TermdHandle {
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected { restart, message: msg.clone() });
+                return Err(Error::Disconnected {
+                    restart,
+                    message: msg.clone(),
+                });
             }
             state.pending.insert(req, reply_tx);
         }
@@ -766,7 +864,10 @@ impl TermdHandle {
             let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
             match writer_guard.as_mut() {
                 Some(stream) => stream.write_all(&wire_bytes),
-                None => Err(io::Error::new(io::ErrorKind::NotConnected, "socket reconnecting")),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "socket reconnecting",
+                )),
             }
         };
 
@@ -783,12 +884,17 @@ impl TermdHandle {
                 }
             }
             if let Some((restart, msg)) = fatal {
-                return Err(Error::Disconnected { restart, message: msg });
+                return Err(Error::Disconnected {
+                    restart,
+                    message: msg,
+                });
             }
             return Err(Error::Io(io_err));
         }
 
-        let remaining = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(1));
+        let remaining = timeout
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(1));
         match reply_rx.recv_timeout(remaining) {
             Ok(Ok(payload)) => serde_json::from_slice(&payload)
                 .map_err(|err| Error::Protocol(format!("{op_name} reply: {err}"))),
@@ -796,7 +902,10 @@ impl TermdHandle {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                 state.pending.remove(&req);
-                Err(Error::Timeout { op: op_name, timeout })
+                Err(Error::Timeout {
+                    op: op_name,
+                    timeout,
+                })
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
         }
@@ -824,7 +933,10 @@ impl std::ops::Deref for Termd {
 
 impl Drop for Termd {
     fn drop(&mut self) {
-        self.handle.shared.closed_by_client.store(true, Ordering::Release);
+        self.handle
+            .shared
+            .closed_by_client
+            .store(true, Ordering::Release);
         self.handle.shared.conn_cv.notify_all();
         if let Ok(mut guard) = self.handle.shared.writer.lock() {
             if let Some(stream) = guard.take() {
@@ -863,7 +975,15 @@ impl Termd {
         let socket_path = target.resolve_socket().map_err(Error::Start)?;
         match dial_once(&socket_path, client_name) {
             Ok((sock, decoder, welcome)) => {
-                return Self::spawn_session(target.clone(), client_name, options, sock, decoder, welcome, wake);
+                return Self::spawn_session(
+                    target.clone(),
+                    client_name,
+                    options,
+                    sock,
+                    decoder,
+                    welcome,
+                    wake,
+                );
             }
             Err(err) if err.is_not_running() => {}
             Err(err) => return Err(err),
@@ -956,7 +1076,15 @@ impl Termd {
     ) -> Result<Termd, Error> {
         let socket_path = target.resolve_socket().map_err(Error::Start)?;
         let (sock, decoder, welcome) = dial_once(&socket_path, client_name)?;
-        Self::spawn_session(target.clone(), client_name, options, sock, decoder, welcome, wake)
+        Self::spawn_session(
+            target.clone(),
+            client_name,
+            options,
+            sock,
+            decoder,
+            welcome,
+            wake,
+        )
     }
 
     /// Returns a `Clone + Send + Sync` handle for issuing requests from other threads.
@@ -981,7 +1109,9 @@ impl Termd {
         let writer_sock = reader_sock.try_clone()?;
         let ctl_sock = reader_sock.try_clone()?;
         let max_frame = welcome.max_frame;
-        let req_ms = u64::try_from(options.request_timeout.as_millis()).unwrap_or(u64::MAX).max(1);
+        let req_ms = u64::try_from(options.request_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let reconn_ms = u64::try_from(options.reconnect_window.as_millis()).unwrap_or(u64::MAX);
 
         let shared = Arc::new(Shared {
@@ -996,7 +1126,10 @@ impl Termd {
                 fatal: None,
             }),
             conn_cv: Condvar::new(),
-            subs: Mutex::new(SubTable { by_handle: BTreeMap::new(), status_follow: None }),
+            subs: Mutex::new(SubTable {
+                by_handle: BTreeMap::new(),
+                status_follow: None,
+            }),
             closed_by_client: AtomicBool::new(false),
             namespace_exiting: AtomicBool::new(false),
             namespace_exit_reason: Mutex::new(None),
@@ -1022,7 +1155,11 @@ impl Termd {
             })
             .map_err(Error::Io)?;
 
-        Ok(Termd { handle: TermdHandle { shared }, events_rx, reader_thread: Some(reader_thread) })
+        Ok(Termd {
+            handle: TermdHandle { shared },
+            events_rx,
+            reader_thread: Some(reader_thread),
+        })
     }
 }
 
@@ -1045,7 +1182,10 @@ fn scrub_spawn_env(cmd: &mut Command) {
 
 /// Connects to `socket_path`, verifies directory ownership/mode and kernel peer UID, and completes
 /// the `HELLO` / `WELCOME` handshake.
-fn dial_once(socket_path: &Path, client_name: &str) -> Result<(UnixStream, FrameDecoder, Welcome), Error> {
+fn dial_once(
+    socket_path: &Path,
+    client_name: &str,
+) -> Result<(UnixStream, FrameDecoder, Welcome), Error> {
     let uid = paths::current_uid();
     paths::check_socket_parent(socket_path, uid)?;
     let mut sock = UnixStream::connect(socket_path)?;
@@ -1058,7 +1198,10 @@ fn dial_once(socket_path: &Path, client_name: &str) -> Result<(UnixStream, Frame
     let _ = sock.set_read_timeout(handshake_limit);
     let _ = sock.set_write_timeout(handshake_limit);
 
-    let hello = Hello { proto: PROTO, client: client_name.to_owned() };
+    let hello = Hello {
+        proto: PROTO,
+        client: client_name.to_owned(),
+    };
     // PROTOCOL.md ("Handshake"): a holder whose brain is failed answers `ERROR brain_failed`
     // immediately upon accept before reading `HELLO`; read the waiting frame even if `write_all`
     // fails so the structured `WireError` surfaces instead of `EPIPE`.
@@ -1140,7 +1283,13 @@ fn send_fire_and_forget_repaint(shared: &Arc<Shared>, handle: u32) {
     let wire_bytes = frame::encode_json(
         ty::REQUEST,
         0,
-        &WireRequest { req, op: WireOp::Repaint { handle, history_rows: None } },
+        &WireRequest {
+            req,
+            op: WireOp::Repaint {
+                handle,
+                history_rows: None,
+            },
+        },
     );
     if let Ok(mut guard) = shared.writer.try_lock() {
         if let Some(stream) = guard.as_mut() {
@@ -1149,13 +1298,15 @@ fn send_fire_and_forget_repaint(shared: &Arc<Shared>, handle: u32) {
         return;
     }
     let shared_clone = Arc::clone(shared);
-    let _ = thread::Builder::new().name("termd-repaint".into()).spawn(move || {
-        if let Ok(mut guard) = shared_clone.writer.lock() {
-            if let Some(stream) = guard.as_mut() {
-                let _ = stream.write_all(&wire_bytes);
+    let _ = thread::Builder::new()
+        .name("termd-repaint".into())
+        .spawn(move || {
+            if let Ok(mut guard) = shared_clone.writer.lock() {
+                if let Some(stream) = guard.as_mut() {
+                    let _ = stream.write_all(&wire_bytes);
+                }
             }
-        }
-    });
+        });
 }
 
 fn reader_loop(
@@ -1206,14 +1357,21 @@ fn reader_loop(
                     let _ = push_event(
                         &events_tx,
                         wake.as_ref(),
-                        Event::Disconnected { restart: planned, message: reason },
+                        Event::Disconnected {
+                            restart: planned,
+                            message: reason,
+                        },
                     );
                     return;
                 }
 
                 begin_reconnecting(&shared, planned, &reason);
-                let prev_instance =
-                    shared.welcome.lock().expect("welcome mutex poisoned").instance.clone();
+                let prev_instance = shared
+                    .welcome
+                    .lock()
+                    .expect("welcome mutex poisoned")
+                    .instance
+                    .clone();
 
                 match reconnect_and_restore(
                     &shared,
@@ -1229,7 +1387,10 @@ fn reader_loop(
                         if !push_event(
                             &events_tx,
                             wake.as_ref(),
-                            Event::Reconnected { restart: planned, generation },
+                            Event::Reconnected {
+                                restart: planned,
+                                generation,
+                            },
                         ) {
                             return;
                         }
@@ -1237,7 +1398,9 @@ fn reader_loop(
                             if !push_event(
                                 &events_tx,
                                 wake.as_ref(),
-                                Event::Closed { handle: dead_handle },
+                                Event::Closed {
+                                    handle: dead_handle,
+                                },
                             ) {
                                 return;
                             }
@@ -1254,7 +1417,10 @@ fn reader_loop(
                         let _ = push_event(
                             &events_tx,
                             wake.as_ref(),
-                            Event::Disconnected { restart: planned, message: fatal_msg },
+                            Event::Disconnected {
+                                restart: planned,
+                                message: fatal_msg,
+                            },
                         );
                         return;
                     }
@@ -1310,7 +1476,13 @@ fn fail_all_pending(shared: &Shared, restart: bool, message: &str, permanent: bo
     shared.conn_cv.notify_all();
 }
 
-type RestoreOutcome = (UnixStream, FrameDecoder, Option<u64>, Vec<u32>, VecDeque<Frame>);
+type RestoreOutcome = (
+    UnixStream,
+    FrameDecoder,
+    Option<u64>,
+    Vec<u32>,
+    VecDeque<Frame>,
+);
 
 fn reconnect_and_restore(
     shared: &Arc<Shared>,
@@ -1342,8 +1514,10 @@ fn reconnect_and_restore(
             if shared.closed_by_client.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let (guard, _) =
-                shared.conn_cv.wait_timeout(state, wait).expect("conn mutex poisoned");
+            let (guard, _) = shared
+                .conn_cv
+                .wait_timeout(state, wait)
+                .expect("conn mutex poisoned");
             drop(guard);
         }
         if shared.closed_by_client.load(Ordering::Acquire) {
@@ -1364,7 +1538,9 @@ fn reconnect_and_restore(
                 break (sock, dec, welcome);
             }
             Err(err) if err.is_not_running() => {
-                return Err("nothing listens any more: the namespace and its terminals are gone".into());
+                return Err(
+                    "nothing listens any more: the namespace and its terminals are gone".into(),
+                );
             }
             // The namespace left while a restart was being ridden.
             Err(Error::Wire(wire)) if wire.code == code::EXITING => return Err(wire.message),
@@ -1387,7 +1563,10 @@ fn reconnect_and_restore(
 
     let (subs_snapshot, status_follow) = {
         let table = shared.subs.lock().expect("subs mutex poisoned");
-        (table.by_handle.values().cloned().collect::<Vec<_>>(), table.status_follow)
+        (
+            table.by_handle.values().cloned().collect::<Vec<_>>(),
+            table.status_follow,
+        )
     };
 
     let mut early_frames = VecDeque::new();
@@ -1401,8 +1580,16 @@ fn reconnect_and_restore(
             role: tracked.role,
             history_rows: (tracked.history_rows > 0).then_some(tracked.history_rows),
             flow: tracked.flow,
-            cols: if tracked.role == Role::Own { tracked.size.map(|s| s.0) } else { None },
-            rows: if tracked.role == Role::Own { tracked.size.map(|s| s.1) } else { None },
+            cols: if tracked.role == Role::Own {
+                tracked.size.map(|s| s.0)
+            } else {
+                None
+            },
+            rows: if tracked.role == Role::Own {
+                tracked.size.map(|s| s.1)
+            } else {
+                None
+            },
         };
         match sync_request_on_socket::<Subscription>(
             shared,
@@ -1478,7 +1665,13 @@ fn reconnect_and_restore(
         shared.conn_cv.notify_all();
     }
 
-    Ok(Some((new_sock, new_decoder, generation, closed_handles, early_frames)))
+    Ok(Some((
+        new_sock,
+        new_decoder,
+        generation,
+        closed_handles,
+        early_frames,
+    )))
 }
 
 fn sync_request_on_socket<T: DeserializeOwned>(
@@ -1545,7 +1738,11 @@ fn route_frame(
                 return push_event(
                     events_tx,
                     wake,
-                    Event::Output { handle: frame.stream, seq, bytes: bytes.to_vec() },
+                    Event::Output {
+                        handle: frame.stream,
+                        seq,
+                        bytes: bytes.to_vec(),
+                    },
                 );
             }
             true
@@ -1653,13 +1850,25 @@ fn route_json_event(
                 return push_event(
                     events_tx,
                     wake,
-                    Event::Size { handle, cols: ev.cols, rows: ev.rows, seq: ev.seq },
+                    Event::Size {
+                        handle,
+                        cols: ev.cols,
+                        rows: ev.rows,
+                        seq: ev.seq,
+                    },
                 );
             }
         }
         "title" => {
             if let Ok(ev) = serde_json::from_slice::<TitleEv>(payload) {
-                return push_event(events_tx, wake, Event::Title { handle, title: ev.title });
+                return push_event(
+                    events_tx,
+                    wake,
+                    Event::Title {
+                        handle,
+                        title: ev.title,
+                    },
+                );
             }
         }
         "modes" => {
@@ -1682,7 +1891,14 @@ fn route_json_event(
         "bell" => return push_event(events_tx, wake, Event::Bell { handle }),
         "pwd" => {
             if let Ok(ev) = serde_json::from_slice::<PwdEv>(payload) {
-                return push_event(events_tx, wake, Event::Pwd { handle, pwd: ev.pwd });
+                return push_event(
+                    events_tx,
+                    wake,
+                    Event::Pwd {
+                        handle,
+                        pwd: ev.pwd,
+                    },
+                );
             }
         }
         "role" => {
@@ -1696,7 +1912,14 @@ fn route_json_event(
                         }
                     }
                 }
-                return push_event(events_tx, wake, Event::Role { handle, role: ev.role });
+                return push_event(
+                    events_tx,
+                    wake,
+                    Event::Role {
+                        handle,
+                        role: ev.role,
+                    },
+                );
             }
         }
         "lagged" => {
@@ -1704,7 +1927,11 @@ fn route_json_event(
                 let alive = push_event(
                     events_tx,
                     wake,
-                    Event::Lagged { handle, dropped: ev.dropped, seq: ev.seq },
+                    Event::Lagged {
+                        handle,
+                        dropped: ev.dropped,
+                        seq: ev.seq,
+                    },
                 );
                 send_fire_and_forget_repaint(shared, handle);
                 return alive;
@@ -1715,7 +1942,12 @@ fn route_json_event(
                 return push_event(
                     events_tx,
                     wake,
-                    Event::Exit { handle, code: ev.code, signal: ev.signal, seq: ev.seq },
+                    Event::Exit {
+                        handle,
+                        code: ev.code,
+                        signal: ev.signal,
+                        seq: ev.seq,
+                    },
                 );
             }
         }
@@ -1731,14 +1963,21 @@ fn route_json_event(
                 return push_event(
                     events_tx,
                     wake,
-                    Event::TermError { handle, code: err.code, message: err.message },
+                    Event::TermError {
+                        handle,
+                        code: err.code,
+                        message: err.message,
+                    },
                 );
             }
         }
         "status" => {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(payload) {
                 // (1.6) A follower's notice that the namespace is leaving; the close is next.
-                if doc.pointer("/daemon/exiting").and_then(serde_json::Value::as_bool) == Some(true)
+                if doc
+                    .pointer("/daemon/exiting")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
                 {
                     if let Ok(mut why) = shared.namespace_exit_reason.lock() {
                         *why = doc
@@ -1753,7 +1992,13 @@ fn route_json_event(
         }
         "upgrade_failed" => {
             if let Ok(ev) = serde_json::from_slice::<UpgradeFailedEv>(payload) {
-                return push_event(events_tx, wake, Event::UpgradeFailed { message: ev.message });
+                return push_event(
+                    events_tx,
+                    wake,
+                    Event::UpgradeFailed {
+                        message: ev.message,
+                    },
+                );
             }
         }
         // Unknown events from future 1.x minors are ignored per PROTOCOL.md ("Events").
@@ -1792,7 +2037,11 @@ mod tests {
         fn new(tag: &str) -> Self {
             let path = PathBuf::from(format!("/tmp/g3d-ut-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path).unwrap();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
             Self(path)
         }
 
@@ -1852,7 +2101,9 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let err = WireError::new(code::BRAIN_FAILED, "brain crashed 5 times");
-            stream.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+            stream
+                .write_all(&frame::encode_json(ty::ERROR, 0, &err))
+                .unwrap();
             thread::sleep(Duration::from_millis(100));
         });
 
@@ -1875,12 +2126,18 @@ mod tests {
             let hello = read_raw_frame(&mut stream, &mut dec).unwrap();
             assert_eq!(hello.ty, ty::HELLO);
             stream
-                .write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-1", 1, 16 << 20)))
+                .write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 16 << 20),
+                ))
                 .unwrap();
 
             // Push a `lagged` event on handle 7.
             let lagged = serde_json::json!({"ev": "lagged", "dropped": 4096, "seq": 8192});
-            stream.write_all(&frame::encode_json(ty::EVENT, 7, &lagged)).unwrap();
+            stream
+                .write_all(&frame::encode_json(ty::EVENT, 7, &lagged))
+                .unwrap();
 
             // Expect the client's reader to automatically send a `repaint` request for handle 7.
             let repaint_req = read_raw_frame(&mut stream, &mut dec).unwrap();
@@ -1912,8 +2169,18 @@ mod tests {
         )
         .unwrap();
 
-        let ev = client.events().recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(ev, Event::Lagged { handle: 7, dropped: 4096, seq: 8192 });
+        let ev = client
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            ev,
+            Event::Lagged {
+                handle: 7,
+                dropped: 4096,
+                seq: 8192
+            }
+        );
         // `push_event` sends on `events_tx` and then invokes `wake` before sending `repaint`,
         // so waiting for `repaint_rx` orders `wake()` strictly before reading `wakes`.
         repaint_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1934,7 +2201,11 @@ mod tests {
             let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
             // max_frame = 1084 -> max_chunk = (1084 - 1024) / 6 = 10 bytes per chunk!
             stream
-                .write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-1", 1, 1084)))
+                .write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 1084),
+                ))
                 .unwrap();
 
             let mut received = Vec::new();
@@ -1942,7 +2213,10 @@ mod tests {
                 let val: serde_json::Value = serde_json::from_slice(&req_frame.payload).unwrap();
                 assert_eq!(val["op"], "paste");
                 let text = val["text"].as_str().unwrap().to_owned();
-                let more = val.get("more").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let more = val
+                    .get("more")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 let req_id = val["req"].as_u64().unwrap();
                 stream
                     .write_all(&frame::encode_json(
@@ -1960,12 +2234,16 @@ mod tests {
             let _ = read_raw_frame(&mut stream, &mut dec);
         });
 
-        let client = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         let sample = "héllo-world-from-chunked-paste!";
         client.paste(9, sample).unwrap();
 
         let chunks = chunks_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(chunks.len() >= 3, "expected multiple chunks, got {chunks:?}");
+        assert!(
+            chunks.len() >= 3,
+            "expected multiple chunks, got {chunks:?}"
+        );
         for (_, more) in &chunks[..chunks.len() - 1] {
             assert!(*more);
         }
@@ -1986,7 +2264,11 @@ mod tests {
             let mut dec = FrameDecoder::default();
             let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
             stream
-                .write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-1", 1, 16 << 20)))
+                .write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 16 << 20),
+                ))
                 .unwrap();
             // Swallow first request without replying; answer second request (`ping`).
             let first = read_raw_frame(&mut stream, &mut dec).unwrap();
@@ -2011,11 +2293,18 @@ mod tests {
             request_timeout: Duration::from_millis(80),
             ..ConnectOptions::default()
         };
-        let client =
-            Termd::connect_with(&Target::socket(scratch.socket()), "ut", opts, Box::new(|| {}))
-                .unwrap();
+        let client = Termd::connect_with(
+            &Target::socket(scratch.socket()),
+            "ut",
+            opts,
+            Box::new(|| {}),
+        )
+        .unwrap();
         let err = client.list().unwrap_err();
-        assert!(matches!(err, Error::Timeout { op: "list", .. }), "got {err:?}");
+        assert!(
+            matches!(err, Error::Timeout { op: "list", .. }),
+            "got {err:?}"
+        );
 
         client.set_request_timeout(Duration::from_secs(2));
         client.ping().unwrap();
@@ -2033,8 +2322,12 @@ mod tests {
             let (mut s1, _) = listener.accept().unwrap();
             let mut dec1 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("same-inst", 1, 16 << 20)))
-                .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("same-inst", 1, 16 << 20),
+            ))
+            .unwrap();
 
             let sub_frame = read_raw_frame(&mut s1, &mut dec1).unwrap();
             let sub_val: serde_json::Value = serde_json::from_slice(&sub_frame.payload).unwrap();
@@ -2054,8 +2347,12 @@ mod tests {
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("same-inst", 2, 16 << 20)))
-                .unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("same-inst", 2, 16 << 20),
+            ))
+            .unwrap();
 
             let resub = read_raw_frame(&mut s2, &mut dec2).unwrap();
             let resub_val: serde_json::Value = serde_json::from_slice(&resub.payload).unwrap();
@@ -2085,7 +2382,12 @@ mod tests {
             .unwrap();
             s2.write_all(&frame::encode_repaint(
                 4,
-                frame::RepaintHead { seq: 10, cols: 80, rows: 24, flags: 0 },
+                frame::RepaintHead {
+                    seq: 10,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
                 b"restored",
             ))
             .unwrap();
@@ -2093,14 +2395,29 @@ mod tests {
             let _ = read_raw_frame(&mut s2, &mut dec2);
         });
 
-        let client = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        let sub = client.subscribe("t1", Role::Own, Some((80, 24)), 0).unwrap();
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe("t1", Role::Own, Some((80, 24)), 0)
+            .unwrap();
         assert_eq!(sub.handle, 4);
 
-        let ev1 = client.events().recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev1, Event::Reconnected { restart: false, generation: Some(2) });
+        let ev1 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            ev1,
+            Event::Reconnected {
+                restart: false,
+                generation: Some(2)
+            }
+        );
 
-        let ev2 = client.events().recv_timeout(Duration::from_secs(3)).unwrap();
+        let ev2 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
         assert_eq!(
             ev2,
             Event::Repaint {
@@ -2133,7 +2450,11 @@ mod tests {
             assert_eq!(hello_frame.ty, ty::HELLO);
             let hello: serde_json::Value = serde_json::from_slice(&hello_frame.payload).unwrap();
             stream
-                .write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-1", 1, 16 << 20)))
+                .write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 16 << 20),
+                ))
                 .unwrap();
             for _ in 0..requests {
                 let request = read_raw_frame(&mut stream, &mut dec).unwrap();
@@ -2148,7 +2469,9 @@ mod tests {
                     }),
                     _ => serde_json::json!({"req": body["req"], "ok": true}),
                 };
-                stream.write_all(&frame::encode_json(ty::REPLY, 0, &reply)).unwrap();
+                stream
+                    .write_all(&frame::encode_json(ty::REPLY, 0, &reply))
+                    .unwrap();
             }
             script(&mut stream);
             drop(stream);
@@ -2168,26 +2491,50 @@ mod tests {
 
     #[test]
     fn error_exiting_ends_at_once_with_the_daemons_message_and_no_reconnect() {
-        const LEAVING: &str = "the namespace is leaving (stop): its terminals are ended and nothing will listen here";
+        const LEAVING: &str =
+            "the namespace is leaving (stop): its terminals are ended and nothing will listen here";
         let scratch = ScratchDir::new("exiting");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = leaving_daemon(listener, 1, |stream| {
             // Behind what was already queued for the connection: its terminal's last frame.
-            stream.write_all(&frame::encode_output(4, 7, b"bye")).unwrap();
+            stream
+                .write_all(&frame::encode_output(4, 7, b"bye"))
+                .unwrap();
             let leaving = WireError::new(code::EXITING, LEAVING);
-            stream.write_all(&frame::encode_json(ty::ERROR, 0, &leaving)).unwrap();
+            stream
+                .write_all(&frame::encode_json(ty::ERROR, 0, &leaving))
+                .unwrap();
         });
 
-        let client = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        client.subscribe("t1", Role::Own, Some((80, 24)), 0).unwrap();
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        client
+            .subscribe("t1", Role::Own, Some((80, 24)), 0)
+            .unwrap();
         let told = Instant::now();
-        let last = client.events().recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(last, Event::Output { handle: 4, seq: 7, bytes: b"bye".to_vec() });
+        let last = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            last,
+            Event::Output {
+                handle: 4,
+                seq: 7,
+                bytes: b"bye".to_vec()
+            }
+        );
         // No backoff before it: the first reconnect attempt would wait 100 ms.
-        let ended = client.events().recv_timeout(Duration::from_millis(90)).unwrap();
+        let ended = client
+            .events()
+            .recv_timeout(Duration::from_millis(90))
+            .unwrap();
         assert_eq!(
             ended,
-            Event::Disconnected { restart: false, message: LEAVING.to_owned() },
+            Event::Disconnected {
+                restart: false,
+                message: LEAVING.to_owned()
+            },
             "after {:?}",
             told.elapsed()
         );
@@ -2199,8 +2546,15 @@ mod tests {
         );
 
         let (hello, reconnects) = server.join().unwrap();
-        assert_eq!(reconnects, 0, "`exiting` means there is nothing to reconnect to");
-        assert_eq!(hello["proto"], serde_json::json!([1, 6]), "the HELLO this client sends");
+        assert_eq!(
+            reconnects, 0,
+            "`exiting` means there is nothing to reconnect to"
+        );
+        assert_eq!(
+            hello["proto"],
+            serde_json::json!([1, 6]),
+            "the HELLO this client sends"
+        );
     }
 
     /// A connection that follows the status document, closed after a document whose
@@ -2222,15 +2576,23 @@ mod tests {
                 if let (true, Some(why)) = (last, exit_reason) {
                     doc["daemon"]["exit_reason"] = serde_json::json!(why);
                 }
-                stream.write_all(&frame::encode_json(ty::EVENT, 0, &doc)).unwrap();
+                stream
+                    .write_all(&frame::encode_json(ty::EVENT, 0, &doc))
+                    .unwrap();
             }
         });
 
-        let client = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        client.subscribe("t1", Role::Own, Some((80, 24)), 0).unwrap();
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        client
+            .subscribe("t1", Role::Own, Some((80, 24)), 0)
+            .unwrap();
         client.status_follow(Some(500)).unwrap();
         for _ in 0..2 {
-            let doc = client.events().recv_timeout(Duration::from_secs(3)).unwrap();
+            let doc = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
             assert!(matches!(doc, Event::Status(_)), "got {doc:?}");
         }
         let mut after = Vec::new();
@@ -2249,12 +2611,22 @@ mod tests {
         let (after, reconnects) = follower_closed_after_a_document("exitdoc", true, None);
         assert_eq!(
             after,
-            vec![Event::Disconnected { restart: false, message: NAMESPACE_LEFT.to_owned() }]
+            vec![Event::Disconnected {
+                restart: false,
+                message: NAMESPACE_LEFT.to_owned()
+            }]
         );
-        assert_eq!(reconnects, 0, "a namespace that said it was leaving is not redialled");
+        assert_eq!(
+            reconnects, 0,
+            "a namespace that said it was leaving is not redialled"
+        );
 
         // With the reason, the message carries it as the daemon's own `ERROR` does.
-        for (tag, why) in [("exitstop", "stop"), ("exitterm", "sigterm"), ("exitidle", "idle")] {
+        for (tag, why) in [
+            ("exitstop", "stop"),
+            ("exitterm", "sigterm"),
+            ("exitidle", "idle"),
+        ] {
             let (after, reconnects) = follower_closed_after_a_document(tag, true, Some(why));
             assert_eq!(
                 after,
@@ -2273,21 +2645,37 @@ mod tests {
 
         // The same close after a document that did not say so is a crash: ride it.
         let (after, reconnects) = follower_closed_after_a_document("crashdoc", false, None);
-        assert_eq!(after, Vec::new(), "no verdict while the reconnect window is open");
-        assert!(reconnects >= 1, "a bare close is redialled: {reconnects} attempt(s)");
+        assert_eq!(
+            after,
+            Vec::new(),
+            "no verdict while the reconnect window is open"
+        );
+        assert!(
+            reconnects >= 1,
+            "a bare close is redialled: {reconnects} attempt(s)"
+        );
     }
 
     #[test]
     fn any_1_x_welcome_is_accepted_and_another_major_is_not() {
-        for (tag, proto, accepted) in [("w15", [1, 5], true), ("w19", [1, 9], true), ("w20", [2, 0], false)] {
+        for (tag, proto, accepted) in [
+            ("w15", [1, 5], true),
+            ("w19", [1, 9], true),
+            ("w20", [2, 0], false),
+        ] {
             let scratch = ScratchDir::new(tag);
             let listener = UnixListener::bind(scratch.socket()).unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut dec = FrameDecoder::default();
                 let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
-                let welcome = Welcome { proto, ..mock_welcome("inst-1", 1, 16 << 20) };
-                stream.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
+                let welcome = Welcome {
+                    proto,
+                    ..mock_welcome("inst-1", 1, 16 << 20)
+                };
+                stream
+                    .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                    .unwrap();
                 let _ = read_raw_frame(&mut stream, &mut dec);
             });
             let outcome = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {}));

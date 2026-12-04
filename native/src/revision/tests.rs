@@ -29,7 +29,11 @@ fn action(tool_id: &str, file_path: &str, kind: FileActionKind, summary: &str) -
 }
 
 fn replace(old: &str, new: &str) -> Vec<Replacement> {
-    vec![Replacement { old: old.to_string(), new: new.to_string(), all: false }]
+    vec![Replacement {
+        old: old.to_string(),
+        new: new.to_string(),
+        all: false,
+    }]
 }
 
 #[test]
@@ -75,7 +79,7 @@ fn test_line_diff_computation() {
     let head = "apple\nblueberry\ncherry\ndate\n";
 
     let (stats, hunks) = compute_line_diff(base, head);
-    assert_eq!(stats.added, 2);   // blueberry, date
+    assert_eq!(stats.added, 2); // blueberry, date
     assert_eq!(stats.removed, 1); // banana
     assert_eq!(hunks.len(), 1);
 }
@@ -191,7 +195,15 @@ fn test_backward_reconstruction_via_disk_resolver() {
         ],
     }];
 
-    let edit = FileActionRecord { hunks, ..action("t_edit", "src/foo.rs", FileActionKind::Edit, "Update println") };
+    let edit = FileActionRecord {
+        hunks,
+        ..action(
+            "t_edit",
+            "src/foo.rs",
+            FileActionKind::Edit,
+            "Update println",
+        )
+    };
 
     engine.ingest_file_action(1, &edit);
 
@@ -214,15 +226,34 @@ fn test_engine_ingest_session_events() {
         .prompt("p0", 1, "Create lib.rs")
         .write("t1", 1, "lib.rs", "pub fn a() -> u32 { 1 }")
         .prompt("p1", 2, "Modify lib.rs")
-        .edit("t2", 2, "lib.rs", ("1", "2"), "pub fn a() -> u32 { 2 }", json!({
-            "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
-            "lines": ["-pub fn a() -> u32 { 1 }", "+pub fn a() -> u32 { 2 }"]
-        }));
+        .edit(
+            "t2",
+            2,
+            "lib.rs",
+            ("1", "2"),
+            "pub fn a() -> u32 { 2 }",
+            json!({
+                "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                "lines": ["-pub fn a() -> u32 { 1 }", "+pub fn a() -> u32 { 2 }"]
+            }),
+        );
     let engine = RevisionEngine::for_session(&stream.session());
 
     let hist = engine.history("lib.rs").expect("lib.rs history");
     assert_eq!(hist.count(), 2);
-    assert_eq!(hist.get(0).unwrap().text.as_str(), "pub fn a() -> u32 { 1 }");
-    assert_eq!(hist.get(1).unwrap().text.as_str(), "pub fn a() -> u32 { 2 }");
-    assert_eq!((hist.get(1).unwrap().turn_index, hist.get(1).unwrap().event_index), (1, Some(3)));
+    assert_eq!(
+        hist.get(0).unwrap().text.as_str(),
+        "pub fn a() -> u32 { 1 }"
+    );
+    assert_eq!(
+        hist.get(1).unwrap().text.as_str(),
+        "pub fn a() -> u32 { 2 }"
+    );
+    assert_eq!(
+        (
+            hist.get(1).unwrap().turn_index,
+            hist.get(1).unwrap().event_index
+        ),
+        (1, Some(3))
+    );
 }

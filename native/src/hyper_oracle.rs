@@ -70,15 +70,13 @@ use std::sync::Arc;
 use crate::atlas::TrieTable;
 use crate::fold::{self, ClusterMode, F_LEADER};
 use crate::glyph_scene::GlyphInstance;
-use glyph_field_derived::DerivedSlot;
 use crate::layout::{
     compact_records_into, diff_backends, BackendOutput, GlyphArena, GlyphRecord, ItemParams,
     ItemPlacement, LayoutGlyphs, LayoutItem, Paint, DEFAULT_COLOR_PACKED,
 };
-use crate::layout_hyper::{
-    device_pass2_derived_on_host, rederive_item_records, HyperLayout,
-};
+use crate::layout_hyper::{device_pass2_derived_on_host, rederive_item_records, HyperLayout};
 use crate::text::ResolveGlyph;
+use glyph_field_derived::DerivedSlot;
 
 /// One item: its own byte buffer, its params, and a name to report it by.
 pub struct CorpusItem {
@@ -119,7 +117,11 @@ fn params_of_fixture_item(it: &fold::Item) -> ItemParams {
         // NaN on the wire is UNSET, and no layout reads this lane
         // (`fold::tests::paginate_ignores_page_line_height`); the seam's
         // validate refuses a NaN anyway, so it crosses as the repo's 0.0.
-        page_line_height: if it.page_line_height.is_nan() { 0.0 } else { it.page_line_height },
+        page_line_height: if it.page_line_height.is_nan() {
+            0.0
+        } else {
+            it.page_line_height
+        },
     }
 }
 
@@ -170,7 +172,11 @@ pub fn load_corpus(path: &Path, cluster_mode: ClusterMode) -> Result<Corpus, Str
 /// with no items are refused here, not compared. `tab_width` (2026-10-11),
 /// like the cluster mode, applies to directory and text inputs; a fixture
 /// carries its own params, and the oracle that recorded it has no tab stops.
-pub fn load_corpus_with_tabs(path: &Path, cluster_mode: ClusterMode, tab_width: fold::TabWidth) -> Result<Corpus, String> {
+pub fn load_corpus_with_tabs(
+    path: &Path,
+    cluster_mode: ClusterMode,
+    tab_width: fold::TabWidth,
+) -> Result<Corpus, String> {
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -178,7 +184,10 @@ pub fn load_corpus_with_tabs(path: &Path, cluster_mode: ClusterMode, tab_width: 
     if path.is_dir() {
         let walk = crate::repo::walk_repo(path);
         if walk.files.is_empty() {
-            return Err(format!("{}: no files walked — refusing an empty corpus", path.display()));
+            return Err(format!(
+                "{}: no files walked — refusing an empty corpus",
+                path.display()
+            ));
         }
         let rp = repo_params(cluster_mode, tab_width);
         let items = walk
@@ -186,10 +195,17 @@ pub fn load_corpus_with_tabs(path: &Path, cluster_mode: ClusterMode, tab_width: 
             .into_iter()
             .map(|f| {
                 let params = crate::repo::file_item_params(&rp, f.bytes.len(), f.newline_count);
-                CorpusItem { label: format!("{name}/{}", f.rel_path), bytes: f.bytes, params }
+                CorpusItem {
+                    label: format!("{name}/{}", f.rel_path),
+                    bytes: f.bytes,
+                    params,
+                }
             })
             .collect();
-        return Ok(Corpus { name: format!("{name}/ [{cluster_mode:?}]"), items });
+        return Ok(Corpus {
+            name: format!("{name}/ [{cluster_mode:?}]"),
+            items,
+        });
     }
     if name.ends_with(".pipe.bin") {
         let fx = crate::fixture::load_pipe_fixture(path)?;
@@ -214,10 +230,15 @@ pub fn load_corpus_with_tabs(path: &Path, cluster_mode: ClusterMode, tab_width: 
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-    let params = crate::repo::file_item_params(&repo_params(cluster_mode, tab_width), bytes.len(), newlines);
+    let params =
+        crate::repo::file_item_params(&repo_params(cluster_mode, tab_width), bytes.len(), newlines);
     Ok(Corpus {
         name: format!("{name} [{cluster_mode:?}]"),
-        items: vec![CorpusItem { label: name, bytes, params }],
+        items: vec![CorpusItem {
+            label: name,
+            bytes,
+            params,
+        }],
     })
 }
 
@@ -237,7 +258,12 @@ pub fn reference_item(bytes: &[u8], params: &ItemParams, trie: &TrieTable) -> Re
     let it = fold_item_of(params, bytes.len());
     let r = fold::run_pipeline(bytes, trie, &[it]);
     let s = &r.slots;
-    let mut out = Reference { records: Vec::new(), record_bytes: Vec::new(), heads: 0, ascii_heads: 0 };
+    let mut out = Reference {
+        records: Vec::new(),
+        record_bytes: Vec::new(),
+        heads: 0,
+        ascii_heads: 0,
+    };
     for id in 0..bytes.len() {
         if s.flags(id) & F_LEADER == 0 {
             continue;
@@ -260,7 +286,11 @@ pub fn reference_item(bytes: &[u8], params: &ItemParams, trie: &TrieTable) -> Re
 }
 
 fn record_bit_eq(a: &GlyphRecord, b: &GlyphRecord) -> bool {
-    a.counts == b.counts && a.measures.iter().zip(b.measures.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    a.counts == b.counts
+        && a.measures
+            .iter()
+            .zip(b.measures.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 fn show_record(r: &GlyphRecord) -> String {
@@ -318,9 +348,18 @@ pub fn diff_item(
     ref_place: &ItemPlacement,
     hyper_place: &ItemPlacement,
 ) -> ItemDiff {
-    let mut d = ItemDiff { records: reference.records.len(), instances: ref_instances.len(), ..Default::default() };
+    let mut d = ItemDiff {
+        records: reference.records.len(),
+        instances: ref_instances.len(),
+        ..Default::default()
+    };
     let n = reference.records.len().min(hyper_records.len());
-    for (i, (r, h)) in reference.records.iter().zip(hyper_records.iter()).enumerate() {
+    for (i, (r, h)) in reference
+        .records
+        .iter()
+        .zip(hyper_records.iter())
+        .enumerate()
+    {
         if !record_bit_eq(r, h) {
             d.record_bad += 1;
             if d.first.is_none() {
@@ -373,7 +412,9 @@ pub fn diff_item(
     d.instance_bad += ref_instances.len().abs_diff(hyper_instances.len());
     d.placement_bad = !ref_place.bit_eq(hyper_place);
     if d.placement_bad && d.first.is_none() {
-        d.first = Some(format!("placement: oracle-backed fold {ref_place:?} | HyperLayout {hyper_place:?}"));
+        d.first = Some(format!(
+            "placement: oracle-backed fold {ref_place:?} | HyperLayout {hyper_place:?}"
+        ));
     }
     d
 }
@@ -393,7 +434,11 @@ pub struct DeviceItemDiff {
 fn derived_slot_of(i: &GlyphInstance, p: &ItemParams) -> DerivedSlot {
     let wrap = fold::wrap_segment_of(i.col as i64, p.wrap_width as i64, false);
     // The row lane carries the column page (glyph_field_derived::derive).
-    let x_page = if p.has_page && p.page_cols > 0 { i.col / p.page_cols as u32 } else { 0 };
+    let x_page = if p.has_page && p.page_cols > 0 {
+        i.col / p.page_cols as u32
+    } else {
+        0
+    };
     DerivedSlot::with_item_and_group(
         i.pos[0],
         glyph_field_derived::pack_row(i.row, x_page),
@@ -427,7 +472,10 @@ pub fn diff_device_item(
     };
     for (i, r) in ref_instances.iter().enumerate() {
         let want = derived_slot_of(r, params);
-        if derived.get(i).is_none_or(|got| bytemuck::bytes_of(got) != bytemuck::bytes_of(&want)) {
+        if derived
+            .get(i)
+            .is_none_or(|got| bytemuck::bytes_of(got) != bytemuck::bytes_of(&want))
+        {
             d.derived_bad += 1;
             if d.first.is_none() {
                 d.first = Some(format!(
@@ -537,7 +585,9 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
     // HyperLayout, production host path (no device): Pass 1 + Pass 2.
     let mut hyper = HyperLayout::with_trie(Arc::clone(trie));
     let mut hyper_arena = GlyphArena::new();
-    let hyper_places = hyper.layout_items(&items, &mut hyper_arena).map_err(|e| e.to_string())?;
+    let hyper_places = hyper
+        .layout_items(&items, &mut hyper_arena)
+        .map_err(|e| e.to_string())?;
 
     // HyperLayout, production DEVICE Pass 2 (what a GPU load runs), written
     // into host memory (see the module header).
@@ -550,7 +600,12 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
     let mut hyper_recs = Vec::with_capacity(items.len());
     for (i, c) in corpus.items.iter().enumerate() {
         let r = reference_item(&c.bytes, &c.params, trie);
-        ref_places.push(compact_records_into(&r.records, Paint::Flat(DEFAULT_COLOR_PACKED), i as u32, &mut ref_arena));
+        ref_places.push(compact_records_into(
+            &r.records,
+            Paint::Flat(DEFAULT_COLOR_PACKED),
+            i as u32,
+            &mut ref_arena,
+        ));
         refs.push(r);
         // The recording path's records, item by item — what
         // `VerifyLayout::layout_items_recording` concatenates.
@@ -571,15 +626,28 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
             .map(|(i, c)| {
                 if past_a_lane.binary_search(&i).is_ok() {
                     let empty = reference_item(&[], &c.params, trie);
-                    compact_records_into(&empty.records, Paint::Flat(DEFAULT_COLOR_PACKED), i as u32, &mut arena)
+                    compact_records_into(
+                        &empty.records,
+                        Paint::Flat(DEFAULT_COLOR_PACKED),
+                        i as u32,
+                        &mut arena,
+                    )
                 } else {
-                    compact_records_into(&refs[i].records, Paint::Flat(DEFAULT_COLOR_PACKED), i as u32, &mut arena)
+                    compact_records_into(
+                        &refs[i].records,
+                        Paint::Flat(DEFAULT_COLOR_PACKED),
+                        i as u32,
+                        &mut arena,
+                    )
                 }
             })
             .collect()
     });
 
-    let mut out = CorpusDiff { items: items.len(), ..Default::default() };
+    let mut out = CorpusDiff {
+        items: items.len(),
+        ..Default::default()
+    };
     let (ri, hi) = (ref_arena.instances(), hyper_arena.instances());
     for (i, c) in corpus.items.iter().enumerate() {
         let (rp, hp) = (&ref_places[i], &hyper_places[i]);
@@ -589,7 +657,15 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
             all[s..e].to_vec()
         };
         let ref_inst = slice(ri, rp);
-        let d = diff_item(&c.bytes, &refs[i], &hyper_recs[i], &ref_inst, &slice(hi, hp), rp, hp);
+        let d = diff_item(
+            &c.bytes,
+            &refs[i],
+            &hyper_recs[i],
+            &ref_inst,
+            &slice(hi, hp),
+            rp,
+            hp,
+        );
         out.records += d.records;
         out.instances += d.instances;
         out.record_bad += d.record_bad;
@@ -633,9 +709,13 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
         } else {
             let slots = &derived_slots[span(ddp, derived_slots.len())];
             for slot in slots {
-                out.device_max_x_page = out.device_max_x_page.max(glyph_field_derived::x_page_of(slot.row));
+                out.device_max_x_page = out
+                    .device_max_x_page
+                    .max(glyph_field_derived::x_page_of(slot.row));
             }
-            diff_device_item(&c.bytes, &c.params, &refs[i], &ref_inst, device_rp, slots, ddp)
+            diff_device_item(
+                &c.bytes, &c.params, &refs[i], &ref_inst, device_rp, slots, ddp,
+            )
         };
         out.device_derived_bad += dd.derived_bad;
         out.device_placement_bad += dd.placement_bad;
@@ -645,18 +725,35 @@ pub fn diff_corpus(corpus: &Corpus, trie: &Arc<TrieTable>) -> Result<CorpusDiff,
     }
     out.device_slots = derived_slots.len();
 
-    let ref_all: Vec<GlyphRecord> = refs.iter().flat_map(|r| r.records.iter().copied()).collect();
+    let ref_all: Vec<GlyphRecord> = refs
+        .iter()
+        .flat_map(|r| r.records.iter().copied())
+        .collect();
     let hyper_all: Vec<GlyphRecord> = hyper_recs.into_iter().flatten().collect();
     out.seam = diff_backends(
-        &BackendOutput { name: "oracle-backed fold", placements: &ref_places, instances: ri, records: &ref_all },
-        &BackendOutput { name: hyper.name(), placements: &hyper_places, instances: hi, records: &hyper_all },
+        &BackendOutput {
+            name: "oracle-backed fold",
+            placements: &ref_places,
+            instances: ri,
+            records: &ref_all,
+        },
+        &BackendOutput {
+            name: hyper.name(),
+            placements: &hyper_places,
+            instances: hi,
+            records: &hyper_all,
+        },
     )
     .map(|_| ());
     Ok(out)
 }
 
 /// `--hyper-oracle-check`: every path, both ways, then a verdict. Exits.
-pub fn run_hyper_oracle_check(paths: &[PathBuf], cluster_mode: ClusterMode, tab_width: fold::TabWidth) -> ! {
+pub fn run_hyper_oracle_check(
+    paths: &[PathBuf],
+    cluster_mode: ClusterMode,
+    tab_width: fold::TabWidth,
+) -> ! {
     let strict = std::env::var("GLYPH_HYPER_ORACLE_STRICT").is_ok_and(|v| v == "1");
     let trie = crate::default_trie();
     let mut total = CorpusDiff::default();
@@ -673,7 +770,10 @@ pub fn run_hyper_oracle_check(paths: &[PathBuf], cluster_mode: ClusterMode, tab_
         let d = match diff_corpus(&corpus, &trie) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("hyper-oracle FAIL: {}: HyperLayout refused the corpus: {e}", corpus.name);
+                eprintln!(
+                    "hyper-oracle FAIL: {}: HyperLayout refused the corpus: {e}",
+                    corpus.name
+                );
                 std::process::exit(1);
             }
         };
@@ -737,7 +837,10 @@ pub fn run_hyper_oracle_check(paths: &[PathBuf], cluster_mode: ClusterMode, tab_
     // Anti-vacuity before the verdict: a differ that compared nothing passes
     // loudest.
     if total.records == 0 {
-        eprintln!("hyper-oracle FAIL: compared nothing — {} items, 0 records", total.items);
+        eprintln!(
+            "hyper-oracle FAIL: compared nothing — {} items, 0 records",
+            total.items
+        );
         std::process::exit(1);
     }
     if total.device_slots == 0 {
@@ -808,7 +911,11 @@ mod tests {
     fn corpus_of(text: &[u8], params: ItemParams) -> Corpus {
         Corpus {
             name: "t".into(),
-            items: vec![CorpusItem { label: "t".into(), bytes: text.to_vec(), params }],
+            items: vec![CorpusItem {
+                label: "t".into(),
+                bytes: text.to_vec(),
+                params,
+            }],
         }
     }
 
@@ -819,14 +926,31 @@ mod tests {
         // trivial ones. If this goes red, the instrument (or HyperLayout's
         // ASCII path) is wrong, not the sequence class.
         let rp = repo_params(ClusterMode::Cluster, fold::TabWidth::ONE_CELL);
-        let text = b"fn main() {\n    let x = 1; // a comment that is long enough to wrap twice over\n}\n";
+        let text =
+            b"fn main() {\n    let x = 1; // a comment that is long enough to wrap twice over\n}\n";
         let params = crate::repo::file_item_params(&rp, text.len(), 3);
         let d = diff_corpus(&corpus_of(text, params), &crate::default_trie()).expect("layout");
         assert!(d.records > 0 && d.instances > 0, "compared nothing");
-        assert_eq!(d.device_slots, d.instances, "the device tier emitted a different survivor count");
-        assert_eq!(d.device_lane_items, 0, "nothing here is past a Derived lane");
-        assert_eq!((d.record_bad, d.instance_bad, d.placement_bad), (0, 0, 0), "{:?}", d.firsts);
-        assert_eq!((d.device_derived_bad, d.device_placement_bad), (0, 0), "{:?}", d.firsts);
+        assert_eq!(
+            d.device_slots, d.instances,
+            "the device tier emitted a different survivor count"
+        );
+        assert_eq!(
+            d.device_lane_items, 0,
+            "nothing here is past a Derived lane"
+        );
+        assert_eq!(
+            (d.record_bad, d.instance_bad, d.placement_bad),
+            (0, 0, 0),
+            "{:?}",
+            d.firsts
+        );
+        assert_eq!(
+            (d.device_derived_bad, d.device_placement_bad),
+            (0, 0),
+            "{:?}",
+            d.firsts
+        );
         assert!(d.seam.is_ok(), "{:?}", d.seam);
     }
 
@@ -846,15 +970,28 @@ mod tests {
             let rp = repo_params(mode, fold::TabWidth::ONE_CELL);
             let params = crate::repo::file_item_params(&rp, text.len(), 2);
             let d = diff_corpus(&corpus_of(text.as_bytes(), params), &trie).expect("layout");
-            assert!(d.records > 0 && d.device_tier_is_whole(), "{mode:?}: compared nothing");
-            assert_eq!((d.record_bad, d.instance_bad, d.placement_bad), (0, 0, 0), "{mode:?}: {:?}", d.firsts);
+            assert!(
+                d.records > 0 && d.device_tier_is_whole(),
+                "{mode:?}: compared nothing"
+            );
+            assert_eq!(
+                (d.record_bad, d.instance_bad, d.placement_bad),
+                (0, 0, 0),
+                "{mode:?}: {:?}",
+                d.firsts
+            );
             assert_eq!(
                 (d.device_derived_bad, d.device_placement_bad),
                 (0, 0),
                 "{mode:?}: {:?}",
                 d.firsts
             );
-            assert_eq!(d.ascii_heads >= 4, want_heads, "{mode:?}: {} ASCII-led heads", d.ascii_heads);
+            assert_eq!(
+                d.ascii_heads >= 4,
+                want_heads,
+                "{mode:?}: {} ASCII-led heads",
+                d.ascii_heads
+            );
         }
     }
 
@@ -917,13 +1054,27 @@ mod tests {
                     items: texts
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| CorpusItem { label: format!("text {i}"), bytes: t.as_bytes().to_vec(), params })
+                        .map(|(i, t)| CorpusItem {
+                            label: format!("text {i}"),
+                            bytes: t.as_bytes().to_vec(),
+                            params,
+                        })
                         .collect(),
                 };
                 let d = diff_corpus(&corpus, &trie).expect("layout");
-                let at = format!("{mode:?} rows {rows} cols {cols} scroll {scroll} wide {wide} wrap {wrap}");
-                assert!(d.records > 0 && d.device_tier_is_whole(), "{at}: compared nothing");
-                assert_eq!((d.record_bad, d.instance_bad, d.placement_bad), (0, 0, 0), "{at}: {:?}", d.firsts);
+                let at = format!(
+                    "{mode:?} rows {rows} cols {cols} scroll {scroll} wide {wide} wrap {wrap}"
+                );
+                assert!(
+                    d.records > 0 && d.device_tier_is_whole(),
+                    "{at}: compared nothing"
+                );
+                assert_eq!(
+                    (d.record_bad, d.instance_bad, d.placement_bad),
+                    (0, 0, 0),
+                    "{at}: {:?}",
+                    d.firsts
+                );
                 assert_eq!(
                     (d.device_derived_bad, d.device_placement_bad),
                     (0, 0),
@@ -934,7 +1085,10 @@ mod tests {
                 compared += d.instances;
             }
         }
-        assert!(compared > 2000, "the grid compared only {compared} instances");
+        assert!(
+            compared > 2000,
+            "the grid compared only {compared} instances"
+        );
     }
 
     /// The Derived field's vertex stage, the one lane the oracle cannot see
@@ -1010,16 +1164,27 @@ mod tests {
                 let mut arena = GlyphArena::new();
                 for (i, it) in items.iter().enumerate() {
                     let r = reference_item(it.bytes, &it.params, &trie);
-                    compact_records_into(&r.records, Paint::Flat(DEFAULT_COLOR_PACKED), i as u32, &mut arena);
+                    compact_records_into(
+                        &r.records,
+                        Paint::Flat(DEFAULT_COLOR_PACKED),
+                        i as u32,
+                        &mut arena,
+                    );
                 }
                 let reference = arena.instances();
                 let (derived, _, past_a_lane) = device_pass2_derived_on_host(&items, &trie);
-                assert!(past_a_lane.is_empty(), "these short texts fit every Derived lane: {past_a_lane:?}");
+                assert!(
+                    past_a_lane.is_empty(),
+                    "these short texts fit every Derived lane: {past_a_lane:?}"
+                );
                 assert_eq!(reference.len(), derived.len());
                 let gpu = glyph_field::ItemParamsGpu::from(&params);
-                let at = format!("{mode:?} rows {rows} cols {cols} scroll {scroll} wide {wide} wrap {wrap}");
+                let at = format!(
+                    "{mode:?} rows {rows} cols {cols} scroll {scroll} wide {wide} wrap {wrap}"
+                );
                 for (k, (r, d)) in reference.iter().zip(derived.iter()).enumerate() {
-                    let [y, z] = glyph_field_derived::derive_yz(d.row, d.wrap_segment() as u32, &gpu);
+                    let [y, z] =
+                        glyph_field_derived::derive_yz(d.row, d.wrap_segment() as u32, &gpu);
                     for (name, got, want) in [("y", y, r.pos[1]), ("z", z, r.pos[2])] {
                         // The shader's f32 fma chain against the emitter's f64:
                         // sub-micro-unit noise either way (a cell is ~0.53 wide);
@@ -1040,7 +1205,10 @@ mod tests {
             }
         }
         assert!(compared > 2000, "the grid compared only {compared} slots");
-        assert!(column_paged > 200, "only {column_paged} slots sat on a column page past the first");
+        assert!(
+            column_paged > 200,
+            "only {column_paged} slots sat on a column page past the first"
+        );
         eprintln!("derived vertex stage: {compared} slots, {column_paged} on a later column page, max error {max_err:e}");
     }
 
@@ -1048,26 +1216,37 @@ mod tests {
     fn the_device_tally_sees_a_planted_slot_difference() {
         let trie = crate::default_trie();
         let text = b"ab\ncd\n";
-        let params = ItemParams { line_height: 1.0, ..Default::default() };
+        let params = ItemParams {
+            line_height: 1.0,
+            ..Default::default()
+        };
         let r = reference_item(text, &params, &trie);
         let mut arena = GlyphArena::new();
-        let place = compact_records_into(&r.records, Paint::Flat(DEFAULT_COLOR_PACKED), 0, &mut arena);
+        let place =
+            compact_records_into(&r.records, Paint::Flat(DEFAULT_COLOR_PACKED), 0, &mut arena);
         let inst = arena.instances().to_vec();
-        let mut derived: Vec<DerivedSlot> = inst.iter().map(|i| derived_slot_of(i, &params)).collect();
+        let mut derived: Vec<DerivedSlot> =
+            inst.iter().map(|i| derived_slot_of(i, &params)).collect();
         let clean = diff_device_item(text, &params, &r, &inst, &place, &derived, &place);
         assert_eq!((clean.derived_bad, clean.placement_bad), (0, 0));
         derived[2].row += 1; // 'c', byte 3
         let d = diff_device_item(text, &params, &r, &inst, &place, &derived, &place);
         assert_eq!(d.derived_bad, 1);
         let first = d.first.expect("a first divergence");
-        assert!(first.contains("byte 3") && first.contains("DerivedSlot"), "{first}");
+        assert!(
+            first.contains("byte 3") && first.contains("DerivedSlot"),
+            "{first}"
+        );
     }
 
     #[test]
     fn the_tally_sees_a_planted_record_difference_and_names_its_byte() {
         let trie = crate::default_trie();
         let text = b"ab\ncd\n";
-        let params = ItemParams { line_height: 1.0, ..Default::default() };
+        let params = ItemParams {
+            line_height: 1.0,
+            ..Default::default()
+        };
         let r = reference_item(text, &params, &trie);
         let mut hyper = r.records.clone();
         hyper[3].counts[0] += 1; // 'c', byte 3
@@ -1075,13 +1254,24 @@ mod tests {
             slot_base: 0,
             slot_count: 0,
             record_count: 0,
-            page: crate::layout::PageExtent { right: 0.0, bottom: 0.0, z_min: 0.0, z_max: 0.0 },
-            ink: crate::layout::InkExtent { min: [0.0; 3], max: [0.0; 3] },
+            page: crate::layout::PageExtent {
+                right: 0.0,
+                bottom: 0.0,
+                z_min: 0.0,
+                z_max: 0.0,
+            },
+            ink: crate::layout::InkExtent {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
         };
         let d = diff_item(text, &r, &hyper, &[], &[], &place, &place);
         assert_eq!(d.record_bad, 1);
         let first = d.first.expect("a first divergence");
-        assert!(first.contains("byte 3") && first.contains("U+0063"), "{first}");
+        assert!(
+            first.contains("byte 3") && first.contains("U+0063"),
+            "{first}"
+        );
     }
 
     #[test]
@@ -1125,20 +1315,41 @@ mod tests {
             items: [fits.as_str(), past.as_str(), "after\n"]
                 .iter()
                 .enumerate()
-                .map(|(i, t)| CorpusItem { label: format!("text {i}"), bytes: t.as_bytes().to_vec(), params })
+                .map(|(i, t)| CorpusItem {
+                    label: format!("text {i}"),
+                    bytes: t.as_bytes().to_vec(),
+                    params,
+                })
                 .collect(),
         };
         let d = diff_corpus(&corpus, &trie).expect("layout");
         // The host tiers carry no lane and compare all three items whole.
         assert_eq!(d.instances, fits.len() + past.len() + 5);
-        assert_eq!((d.record_bad, d.instance_bad, d.placement_bad), (0, 0, 0), "{:?}", d.firsts);
+        assert_eq!(
+            (d.record_bad, d.instance_bad, d.placement_bad),
+            (0, 0, 0),
+            "{:?}",
+            d.firsts
+        );
         // The device tier: the middle item is empty, the other two are
         // compared slot for slot, the last one where the stream now has it.
-        assert_eq!((d.device_lane_items, d.device_lane_instances), (1, past.len()));
+        assert_eq!(
+            (d.device_lane_items, d.device_lane_instances),
+            (1, past.len())
+        );
         assert_eq!(d.device_slots, fits.len() + 5);
         assert!(d.device_tier_is_whole());
-        assert_eq!((d.device_derived_bad, d.device_placement_bad), (0, 0), "{:?}", d.firsts);
-        assert_eq!(d.device_max_x_page as usize, lane - 1, "the item that fits turns every page it has");
+        assert_eq!(
+            (d.device_derived_bad, d.device_placement_bad),
+            (0, 0),
+            "{:?}",
+            d.firsts
+        );
+        assert_eq!(
+            d.device_max_x_page as usize,
+            lane - 1,
+            "the item that fits turns every page it has"
+        );
     }
 
     /// A line of `target_bytes` or more with no newline: words of every
@@ -1146,7 +1357,16 @@ mod tests {
     /// emoji, a ZWJ family that clusters to one head) between runs of one to
     /// three tabs, so the line's cells reach every phase of any stop.
     fn tabbed_line(target_bytes: usize) -> String {
-        let words = ["x", "\u{E9}\u{E9}", "\u{4E16}", "abc", "\u{1F680}", "longer-word", "\u{1F468}\u{200D}\u{1F469}", "1\u{FE0F}\u{20E3}"];
+        let words = [
+            "x",
+            "\u{E9}\u{E9}",
+            "\u{4E16}",
+            "abc",
+            "\u{1F680}",
+            "longer-word",
+            "\u{1F468}\u{200D}\u{1F469}",
+            "1\u{FE0F}\u{20E3}",
+        ];
         let mut s = String::new();
         let mut i = 0usize;
         while s.len() < target_bytes {
@@ -1187,7 +1407,9 @@ mod tests {
     /// were both right; the instrument skipped the load's rule.
     #[test]
     fn tab_stops_agree_on_every_tier() {
-        use crate::layout_hyper::chunk::{slice_byte_buffers_into_chunk_defs, CHUNK_THRESHOLD_BYTES};
+        use crate::layout_hyper::chunk::{
+            slice_byte_buffers_into_chunk_defs, CHUNK_THRESHOLD_BYTES,
+        };
         let trie = crate::default_trie();
         let cell = trie.resolve(0x09).advance as f64;
         let small = "\tlead\n\
@@ -1230,7 +1452,9 @@ mod tests {
             .flat_map(|width| {
                 [ClusterMode::Cluster, ClusterMode::Leader]
                     .into_iter()
-                    .flat_map(move |cluster| shapes.into_iter().map(move |shape| (width, cluster, shape)))
+                    .flat_map(move |cluster| {
+                        shapes.into_iter().map(move |shape| (width, cluster, shape))
+                    })
             })
             .collect();
         let tallies: Vec<(u32, usize, usize, usize)> = cases
@@ -1263,13 +1487,27 @@ mod tests {
                     items: texts
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| CorpusItem { label: format!("text {i}"), bytes: t.as_bytes().to_vec(), params })
+                        .map(|(i, t)| CorpusItem {
+                            label: format!("text {i}"),
+                            bytes: t.as_bytes().to_vec(),
+                            params,
+                        })
                         .collect(),
                 };
                 let d = diff_corpus(&corpus, &trie).expect("layout");
-                let at = format!("width {width} {cluster:?} wrap {wrap} {mode:?} rows {rows} cols {cols}");
-                assert!(d.records > 0 && d.device_tier_is_whole(), "{at}: compared nothing");
-                assert_eq!((d.record_bad, d.instance_bad, d.placement_bad), (0, 0, 0), "{at}: {:?}", d.firsts);
+                let at = format!(
+                    "width {width} {cluster:?} wrap {wrap} {mode:?} rows {rows} cols {cols}"
+                );
+                assert!(
+                    d.records > 0 && d.device_tier_is_whole(),
+                    "{at}: compared nothing"
+                );
+                assert_eq!(
+                    (d.record_bad, d.instance_bad, d.placement_bad),
+                    (0, 0, 0),
+                    "{at}: {:?}",
+                    d.firsts
+                );
                 assert_eq!(
                     (d.device_derived_bad, d.device_placement_bad),
                     (0, 0),
@@ -1282,13 +1520,28 @@ mod tests {
                 let lane = glyph_field_derived::X_PAGE_MAX;
                 match cols {
                     6 => {
-                        assert_eq!(d.device_lane_items, 2, "{at}: both long lines are past the lane at six cells a page");
-                        assert!(d.device_lane_instances > 20_000, "{at}: {}", d.device_lane_instances);
-                        assert!((1..=lane).contains(&d.device_max_x_page), "{at}: the short text turned {} page(s)", d.device_max_x_page);
+                        assert_eq!(
+                            d.device_lane_items, 2,
+                            "{at}: both long lines are past the lane at six cells a page"
+                        );
+                        assert!(
+                            d.device_lane_instances > 20_000,
+                            "{at}: {}",
+                            d.device_lane_instances
+                        );
+                        assert!(
+                            (1..=lane).contains(&d.device_max_x_page),
+                            "{at}: the short text turned {} page(s)",
+                            d.device_max_x_page
+                        );
                     }
                     2048 => {
                         assert_eq!(d.device_lane_items, 0, "{at}: every item fits the lane");
-                        assert!((8..=lane).contains(&d.device_max_x_page), "{at}: the long line turned {} page(s)", d.device_max_x_page);
+                        assert!(
+                            (8..=lane).contains(&d.device_max_x_page),
+                            "{at}: the long line turned {} page(s)",
+                            d.device_max_x_page
+                        );
                     }
                     _ => assert_eq!((d.device_lane_items, d.device_max_x_page), (0, 0), "{at}"),
                 }
@@ -1296,12 +1549,30 @@ mod tests {
                 // holding a tab whose line is off a stop where it starts.
                 if wrap == 0 && cols == 0 {
                     let r = reference_item(cut.as_bytes(), &params, &trie);
-                    let one = reference_item(cut.as_bytes(), &ItemParams { tab_width: fold::TabWidth::ONE_CELL, ..params }, &trie);
-                    moved += r.records.iter().zip(&one.records).filter(|(a, b)| a.x() != b.x()).count();
+                    let one = reference_item(
+                        cut.as_bytes(),
+                        &ItemParams {
+                            tab_width: fold::TabWidth::ONE_CELL,
+                            ..params
+                        },
+                        &trie,
+                    );
+                    moved += r
+                        .records
+                        .iter()
+                        .zip(&one.records)
+                        .filter(|(a, b)| a.x() != b.x())
+                        .count();
                     for def in &defs[1..] {
-                        let first = r.record_bytes.iter().position(|&b| b >= def.byte_offset).expect("a record in the chunk");
-                        let cells = ((r.records[first].x() as f64 - params.origin_x) / cell).round() as u64;
-                        let chunk = &cut.as_bytes()[def.byte_offset..def.byte_offset + def.byte_len];
+                        let first = r
+                            .record_bytes
+                            .iter()
+                            .position(|&b| b >= def.byte_offset)
+                            .expect("a record in the chunk");
+                        let cells =
+                            ((r.records[first].x() as f64 - params.origin_x) / cell).round() as u64;
+                        let chunk =
+                            &cut.as_bytes()[def.byte_offset..def.byte_offset + def.byte_len];
                         if !cells.is_multiple_of(width as u64) && chunk.contains(&b'\t') {
                             off_stop_cuts += 1;
                         }
@@ -1312,11 +1583,20 @@ mod tests {
             .collect();
         for width in [4u32, 8] {
             let off_stop_cuts: usize = tallies.iter().filter(|t| t.0 == width).map(|t| t.3).sum();
-            assert!(off_stop_cuts > 0, "width {width}: no chunk of the cut text starts off a stop with a tab in it");
+            assert!(
+                off_stop_cuts > 0,
+                "width {width}: no chunk of the cut text starts off a stop with a tab in it"
+            );
         }
         let compared: usize = tallies.iter().map(|t| t.1).sum();
         let moved: usize = tallies.iter().map(|t| t.2).sum();
-        assert!(compared > 100_000, "the grid compared only {compared} instances");
-        assert!(moved > 10_000, "the stops moved only {moved} glyphs of the cut text");
+        assert!(
+            compared > 100_000,
+            "the grid compared only {compared} instances"
+        );
+        assert!(
+            moved > 10_000,
+            "the stops moved only {moved} glyphs of the cut text"
+        );
     }
 }

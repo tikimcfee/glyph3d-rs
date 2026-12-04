@@ -9,10 +9,10 @@
 use std::collections::HashSet;
 #[cfg(feature = "wgpu")]
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "wgpu", feature = "windowed"))]
-use std::sync::Arc;
 #[cfg(feature = "windowed")]
 use std::sync::mpsc;
+#[cfg(any(feature = "wgpu", feature = "windowed"))]
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -24,8 +24,7 @@ static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 pub fn init_process_start() {
     let now = Instant::now();
     let _ = ORIGIN.set(now);
-    let on = std::env::var_os("GLYPH_WALL_STARTUP")
-        .is_some_and(|v| !v.is_empty() && v != "0");
+    let on = std::env::var_os("GLYPH_WALL_STARTUP").is_some_and(|v| !v.is_empty() && v != "0");
     let _ = ENABLED.set(on);
     if on {
         eprintln!("[wall-startup] t=+0.0ms dt=0.0ms phase=process_start");
@@ -37,8 +36,7 @@ pub fn init_process_start() {
 pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let _ = ORIGIN.get_or_init(Instant::now);
-        std::env::var_os("GLYPH_WALL_STARTUP")
-            .is_some_and(|v| !v.is_empty() && v != "0")
+        std::env::var_os("GLYPH_WALL_STARTUP").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
@@ -59,7 +57,10 @@ impl Drop for StartupSpan {
         let now = Instant::now();
         let t = elapsed_ms(now);
         let dt = now.saturating_duration_since(self.started).as_secs_f64() * 1000.0;
-        eprintln!("[wall-startup] t=+{t:.1}ms dt={dt:.1}ms phase={}", self.phase);
+        eprintln!(
+            "[wall-startup] t=+{t:.1}ms dt={dt:.1}ms phase={}",
+            self.phase
+        );
     }
 }
 
@@ -82,10 +83,7 @@ pub fn mark_once(phase: &'static str) {
         return;
     }
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let inserted = seen
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(phase);
+    let inserted = seen.lock().unwrap_or_else(|p| p.into_inner()).insert(phase);
     if inserted {
         let t = elapsed_ms(Instant::now());
         eprintln!("[wall-startup] t=+{t:.1}ms phase={phase}");

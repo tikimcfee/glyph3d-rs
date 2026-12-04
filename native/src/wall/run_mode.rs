@@ -45,7 +45,9 @@ pub fn detect() -> RunModeInfo {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let live = env("GLYPH_WALL_MODE").as_deref() == Some("live");
     let build_file = exe.as_deref().and_then(build_file_of);
-    let build_text = build_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+    let build_text = build_file
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
     let (build, stamped_tree) = build_text.as_deref().map(parse_build).unwrap_or_default();
     let tree = if live {
         env("GLYPH_WALL_TREE")
@@ -57,7 +59,11 @@ pub fn detect() -> RunModeInfo {
             .or_else(|| exe.as_deref().and_then(tree_of_target_binary))
     };
     RunModeInfo {
-        mode: if live { RunMode::Live } else { RunMode::Compiled },
+        mode: if live {
+            RunMode::Live
+        } else {
+            RunMode::Compiled
+        },
         tree: tree
             .filter(|t| t.join(SWITCH_SCRIPT).is_file())
             .map(|t| t.to_string_lossy().into_owned()),
@@ -138,7 +144,9 @@ pub fn start_switch(to: ModeSwitch, tree: &str, ns: &str) -> Result<String, Stri
             // termd keeps `G3D_TERMD_DIR` out of a terminal unless it is named: without
             // it a wall in a scratch directory would start its successor (and its
             // progress reports) in the default one (measured 2026-11-27).
-            .args(["--ns", HOST_NS, "new", &id, "--cols", "120", "--rows", "36", "--cwd", tree])
+            .args([
+                "--ns", HOST_NS, "new", &id, "--cols", "120", "--rows", "36", "--cwd", tree,
+            ])
             .args(["-e", "G3D_TERMD_DIR", "--"])
             .arg("/bin/bash")
             .arg(&script)
@@ -192,10 +200,14 @@ fn take_over_within(
                     let _ = client.set_timeout(Some(Duration::from_secs(5)));
                     match client.request("app.quit") {
                         Ok(()) => {
-                            log::warn!("asked the wall being replaced to quit; waiting for it to leave");
+                            log::warn!(
+                                "asked the wall being replaced to quit; waiting for it to leave"
+                            );
                             asked = Some((client, Instant::now()));
                         }
-                        Err(e) => log::warn!("could not ask the wall being replaced to quit (trying again): {e}"),
+                        Err(e) => log::warn!(
+                            "could not ask the wall being replaced to quit (trying again): {e}"
+                        ),
                     }
                 }
                 Err(e) => log::warn!("could not reach the wall being replaced (trying again): {e}"),
@@ -256,12 +268,19 @@ mod tests {
             bound_tx.send(()).unwrap();
             // Busy: nothing read for longer than the successor may spend asking.
             std::thread::sleep(Duration::from_millis(2500));
-            let asked = old.recv_timeout(Duration::from_secs(5)).map(|r| r.line().to_string());
+            let asked = old
+                .recv_timeout(Duration::from_secs(5))
+                .map(|r| r.line().to_string());
             drop(old);
             asked
         });
         bound_rx.recv().unwrap();
-        let took = take_over_within(&target, wake, Duration::from_secs(1), Duration::from_secs(20));
+        let took = take_over_within(
+            &target,
+            wake,
+            Duration::from_secs(1),
+            Duration::from_secs(20),
+        );
         let asked = slow.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(asked.as_deref(), Ok("app.quit"));
@@ -278,7 +297,10 @@ mod tests {
             )
         );
         // A stamp from before the tree line: the build, no tree.
-        assert_eq!(parse_build("e9c7f55 main 2026-11-27 15:33\n"), (Some("e9c7f55 main 2026-11-27 15:33".to_string()), None));
+        assert_eq!(
+            parse_build("e9c7f55 main 2026-11-27 15:33\n"),
+            (Some("e9c7f55 main 2026-11-27 15:33".to_string()), None)
+        );
         assert_eq!(parse_build(""), (None, None));
     }
 
@@ -288,13 +310,24 @@ mod tests {
             tree_of_target_binary(Path::new("/src/wall-live/target/release/glyph3d-native")),
             Some(PathBuf::from("/src/wall-live"))
         );
-        assert_eq!(tree_of_target_binary(Path::new("/Applications/W.app/Contents/MacOS/glyph3d-native")), None);
+        assert_eq!(
+            tree_of_target_binary(Path::new(
+                "/Applications/W.app/Contents/MacOS/glyph3d-native"
+            )),
+            None
+        );
     }
 
     #[test]
     fn a_switch_is_hosted_by_a_terminal_named_for_what_it_lands_in() {
-        assert_eq!(host_terminal_ids("rs-wall", ModeSwitch::Live), ["wall-rs-wall-live", "wall-rs-wall-live-2"]);
-        assert_eq!(host_terminal_ids("rs-wall", ModeSwitch::Finish)[0], "wall-rs-wall-compiled");
+        assert_eq!(
+            host_terminal_ids("rs-wall", ModeSwitch::Live),
+            ["wall-rs-wall-live", "wall-rs-wall-live-2"]
+        );
+        assert_eq!(
+            host_terminal_ids("rs-wall", ModeSwitch::Finish)[0],
+            "wall-rs-wall-compiled"
+        );
         let err = start_switch(ModeSwitch::Live, "/nonexistent-tree", "rs-wall").unwrap_err();
         assert!(err.contains("tools/wall-mode.sh is not there"), "{err}");
     }

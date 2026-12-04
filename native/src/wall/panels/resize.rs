@@ -87,7 +87,9 @@ impl Grip {
 
     /// The strip of `panel` this grip takes the pointer on.
     fn hit_rect(self, panel: egui::Rect) -> egui::Rect {
-        let corner = CORNER_PX.min(panel.width() * 0.25).min(panel.height() * 0.25);
+        let corner = CORNER_PX
+            .min(panel.width() * 0.25)
+            .min(panel.height() * 0.25);
         match self {
             Grip::Left => egui::Rect::from_min_max(
                 panel.min,
@@ -314,10 +316,7 @@ fn dragged_rect(drag: &Drag, pointer: egui::Pos2, spec: &ResizeSpec<'_>) -> egui
                     _ => 0.0,
                 };
                 let w = (start.width() + grow).clamp(min_w, max_w);
-                rect = egui::Rect::from_center_size(
-                    start.center(),
-                    egui::vec2(w, start.height()),
-                );
+                rect = egui::Rect::from_center_size(start.center(), egui::vec2(w, start.height()));
                 rect.min.y = start.min.y;
                 rect.max.y = start.max.y;
             } else if drag.grip.moves_right() {
@@ -395,7 +394,11 @@ pub fn grips(
 
         if resp.drag_started_by(egui::PointerButton::Primary) {
             let from = ui
-                .input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+                .input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                })
                 .unwrap_or_else(|| hit.center());
             state.drag = Some(Drag {
                 grip,
@@ -560,7 +563,9 @@ mod tests {
 
     fn docked(side: DockSide, width: f32) -> egui::Rect {
         match side {
-            DockSide::Left => egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, VIEW.y)),
+            DockSide::Left => {
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, VIEW.y))
+            }
             _ => egui::Rect::from_min_size(
                 egui::pos2(VIEW.x - width, 0.0),
                 egui::vec2(width, VIEW.y),
@@ -580,7 +585,10 @@ mod tests {
         let mut right = Probe::new(DockSide::Right, docked(DockSide::Right, 248.0));
         right.pass(Vec::new());
         assert_eq!(right.state.grips.len(), 1);
-        assert_eq!(right.state.grip_rect(Grip::Left).unwrap().left(), VIEW.x - 248.0);
+        assert_eq!(
+            right.state.grip_rect(Grip::Left).unwrap().left(),
+            VIEW.x - 248.0
+        );
 
         let mut float = Probe::new(
             DockSide::Float,
@@ -588,8 +596,14 @@ mod tests {
         );
         float.pass(Vec::new());
         let names: Vec<&str> = float.state.grips.iter().map(|(g, _)| g.name()).collect();
-        assert_eq!(names, ["left", "right", "bottom", "bottom_left", "bottom_right"]);
-        assert!(float.state.report().starts_with("left:300.00,100.00,306.00,500.00;right:"));
+        assert_eq!(
+            names,
+            ["left", "right", "bottom", "bottom_left", "bottom_right"]
+        );
+        assert!(float
+            .state
+            .report()
+            .starts_with("left:300.00,100.00,306.00,500.00;right:"));
     }
 
     #[test]
@@ -599,15 +613,26 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Right).unwrap().center();
         assert!(p.press(from).is_empty());
-        assert!(p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(40.0, 0.0))]).is_empty());
-        assert!(p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(72.0, 3.0))]).is_empty());
+        assert!(p
+            .pass(vec![egui::Event::PointerMoved(
+                from + egui::vec2(40.0, 0.0)
+            )])
+            .is_empty());
+        assert!(p
+            .pass(vec![egui::Event::PointerMoved(
+                from + egui::vec2(72.0, 3.0)
+            )])
+            .is_empty());
         // Nothing is sent while the drag lasts; the panel is drawn at the
         // dragged width.
         assert!(p.state.dragging());
         assert_eq!(p.state.live_width(), Some(320.0));
         assert_eq!(p.drawn().width(), 320.0);
         assert_eq!(p.drawn().left(), 0.0);
-        assert_eq!(p.release(from + egui::vec2(72.0, 3.0)), ["wall.probe width 320"]);
+        assert_eq!(
+            p.release(from + egui::vec2(72.0, 3.0)),
+            ["wall.probe width 320"]
+        );
         assert!(!p.state.dragging());
 
         // Docked right: the left edge, dragged left, widens, and the panel
@@ -616,21 +641,32 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Left).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from - egui::vec2(100.0, 0.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from - egui::vec2(100.0, 0.0),
+        )]);
         assert_eq!(p.drawn().right(), VIEW.x);
         assert_eq!(p.drawn().width(), 348.0);
-        assert_eq!(p.release(from - egui::vec2(100.0, 0.0)), ["wall.probe width 348"]);
+        assert_eq!(
+            p.release(from - egui::vec2(100.0, 0.0)),
+            ["wall.probe width 348"]
+        );
 
         // And dragged right, it narrows.
         let mut p = Probe::new(DockSide::Right, docked(DockSide::Right, 348.0));
-        assert_eq!(p.drag(Grip::Left, egui::vec2(48.0, 0.0)), ["wall.probe width 300"]);
+        assert_eq!(
+            p.drag(Grip::Left, egui::vec2(48.0, 0.0)),
+            ["wall.probe width 300"]
+        );
     }
 
     #[test]
     fn a_drag_stops_at_the_panels_limits_and_keeps_some_canvas() {
         // Narrower than the sidebar's 180 px is not offered.
         let mut p = Probe::new(DockSide::Left, docked(DockSide::Left, 248.0));
-        assert_eq!(p.drag(Grip::Right, egui::vec2(-400.0, 0.0)), ["wall.probe width 180"]);
+        assert_eq!(
+            p.drag(Grip::Right, egui::vec2(-400.0, 0.0)),
+            ["wall.probe width 180"]
+        );
         // Nor wider than the viewport less the canvas it keeps.
         let mut p = Probe::new(DockSide::Left, docked(DockSide::Left, 248.0));
         assert_eq!(
@@ -669,7 +705,9 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Left).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from - egui::vec2(60.0, 0.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from - egui::vec2(60.0, 0.0),
+        )]);
         assert_eq!(p.drawn().right(), at.right());
         assert_eq!(float_origin(&p.state), Some(egui::pos2(240.0, 100.0)));
         assert_eq!(
@@ -720,9 +758,15 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Right).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(40.0, 0.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(40.0, 0.0),
+        )]);
         assert_eq!(float_width(&p.state, &unset, 248.0, view), 300.0);
-        assert_eq!(float_height(&p.state, &unset, view), None, "a side edge sets no height");
+        assert_eq!(
+            float_height(&p.state, &unset, view),
+            None,
+            "a side edge sets no height"
+        );
         assert_eq!(float_height(&p.state, &set, view), Some(333.0));
         p.release(from + egui::vec2(40.0, 0.0));
 
@@ -730,7 +774,9 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Bottom).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(0.0, 50.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(0.0, 50.0),
+        )]);
         assert_eq!(float_height(&p.state, &unset, view), Some(450.0));
     }
 
@@ -745,17 +791,28 @@ mod tests {
 
         let from = p.state.grip_rect(Grip::Right).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(50.0, 0.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(50.0, 0.0),
+        )]);
         assert_eq!(p.drawn().center().x, 700.0);
         assert_eq!(p.drawn().width(), 660.0);
-        assert_eq!(p.release(from + egui::vec2(50.0, 0.0)), ["wall.probe size 660"]);
+        assert_eq!(
+            p.release(from + egui::vec2(50.0, 0.0)),
+            ["wall.probe size 660"]
+        );
 
         let mut p = Probe::new(DockSide::Float, at);
         p.centered = true;
-        assert_eq!(p.drag(Grip::Left, egui::vec2(30.0, 0.0)), ["wall.probe size 500"]);
+        assert_eq!(
+            p.drag(Grip::Left, egui::vec2(30.0, 0.0)),
+            ["wall.probe size 500"]
+        );
         let mut p = Probe::new(DockSide::Float, at);
         p.centered = true;
-        assert_eq!(p.drag(Grip::Bottom, egui::vec2(0.0, 80.0)), ["wall.probe size 560 380"]);
+        assert_eq!(
+            p.drag(Grip::Bottom, egui::vec2(0.0, 80.0)),
+            ["wall.probe size 560 380"]
+        );
     }
 
     #[test]
@@ -789,12 +846,16 @@ mod tests {
         p.pass(Vec::new());
         let from = p.state.grip_rect(Grip::Right).unwrap().center();
         p.press(from);
-        p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(40.0, 0.0))]);
+        p.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(40.0, 0.0),
+        )]);
         assert!(p.state.dragging());
         // Docked right now: it has no right grip.
         p.side = DockSide::Right;
         p.stored = docked(DockSide::Right, 248.0);
-        let out = p.pass(vec![egui::Event::PointerMoved(from + egui::vec2(60.0, 0.0))]);
+        let out = p.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(60.0, 0.0),
+        )]);
         assert!(out.is_empty());
         assert!(!p.state.dragging());
     }

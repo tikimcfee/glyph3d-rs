@@ -23,12 +23,8 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 pub fn list_sessions(cli: &AgentCli) -> Result<Vec<SessionInfo>, String> {
     let args = ["sessions", "--json", "-q"];
     let stdout = cli.run(&args)?;
-    let list: Option<Vec<SessionInfo>> = serde_json::from_slice(&stdout).map_err(|e| {
-        format!(
-            "`{}` printed invalid JSON: {e}",
-            cli.describe(&args)
-        )
-    })?;
+    let list: Option<Vec<SessionInfo>> = serde_json::from_slice(&stdout)
+        .map_err(|e| format!("`{}` printed invalid JSON: {e}", cli.describe(&args)))?;
     Ok(list.unwrap_or_default())
 }
 
@@ -378,28 +374,26 @@ impl SessionPoller {
 
         let handle = thread::Builder::new()
             .name("agent-feed-sessions".to_string())
-            .spawn(move || {
-                loop {
+            .spawn(move || loop {
+                if *stop_bg.0.lock().expect("session poller mutex poisoned") {
+                    return;
+                }
+                if let Ok(true) = store_bg.refresh() {
                     if *stop_bg.0.lock().expect("session poller mutex poisoned") {
                         return;
                     }
-                    if let Ok(true) = store_bg.refresh() {
-                        if *stop_bg.0.lock().expect("session poller mutex poisoned") {
-                            return;
-                        }
-                        wake_bg();
-                    }
-                    let (lock, cvar) = &*stop_bg;
-                    let guard = lock.lock().expect("session poller mutex poisoned");
-                    if *guard {
-                        return;
-                    }
-                    let (next, _) = cvar
-                        .wait_timeout_while(guard, poll_every, |stopped| !*stopped)
-                        .expect("session poller condvar poisoned");
-                    if *next {
-                        return;
-                    }
+                    wake_bg();
+                }
+                let (lock, cvar) = &*stop_bg;
+                let guard = lock.lock().expect("session poller mutex poisoned");
+                if *guard {
+                    return;
+                }
+                let (next, _) = cvar
+                    .wait_timeout_while(guard, poll_every, |stopped| !*stopped)
+                    .expect("session poller condvar poisoned");
+                if *next {
+                    return;
                 }
             })
             .expect("spawning agent-feed-sessions thread must succeed");
@@ -693,7 +687,10 @@ mod tests {
         let scratch = Scratch::new("poller");
         let sessions_json = scratch.0.join("sessions.json");
         let stub = scratch.0.join("agent");
-        write_stub(&stub, &format!("#!/bin/sh\ncat '{}'\n", sessions_json.display()));
+        write_stub(
+            &stub,
+            &format!("#!/bin/sh\ncat '{}'\n", sessions_json.display()),
+        );
         fs::write(
             &sessions_json,
             r#"[{"session_id":"a","harness":"claude","path":"/p/a","status":"idle"}]"#,

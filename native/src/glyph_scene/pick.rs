@@ -8,7 +8,6 @@
 use glam::DVec3;
 use std::path::PathBuf;
 
-
 use super::{fov_y_deg, CameraMode, GlyphPlacement, GlyphScene, GroupRow, Selection};
 use crate::layout::{GlyphRecord, ItemParams};
 
@@ -209,7 +208,10 @@ impl GlyphScene {
             mismatch,
         );
         if mismatch != 0 {
-            log::warn!("pick: fold/engine row-col mismatch on {} — char resolution unreliable", info.rel_path);
+            log::warn!(
+                "pick: fold/engine row-col mismatch on {} — char resolution unreliable",
+                info.rel_path
+            );
         }
         self.cache = Some(PickCacheEntry {
             view,
@@ -333,7 +335,9 @@ impl GlyphScene {
         let dbg = std::env::var_os("GLYPH_PICK_DEBUG").is_some();
         let Some((ro, rd)) = self.pixel_ray(x, y) else {
             if dbg {
-                println!("pickdbg: px ({x},{y}) — pixel_ray returned None (degenerate unprojection)");
+                println!(
+                    "pickdbg: px ({x},{y}) — pixel_ray returned None (degenerate unprojection)"
+                );
             }
             return None;
         };
@@ -346,7 +350,13 @@ impl GlyphScene {
             }
             return None;
         };
-        let rel_path = self.pick.as_ref()?.files.get(view as usize)?.rel_path.clone();
+        let rel_path = self
+            .pick
+            .as_ref()?
+            .files
+            .get(view as usize)?
+            .rel_path
+            .clone();
         let group_row = self.views.group_row(view);
         let (_off, sc, _, _) = self.group_trs(group_row)?;
         if dbg {
@@ -362,7 +372,10 @@ impl GlyphScene {
                 glyph: None,
             });
         }
-        let c = self.cache.as_ref().expect("cache populated: ensure_pick_cache just returned true");
+        let c = self
+            .cache
+            .as_ref()
+            .expect("cache populated: ensure_pick_cache just returned true");
         if c.records.is_empty() {
             return Some(PickHit {
                 view,
@@ -430,18 +443,30 @@ impl GlyphScene {
                 if d == 0.0 {
                     match &mut best_direct {
                         None => {
-                            best_direct = Some(HitCandidate { rec: i, dist_world, t: cur_t });
+                            best_direct = Some(HitCandidate {
+                                rec: i,
+                                dist_world,
+                                t: cur_t,
+                            });
                         }
                         Some(curr) => {
                             if cur_t < curr.t - 1e-5 {
-                                *curr = HitCandidate { rec: i, dist_world, t: cur_t };
+                                *curr = HitCandidate {
+                                    rec: i,
+                                    dist_world,
+                                    t: cur_t,
+                                };
                             }
                         }
                     }
                 } else {
                     match &mut best_near {
                         None => {
-                            best_near = Some(HitCandidate { rec: i, dist_world, t: cur_t });
+                            best_near = Some(HitCandidate {
+                                rec: i,
+                                dist_world,
+                                t: cur_t,
+                            });
                         }
                         Some(curr) => {
                             let t_diff = cur_t - curr.t;
@@ -450,10 +475,15 @@ impl GlyphScene {
                                     || (cur_t > curr.t && dist_world + 0.1 < curr.dist_world)
                             } else {
                                 dist_world < curr.dist_world - 1e-6
-                                    || ((dist_world - curr.dist_world).abs() <= 1e-6 && cur_t < curr.t - 1e-5)
+                                    || ((dist_world - curr.dist_world).abs() <= 1e-6
+                                        && cur_t < curr.t - 1e-5)
                             };
                             if replaces {
-                                *curr = HitCandidate { rec: i, dist_world, t: cur_t };
+                                *curr = HitCandidate {
+                                    rec: i,
+                                    dist_world,
+                                    t: cur_t,
+                                };
                             }
                         }
                     }
@@ -504,7 +534,10 @@ impl GlyphScene {
                 glyph: None,
             });
         }
-        let c = self.cache.as_ref().expect("cache populated: ensure_pick_cache just returned true");
+        let c = self
+            .cache
+            .as_ref()
+            .expect("cache populated: ensure_pick_cache just returned true");
         let mut exact = None;
         let mut nearest: Option<(u32, usize)> = None;
         for (i, r) in c.records.iter().enumerate() {
@@ -536,7 +569,9 @@ impl GlyphScene {
         let idx = exact.or(nearest.map(|(_, i)| i));
         let glyph = idx.and_then(|i| self.make_glyph(view, i));
         if std::env::var_os("GLYPH_PICK_DEBUG").is_some() {
-            if let (Some((off, sc, _, _)), Some(g)) = (self.group_trs(self.views.group_row(view)), &glyph) {
+            if let (Some((off, sc, _, _)), Some(g)) =
+                (self.group_trs(self.views.group_row(view)), &glyph)
+            {
                 println!(
                     "pickdbg: target {rel_path} rec={} local=({:.4},{:.4}) adv={:.4} h={:.4} \
                      off=({:.4},{:.4},{:.4}) sc=({:.4},{:.4}) — world cell center ({:.4},{:.4})",
@@ -579,15 +614,24 @@ impl GlyphScene {
         let hit = match cmd {
             PickCommand::Clear => unreachable!(),
             PickCommand::Group(group_row) => {
-                let pctx = self.pick.as_ref().expect("pick context checked Some at apply_pick entry");
-                self.views.views_drawn_with(*group_row).first().map(|&view| PickHit {
-                    view,
-                    rel_path: pctx.files[view as usize].rel_path.clone(),
-                    glyph: None,
-                })
+                let pctx = self
+                    .pick
+                    .as_ref()
+                    .expect("pick context checked Some at apply_pick entry");
+                self.views
+                    .views_drawn_with(*group_row)
+                    .first()
+                    .map(|&view| PickHit {
+                        view,
+                        rel_path: pctx.files[view as usize].rel_path.clone(),
+                        glyph: None,
+                    })
             }
             PickCommand::File(f) => {
-                let pctx = self.pick.as_ref().expect("pick context checked Some at apply_pick entry");
+                let pctx = self
+                    .pick
+                    .as_ref()
+                    .expect("pick context checked Some at apply_pick entry");
                 pctx.files
                     .iter()
                     .position(|i| i.rel_path.contains(f.as_str()))
@@ -682,13 +726,21 @@ impl GlyphScene {
         }
         // File-level (or blank-glyph) pick: the view's whole slot range.
         let slots = self.views.slots(h.view);
-        Some(Selection::Segment { slot_base: slots.start, slot_count: slots.end - slots.start })
+        Some(Selection::Segment {
+            slot_base: slots.start,
+            slot_count: slots.end - slots.start,
+        })
     }
 
     /// Find an existing matching group row or allocate a new one (up to max_groups).
     pub(super) fn allocate_group_row(&mut self, row: crate::glyph_scene::GroupRow) -> Option<u32> {
         let max_groups = self.params.get().max_groups;
-        if let Some(i) = self.nodes.rows().iter().position(|r| bytemuck::bytes_of(r) == bytemuck::bytes_of(&row)) {
+        if let Some(i) = self
+            .nodes
+            .rows()
+            .iter()
+            .position(|r| bytemuck::bytes_of(r) == bytemuck::bytes_of(&row))
+        {
             return Some(i as u32);
         }
         if (self.nodes.len() as u32) < max_groups {
@@ -776,7 +828,11 @@ impl GlyphScene {
                     }
                 }
             }
-            cull.segments[segment_index].tint = super::tree_cull::backdrop_tint(cull.base_tint[segment_index], cull.orig_group_rgb[segment_index], g.cols[2]);
+            cull.segments[segment_index].tint = super::tree_cull::backdrop_tint(
+                cull.base_tint[segment_index],
+                cull.orig_group_rgb[segment_index],
+                g.cols[2],
+            );
             // A library load culls top-down from the tree: the segment is
             // now computed there, as this synced box is (tree_cull.rs).
             if let Some(tree) = &cull.tree {
@@ -811,7 +867,10 @@ impl GlyphScene {
                     return format!("verb recolor-glyph: {rel} pick has no glyph");
                 };
                 let Some(slot) = g.slot else {
-                    return format!("verb recolor-glyph: {rel} '{}' is blank (no instance)", g.ch);
+                    return format!(
+                        "verb recolor-glyph: {rel} '{}' is blank (no instance)",
+                        g.ch
+                    );
                 };
                 self.field.write_color(slot, pack(*rgb));
                 format!(
@@ -828,7 +887,10 @@ impl GlyphScene {
                 if !self.ensure_pick_cache(view) {
                     return format!("verb recolor-line: {rel} pick cache unavailable");
                 }
-                let c = self.cache.as_ref().expect("cache populated: ensure_pick_cache just returned true");
+                let c = self
+                    .cache
+                    .as_ref()
+                    .expect("cache populated: ensure_pick_cache just returned true");
                 let packed = pack(*rgb);
                 // Collect (slot, record) for the row, coalesce into runs of
                 // CONTIGUOUS SLOTS, then rebuild the full placement for each
@@ -918,7 +980,10 @@ impl GlyphScene {
                     } else {
                         ""
                     };
-                    format!("verb nudge-glyph: {rel} slot {slot} x -> {:.2} (4 B){dropped}", new[0])
+                    format!(
+                        "verb nudge-glyph: {rel} slot {slot} x -> {:.2} (4 B){dropped}",
+                        new[0]
+                    )
                 } else {
                     format!(
                         "verb nudge-glyph: {rel} slot {slot} pos -> ({:.2},{:.2},{:.2}) (12 B)",
@@ -968,7 +1033,11 @@ impl GlyphScene {
                     return format!("verb move-group: group {group_row} out of range");
                 }
                 self.group_node_edited(group_row);
-                let off = self.nodes.row(group_row).expect("a moved group has a row").cols[0];
+                let off = self
+                    .nodes
+                    .row(group_row)
+                    .expect("a moved group has a row")
+                    .cols[0];
                 format!(
                     "verb move-group: {rel} group {group_row} offset -> ({:.1},{:.1},{:.1}) (32 B local row)",
                     off[0], off[1], off[2]
@@ -979,7 +1048,9 @@ impl GlyphScene {
                     return format!("verb scale-group: group {group_row} out of range");
                 };
                 self.group_node_edited(group_row);
-                format!("verb scale-group: {rel} group {group_row} scale -> {s:.3} (32 B local row)")
+                format!(
+                    "verb scale-group: {rel} group {group_row} scale -> {s:.3} (32 B local row)"
+                )
             }
             Verb::TintGroup(rgb) => {
                 if !self.nodes.set_tint(group_row, *rgb) {
@@ -1007,17 +1078,26 @@ impl GlyphScene {
                     return format!("verb set-glyph-background: {rel} pick has no glyph");
                 };
                 let Some(slot) = g.slot else {
-                    return format!("verb set-glyph-background: {rel} '{}' is blank (no instance)", g.ch);
+                    return format!(
+                        "verb set-glyph-background: {rel} '{}' is blank (no instance)",
+                        g.ch
+                    );
                 };
                 // The view's group row: the new row inherits its TRS and tint.
-                let mut row = self.nodes.row(group_row).unwrap_or(crate::glyph_scene::GroupRow::identity([0.0; 3]));
+                let mut row = self
+                    .nodes
+                    .row(group_row)
+                    .unwrap_or(crate::glyph_scene::GroupRow::identity([0.0; 3]));
                 row.cols[5] = *bg_rgba; // Set background color
-                
+
                 if let Some(new_group_row) = self.allocate_group_row(row) {
                     self.field.write_group_id(slot, view, new_group_row);
                     format!("verb set-glyph-background: {rel} row {} col {} slot {slot} -> group {new_group_row}", g.row, g.col)
                 } else {
-                    format!("verb set-glyph-background: {rel} out of groups (max {})", self.params.get().max_groups)
+                    format!(
+                        "verb set-glyph-background: {rel} out of groups (max {})",
+                        self.params.get().max_groups
+                    )
                 }
             }
             Verb::SetGlyphTransform(t, q, s) => {
@@ -1025,18 +1105,27 @@ impl GlyphScene {
                     return format!("verb set-glyph-transform: {rel} pick has no glyph");
                 };
                 let Some(slot) = g.slot else {
-                    return format!("verb set-glyph-transform: {rel} '{}' is blank (no instance)", g.ch);
+                    return format!(
+                        "verb set-glyph-transform: {rel} '{}' is blank (no instance)",
+                        g.ch
+                    );
                 };
-                let mut row = self.nodes.row(group_row).unwrap_or(crate::glyph_scene::GroupRow::identity([0.0; 3]));
+                let mut row = self
+                    .nodes
+                    .row(group_row)
+                    .unwrap_or(crate::glyph_scene::GroupRow::identity([0.0; 3]));
                 row.cols[0] = [t[0], t[1], t[2], 0.0];
                 row.cols[1] = *q;
                 row.cols[3] = [s[0], s[1], s[2], row.cols[3][3]];
-                
+
                 if let Some(new_group_row) = self.allocate_group_row(row) {
                     self.field.write_group_id(slot, view, new_group_row);
                     format!("verb set-glyph-transform: {rel} row {} col {} slot {slot} -> group {new_group_row}", g.row, g.col)
                 } else {
-                    format!("verb set-glyph-transform: {rel} out of groups (max {})", self.params.get().max_groups)
+                    format!(
+                        "verb set-glyph-transform: {rel} out of groups (max {})",
+                        self.params.get().max_groups
+                    )
                 }
             }
             Verb::ResetGlyphGroup => {
@@ -1044,15 +1133,26 @@ impl GlyphScene {
                     return format!("verb reset-glyph-group: {rel} pick has no glyph");
                 };
                 let Some(slot) = g.slot else {
-                    return format!("verb reset-glyph-group: {rel} '{}' is blank (no instance)", g.ch);
+                    return format!(
+                        "verb reset-glyph-group: {rel} '{}' is blank (no instance)",
+                        g.ch
+                    );
                 };
                 // Back to the group row the view draws with.
                 self.field.write_group_id(slot, view, group_row);
-                format!("verb reset-glyph-group: {rel} row {} col {} slot {slot} -> group {group_row}", g.row, g.col)
+                format!(
+                    "verb reset-glyph-group: {rel} row {} col {} slot {slot} -> group {group_row}",
+                    g.row, g.col
+                )
             }
-            Verb::Library(_) => unreachable!("apply_verb answers the library verbs before the pick check"),
+            Verb::Library(_) => {
+                unreachable!("apply_verb answers the library verbs before the pick check")
+            }
             Verb::SetHidden(hide) => {
-                if !self.nodes.set_alpha(group_row, if *hide { 0.0 } else { 1.0 }) {
+                if !self
+                    .nodes
+                    .set_alpha(group_row, if *hide { 0.0 } else { 1.0 })
+                {
                     return format!("verb hide/show: group {group_row} out of range");
                 }
                 self.nodes.rebuild_row(group_row);

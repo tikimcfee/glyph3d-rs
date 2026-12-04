@@ -82,11 +82,7 @@ pub fn show(
         )
     });
 
-    let btn_h = group_galley
-        .size()
-        .y
-        .max(clear_galley.size().y)
-        + 2.0 * BTN_PAD_Y_PX;
+    let btn_h = group_galley.size().y.max(clear_galley.size().y) + 2.0 * BTN_PAD_Y_PX;
     let group_w = group_galley.size().x + 2.0 * BTN_PAD_X_PX;
     let clear_w = clear_galley.size().x + 2.0 * BTN_PAD_X_PX;
     let bar_w = BAR_PAD_PX * 2.0 + group_w + BUTTON_GAP_PX + clear_w + 2.0;
@@ -126,8 +122,8 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(BUTTON_GAP_PX, 0.0);
                     ui.horizontal(|ui| {
-                        let (g_rect, g_resp) =
-                            ui.allocate_exact_size(egui::vec2(group_w, btn_h), egui::Sense::click());
+                        let (g_rect, g_resp) = ui
+                            .allocate_exact_size(egui::vec2(group_w, btn_h), egui::Sense::click());
                         group_rect = Some(g_rect);
                         if g_resp.hovered() {
                             ui.painter().rect_filled(
@@ -146,8 +142,8 @@ pub fn show(
                             .on_hover_text(group_tip)
                             .clicked();
 
-                        let (c_rect, c_resp) =
-                            ui.allocate_exact_size(egui::vec2(clear_w, btn_h), egui::Sense::click());
+                        let (c_rect, c_resp) = ui
+                            .allocate_exact_size(egui::vec2(clear_w, btn_h), egui::Sense::click());
                         clear_rect = Some(c_rect);
                         if c_resp.hovered() {
                             ui.painter().rect_filled(
@@ -217,7 +213,9 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let _ = crate::wall::ui::headless_pass(ctx, raw, |ui| show(ui.ctx(), state, input, &mut verbs));
+            let _ = crate::wall::ui::headless_pass(ctx, raw, |ui| {
+                show(ui.ctx(), state, input, &mut verbs)
+            });
         }
         verbs
     }
@@ -229,7 +227,8 @@ mod tests {
         let mut verbs = Vec::new();
 
         // Hidden when count == 0.
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -237,7 +236,14 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ui| show(ui.ctx(), &mut state, &SelectionBarInput::default(), &mut verbs),
+            |ui| {
+                show(
+                    ui.ctx(),
+                    &mut state,
+                    &SelectionBarInput::default(),
+                    &mut verbs,
+                )
+            },
         );
         assert_eq!(state.count, 0);
         assert!(state.last_rect.is_none());
@@ -250,7 +256,8 @@ mod tests {
             lassoing: true,
             platform: Platform::Mac,
         };
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -270,7 +277,8 @@ mod tests {
             platform: Platform::Mac,
         };
         for _ in 0..2 {
-            let _ = crate::wall::ui::headless_pass(&ctx, 
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -282,11 +290,20 @@ mod tests {
             );
         }
         let bar_rect = state.last_rect.expect("selection bar rect");
-        assert!(bar_rect.min.y >= bounds.max.y, "bar must sit below selection bounds");
+        assert!(
+            bar_rect.min.y >= bounds.max.y,
+            "bar must sit below selection bounds"
+        );
         let group_pt = state.group_rect.expect("group btn rect").center();
         let clear_pt = state.clear_rect.expect("clear btn rect").center();
 
-        assert_eq!(click_point(&ctx, group_pt, &mut state, &shown_in), vec!["wall.group"]);
-        assert_eq!(click_point(&ctx, clear_pt, &mut state, &shown_in), vec!["wall.select none"]);
+        assert_eq!(
+            click_point(&ctx, group_pt, &mut state, &shown_in),
+            vec!["wall.group"]
+        );
+        assert_eq!(
+            click_point(&ctx, clear_pt, &mut state, &shown_in),
+            vec!["wall.select none"]
+        );
     }
 }

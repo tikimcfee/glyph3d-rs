@@ -9,9 +9,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use glyph_font::constants::{pack_u16, unpack_u16, BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, TEXTURE_WIDTH, U32S_PER_CURVE};
-use glyph_font::encode::{encode_glyph, encode_raw_curves, reverse_curves, Curve, OutlineCollector, PackedCurve};
-use glyph_font::metrics::{compute_cell_metrics, derive_char_size, snap_cell_dimension, FontExtents};
+use glyph_font::constants::{
+    pack_u16, unpack_u16, BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
+    TEXTURE_WIDTH, U32S_PER_CURVE,
+};
+use glyph_font::encode::{
+    encode_glyph, encode_raw_curves, reverse_curves, Curve, OutlineCollector, PackedCurve,
+};
+use glyph_font::metrics::{
+    compute_cell_metrics, derive_char_size, snap_cell_dimension, FontExtents,
+};
 use glyph_font::raster::{measure_ink, rasterize_glyph};
 use glyph_font::{
     default_font_chain, is_sprite_codepoint, texel_range_to_rects, Face, FaceSpec, FontAtlas,
@@ -154,7 +161,12 @@ impl BakedAtlas {
 
     fn map_entry(&self, slot: u32) -> [u32; 4] {
         let o = slot as usize * 4;
-        [self.glyphmap[o], self.glyphmap[o + 1], self.glyphmap[o + 2], self.glyphmap[o + 3]]
+        [
+            self.glyphmap[o],
+            self.glyphmap[o + 1],
+            self.glyphmap[o + 2],
+            self.glyphmap[o + 3],
+        ]
     }
 
     fn slot_curves(&self, slot: u32) -> Vec<PackedCurve> {
@@ -178,7 +190,9 @@ fn oracle_cousine_matches_baked_atlas() {
     let baked = BakedAtlas::load(&assets_atlas_dir());
     let specs = default_font_chain(&assets_fonts_dir());
     let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
-    let cousine_fam = atlas.family_id(DEFAULT_FONT_FAMILY).expect("cousine family");
+    let cousine_fam = atlas
+        .family_id(DEFAULT_FONT_FAMILY)
+        .expect("cousine family");
 
     // Verify primary and fallback font-wide extents match glyphs.bin verbatim.
     let m = atlas.family_metrics(cousine_fam);
@@ -194,20 +208,35 @@ fn oracle_cousine_matches_baked_atlas() {
         let bytes = std::fs::read(assets_fonts_dir().join(file)).expect("read fallback font");
         let face = TtfFace::parse(&bytes, 0).expect("parse fallback font");
         let ext = FontExtents::from_face(&face, false);
-        assert_eq!(face.units_per_em() as u32, baked.fonts[idx].upem, "{file} upem");
-        assert_eq!(ext.ascender as i32, baked.fonts[idx].ascender, "{file} ascender");
-        assert_eq!(ext.descender as i32, baked.fonts[idx].descender, "{file} descender");
-        assert_eq!(ext.line_gap as i32, baked.fonts[idx].line_gap, "{file} line_gap");
+        assert_eq!(
+            face.units_per_em() as u32,
+            baked.fonts[idx].upem,
+            "{file} upem"
+        );
+        assert_eq!(
+            ext.ascender as i32, baked.fonts[idx].ascender,
+            "{file} ascender"
+        );
+        assert_eq!(
+            ext.descender as i32, baked.fonts[idx].descender,
+            "{file} descender"
+        );
+        assert_eq!(
+            ext.line_gap as i32, baked.fonts[idx].line_gap,
+            "{file} line_gap"
+        );
     }
 
     // Build test character set: all printable ASCII + accented letters (routed through FontAtlas
     // to Cousine outlines) + box-drawing/blocks (which FontAtlas now routes to mode-3 cell sprites,
     // while Cousine's own outline in `encode_glyph` still matches the baked oracle verbatim).
     let mut chars: Vec<char> = (0x20u8..=0x7Eu8).map(char::from).collect();
-    chars.extend(['é', 'è', 'ê', 'ë', 'ñ', 'ü', 'ö', 'ä', 'à', 'ç', 'Å', 'É', 'Ö', 'ß']);
+    chars.extend([
+        'é', 'è', 'ê', 'ë', 'ñ', 'ü', 'ö', 'ä', 'à', 'ç', 'Å', 'É', 'Ö', 'ß',
+    ]);
     let sprite_chars = [
-        '─', '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼',
-        '═', '║', '╔', '╗', '╚', '╝', '█', '▀', '▄', '░', '▒', '▓',
+        '─', '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '═', '║', '╔', '╗', '╚', '╝', '█',
+        '▀', '▄', '░', '▒', '▓',
     ];
 
     let mut exact_glyphs = 0usize;
@@ -218,9 +247,16 @@ fn oracle_cousine_matches_baked_atlas() {
     for ch in chars {
         assert!(!is_sprite_codepoint(ch as u32));
         let baked_slot = baked.lookup_slot(ch);
-        assert_ne!(baked_slot, 0, "expected '{ch}' (U+{:04X}) in baked atlas", ch as u32);
+        assert_ne!(
+            baked_slot, 0,
+            "expected '{ch}' (U+{:04X}) in baked atlas",
+            ch as u32
+        );
         let baked_entry = baked.map_entry(baked_slot);
-        assert_eq!(baked_entry[2], GLYPH_MODE_OUTLINE, "expected outline mode for '{ch}'");
+        assert_eq!(
+            baked_entry[2], GLYPH_MODE_OUTLINE,
+            "expected outline mode for '{ch}'"
+        );
         let baked_meta = baked.slot_meta[baked_slot as usize];
         let baked_curves = baked.slot_curves(baked_slot);
 
@@ -287,7 +323,10 @@ fn oracle_cousine_matches_baked_atlas() {
     // Verify box-drawing/blocks route to mode-3 cell sprites in FontAtlas.
     for ch in sprite_chars {
         let rt_slot = atlas.glyph(cousine_fam, Face::Regular, ch);
-        assert!(atlas.is_sprite_slot(rt_slot), "'{ch}' must route to a cell sprite");
+        assert!(
+            atlas.is_sprite_slot(rt_slot),
+            "'{ch}' must route to a cell sprite"
+        );
         assert_eq!(atlas.map_entry(rt_slot)[2], GLYPH_MODE_SPRITE);
     }
 
@@ -423,13 +462,22 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
     eprintln!(
         "  by font [Cousine, Meslo, DejaVu]: exact={by_font_exact:?}, rotated={by_font_rotated:?}, lsb_1fu={by_font_lsb_shift:?}"
     );
-    assert_eq!(checked, 3533, "expected all 3533 baked outline+empty font slots");
+    assert_eq!(
+        checked, 3533,
+        "expected all 3533 baked outline+empty font slots"
+    );
     // Cousine (font 0) must be 100% exact bit-for-bit across all 1,699 baked glyphs.
     assert_eq!(by_font_exact[0], 1699);
     assert_eq!(by_font_rotated[0], 0);
     assert_eq!(by_font_lsb_shift[0], 0);
-    assert!(count_mismatches.is_empty(), "count mismatches: {count_mismatches:?}");
-    assert!(unexplained_diffs.is_empty(), "unexplained diffs: {unexplained_diffs:?}");
+    assert!(
+        count_mismatches.is_empty(),
+        "count mismatches: {count_mismatches:?}"
+    );
+    assert!(
+        unexplained_diffs.is_empty(),
+        "unexplained diffs: {unexplained_diffs:?}"
+    );
 }
 
 // ── 2. Variable fonts (Monaspace Neon), ink, lean, winding, validation ──────
@@ -438,7 +486,9 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
 fn variable_font_monaspace_neon_weights_slant_ink_and_winding() {
     let specs = default_font_chain(&assets_fonts_dir());
     let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
-    let neon = atlas.family_id(MONASPACE_NEON_FAMILY).expect("monaspace-neon family");
+    let neon = atlas
+        .family_id(MONASPACE_NEON_FAMILY)
+        .expect("monaspace-neon family");
 
     // Regular, Bold, Italic, BoldItalic allocate four distinct slots for 'H' and share file bytes.
     let reg_h = atlas.glyph(neon, Face::Regular, 'H');
@@ -462,13 +512,19 @@ fn variable_font_monaspace_neon_weights_slant_ink_and_winding() {
     assert!(atlas.shares_font_bytes(reg_info.font_index, bold_info.font_index));
     assert!(atlas.shares_font_bytes(reg_info.font_index, ital_info.font_index));
     assert!(atlas.shares_font_bytes(reg_info.font_index, bi_info.font_index));
-    assert_eq!(atlas.instance_of(bold_info.font_index), Some(reg_info.font_index));
+    assert_eq!(
+        atlas.instance_of(bold_info.font_index),
+        Some(reg_info.font_index)
+    );
 
     // Curves at wght=700 differ from wght=400.
     let reg_curves = atlas.slot_curves(reg_h);
     let bold_curves = atlas.slot_curves(bold_h);
     assert!(!reg_curves.is_empty() && !bold_curves.is_empty());
-    assert_ne!(reg_curves, bold_curves, "wght=700 must produce different curves than wght=400");
+    assert_ne!(
+        reg_curves, bold_curves,
+        "wght=700 must produce different curves than wght=400"
+    );
 
     // Bold 'H' has strictly more ink than Regular 'H' (> 12% more coverage, matching JS test).
     let ink_reg = measure_ink(&reg_curves, 80, 80);
@@ -514,7 +570,9 @@ fn variable_font_monaspace_neon_weights_slant_ink_and_winding() {
     eprintln!("Monaspace Neon negative-winding glyphs (>0.5% px): {neg_neon_glyphs:?}");
 
     // Cousine Bold inks more than Regular; Cousine Italic leans right.
-    let cousine = atlas.family_id(DEFAULT_FONT_FAMILY).expect("cousine family");
+    let cousine = atlas
+        .family_id(DEFAULT_FONT_FAMILY)
+        .expect("cousine family");
     let ch_reg = atlas.glyph(cousine, Face::Regular, 'H');
     let ch_bold = atlas.glyph(cousine, Face::Bold, 'H');
     let c_reg = measure_ink(&atlas.slot_curves(ch_reg), 80, 80);
@@ -527,12 +585,17 @@ fn variable_font_monaspace_neon_weights_slant_ink_and_winding() {
     assert!(c_l_it.lean > c_l_reg.lean + 0.04);
 
     // Monaspace Argon: four distinct slots sharing bytes, Bold inks more, Italic leans right.
-    let argon = atlas.family_id(MONASPACE_ARGON_FAMILY).expect("monaspace-argon family");
+    let argon = atlas
+        .family_id(MONASPACE_ARGON_FAMILY)
+        .expect("monaspace-argon family");
     let ah_reg = atlas.glyph(argon, Face::Regular, 'H');
     let ah_bold = atlas.glyph(argon, Face::Bold, 'H');
     let ah_it = atlas.glyph(argon, Face::Italic, 'H');
     let ah_bi = atlas.glyph(argon, Face::BoldItalic, 'H');
-    assert_eq!(std::collections::HashSet::from([ah_reg, ah_bold, ah_it, ah_bi]).len(), 4);
+    assert_eq!(
+        std::collections::HashSet::from([ah_reg, ah_bold, ah_it, ah_bi]).len(),
+        4
+    );
     let ah_reg_info = atlas.describe_slot(ah_reg).unwrap();
     let ah_bold_info = atlas.describe_slot(ah_bold).unwrap();
     assert_eq!(ah_reg_info.font_name, "Monaspace Argon");
@@ -555,26 +618,22 @@ fn variation_validation_rejects_bad_axes_and_ranges() {
     let neon_path = assets_fonts_dir().join("MonaspaceNeonVar.ttf");
     let cousine_path = assets_fonts_dir().join("Cousine-Regular.ttf");
 
-    let err = FontAtlas::load(&[
-        FontSpec::new("BadAxis", FontSource::path(&neon_path))
-            .with_variations(vec![Variation::new(*b"wgth", 700.0)]),
-    ])
+    let err = FontAtlas::load(&[FontSpec::new("BadAxis", FontSource::path(&neon_path))
+        .with_variations(vec![Variation::new(*b"wgth", 700.0)])])
     .err()
     .expect("unknown axis must fail");
     assert!(matches!(err, FontError::UnknownAxis { ref tag, .. } if tag == "wgth"));
 
-    let err = FontAtlas::load(&[
-        FontSpec::new("OutOfRange", FontSource::path(&neon_path))
-            .with_variations(vec![Variation::new(*b"wght", 950.0)]),
-    ])
+    let err = FontAtlas::load(&[FontSpec::new("OutOfRange", FontSource::path(&neon_path))
+        .with_variations(vec![Variation::new(*b"wght", 950.0)])])
     .err()
     .expect("out-of-range axis value must fail");
     assert!(matches!(err, FontError::AxisOutOfRange { ref tag, .. } if tag == "wght"));
 
-    let err = FontAtlas::load(&[
-        FontSpec::new("StaticVar", FontSource::path(&cousine_path))
-            .with_variations(vec![Variation::new(*b"wght", 700.0)]),
-    ])
+    let err = FontAtlas::load(
+        &[FontSpec::new("StaticVar", FontSource::path(&cousine_path))
+            .with_variations(vec![Variation::new(*b"wght", 700.0)])],
+    )
     .err()
     .expect("variation on static font must fail");
     assert!(matches!(err, FontError::UnknownAxis { ref available, .. } if available.is_empty()));
@@ -603,7 +662,10 @@ fn atlas_grows_past_initial_allocation_preserving_earlier_slots_and_dirty_spans(
     let dirty1 = atlas.take_dirty();
     assert!(dirty1.curves.texel_range.is_some());
     assert!(dirty1.glyphmap.texel_range.is_some());
-    assert!(!atlas.take_dirty().any(), "second take_dirty with no writes must be clean");
+    assert!(
+        !atlas.take_dirty().any(),
+        "second take_dirty with no writes must be clean"
+    );
 
     // Now push > 1,100 distinct slots and many thousands of curves to force BOTH textures to grow.
     let faces = [Face::Regular, Face::Bold, Face::Italic, Face::BoldItalic];
@@ -635,7 +697,10 @@ fn atlas_grows_past_initial_allocation_preserving_earlier_slots_and_dirty_spans(
         atlas.slot_count()
     );
     assert!(dirty2.curves.grew, "curve dirty report must flag growth");
-    assert!(dirty2.glyphmap.grew, "glyphmap dirty report must flag growth");
+    assert!(
+        dirty2.glyphmap.grew,
+        "glyphmap dirty report must flag growth"
+    );
     assert!(dirty2.curves.generation >= 1);
     assert!(dirty2.glyphmap.generation >= 1);
 
@@ -658,9 +723,24 @@ fn atlas_grows_past_initial_allocation_preserving_earlier_slots_and_dirty_spans(
     assert_eq!(
         rects,
         vec![
-            TexelRect { x: 900, y: 0, width: 124, height: 1 },
-            TexelRect { x: 0, y: 1, width: 1024, height: 1 },
-            TexelRect { x: 0, y: 2, width: 52, height: 1 },
+            TexelRect {
+                x: 900,
+                y: 0,
+                width: 124,
+                height: 1
+            },
+            TexelRect {
+                x: 0,
+                y: 1,
+                width: 1024,
+                height: 1
+            },
+            TexelRect {
+                x: 0,
+                y: 2,
+                width: 52,
+                height: 1
+            },
         ]
     );
     let total_texels: u32 = rects.iter().map(|r| r.width * r.height).sum();
@@ -686,7 +766,10 @@ fn fallback_routing_missing_glyphs_and_external_slots() {
     let snow_c = atlas.glyph(cousine, Face::Regular, '☃');
     let snow_n = atlas.glyph(neon, Face::Regular, '☃');
     assert_ne!(snow_c, BLANK_SLOT);
-    assert_eq!(snow_c, snow_n, "fallback glyphs must be shared across families");
+    assert_eq!(
+        snow_c, snow_n,
+        "fallback glyphs must be shared across families"
+    );
     assert_eq!(
         atlas.describe_slot(snow_c).expect("snowman info").font_name,
         "MesloLGS NF Mono"
@@ -701,7 +784,10 @@ fn fallback_routing_missing_glyphs_and_external_slots() {
     let dv_n = atlas.glyph(neon, Face::Regular, 'ش');
     assert_ne!(dv_c, BLANK_SLOT);
     assert_eq!(dv_c, dv_n);
-    assert_eq!(atlas.describe_slot(dv_c).expect("dejavu info").font_name, "DejaVu Sans");
+    assert_eq!(
+        atlas.describe_slot(dv_c).expect("dejavu info").font_name,
+        "DejaVu Sans"
+    );
     assert_eq!(atlas.glyph(cousine, Face::Bold, 'ش'), dv_c);
 
     // Space allocates a real slot with 0 curves and stays stable.
@@ -719,12 +805,20 @@ fn fallback_routing_missing_glyphs_and_external_slots() {
     assert_eq!(missing1, BLANK_SLOT);
     assert_eq!(missing2, BLANK_SLOT);
     assert_eq!(atlas.slot_count(), slots_before);
-    assert!(!atlas.take_dirty().any(), "missing glyph must not dirty textures");
+    assert!(
+        !atlas.take_dirty().any(),
+        "missing glyph must not dirty textures"
+    );
 
     // External glyph sources (e.g. cell sprites & emoji) can claim non-colliding slots.
     let sprite_slot = atlas.allocate_slot();
     let unit_seg = PackedCurve::pack(Curve {
-        p0x: 0.0, p0y: 0.5, p1x: 0.5, p1y: 0.5, p2x: 1.0, p2y: 0.5,
+        p0x: 0.0,
+        p0y: 0.5,
+        p1x: 0.5,
+        p1y: 0.5,
+        p2x: 1.0,
+        p2y: 0.5,
     });
     atlas.insert_outline_slot(sprite_slot, &[unit_seg], GLYPH_MODE_SPRITE, 255);
     assert_eq!(atlas.map_entry(sprite_slot)[2], GLYPH_MODE_SPRITE);
@@ -737,19 +831,22 @@ fn fallback_routing_missing_glyphs_and_external_slots() {
     assert!(atlas.describe_slot(emoji_slot).is_none());
 
     // Partial-face fallback: a font with only Italic uses Italic for BoldItalic.
-    let reg_bytes: Arc<[u8]> = Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap());
-    let ital_bytes: Arc<[u8]> = Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Italic.ttf")).unwrap());
-    let mut partial = FontAtlas::load(&[
-        FontSpec::new("OnlyItalic", FontSource::Bytes(reg_bytes))
-            .with_faces(None, Some(FaceSpec::bytes(ital_bytes)), None),
-    ])
+    let reg_bytes: Arc<[u8]> =
+        Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap());
+    let ital_bytes: Arc<[u8]> =
+        Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Italic.ttf")).unwrap());
+    let mut partial = FontAtlas::load(&[FontSpec::new("OnlyItalic", FontSource::Bytes(reg_bytes))
+        .with_faces(None, Some(FaceSpec::bytes(ital_bytes)), None)])
     .expect("load partial-face chain");
     let f0 = partial.default_family();
     let s_it = partial.glyph(f0, Face::Italic, 'a');
     let s_bi = partial.glyph(f0, Face::BoldItalic, 'a');
     let s_b = partial.glyph(f0, Face::Bold, 'a');
     let s_r = partial.glyph(f0, Face::Regular, 'a');
-    assert_eq!(s_bi, s_it, "BoldItalic falls back to Italic when BoldItalic is absent");
+    assert_eq!(
+        s_bi, s_it,
+        "BoldItalic falls back to Italic when BoldItalic is absent"
+    );
     assert_eq!(s_b, s_r, "Bold falls back to Regular when Bold is absent");
 }
 
@@ -802,7 +899,13 @@ fn cell_and_line_metrics_and_snap_dimension() {
 
 // ── 6. CFF cubic-to-quadratic conversion accuracy ───────────────────────────
 
-fn eval_cubic(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
+fn eval_cubic(
+    p0: (f64, f64),
+    c1: (f64, f64),
+    c2: (f64, f64),
+    p3: (f64, f64),
+    t: f64,
+) -> (f64, f64) {
     let u = 1.0 - t;
     let x = u * u * u * p0.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * p3.0;
     let y = u * u * u * p0.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * p3.1;
@@ -827,10 +930,21 @@ fn cubic_to_quadratic_conversion_is_accurate_and_renders_closed_circle() {
     let p3 = (700.0, 500.0);
     let mut col = OutlineCollector::new(tol);
     col.move_to(p0.0 as f32, p0.1 as f32);
-    col.curve_to(c1.0 as f32, c1.1 as f32, c2.0 as f32, c2.1 as f32, p3.0 as f32, p3.1 as f32);
+    col.curve_to(
+        c1.0 as f32,
+        c1.1 as f32,
+        c2.0 as f32,
+        c2.1 as f32,
+        p3.0 as f32,
+        p3.1 as f32,
+    );
     let (quads, had_cubics) = col.into_curves();
     assert!(had_cubics);
-    assert!(quads.len() >= 2 && quads.len() <= 32, "unexpected quad count: {}", quads.len());
+    assert!(
+        quads.len() >= 2 && quads.len() <= 32,
+        "unexpected quad count: {}",
+        quads.len()
+    );
 
     // Endpoints and continuity across all quadratic pieces.
     assert!((quads[0].p0x - p0.0).abs() < 1e-9 && (quads[0].p0y - p0.1).abs() < 1e-9);
@@ -853,7 +967,10 @@ fn cubic_to_quadratic_conversion_is_accurate_and_renders_closed_circle() {
             max_err = max_err.max((pt_c.0 - pt_q.0).hypot(pt_c.1 - pt_q.1));
         }
     }
-    assert!(max_err <= tol, "cubic->quadratic max error {max_err:.4} exceeded tolerance {tol}");
+    assert!(
+        max_err <= tol,
+        "cubic->quadratic max error {max_err:.4} exceeded tolerance {tol}"
+    );
 
     // Test 2: Closed CFF-wound (CCW) circle of radius 350 centred at (500, 500) in a 1000x1000 cell.
     // Reversing curves flips CFF CCW -> TrueType CW so even the signed shader (`abs_winding=false`)
@@ -872,7 +989,11 @@ fn cubic_to_quadratic_conversion_is_accurate_and_renders_closed_circle() {
     col.close();
     let (mut circle_curves, _) = col.into_curves();
     reverse_curves(&mut circle_curves);
-    let extents = FontExtents { ascender: 1000.0, descender: 0.0, line_gap: 0.0 };
+    let extents = FontExtents {
+        ascender: 1000.0,
+        descender: 0.0,
+        line_gap: 0.0,
+    };
     let encoded = encode_raw_curves(&circle_curves, 1000, extents, true);
 
     let pixels_signed = rasterize_glyph(&encoded.curves, 100, 100, false);

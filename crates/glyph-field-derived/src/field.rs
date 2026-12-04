@@ -3,12 +3,17 @@
 
 use std::cell::{Cell, Ref, RefCell};
 
-use glyph_field::{GlyphField, GlyphFieldMode, GlyphPlacement, HostSlots, ItemParamsGpu, SlotSource};
+use glyph_field::{
+    GlyphField, GlyphFieldMode, GlyphPlacement, HostSlots, ItemParamsGpu, SlotSource,
+};
 
 use crate::slot::{COLOR_OFFSET, ITEM_AND_GROUP_OFFSET, SLOT_BYTES, X_OFFSET};
 use crate::upload::DerivedTranscode;
 
-const _: () = assert!(ITEM_AND_GROUP_OFFSET == COLOR_OFFSET + 4, "write_placements writes colour and group as one 8 B run");
+const _: () = assert!(
+    ITEM_AND_GROUP_OFFSET == COLOR_OFFSET + 4,
+    "write_placements writes colour and group as one 8 B run"
+);
 
 /// The Derived glyph field: compact 20 B slots per glyph, Y/Z derived in the
 /// vertex stage from each slot's row and its item's `ItemParamsGpu`.
@@ -43,17 +48,33 @@ impl DerivedField {
     /// slots (`[glyph_scene] derived_block_slots`) against `item_params`,
     /// `item_of_group` naming each group row's item (`glyph_field::NO_ITEM`
     /// for a row no single item draws with).
-    pub fn new(source: SlotSource<'_>, item_params: &[ItemParamsGpu], item_of_group: &[u32], block_slots: usize) -> Self {
+    pub fn new(
+        source: SlotSource<'_>,
+        item_params: &[ItemParamsGpu],
+        item_of_group: &[u32],
+        block_slots: usize,
+    ) -> Self {
         let default_items = [ItemParamsGpu::default()];
-        let item_table = if item_params.is_empty() { &default_items[..] } else { item_params };
-        let transcode = DerivedTranscode { item_params: item_table, item_of_group, no_items: item_params.is_empty() };
+        let item_table = if item_params.is_empty() {
+            &default_items[..]
+        } else {
+            item_params
+        };
+        let transcode = DerivedTranscode {
+            item_params: item_table,
+            item_of_group,
+            no_items: item_params.is_empty(),
+        };
         let slots = match source {
             SlotSource::Blocks(slots) => slots,
-            SlotSource::Host { slices, glyph_count } => {
-                glyph_field::transcode_host_slots(&slices, glyph_count, block_slots, &transcode)
-            }
+            SlotSource::Host {
+                slices,
+                glyph_count,
+            } => glyph_field::transcode_host_slots(&slices, glyph_count, block_slots, &transcode),
         };
-        let chunk_counts = (0..slots.blocks().len()).map(|k| slots.block_len(k) as u32).collect();
+        let chunk_counts = (0..slots.blocks().len())
+            .map(|k| slots.block_len(k) as u32)
+            .collect();
         Self {
             slots: RefCell::new(slots),
             chunk_counts,
@@ -69,7 +90,9 @@ impl DerivedField {
     fn write_field(&self, slot: u32, field_offset: u64, data: &[u8]) {
         let (whole, _) = data.as_chunks::<4>();
         let words: Vec<u32> = whole.iter().map(|w| u32::from_le_bytes(*w)).collect();
-        self.slots.borrow_mut().write(slot, (field_offset / 4) as usize, &words);
+        self.slots
+            .borrow_mut()
+            .write(slot, (field_offset / 4) as usize, &words);
     }
 }
 
@@ -116,7 +139,10 @@ impl GlyphField for DerivedField {
         } else {
             let idx = self.next_override.get();
             if idx > crate::derive::OVERRIDE_MAX {
-                log::warn!("derived field: out of group overrides ({} in use); glyph keeps its group", crate::derive::OVERRIDE_MAX);
+                log::warn!(
+                    "derived field: out of group overrides ({} in use); glyph keeps its group",
+                    crate::derive::OVERRIDE_MAX
+                );
                 return;
             }
             self.next_override.set(idx + 1);
@@ -141,7 +167,11 @@ impl GlyphField for DerivedField {
             let slot = first_slot + i as u32;
             self.write_field(slot, X_OFFSET, bytemuck::bytes_of(&p.position[0]));
             // w3 colour and w4 group are adjacent (pinned above): one write.
-            self.write_field(slot, COLOR_OFFSET, bytemuck::cast_slice(&[p.color, crate::derive::item_lane(p.item)]));
+            self.write_field(
+                slot,
+                COLOR_OFFSET,
+                bytemuck::cast_slice(&[p.color, crate::derive::item_lane(p.item)]),
+            );
         }
     }
 

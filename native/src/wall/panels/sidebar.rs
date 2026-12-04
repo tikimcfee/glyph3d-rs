@@ -293,7 +293,8 @@ fn hold_close_btn(
     visible: bool,
     hold_slot: &mut Option<(String, f64)>,
 ) -> (bool, bool) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click_and_drag());
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click_and_drag());
     let now = ui.ctx().input(|i| i.time);
     let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
     let pointer_over = ui
@@ -342,7 +343,10 @@ fn hold_close_btn(
                     .map(|k| {
                         let frac = (k as f32) / (steps as f32);
                         let angle = -std::f32::consts::FRAC_PI_2 + (progress as f32) * TAU * frac;
-                        egui::pos2(center.x + radius * angle.cos(), center.y + radius * angle.sin())
+                        egui::pos2(
+                            center.x + radius * angle.cos(),
+                            center.y + radius * angle.sin(),
+                        )
                     })
                     .collect();
                 ui.painter().add(egui::Shape::line(
@@ -472,7 +476,11 @@ fn report_token(row: &SidebarRow) -> String {
         hosts
             .iter()
             .map(|h| {
-                let host = if h.host.is_empty() { "local" } else { h.host.as_str() };
+                let host = if h.host.is_empty() {
+                    "local"
+                } else {
+                    h.host.as_str()
+                };
                 format!("{host}={}", h.count)
             })
             .collect::<Vec<_>>()
@@ -491,7 +499,13 @@ fn report_token(row: &SidebarRow) -> String {
     };
     token
         .chars()
-        .map(|c| if c.is_whitespace() || c == ';' { '_' } else { c })
+        .map(|c| {
+            if c.is_whitespace() || c == ';' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -691,7 +705,14 @@ fn draw_group_row(
                 );
                 let _ = cols_resp.on_hover_text("columns");
             }
-            if row_tool_btn(ui, ChromeIcon::Minus, "fewer columns", false, pointer_in_row).clicked()
+            if row_tool_btn(
+                ui,
+                ChromeIcon::Minus,
+                "fewer columns",
+                false,
+                pointer_in_row,
+            )
+            .clicked()
             {
                 tool_interacted = true;
                 push_cmd(out, dec_cmd);
@@ -746,8 +767,7 @@ fn draw_group_row(
 
 /// A plain header: `no group` in group mode, a host in host mode.
 fn draw_section_row(ui: &mut egui::Ui, panel_w: f32, s: &SectionRow) {
-    let (row_rect, resp) =
-        ui.allocate_exact_size(egui::vec2(panel_w, ROW_H), egui::Sense::hover());
+    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(panel_w, ROW_H), egui::Sense::hover());
     if ui.is_rect_visible(row_rect) {
         let name_color = match s.kind {
             SectionKind::Host => FG_HEAD,
@@ -795,8 +815,16 @@ fn paint_fleet_ship(painter: &egui::Painter, center: egui::Pos2, color: egui::Co
     ];
     painter.add(egui::Shape::convex_polygon(hull, color, egui::Stroke::NONE));
     for side in [1.0f32, -1.0] {
-        let fin = vec![at(-0.15, 0.3 * side), at(-0.75, 0.75 * side), at(-0.6, 0.3 * side)];
-        let fin = if side > 0.0 { fin } else { fin.into_iter().rev().collect() };
+        let fin = vec![
+            at(-0.15, 0.3 * side),
+            at(-0.75, 0.75 * side),
+            at(-0.6, 0.3 * side),
+        ];
+        let fin = if side > 0.0 {
+            fin
+        } else {
+            fin.into_iter().rev().collect()
+        };
         painter.add(egui::Shape::convex_polygon(fin, color, egui::Stroke::NONE));
     }
     // The flame, faint.
@@ -832,7 +860,10 @@ fn paint_row_marker(painter: &egui::Painter, center: egui::Pos2, e: &EntryRow, f
 
 /// One row of the list: a terminal (with its tools on hover, and its agent's
 /// status when it shows one) or an agent with no terminal on the wall.
-#[expect(clippy::too_many_arguments, reason = "one row's inputs, each a plain value the caller already holds")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's inputs, each a plain value the caller already holds"
+)]
 fn draw_entry_row(
     ui: &mut egui::Ui,
     panel_w: f32,
@@ -975,13 +1006,7 @@ fn draw_entry_row(
             );
         }
 
-        let name_galley = layout_elided(
-            ui.painter(),
-            &e.name,
-            name_font,
-            name_fg,
-            room.max(20.0),
-        );
+        let name_galley = layout_elided(ui.painter(), &e.name, name_font, name_fg, room.max(20.0));
         ui.painter().galley(
             egui::pos2(name_x, line1_y - name_galley.size().y * 0.5),
             name_galley,
@@ -1186,9 +1211,8 @@ fn draw_entry_row(
     // A right-click anywhere on the row (its tools too) opens its menu
     // where the pointer is: a terminal's own menu, as on the canvas, or an
     // agent's. On a Mac a Ctrl+click is a right-click here as it is there.
-    let ctrl_click = platform == Platform::Mac
-        && row_hit.clicked()
-        && ui.input(|i| i.modifiers.ctrl);
+    let ctrl_click =
+        platform == Platform::Mac && row_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
     let right_click = ui.rect_contains_pointer(row_rect)
         && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
     if (ctrl_click || right_click) && !e.menu_cmd.is_empty() {
@@ -1319,14 +1343,14 @@ pub fn show(
         }
         let held_h = resize::float_height(&state.resize, &state.size, viewport);
         let clamped = egui::pos2(
-            state
-                .float_pos
-                .x
-                .clamp(viewport.left(), (viewport.right() - panel_w).max(viewport.left())),
-            state
-                .float_pos
-                .y
-                .clamp(viewport.top(), (viewport.bottom() - 48.0).max(viewport.top())),
+            state.float_pos.x.clamp(
+                viewport.left(),
+                (viewport.right() - panel_w).max(viewport.left()),
+            ),
+            state.float_pos.y.clamp(
+                viewport.top(),
+                (viewport.bottom() - 48.0).max(viewport.top()),
+            ),
         );
         state.float_pos = clamped;
         // The floating panel's 1 px border is outside what it holds: the
@@ -1339,7 +1363,9 @@ pub fn show(
             clamped,
             panel_w - rim,
             held_h.map(|h| h - rim),
-            held_h.map_or(((viewport.height() - 120.0).max(96.0)).min(room), |h| h - rim),
+            held_h.map_or(((viewport.height() - 120.0).max(96.0)).min(room), |h| {
+                h - rim
+            }),
         )
     } else {
         let r = input
@@ -1694,7 +1720,8 @@ mod tests {
         out: &mut Vec<String>,
     ) {
         let rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
-        let _ = crate::wall::ui::headless_pass(ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            ctx,
             egui::RawInput {
                 screen_rect: rect,
                 time: Some(time),
@@ -1711,7 +1738,8 @@ mod tests {
             },
             |ui| show(ui.ctx(), state, input, out),
         );
-        let _ = crate::wall::ui::headless_pass(ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            ctx,
             egui::RawInput {
                 screen_rect: rect,
                 time: Some(time + 0.016),
@@ -1832,7 +1860,10 @@ mod tests {
         let live = sample_sidebar_input(vp, SidebarMode::Group);
         let mut state = SidebarState::new(true, DockSide::Left);
         settle(&ctx, vp, 0.0, &mut state, &live, &mut out);
-        assert_eq!((state.stale_drawn.as_deref(), state.stale_rows_dimmed), (None, 0));
+        assert_eq!(
+            (state.stale_drawn.as_deref(), state.stale_rows_dimmed),
+            (None, 0)
+        );
         let live_rows = state.rows_drawn.clone();
         let live_height = state.last_rect.expect("drawn").height();
         // An agent's row is `a:<agent>=..`, or `t:<terminal>+<agent>=..` when a terminal shows it.
@@ -1840,23 +1871,41 @@ mod tests {
             .iter()
             .filter(|r| r.starts_with("a:") || (r.starts_with("t:") && r.contains('+')))
             .count();
-        assert_eq!(agent_rows, 3, "the sample lists three agents: {live_rows:?}");
+        assert_eq!(
+            agent_rows, 3,
+            "the sample lists three agents: {live_rows:?}"
+        );
 
         let mut raw = sample_core_input(SidebarMode::Group);
         raw.bus.reason = "`agent export --follow` exited with exit status: 1".to_string();
-        raw.bus.stale = Some(wall_core::sidebar::BusStale { since_ms: 1_795_000_000_000, clock: "14:32".to_string() });
+        raw.bus.stale = Some(wall_core::sidebar::BusStale {
+            since_ms: 1_795_000_000_000,
+            clock: "14:32".to_string(),
+        });
         let stale = sidebar_input_of(vp, &raw);
         settle(&ctx, vp, 1.0, &mut state, &stale, &mut out);
-        assert_eq!(state.stale_drawn.as_deref(), Some("agents: last seen 14:32"));
-        assert_eq!(state.stale_rows_dimmed, agent_rows, "every agent's row, merged into a terminal or not");
-        assert_eq!(state.rows_drawn, live_rows, "what was last known is still listed, in place");
+        assert_eq!(
+            state.stale_drawn.as_deref(),
+            Some("agents: last seen 14:32")
+        );
+        assert_eq!(
+            state.stale_rows_dimmed, agent_rows,
+            "every agent's row, merged into a terminal or not"
+        );
+        assert_eq!(
+            state.rows_drawn, live_rows,
+            "what was last known is still listed, in place"
+        );
         // The notice is a row of its own: the list grew by it (a floating panel would;
         // a docked one is as tall as the window, so compare what was drawn instead).
         assert!(state.last_rect.expect("drawn").height() >= live_height);
 
         // The feed back: no notice, nothing dimmed.
         settle(&ctx, vp, 2.0, &mut state, &live, &mut out);
-        assert_eq!((state.stale_drawn.as_deref(), state.stale_rows_dimmed), (None, 0));
+        assert_eq!(
+            (state.stale_drawn.as_deref(), state.stale_rows_dimmed),
+            (None, 0)
+        );
         assert!(out.is_empty(), "nothing here was clicked: {out:?}");
     }
 
@@ -1871,7 +1920,8 @@ mod tests {
         out: &mut Vec<String>,
     ) {
         for k in 0..2 {
-            let _ = crate::wall::ui::headless_pass(ctx, 
+            let _ = crate::wall::ui::headless_pass(
+                ctx,
                 egui::RawInput {
                     screen_rect: Some(vp),
                     time: Some(time + f64::from(k) * 0.016),
@@ -1937,13 +1987,21 @@ mod tests {
         let t1 = state.term_row_rects["t1"].center();
         assert_eq!(
             press_at(&ctx, t1, right, plain, 2.0, &mut state, &input),
-            vec![format!("wall.menu row t1 {} {}", t1.x.round(), t1.y.round())]
+            vec![format!(
+                "wall.menu row t1 {} {}",
+                t1.x.round(),
+                t1.y.round()
+            )]
         );
         // A hidden terminal's row has one too: it is the only place it has.
         let t2 = state.term_row_rects["t2"].center();
         assert_eq!(
             press_at(&ctx, t2, right, plain, 3.0, &mut state, &input),
-            vec![format!("wall.menu row t2 {} {}", t2.x.round(), t2.y.round())]
+            vec![format!(
+                "wall.menu row t2 {} {}",
+                t2.x.round(),
+                t2.y.round()
+            )]
         );
         // Anywhere on the row counts, its tools at the right end too.
         let over_tools = egui::pos2(240.0, t1.y);
@@ -1963,7 +2021,11 @@ mod tests {
         let at = rect.center();
         assert_eq!(
             press_at(&ctx, at, right, plain, 5.0, &mut state, &input),
-            vec![format!("wall.menu agent {target} {} {}", at.x.round(), at.y.round())]
+            vec![format!(
+                "wall.menu agent {target} {} {}",
+                at.x.round(),
+                at.y.round()
+            )]
         );
 
         // A plain click is still the row's own: reveal, or attach.
@@ -1983,7 +2045,11 @@ mod tests {
         };
         assert_eq!(
             press_at(&ctx, t1, left, ctrl, 8.0, &mut state, &input),
-            vec![format!("wall.menu row t1 {} {}", t1.x.round(), t1.y.round())]
+            vec![format!(
+                "wall.menu row t1 {} {}",
+                t1.x.round(),
+                t1.y.round()
+            )]
         );
         let other = SidebarInput {
             platform: Platform::Other,
@@ -1997,9 +2063,19 @@ mod tests {
         // A group's header: the group's menu (rename, layout, ungroup...), and
         // on a Mac a Ctrl+click there too, rather than framing the group.
         let header = state.group_fold_rects["g1"].center() + egui::vec2(60.0, 0.0);
-        let group_menu = vec![format!("wall.menu group g1 {} {}", header.x.round(), header.y.round())];
-        assert_eq!(press_at(&ctx, header, right, plain, 10.0, &mut state, &input), group_menu);
-        assert_eq!(press_at(&ctx, header, left, ctrl, 10.5, &mut state, &input), group_menu);
+        let group_menu = vec![format!(
+            "wall.menu group g1 {} {}",
+            header.x.round(),
+            header.y.round()
+        )];
+        assert_eq!(
+            press_at(&ctx, header, right, plain, 10.0, &mut state, &input),
+            group_menu
+        );
+        assert_eq!(
+            press_at(&ctx, header, left, ctrl, 10.5, &mut state, &input),
+            group_menu
+        );
         // Beside the panel, a right-click asks for nothing.
         let outside = egui::pos2(600.0, t1.y);
         assert!(press_at(&ctx, outside, right, plain, 11.0, &mut state, &input).is_empty());
@@ -2017,14 +2093,18 @@ mod tests {
             egui::vec2(800.0, 600.0),
             egui::vec2(1600.0, 1000.0),
         ] {
-            let full = crate::wall::ui::headless_pass(&ctx, 
+            let full = crate::wall::ui::headless_pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                     ..egui::RawInput::default()
                 },
                 |ui| show(ui.ctx(), &mut state, &empty, &mut out),
             );
-            assert!(!state.wants_keyboard(), "sidebar must never capture keyboard");
+            assert!(
+                !state.wants_keyboard(),
+                "sidebar must never capture keyboard"
+            );
             assert!(
                 !full.shapes.is_empty(),
                 "empty sidebar must draw 'no terminals' / 'no live agents' at {size:?}"
@@ -2067,7 +2147,15 @@ mod tests {
         assert_eq!(state.agent_row_rects.len(), 2);
 
         // 1) A terminal's row reveals it, with or without an agent in it.
-        click_at(&ctx, vp_size, t1.center(), 0.1, &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            t1.center(),
+            0.1,
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.reveal t1"]);
         out.clear();
         let coder = state.term_row_rects["gx-coder"].center();
@@ -2089,7 +2177,10 @@ mod tests {
         out.clear();
         settle(&ctx, vp, 0.4, &mut state, &input, &mut out);
         assert!(!state.term_row_rects.contains_key("t1"));
-        assert_eq!(state.rows_drawn[..3], ["g:g1[mac=1]", "s:none[mac=3,linux=1]", "t:t2"]);
+        assert_eq!(
+            state.rows_drawn[..3],
+            ["g:g1[mac=1]", "s:none[mac=3,linux=1]", "t:t2"]
+        );
         let t2 = state.term_row_rects["t2"];
         assert_eq!((t2.top(), t2.bottom()), (83.0, 123.0));
 
@@ -2097,14 +2188,23 @@ mod tests {
         //    primary line (close is 224..242, show 205..223) -> `wall.show t2`.
         out.clear();
         let t2_y = t2.top() + ENTRY_LINE1_OFFSET;
-        click_at(&ctx, vp_size, egui::pos2(213.0, t2_y), 0.5, &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            egui::pos2(213.0, t2_y),
+            0.5,
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.show t2"]);
 
         // 5) Hold-to-close on t2's `×` (x = 232): pressed at t = 1.0 s it must
         //    NOT fire at 1.2 s (200 ms < 400 ms) and must at 1.5 s.
         out.clear();
         let close_pos = egui::pos2(232.0, t2_y);
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(1.0),
@@ -2121,9 +2221,13 @@ mod tests {
             },
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
-        assert!(out.is_empty(), "hold-close must not fire immediately on press");
+        assert!(
+            out.is_empty(),
+            "hold-close must not fire immediately on press"
+        );
 
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(1.2),
@@ -2134,7 +2238,8 @@ mod tests {
         );
         assert!(out.is_empty(), "hold-close must wait full close_hold_ms");
 
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(1.5),
@@ -2146,7 +2251,8 @@ mod tests {
         assert_eq!(out, vec!["wall.close t2"]);
 
         // Release mouse button cleanly.
-        let _ = crate::wall::ui::headless_pass(&ctx, 
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(1.6),
@@ -2165,12 +2271,28 @@ mod tests {
         //    a click still attaches.
         out.clear();
         let lead_y = state.agent_row_rects["lead@mac"].center().y;
-        click_at(&ctx, vp_size, egui::pos2(232.0, lead_y), 1.7, &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            egui::pos2(232.0, lead_y),
+            1.7,
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.attach lead@mac"]);
 
         // 7) Header close button (`×`, rightmost in 4-button strip at x = 231, y = 15) -> `wall.sidebar close` and sets `open = false`.
         out.clear();
-        click_at(&ctx, vp_size, egui::pos2(231.0, 15.0), 1.8, &mut state, &input, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            egui::pos2(231.0, 15.0),
+            1.8,
+            &mut state,
+            &input,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.sidebar close"]);
         assert!(!state.open);
     }
@@ -2197,9 +2319,25 @@ mod tests {
         assert!(group_btn.top() >= 0.0 && group_btn.bottom() <= 30.0);
 
         // The lit half does nothing; the other asks for its mode.
-        click_at(&ctx, vp_size, group_btn.center(), 0.1, &mut state, &by_group, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            group_btn.center(),
+            0.1,
+            &mut state,
+            &by_group,
+            &mut out,
+        );
         assert!(out.is_empty(), "already by group: {out:?}");
-        click_at(&ctx, vp_size, host_btn.center(), 0.2, &mut state, &by_group, &mut out);
+        click_at(
+            &ctx,
+            vp_size,
+            host_btn.center(),
+            0.2,
+            &mut state,
+            &by_group,
+            &mut out,
+        );
         assert_eq!(out, vec!["wall.sidebar mode host"]);
 
         // The wall answers with a host-mode model: each host, its rows by group.
@@ -2218,13 +2356,18 @@ mod tests {
                 "a:gate@linux=waiting",
             ]
         );
-        assert!(state.group_fold_rects.is_empty(), "no group headers by host");
+        assert!(
+            state.group_fold_rects.is_empty(),
+            "no group headers by host"
+        );
         let gate = state.agent_row_rects["gate@linux"].center();
         click_at(&ctx, vp_size, gate, 0.4, &mut state, &by_host, &mut out);
         assert_eq!(out, vec!["wall.attach gate@linux"]);
         out.clear();
         let group_btn = state.mode_btn_rects[0].unwrap().center();
-        click_at(&ctx, vp_size, group_btn, 0.5, &mut state, &by_host, &mut out);
+        click_at(
+            &ctx, vp_size, group_btn, 0.5, &mut state, &by_host, &mut out,
+        );
         assert_eq!(out, vec!["wall.sidebar mode group"]);
     }
 }

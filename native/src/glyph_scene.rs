@@ -65,41 +65,37 @@
 use glam::Vec3;
 use std::cell::Cell;
 
-
-
 #[cfg(feature = "wgpu")]
 use crate::gpu::GpuContext;
 use crate::scene::SceneLike;
 
-
 mod camera;
-pub use camera::{fit_distance, fov_y_deg, CameraMode, FlyCamera};
 use camera::CamFrame;
+pub use camera::{fit_distance, fov_y_deg, CameraMode, FlyCamera};
 
 mod cull;
-pub use cull::{
-    BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN,
-    GLYPH_CELL_AREA, PICK_AABB_PAD_Z, SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN,
-    SUBSEG_BLOCK_SIZE,
-};
 use cull::CullState;
+pub use cull::{
+    BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, GLYPH_CELL_AREA,
+    PICK_AABB_PAD_Z, SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
+};
 
 mod pick;
-pub use pick::{PickCommand, PickContext, PickFileInfo, PickHit, Verb};
 use pick::PickCacheEntry;
+pub use pick::{PickCommand, PickContext, PickFileInfo, PickHit, Verb};
 
 mod tint;
-pub use tint::{SegTintAccum, seg_tint, srgb_to_linear_table};
+pub use tint::{seg_tint, srgb_to_linear_table, SegTintAccum};
 
 mod instance;
-pub use instance::{GlyphInstance, GroupRow};
 pub use instance::Params;
+pub use instance::{GlyphInstance, GroupRow};
 
 pub use glyph_field::{GlyphField, GlyphFieldMode, GlyphPlacement};
 
+mod selection;
 #[cfg(feature = "wgpu")]
 mod target;
-mod selection;
 use selection::Selection;
 
 mod ui_probe;
@@ -110,23 +106,23 @@ mod environment;
 mod renderer;
 #[cfg(feature = "wgpu")]
 pub use renderer::GlyphRenderer;
-mod interaction;
-mod nodes;
-mod tree_cull;
 pub(crate) mod faces;
-mod regions;
+mod frame;
+mod interaction;
 mod library;
-mod style;
-mod setup;
+mod nodes;
 #[cfg(feature = "wgpu")]
 mod pipelines;
+mod regions;
 #[cfg(feature = "wgpu")]
 mod render;
-mod frame;
-pub use frame::{ChunkRanges, FrameCosts, FrameData, FrameSelection};
+mod setup;
+mod style;
+mod tree_cull;
 pub use environment::EnvUniform;
-pub use regions::{RegionCost, RegionInstance, RegionParams};
+pub use frame::{ChunkRanges, FrameCosts, FrameData, FrameSelection};
 pub use nodes::UploadCost;
+pub use regions::{RegionCost, RegionInstance, RegionParams};
 pub mod mesh;
 
 pub struct GlyphScene {
@@ -258,7 +254,6 @@ pub struct GlyphScene {
 // the feasible future seam is recorded in out/history/STAGE_K_REPORT.md.
 
 impl GlyphScene {
-
     /// Update slot colors in-place on the GPU.
     /// If direct-mapped GPU memory is available (e.g. Apple Silicon Metal),
     /// writes directly into host-visible mapped slots without queue uploads.
@@ -350,9 +345,17 @@ impl GlyphScene {
         let g = self.nodes.row(gid)?;
         let t = Vec3::new(g.cols[0][0], g.cols[0][1], g.cols[0][2]);
         let q = glam::Quat::from_xyzw(g.cols[1][0], g.cols[1][1], g.cols[1][2], g.cols[1][3]);
-        let q = if q.length_squared() > 1e-4 { q.normalize() } else { glam::Quat::IDENTITY };
+        let q = if q.length_squared() > 1e-4 {
+            q.normalize()
+        } else {
+            glam::Quat::IDENTITY
+        };
         let s = Vec3::new(g.cols[3][0], g.cols[3][1], g.cols[3][2]);
-        let s = if s.length_squared() > 1e-6 { s } else { Vec3::ONE };
+        let s = if s.length_squared() > 1e-6 {
+            s
+        } else {
+            Vec3::ONE
+        };
         Some(glam::Affine3A::from_scale_rotation_translation(s, q, t))
     }
 
@@ -468,11 +471,17 @@ impl SceneLike for GlyphScene {
     }
 
     fn take_pending_carrel_options(&mut self) -> Option<crate::spatial_scene::CarrelLayoutOptions> {
-        self.controller.as_mut().and_then(|c| c.pending_carrel_options.take())
+        self.controller
+            .as_mut()
+            .and_then(|c| c.pending_carrel_options.take())
     }
 
     #[cfg(feature = "wgpu")]
-    fn make_renderer(&self, ctx: &GpuContext, color_format: wgpu::TextureFormat) -> Box<dyn crate::scene::SceneRenderer> {
+    fn make_renderer(
+        &self,
+        ctx: &GpuContext,
+        color_format: wgpu::TextureFormat,
+    ) -> Box<dyn crate::scene::SceneRenderer> {
         Box::new(GlyphRenderer::new(ctx, color_format, self))
     }
 }

@@ -1,22 +1,14 @@
 use super::*;
-use glam::{Quat, Vec3};
 use crate::glyph_scene::GroupRow;
+use glam::{Quat, Vec3};
 
 #[test]
 fn test_ecs_hierarchy_propagation() {
     let mut scene = SpatialScene::new();
 
     let root = scene.spawn_root("canvas_root");
-    let zone = scene.spawn_child(
-        root,
-        Transform::from_xyz(100.0, 50.0, 0.0),
-        "zone_carrel",
-    );
-    let file = scene.spawn_child(
-        zone,
-        Transform::from_xyz(10.0, 20.0, 5.0),
-        "file_card",
-    );
+    let zone = scene.spawn_child(root, Transform::from_xyz(100.0, 50.0, 0.0), "zone_carrel");
+    let file = scene.spawn_child(zone, Transform::from_xyz(10.0, 20.0, 5.0), "file_card");
 
     scene.update_transforms();
 
@@ -31,17 +23,20 @@ fn test_ecs_hierarchy_propagation() {
 fn test_ecs_mesh_draw_collection() {
     let mut scene = SpatialScene::new();
 
-    let _plate = scene.world.spawn((
-        Transform::from_xyz(10.0, 20.0, -1.0),
-        SceneMeshKind::Quad {
-            size: [50.0, 30.0],
-            origin: [0.0, -30.0],
-        },
-        SceneMeshMaterial {
-            color: [0.2, 0.3, 0.4, 1.0],
-            params: [0.0, 0.0, 0.0, 0.0],
-        },
-    )).id();
+    let _plate = scene
+        .world
+        .spawn((
+            Transform::from_xyz(10.0, 20.0, -1.0),
+            SceneMeshKind::Quad {
+                size: [50.0, 30.0],
+                origin: [0.0, -30.0],
+            },
+            SceneMeshMaterial {
+                color: [0.2, 0.3, 0.4, 1.0],
+                params: [0.0, 0.0, 0.0, 0.0],
+            },
+        ))
+        .id();
 
     scene.update_transforms();
     let draws = scene.collect_mesh_instances();
@@ -84,20 +79,24 @@ fn test_ecs_world_bounds_and_raycast() {
 #[test]
 fn test_parenting_rotates_and_scales_children() {
     let mut scene = SpatialScene::new();
-    let parent = scene.world.spawn(
-        Transform {
+    let parent = scene
+        .world
+        .spawn(Transform {
             translation: Vec3::new(10.0, 0.0, 0.0),
             rotation: Quat::IDENTITY,
             scale: Vec3::splat(2.0),
-        }
-    ).id();
+        })
+        .id();
     let child = scene.spawn_child(parent, Transform::from_xyz(5.0, 0.0, 0.0), "child");
 
     scene.update_transforms();
 
     let child_gtf = scene.world.get::<GlobalTransform>(child).unwrap();
     assert_eq!(child_gtf.translation().x, 20.0);
-    assert_eq!(child_gtf.to_scale_rotation_translation().0, Vec3::splat(2.0));
+    assert_eq!(
+        child_gtf.to_scale_rotation_translation().0,
+        Vec3::splat(2.0)
+    );
 }
 
 #[test]
@@ -115,7 +114,10 @@ fn test_detach_makes_entity_root() {
 fn test_sync_to_group_rows_updates_gpu_table() {
     let mut scene = SpatialScene::new();
     let zone = scene.spawn_root("zone");
-    scene.world.entity_mut(zone).insert(Transform::from_xyz(50.0, 20.0, 0.0));
+    scene
+        .world
+        .entity_mut(zone)
+        .insert(Transform::from_xyz(50.0, 20.0, 0.0));
 
     let _file = scene.spawn_file_card(
         zone,
@@ -140,7 +142,10 @@ fn test_sync_to_group_rows_updates_gpu_table() {
 fn test_spatial_alignment_row_x() {
     let mut scene = SpatialScene::new();
     let container = scene.spawn_root("row_container");
-    scene.world.entity_mut(container).insert(SpatialAlignment::row(10.0));
+    scene
+        .world
+        .entity_mut(container)
+        .insert(SpatialAlignment::row(10.0));
 
     let c1 = scene.spawn_child(container, Transform::IDENTITY, "item1");
     scene.world.entity_mut(c1).insert(LocalBounds {
@@ -171,7 +176,10 @@ fn test_spatial_alignment_row_x() {
 fn test_spatial_alignment_column_y_upwards() {
     let mut scene = SpatialScene::new();
     let container = scene.spawn_root("column_container");
-    scene.world.entity_mut(container).insert(SpatialAlignment::column(5.0, false));
+    scene
+        .world
+        .entity_mut(container)
+        .insert(SpatialAlignment::column(5.0, false));
 
     let c1 = scene.spawn_child(container, Transform::IDENTITY, "item1");
     scene.world.entity_mut(c1).insert(LocalBounds {
@@ -198,7 +206,10 @@ fn test_spatial_alignment_column_y_upwards() {
 fn test_spatial_alignment_column_y_downwards() {
     let mut scene = SpatialScene::new();
     let container = scene.spawn_root("doc_column");
-    scene.world.entity_mut(container).insert(SpatialAlignment::column(5.0, true));
+    scene
+        .world
+        .entity_mut(container)
+        .insert(SpatialAlignment::column(5.0, true));
 
     let c1 = scene.spawn_child(container, Transform::IDENTITY, "line1");
     scene.world.entity_mut(c1).insert(LocalBounds {
@@ -225,7 +236,10 @@ fn test_spatial_alignment_column_y_downwards() {
 fn test_spatial_alignment_depth_z_cascade() {
     let mut scene = SpatialScene::new();
     let container = scene.spawn_root("deck_container");
-    scene.world.entity_mut(container).insert(SpatialAlignment::depth(15.0, 2.0, 3.0));
+    scene
+        .world
+        .entity_mut(container)
+        .insert(SpatialAlignment::depth(15.0, 2.0, 3.0));
 
     let c0 = scene.spawn_child(container, Transform::IDENTITY, "card0");
     scene.world.entity_mut(c0).insert(LocalBounds {
@@ -261,7 +275,10 @@ fn test_spatial_alignment_splay_grid_wrapping() {
     let mut scene = SpatialScene::new();
     let container = scene.spawn_root("splay_grid");
     // 2 items per row, 10px item spacing, 20px row spacing
-    scene.world.entity_mut(container).insert(SpatialAlignment::splay(10.0, 20.0, 2));
+    scene
+        .world
+        .entity_mut(container)
+        .insert(SpatialAlignment::splay(10.0, 20.0, 2));
 
     let items: Vec<Entity> = (0..4)
         .map(|i| {
@@ -297,9 +314,7 @@ fn test_deck_rolodex_cascade_and_paging() {
     let deck_entity = scene.spawn_deck(
         root,
         "agent_deck",
-        Deck::new()
-            .with_z_pitch(20.0)
-            .with_crest_offset(3.0, 5.0),
+        Deck::new().with_z_pitch(20.0).with_crest_offset(3.0, 5.0),
     );
 
     let c0 = scene.spawn_child(deck_entity, Transform::IDENTITY, "card0");
@@ -350,9 +365,7 @@ fn test_deck_splay_mode_unfurl() {
     let deck_entity = scene.spawn_deck(
         root,
         "agent_deck",
-        Deck::new()
-            .with_mode(DeckMode::Splay)
-            .with_splay_columns(2),
+        Deck::new().with_mode(DeckMode::Splay).with_splay_columns(2),
     );
 
     let items: Vec<Entity> = (0..4)
@@ -418,13 +431,19 @@ fn test_agent_turn_card_spawning_and_bounds() {
     // Check Left Page (Mind)
     let left_tf = scene.world.get::<Transform>(turn_comp.left_page).unwrap();
     assert_eq!(left_tf.translation.x, -32.0); // -(30 + 2)
-    let left_kind = scene.world.get::<TurnPageKind>(turn_comp.left_page).unwrap();
+    let left_kind = scene
+        .world
+        .get::<TurnPageKind>(turn_comp.left_page)
+        .unwrap();
     assert_eq!(*left_kind, TurnPageKind::Mind);
 
     // Check Right Page (Impact)
     let right_tf = scene.world.get::<Transform>(turn_comp.right_page).unwrap();
     assert_eq!(right_tf.translation.x, 32.0); // +(30 + 2)
-    let right_kind = scene.world.get::<TurnPageKind>(turn_comp.right_page).unwrap();
+    let right_kind = scene
+        .world
+        .get::<TurnPageKind>(turn_comp.right_page)
+        .unwrap();
     assert_eq!(*right_kind, TurnPageKind::Impact);
 }
 
@@ -432,12 +451,7 @@ fn test_agent_turn_card_spawning_and_bounds() {
 fn test_workdesk_file_revisions_z_stack() {
     let mut scene = SpatialScene::new();
     let root = scene.spawn_root("desk_root");
-    let desk = scene.spawn_workdesk(
-        root,
-        "agent_workdesk",
-        [30.0, 30.0],
-        12.0,
-    );
+    let desk = scene.spawn_workdesk(root, "agent_workdesk", [30.0, 30.0], 12.0);
 
     // Push 3 revisions to file A
     let r0 = scene.workdesk_push_revision(
@@ -481,7 +495,11 @@ fn test_workdesk_file_revisions_z_stack() {
     assert_eq!(stack_comp.active_revision, 0);
 
     // Dynamically shift active revision to revision 2: r2 moves to front (z = 0)
-    scene.world.get_mut::<FileRevisionStack>(stack_e).unwrap().active_revision = 2;
+    scene
+        .world
+        .get_mut::<FileRevisionStack>(stack_e)
+        .unwrap()
+        .active_revision = 2;
     scene.update_transforms();
 
     let t0 = scene.world.get::<Transform>(r0).unwrap();
@@ -521,7 +539,10 @@ fn test_agent_carrel_spawning_and_turn_navigation() {
     // Initial state: latest turn is at front/slot 0
     assert_eq!(carrel_comp.active_turn, 1);
 
-    let desk = scene.world.get::<Workdesk>(carrel_comp.workdesk_entity).unwrap();
+    let desk = scene
+        .world
+        .get::<Workdesk>(carrel_comp.workdesk_entity)
+        .unwrap();
     let stack_e = *desk.file_stacks.get("foo.rs").unwrap();
     let stack = scene.world.get::<FileRevisionStack>(stack_e).unwrap();
     assert_eq!(stack.active_revision, 1);
@@ -550,7 +571,9 @@ fn test_agent_carrel_sliding_window_and_time_scroll() {
     // 10 turns, each a prompt and a write of a.rs: 20 beats.
     let mut stream = Stream::new("sliding_sess", "/work");
     for i in 0..10 {
-        stream.prompt(&format!("p{i}"), i + 1, &format!("Turn {i} prompt")).write(&format!("t{i}"), i + 1, "a.rs", &format!("v{i}"));
+        stream
+            .prompt(&format!("p{i}"), i + 1, &format!("Turn {i} prompt"))
+            .write(&format!("t{i}"), i + 1, "a.rs", &format!("v{i}"));
     }
     let session = stream.session();
     let rev_engine = RevisionEngine::for_session(&session);
@@ -589,7 +612,8 @@ fn test_agent_carrel_sliding_window_and_time_scroll() {
         max_file_stacks: 10,
         active_beat: Some(15),
     };
-    let carrel_scrolled = scene.spawn_agent_carrel_with_options(root, &session, &rev_engine, opts_scrolled);
+    let carrel_scrolled =
+        scene.spawn_agent_carrel_with_options(root, &session, &rev_engine, opts_scrolled);
     let scrolled_comp = scene.world.get::<AgentCarrel>(carrel_scrolled).unwrap();
     assert_eq!(scrolled_comp.slot_to_beat.len(), 4);
     // Beats 19 and 18 are popped off; newest is now 19 - 2 = 17!
@@ -610,7 +634,9 @@ fn test_agent_carrel_page_aware_continuous_navigation() {
     // 12 turns, each a prompt and a write of a.rs: 24 beats.
     let mut stream = Stream::new("paging_sess", "/work");
     for i in 0..12 {
-        stream.prompt(&format!("p{i}"), i + 1, &format!("Turn {i}")).write(&format!("t{i}"), i + 1, "a.rs", &format!("v{i}"));
+        stream
+            .prompt(&format!("p{i}"), i + 1, &format!("Turn {i}"))
+            .write(&format!("t{i}"), i + 1, "a.rs", &format!("v{i}"));
     }
     let session = stream.session();
     let rev_engine = RevisionEngine::for_session(&session);

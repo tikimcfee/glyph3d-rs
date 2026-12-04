@@ -20,13 +20,19 @@ use crate::paths::root;
 
 /// The relax binary: `GLYPH_RELAX`, or `relax` on PATH.
 fn relax_bin() -> PathBuf {
-    std::env::var_os("GLYPH_RELAX").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("relax"))
+    std::env::var_os("GLYPH_RELAX")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("relax"))
 }
 
 /// Whether the relax binary runs; Err says what is missing and how to get it.
 pub(crate) fn relax_available() -> Result<(), String> {
     let bin = relax_bin();
-    match Command::new(&bin).arg("--version").stdin(Stdio::null()).output() {
+    match Command::new(&bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!("{} --version exited {}", bin.display(), o.status)),
         Err(e) => Err(format!("{} does not run: {e}", bin.display())),
@@ -38,7 +44,8 @@ pub(crate) fn relax_available() -> Result<(), String> {
 /// tree: `makepad/` is the makepad host, a crate the root `exclude`s, and
 /// running it under relax was red as "not a member" on every tree.)
 fn workspace_packages() -> Vec<(String, PathBuf)> {
-    let root_manifest = std::fs::read_to_string(root().join("Cargo.toml")).expect("the root Cargo.toml reads");
+    let root_manifest =
+        std::fs::read_to_string(root().join("Cargo.toml")).expect("the root Cargo.toml reads");
     let members: Vec<String> = root_manifest
         .parse::<toml::Table>()
         .expect("the root Cargo.toml parses")
@@ -51,10 +58,21 @@ fn workspace_packages() -> Vec<(String, PathBuf)> {
         .collect();
     members
         .iter()
-        .flat_map(|m| glob::glob(&root().join(m).join("Cargo.toml").to_string_lossy()).into_iter().flatten().flatten())
+        .flat_map(|m| {
+            glob::glob(&root().join(m).join("Cargo.toml").to_string_lossy())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
         .filter_map(|manifest| {
             let text = std::fs::read_to_string(&manifest).ok()?;
-            let name = text.parse::<toml::Table>().ok()?.get("package")?.get("name")?.as_str()?.to_string();
+            let name = text
+                .parse::<toml::Table>()
+                .ok()?
+                .get("package")?
+                .get("name")?
+                .as_str()?
+                .to_string();
             Some((name, manifest.parent()?.to_path_buf()))
         })
         .collect()
@@ -69,12 +87,21 @@ fn workspace_test_targets() -> Vec<(String, Vec<String>)> {
         if dir.join("src/lib.rs").exists() {
             v.push((package.clone(), vec!["--lib".to_string()]));
         }
-        let declares_bin = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|t| t.contains("[[bin]]"));
+        let declares_bin =
+            std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|t| t.contains("[[bin]]"));
         if dir.join("src/main.rs").exists() || dir.join("src/bin").is_dir() || declares_bin {
             v.push((package.clone(), vec!["--bins".to_string()]));
         }
-        for f in glob::glob(&dir.join("tests/*.rs").to_string_lossy()).into_iter().flatten().flatten() {
-            let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        for f in glob::glob(&dir.join("tests/*.rs").to_string_lossy())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let stem = f
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             v.push((package.clone(), vec!["--test".to_string(), stem]));
         }
     }
@@ -88,7 +115,10 @@ pub(crate) fn relax_renderer() -> std::io::Result<PathBuf> {
     let path = root().join("target/glyph-relax/glyph3d-native-relax");
     std::fs::create_dir_all(path.parent().unwrap_or(&root()))?;
     let relax = relax_bin().to_string_lossy().replace('\'', "'\\''");
-    std::fs::write(&path, format!("#!/bin/sh\nexec '{relax}' run --quiet --allow-c glyph3d-native -- \"$@\"\n"))?;
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\nexec '{relax}' run --quiet --allow-c glyph3d-native -- \"$@\"\n"),
+    )?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     Ok(path)
@@ -101,7 +131,10 @@ pub(crate) fn relax_renderer() -> std::io::Result<PathBuf> {
 /// empty frame and failed under relax only (2026-11-01). relax finds the
 /// workspace above the package.
 fn package_dir(package: &str) -> PathBuf {
-    workspace_packages().into_iter().find(|(name, _)| name == package).map_or_else(root, |(_, dir)| dir)
+    workspace_packages()
+        .into_iter()
+        .find(|(name, _)| name == package)
+        .map_or_else(root, |(_, dir)| dir)
 }
 
 /// One `relax test` run of a package's target, from the package's directory
@@ -117,16 +150,33 @@ fn package_dir(package: &str) -> PathBuf {
 /// column-page assertion (release saturates it).
 fn relax_test(m: &Manifest, package: &str, target: &[String]) -> (bool, String) {
     let mut c = Command::new(relax_bin());
-    c.arg("--allow-c").arg("test").arg(package).arg("--release").args(target);
+    c.arg("--allow-c")
+        .arg("test")
+        .arg(package)
+        .arg("--release")
+        .args(target);
     c.current_dir(package_dir(package));
     let limit = m.settings.process_timeout();
     let o = crate::bounded::run_within(&mut c, limit, true);
     match o.timed_out {
         None => (o.ok, o.out),
         Some(record) => {
-            let line = format!("FAILED  relax test {package} {}: timed out after {} s", target.join(" "), limit.as_secs());
-            let kept = crate::paths::keep(&format!("relax test {package} timed out"), &format!("{}\n\n{line}\n{record}", o.out));
-            (false, format!("{}\n      {line}\n        its output and stacks kept: {kept}\n", o.out))
+            let line = format!(
+                "FAILED  relax test {package} {}: timed out after {} s",
+                target.join(" "),
+                limit.as_secs()
+            );
+            let kept = crate::paths::keep(
+                &format!("relax test {package} timed out"),
+                &format!("{}\n\n{line}\n{record}", o.out),
+            );
+            (
+                false,
+                format!(
+                    "{}\n      {line}\n        its output and stacks kept: {kept}\n",
+                    o.out
+                ),
+            )
         }
     }
 }
@@ -142,7 +192,10 @@ pub(crate) fn suite(m: &Manifest, jobs: usize) -> (bool, String) {
     std::thread::scope(|s| {
         for _ in 0..jobs.clamp(1, targets.len().max(1)) {
             s.spawn(|| loop {
-                let Some((package, target)) = tasks.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                let Some((package, target)) = tasks.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                else {
+                    break;
+                };
                 let (ok, out) = relax_test(m, package, target);
                 // A target that fails without a libtest FAILED line (relax
                 // refused it, or it died before reporting) would leave the
@@ -151,20 +204,37 @@ pub(crate) fn suite(m: &Manifest, jobs: usize) -> (bool, String) {
                 let out = if ok || out.contains("FAILED") {
                     out
                 } else {
-                    let last = out.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("(no output)").trim();
-                    format!("{out}\n      FAILED  relax test {package} {}: {last}", target.join(" "))
+                    let last = out
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .unwrap_or("(no output)")
+                        .trim();
+                    format!(
+                        "{out}\n      FAILED  relax test {package} {}: {last}",
+                        target.join(" ")
+                    )
                 };
-                outs.lock().unwrap_or_else(|e| e.into_inner()).push((ok, out));
+                outs.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((ok, out));
             });
         }
     });
     let outs = outs.into_inner().unwrap_or_else(|e| e.into_inner());
     let good = outs.iter().all(|(ok, _)| *ok);
-    let out: String = outs.into_iter().map(|(_, o)| o).collect::<Vec<_>>().join("\n");
+    let out: String = outs
+        .into_iter()
+        .map(|(_, o)| o)
+        .collect::<Vec<_>>()
+        .join("\n");
     // The judge repeats libtest's summary lines; only its verdict is
     // appended, so the run's tests are counted once.
     let (ok, judged) = judge_tests(m, good, &out);
-    let verdict: String = judged.lines().filter(|l| !l.contains("test result")).map(|l| format!("{l}\n")).collect();
+    let verdict: String = judged
+        .lines()
+        .filter(|l| !l.contains("test result"))
+        .map(|l| format!("{l}\n"))
+        .collect();
     (ok, format!("{out}\n{verdict}"))
 }
 
@@ -184,13 +254,24 @@ mod tests {
         names.sort();
 
         let out = Command::new("cargo")
-            .args(["metadata", "--no-deps", "--offline", "--format-version", "1"])
+            .args([
+                "metadata",
+                "--no-deps",
+                "--offline",
+                "--format-version",
+                "1",
+            ])
             .current_dir(root())
             .stdin(Stdio::null())
             .output()
             .expect("cargo metadata runs");
-        assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
-        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata JSON");
+        assert!(
+            out.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("cargo metadata JSON");
         let mut expected: Vec<String> = meta["packages"]
             .as_array()
             .expect("packages array")
@@ -200,9 +281,17 @@ mod tests {
         expected.sort();
 
         assert_eq!(names, expected);
-        assert!(names.contains(&"glyph3d-native".to_string()) && names.contains(&"wall-core".to_string()));
-        assert!(root().join("makepad/Cargo.toml").exists() && root().join("experiments/Cargo.toml").exists());
-        assert!(!names.iter().any(|n| n.contains("makepad") || n.contains("experiment")));
+        assert!(
+            names.contains(&"glyph3d-native".to_string())
+                && names.contains(&"wall-core".to_string())
+        );
+        assert!(
+            root().join("makepad/Cargo.toml").exists()
+                && root().join("experiments/Cargo.toml").exists()
+        );
+        assert!(!names
+            .iter()
+            .any(|n| n.contains("makepad") || n.contains("experiment")));
     }
 
     /// The suite's targets are cargo's: a bin-only package's bins, and each
@@ -210,7 +299,13 @@ mod tests {
     #[test]
     fn test_targets_follow_cargo_discovery() {
         let targets = workspace_test_targets();
-        assert!(targets.contains(&("glyph".to_string(), vec!["--bins".to_string()])), "a bin-only package");
-        assert!(targets.contains(&("glyph3d-native".to_string(), vec!["--test".to_string(), "tab_stops".to_string()])));
+        assert!(
+            targets.contains(&("glyph".to_string(), vec!["--bins".to_string()])),
+            "a bin-only package"
+        );
+        assert!(targets.contains(&(
+            "glyph3d-native".to_string(),
+            vec!["--test".to_string(), "tab_stops".to_string()]
+        )));
     }
 }

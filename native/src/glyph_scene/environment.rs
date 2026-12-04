@@ -148,7 +148,11 @@ impl EnvironmentGpu {
                 resource: uniform_buf.as_entire_binding(),
             }],
         });
-        Self { pipeline, uniform_buf, bind_group }
+        Self {
+            pipeline,
+            uniform_buf,
+            bind_group,
+        }
     }
 
     /// Upload a frame's uniform. Call only when on.
@@ -166,7 +170,10 @@ impl EnvironmentGpu {
 
 impl Environment {
     pub(super) fn new() -> Self {
-        Self { mode: Cell::new(EnvironmentMode::Off), ground_y_override: Cell::new(None) }
+        Self {
+            mode: Cell::new(EnvironmentMode::Off),
+            ground_y_override: Cell::new(None),
+        }
     }
 
     pub(super) fn is_on(&self) -> bool {
@@ -203,7 +210,10 @@ fn uniform(cam: &EnvCamera, ground_y: f32) -> EnvUniform {
     // eye (~1e4) costs the grid no precision.
     let phase = |spacing: f32| {
         let s = spacing as f64;
-        [cam.eye.x.rem_euclid(s) as f32, cam.eye.z.rem_euclid(s) as f32]
+        [
+            cam.eye.x.rem_euclid(s) as f32,
+            cam.eye.z.rem_euclid(s) as f32,
+        ]
     };
     let [mx, mz] = phase(e.minor_spacing);
     let [jx, jz] = phase(e.major_spacing);
@@ -212,10 +222,25 @@ fn uniform(cam: &EnvCamera, ground_y: f32) -> EnvUniform {
     EnvUniform {
         inv_vp_rel: cam.vp_rel.inverse().to_cols_array(),
         vp_rel: cam.vp_rel.to_cols_array(),
-        eye: [cam.eye.x as f32, cam.eye.y as f32, cam.eye.z as f32, ground_y],
+        eye: [
+            cam.eye.x as f32,
+            cam.eye.y as f32,
+            cam.eye.z as f32,
+            ground_y,
+        ],
         grid_origin: [mx, mz, jx, jz],
-        spacing: [e.minor_spacing, e.major_spacing, e.line_width_px, e.axis_width_px],
-        fade: [(e.fog_start_fit * cam.fit).min(fog_end), fog_end, e.line_fade_start_px, e.line_fade_end_px],
+        spacing: [
+            e.minor_spacing,
+            e.major_spacing,
+            e.line_width_px,
+            e.axis_width_px,
+        ],
+        fade: [
+            (e.fog_start_fit * cam.fit).min(fog_end),
+            fog_end,
+            e.line_fade_start_px,
+            e.line_fade_end_px,
+        ],
         ground: rgb1(e.ground_color, 1.0),
         minor_line: e.minor_line_color,
         major_line: e.major_line_color,

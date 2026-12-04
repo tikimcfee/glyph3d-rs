@@ -129,7 +129,12 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
                     let mut w = writer.lock().expect("mock sock mutex");
                     let _ = w.write_all(&frame::encode_repaint(
                         handle,
-                        RepaintHead { seq: 1, cols: 80, rows: 24, flags: 0 },
+                        RepaintHead {
+                            seq: 1,
+                            cols: 80,
+                            rows: 24,
+                            flags: 0,
+                        },
                         b"",
                     ));
                 }
@@ -168,7 +173,10 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
                     let handle = val["handle"].as_u64().unwrap_or(0);
                     let key_text = val["text"].as_str().unwrap_or("");
                     let _ = events_tx.send(format!("key:{handle}:{key_text}"));
-                    send_reply(&writer, &serde_json::json!({"req": req, "ok": true, "written": key_text.len()}));
+                    send_reply(
+                        &writer,
+                        &serde_json::json!({"req": req, "ok": true, "written": key_text.len()}),
+                    );
                 }
                 "kill" => {
                     let id = val["id"].as_str().unwrap_or("");
@@ -189,8 +197,12 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
     )
     .expect("connect mock hub");
 
-    let sess_a = hub.attach_owner("term-a", Some((80, 24))).expect("attach term-a");
-    let sess_b = hub.attach_owner("term-b", Some((80, 24))).expect("attach term-b");
+    let sess_a = hub
+        .attach_owner("term-a", Some((80, 24)))
+        .expect("attach term-a");
+    let sess_b = hub
+        .attach_owner("term-b", Some((80, 24)))
+        .expect("attach term-b");
 
     // 1. Start a paste on term-a (the mock holds its reply) and queue a follow-up key on term-a.
     sess_a.send_paste("BIG-PASTE-PAYLOAD".repeat(1024));
@@ -228,9 +240,18 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
         );
         while_blocked.push(ev);
     }
-    assert!(while_blocked.contains(&"paste-start:1".to_string()), "{while_blocked:?}");
-    assert!(while_blocked.contains(&"key:2:b".to_string()), "{while_blocked:?}");
-    assert!(while_blocked.contains(&"kill:term-a".to_string()), "{while_blocked:?}");
+    assert!(
+        while_blocked.contains(&"paste-start:1".to_string()),
+        "{while_blocked:?}"
+    );
+    assert!(
+        while_blocked.contains(&"key:2:b".to_string()),
+        "{while_blocked:?}"
+    );
+    assert!(
+        while_blocked.contains(&"kill:term-a".to_string()),
+        "{while_blocked:?}"
+    );
 
     // 3. Now release term-a's blocked paste and verify term-a's follow-up key arrives strictly
     // after the paste reply completes.

@@ -116,7 +116,9 @@ fn prepare_argv(argv: &[String]) -> Result<Vec<String>, String> {
             return Err("usage: wall.import <browser-export.json> [browser-scope]".to_string());
         }
         let mut out = argv.to_vec();
-        out[1] = resolve_for_peer_cwd(&argv[1]).to_string_lossy().into_owned();
+        out[1] = resolve_for_peer_cwd(&argv[1])
+            .to_string_lossy()
+            .into_owned();
         return Ok(out);
     }
     Ok(argv.to_vec())
@@ -299,7 +301,10 @@ mod tests {
         ];
         let summary = run_offline_import(&Target::namespace("probe"), &argv, &dir)
             .expect("offline import succeeds");
-        assert!(summary.starts_with("OK: imported browser localStorage (relay-8765)"), "{summary}");
+        assert!(
+            summary.starts_with("OK: imported browser localStorage (relay-8765)"),
+            "{summary}"
+        );
 
         let store = WallStore::open(&dir, "probe");
         assert_eq!(store.position("t1"), Some(Point::new(12.0, -24.0)));

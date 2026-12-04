@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use super::args::RawOps;
 use crate::glyph_scene::{PickCommand, Verb};
 use crate::scene::SceneLike;
-use super::args::RawOps;
+use std::path::PathBuf;
 
 /// Stage G: one scripted operation (picks and verbs interleave in CLI order).
 #[derive(Clone, Debug)]
@@ -102,7 +102,10 @@ pub const VERB_HEADS: &[&str] = &[
 /// so nothing scripted could reach them — the M3 witness needs one.)
 pub fn parse_verb(s: &str) -> Result<Verb, String> {
     let t: Vec<&str> = s.split_whitespace().collect();
-    let usage = format!("unknown/malformed --verb {s:?} — expected {}", VERB_HEADS.join("|"));
+    let usage = format!(
+        "unknown/malformed --verb {s:?} — expected {}",
+        VERB_HEADS.join("|")
+    );
     let f = |i: usize| -> Result<f32, String> {
         t.get(i)
             .and_then(|v| v.parse().ok())
@@ -113,9 +116,13 @@ pub fn parse_verb(s: &str) -> Result<Verb, String> {
             .get(i)
             .ok_or_else(|| format!("--verb {s:?}: missing rrggbb at position {i}"))?
             .trim_start_matches('#');
-        let v = u32::from_str_radix(h, 16)
-            .map_err(|_| format!("--verb {s:?}: bad hex color {h:?}"))?;
-        Ok([((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8])
+        let v =
+            u32::from_str_radix(h, 16).map_err(|_| format!("--verb {s:?}: bad hex color {h:?}"))?;
+        Ok([
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        ])
     };
     // rrggbb or rrggbbaa (alpha defaults to ff), as sRGB floats.
     let hex_rgba = |i: usize| -> Result<[f32; 4], String> {
@@ -124,9 +131,12 @@ pub fn parse_verb(s: &str) -> Result<Verb, String> {
             .ok_or_else(|| format!("--verb {s:?}: missing rrggbb[aa] at position {i}"))?
             .trim_start_matches('#');
         if h.len() != 6 && h.len() != 8 {
-            return Err(format!("--verb {s:?}: bad hex color {h:?} (want rrggbb or rrggbbaa)"));
+            return Err(format!(
+                "--verb {s:?}: bad hex color {h:?} (want rrggbb or rrggbbaa)"
+            ));
         }
-        let v = u32::from_str_radix(h, 16).map_err(|_| format!("--verb {s:?}: bad hex color {h:?}"))?;
+        let v =
+            u32::from_str_radix(h, 16).map_err(|_| format!("--verb {s:?}: bad hex color {h:?}"))?;
         let v = if h.len() == 6 { (v << 8) | 0xFF } else { v };
         Ok([
             ((v >> 24) & 0xFF) as f32 / 255.0,
@@ -157,9 +167,11 @@ pub fn parse_verb(s: &str) -> Result<Verb, String> {
             Verb::SetGlyphTransform([f(1)?, f(2)?, f(3)?], [0.0, 0.0, 0.0, 1.0], [sc, sc, sc])
         }
         "reset-glyph-group" => Verb::ResetGlyphGroup,
-        w @ ("page-next" | "page-prev" | "page-first" | "page-last" | "page-to" | "form" | "library-stack" | "library-sort") => {
-            Verb::Library(crate::library::LibraryVerb::parse(w, &t[1..]).map_err(|e| format!("--verb {s:?}: {e}"))?)
-        }
+        w @ ("page-next" | "page-prev" | "page-first" | "page-last" | "page-to" | "form"
+        | "library-stack" | "library-sort") => Verb::Library(
+            crate::library::LibraryVerb::parse(w, &t[1..])
+                .map_err(|e| format!("--verb {s:?}: {e}"))?,
+        ),
         _ => return Err(usage),
     })
 }
@@ -180,7 +192,10 @@ pub(crate) fn build_ops(matches: &clap::ArgMatches, raw: &RawOps) -> Vec<Op> {
         Highlight(PathBuf),
     }
     let indices = |id: &str| -> Vec<usize> {
-        matches.indices_of(id).map(Iterator::collect).unwrap_or_default()
+        matches
+            .indices_of(id)
+            .map(Iterator::collect)
+            .unwrap_or_default()
     };
     let mut keyed: Vec<(usize, Keyed)> = Vec::new();
     for (i, f) in indices("pick_file").into_iter().zip(raw.pick_file.iter()) {
@@ -192,10 +207,16 @@ pub(crate) fn build_ops(matches: &clap::ArgMatches, raw: &RawOps) -> Vec<Op> {
     for (i, c) in indices("pick_col").into_iter().zip(raw.pick_col.iter()) {
         keyed.push((i, Keyed::Col(*c)));
     }
-    for (ic, xy) in indices("pick_px").chunks(2).zip(raw.pick_px.as_chunks::<2>().0) {
+    for (ic, xy) in indices("pick_px")
+        .chunks(2)
+        .zip(raw.pick_px.as_chunks::<2>().0)
+    {
         keyed.push((ic[0], Keyed::Px(xy[0], xy[1])));
     }
-    for (ic, v) in indices("cam_pose").chunks(5).zip(raw.cam_pose.as_chunks::<5>().0) {
+    for (ic, v) in indices("cam_pose")
+        .chunks(5)
+        .zip(raw.cam_pose.as_chunks::<5>().0)
+    {
         // Degrees on the CLI, radians in the op stream (unchanged semantics).
         keyed.push((
             ic[0],

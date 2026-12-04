@@ -207,10 +207,8 @@ impl TerminalEntry {
     /// World-space rectangle of the terminal's body panel (cells + padding).
     pub fn body_rect(&self, geometry: CellGeometry) -> Rect {
         let s = self.scale;
-        let width =
-            (f64::from(self.cols) * geometry.stride.x + 2.0 * geometry.padding.x) * s;
-        let height =
-            (f64::from(self.rows) * geometry.stride.y + 2.0 * geometry.padding.y) * s;
+        let width = (f64::from(self.cols) * geometry.stride.x + 2.0 * geometry.padding.x) * s;
+        let height = (f64::from(self.rows) * geometry.stride.y + 2.0 * geometry.padding.y) * s;
         Rect::from_top_left(self.position.x, self.position.y, width, height)
     }
 
@@ -291,7 +289,10 @@ pub enum WallEffect {
     /// Ask `termd` to paste `text` into terminal `id`.
     PasteTerminal { id: String, text: String },
     /// Ask `termd` to deliver a DECSET mouse event to terminal `id`.
-    SendMouse { id: String, event: TerminalMouseEvent },
+    SendMouse {
+        id: String,
+        event: TerminalMouseEvent,
+    },
     /// Ask `termd` to scroll terminal `id`'s view by `lines` (positive = up into scrollback
     /// history, negative = down toward live output, matching `terminalScroll.js` and
     /// `terminal.scroll`) at `cell`.
@@ -315,7 +316,10 @@ pub enum WallEffect {
     /// Start a switch between live and compiled (`wall.mode`, [`crate::run_mode`]): the
     /// host starts the new wall from `tree` (empty for `compiled`), which takes over
     /// from this one once it is up.
-    SwitchMode { to: crate::run_mode::ModeSwitch, tree: String },
+    SwitchMode {
+        to: crate::run_mode::ModeSwitch,
+        tree: String,
+    },
 }
 
 /// Open right-click context menu state (`TerminalWall.menu`).
@@ -406,8 +410,8 @@ struct PendingSplit {
 pub fn short_title(title: &str) -> &str {
     if let Some((before_colon, after_colon)) = title.split_once(':') {
         if let Some((user, host)) = before_colon.split_once('@') {
-            let valid_user = !user.is_empty()
-                && !user.chars().any(|ch| ch.is_whitespace() || ch == '@');
+            let valid_user =
+                !user.is_empty() && !user.chars().any(|ch| ch.is_whitespace() || ch == '@');
             let valid_host = !host.is_empty() && !host.chars().any(char::is_whitespace);
             if valid_user && valid_host {
                 return after_colon.trim();
@@ -633,12 +637,10 @@ impl WallModel {
             let panel_w = f64::from(entry.cols) * old.stride.x + 2.0 * old.padding.x;
             let panel_h = f64::from(entry.rows) * old.stride.y + 2.0 * old.padding.y;
             let new_cols = MIN_PANE_COLS.max(
-                ((panel_w - 2.0 * geometry.padding.x) / geometry.stride.x.max(1e-9)).round()
-                    as u32,
+                ((panel_w - 2.0 * geometry.padding.x) / geometry.stride.x.max(1e-9)).round() as u32,
             );
             let new_rows = MIN_PANE_ROWS.max(
-                ((panel_h - 2.0 * geometry.padding.y) / geometry.stride.y.max(1e-9)).round()
-                    as u32,
+                ((panel_h - 2.0 * geometry.padding.y) / geometry.stride.y.max(1e-9)).round() as u32,
             );
             if entry.cols != new_cols || entry.rows != new_rows {
                 entry.cols = new_cols;
@@ -1536,7 +1538,8 @@ impl WallModel {
                 self.config.agent_view_height,
                 self.config.agent_view_gap,
             );
-            let ar = crate::agent_view::agent_view_rect(tr, self.bar_height(id, zoom), av.side, dims);
+            let ar =
+                crate::agent_view::agent_view_rect(tr, self.bar_height(id, zoom), av.side, dims);
             union_rect(&[tr, ar]).unwrap_or(tr)
         } else {
             tr
@@ -1584,31 +1587,30 @@ impl WallModel {
                     .expect("keep_flow checked flow is Some")
                     .origin
             } else {
-            let docked = dock_layout(&crate::fullscreen::dock_state_from_store(&self.store));
-            let (view_w, _) = self.camera.view();
-            let dx_px = if view_w > docked.edges.left + docked.edges.right {
-                (docked.edges.left - docked.edges.right) * 0.5
-            } else {
-                0.0
+                let docked = dock_layout(&crate::fullscreen::dock_state_from_store(&self.store));
+                let (view_w, _) = self.camera.view();
+                let dx_px = if view_w > docked.edges.left + docked.edges.right {
+                    (docked.edges.left - docked.edges.right) * 0.5
+                } else {
+                    0.0
+                };
+                let cx = pose.x + dx_px / zoom;
+                let cy = pose.y;
+                let step = if self.config.snap {
+                    snap_step(self.grid_spec(), zoom)
+                } else {
+                    0.0
+                };
+                let raw_x = cx - body_w * 0.5;
+                let raw_y = cy + body_h * 0.5;
+                if step > 0.0 {
+                    Point::new(snap_to(raw_x, step), snap_to(raw_y, step))
+                } else {
+                    Point::new(raw_x, raw_y)
+                }
             };
-            let cx = pose.x + dx_px / zoom;
-            let cy = pose.y;
-            let step = if self.config.snap {
-                snap_step(self.grid_spec(), zoom)
-            } else {
-                0.0
-            };
-            let raw_x = cx - body_w * 0.5;
-            let raw_y = cy + body_h * 0.5;
-            if step > 0.0 {
-                Point::new(snap_to(raw_x, step), snap_to(raw_y, step))
-            } else {
-                Point::new(raw_x, raw_y)
-            }
-        };
 
-        let slot = free_flow_slot(body_w, body_h, taken, Some(origin))
-            .unwrap_or(origin);
+        let slot = free_flow_slot(body_w, body_h, taken, Some(origin)).unwrap_or(origin);
         self.store.set_position(id, slot);
         if self.split_landing.is_none() {
             self.flow = Some(FlowAnchor {
@@ -1820,9 +1822,8 @@ impl WallModel {
 
         self.store.forget(id);
         self.detach_in_memory(id, was_focused, prev_group.as_deref());
-        self.effects.push(WallEffect::KillTerminal {
-            id: id.to_owned(),
-        });
+        self.effects
+            .push(WallEffect::KillTerminal { id: id.to_owned() });
         if let Some(gid) = prev_group {
             if self.store.group(&gid).is_some() {
                 self.relayout_group(&gid);
@@ -2146,10 +2147,7 @@ impl WallModel {
                 .into_iter()
                 .filter(|id| self.store.group_of(id).is_none())
                 .collect();
-            let focused_is_loose = self
-                .focused_id
-                .as_ref()
-                .is_none_or(|f| loose.contains(f));
+            let focused_is_loose = self.focused_id.as_ref().is_none_or(|f| loose.contains(f));
             if loose.len() >= 2 && focused_is_loose {
                 let items: Vec<ReadingItem> = loose
                     .into_iter()
@@ -2231,10 +2229,19 @@ impl WallModel {
             self.config.agent_view_height,
             self.config.agent_view_gap,
         );
-        let open_side = self.store.agent_view(id).filter(|av| av.open).map(|av| av.side);
+        let open_side = self
+            .store
+            .agent_view(id)
+            .filter(|av| av.open)
+            .map(|av| av.side);
         let initial = match open_side {
             Some(side) => {
-                let ag = crate::agent_view::agent_view_rect(body, self.bar_height(id, cur_zoom), side, dims);
+                let ag = crate::agent_view::agent_view_rect(
+                    body,
+                    self.bar_height(id, cur_zoom),
+                    side,
+                    dims,
+                );
                 union_rect(&[body, ag]).unwrap_or(body)
             }
             None => body,
@@ -2243,7 +2250,12 @@ impl WallModel {
         let win = self.window_rect_at_zoom(id, first.zoom)?;
         let second = match open_side {
             Some(side) => {
-                let ag = crate::agent_view::agent_view_rect(body, self.bar_height(id, first.zoom), side, dims);
+                let ag = crate::agent_view::agent_view_rect(
+                    body,
+                    self.bar_height(id, first.zoom),
+                    side,
+                    dims,
+                );
                 union_rect(&[win, ag]).unwrap_or(win)
             }
             None => win,
@@ -2361,7 +2373,9 @@ impl WallModel {
                 }
             }
 
-            if let (Some(win), Some(body)) = (self.window_rect_at_zoom(id, zoom), self.terminal_rect(id)) {
+            if let (Some(win), Some(body)) =
+                (self.window_rect_at_zoom(id, zoom), self.terminal_rect(id))
+            {
                 let candidate = [HitTarget::new(id.clone(), win, body)];
                 if let Some(term_hit) = hit_test(&candidate, point.x, point.y, tol) {
                     return Some(CanvasHit::Terminal(term_hit));
@@ -2493,7 +2507,11 @@ impl WallModel {
     /// Group ids in natural numeral order (`g-1`, `g-2`, …, `g-10`).
     pub fn ordered_group_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.store.groups().keys().cloned().collect();
-        ids.sort_by(|a, b| group_numeral(a).cmp(&group_numeral(b)).then_with(|| a.cmp(b)));
+        ids.sort_by(|a, b| {
+            group_numeral(a)
+                .cmp(&group_numeral(b))
+                .then_with(|| a.cmp(b))
+        });
         ids
     }
 
@@ -2513,11 +2531,9 @@ impl WallModel {
             return false;
         }
         !self.shown_group_members(gid).is_empty()
-            || self
-                .store
-                .groups()
-                .iter()
-                .any(|(child, g)| g.parent.as_deref() == Some(gid) && self.group_shows(child, depth + 1))
+            || self.store.groups().iter().any(|(child, g)| {
+                g.parent.as_deref() == Some(gid) && self.group_shows(child, depth + 1)
+            })
     }
 
     /// Shown live members of group `gid` in member order.
@@ -2569,7 +2585,9 @@ impl WallModel {
         };
         let chosen_cols = columns.unwrap_or(default_cols);
         if chosen_cols < 1 {
-            return Err(format!("columns must be a whole number ≥ 1, not '{chosen_cols}'"));
+            return Err(format!(
+                "columns must be a whole number ≥ 1, not '{chosen_cols}'"
+            ));
         }
         let chosen_gap = gap.unwrap_or(self.config.group_gap);
         if !chosen_gap.is_finite() || chosen_gap < 0.0 {
@@ -3285,8 +3303,8 @@ impl WallModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::PanelSide;
     use crate::menu::TerminalPart;
+    use crate::store::PanelSide;
 
     fn make_wall_with_storage(storage: MemoryStorage, scope: &str) -> WallModel {
         let store = WallStore::with_storage(Box::new(storage), scope);
@@ -3347,7 +3365,10 @@ mod tests {
             reloaded.reset_config("background").unwrap(),
             KnobValue::Text(WallConfig::default().background)
         );
-        assert!(!reloaded.snapshot().dialled.contains(&"background".to_owned()));
+        assert!(!reloaded
+            .snapshot()
+            .dialled
+            .contains(&"background".to_owned()));
         assert_eq!(
             make_wall_with_storage(mem.clone(), "relay-9")
                 .config()
@@ -3362,7 +3383,10 @@ mod tests {
         corrupt_store.set_config("gone", serde_json::json!(1));
 
         let cleaned = make_wall_with_storage(mem.clone(), "relay-bad");
-        assert_eq!(cleaned.config().grid_minor, WallConfig::default().grid_minor);
+        assert_eq!(
+            cleaned.config().grid_minor,
+            WallConfig::default().grid_minor
+        );
         assert!(!cleaned.config().snap);
         let rejected_keys: Vec<&str> = cleaned
             .rejected_dialled()
@@ -3423,7 +3447,10 @@ mod tests {
         let p2 = wall.terminal("t2").unwrap().position;
         let r2 = wall.terminal_rect("t2").unwrap();
         assert!(!r1.overlaps(&r2));
-        assert!(p2.x > p1.x, "t2 ({p2:?}) should flow to the right of t1 ({p1:?})");
+        assert!(
+            p2.x > p1.x,
+            "t2 ({p2:?}) should flow to the right of t1 ({p1:?})"
+        );
         assert_eq!(p2.y, p1.y);
 
         // Panning far away resets the flow origin around the new camera centre.
@@ -3522,14 +3549,18 @@ mod tests {
         // A 30-col terminal cannot split right (each half needs >= 20 cols), though down fits.
         wall.add_terminal(TerminalSpec::new("narrow", 30, 24), true, None);
         let err = wall.can_split("narrow", SplitAxis::Right).unwrap_err();
-        assert!(err.contains("no room to split 'narrow' right"), "got: {err}");
+        assert!(
+            err.contains("no room to split 'narrow' right"),
+            "got: {err}"
+        );
         assert!(wall.can_split("narrow", SplitAxis::Down).is_ok());
     }
 
     #[test]
     fn hit_testing_respects_z_order_edge_band_split_dividers_headers_and_fullscreen() {
         let mut wall = make_wall();
-        wall.camera_mut().set_pose(CameraPose::new(50.0, -25.0, 2.0)); // tol = 7 / 2 = 3.5 world units
+        wall.camera_mut()
+            .set_pose(CameraPose::new(50.0, -25.0, 2.0)); // tol = 7 / 2 = 3.5 world units
         wall.add_terminal(TerminalSpec::new("back", 80, 24), false, None);
         wall.place_body("back", Point::new(0.0, 0.0));
         wall.add_terminal(TerminalSpec::new("front", 40, 12), false, None);
@@ -3565,10 +3596,7 @@ mod tests {
         // Solo fullscreen restricts hits strictly to that terminal's body (no edges, no background hits).
         wall.set_solo_fullscreen(Some("front")).unwrap();
         assert_eq!(wall.canvas_order(), Vec::<String>::new());
-        assert_eq!(
-            wall.hit(Point::new(20.0, -20.0)),
-            None
-        );
+        assert_eq!(wall.hit(Point::new(20.0, -20.0)), None);
         assert_eq!(
             wall.hit(Point::new(70.0, -20.0)),
             Some(CanvasHit::Terminal(Hit {
@@ -3636,8 +3664,7 @@ mod tests {
         }));
 
         // Reconcile forgets dead store entries while preserving live/mounted ones.
-        wall.store_mut()
-            .set_name("stale-dead", "old build");
+        wall.store_mut().set_name("stale-dead", "old build");
         wall.store_mut()
             .set_position("stale-dead", Point::new(9.0, 9.0));
         let forgotten = wall.reconcile_live(&["daemon-only"]);
@@ -3654,7 +3681,13 @@ mod tests {
             wall.place_body(id, Point::new(x, y));
         }
         let gid = wall
-            .create_group(&["a", "b"], "backend", Some(GroupLayout::Tile), Some(2), Some(2.0))
+            .create_group(
+                &["a", "b"],
+                "backend",
+                Some(GroupLayout::Tile),
+                Some(2),
+                Some(2.0),
+            )
             .unwrap();
         assert_eq!(wall.group_name_of(&gid).as_deref(), Some("backend"));
 

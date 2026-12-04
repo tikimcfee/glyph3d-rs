@@ -236,10 +236,13 @@ impl PointerHost for StandInWall {
         }
         if let Some(FullscreenState::Single { id }) = &self.fullscreen {
             let term = self.terminals.get(id)?;
-            return term.body_rect().contains(world).then(|| CanvasHit::Terminal {
-                id: id.clone(),
-                part: HitPart::Body,
-            });
+            return term
+                .body_rect()
+                .contains(world)
+                .then(|| CanvasHit::Terminal {
+                    id: id.clone(),
+                    part: HitPart::Body,
+                });
         }
         for id in self.order.iter().rev() {
             let Some(term) = self.terminals.get(id) else {
@@ -251,9 +254,12 @@ impl PointerHost for StandInWall {
             let win = term.window_rect();
             let body = term.body_rect();
             if term.edge_tol > 0.0 {
-                if let Some(hit) =
-                    hit_test(&[HitTarget::new(id.clone(), win, body)], world.x, world.y, term.edge_tol)
-                {
+                if let Some(hit) = hit_test(
+                    &[HitTarget::new(id.clone(), win, body)],
+                    world.x,
+                    world.y,
+                    term.edge_tol,
+                ) {
                     return Some(CanvasHit::from(hit));
                 }
             } else if win.contains(world) {
@@ -289,7 +295,9 @@ impl PointerHost for StandInWall {
     }
 
     fn terminal_size(&self, id: &str) -> Option<GridSize> {
-        self.terminals.get(id).map(|t| GridSize::new(t.cols, t.rows))
+        self.terminals
+            .get(id)
+            .map(|t| GridSize::new(t.cols, t.rows))
     }
 
     fn terminal_stride(&self, id: &str) -> Option<Point> {
@@ -717,10 +725,7 @@ fn border_drag_resizes_to_snapped_edge_and_wobble_inside_slop_resizes_nothing() 
             ..PointerEvent::default()
         },
     );
-    let unsnapped_cols: u32 = wall
-        .commands
-        .last()
-        .expect("expected unsnapped resize")[2]
+    let unsnapped_cols: u32 = wall.commands.last().expect("expected unsnapped resize")[2]
         .parse()
         .expect("valid u32 cols");
     assert_eq!(
@@ -755,7 +760,10 @@ fn group_header_drag_lands_group_top_left_body_corner_on_grid() {
             ..PointerEvent::default()
         },
     );
-    assert_eq!(wall.group_moves.last().copied(), Some(Point::new(11.0, 1.0)));
+    assert_eq!(
+        wall.group_moves.last().copied(),
+        Some(Point::new(11.0, 1.0))
+    );
 
     pointer.on_move(
         &mut wall,
@@ -997,7 +1005,14 @@ impl SelectClock {
         );
     }
 
-    fn move_to(&self, wall: &mut StandInWall, pointer: &mut WallPointer, pos: Point, mods: Mods, buttons: Buttons) {
+    fn move_to(
+        &self,
+        wall: &mut StandInWall,
+        pointer: &mut WallPointer,
+        pos: Point,
+        mods: Mods,
+        buttons: Buttons,
+    ) {
         pointer.on_move(
             wall,
             &PointerEvent {
@@ -1012,7 +1027,14 @@ impl SelectClock {
         );
     }
 
-    fn up(&self, wall: &mut StandInWall, pointer: &mut WallPointer, pos: Point, mods: Mods, button: Button) {
+    fn up(
+        &self,
+        wall: &mut StandInWall,
+        pointer: &mut WallPointer,
+        pos: Point,
+        mods: Mods,
+        button: Button,
+    ) {
         pointer.on_up(
             wall,
             &PointerEvent {
@@ -1027,7 +1049,14 @@ impl SelectClock {
         );
     }
 
-    fn drag(&mut self, wall: &mut StandInWall, pointer: &mut WallPointer, from: Point, to: Point, mods: Mods) {
+    fn drag(
+        &mut self,
+        wall: &mut StandInWall,
+        pointer: &mut WallPointer,
+        from: Point,
+        to: Point,
+        mods: Mods,
+    ) {
         self.press(wall, pointer, from, mods, Button::Left, 2000.0);
         self.move_to(wall, pointer, to, mods, Buttons::LEFT);
         self.up(wall, pointer, to, mods, Button::Left);
@@ -1040,7 +1069,14 @@ fn body_drag_selects_from_press_to_pointer_focuses_and_click_clears() {
     let mut clock = SelectClock::new();
 
     let p0 = wall.screen_at_cell("t", 0, 0, 0.2, 0.5);
-    clock.press(&mut wall, &mut pointer, p0, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        p0,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     assert_eq!(wall.focus_calls, vec!["t"]);
     assert_eq!(pointer.active_gesture(), Some(GestureKind::Text));
 
@@ -1060,7 +1096,14 @@ fn body_drag_selects_from_press_to_pointer_focuses_and_click_clears() {
 
     // A click with no travel clears it, and selects nothing.
     let c22 = wall.screen_at_cell("t", 2, 2, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c22, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c22,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     assert!(!wall.has_selection("t"));
     clock.up(&mut wall, &mut pointer, c22, Mods::default(), Button::Left);
     assert_eq!(wall.selections_made.len(), 1);
@@ -1068,7 +1111,14 @@ fn body_drag_selects_from_press_to_pointer_focuses_and_click_clears() {
     // A wobble inside DRAG_SLOP_PX is still a click.
     let w0 = wall.screen_at_cell("t", 2, 2, 0.2, 0.5);
     let w1 = wall.screen_at_cell("t", 2, 2, 0.25, 0.5);
-    clock.press(&mut wall, &mut pointer, w0, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        w0,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.move_to(&mut wall, &mut pointer, w1, Mods::default(), Buttons::LEFT);
     clock.up(&mut wall, &mut pointer, w1, Mods::default(), Button::Left);
     assert!(!wall.has_selection("t"));
@@ -1080,9 +1130,23 @@ fn presses_within_click_repeat_ms_select_word_then_line_then_single_again() {
     let mut clock = SelectClock::new();
 
     let c70 = wall.screen_at_cell("t", 7, 0, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c70, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c70,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.up(&mut wall, &mut pointer, c70, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c70, Mods::default(), Button::Left, 100.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c70,
+        Mods::default(),
+        Button::Left,
+        100.0,
+    );
     clock.up(&mut wall, &mut pointer, c70, Mods::default(), Button::Left);
     assert_eq!(wall.selection_text("t"), "world");
     assert_eq!(
@@ -1090,23 +1154,57 @@ fn presses_within_click_repeat_ms_select_word_then_line_then_single_again() {
         Some(&("t".to_owned(), "world".to_owned()))
     );
 
-    clock.press(&mut wall, &mut pointer, c70, Mods::default(), Button::Left, 100.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c70,
+        Mods::default(),
+        Button::Left,
+        100.0,
+    );
     assert_eq!(wall.selection_text("t"), "hello world foo");
     clock.up(&mut wall, &mut pointer, c70, Mods::default(), Button::Left);
 
     // Fourth click wraps back to single cell click and clears.
-    clock.press(&mut wall, &mut pointer, c70, Mods::default(), Button::Left, 100.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c70,
+        Mods::default(),
+        Button::Left,
+        100.0,
+    );
     assert!(!wall.has_selection("t"));
     clock.up(&mut wall, &mut pointer, c70, Mods::default(), Button::Left);
 
     // A double-click's drag grows by words.
     let c81 = wall.screen_at_cell("t", 8, 1, 0.5, 0.5);
     let c151 = wall.screen_at_cell("t", 15, 1, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c81, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c81,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.up(&mut wall, &mut pointer, c81, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c81, Mods::default(), Button::Left, 100.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c81,
+        Mods::default(),
+        Button::Left,
+        100.0,
+    );
     assert_eq!(wall.selection_text("t"), "line");
-    clock.move_to(&mut wall, &mut pointer, c151, Mods::default(), Buttons::LEFT);
+    clock.move_to(
+        &mut wall,
+        &mut pointer,
+        c151,
+        Mods::default(),
+        Buttons::LEFT,
+    );
     clock.up(&mut wall, &mut pointer, c151, Mods::default(), Button::Left);
     assert_eq!(wall.selection_text("t"), "line) here");
 
@@ -1114,25 +1212,74 @@ fn presses_within_click_repeat_ms_select_word_then_line_then_single_again() {
     let c22 = wall.screen_at_cell("t", 2, 2, 0.5, 0.5);
     let c92 = wall.screen_at_cell("t", 9, 2, 0.5, 0.5);
     let slow_gap = wall.config.click_repeat_ms + 1.0;
-    clock.press(&mut wall, &mut pointer, c22, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c22,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.up(&mut wall, &mut pointer, c22, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c22, Mods::default(), Button::Left, slow_gap);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c22,
+        Mods::default(),
+        Button::Left,
+        slow_gap,
+    );
     clock.up(&mut wall, &mut pointer, c22, Mods::default(), Button::Left);
     assert!(!wall.has_selection("t"));
 
-    clock.press(&mut wall, &mut pointer, c22, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c22,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.up(&mut wall, &mut pointer, c22, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c92, Mods::default(), Button::Left, 50.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c92,
+        Mods::default(),
+        Button::Left,
+        50.0,
+    );
     clock.up(&mut wall, &mut pointer, c92, Mods::default(), Button::Left);
     assert!(!wall.has_selection("t"));
 
     // Line mode trims leading blanks.
     let c52 = wall.screen_at_cell("t", 5, 2, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c52, Mods::default(), Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c52,
+        Mods::default(),
+        Button::Left,
+        2000.0,
+    );
     clock.up(&mut wall, &mut pointer, c52, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c52, Mods::default(), Button::Left, 50.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c52,
+        Mods::default(),
+        Button::Left,
+        50.0,
+    );
     clock.up(&mut wall, &mut pointer, c52, Mods::default(), Button::Left);
-    clock.press(&mut wall, &mut pointer, c52, Mods::default(), Button::Left, 50.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c52,
+        Mods::default(),
+        Button::Left,
+        50.0,
+    );
     clock.up(&mut wall, &mut pointer, c52, Mods::default(), Button::Left);
     assert_eq!(wall.selection_text("t"), "indented line");
 }
@@ -1169,7 +1316,14 @@ fn shift_drag_on_body_selects_text_shift_click_toggles_and_shift_off_body_lassoe
         -SELECT_ZOOM * (body_max_y + 0.5),
     );
     let lasso_end = Point::new(title_pt.x + 80.0, title_pt.y + 80.0);
-    clock.press(&mut wall, &mut pointer, title_pt, shift, Button::Left, 2000.0);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        title_pt,
+        shift,
+        Button::Left,
+        2000.0,
+    );
     clock.move_to(&mut wall, &mut pointer, lasso_end, shift, Buttons::LEFT);
     assert_eq!(pointer.active_gesture(), Some(GestureKind::Lasso));
     clock.up(&mut wall, &mut pointer, lasso_end, shift, Button::Left);
@@ -1259,13 +1413,39 @@ fn middle_click_on_body_pastes_selection_clipboard_and_middle_drag_pans() {
     let mut clock = SelectClock::new();
 
     let c33 = wall.screen_at_cell("t", 3, 3, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c33, Mods::default(), Button::Middle, 2000.0);
-    clock.up(&mut wall, &mut pointer, c33, Mods::default(), Button::Middle);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c33,
+        Mods::default(),
+        Button::Middle,
+        2000.0,
+    );
+    clock.up(
+        &mut wall,
+        &mut pointer,
+        c33,
+        Mods::default(),
+        Button::Middle,
+    );
     assert!(wall.commands.is_empty());
 
     wall.selection_clipboard = "echo hi".to_owned();
-    clock.press(&mut wall, &mut pointer, c33, Mods::default(), Button::Middle, 2000.0);
-    clock.up(&mut wall, &mut pointer, c33, Mods::default(), Button::Middle);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c33,
+        Mods::default(),
+        Button::Middle,
+        2000.0,
+    );
+    clock.up(
+        &mut wall,
+        &mut pointer,
+        c33,
+        Mods::default(),
+        Button::Middle,
+    );
     assert_eq!(
         wall.commands,
         vec![vec![
@@ -1276,9 +1456,28 @@ fn middle_click_on_body_pastes_selection_clipboard_and_middle_drag_pans() {
     );
 
     let c123 = wall.screen_at_cell("t", 12, 3, 0.5, 0.5);
-    clock.press(&mut wall, &mut pointer, c33, Mods::default(), Button::Middle, 2000.0);
-    clock.move_to(&mut wall, &mut pointer, c123, Mods::default(), Buttons::MIDDLE);
-    clock.up(&mut wall, &mut pointer, c123, Mods::default(), Button::Middle);
+    clock.press(
+        &mut wall,
+        &mut pointer,
+        c33,
+        Mods::default(),
+        Button::Middle,
+        2000.0,
+    );
+    clock.move_to(
+        &mut wall,
+        &mut pointer,
+        c123,
+        Mods::default(),
+        Buttons::MIDDLE,
+    );
+    clock.up(
+        &mut wall,
+        &mut pointer,
+        c123,
+        Mods::default(),
+        Button::Middle,
+    );
     assert_eq!(wall.commands.len(), 1);
     assert!(wall.focus_calls.is_empty());
 }
@@ -1703,7 +1902,10 @@ fn mouse_drag_reports_once_per_cell_clamped_off_edge_until_release() {
             "release left 80,0",
         ]
     );
-    assert_eq!((wall.sent_mouse[2].col, wall.sent_mouse[2].row), (80.0, 0.0));
+    assert_eq!(
+        (wall.sent_mouse[2].col, wall.sent_mouse[2].row),
+        (80.0, 0.0)
+    );
 }
 
 #[test]
@@ -1825,11 +2027,36 @@ fn any_event_tracking_hears_hover_once_per_cell_while_button_tracking_does_not()
         );
     };
 
-    hover(&mut wall, &mut pointer, mouse_at(2, 2, 0.5, 0.5), Mods::default());
-    hover(&mut wall, &mut pointer, mouse_at(2, 2, 0.9, 0.5), Mods::default());
-    hover(&mut wall, &mut pointer, mouse_at(3, 2, 0.5, 0.5), Mods::default());
-    hover(&mut wall, &mut pointer, Point::new(2000.0, 2000.0), Mods::default());
-    hover(&mut wall, &mut pointer, mouse_at(3, 2, 0.5, 0.5), Mods::default());
+    hover(
+        &mut wall,
+        &mut pointer,
+        mouse_at(2, 2, 0.5, 0.5),
+        Mods::default(),
+    );
+    hover(
+        &mut wall,
+        &mut pointer,
+        mouse_at(2, 2, 0.9, 0.5),
+        Mods::default(),
+    );
+    hover(
+        &mut wall,
+        &mut pointer,
+        mouse_at(3, 2, 0.5, 0.5),
+        Mods::default(),
+    );
+    hover(
+        &mut wall,
+        &mut pointer,
+        Point::new(2000.0, 2000.0),
+        Mods::default(),
+    );
+    hover(
+        &mut wall,
+        &mut pointer,
+        mouse_at(3, 2, 0.5, 0.5),
+        Mods::default(),
+    );
     hover(
         &mut wall,
         &mut pointer,
@@ -1841,13 +2068,15 @@ fn any_event_tracking_hears_hover_once_per_cell_while_button_tracking_does_not()
     );
 
     let got: Vec<String> = wall.sent_mouse.iter().map(summary_cell).collect();
-    assert_eq!(
-        got,
-        vec!["move none 2,2", "move none 3,2", "move none 3,2"]
-    );
+    assert_eq!(got, vec!["move none 2,2", "move none 3,2", "move none 3,2"]);
     assert_ne!(wall.cursor, CursorIcon::Default);
 
-    hover(&mut wall, &mut pointer, mouse_at(5, 2, 0.5, 0.5), Mods::default());
+    hover(
+        &mut wall,
+        &mut pointer,
+        mouse_at(5, 2, 0.5, 0.5),
+        Mods::default(),
+    );
     assert_eq!(wall.cursor, CursorIcon::Default);
 
     let (mut btn_wall, mut btn_pointer) = mouse_stand_in(MouseTracking::Button, Some("t"));

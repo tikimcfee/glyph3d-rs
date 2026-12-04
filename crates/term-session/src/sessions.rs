@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use term_cells::{Modes, Screen};
 use termd_client::{
-    ConnectOptions, Flow, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt,
-    Role, Subscribe, Target, View,
+    ConnectOptions, Flow, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, Role,
+    Subscribe, Target, View,
 };
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
 use wall_core::mouse::MouseAction as WallMouseAction;
@@ -299,7 +299,9 @@ impl Sessions {
 
     /// Whether an extra namespace named `name` (such as `"agents"`) is currently connected.
     pub fn is_extra_connected(&self, name: &str) -> bool {
-        self.extras.iter().any(|e| e.name == name && e.hub.is_some())
+        self.extras
+            .iter()
+            .any(|e| e.name == name && e.hub.is_some())
     }
 
     /// Underlying [`TerminalSession`] for `id`, if currently adopted.
@@ -448,7 +450,10 @@ impl Sessions {
         );
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal passive reconnect thread helper")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal passive reconnect thread helper"
+    )]
     fn spawn_reconnect_thread(
         thread_name: &str,
         target: Target,
@@ -509,7 +514,8 @@ impl Sessions {
                         Err(termd_client::Error::Io(ref err))
                             if matches!(
                                 err.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::ConnectionRefused
                             ) =>
                         {
                             if let Some(flag) = &socket_absent {
@@ -1048,8 +1054,7 @@ impl Sessions {
     pub fn resize(&mut self, id: &str, cols: u16, rows: u16) {
         let Some(tracked) = self.live.get(id) else {
             return;
-        }
-        ;
+        };
         tracked.session.send_resize(cols, rows);
     }
 

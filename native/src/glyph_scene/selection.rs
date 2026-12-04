@@ -21,7 +21,10 @@ impl Selection {
     pub(super) fn describe(&self) -> String {
         match self {
             Selection::Glyph { chunk, local } => format!("slot chunk {chunk} local {local}"),
-            Selection::Segment { slot_base, slot_count } => format!("slots {slot_base}..+{slot_count}"),
+            Selection::Segment {
+                slot_base,
+                slot_count,
+            } => format!("slots {slot_base}..+{slot_count}"),
         }
     }
 }

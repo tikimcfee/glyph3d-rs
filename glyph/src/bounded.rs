@@ -50,7 +50,9 @@ const PIPE_GRACE: Duration = Duration::from_secs(5);
 /// would otherwise leave a core dump per run).
 pub(crate) fn run_within(cmd: &mut Command, limit: Duration, stacks: bool) -> Outcome {
     let start = Instant::now();
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -65,8 +67,14 @@ pub(crate) fn run_within(cmd: &mut Command, limit: Duration, stacks: bool) -> Ou
     let pid = child.id();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let pipes: Vec<Arc<Mutex<Vec<u8>>>> = [
-        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
     ]
     .into_iter()
     .flatten()
@@ -79,7 +87,9 @@ pub(crate) fn run_within(cmd: &mut Command, limit: Duration, stacks: bool) -> Ou
                 if n == 0 {
                     break;
                 }
-                into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                into.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
             }
             let _ = done.send(());
         });
@@ -95,18 +105,29 @@ pub(crate) fn run_within(cmd: &mut Command, limit: Duration, stacks: bool) -> Ou
         Ok(s) => (s.ok(), None),
         Err(_) => {
             let record = end_tree(pid, stacks);
-            (status_rx.recv_timeout(ABORT_GRACE).ok().and_then(Result::ok), Some(record))
+            (
+                status_rx
+                    .recv_timeout(ABORT_GRACE)
+                    .ok()
+                    .and_then(Result::ok),
+                Some(record),
+            )
         }
     };
     let pipe_deadline = Instant::now() + PIPE_GRACE;
     for _ in 0..pipes.len() {
-        if done_rx.recv_timeout(pipe_deadline.saturating_duration_since(Instant::now())).is_err() {
+        if done_rx
+            .recv_timeout(pipe_deadline.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
             break;
         }
     }
     let mut out = String::new();
     for p in &pipes {
-        out.push_str(&String::from_utf8_lossy(&p.lock().unwrap_or_else(|e| e.into_inner())));
+        out.push_str(&String::from_utf8_lossy(
+            &p.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
     }
     Outcome {
         ok: timed_out.is_none() && status.is_some_and(|s| s.success()),
@@ -119,13 +140,18 @@ pub(crate) fn run_within(cmd: &mut Command, limit: Duration, stacks: bool) -> Ou
 /// `cmd` under `bash -c` in `cwd`, bounded: `paths::sh` with a limit.
 pub(crate) fn sh_within(cmd: &str, cwd: &Path, limit: Duration) -> Outcome {
     let mut c = Command::new("bash");
-    c.arg("-c").arg(cmd).current_dir(cwd).env("GLYPH_RENDERER", crate::paths::renderer());
+    c.arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .env("GLYPH_RENDERER", crate::paths::renderer());
     run_within(&mut c, limit, true)
 }
 
 /// Every live process under `root` (not `root`), from one `ps` snapshot.
 fn descendants(root: u32) -> Vec<u32> {
-    let Ok(o) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else { return Vec::new() };
+    let Ok(o) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
     let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&o.stdout)
         .lines()
         .filter_map(|l| {
@@ -137,7 +163,12 @@ fn descendants(root: u32) -> Vec<u32> {
     let mut i = 0;
     while i < found.len() {
         let parent = found[i];
-        found.extend(pairs.iter().filter(|&&(_, pp)| pp == parent).map(|&(p, _)| p));
+        found.extend(
+            pairs
+                .iter()
+                .filter(|&&(_, pp)| pp == parent)
+                .map(|&(p, _)| p),
+        );
         i += 1;
     }
     found.remove(0);
@@ -164,7 +195,11 @@ fn end_tree(root: u32, stacks: bool) -> String {
     if stacks {
         record.push_str(&threads(&tree));
         let parents: Vec<u32> = tree.iter().map(|&p| parent_of(p)).collect();
-        let bottom: Vec<u32> = tree.iter().copied().filter(|p| !parents.contains(p)).collect();
+        let bottom: Vec<u32> = tree
+            .iter()
+            .copied()
+            .filter(|p| !parents.contains(p))
+            .collect();
         if cfg!(target_os = "linux") {
             for &p in &bottom {
                 signal(p, libc::SIGABRT);
@@ -192,7 +227,9 @@ fn end_tree(root: u32, stacks: bool) -> String {
 
 /// A process's parent from its `/proc` stat (Linux), or 0.
 fn parent_of(pid: u32) -> u32 {
-    stat_fields(&format!("/proc/{pid}/stat")).and_then(|f| f.get(1).and_then(|s| s.parse().ok())).unwrap_or(0)
+    stat_fields(&format!("/proc/{pid}/stat"))
+        .and_then(|f| f.get(1).and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
 }
 
 /// The fields after a `/proc` stat line's `(comm)`: state first.
@@ -219,17 +256,28 @@ fn threads(tree: &[u32]) -> String {
         let cmdline = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
         let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
         s.push_str(&format!("process {p}: {}\n", cmdline.trim()));
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else { continue };
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
+            continue;
+        };
         let mut rows: Vec<(f64, String)> = tasks
             .flatten()
             .filter_map(|t| {
                 let dir = t.path();
                 let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
                 let f = stat_fields(&dir.join("stat").to_string_lossy())?;
-                let cpu = (f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?) / ticks;
+                let cpu =
+                    (f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?) / ticks;
                 let wchan = std::fs::read_to_string(dir.join("wchan")).unwrap_or_default();
                 let tid = t.file_name().to_string_lossy().into_owned();
-                Some((cpu, format!("  thread {tid} {:<16} state {} cpu {cpu:.1} s wchan {}\n", comm.trim(), f[0], wchan.trim())))
+                Some((
+                    cpu,
+                    format!(
+                        "  thread {tid} {:<16} state {} cpu {cpu:.1} s wchan {}\n",
+                        comm.trim(),
+                        f[0],
+                        wchan.trim()
+                    ),
+                ))
             })
             .collect();
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -245,10 +293,15 @@ fn threads(tree: &[u32]) -> String {
 fn dumped_stacks(pid: u32) -> String {
     let deadline = Instant::now() + DUMP_WAIT;
     loop {
-        let out = Command::new("coredumpctl").args(["info", "--no-pager", &pid.to_string()]).output();
+        let out = Command::new("coredumpctl")
+            .args(["info", "--no-pager", &pid.to_string()])
+            .output();
         match out {
             Ok(o) if String::from_utf8_lossy(&o.stdout).contains("Stack trace of thread") => {
-                return format!("coredumpctl info {pid}:\n{}\n", String::from_utf8_lossy(&o.stdout));
+                return format!(
+                    "coredumpctl info {pid}:\n{}\n",
+                    String::from_utf8_lossy(&o.stdout)
+                );
             }
             Err(e) => return format!("no stacks for {pid}: coredumpctl did not run: {e}\n"),
             Ok(o) if Instant::now() >= deadline => {
@@ -282,8 +335,16 @@ mod tests {
         let mut c = Command::new("bash");
         c.arg("-c").arg("sleep 30 & echo \"child $!\"; wait");
         let o = run_within(&mut c, Duration::from_millis(500), false);
-        assert!(o.timed_out.is_some() && !o.ok, "a 30 s process under a 0.5 s limit must time out: {}", o.out);
-        assert!(o.secs < 10.0, "killed at its limit, not when it ended: {} s", o.secs);
+        assert!(
+            o.timed_out.is_some() && !o.ok,
+            "a 30 s process under a 0.5 s limit must time out: {}",
+            o.out
+        );
+        assert!(
+            o.secs < 10.0,
+            "killed at its limit, not when it ended: {} s",
+            o.secs
+        );
         let grandchild: u32 = o
             .out
             .lines()
@@ -294,7 +355,10 @@ mod tests {
         while exists(grandchild) && Instant::now() < gone {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!exists(grandchild), "the process it started ({grandchild}) must be killed too");
+        assert!(
+            !exists(grandchild),
+            "the process it started ({grandchild}) must be killed too"
+        );
     }
 
     /// A process inside its limit is waited on and judged as before: its

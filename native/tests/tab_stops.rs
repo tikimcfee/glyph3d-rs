@@ -65,17 +65,28 @@ fn every_field_draws_the_same_frame_at_every_tab_width() {
         let mut frames: Vec<(&str, image::RgbaImage)> = Vec::new();
         for field in glyph_field::GlyphFieldMode::ALL.map(|m| m.as_str()) {
             let out = dir.join(format!("{field}-{width}.png"));
-            frames.push((field, render(&out, &["--field-mode", field, "--tab-width", &w])));
+            frames.push((
+                field,
+                render(&out, &["--field-mode", field, "--tab-width", &w]),
+            ));
         }
         let (first_field, first) = &frames[0];
         for (field, frame) in &frames[1..] {
             let n = differing(first, frame);
-            assert_eq!(n, 0, "--tab-width {width}: {field} differs from {first_field} in {n} px (frames in {})", dir.display());
+            assert_eq!(
+                n,
+                0,
+                "--tab-width {width}: {field} differs from {first_field} in {n} px (frames in {})",
+                dir.display()
+            );
         }
         by_width.push((width, frames.swap_remove(0).1));
     }
     let n = differing(&default, &by_width[0].1);
-    assert_eq!(n, 0, "the default frame differs from --tab-width 1 in {n} px: the default must be one cell");
+    assert_eq!(
+        n, 0,
+        "the default frame differs from --tab-width 1 in {n} px: the default must be one cell"
+    );
     for pair in by_width.windows(2) {
         let n = differing(&pair[0].1, &pair[1].1);
         assert!(n > 500, "--tab-width {} and {} differ in only {n} px: the fixture no longer exercises tab stops", pair[0].0, pair[1].0);

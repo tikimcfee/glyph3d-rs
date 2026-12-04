@@ -7,8 +7,8 @@
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use glyph_font::{Face, FamilyId, FontAtlas, GLYPH_MODE_BITMAP, ResolvedCell};
-use term_cells::{Cell, Screen, attrs};
+use glyph_font::{Face, FamilyId, FontAtlas, ResolvedCell, GLYPH_MODE_BITMAP};
+use term_cells::{attrs, Cell, Screen};
 
 /// Style bits packed into `CellGpu::glyph_and_flags` at bit 16 (`cellAttrs.js` layout).
 pub mod style_bits {
@@ -49,9 +49,21 @@ pub struct CellGpu {
 /// Pack a cell's SGR attributes into the 7-bit shader style byte (`cellAttrs.js` `cellStyle`).
 pub const fn pack_cell_style(cell_attrs: u16) -> u32 {
     let underline = attrs::underline(cell_attrs) as u32;
-    let dim = if cell_attrs & attrs::DIM != 0 { style_bits::DIM } else { 0 };
-    let strike = if cell_attrs & attrs::STRIKE != 0 { style_bits::STRIKE } else { 0 };
-    let overline = if cell_attrs & attrs::OVERLINE != 0 { style_bits::OVERLINE } else { 0 };
+    let dim = if cell_attrs & attrs::DIM != 0 {
+        style_bits::DIM
+    } else {
+        0
+    };
+    let strike = if cell_attrs & attrs::STRIKE != 0 {
+        style_bits::STRIKE
+    } else {
+        0
+    };
+    let overline = if cell_attrs & attrs::OVERLINE != 0 {
+        style_bits::OVERLINE
+    } else {
+        0
+    };
     let ul_color = if underline != 0 && (cell_attrs & attrs::UNDERLINE_COLOR != 0) {
         style_bits::UNDERLINE_COLOR
     } else {
@@ -166,7 +178,12 @@ pub fn resolve_str_glyphs(
         } else {
             while next < n {
                 let cp = chars[next].1 as u32;
-                if cp == 0xFE0F || cp == 0xFE0E || cp == 0x20E3 || is_skin_tone(cp) || is_combining_mark(cp) {
+                if cp == 0xFE0F
+                    || cp == 0xFE0E
+                    || cp == 0x20E3
+                    || is_skin_tone(cp)
+                    || is_combining_mark(cp)
+                {
                     next += 1;
                 } else if cp == 0x200D {
                     next += 1;
@@ -182,7 +199,11 @@ pub fn resolve_str_glyphs(
         let cluster = &text[start_byte..chars[next].0];
         let slot = atlas.cluster(family, Face::Regular, cluster);
         let is_bitmap = slot != 0 && atlas.map_entry(slot)[2] == GLYPH_MODE_BITMAP;
-        let span = if is_bitmap || is_wide_codepoint(cp0) { 2 } else { 1 };
+        let span = if is_bitmap || is_wide_codepoint(cp0) {
+            2
+        } else {
+            1
+        };
         emit(slot, span);
         i = next;
     }
@@ -204,7 +225,11 @@ pub fn pack_cell_resolved(resolved: ResolvedCell, screen: &Screen, cell: &Cell) 
         (gid & GLYPH_ID_MASK, pack_cell_style(cell.attrs))
     };
 
-    let fg = if cell.fg == 0 { screen.default_fg } else { cell.fg };
+    let fg = if cell.fg == 0 {
+        screen.default_fg
+    } else {
+        cell.fg
+    };
     let glyph_and_flags =
         glyph_id | (style << STYLE_SHIFT) | ((span_cols & SPAN_COLS_MASK) << SPAN_COLS_SHIFT);
 
@@ -217,12 +242,7 @@ pub fn pack_cell_resolved(resolved: ResolvedCell, screen: &Screen, cell: &Cell) 
 }
 
 /// Resolve and pack one `term_cells::Cell` into its 16-byte [`CellGpu`] record.
-pub fn pack_cell(
-    atlas: &mut FontAtlas,
-    family: FamilyId,
-    screen: &Screen,
-    cell: &Cell,
-) -> CellGpu {
+pub fn pack_cell(atlas: &mut FontAtlas, family: FamilyId, screen: &Screen, cell: &Cell) -> CellGpu {
     let resolved = resolve_cell_glyph(atlas, family, screen, cell);
     pack_cell_resolved(resolved, screen, cell)
 }
@@ -339,7 +359,11 @@ impl CellSelection {
         } else {
             cols
         };
-        if hi <= lo { 0..0 } else { lo..hi }
+        if hi <= lo {
+            0..0
+        } else {
+            lo..hi
+        }
     }
 }
 
@@ -374,7 +398,11 @@ pub fn apply_selection_to_cell(cell: &mut CellGpu, selection: &CellSelection) {
     };
     cell.bg = bg;
     if let Some(fg) = selection.foreground {
-        cell.fg = if (fg >> 24) == 0 { fg | 0xFF00_0000 } else { fg };
+        cell.fg = if (fg >> 24) == 0 {
+            fg | 0xFF00_0000
+        } else {
+            fg
+        };
     }
 }
 
@@ -441,7 +469,11 @@ impl CellLinkHover {
         } else {
             cols
         };
-        if hi <= lo { 0..0 } else { lo..hi }
+        if hi <= lo {
+            0..0
+        } else {
+            lo..hi
+        }
     }
 }
 
@@ -565,10 +597,10 @@ mod tests {
     use glyph_font::{
         default_font_chain, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, MONASPACE_NEON_FAMILY,
     };
-    use term_cells::{CLUSTER_BASE, rgb};
+    use term_cells::{rgb, CLUSTER_BASE};
 
     use super::*;
-    use crate::wall::glyphs::{EmojiSheetArchive, SparseEmojiSource, default_fonts_dir};
+    use crate::wall::glyphs::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
 
     fn test_font_atlas() -> (FontAtlas, FamilyId) {
         let specs = default_font_chain(&default_fonts_dir());
@@ -629,16 +661,27 @@ mod tests {
         let slot_a = gpu_a.glyph_and_flags & GLYPH_ID_MASK;
         assert_ne!(slot_a, 0);
         assert_eq!(atlas.map_entry(slot_a)[2], GLYPH_MODE_OUTLINE);
-        assert_eq!((gpu_a.glyph_and_flags >> SPAN_COLS_SHIFT) & SPAN_COLS_MASK, 1);
+        assert_eq!(
+            (gpu_a.glyph_and_flags >> SPAN_COLS_SHIFT) & SPAN_COLS_MASK,
+            1
+        );
         assert_eq!(gpu_a.fg, rgb(0xee, 0xdd, 0xcc));
         assert_eq!(gpu_a.bg, rgb(0x11, 0x22, 0x33));
         assert_eq!(gpu_a.ul, rgb(0xff, 0x44, 0x55));
 
         // Bold and italic 'A' resolve to distinct outline slots from regular 'A'.
-        let bold_a = Cell { attrs: attrs::BOLD, ..screen.row(0)[0] };
-        let italic_a = Cell { attrs: attrs::ITALIC, ..screen.row(0)[0] };
-        let slot_bold = pack_cell(&mut atlas, family, &screen, &bold_a).glyph_and_flags & GLYPH_ID_MASK;
-        let slot_italic = pack_cell(&mut atlas, family, &screen, &italic_a).glyph_and_flags & GLYPH_ID_MASK;
+        let bold_a = Cell {
+            attrs: attrs::BOLD,
+            ..screen.row(0)[0]
+        };
+        let italic_a = Cell {
+            attrs: attrs::ITALIC,
+            ..screen.row(0)[0]
+        };
+        let slot_bold =
+            pack_cell(&mut atlas, family, &screen, &bold_a).glyph_and_flags & GLYPH_ID_MASK;
+        let slot_italic =
+            pack_cell(&mut atlas, family, &screen, &italic_a).glyph_and_flags & GLYPH_ID_MASK;
         assert_ne!(slot_bold, slot_a);
         assert_ne!(slot_italic, slot_a);
         assert_ne!(slot_bold, slot_italic);
@@ -653,7 +696,8 @@ mod tests {
             width: 1,
             _pad: 0,
         };
-        let slot_box = pack_cell(&mut atlas, family, &screen, &box_cell).glyph_and_flags & GLYPH_ID_MASK;
+        let slot_box =
+            pack_cell(&mut atlas, family, &screen, &box_cell).glyph_and_flags & GLYPH_ID_MASK;
         assert_eq!(atlas.map_entry(slot_box)[2], GLYPH_MODE_SPRITE);
 
         // Wide emoji rocket (U+1F680) + trailing cell (width 0, same bg).
@@ -678,14 +722,26 @@ mod tests {
         let gpu_rocket = pack_cell(&mut atlas, family, &screen, &screen.row(0)[1]);
         let slot_rocket = gpu_rocket.glyph_and_flags & GLYPH_ID_MASK;
         assert_eq!(atlas.map_entry(slot_rocket)[2], GLYPH_MODE_BITMAP);
-        assert_eq!((gpu_rocket.glyph_and_flags >> SPAN_COLS_SHIFT) & SPAN_COLS_MASK, 2);
+        assert_eq!(
+            (gpu_rocket.glyph_and_flags >> SPAN_COLS_SHIFT) & SPAN_COLS_MASK,
+            2
+        );
 
         let gpu_trail = pack_cell(&mut atlas, family, &screen, &screen.row(0)[2]);
-        assert_eq!(gpu_trail.glyph_and_flags, 0, "trailing half suppresses ink and lines");
-        assert_eq!(gpu_trail.bg, rgb(0x20, 0x30, 0x40), "trailing half keeps its fill");
+        assert_eq!(
+            gpu_trail.glyph_and_flags, 0,
+            "trailing half suppresses ink and lines"
+        );
+        assert_eq!(
+            gpu_trail.bg,
+            rgb(0x20, 0x30, 0x40),
+            "trailing half keeps its fill"
+        );
 
         // Cluster emoji (ZWJ family U+1F468 U+200D U+1F469 U+200D U+1F467).
-        screen.clusters.push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_string());
+        screen
+            .clusters
+            .push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_string());
         screen.row_mut(1)[0] = Cell {
             content: CLUSTER_BASE,
             fg: screen.default_fg,
@@ -701,9 +757,14 @@ mod tests {
 
         // Label string resolution coalesces clusters and ZWJ emoji.
         let mut label_glyphs = Vec::new();
-        resolve_str_glyphs(&mut atlas, family, "A e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", |gid, span| {
-            label_glyphs.push((gid, span));
-        });
+        resolve_str_glyphs(
+            &mut atlas,
+            family,
+            "A e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            |gid, span| {
+                label_glyphs.push((gid, span));
+            },
+        );
         assert_eq!(label_glyphs.len(), 5, "'A', ' ', 'é', ' ', ZWJ");
         assert_eq!(label_glyphs[0].1, 1);
         assert_eq!(label_glyphs[1], (0, 1));
@@ -717,7 +778,10 @@ mod tests {
     fn dirty_row_ranges_coalesces_adjacent_rows_and_skips_clean_rows() {
         assert_eq!(dirty_row_ranges(&[], 0), Vec::<Range<usize>>::new());
         assert_eq!(dirty_row_ranges(&[5, 5, 5], 5), Vec::<Range<usize>>::new());
-        assert_eq!(dirty_row_ranges(&[1, 6, 7, 2, 8, 2, 9, 10], 5), vec![1..3, 4..5, 6..8]);
+        assert_eq!(
+            dirty_row_ranges(&[1, 6, 7, 2, 8, 2, 9, 10], 5),
+            vec![1..3, 4..5, 6..8]
+        );
         assert_eq!(dirty_row_ranges(&[6, 7, 8], 5), vec![0..3]);
         assert_eq!(dirty_row_ranges(&[6, 1, 1], 5), vec![0..1]);
     }
@@ -822,13 +886,41 @@ mod tests {
     fn snap_row_span_to_wide_widens_split_wide_boundaries_and_preserves_clean_edges() {
         // Row: [0:'a', 1:'漢'(w=2), 2:tail(w=0), 3:'b', 4:'🚀'(w=2), 5:tail(w=0), 6:'漢'(w=2, last col)]
         let mut row = vec![Cell::BLANK; 7];
-        row[0] = Cell { content: 'a' as u32, width: 1, ..Cell::BLANK };
-        row[1] = Cell { content: '漢' as u32, width: 2, ..Cell::BLANK };
-        row[2] = Cell { content: 0, width: 0, ..Cell::BLANK };
-        row[3] = Cell { content: 'b' as u32, width: 1, ..Cell::BLANK };
-        row[4] = Cell { content: '🚀' as u32, width: 2, ..Cell::BLANK };
-        row[5] = Cell { content: 0, width: 0, ..Cell::BLANK };
-        row[6] = Cell { content: '漢' as u32, width: 2, ..Cell::BLANK };
+        row[0] = Cell {
+            content: 'a' as u32,
+            width: 1,
+            ..Cell::BLANK
+        };
+        row[1] = Cell {
+            content: '漢' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        row[2] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        row[3] = Cell {
+            content: 'b' as u32,
+            width: 1,
+            ..Cell::BLANK
+        };
+        row[4] = Cell {
+            content: '🚀' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        row[5] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        row[6] = Cell {
+            content: '漢' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
 
         // Empty stays empty.
         assert_eq!(snap_row_span_to_wide(&row, 2..2), 0..0);
@@ -869,7 +961,10 @@ mod tests {
         };
         apply_hover_link_to_cell(&mut cell, &link);
         let st = (cell.glyph_and_flags >> STYLE_SHIFT) & 0x7F;
-        assert_eq!((st & style_bits::UNDERLINE_MASK) >> style_bits::UNDERLINE_SHIFT, u32::from(attrs::UNDERLINE_SINGLE));
+        assert_eq!(
+            (st & style_bits::UNDERLINE_MASK) >> style_bits::UNDERLINE_SHIFT,
+            u32::from(attrs::UNDERLINE_SINGLE)
+        );
         assert_eq!(st & style_bits::UNDERLINE_COLOR, 0);
 
         // Explicit colour sets UNDERLINE_COLOR and promotes alpha 0 -> 0xFF.
@@ -881,17 +976,28 @@ mod tests {
 
         // Existing curly underline is preserved (not downgraded to single).
         let mut curly = CellGpu {
-            glyph_and_flags: 42 | ((u32::from(attrs::UNDERLINE_CURLY) << style_bits::UNDERLINE_SHIFT) << STYLE_SHIFT) | (1 << SPAN_COLS_SHIFT),
+            glyph_and_flags: 42
+                | ((u32::from(attrs::UNDERLINE_CURLY) << style_bits::UNDERLINE_SHIFT)
+                    << STYLE_SHIFT)
+                | (1 << SPAN_COLS_SHIFT),
             fg: rgb(0xcc, 0xcc, 0xcc),
             bg: 0,
             ul: 0,
         };
         apply_hover_link_to_cell(&mut curly, &link);
         let st_c = (curly.glyph_and_flags >> STYLE_SHIFT) & 0x7F;
-        assert_eq!((st_c & style_bits::UNDERLINE_MASK) >> style_bits::UNDERLINE_SHIFT, u32::from(attrs::UNDERLINE_CURLY));
+        assert_eq!(
+            (st_c & style_bits::UNDERLINE_MASK) >> style_bits::UNDERLINE_SHIFT,
+            u32::from(attrs::UNDERLINE_CURLY)
+        );
 
         // Trailing wide half (`span_cols == 0`) stays untouched.
-        let mut tail = CellGpu { glyph_and_flags: 0, fg: 0, bg: 0, ul: 0 };
+        let mut tail = CellGpu {
+            glyph_and_flags: 0,
+            fg: 0,
+            bg: 0,
+            ul: 0,
+        };
         apply_hover_link_to_cell(&mut tail, &tinted);
         assert_eq!(tail.glyph_and_flags, 0);
         assert_eq!(tail.ul, 0);

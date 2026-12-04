@@ -55,7 +55,9 @@ fn parse_args() -> Config {
                 termd_dir = PathBuf::from(args.next().expect("--termd-dir requires path"));
             }
             "--termd-bin" => {
-                termd_bin = Some(PathBuf::from(args.next().expect("--termd-bin requires path")));
+                termd_bin = Some(PathBuf::from(
+                    args.next().expect("--termd-bin requires path"),
+                ));
             }
             "--ns" => {
                 ns = args.next().expect("--ns requires namespace");
@@ -68,7 +70,8 @@ fn parse_args() -> Config {
             }
             "--record-claude-tui" => {
                 record_claude_out = Some(PathBuf::from(
-                    args.next().expect("--record-claude-tui requires output path"),
+                    args.next()
+                        .expect("--record-claude-tui requires output path"),
                 ));
             }
             "--skip-flood" => skip_flood = true,
@@ -185,7 +188,9 @@ impl Drop for ScratchHarness {
             request_timeout: Duration::from_secs(3),
             reconnect_window: Duration::from_millis(100),
         };
-        if let Ok(cleaner) = Termd::connect_with(&self.target(), "vt-diff-stop", opts, Box::new(|| {})) {
+        if let Ok(cleaner) =
+            Termd::connect_with(&self.target(), "vt-diff-stop", opts, Box::new(|| {}))
+        {
             let _ = cleaner.stop();
         }
         if self.owns_dir {
@@ -205,8 +210,15 @@ struct CheckFinding {
 
 #[derive(Clone, Debug)]
 enum RecordedFrame {
-    Repaint { cols: u16, rows: u16, bytes: Vec<u8> },
-    Size { cols: u16, rows: u16 },
+    Repaint {
+        cols: u16,
+        rows: u16,
+        bytes: Vec<u8>,
+    },
+    Size {
+        cols: u16,
+        rows: u16,
+    },
     Output(Vec<u8>),
 }
 
@@ -319,7 +331,8 @@ impl<'a> LiveSession<'a> {
                         self.vt.resize(cols, rows);
                     }
                     self.vt.feed(&bytes);
-                    self.frames.push(RecordedFrame::Repaint { cols, rows, bytes });
+                    self.frames
+                        .push(RecordedFrame::Repaint { cols, rows, bytes });
                 }
                 Event::Output { handle, seq, bytes } if handle == self.handle => {
                     saw_any = true;
@@ -551,7 +564,9 @@ impl<'a> LiveSession<'a> {
                 rows: rr,
                 bytes,
                 ..
-            }) = late_client.events().recv_timeout(Duration::from_millis(200))
+            }) = late_client
+                .events()
+                .recv_timeout(Duration::from_millis(200))
             {
                 if handle == late_sub.handle {
                     repaint_bytes = Some((rc, rr, bytes));
@@ -865,9 +880,7 @@ fn scenario_zsh_wrapped_prompt(
     );
     sess.wait_quiet(250, 3_000);
     // Configure a deterministic coloured ZLE prompt and clear screen.
-    sess.send_bytes(
-        b"PROMPT='%F{green}wall%f:%F{cyan}~/glyph3d%f %B$%b '; clear\r",
-    );
+    sess.send_bytes(b"PROMPT='%F{green}wall%f:%F{cyan}~/glyph3d%f %B$%b '; clear\r");
     sess.wait_quiet(250, 3_000);
     // Type a 175-char command line without pressing Enter so ZLE soft-wraps across multiple rows.
     sess.send_bytes(
@@ -1035,7 +1048,8 @@ fn scenario_tmux_two_panes(
                 ";".to_owned(),
                 "split-window".to_owned(),
                 "-h".to_owned(),
-                "printf '\\033[1;36mRIGHT-PANE\\033[0m\\n漢字 🚀 cafe\\314\\201\\n'; cat".to_owned(),
+                "printf '\\033[1;36mRIGHT-PANE\\033[0m\\n漢字 🚀 cafe\\314\\201\\n'; cat"
+                    .to_owned(),
             ],
             env: Some(env),
             verbose,
@@ -1093,17 +1107,13 @@ fn build_unicode_specimen(mode_2027: Option<bool>) -> Vec<u8> {
     out.extend_from_slice(
         "VS15/16: [⌚] [⌚\u{FE0E}] [❤] [❤\u{FE0F}] | Keycap: [1\u{FE0F}\u{20E3}]\r\n".as_bytes(),
     );
-    out.extend_from_slice(
-        "ZWJ: [👨‍👩‍👧‍👦] [👩‍🔬] [🏳️‍🌈]\r\n".as_bytes(),
-    );
+    out.extend_from_slice("ZWJ: [👨‍👩‍👧‍👦] [👩‍🔬] [🏳️‍🌈]\r\n".as_bytes());
     out.extend_from_slice(
         "Marks: cafe\u{0301} Vie\u{0323}\u{0302}t q\u{0308}\u{0304} n\u{0303} 漢\u{0301}\r\n"
             .as_bytes(),
     );
     // Odd-column edge wrap of wide CJK at column 79 (0-based) on an 80-col terminal:
-    out.extend_from_slice(
-        format!("{}漢語wrap-after-spacer\r\n", "a".repeat(79)).as_bytes(),
-    );
+    out.extend_from_slice(format!("{}漢語wrap-after-spacer\r\n", "a".repeat(79)).as_bytes());
     // All 5 underline styles + SGR 58 underline colour + inverse + overline + strike + OSC 8 + OSC 12:
     out.extend_from_slice(
         b"\x1b[1mbold\x1b[0;2mdim\x1b[0;3mital\x1b[0;7minv\x1b[0;9mstrk\x1b[0;53movrl\x1b[0m \
@@ -1162,7 +1172,9 @@ fn scenario_tabs(
     // Row 2: CHT (`CSI 2 I`) and CBT (`CSI Z`) over pre-printed text (tabs must not erase skipped cells!).
     payload.extend_from_slice(b"0123456789abcdef0123456789\r\tX\x1b[2IY\x1b[ZZ\r\n");
     // Row 3: clear all stops (`CSI 3 g`), set custom stops (`ESC H`) at cols 5, 13, 29 (0-based 4, 12, 28).
-    payload.extend_from_slice(b"\x1b[3g\x1b[4;5H\x1bH\x1b[4;13H\x1bH\x1b[4;29H\x1bH\x1b[4;1H*\tA\tB\tC\r\n");
+    payload.extend_from_slice(
+        b"\x1b[3g\x1b[4;5H\x1bH\x1b[4;13H\x1bH\x1b[4;29H\x1bH\x1b[4;1H*\tA\tB\tC\r\n",
+    );
     // Row 4: clear single stop at col 13 (`CSI 0 g`) and verify `\t` jumps from 5 -> 29.
     payload.extend_from_slice(b"\x1b[5;13H\x1b[0g\x1b[5;1H*\tA\tB\r\n");
 
@@ -1257,7 +1269,10 @@ fn record_offline_claude_tui(harness: &ScratchHarness, client: &Termd, out_path:
     eprintln!("record-claude-tui stage 2 screen:\n{stage2_plain}");
 
     // If a trust/API-key confirmation screen appeared, press Enter once more to enter prompt.
-    if stage2_plain.contains("trust") || stage2_plain.contains("Yes") || stage2_plain.contains("API key") {
+    if stage2_plain.contains("trust")
+        || stage2_plain.contains("Yes")
+        || stage2_plain.contains("API key")
+    {
         sess.send_bytes(b"\r");
         sess.wait_quiet(1_200, 6_000);
         sess.vt.fill(&mut sess.screen);
@@ -1536,7 +1551,9 @@ fn bench_flood_stream(
             {
                 while let Ok(ev) = client.events().try_recv() {
                     match ev {
-                        Event::Output { handle: h, bytes, .. } if h == sub.handle => {
+                        Event::Output {
+                            handle: h, bytes, ..
+                        } if h == sub.handle => {
                             live_bytes += bytes.len();
                             vt_live.feed(&bytes);
                         }
@@ -1598,7 +1615,12 @@ fn run_flood_benchmarks(harness: &ScratchHarness, client: &Termd) -> Vec<FloodRe
         ),
     ];
     results.push(bench_flood_stream(
-        harness, client, "yes (20 MB)", "f-yes", &yes_buf, yes_cmd,
+        harness,
+        client,
+        "yes (20 MB)",
+        "f-yes",
+        &yes_buf,
+        yes_cmd,
     ));
     let _ = std::fs::remove_file(&yes_file);
 
@@ -1628,7 +1650,11 @@ fn run_flood_benchmarks(harness: &ScratchHarness, client: &Termd) -> Vec<FloodRe
     // 3. Colour-heavy 20 MB stream.
     let color_corpus = build_20mb_color_corpus();
     let color_file = harness.dir.join("color-20mb.vt");
-    let color_lf: Vec<u8> = color_corpus.iter().copied().filter(|&b| b != b'\r').collect();
+    let color_lf: Vec<u8> = color_corpus
+        .iter()
+        .copied()
+        .filter(|&b| b != b'\r')
+        .collect();
     std::fs::write(&color_file, &color_lf).expect("write 20MB color file");
     let cat_color_cmd = vec![
         "/bin/sh".to_owned(),
@@ -1681,7 +1707,10 @@ fn main() {
     let mut total_checkpoints = 0usize;
     let mut all_findings: Vec<CheckFinding> = Vec::new();
 
-    type Runner<'h> = (&'static str, Box<dyn FnOnce() -> (usize, Vec<CheckFinding>) + 'h>);
+    type Runner<'h> = (
+        &'static str,
+        Box<dyn FnOnce() -> (usize, Vec<CheckFinding>) + 'h>,
+    );
     let mut scenarios: Vec<Runner<'_>> = vec![
         (
             "zsh-wrapped-prompt",
@@ -1701,9 +1730,7 @@ fn main() {
         ),
         (
             "tmux-two-panes",
-            Box::new(|| {
-                scenario_tmux_two_panes(&harness, &client, &cfg.tmux_label, cfg.verbose)
-            }),
+            Box::new(|| scenario_tmux_two_panes(&harness, &client, &cfg.tmux_label, cfg.verbose)),
         ),
         (
             "git-log-graph",
@@ -1740,7 +1767,11 @@ fn main() {
         }
         let (checks, findings) = run();
         total_checkpoints += checks;
-        let status = if findings.is_empty() { "MATCH" } else { "DIFF " };
+        let status = if findings.is_empty() {
+            "MATCH"
+        } else {
+            "DIFF "
+        };
         println!(
             "  {status}  {name:<24} ({checks} checkpoints, {} disagreement(s))",
             findings.len()

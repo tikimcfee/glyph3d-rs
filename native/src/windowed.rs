@@ -115,10 +115,18 @@ fn utc_stamp(now: std::time::SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", tod / 3600, tod % 3600 / 60, tod % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        tod / 3600,
+        tod % 3600 / 60,
+        tod % 60
+    )
 }
 
-#[expect(clippy::too_many_arguments, reason = "the windowed launch surface: one parameter too many for the lint, not for its one caller, main")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the windowed launch surface: one parameter too many for the lint, not for its one caller, main"
+)]
 pub fn run(
     ctx: GpuContext,
     // Owned: the relayout arm mutates the choice's params (Repo's

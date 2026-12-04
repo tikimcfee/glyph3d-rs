@@ -546,7 +546,10 @@ pub struct DiffOutcome {
 /// widen with it automatically. A list would have to be remembered.
 fn out_of_domain(fx: &PipeFixture) -> Option<String> {
     if fx.item_count != 1 {
-        return Some(format!("{} items (reference_layout lays one)", fx.item_count));
+        return Some(format!(
+            "{} items (reference_layout lays one)",
+            fx.item_count
+        ));
     }
     let it = &fx.items[0];
     if it.byte_start != 0 || it.byte_count != fx.byte_len as i64 {
@@ -855,7 +858,10 @@ pub fn diff_full_fold(fx: &PipeFixture) -> FoldDiff {
     let mut bad = Vec::new();
 
     if r.leaders != fx.exp_leaders as usize {
-        bad.push(format!("leaders: got {} vs fixture {}", r.leaders, fx.exp_leaders));
+        bad.push(format!(
+            "leaders: got {} vs fixture {}",
+            r.leaders, fx.exp_leaders
+        ));
     }
     if r.misses != fx.exp_misses {
         bad.push(format!(
@@ -1009,7 +1015,10 @@ pub fn run_fixture_fold(paths: &[PathBuf]) -> ! {
         }
     }
     if failed > 0 {
-        eprintln!("fixture-fold FAIL: {failed}/{} fixtures differ", paths.len());
+        eprintln!(
+            "fixture-fold FAIL: {failed}/{} fixtures differ",
+            paths.len()
+        );
         std::process::exit(1);
     }
     println!(
@@ -1054,7 +1063,10 @@ pub fn run_fixture_trie(paths: &[PathBuf]) -> ! {
         }
     }
     if failed > 0 {
-        eprintln!("fixture-trie FAIL: {failed}/{} fixtures differ", paths.len());
+        eprintln!(
+            "fixture-trie FAIL: {failed}/{} fixtures differ",
+            paths.len()
+        );
         std::process::exit(1);
     }
     println!(
@@ -1085,7 +1097,10 @@ pub fn run_fixture_reference(paths: &[PathBuf]) -> ! {
         };
         let outcome = diff_against_reference_layout(&fx);
         if let Some(why) = outcome.skipped {
-            println!("  SKIP {:<26} out of reference_layout domain: {why}", fx.name);
+            println!(
+                "  SKIP {:<26} out of reference_layout domain: {why}",
+                fx.name
+            );
             continue;
         }
         compared += 1;
@@ -1132,7 +1147,10 @@ mod tests {
             .filter(|p| p.to_string_lossy().ends_with(".pipe.bin"))
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no .pipe.bin fixtures found — the suite below would pass vacuously");
+        assert!(
+            !v.is_empty(),
+            "no .pipe.bin fixtures found — the suite below would pass vacuously"
+        );
         v
     }
 
@@ -1158,7 +1176,11 @@ mod tests {
         // 17 before the sequence-pass fixtures). Pinned as a
         // COUNT rather than a nonzero check: a fixture that stopped being
         // discovered would otherwise quietly lower coverage instead of failing.
-        assert_eq!(paths.len(), 26, "corpus size changed — update the expectation deliberately");
+        assert_eq!(
+            paths.len(),
+            26,
+            "corpus size changed — update the expectation deliberately"
+        );
         for p in &paths {
             let fx = load_pipe_fixture(p).unwrap_or_else(|e| panic!("{}", e));
             assert_eq!(fx.exp_measures.len(), fx.byte_len * FIXTURE_MEASURE_STRIDE);
@@ -1205,7 +1227,10 @@ mod tests {
         assert!(diff_measures_at(&fx, &positions, &lanes, &got).is_empty());
 
         let victim = 3.min(got.len() - 1);
-        assert!(got[victim].is_finite(), "planted victim must be a real value");
+        assert!(
+            got[victim].is_finite(),
+            "planted victim must be a real value"
+        );
         got[victim] = f32::from_bits(got[victim].to_bits() ^ 1); // one ulp
 
         let bad = diff_measures_at(&fx, &positions, &lanes, &got);
@@ -1253,11 +1278,7 @@ mod tests {
             in_domain += 1;
             lanes += outcome.compared_lanes;
             records += outcome.records;
-            assert!(
-                outcome.bad.is_empty(),
-                "{}",
-                report(&fx, &outcome.bad, 10)
-            );
+            assert!(outcome.bad.is_empty(), "{}", report(&fx, &outcome.bad, 10));
         }
         // ANTI-VACUITY. Every fixture drifting out of domain would leave this
         // test green with nothing compared, which is the exact failure mode the
@@ -1281,6 +1302,9 @@ mod tests {
             .iter()
             .filter(|&&b| fx.exp_counts[b * FIXTURE_COUNT_STRIDE + FIX_C_FLAGS] & F_MISSING != 0)
             .count();
-        assert!(missing > 0, "no miss in utf8-emoji — the miss path is uncompared");
+        assert!(
+            missing > 0,
+            "no miss in utf8-emoji — the miss path is uncompared"
+        );
     }
 }

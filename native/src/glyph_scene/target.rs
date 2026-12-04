@@ -116,8 +116,16 @@ impl ViewTarget {
         );
         let colors: [wgpu::Texture; 2] = std::array::from_fn(|i| {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(if i == 0 { "view target A" } else { "view target B" }),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                label: Some(if i == 0 {
+                    "view target A"
+                } else {
+                    "view target B"
+                }),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: SCENE_SAMPLE_COUNT,
                 dimension: wgpu::TextureDimension::D2,
@@ -133,7 +141,11 @@ impl ViewTarget {
             std::array::from_fn(|i| colors[i].create_view(&Default::default()));
         let bind_groups: [wgpu::BindGroup; 2] = std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(if i == 0 { "composite bg A" } else { "composite bg B" }),
+                label: Some(if i == 0 {
+                    "composite bg A"
+                } else {
+                    "composite bg B"
+                }),
                 layout: bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -147,13 +159,18 @@ impl ViewTarget {
                 ],
             })
         });
-        let depth = crate::scene::create_depth(device, wgpu::TextureFormat::Depth32Float, width, height);
+        let depth =
+            crate::scene::create_depth(device, wgpu::TextureFormat::Depth32Float, width, height);
         // Stage L (L4): the selection mask target + tint bind groups
         // (shader-composite path only — the caller passes the fx only then).
         let mask = selection_fx.map(|fx| {
             let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("selection mask"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -189,6 +206,14 @@ impl ViewTarget {
             });
             MaskSet { view, tint_bgs }
         });
-        Self { width, height, colors, color_views, depth, bind_groups, mask }
+        Self {
+            width,
+            height,
+            colors,
+            color_views,
+            depth,
+            bind_groups,
+            mask,
+        }
     }
 }

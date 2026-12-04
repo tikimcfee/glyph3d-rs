@@ -35,7 +35,7 @@ use wall_core::geom::Point;
 use wall_core::input::{KeyEvent, Mods, Platform};
 use wall_core::layout::ResizeCursor;
 use wall_core::pointer::{Buttons, CursorIcon, PointerEvent};
-use wall_core::wall::{Wall, screen_lookup};
+use wall_core::wall::{screen_lookup, Wall};
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent as WinitKeyEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -170,17 +170,41 @@ pub struct CursorMapping {
 /// Exhaustive table of every [`CursorIcon`] `wall-core` can emit and the
 /// [`winit::window::CursorIcon`] the native window sets for it.
 pub const CURSOR_TABLE: [CursorMapping; 13] = [
-    CursorMapping { wall: CursorIcon::Default, css: "default", winit: WinitCursorIcon::Default },
-    CursorMapping { wall: CursorIcon::Text, css: "text", winit: WinitCursorIcon::Text },
-    CursorMapping { wall: CursorIcon::Pointer, css: "pointer", winit: WinitCursorIcon::Pointer },
-    CursorMapping { wall: CursorIcon::Move, css: "move", winit: WinitCursorIcon::Move },
-    CursorMapping { wall: CursorIcon::Grab, css: "grab", winit: WinitCursorIcon::Grab },
+    CursorMapping {
+        wall: CursorIcon::Default,
+        css: "default",
+        winit: WinitCursorIcon::Default,
+    },
+    CursorMapping {
+        wall: CursorIcon::Text,
+        css: "text",
+        winit: WinitCursorIcon::Text,
+    },
+    CursorMapping {
+        wall: CursorIcon::Pointer,
+        css: "pointer",
+        winit: WinitCursorIcon::Pointer,
+    },
+    CursorMapping {
+        wall: CursorIcon::Move,
+        css: "move",
+        winit: WinitCursorIcon::Move,
+    },
+    CursorMapping {
+        wall: CursorIcon::Grab,
+        css: "grab",
+        winit: WinitCursorIcon::Grab,
+    },
     CursorMapping {
         wall: CursorIcon::Crosshair,
         css: "crosshair",
         winit: WinitCursorIcon::Crosshair,
     },
-    CursorMapping { wall: CursorIcon::Copy, css: "copy", winit: WinitCursorIcon::Copy },
+    CursorMapping {
+        wall: CursorIcon::Copy,
+        css: "copy",
+        winit: WinitCursorIcon::Copy,
+    },
     CursorMapping {
         wall: CursorIcon::ColResize,
         css: "col-resize",
@@ -319,7 +343,10 @@ pub fn load_saved_window(path: &Path) -> Option<SavedWindow> {
             None
         }
         Err(e) => {
-            log::warn!("ignoring malformed saved window state {}: {e}", path.display());
+            log::warn!(
+                "ignoring malformed saved window state {}: {e}",
+                path.display()
+            );
             None
         }
     }
@@ -431,8 +458,11 @@ pub fn resolve_window_placement(
 ) -> WindowPlacement {
     let fallback_monitor = primary.or_else(|| monitors.first());
     let Some(saved) = saved else {
-        let (width, height) =
-            clamp_size_to_monitor(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT, fallback_monitor);
+        let (width, height) = clamp_size_to_monitor(
+            DEFAULT_LOGICAL_WIDTH,
+            DEFAULT_LOGICAL_HEIGHT,
+            fallback_monitor,
+        );
         return WindowPlacement {
             width,
             height,
@@ -1028,10 +1058,22 @@ mod tests {
         let fm_after_2x = atlas.family_metrics(family).extents.em_height();
 
         // 1. Surface dimensions double; Wall logical viewport stays 1600×1000 while scale_factor becomes 2.0.
-        assert_eq!((sync_1x.physical_width, sync_1x.physical_height), (1600, 1000));
-        assert_eq!((sync_2x.physical_width, sync_2x.physical_height), (3200, 2000));
-        assert_eq!((described_1x.viewport.w, described_1x.viewport.h), (1600.0, 1000.0));
-        assert_eq!((described_2x.viewport.w, described_2x.viewport.h), (1600.0, 1000.0));
+        assert_eq!(
+            (sync_1x.physical_width, sync_1x.physical_height),
+            (1600, 1000)
+        );
+        assert_eq!(
+            (sync_2x.physical_width, sync_2x.physical_height),
+            (3200, 2000)
+        );
+        assert_eq!(
+            (described_1x.viewport.w, described_1x.viewport.h),
+            (1600.0, 1000.0)
+        );
+        assert_eq!(
+            (described_2x.viewport.w, described_2x.viewport.h),
+            (1600.0, 1000.0)
+        );
         assert_eq!(described_1x.scale_factor, 1.0);
         assert_eq!(described_2x.scale_factor, 2.0);
 
@@ -1101,8 +1143,12 @@ mod tests {
         );
         assert_eq!(wall.frame().viewport, Size::new(800.0, 500.0));
 
-        assert!(sync_viewport_and_style(0, 1000, 2.0, &base, &mut style, Some(&mut wall)).is_none());
-        assert!(sync_viewport_and_style(1600, 0, 2.0, &base, &mut style, Some(&mut wall)).is_none());
+        assert!(
+            sync_viewport_and_style(0, 1000, 2.0, &base, &mut style, Some(&mut wall)).is_none()
+        );
+        assert!(
+            sync_viewport_and_style(1600, 0, 2.0, &base, &mut style, Some(&mut wall)).is_none()
+        );
         assert!(sync_viewport_and_style(0, 0, 2.0, &base, &mut style, Some(&mut wall)).is_none());
         // Wall viewport stays valid and unchanged across collapsed/minimised 0×0 events.
         assert_eq!(wall.frame().viewport, Size::new(800.0, 500.0));
@@ -1162,7 +1208,10 @@ mod tests {
         let single = [retina.clone()];
         let placed_fallback = resolve_window_placement(Some(&loaded), &single, Some(&retina));
         assert!(!placed_fallback.matched_saved_monitor);
-        assert_eq!((placed_fallback.width, placed_fallback.height), (1440.0, 900.0));
+        assert_eq!(
+            (placed_fallback.width, placed_fallback.height),
+            (1440.0, 900.0)
+        );
         assert_eq!(placed_fallback.position, Some([0, 0]));
         assert!(placed_fallback.fullscreen);
 
@@ -1241,7 +1290,10 @@ mod tests {
                 text: None,
                 pressed: true,
                 repeat: false,
-                mods: Mods { meta: true, ..Mods::default() },
+                mods: Mods {
+                    meta: true,
+                    ..Mods::default()
+                },
             },
             &empty_lookup,
         );

@@ -24,7 +24,10 @@ impl Span {
     /// ends are char boundaries.
     pub fn checked(text: &str, start: usize, end: usize) -> Result<Span, String> {
         if start > end || end > text.len() {
-            return Err(format!("span {start}..{end} is outside a text of {} bytes", text.len()));
+            return Err(format!(
+                "span {start}..{end} is outside a text of {} bytes",
+                text.len()
+            ));
         }
         if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
             return Err(format!("span {start}..{end} splits a character"));
@@ -35,8 +38,14 @@ impl Span {
     /// The span's text. Panics if the span does not fit `text`: every span
     /// the engine holds was checked against the text it is read from.
     pub fn of<'a>(&self, text: &'a str) -> &'a str {
-        text.get(self.start..self.end)
-            .unwrap_or_else(|| panic!("span {}..{} does not fit a text of {} bytes", self.start, self.end, text.len()))
+        text.get(self.start..self.end).unwrap_or_else(|| {
+            panic!(
+                "span {}..{} does not fit a text of {} bytes",
+                self.start,
+                self.end,
+                text.len()
+            )
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -69,7 +78,11 @@ pub fn word_at(text: &str, at: usize) -> Option<Span> {
     };
     let word_char_at = |i: usize| chars.get(i).is_some_and(|&(_, c)| is_word_char(c));
     let in_word = |i: usize| {
-        word_char_at(i) || (i > 0 && chars.get(i).is_some_and(|&(_, c)| is_joiner(c)) && word_char_at(i - 1) && word_char_at(i + 1))
+        word_char_at(i)
+            || (i > 0
+                && chars.get(i).is_some_and(|&(_, c)| is_joiner(c))
+                && word_char_at(i - 1)
+                && word_char_at(i + 1))
     };
     if !in_word(index) {
         return None;
@@ -82,8 +95,13 @@ pub fn word_at(text: &str, at: usize) -> Option<Span> {
     while in_word(last + 1) {
         last += 1;
     }
-    let end = chars.get(last + 1).map_or(text.len(), |&(offset, _)| offset);
-    Some(Span { start: chars[first].0, end })
+    let end = chars
+        .get(last + 1)
+        .map_or(text.len(), |&(offset, _)| offset);
+    Some(Span {
+        start: chars[first].0,
+        end,
+    })
 }
 
 /// The `nth` (1-based) whole-word occurrence of `word` in `text`: a match
@@ -94,9 +112,18 @@ pub fn find_word(text: &str, word: &str, nth: usize) -> Option<Span> {
         return None;
     }
     text.match_indices(word)
-        .filter(|&(start, _)| word_at(text, start) == Some(Span { start, end: start + word.len() }))
+        .filter(|&(start, _)| {
+            word_at(text, start)
+                == Some(Span {
+                    start,
+                    end: start + word.len(),
+                })
+        })
         .nth(nth - 1)
-        .map(|(start, _)| Span { start, end: start + word.len() })
+        .map(|(start, _)| Span {
+            start,
+            end: start + word.len(),
+        })
 }
 
 /// The sentence around `span`: back to the previous sentence end (`.`, `!`
@@ -126,14 +153,20 @@ pub fn context_of(text: &str, span: Span) -> Span {
     }
     let trimmed_start = start + (text[start..end].len() - text[start..end].trim_start().len());
     let trimmed_end = trimmed_start + text[trimmed_start..end].trim_end().len();
-    Span { start: trimmed_start, end: trimmed_end.max(trimmed_start) }
+    Span {
+        start: trimmed_start,
+        end: trimmed_end.max(trimmed_start),
+    }
 }
 
 /// The line starting at `line` opens a block of its own: a list item
 /// (`-`, `*` or `+` and a space, or digits and `.` or `)` and a space) or a
 /// heading (`#`), after any indentation.
 fn opens_block(line: &[u8]) -> bool {
-    let rest = &line[line.iter().take_while(|b| matches!(b, b' ' | b'\t')).count()..];
+    let rest = &line[line
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count()..];
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     match rest {
         [b'-' | b'*' | b'+', b' ', ..] | [b'#', ..] => true,
@@ -147,15 +180,25 @@ fn opens_block(line: &[u8]) -> bool {
 fn last_sentence_break(before: &str) -> Option<usize> {
     let bytes = before.as_bytes();
     (1..bytes.len()).rev().find_map(|i| {
-        let terminator = matches!(bytes[i - 1], b'.' | b'!' | b'?') && bytes[i].is_ascii_whitespace();
+        let terminator =
+            matches!(bytes[i - 1], b'.' | b'!' | b'?') && bytes[i].is_ascii_whitespace();
         let blank_line = bytes[i - 1] == b'\n' && bytes[i] == b'\n';
         let block = bytes[i - 1] == b'\n' && opens_block(&bytes[i..]);
         if terminator {
             // A numbered item's own marker ("1. ") is not a sentence end:
             // the item starts at its line.
-            let line_start = bytes[..i].iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
-            let marker = bytes[line_start..i - 1].iter().all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'\t'));
-            Some(if marker && opens_block(&bytes[line_start..]) { line_start } else { i + 1 })
+            let line_start = bytes[..i]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |n| n + 1);
+            let marker = bytes[line_start..i - 1]
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'\t'));
+            Some(if marker && opens_block(&bytes[line_start..]) {
+                line_start
+            } else {
+                i + 1
+            })
         } else if blank_line {
             Some(i + 1)
         } else if block {
@@ -174,7 +217,9 @@ fn first_sentence_end(after: &str) -> Option<usize> {
         let next_is_space = bytes.get(i + 1).is_none_or(|b| b.is_ascii_whitespace());
         if matches!(bytes[i], b'.' | b'!' | b'?') && next_is_space {
             Some(i + 1)
-        } else if bytes[i] == b'\n' && (bytes.get(i + 1) == Some(&b'\n') || opens_block(&bytes[i + 1..])) {
+        } else if bytes[i] == b'\n'
+            && (bytes.get(i + 1) == Some(&b'\n') || opens_block(&bytes[i + 1..]))
+        {
             Some(i)
         } else {
             None
@@ -190,12 +235,19 @@ mod tests {
     fn a_tap_anywhere_in_a_word_selects_all_of_it() {
         let text = "the well-known café don't";
         for at in 4..14 {
-            assert_eq!(word_at(text, at).map(|s| s.of(text)), Some("well-known"), "at {at}");
+            assert_eq!(
+                word_at(text, at).map(|s| s.of(text)),
+                Some("well-known"),
+                "at {at}"
+            );
         }
         let cafe = text.find("café").unwrap();
         // Byte inside the two-byte é counts as the é.
         assert_eq!(word_at(text, cafe + 4).map(|s| s.of(text)), Some("café"));
-        assert_eq!(word_at(text, text.len() - 2).map(|s| s.of(text)), Some("don't"));
+        assert_eq!(
+            word_at(text, text.len() - 2).map(|s| s.of(text)),
+            Some("don't")
+        );
     }
 
     #[test]
@@ -204,7 +256,11 @@ mod tests {
         assert_eq!(word_at(text, 1), None, "space");
         assert_eq!(word_at(text, 2), None, "a lone hyphen joins nothing");
         assert_eq!(word_at(text, 5), None, "period");
-        assert_eq!(word_at(text, 7), None, "a leading quote is not part of the word");
+        assert_eq!(
+            word_at(text, 7),
+            None,
+            "a leading quote is not part of the word"
+        );
         assert_eq!(word_at(text, 8).map(|s| s.of(text)), Some("c"));
         assert_eq!(word_at(text, text.len()), None, "past the end");
     }
@@ -223,7 +279,10 @@ mod tests {
     fn context_is_the_sentence_the_word_stands_in() {
         let text = "First one. The bank of the river flooded! Then it dried.\n\nNext.";
         let bank = find_word(text, "bank", 1).unwrap();
-        assert_eq!(context_of(text, bank).of(text), "The bank of the river flooded!");
+        assert_eq!(
+            context_of(text, bank).of(text),
+            "The bank of the river flooded!"
+        );
         let next = find_word(text, "Next", 1).unwrap();
         assert_eq!(context_of(text, next).of(text), "Next.");
     }
@@ -232,7 +291,10 @@ mod tests {
     fn a_list_item_is_its_own_context() {
         let text = "- record agent transcript:\n- create map:\n    - program invocations, including parameters\n    1. numbered item\n# heading word";
         let span = find_word(text, "invocations", 1).unwrap();
-        assert_eq!(context_of(text, span).of(text), "- program invocations, including parameters");
+        assert_eq!(
+            context_of(text, span).of(text),
+            "- program invocations, including parameters"
+        );
         let span = find_word(text, "numbered", 1).unwrap();
         assert_eq!(context_of(text, span).of(text), "1. numbered item");
         let span = find_word(text, "heading", 1).unwrap();
@@ -240,7 +302,10 @@ mod tests {
         // A hyphen inside a line is not a list marker.
         let text = "a well - made line\ncontinues here.";
         let span = find_word(text, "continues", 1).unwrap();
-        assert_eq!(context_of(text, span).of(text), "a well - made line\ncontinues here.");
+        assert_eq!(
+            context_of(text, span).of(text),
+            "a well - made line\ncontinues here."
+        );
     }
 
     #[test]

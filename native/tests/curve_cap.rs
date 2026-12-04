@@ -20,17 +20,26 @@ fn repo() -> PathBuf {
 }
 
 /// The glyph field shaders that run the curve loop, by the file each embeds.
-const SHADERS: [(&str, &str); 1] = [
-    ("crates/glyph-field-derived/shaders/glyph_field_derived.wgsl", glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL),
-];
+const SHADERS: [(&str, &str); 1] = [(
+    "crates/glyph-field-derived/shaders/glyph_field_derived.wgsl",
+    glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL,
+)];
 
 fn max_curves(path: &str, src: &str) -> u32 {
     let line = src
         .lines()
         .find(|l| l.trim_start().starts_with("const MAX_CURVES: u32 ="))
         .unwrap_or_else(|| panic!("{path}: no `const MAX_CURVES: u32 =` line"));
-    let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(';').trim_end_matches('u');
-    value.parse().unwrap_or_else(|e| panic!("{path}: MAX_CURVES {value:?}: {e}"))
+    let value = line
+        .split('=')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(';')
+        .trim_end_matches('u');
+    value
+        .parse()
+        .unwrap_or_else(|e| panic!("{path}: MAX_CURVES {value:?}: {e}"))
 }
 
 /// The largest curve count of any outline slot in `glyphmap.bin`
@@ -58,9 +67,15 @@ fn every_glyph_shader_covers_the_largest_outline() {
     let (largest, entries) = largest_outline();
     // Refuse to pass over an atlas that read as nothing.
     assert!(entries > 4_000, "glyphmap.bin read {entries} slots");
-    assert!(largest > 128, "largest outline read as {largest} curves; the atlas has outlines over 128");
+    assert!(
+        largest > 128,
+        "largest outline read as {largest} curves; the atlas has outlines over 128"
+    );
     for (rel, src) in SHADERS {
         let cap = max_curves(rel, src);
-        assert!(cap >= largest, "{rel}: MAX_CURVES {cap} cuts off the atlas's largest outline ({largest} curves)");
+        assert!(
+            cap >= largest,
+            "{rel}: MAX_CURVES {cap} cuts off the atlas's largest outline ({largest} curves)"
+        );
     }
 }

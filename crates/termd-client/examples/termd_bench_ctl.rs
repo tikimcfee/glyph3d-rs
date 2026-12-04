@@ -22,9 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use termd_client::{
-    find_termd, ConnectOptions, Create, Target, Termd, MAX_SOCKET_PATH_BYTES,
-};
+use termd_client::{find_termd, ConnectOptions, Create, Target, Termd, MAX_SOCKET_PATH_BYTES};
 
 const FORBIDDEN_NAMESPACES: [&str; 5] = ["wall", "agents", "default", "rs-wall", "probe"];
 
@@ -96,7 +94,11 @@ fn locate_termd_bin() -> Result<PathBuf, String> {
 }
 
 fn locate_python3_bin() -> Result<PathBuf, String> {
-    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"] {
+    for candidate in [
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+    ] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
             return Ok(p);
@@ -137,7 +139,8 @@ fn append_pid_record(pids_path: &Path, role: &str, pid: u32) -> Result<(), Strin
         .open(pids_path)
         .map_err(|e| format!("open {}: {e}", pids_path.display()))?;
     writeln!(f, "{role} {pid}").map_err(|e| format!("write {}: {e}", pids_path.display()))?;
-    f.flush().map_err(|e| format!("flush {}: {e}", pids_path.display()))
+    f.flush()
+        .map_err(|e| format!("flush {}: {e}", pids_path.display()))
 }
 
 #[cfg(unix)]
@@ -247,11 +250,17 @@ fn raise_nofile_soft_limit(requested: u64) -> Result<(), String> {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let mut rl = Rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut rl = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         // SAFETY: `RLIMIT_NOFILE` is valid on macOS/Linux and `rl` is an aligned local struct.
         let rc = unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) };
         if rc != 0 {
-            return Err(format!("getrlimit(RLIMIT_NOFILE): {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "getrlimit(RLIMIT_NOFILE): {}",
+                std::io::Error::last_os_error()
+            ));
         }
         // On macOS, setting `rlim_cur` above `OPEN_MAX` (10240) without special sysctl can fail
         // with EINVAL unless capped gently when `rlim_max` is RLIM_INFINITY.
@@ -460,7 +469,9 @@ fn cmd_start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let mut env_base = BTreeMap::new();
-    for key in ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE"] {
+    for key in [
+        "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE",
+    ] {
         if let Ok(val) = std::env::var(key) {
             env_base.insert(key.to_owned(), val);
         }
@@ -549,7 +560,8 @@ fn cmd_stop(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             reconnect_window: Duration::from_millis(100),
         };
         let target = Target::namespace_in(&dir, &ns);
-        if let Ok(client) = Termd::connect_with(&target, "termd-bench-stop", opts, Box::new(|| {})) {
+        if let Ok(client) = Termd::connect_with(&target, "termd-bench-stop", opts, Box::new(|| {}))
+        {
             let welcome = client.handle().welcome();
             if let Some(h) = &welcome.holder {
                 tracked.push(("holder".to_owned(), h.pid));
@@ -631,7 +643,9 @@ fn main() {
     let res = match sub.as_str() {
         "start" => cmd_start(args),
         "stop" => cmd_stop(args),
-        other => Err(format!("unknown subcommand {other:?} (expected start or stop)")),
+        other => Err(format!(
+            "unknown subcommand {other:?} (expected start or stop)"
+        )),
     };
     if let Err(e) = res {
         die(e);

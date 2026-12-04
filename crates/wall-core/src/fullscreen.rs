@@ -557,10 +557,7 @@ impl WallFullscreen {
 
         // Currently in single-pane fullscreen:
         if let Some(other) = id.filter(|other| Some(*other) != self.id()) {
-            let current_rg = self
-                .state
-                .as_ref()
-                .and_then(|s| s.return_group.clone());
+            let current_rg = self.state.as_ref().and_then(|s| s.return_group.clone());
             let keep_rg = current_rg.filter(|rg| host.group_of(other) == Some(rg.as_str()));
             return self.enter_with(
                 host,
@@ -572,10 +569,7 @@ impl WallFullscreen {
             );
         }
 
-        let rg = self
-            .state
-            .as_ref()
-            .and_then(|s| s.return_group.clone());
+        let rg = self.state.as_ref().and_then(|s| s.return_group.clone());
         if let Some(rg_id) = rg {
             if host.group(&rg_id).is_some() && shown_of(host, &rg_id).len() >= 2 {
                 return self.enter_group(host, &rg_id);
@@ -808,10 +802,7 @@ impl WallFullscreen {
                 self.enter_default(host, id);
                 return;
             }
-            let rg = self
-                .state
-                .as_ref()
-                .and_then(|s| s.return_group.clone());
+            let rg = self.state.as_ref().and_then(|s| s.return_group.clone());
             let keep_rg = rg.filter(|g| host.group_of(id) == Some(g.as_str()));
             self.enter_with(
                 host,
@@ -845,8 +836,9 @@ impl WallFullscreen {
         // each its saved grid first would ask termd for a size it leaves at
         // once (a flash, and after a font change the wrong one).
         let relaid = gid.as_deref().filter(|g| {
-            host.group(g)
-                .is_some_and(|grp| grp.split.is_some() && matches!(grp.layout, GroupLayout::Split | GroupLayout::Tile))
+            host.group(g).is_some_and(|grp| {
+                grp.split.is_some() && matches!(grp.layout, GroupLayout::Split | GroupLayout::Tile)
+            })
         });
         restore_state_sized_by(host, &s, None, relaid);
         host.apply_canvas(&[]);
@@ -886,12 +878,10 @@ impl WallFullscreen {
         let rescale = |pane: &mut SavedCanvasPane| {
             let panel_w = f64::from(pane.cols) * old.stride.x + 2.0 * old.padding.x;
             let panel_h = f64::from(pane.rows) * old.stride.y + 2.0 * old.padding.y;
-            pane.cols = MIN_PANE_COLS.max(
-                ((panel_w - 2.0 * next.padding.x) / next.stride.x.max(1e-9)).round() as u32,
-            );
-            pane.rows = MIN_PANE_ROWS.max(
-                ((panel_h - 2.0 * next.padding.y) / next.stride.y.max(1e-9)).round() as u32,
-            );
+            pane.cols = MIN_PANE_COLS
+                .max(((panel_w - 2.0 * next.padding.x) / next.stride.x.max(1e-9)).round() as u32);
+            pane.rows = MIN_PANE_ROWS
+                .max(((panel_h - 2.0 * next.padding.y) / next.stride.y.max(1e-9)).round() as u32);
         };
         if let Some(ref mut canvas) = s.canvas {
             let skip = s.id.as_deref().is_some_and(&is_split_member);
@@ -987,11 +977,7 @@ impl WallFullscreen {
             .map(|gid| shown_of(host, gid))
             .unwrap_or_default();
         if shown.is_empty() {
-            let cam = self
-                .state
-                .take()
-                .expect("checked Some above")
-                .camera;
+            let cam = self.state.take().expect("checked Some above").camera;
             self.fs_split_rect = None;
             self.fs_split_first_member = None;
             host.set_saved_fullscreen(None);
@@ -1244,12 +1230,8 @@ impl WallFullscreen {
 
         let raw_cols = ((area.width - 2.0 * pad - frame_x) / cell_w).floor();
         let raw_rows = ((area.height - 2.0 * pad - frame_y) / cell_h).floor();
-        let cols = MIN_FULLSCREEN_SIZE
-            .cols
-            .max(raw_cols.max(0.0) as u32);
-        let rows = MIN_FULLSCREEN_SIZE
-            .rows
-            .max(raw_rows.max(0.0) as u32);
+        let cols = MIN_FULLSCREEN_SIZE.cols.max(raw_cols.max(0.0) as u32);
+        let rows = MIN_FULLSCREEN_SIZE.rows.max(raw_rows.max(0.0) as u32);
         if cols != grid.cols || rows != grid.rows {
             host.resize_terminal(id, cols, rows);
         }
@@ -1348,9 +1330,9 @@ impl WallFullscreen {
             let Some(f) = frame_of(host, &id) else {
                 continue;
             };
-            let cols = MIN_FULLSCREEN_SIZE.cols.max(
-                (((pr.max_x - pr.min_x - f.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32,
-            );
+            let cols = MIN_FULLSCREEN_SIZE
+                .cols
+                .max((((pr.max_x - pr.min_x - f.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32);
             let rows = MIN_FULLSCREEN_SIZE.rows.max(
                 (((pr.max_y - pr.min_y - room - f.y) / stride.y + EDGE_EPS).floor()).max(0.0)
                     as u32,
@@ -1438,17 +1420,26 @@ impl WallFullscreen {
         }
         let sum_col_w0 = {
             let sum: f64 = col_w0.iter().sum();
-            if sum == 0.0 { 1.0 } else { sum }
+            if sum == 0.0 {
+                1.0
+            } else {
+                sum
+            }
         };
         let sum_row_h0 = {
             let sum: f64 = row_h0.iter().sum();
-            if sum == 0.0 { 1.0 } else { sum }
+            if sum == 0.0 {
+                1.0
+            } else {
+                sum
+            }
         };
 
         let mut zoom = line_px / stride.y;
         let bar_room_init = BAR_ROOM.min(22.0 / zoom);
         let f0 = orig[0].frame;
-        let min_total_w = cols_count as f64 * (f64::from(MIN_FULLSCREEN_SIZE.cols) * stride.x + f0.x)
+        let min_total_w = cols_count as f64
+            * (f64::from(MIN_FULLSCREEN_SIZE.cols) * stride.x + f0.x)
             + (cols_count.saturating_sub(1)) as f64 * gap;
         let min_total_h = rows_count as f64
             * (f64::from(MIN_FULLSCREEN_SIZE.rows) * stride.y + f0.y + bar_room_init)
@@ -1472,10 +1463,11 @@ impl WallFullscreen {
             default_bar_h
         };
 
-        let usable_w = (cols_count as f64 * (f64::from(MIN_FULLSCREEN_SIZE.cols) * stride.x + f0.x))
+        let usable_w = (cols_count as f64
+            * (f64::from(MIN_FULLSCREEN_SIZE.cols) * stride.x + f0.x))
             .max(fit_w / zoom - (cols_count.saturating_sub(1)) as f64 * gap);
-        let usable_h = (rows_count as f64 * (f64::from(MIN_FULLSCREEN_SIZE.rows) * stride.y + f0.y))
-            .max(
+        let usable_h =
+            (rows_count as f64 * (f64::from(MIN_FULLSCREEN_SIZE.rows) * stride.y + f0.y)).max(
                 fit_h / zoom
                     - rows_count as f64 * bar_h
                     - (rows_count.saturating_sub(1)) as f64 * gap,
@@ -1583,7 +1575,11 @@ fn saved_pane_of(state: &FullscreenState, id: &str) -> Option<SavedCanvasPane> {
         .saved
         .as_ref()
         .and_then(|m| m.get(id).copied())
-        .or_else(|| (state.id.as_deref() == Some(id)).then_some(state.canvas).flatten())
+        .or_else(|| {
+            (state.id.as_deref() == Some(id))
+                .then_some(state.canvas)
+                .flatten()
+        })
 }
 
 fn shown_of(host: &impl FullscreenHost, gid: &str) -> Vec<String> {
@@ -1614,8 +1610,10 @@ fn center_rect_in_area(
     zoom: f64,
 ) {
     let view = host.viewport_size();
-    let cx = (rect.min_x + rect.max_x) / 2.0 + (view.w / 2.0 - (area.left + area.width / 2.0)) / zoom;
-    let cy = (rect.min_y + rect.max_y) / 2.0 - (view.h / 2.0 - (area.top + area.height / 2.0)) / zoom;
+    let cx =
+        (rect.min_x + rect.max_x) / 2.0 + (view.w / 2.0 - (area.left + area.width / 2.0)) / zoom;
+    let cy =
+        (rect.min_y + rect.max_y) / 2.0 - (view.h / 2.0 - (area.top + area.height / 2.0)) / zoom;
     host.ease_camera(CameraPose { x: cx, y: cy, zoom });
 }
 
@@ -1667,10 +1665,18 @@ fn js_round_i64(value: f64) -> i64 {
     }
     let rounded = if value > 0.0 {
         let f = value.floor();
-        if value - f >= 0.5 { f + 1.0 } else { f }
+        if value - f >= 0.5 {
+            f + 1.0
+        } else {
+            f
+        }
     } else {
         let c = value.ceil();
-        if c - value > 0.5 { c - 1.0 } else { c }
+        if c - value > 0.5 {
+            c - 1.0
+        } else {
+            c
+        }
     };
     rounded as i64
 }
@@ -1678,8 +1684,8 @@ fn js_round_i64(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::PanelSide;
     use crate::layout::{z_stack_layout, ZStackOptions, FULLSCREEN_Z};
+    use crate::store::PanelSide;
     use crate::store::{SidebarPatch, Storage, WallSplit};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -1699,7 +1705,9 @@ mod tests {
         }
 
         fn save(&self, scope: &str, bytes: &[u8]) -> io::Result<()> {
-            self.data.borrow_mut().insert(scope.to_owned(), bytes.to_vec());
+            self.data
+                .borrow_mut()
+                .insert(scope.to_owned(), bytes.to_vec());
             Ok(())
         }
     }
@@ -1974,11 +1982,7 @@ mod tests {
         }
 
         fn apply_canvas(&mut self, elevated_ids: &[String]) {
-            let scale_fn = |id: &str| {
-                self.terminals
-                    .get(id)
-                    .map_or(2.0, |g| g.scale_z)
-            };
+            let scale_fn = |id: &str| self.terminals.get(id).map_or(2.0, |g| g.scale_z);
             let group_fn = |id: &str| self.store.group_of(id).map(str::to_owned);
             let parent_fn = |gid: &str| self.store.group(gid).and_then(|g| g.parent.clone());
             let stack = z_stack_layout(
@@ -2084,10 +2088,7 @@ mod tests {
         assert_close(pose.zoom, f.zoom);
         assert_close((0.0 - pose.x) * pose.zoom + 500.0, f.left);
         assert_close((pose.y - 0.0) * pose.zoom + 300.0, f.top);
-        assert_eq!(
-            wall.store.fullscreen().unwrap().id.as_deref(),
-            Some("a")
-        );
+        assert_eq!(wall.store.fullscreen().unwrap().id.as_deref(), Some("a"));
         assert_eq!(wall.terminals["a"].cols, f.cols);
 
         let right = f.left + f64::from(f.cols) * 0.6 * f.zoom + f.frame;
@@ -2341,12 +2342,8 @@ mod tests {
                     tree: crate::split::SplitNode::Branch {
                         dir: crate::split::SplitDir::Row,
                         ratio: 0.5,
-                        a: Box::new(crate::split::SplitNode::Leaf {
-                            id: "a".to_owned(),
-                        }),
-                        b: Box::new(crate::split::SplitNode::Leaf {
-                            id: "b".to_owned(),
-                        }),
+                        a: Box::new(crate::split::SplitNode::Leaf { id: "a".to_owned() }),
+                        b: Box::new(crate::split::SplitNode::Leaf { id: "b".to_owned() }),
                     },
                 }),
             },
@@ -2393,10 +2390,7 @@ mod tests {
         assert!(fs.toggle_pane(&mut wall, None));
         assert_eq!(fs.mode(), Some(FullscreenMode::Single));
         assert_eq!(fs.id(), Some("a"));
-        assert_eq!(
-            fs.state().unwrap().return_group.as_deref(),
-            Some(g_split)
-        );
+        assert_eq!(fs.state().unwrap().return_group.as_deref(), Some(g_split));
         assert_eq!(wall.z_positions["a"], FULLSCREEN_Z);
         assert!(wall.z_positions["b"] < FULLSCREEN_Z);
         assert!(wall.terminals["a"].cols > wall.terminals["b"].cols * 2);
@@ -2528,7 +2522,10 @@ mod tests {
         reloaded_wall.store.set_hidden("a", true);
         reloaded_fs.after_member_left(&mut reloaded_wall);
         assert_eq!(
-            (reloaded_wall.terminals["a"].cols, reloaded_wall.terminals["a"].rows),
+            (
+                reloaded_wall.terminals["a"].cols,
+                reloaded_wall.terminals["a"].rows
+            ),
             (80, 24)
         );
         assert!(reloaded_fs.active());

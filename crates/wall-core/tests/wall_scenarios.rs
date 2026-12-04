@@ -23,8 +23,8 @@ use wall_core::menu::Verdict;
 use wall_core::model::{CellGeometry, WallEffect};
 use wall_core::names::MAP_LABEL_PAD_X_PX;
 use wall_core::pointer::{
-    Buttons, CursorIcon, GestureKind, MouseAction, PointerEvent, ProgramMouseButton, TerminalMouseEvent,
-    WheelEvent,
+    Buttons, CursorIcon, GestureKind, MouseAction, PointerEvent, ProgramMouseButton,
+    TerminalMouseEvent, WheelEvent,
 };
 use wall_core::scroll::DeltaMode;
 use wall_core::selection::screen_from_lines;
@@ -283,7 +283,13 @@ impl Harness {
         self.pump();
     }
 
-    fn drag_world_with_move_mods(&mut self, from: Point, to: Point, down_mods: Mods, move_mods: Mods) {
+    fn drag_world_with_move_mods(
+        &mut self,
+        from: Point,
+        to: Point,
+        down_mods: Mods,
+        move_mods: Mods,
+    ) {
         let s0 = self.screen_pt(from);
         let s1 = self.screen_pt(to);
         let mid = Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5);
@@ -1003,8 +1009,14 @@ fn cmd_t_opens_a_terminal_and_cmd_w_closes_the_focused_one() {
 
     h.key_press("w", "KeyW", MODS_META);
     h.settle();
-    assert!(h.wall.terminal(&t2).is_none(), "Cmd+W must close the focused t2");
-    assert!(h.wall.terminal(&t1).is_some(), "t1 was not focused and stays");
+    assert!(
+        h.wall.terminal(&t2).is_none(),
+        "Cmd+W must close the focused t2"
+    );
+    assert!(
+        h.wall.terminal(&t1).is_some(),
+        "t1 was not focused and stays"
+    );
 }
 
 /// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
@@ -1028,16 +1040,28 @@ fn a_split_in_fullscreen_stays_in_fullscreen() {
     let t2 = "t2".to_owned();
     let gid = h.wall.groups().group_of(&t2).expect("split group");
     let f = h.frame();
-    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.mode), Some(FullscreenMode::Group));
-    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()), Some(gid.as_str()));
-    assert!(f.terminals.iter().all(|t| t.fullscreen), "both panes are in fullscreen");
+    assert_eq!(
+        f.fullscreen_backdrop.as_ref().map(|b| b.mode),
+        Some(FullscreenMode::Group)
+    );
+    assert_eq!(
+        f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()),
+        Some(gid.as_str())
+    );
+    assert!(
+        f.terminals.iter().all(|t| t.fullscreen),
+        "both panes are in fullscreen"
+    );
     assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
 
     // Group fullscreen, split down: still the same group's fullscreen, three panes.
     h.run_ok("wall.split down");
     h.settle();
     let f = h.frame();
-    assert_eq!(f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()), Some(gid.as_str()));
+    assert_eq!(
+        f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()),
+        Some(gid.as_str())
+    );
     assert_eq!(f.terminals.iter().filter(|t| t.fullscreen).count(), 3);
 
     // Leaving restores canvas sizes: the right half of t1's canvas width, not of its fullscreen one.
@@ -1045,7 +1069,10 @@ fn a_split_in_fullscreen_stays_in_fullscreen() {
     h.settle();
     assert!(!h.wall.fullscreen().active());
     let cols1 = h.wall.terminal(&t1).expect("t1").cols;
-    assert!(cols1 < orig_cols, "t1 is a split half on the canvas: {cols1} of {orig_cols}");
+    assert!(
+        cols1 < orig_cols,
+        "t1 is a split half on the canvas: {cols1} of {orig_cols}"
+    );
 }
 
 #[test]
@@ -1101,16 +1128,31 @@ fn a_split_resizes_from_its_frame_edges_and_corners() {
     h.run_ok("wall.fit");
     h.settle();
     let gid = h.wall.groups().group_of(&t2).expect("split group");
-    let frame = h.frame().groups.iter().find(|g| g.id == gid).expect("group frame").frame_rect;
+    let frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .expect("group frame")
+        .frame_rect;
     let r1 = h.wall.terminal_rect(&t1).expect("r1");
     let r2 = h.wall.terminal_rect(&t2).expect("r2");
-    let (rows1, cols2) = (h.wall.terminal(&t1).unwrap().rows, h.wall.terminal(&t2).unwrap().cols);
+    let (rows1, cols2) = (
+        h.wall.terminal(&t1).unwrap().rows,
+        h.wall.terminal(&t2).unwrap().cols,
+    );
 
     let hover = |h: &mut Harness, world: Point| {
         let s = h.screen_pt(world);
         h.now_ms += 16.0;
         h.wall.pointer_move(
-            &PointerEvent { x: s.x, y: s.y, buttons: Buttons::NONE, time_ms: h.now_ms, ..Default::default() },
+            &PointerEvent {
+                x: s.x,
+                y: s.y,
+                buttons: Buttons::NONE,
+                time_ms: h.now_ms,
+                ..Default::default()
+            },
             &h.screens,
         );
         h.wall.cursor()
@@ -1118,17 +1160,39 @@ fn a_split_resizes_from_its_frame_edges_and_corners() {
     let pad = (frame.max_x - r2.max_x).max(0.5);
     let corner = Point::new(frame.max_x - pad * 0.5, frame.min_y + pad * 0.5);
     let bottom = Point::new((r1.min_x + r1.max_x) * 0.5, frame.min_y + pad * 0.5);
-    assert_eq!(hover(&mut h, corner), CursorIcon::Resize(ResizeCursor::NwseResize));
-    assert_eq!(hover(&mut h, bottom), CursorIcon::Resize(ResizeCursor::NsResize));
+    assert_eq!(
+        hover(&mut h, corner),
+        CursorIcon::Resize(ResizeCursor::NwseResize)
+    );
+    assert_eq!(
+        hover(&mut h, bottom),
+        CursorIcon::Resize(ResizeCursor::NsResize)
+    );
 
     let grow = (r2.max_x - r2.min_x) * 0.5;
     h.resizes.clear();
-    h.drag_world(corner, Point::new(corner.x + grow, corner.y - grow), MODS_NONE);
+    h.drag_world(
+        corner,
+        Point::new(corner.x + grow, corner.y - grow),
+        MODS_NONE,
+    );
     assert!(!h.resizes.is_empty(), "a frame drag must resize the panes");
-    let (r1b, r2b) = (h.wall.terminal_rect(&t1).unwrap(), h.wall.terminal_rect(&t2).unwrap());
-    assert!(r2b.max_x > r2.max_x + grow * 0.5, "the right edge followed: {r2:?} -> {r2b:?}");
-    assert!(r1b.min_y < r1.min_y - grow * 0.5, "the bottom edge followed: {r1:?} -> {r1b:?}");
-    assert!((r1b.min_x - r1.min_x).abs() < 1e-6 && (r1b.max_y - r1.max_y).abs() < 1e-6, "the top-left stays");
+    let (r1b, r2b) = (
+        h.wall.terminal_rect(&t1).unwrap(),
+        h.wall.terminal_rect(&t2).unwrap(),
+    );
+    assert!(
+        r2b.max_x > r2.max_x + grow * 0.5,
+        "the right edge followed: {r2:?} -> {r2b:?}"
+    );
+    assert!(
+        r1b.min_y < r1.min_y - grow * 0.5,
+        "the bottom edge followed: {r1:?} -> {r1b:?}"
+    );
+    assert!(
+        (r1b.min_x - r1.min_x).abs() < 1e-6 && (r1b.max_y - r1.max_y).abs() < 1e-6,
+        "the top-left stays"
+    );
     assert!(h.wall.terminal(&t1).unwrap().rows > rows1);
     assert!(h.wall.terminal(&t2).unwrap().cols > cols2);
 }
@@ -1153,30 +1217,62 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
         (t.cols, t.rows)
     };
     assert_eq!(size(&h, &t1), size(&h, &t2), "both fill an even cell");
-    let (r1, r2) = (h.wall.terminal_rect(&t1).unwrap(), h.wall.terminal_rect(&t2).unwrap());
-    assert!(r2.min_x > r1.max_x && (r1.max_y - r2.max_y).abs() < 1e-6, "one row: {r1:?} {r2:?}");
+    let (r1, r2) = (
+        h.wall.terminal_rect(&t1).unwrap(),
+        h.wall.terminal_rect(&t2).unwrap(),
+    );
+    assert!(
+        r2.min_x > r1.max_x && (r1.max_y - r2.max_y).abs() < 1e-6,
+        "one row: {r1:?} {r2:?}"
+    );
 
     let hover = |h: &mut Harness, world: Point| {
         let s = h.screen_pt(world);
         h.now_ms += 16.0;
         h.wall.pointer_move(
-            &PointerEvent { x: s.x, y: s.y, buttons: Buttons::NONE, time_ms: h.now_ms, ..Default::default() },
+            &PointerEvent {
+                x: s.x,
+                y: s.y,
+                buttons: Buttons::NONE,
+                time_ms: h.now_ms,
+                ..Default::default()
+            },
             &h.screens,
         );
         h.wall.cursor()
     };
     let inner = Point::new(r1.max_x, (r1.min_y + r1.max_y) * 0.5);
-    assert_eq!(hover(&mut h, inner), CursorIcon::Text, "no divider between a tile's cells");
+    assert_eq!(
+        hover(&mut h, inner),
+        CursorIcon::Text,
+        "no divider between a tile's cells"
+    );
 
-    let frame = h.frame().groups.iter().find(|g| g.id == gid).expect("group frame").frame_rect;
+    let frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .expect("group frame")
+        .frame_rect;
     let pad = (frame.max_x - r2.max_x).max(0.5);
     let corner = Point::new(frame.max_x - pad * 0.5, frame.min_y + pad * 0.5);
-    assert_eq!(hover(&mut h, corner), CursorIcon::Resize(ResizeCursor::NwseResize));
+    assert_eq!(
+        hover(&mut h, corner),
+        CursorIcon::Resize(ResizeCursor::NwseResize)
+    );
     let before = size(&h, &t1);
     let grow = r1.width() * 0.5;
-    h.drag_world(corner, Point::new(corner.x + grow, corner.y - grow), MODS_NONE);
+    h.drag_world(
+        corner,
+        Point::new(corner.x + grow, corner.y - grow),
+        MODS_NONE,
+    );
     let after = size(&h, &t1);
-    assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
+    assert!(
+        after.0 > before.0 && after.1 > before.1,
+        "{before:?} -> {after:?}"
+    );
     assert_eq!(size(&h, &t1), size(&h, &t2), "still even");
 }
 
@@ -1202,8 +1298,18 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     let log = with_history_log(&mut h);
 
     let f = h.frame();
-    let bar1 = f.title_bars.iter().find(|b| &b.terminal_id == t1).expect("t1 bar").rect;
-    let g2_frame = f.groups.iter().find(|g| g.id == g2).expect("g2 frame").frame_rect;
+    let bar1 = f
+        .title_bars
+        .iter()
+        .find(|b| &b.terminal_id == t1)
+        .expect("t1 bar")
+        .rect;
+    let g2_frame = f
+        .groups
+        .iter()
+        .find(|g| g.id == g2)
+        .expect("g2 frame")
+        .frame_rect;
     let from = h.screen_pt(rect_center(bar1));
     let to = h.screen_pt(rect_center(g2_frame));
 
@@ -1214,59 +1320,112 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     let over = h.ptr(to, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&over, &h.screens);
     assert_eq!(h.wall.pointer().active_gesture(), Some(GestureKind::Press));
-    assert_eq!(h.wall.hovered_group_id(), None, "no target header lit without the grouping key");
+    assert_eq!(
+        h.wall.hovered_group_id(),
+        None,
+        "no target header lit without the grouping key"
+    );
     h.key_press("Control", "ControlLeft", MODS_CTRL);
     h.key_press("Alt", "AltLeft", MODS_NEST);
-    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "target header lights once key is held");
+    assert_eq!(
+        h.wall.hovered_group_id(),
+        Some(g2.as_str()),
+        "target header lights once key is held"
+    );
     h.key_release("Alt", "AltLeft", MODS_CTRL);
-    assert_eq!(h.wall.hovered_group_id(), None, "target header unlights when key is released");
+    assert_eq!(
+        h.wall.hovered_group_id(),
+        None,
+        "target header unlights when key is released"
+    );
     h.key_release("Control", "ControlLeft", MODS_NONE);
     let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
-    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "plain drop over g2 keeps t1 in g1");
+    assert_eq!(
+        h.wall.groups().group_of(t1).as_deref(),
+        Some(g1.as_str()),
+        "plain drop over g2 keeps t1 in g1"
+    );
 
     // Drag t1's title bar onto g2's frame with the grouping key held at release.
     let f = h.frame();
-    let bar1 = f.title_bars.iter().find(|b| &b.terminal_id == t1).expect("t1 bar").rect;
+    let bar1 = f
+        .title_bars
+        .iter()
+        .find(|b| &b.terminal_id == t1)
+        .expect("t1 bar")
+        .rect;
     let from = h.screen_pt(rect_center(bar1));
     let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
-    let mid = h.ptr(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5), None, Buttons::LEFT, MODS_NEST);
+    let mid = h.ptr(
+        Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5),
+        None,
+        Buttons::LEFT,
+        MODS_NEST,
+    );
     h.wall.pointer_move(&mid, &h.screens);
     let over = h.ptr(to, None, Buttons::LEFT, MODS_NEST);
     h.wall.pointer_move(&over, &h.screens);
     assert_eq!(h.wall.pointer().active_gesture(), Some(GestureKind::Press));
-    assert_eq!(h.wall.hovered_group_id(), Some(g2.as_str()), "the target group's header is lit");
+    assert_eq!(
+        h.wall.hovered_group_id(),
+        Some(g2.as_str()),
+        "the target group's header is lit"
+    );
     let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NEST);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     assert_eq!(h.wall.hovered_group_id(), None);
     assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
     let g2_members = &h.wall.store().group(&g2).unwrap().members;
-    assert!(g2_members.contains(t1) && g2_members.len() == 3, "{g2_members:?}");
+    assert!(
+        g2_members.contains(t1) && g2_members.len() == 3,
+        "{g2_members:?}"
+    );
     assert_eq!(h.wall.store().group(&g1).unwrap().members, vec![t2.clone()]);
-    assert!(log.lines().iter().any(|l| l.starts_with("person | pointer")), "{:?}", log.lines());
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.starts_with("person | pointer")),
+        "{:?}",
+        log.lines()
+    );
 
     // The verb: t3 out of the split into the tile (its undo is in
     // wall-history's tests/wall_undo.rs, over the real history).
     h.run_ok(&format!("wall.group.add {g1} {t3}"));
     assert_eq!(h.wall.groups().group_of(t3).as_deref(), Some(g1.as_str()));
     let split = h.wall.store().group(&g2).unwrap().split.clone().unwrap();
-    assert!(!wall_core::split::leaves(&split.tree).contains(t3), "t3 left g2's tree");
+    assert!(
+        !wall_core::split::leaves(&split.tree).contains(t3),
+        "t3 left g2's tree"
+    );
 }
 
 /// Drag `id`'s title bar to `to` (world), pressing at the bar's centre plainly
 /// and holding `move_mods` during the drag and release.
 fn drag_title_bar_mods(h: &mut Harness, id: &str, to: Point, move_mods: Mods) {
-    let bar = h.frame().title_bars.iter().find(|b| b.terminal_id == id).expect("title bar").rect;
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == id)
+        .expect("title bar")
+        .rect;
     let from = h.screen_pt(rect_center(bar));
     let to = h.screen_pt(to);
     let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
     for k in 1..=3 {
         let f = f64::from(k) / 3.0;
-        let mv = h.ptr(Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f), None, Buttons::LEFT, move_mods);
+        let mv = h.ptr(
+            Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f),
+            None,
+            Buttons::LEFT,
+            move_mods,
+        );
         h.wall.pointer_move(&mv, &h.screens);
     }
     let up = h.ptr(to, Some(Button::Left), Buttons::NONE, move_mods);
@@ -1283,7 +1442,11 @@ fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
 /// Two groups of two, side by side: a tile (t1, t2) and g2 in `g2_layout`
 /// (t3, t4), framed close enough that a title bar is taller than the edge
 /// grip. Returns the ids and the two gids.
-fn two_groups(h: &mut Harness, g2_layout: &str, g2_sizes: Option<(u32, u32)>) -> (Vec<String>, String, String) {
+fn two_groups(
+    h: &mut Harness,
+    g2_layout: &str,
+    g2_sizes: Option<(u32, u32)>,
+) -> (Vec<String>, String, String) {
     let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
     if let Some((c, r)) = g2_sizes {
         h.run_ok(&format!("terminal.resize {} {c} {r}", ids[2]));
@@ -1322,11 +1485,20 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     let inner = frames.iter().find(|g| g.id == g2).unwrap().clone();
     assert_eq!((outer.level, inner.level), (0, 1));
     assert!(inner.z > outer.z, "the nested frame is drawn above");
-    let inside = |r: Rect| outer.frame_rect.contains(Point::new(r.min_x, r.max_y)) && outer.frame_rect.contains(Point::new(r.max_x, r.min_y));
-    assert!(inside(inner.frame_rect) && inside(inner.header_rect), "{inner:?} in {outer:?}");
+    let inside = |r: Rect| {
+        outer.frame_rect.contains(Point::new(r.min_x, r.max_y))
+            && outer.frame_rect.contains(Point::new(r.max_x, r.min_y))
+    };
+    assert!(
+        inside(inner.frame_rect) && inside(inner.header_rect),
+        "{inner:?} in {outer:?}"
+    );
     for id in &ids[2..] {
         let r = h.wall.terminal_rect(id).unwrap();
-        assert!(inner.frame_rect.contains(Point::new(r.min_x, r.max_y)), "{id} in {g2}");
+        assert!(
+            inner.frame_rect.contains(Point::new(r.min_x, r.max_y)),
+            "{id} in {g2}"
+        );
     }
     let listed = h.wall.run("wall.list");
     let parent = listed.data.as_ref().unwrap()["groups"]
@@ -1339,12 +1511,21 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     assert_eq!(parent, g1.as_str());
 
     // The outer header drags all it holds.
-    let (t1_at, t3_at) = (h.wall.terminal_rect(&ids[0]).unwrap(), h.wall.terminal_rect(&ids[2]).unwrap());
-    let grab = Point::new(outer.header_rect.min_x + 2.0, (outer.header_rect.min_y + outer.header_rect.max_y) * 0.5);
+    let (t1_at, t3_at) = (
+        h.wall.terminal_rect(&ids[0]).unwrap(),
+        h.wall.terminal_rect(&ids[2]).unwrap(),
+    );
+    let grab = Point::new(
+        outer.header_rect.min_x + 2.0,
+        (outer.header_rect.min_y + outer.header_rect.max_y) * 0.5,
+    );
     h.drag_world(grab, Point::new(grab.x + 40.0, grab.y), MODS_NONE);
     for (id, was) in [(&ids[0], t1_at), (&ids[2], t3_at)] {
         let now = h.wall.terminal_rect(id).unwrap();
-        assert!((now.min_x - was.min_x - 40.0).abs() < 1e-6, "{id}: {was:?} -> {now:?}");
+        assert!(
+            (now.min_x - was.min_x - 40.0).abs() < 1e-6,
+            "{id}: {was:?} -> {now:?}"
+        );
     }
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
 
@@ -1352,12 +1533,35 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     // back to its cell (beside the outer frame, or over the outer frame
     // outside its cell); with the grouping key let go of before the drop
     // too; held at release, out where it lands...
-    let header_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().header_rect;
-    let outer_frame = |h: &mut Harness| h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
-    let cell = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let header_of = |h: &mut Harness, gid: &str| {
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .header_rect
+    };
+    let outer_frame = |h: &mut Harness| {
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == g1)
+            .unwrap()
+            .frame_rect
+    };
+    let cell = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g2)
+        .unwrap()
+        .frame_rect;
     let grab = rect_center(header_of(&mut h, &g2));
     let away = Point::new(outer_frame(&mut h).max_x + 150.0, grab.y);
-    let corner = Point::new(outer_frame(&mut h).min_x + 1.0, outer_frame(&mut h).min_y + 1.0);
+    let corner = Point::new(
+        outer_frame(&mut h).min_x + 1.0,
+        outer_frame(&mut h).min_y + 1.0,
+    );
     for (to, down, held, up) in [
         (away, MODS_NONE, MODS_NONE, MODS_NONE),
         (corner, MODS_NONE, MODS_NONE, MODS_NONE),
@@ -1371,13 +1575,38 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
         let u = h.ptr(s1, Some(Button::Left), Buttons::NONE, up);
         h.wall.pointer_up(&u, &h.screens);
         h.pump();
-        assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "to {to:?} held {held:?}: snaps back");
-        let now = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
-        assert!((now.min_x - cell.min_x).abs() < 1e-6 && (now.max_y - cell.max_y).abs() < 1e-6, "{cell:?} -> {now:?}");
+        assert_eq!(
+            h.wall.groups().parent_of(&g2),
+            Some(g1.as_str()),
+            "to {to:?} held {held:?}: snaps back"
+        );
+        let now = h
+            .frame()
+            .groups
+            .iter()
+            .find(|g| g.id == g2)
+            .unwrap()
+            .frame_rect;
+        assert!(
+            (now.min_x - cell.min_x).abs() < 1e-6 && (now.max_y - cell.max_y).abs() < 1e-6,
+            "{cell:?} -> {now:?}"
+        );
     }
     h.drag_world_with_move_mods(grab, away, MODS_NONE, MODS_NEST);
-    assert_eq!(h.wall.groups().parent_of(&g2), None, "dragged out with the grouping key");
-    assert!(!rects_overlap(outer_frame(&mut h), h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect));
+    assert_eq!(
+        h.wall.groups().parent_of(&g2),
+        None,
+        "dragged out with the grouping key"
+    );
+    assert!(!rects_overlap(
+        outer_frame(&mut h),
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == g2)
+            .unwrap()
+            .frame_rect
+    ));
     // ...and dropped on the outer frame with the combo held, that frame's
     // header lit on the way, it nests again.
     let grab = rect_center(header_of(&mut h, &g2));
@@ -1385,27 +1614,73 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
     let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
-    let mid = h.ptr(Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5), None, Buttons::LEFT, MODS_NEST);
+    let mid = h.ptr(
+        Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5),
+        None,
+        Buttons::LEFT,
+        MODS_NEST,
+    );
     h.wall.pointer_move(&mid, &h.screens);
     let over = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
     h.wall.pointer_move(&over, &h.screens);
-    assert!(h.frame().groups.iter().find(|g| g.id == g1).unwrap().hovered, "the target's header is lit");
+    assert!(
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == g1)
+            .unwrap()
+            .hovered,
+        "the target's header is lit"
+    );
     let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
-    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "dropped in");
-    assert!(!h.frame().groups.iter().any(|g| g.hovered), "unlit after the drop");
+    assert_eq!(
+        h.wall.groups().parent_of(&g2),
+        Some(g1.as_str()),
+        "dropped in"
+    );
+    assert!(
+        !h.frame().groups.iter().any(|g| g.hovered),
+        "unlit after the drop"
+    );
 
     // The outer corner resizes both.
     let frames = h.frame().groups;
     let outer = frames.iter().find(|g| g.id == g1).unwrap().clone();
-    let inner_w = frames.iter().find(|g| g.id == g2).unwrap().frame_rect.width();
+    let inner_w = frames
+        .iter()
+        .find(|g| g.id == g2)
+        .unwrap()
+        .frame_rect
+        .width();
     let pad = 0.5;
     let corner = Point::new(outer.frame_rect.max_x - pad, outer.frame_rect.min_y + pad);
-    h.drag_world(corner, Point::new(corner.x + 60.0, corner.y - 30.0), MODS_NONE);
+    h.drag_world(
+        corner,
+        Point::new(corner.x + 60.0, corner.y - 30.0),
+        MODS_NONE,
+    );
     let frames = h.frame().groups;
-    assert!(frames.iter().find(|g| g.id == g1).unwrap().frame_rect.width() > outer.frame_rect.width());
-    assert!(frames.iter().find(|g| g.id == g2).unwrap().frame_rect.width() > inner_w, "the nested group grew with its cell");
+    assert!(
+        frames
+            .iter()
+            .find(|g| g.id == g1)
+            .unwrap()
+            .frame_rect
+            .width()
+            > outer.frame_rect.width()
+    );
+    assert!(
+        frames
+            .iter()
+            .find(|g| g.id == g2)
+            .unwrap()
+            .frame_rect
+            .width()
+            > inner_w,
+        "the nested group grew with its cell"
+    );
 
     let reply = h.wall.run(format!("wall.group.unnest {g2}"));
     assert_eq!(reply.text, format!("OK: {g2} left {g1}"));
@@ -1418,7 +1693,11 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     assert!(!rects_overlap(a, b), "out beside: {a:?} {b:?}");
 
     let reply = h.wall.run(format!("wall.group.add {g1} {g2}"));
-    assert!(reply.text.contains(&format!("holds {g2}")), "{}", reply.text);
+    assert!(
+        reply.text.contains(&format!("holds {g2}")),
+        "{}",
+        reply.text
+    );
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
 }
 
@@ -1435,10 +1714,17 @@ fn a_header_drop_a_split_refuses_puts_the_group_back() {
     let before = h.wall.terminal_rect(&ids[0]).unwrap();
     let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
     h.drag_world_with_move_mods(grab, rect_center(target), MODS_NONE, MODS_NEST);
-    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't nest")), "{:?}", h.wall.notice());
+    assert!(
+        h.wall.notice().is_some_and(|n| n.contains("couldn't nest")),
+        "{:?}",
+        h.wall.notice()
+    );
     assert_eq!(h.wall.groups().parent_of(&g1), None);
     let after = h.wall.terminal_rect(&ids[0]).unwrap();
-    assert!((after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6, "{before:?} -> {after:?}");
+    assert!(
+        (after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6,
+        "{before:?} -> {after:?}"
+    );
 }
 
 /// Only the nest combo held at release nests a dropped group (Ivan,
@@ -1450,31 +1736,54 @@ fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
     let mut h = Harness::new();
     let (ids, g1, g2) = two_groups(&mut h, "tile", None);
     h.run_ok("wall.snap off");
-    let frame_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().clone();
+    let frame_of = |h: &mut Harness, gid: &str| {
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .clone()
+    };
     let header_grab = |h: &mut Harness| {
         let r = frame_of(h, &g2).header_rect;
         Point::new(r.min_x + 2.0, (r.min_y + r.max_y) * 0.5)
     };
     // Plain: moved over g1, nothing lit, not nested.
     let before = h.wall.terminal_rect(&ids[2]).unwrap();
-    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    let (grab, onto) = (
+        header_grab(&mut h),
+        rect_center(frame_of(&mut h, &g1).frame_rect),
+    );
     let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
     let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
     let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&over, &h.screens);
-    assert!(!frame_of(&mut h, &g1).hovered, "no header lit without the combo");
+    assert!(
+        !frame_of(&mut h, &g1).hovered,
+        "no header lit without the combo"
+    );
     let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
-    assert_eq!(h.wall.groups().parent_of(&g2), None, "a plain drop does not nest");
+    assert_eq!(
+        h.wall.groups().parent_of(&g2),
+        None,
+        "a plain drop does not nest"
+    );
     let after = h.wall.terminal_rect(&ids[2]).unwrap();
-    assert!((after.min_x - before.min_x - (onto.x - grab.x)).abs() < 1e-6, "moved: {before:?} -> {after:?}");
+    assert!(
+        (after.min_x - before.min_x - (onto.x - grab.x)).abs() < 1e-6,
+        "moved: {before:?} -> {after:?}"
+    );
     h.run_ok(&format!("wall.group.move {g2} 300 0"));
 
     // The combo pressed over g1 with the pointer still, then let go of
     // before the release: lit while held, not nested.
-    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    let (grab, onto) = (
+        header_grab(&mut h),
+        rect_center(frame_of(&mut h, &g1).frame_rect),
+    );
     let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
     let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
@@ -1483,9 +1792,19 @@ fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
     assert!(!frame_of(&mut h, &g1).hovered);
     h.key_press("Control", "ControlLeft", MODS_CTRL);
     h.key_press("Alt", "AltLeft", MODS_NEST);
-    assert!(frame_of(&mut h, &g1).hovered, "lit once the combo is pressed");
+    assert!(
+        frame_of(&mut h, &g1).hovered,
+        "lit once the combo is pressed"
+    );
     // ⌘ as well is not the combo (a drop would not nest): unlit.
-    h.key_press("Meta", "MetaLeft", Mods { meta: true, ..MODS_NEST });
+    h.key_press(
+        "Meta",
+        "MetaLeft",
+        Mods {
+            meta: true,
+            ..MODS_NEST
+        },
+    );
     assert!(!frame_of(&mut h, &g1).hovered, "⌘⌃⌥ is not the combo");
     h.key_release("Meta", "MetaLeft", MODS_NEST);
     assert!(frame_of(&mut h, &g1).hovered, "lit again without ⌘");
@@ -1495,14 +1814,28 @@ fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
     let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
-    assert_eq!(h.wall.groups().parent_of(&g2), None, "the combo let go of before the drop");
+    assert_eq!(
+        h.wall.groups().parent_of(&g2),
+        None,
+        "the combo let go of before the drop"
+    );
     h.run_ok(&format!("wall.group.move {g2} 300 0"));
 
     // Held at release: nests.
-    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    let (grab, onto) = (
+        header_grab(&mut h),
+        rect_center(frame_of(&mut h, &g1).frame_rect),
+    );
     h.drag_world_with_move_mods(grab, onto, MODS_NONE, MODS_NEST);
-    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "a combo drop nests");
-    assert!(!h.frame().groups.iter().any(|g| g.hovered), "unlit after the drop");
+    assert_eq!(
+        h.wall.groups().parent_of(&g2),
+        Some(g1.as_str()),
+        "a combo drop nests"
+    );
+    assert!(
+        !h.frame().groups.iter().any(|g| g.hovered),
+        "unlit after the drop"
+    );
 }
 
 /// A nested group's header drag cut short (the window loses focus) puts it
@@ -1514,7 +1847,14 @@ fn a_nested_groups_drag_cut_short_goes_back_to_its_cell() {
     h.run_ok("wall.snap off");
     h.run_ok(&format!("wall.group.nest {g2} {g1}"));
     h.pump();
-    let frame_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().clone();
+    let frame_of = |h: &mut Harness, gid: &str| {
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .clone()
+    };
     let before = frame_of(&mut h, &g2).frame_rect;
     let outer = frame_of(&mut h, &g1).frame_rect;
     let r = frame_of(&mut h, &g2).header_rect;
@@ -1525,12 +1865,18 @@ fn a_nested_groups_drag_cut_short_goes_back_to_its_cell() {
     h.wall.pointer_down(&down, &h.screens);
     let out = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&out, &h.screens);
-    assert!(frame_of(&mut h, &g2).frame_rect.min_x > outer.max_x, "dragged out");
+    assert!(
+        frame_of(&mut h, &g2).frame_rect.min_x > outer.max_x,
+        "dragged out"
+    );
     h.wall.blur();
     h.pump();
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
     let after = frame_of(&mut h, &g2).frame_rect;
-    assert!((after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6, "{before:?} -> {after:?}");
+    assert!(
+        (after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6,
+        "{before:?} -> {after:?}"
+    );
 }
 
 /// Closing a nested group's last terminals gives its cell back to the group
@@ -1544,7 +1890,10 @@ fn closing_a_nested_groups_terminals_gives_its_cell_back() {
     h.run_ok(&format!("wall.close {}", ids[3]));
     assert!(h.wall.groups().group(&g2).is_none());
     let g = h.wall.groups().group(&g1).unwrap();
-    assert_eq!(wall_core::split::leaves(&g.split.as_ref().unwrap().tree), [ids[0].clone(), ids[1].clone()]);
+    assert_eq!(
+        wall_core::split::leaves(&g.split.as_ref().unwrap().tree),
+        [ids[0].clone(), ids[1].clone()]
+    );
 }
 
 /// A move a target refuses (a split with no room) puts the terminal back in
@@ -1554,13 +1903,37 @@ fn a_refused_move_into_a_full_split_settles_the_terminal_back_in_its_tile() {
     let mut h = Harness::new();
     let (ids, g1, g2) = two_groups(&mut h, "split", Some((20, 5)));
     let t1 = &ids[0];
-    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let g2_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g2)
+        .unwrap()
+        .frame_rect;
     drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "refused: still in its tile");
-    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't move")), "{:?}", h.wall.notice());
+    assert_eq!(
+        h.wall.groups().group_of(t1).as_deref(),
+        Some(g1.as_str()),
+        "refused: still in its tile"
+    );
+    assert!(
+        h.wall.notice().is_some_and(|n| n.contains("couldn't move")),
+        "{:?}",
+        h.wall.notice()
+    );
     let r1 = h.wall.terminal_rect(t1).unwrap();
-    let frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
-    assert!(frame.contains(Point::new(r1.min_x, r1.max_y)) && frame.contains(Point::new(r1.max_x, r1.min_y)), "back inside its tile: {r1:?} in {frame:?}");
+    let frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
+    assert!(
+        frame.contains(Point::new(r1.min_x, r1.max_y))
+            && frame.contains(Point::new(r1.max_x, r1.min_y)),
+        "back inside its tile: {r1:?} in {frame:?}"
+    );
 }
 
 /// An ungrouped terminal dropped plainly over a group stays ungrouped where
@@ -1574,16 +1947,36 @@ fn a_drop_into_a_freeform_group_keeps_the_spot() {
     h.run_ok("wall.snap off");
     h.run_ok(&format!("wall.group.frame {g2}"));
     h.settle();
-    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let g2_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g2)
+        .unwrap()
+        .frame_rect;
     drag_title_bar(&mut h, &loose, rect_center(g2_frame));
-    assert_eq!(h.wall.groups().group_of(&loose), None, "plain drop over g2 keeps loose terminal ungrouped");
+    assert_eq!(
+        h.wall.groups().group_of(&loose),
+        None,
+        "plain drop over g2 keeps loose terminal ungrouped"
+    );
 
     let t1 = &ids[0];
-    let g2_frame = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let g2_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g2)
+        .unwrap()
+        .frame_rect;
     drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
     assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
     let at = h.wall.model().terminal(t1).unwrap().position;
-    assert_eq!(h.wall.store().position(t1), Some(at), "the drop spot is remembered");
+    assert_eq!(
+        h.wall.store().position(t1),
+        Some(at),
+        "the drop spot is remembered"
+    );
 }
 
 /// A short drag inside its own group's frame moves a terminal into no group
@@ -1601,7 +1994,11 @@ fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
         f.groups.iter().find(|g| g.id == g2).unwrap().frame_rect,
     );
     let to = Point::new((f1.min_x + f1.max_x) * 0.5, (f1.min_y + f1.max_y) * 0.5);
-    h.run_ok(&format!("wall.group.move {g2} {} {}", to.x - f2.min_x, to.y - f2.max_y));
+    h.run_ok(&format!(
+        "wall.group.move {g2} {} {}",
+        to.x - f2.min_x,
+        to.y - f2.max_y
+    ));
     let f = h.frame();
     let header = f.groups.iter().find(|g| g.id == g1).unwrap().header_rect;
     h.click_world(rect_center(header), MODS_NONE);
@@ -1614,9 +2011,16 @@ fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
     assert!(z1 > z2, "g1 is in front: {z1} over {z2}");
     let f2 = f.groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
     let drop = Point::new(f1.max_x - 4.0, f1.min_y + 4.0);
-    assert!(f1.contains(drop) && f2.contains(drop), "the drop is where g2 lies behind g1");
+    assert!(
+        f1.contains(drop) && f2.contains(drop),
+        "the drop is where g2 lies behind g1"
+    );
     drag_title_bar_mods(&mut h, t1, drop, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g1.as_str()), "still g1's");
+    assert_eq!(
+        h.wall.groups().group_of(t1).as_deref(),
+        Some(g1.as_str()),
+        "still g1's"
+    );
 }
 
 /// Ungroup P1: a plain drag of a tiled terminal outside its frame never
@@ -1634,8 +2038,20 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
     h.run_ok(&format!("wall.group.frame {g1}"));
     h.settle();
 
-    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
-    let bar1 = h.frame().title_bars.iter().find(|b| b.terminal_id == t1).unwrap().rect;
+    let g1_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
+    let bar1 = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap()
+        .rect;
     let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
 
     // Plain drag outside own frame keeps drop preview and snaps back into g1.
@@ -1652,12 +2068,28 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
     h.wall.pointer_up(&up_plain, &h.screens);
     h.pump();
     h.settle();
-    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag never leaves g1");
+    assert_eq!(
+        h.wall.groups().group_of(&t1).as_deref(),
+        Some(g1.as_str()),
+        "plain drag never leaves g1"
+    );
 
     // Drag with the grouping key held clears the drop preview and removes t1 in one step.
     let log = with_history_log(&mut h);
-    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
-    let bar1 = h.frame().title_bars.iter().find(|b| b.terminal_id == t1).unwrap().rect;
+    let g1_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
+    let bar1 = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap()
+        .rect;
     let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
     let (s0, s1) = (h.screen_pt(rect_center(bar1)), h.screen_pt(outside));
     let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
@@ -1673,12 +2105,23 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
     h.pump();
     h.settle();
 
-    assert_eq!(h.wall.groups().group_of(&t1), None, "t1 left g1 on bare canvas");
+    assert_eq!(
+        h.wall.groups().group_of(&t1),
+        None,
+        "t1 left g1 on bare canvas"
+    );
     assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
     let r1 = h.wall.terminal_rect(&t1).unwrap();
-    assert!(r1.min_x > g1_frame.max_x, "t1 stayed where dropped: {r1:?} vs {g1_frame:?}");
+    assert!(
+        r1.min_x > g1_frame.max_x,
+        "t1 stayed where dropped: {r1:?} vs {g1_frame:?}"
+    );
     let pos1 = h.wall.model().terminal(&t1).unwrap().position;
-    assert_eq!(h.wall.store().position(&t1), Some(pos1), "drop spot remembered");
+    assert_eq!(
+        h.wall.store().position(&t1),
+        Some(pos1),
+        "drop spot remembered"
+    );
     let g1_now = h.wall.groups().group(&g1).unwrap();
     assert_eq!(g1_now.members, vec![t2.clone()]);
     assert_eq!(
@@ -1686,22 +2129,44 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
         vec![t2.clone()],
         "g1 relayed out around t2"
     );
-    assert_eq!(log.steps_by("person").len(), 1, "one undo step: {:?}", log.lines());
+    assert_eq!(
+        log.steps_by("person").len(),
+        1,
+        "one undo step: {:?}",
+        log.lines()
+    );
 
     // Put t1 back: Alt+body alone never leaves; adding Ctrl (⌃⌥) at release removes it.
     h.run_ok(&format!("wall.group.add {g1} {t1}"));
     h.run_ok(&format!("wall.group.frame {g1}"));
     h.settle();
-    let g1_frame2 = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let g1_frame2 = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let body1 = h.wall.terminal_rect(&t1).unwrap();
     let outside2 = Point::new(g1_frame2.max_x + 120.0, rect_center(body1).y);
-    let mods_alt = Mods { alt: true, ..MODS_NONE };
+    let mods_alt = Mods {
+        alt: true,
+        ..MODS_NONE
+    };
     h.drag_world(rect_center(body1), outside2, mods_alt);
-    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain Alt+body never leaves g1");
+    assert_eq!(
+        h.wall.groups().group_of(&t1).as_deref(),
+        Some(g1.as_str()),
+        "plain Alt+body never leaves g1"
+    );
 
     let body1 = h.wall.terminal_rect(&t1).unwrap();
     h.drag_world_with_move_mods(rect_center(body1), outside2, mods_alt, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(&t1), None, "Alt+body drag with ⌃⌥ at release removes t1");
+    assert_eq!(
+        h.wall.groups().group_of(&t1),
+        None,
+        "Alt+body drag with ⌃⌥ at release removes t1"
+    );
     assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
     assert!(h.wall.terminal_rect(&t1).unwrap().min_x > g1_frame2.max_x);
 }
@@ -1721,19 +2186,36 @@ fn dragging_a_split_pane_outside_every_frame_removes_it() {
     h.run_ok(&format!("wall.group.frame {g1}"));
     h.settle();
 
-    let g1_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let g1_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let r1_before = h.wall.terminal_rect(&t1).unwrap();
     let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
     drag_title_bar(&mut h, &t1, outside);
-    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag never leaves split");
+    assert_eq!(
+        h.wall.groups().group_of(&t1).as_deref(),
+        Some(g1.as_str()),
+        "plain drag never leaves split"
+    );
     let r1_snapped = h.wall.terminal_rect(&t1).unwrap();
-    assert!((r1_snapped.min_x - r1_before.min_x).abs() < 1e-6, "pane snapped back: {r1_before:?} -> {r1_snapped:?}");
+    assert!(
+        (r1_snapped.min_x - r1_before.min_x).abs() < 1e-6,
+        "pane snapped back: {r1_before:?} -> {r1_snapped:?}"
+    );
 
     let log = with_history_log(&mut h);
     let r2_before = h.wall.terminal_rect(&t2).unwrap();
     drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
 
-    assert_eq!(h.wall.groups().group_of(&t1), None, "split pane left its group with ⌃⌥");
+    assert_eq!(
+        h.wall.groups().group_of(&t1),
+        None,
+        "split pane left its group with ⌃⌥"
+    );
     assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
     let r1 = h.wall.terminal_rect(&t1).unwrap();
     let r2_after = h.wall.terminal_rect(&t2).unwrap();
@@ -1742,7 +2224,12 @@ fn dragging_a_split_pane_outside_every_frame_removes_it() {
         r2_after.width() > r2_before.width(),
         "remaining split pane expanded to fill the split: {r2_before:?} -> {r2_after:?}"
     );
-    assert_eq!(log.steps_by("person").len(), 1, "one undo step: {:?}", log.lines());
+    assert_eq!(
+        log.steps_by("person").len(),
+        1,
+        "one undo step: {:?}",
+        log.lines()
+    );
 }
 
 /// Ungroup P1: a plain drag of a freeform member past the edge widens the
@@ -1761,27 +2248,60 @@ fn dragging_a_freeform_member_outside_its_frame_removes_it_while_inside_keeps_it
     h.settle();
 
     // Plain drag past the edge widens the freeform group and keeps t1 a member.
-    let f1_before = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let f1_before = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let past_edge = Point::new(f1_before.max_x + 120.0, rect_center(f1_before).y);
     drag_title_bar(&mut h, &t1, past_edge);
-    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "plain drag past edge keeps freeform member");
-    let f1_widened = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    assert_eq!(
+        h.wall.groups().group_of(&t1).as_deref(),
+        Some(g1.as_str()),
+        "plain drag past edge keeps freeform member"
+    );
+    let f1_widened = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     assert!(
         f1_widened.max_x > f1_before.max_x + 50.0,
         "freeform frame widened around the moved member: {f1_before:?} -> {f1_widened:?}"
     );
 
     // Drag inside g1's frame with the grouping key held still keeps t1 in g1.
-    let inside = Point::new((f1_widened.min_x + f1_widened.max_x) * 0.5, rect_center(f1_widened).y);
+    let inside = Point::new(
+        (f1_widened.min_x + f1_widened.max_x) * 0.5,
+        rect_center(f1_widened).y,
+    );
     assert!(f1_widened.contains(inside));
     drag_title_bar_mods(&mut h, &t1, inside, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(&t1).as_deref(), Some(g1.as_str()), "⌃⌥ drag inside frame keeps member");
+    assert_eq!(
+        h.wall.groups().group_of(&t1).as_deref(),
+        Some(g1.as_str()),
+        "⌃⌥ drag inside frame keeps member"
+    );
 
     // Drag outside g1's frame with the grouping key held leaves g1.
-    let f1_now = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let f1_now = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let outside = Point::new(f1_now.max_x + 140.0, rect_center(f1_now).y);
     drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(&t1), None, "⌃⌥ drag outside freeform frame removes member");
+    assert_eq!(
+        h.wall.groups().group_of(&t1),
+        None,
+        "⌃⌥ drag outside freeform frame removes member"
+    );
     assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
     assert!(h.wall.terminal_rect(&t1).unwrap().min_x > f1_now.max_x);
 }
@@ -1808,17 +2328,38 @@ fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer
 
     // Plain drags into the outer frame and outside every frame keep t3 in g2.
     let t1_center = rect_center(h.wall.terminal_rect(&t1).unwrap());
-    let outer_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let outer_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
     drag_title_bar(&mut h, &t3, t1_center);
-    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g2.as_str()), "plain drag into outer stays in g2");
+    assert_eq!(
+        h.wall.groups().group_of(&t3).as_deref(),
+        Some(g2.as_str()),
+        "plain drag into outer stays in g2"
+    );
     drag_title_bar(&mut h, &t3, outside);
-    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g2.as_str()), "plain drag outside stays in g2");
+    assert_eq!(
+        h.wall.groups().group_of(&t3).as_deref(),
+        Some(g2.as_str()),
+        "plain drag outside stays in g2"
+    );
 
     // ⌃⌥ drop inside the outer frame (outside g2) moves t3 one level up into g1 and prunes g2.
     drag_title_bar_mods(&mut h, &t3, t1_center, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(g1.as_str()), "⌃⌥ drop in outer moves one level up");
-    assert!(h.wall.groups().group(&g2).is_none(), "emptied nested group g2 was pruned");
+    assert_eq!(
+        h.wall.groups().group_of(&t3).as_deref(),
+        Some(g1.as_str()),
+        "⌃⌥ drop in outer moves one level up"
+    );
+    assert!(
+        h.wall.groups().group(&g2).is_none(),
+        "emptied nested group g2 was pruned"
+    );
 
     // Re-nest t3 in a new child group, then ⌃⌥ drop outside every frame leaves all groups.
     h.run_ok(&format!("wall.group.remove {t3}"));
@@ -1828,12 +2369,21 @@ fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer
     h.run_ok(&format!("wall.group.frame {g1}"));
     h.settle();
 
-    let outer_frame = h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let outer_frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == g1)
+        .unwrap()
+        .frame_rect;
     let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
     drag_title_bar_mods(&mut h, &t3, outside, MODS_NEST);
 
     assert_eq!(h.wall.groups().group_of(&t3), None, "t3 is now ungrouped");
-    assert!(h.wall.groups().group(&g3).is_none(), "emptied nested group g3 was pruned");
+    assert!(
+        h.wall.groups().group(&g3).is_none(),
+        "emptied nested group g3 was pruned"
+    );
     let outer = h.wall.groups().group(&g1).unwrap();
     assert_eq!(
         wall_core::split::leaves(&outer.split.as_ref().unwrap().tree),
@@ -1889,7 +2439,10 @@ fn ungroup_keeps_the_dissolved_groups_shown_members_selected() {
         &[t1.clone(), t2.clone()],
         "outer's direct old members stay selected while nested child stays its own group"
     );
-    assert_eq!(h.wall.groups().group_of(&t3).as_deref(), Some(inner.as_str()));
+    assert_eq!(
+        h.wall.groups().group_of(&t3).as_deref(),
+        Some(inner.as_str())
+    );
 
     h.run_ok(&format!("wall.ungroup {inner}"));
     assert_eq!(h.wall.model().selection(), &[t3, t4]);
@@ -2122,15 +2675,14 @@ fn hide_show_close_and_hold_close_chord() {
     h.key_release("x", "KeyX", MODS_META);
     assert!(h.kills.is_empty());
     assert!(h.wall.terminal(&t1).is_some());
-    assert!(
-        h.frame()
-            .terminals
-            .iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .close_hold_progress
-            .is_none()
-    );
+    assert!(h
+        .frame()
+        .terminals
+        .iter()
+        .find(|t| t.id == t1)
+        .expect("t1")
+        .close_hold_progress
+        .is_none());
 
     // Holding Cmd+X past closeHoldMs emits KillTerminal and removes t1.
     h.key_press("x", "KeyX", MODS_META);
@@ -2202,31 +2754,31 @@ fn text_selection_drag_double_triple_click_and_copy_paste() {
     h.set_screen_lines(&t1, &["hello world foo bar", "updated line now"]);
     h.clipboard.clear();
     let copy_reply = h.wall.run_with_screens("wall.copy", &h.screens);
-    assert!(!copy_reply.is_err(), "wall.copy failed: {}", copy_reply.text);
+    assert!(
+        !copy_reply.is_err(),
+        "wall.copy failed: {}",
+        copy_reply.text
+    );
     h.pump();
     assert_eq!(h.clipboard, "updated line now");
 
     // 5. `wall.paste` emits ReadClipboard -> fake backend delivers clipboard -> PasteTerminal.
     h.pasted.clear();
     h.run_ok("wall.paste");
-    assert_eq!(
-        h.pasted,
-        vec![(t1.clone(), "updated line now".to_owned())]
-    );
+    assert_eq!(h.pasted, vec![(t1.clone(), "updated line now".to_owned())]);
 
     // 6. Typing clears the text selection (selectionClearOnTyping default is true) and sends key.
     h.keys_sent.clear();
     h.key_press("z", "KeyZ", MODS_NONE);
     assert!(h.wall.selection_text(&t1, &h.screens).is_empty());
-    assert!(
-        h.frame()
-            .terminals
-            .iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .text_selection
-            .is_none()
-    );
+    assert!(h
+        .frame()
+        .terminals
+        .iter()
+        .find(|t| t.id == t1)
+        .expect("t1")
+        .text_selection
+        .is_none());
     assert_eq!(h.keys_sent.len(), 1);
     assert_eq!(h.keys_sent[0].1.key, "z");
 
@@ -2308,7 +2860,11 @@ fn mouse_reporting_program_receives_press_drag_release_while_shift_selects() {
 
     // 5. Shift+drag bypasses program mouse and selects "beta" (cols 6..10).
     h.mouse_events.clear();
-    h.drag_world(h.cell_point(&t1, 6.1, 0.5), h.cell_point(&t1, 9.9, 0.5), MODS_SHIFT);
+    h.drag_world(
+        h.cell_point(&t1, 6.1, 0.5),
+        h.cell_point(&t1, 9.9, 0.5),
+        MODS_SHIFT,
+    );
     assert!(
         h.mouse_events.is_empty(),
         "Shift+drag must bypass program mouse, got {:?}",
@@ -2407,23 +2963,29 @@ fn state_survives_restart_through_store() {
 
     let frame = h2.frame();
     assert!(frame.panels.sidebar.open && frame.panels.sidebar.side == DockSide::Left);
-    assert_eq!(h2.wall.groups().group_of("t1").as_deref(), Some(gid.as_str()));
-    assert_eq!(h2.wall.groups().group_of("t2").as_deref(), Some(gid.as_str()));
+    assert_eq!(
+        h2.wall.groups().group_of("t1").as_deref(),
+        Some(gid.as_str())
+    );
+    assert_eq!(
+        h2.wall.groups().group_of("t2").as_deref(),
+        Some(gid.as_str())
+    );
     assert_eq!(
         h2.wall.groups().group(&gid).map(|g| g.layout),
         Some(GroupLayout::Split)
     );
-    assert_eq!(
-        h2.wall.groups().name_of(&gid).ok().as_deref(),
-        Some("work")
-    );
+    assert_eq!(h2.wall.groups().name_of(&gid).ok().as_deref(), Some("work"));
     assert_eq!(
         frame.fullscreen_backdrop.as_ref().map(|b| b.mode),
         Some(FullscreenMode::Group),
         "saved group fullscreen must be adopted on restart"
     );
     assert_eq!(
-        frame.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()),
+        frame
+            .fullscreen_backdrop
+            .as_ref()
+            .map(|b| b.target.as_str()),
         Some(gid.as_str())
     );
     assert!(
@@ -2561,9 +3123,13 @@ fn selection_lifetime_across_vt_fill_scroll_rewrite_and_resize() {
     let mut screen = Screen::new(opts_cols, opts_rows);
 
     let t1 = "t1".to_owned();
-    h.wall
-        .terminal_appeared(TerminalAppeared::new(&t1, u32::from(opts_cols), u32::from(opts_rows)));
-    h.screens.insert(t1.clone(), Screen::new(opts_cols, opts_rows));
+    h.wall.terminal_appeared(TerminalAppeared::new(
+        &t1,
+        u32::from(opts_cols),
+        u32::from(opts_rows),
+    ));
+    h.screens
+        .insert(t1.clone(), Screen::new(opts_cols, opts_rows));
     h.run_ok("wall.fit");
     h.settle();
 
@@ -2573,7 +3139,10 @@ fn selection_lifetime_across_vt_fill_scroll_rewrite_and_resize() {
         }
         let d = vt.last_fill_delta();
         let rw = d.rewritten_cols();
-        let rw_len = rw.iter().rposition(|&(lo, hi)| lo < hi).map_or(0, |i| i + 1);
+        let rw_len = rw
+            .iter()
+            .rposition(|&(lo, hi)| lo < hi)
+            .map_or(0, |i| i + 1);
         let changed = h.wall.terminal_screen_filled(
             &t1,
             screen,
@@ -2647,15 +3216,14 @@ fn selection_lifetime_across_vt_fill_scroll_rewrite_and_resize() {
     vt.feed(b"\x1b[2;9HR");
     assert!(pump_vt(&mut h, &mut vt, &mut screen));
     assert!(h.wall.selection_text(&t1, &h.screens).is_empty());
-    assert!(
-        h.frame()
-            .terminals
-            .iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .text_selection
-            .is_none()
-    );
+    assert!(h
+        .frame()
+        .terminals
+        .iter()
+        .find(|t| t.id == t1)
+        .expect("t1")
+        .text_selection
+        .is_none());
 
     // 4. Scrolling a selection past row 0 off the top clears it.
     h.now_ms += 1_000.0;
@@ -2683,15 +3251,14 @@ fn selection_lifetime_across_vt_fill_scroll_rewrite_and_resize() {
     vt.resize(40, 8);
     assert!(pump_vt(&mut h, &mut vt, &mut screen));
     assert!(h.wall.selection_text(&t1, &h.screens).is_empty());
-    assert!(
-        h.frame()
-            .terminals
-            .iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .text_selection
-            .is_none()
-    );
+    assert!(h
+        .frame()
+        .terminals
+        .iter()
+        .find(|t| t.id == t1)
+        .expect("t1")
+        .text_selection
+        .is_none());
 }
 
 #[test]
@@ -2705,7 +3272,8 @@ fn screen_fill_updates_preview_and_adopted_title_only_when_changed() {
 
     // Connect order as app.rs uses it: set_live_terminals -> adopted -> set_connected(true).
     h.wall.set_live_terminals(&["t1"]);
-    h.wall.terminal_appeared(TerminalAppeared::adopted("t1", 40, 6));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", 40, 6));
     assert!(!h.wall.snapshot().connected);
     h.wall.set_connected(true);
     assert!(h.wall.snapshot().connected);
@@ -2729,11 +3297,11 @@ fn screen_fill_updates_preview_and_adopted_title_only_when_changed() {
 
     // Title bar shortened the OSC title; preview captured the last non-blank line trimmed.
     assert_eq!(h.wall.name_of("t1"), "/srv/api");
-    assert_eq!(h.wall.terminal("t1").expect("t1").preview, "Listening on :8080");
     assert_eq!(
-        h.wall.snapshot().terminals[0].preview,
+        h.wall.terminal("t1").expect("t1").preview,
         "Listening on :8080"
     );
+    assert_eq!(h.wall.snapshot().terminals[0].preview, "Listening on :8080");
     assert_eq!(
         h.frame()
             .title_bars
@@ -2750,7 +3318,10 @@ fn screen_fill_updates_preview_and_adopted_title_only_when_changed() {
     assert!(vt.fill(&mut screen));
     let d2 = vt.last_fill_delta();
     let rw2 = d2.rewritten_cols();
-    let rw2_len = rw2.iter().rposition(|&(lo, hi)| lo < hi).map_or(0, |i| i + 1);
+    let rw2_len = rw2
+        .iter()
+        .rposition(|&(lo, hi)| lo < hi)
+        .map_or(0, |i| i + 1);
     assert!(!h.wall.terminal_screen_filled(
         "t1",
         &screen,
@@ -2778,7 +3349,10 @@ fn screen_fill_updates_preview_and_adopted_title_only_when_changed() {
             rewritten_cols: d3.rewritten_cols(),
         },
     ));
-    assert_eq!(h.wall.terminal("t1").expect("t1").preview, "ready for traffic");
+    assert_eq!(
+        h.wall.terminal("t1").expect("t1").preview,
+        "ready for traffic"
+    );
     assert_eq!(h.wall.name_of("t1"), "t1");
 
     // An out-of-band Event::Title is not clobbered by subsequent fills whose Screen.title stays "".
@@ -3008,7 +3582,10 @@ fn agent_jump_live_and_terminal_scroll_live_emit_scroll_live_effect() {
     h.scrolls.clear();
     h.scroll_lives.clear();
     h.run_ok(&format!("wall.agent.jump {t1} live"));
-    assert!(h.scrolls.is_empty(), "jump live must not emit zero-line delta");
+    assert!(
+        h.scrolls.is_empty(),
+        "jump live must not emit zero-line delta"
+    );
     assert_eq!(h.scroll_lives, vec![t1.clone()]);
 
     // `terminal.scroll <id> live` also emits ScrollTerminalLive.
@@ -3026,7 +3603,10 @@ fn agent_jump_live_and_terminal_scroll_live_emit_scroll_live_effect() {
         },
     );
     let reply = h.wall.run(format!("wall.agent.jump {t1} live"));
-    assert!(reply.is_err(), "jump live should refuse on alternate screen");
+    assert!(
+        reply.is_err(),
+        "jump live should refuse on alternate screen"
+    );
     assert!(reply.text.contains("alternate screen"));
     h.pump();
     assert!(h.scroll_lives.is_empty());
@@ -3163,7 +3743,10 @@ fn frame_group_hovered_tracks_pointer_over_group_header() {
     );
     let f1 = h.frame();
     let g1 = f1.groups.iter().find(|g| g.id == gid).expect("group frame");
-    assert!(g1.hovered, "hovering group header must set GroupFrame::hovered");
+    assert!(
+        g1.hovered,
+        "hovering group header must set GroupFrame::hovered"
+    );
     assert_eq!(h.wall.hovered_group_id(), Some(gid.as_str()));
     assert_eq!(h.wall.cursor(), CursorIcon::Move);
 
@@ -3184,7 +3767,10 @@ fn frame_group_hovered_tracks_pointer_over_group_header() {
     );
     let f2 = h.frame();
     let g2 = f2.groups.iter().find(|g| g.id == gid).expect("group frame");
-    assert!(!g2.hovered, "moving off header onto terminal must clear group hover");
+    assert!(
+        !g2.hovered,
+        "moving off header onto terminal must clear group hover"
+    );
     assert_eq!(h.wall.hovered_group_id(), None);
     assert_eq!(h.wall.hovered_id(), Some(t1.as_str()));
 
@@ -3361,7 +3947,9 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
 
     // Missing `paste` feature -> Red `Lacks` notice.
     h.wall.on_termd_welcome("inst-1", &["key"], 100);
-    h.wall.on_termd_status(ok_doc.clone(), 100).expect("status ok");
+    h.wall
+        .on_termd_status(ok_doc.clone(), 100)
+        .expect("status ok");
     let lacks = h
         .frame()
         .status_notice
@@ -3415,7 +4003,10 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
     h.wall.deliver_clipboard(&t1, "");
     let f_both = h.frame();
     assert!(
-        f_both.notice.as_deref().is_some_and(|s| s.contains("clipboard")),
+        f_both
+            .notice
+            .as_deref()
+            .is_some_and(|s| s.contains("clipboard")),
         "transient wall notice must remain intact alongside status_notice"
     );
     let lost = f_both.status_notice.expect("Lost status notice");
@@ -3463,7 +4054,9 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
         "daemon": { "version": "g3d-termd/0.2.0", "engine": "glyph-vt/0.1", "ns": "test", "started_at": epoch_base },
         "terminals": [{ "id": t1, "cols": 100, "rows": 30, "flow": "ok", "subscribers": [] }]
     });
-    h.wall.on_termd_status(ok_doc2, epoch_base).expect("status ok");
+    h.wall
+        .on_termd_status(ok_doc2, epoch_base)
+        .expect("status ok");
     h.wall.on_termd_disconnected(false, epoch_base);
     // Anchor tick right after disconnect at monotonic t = 10_000 ms.
     h.wall.tick(1.0 / 60.0, 10_000.0);
@@ -3491,7 +4084,9 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
         "daemon": { "version": "g3d-termd/0.2.0", "engine": "glyph-vt/0.1", "ns": "test", "started_at": epoch_fast },
         "terminals": [{ "id": t1, "cols": 100, "rows": 30, "flow": "ok", "subscribers": [] }]
     });
-    h.wall.on_termd_status(ok_doc3, epoch_fast).expect("status ok");
+    h.wall
+        .on_termd_status(ok_doc3, epoch_fast)
+        .expect("status ok");
     h.wall.on_termd_disconnected(false, epoch_fast);
     let mut saw_subms_amber = false;
     let mut t_ms = 20_000.0_f64;
@@ -3574,7 +4169,11 @@ fn frame_measured_char_widths_shrink_map_label_pills_and_scale_title_bars() {
         ..WallOptions::default()
     });
     wall_measured.terminal_appeared(TerminalAppeared::new("t1", 30, 10).with_title(long_title));
-    let bar_measured = wall_measured.frame().title_bars.pop().expect("measured bar");
+    let bar_measured = wall_measured
+        .frame()
+        .title_bars
+        .pop()
+        .expect("measured bar");
 
     assert!(
         bar_measured.text_height > bar_default.text_height,
@@ -3618,9 +4217,20 @@ fn frame_map_label_hovered_tracks_terminal_and_label_pill_hover() {
         &h.screens,
     );
     let f1 = h.frame();
-    let ml1 = f1.map_labels.iter().find(|m| m.terminal_id == t1).expect("ml1");
-    let ml2 = f1.map_labels.iter().find(|m| m.terminal_id == t2).expect("ml2");
-    assert!(ml1.hovered, "hovering t1 must set its MapLabelFrame::hovered");
+    let ml1 = f1
+        .map_labels
+        .iter()
+        .find(|m| m.terminal_id == t1)
+        .expect("ml1");
+    let ml2 = f1
+        .map_labels
+        .iter()
+        .find(|m| m.terminal_id == t2)
+        .expect("ml2");
+    assert!(
+        ml1.hovered,
+        "hovering t1 must set its MapLabelFrame::hovered"
+    );
     assert!(!ml2.hovered);
 
     // 2. Hovering t2's placed map-label pill (outside t2's body) sets t2's MapLabelFrame::hovered.
@@ -3641,8 +4251,16 @@ fn frame_map_label_hovered_tracks_terminal_and_label_pill_hover() {
         &h.screens,
     );
     let f2 = h.frame();
-    let ml1_after = f2.map_labels.iter().find(|m| m.terminal_id == t1).expect("ml1");
-    let ml2_after = f2.map_labels.iter().find(|m| m.terminal_id == t2).expect("ml2");
+    let ml1_after = f2
+        .map_labels
+        .iter()
+        .find(|m| m.terminal_id == t1)
+        .expect("ml1");
+    let ml2_after = f2
+        .map_labels
+        .iter()
+        .find(|m| m.terminal_id == t2)
+        .expect("ml2");
     assert!(!ml1_after.hovered);
     assert!(
         ml2_after.hovered,
@@ -3678,13 +4296,7 @@ fn fit_and_frame_shrink_and_shift_clear_of_docked_panels() {
     let t1 = h.spawn();
     let t2 = h.spawn();
     h.run_ok(&format!("wall.group {t1} {t2}"));
-    let gid = h
-        .wall
-        .groups()
-        .ids()
-        .into_iter()
-        .next()
-        .expect("group id");
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
 
     // Baseline fit with no panels docked.
     h.run_ok("wall.fit");
@@ -3710,7 +4322,11 @@ fn fit_and_frame_shrink_and_shift_clear_of_docked_panels() {
     let all_left_boxes: Vec<_> = f_left
         .terminals
         .iter()
-        .map(|t| f_left.camera.to_screen_box(t.body_rect, vw, f_left.viewport.h))
+        .map(|t| {
+            f_left
+                .camera
+                .to_screen_box(t.body_rect, vw, f_left.viewport.h)
+        })
         .collect();
     let min_left = all_left_boxes
         .iter()
@@ -3770,7 +4386,9 @@ fn fit_and_frame_shrink_and_shift_clear_of_docked_panels() {
     h.settle();
     let f_grp = h.frame();
     let grp = f_grp.groups.iter().find(|g| g.id == gid).expect("group");
-    let g_box = f_grp.camera.to_screen_box(grp.frame_rect, vw, f_grp.viewport.h);
+    let g_box = f_grp
+        .camera
+        .to_screen_box(grp.frame_rect, vw, f_grp.viewport.h);
     assert!(
         g_box.left >= left_edge - 0.5 && g_box.right <= right_edge + 0.5,
         "frame_group must keep group inside [{left_edge}, {right_edge}], got [{}, {}]",
@@ -3843,7 +4461,10 @@ fn wall_blur_clears_pressed_keys_cancels_close_hold_and_cancels_active_drag() {
         "Wall::blur must cancel any active pointer drag regardless of pointer_id"
     );
     let f_blurred = h.frame();
-    assert!(f_blurred.lasso.is_none(), "Wall::blur must clear active lasso");
+    assert!(
+        f_blurred.lasso.is_none(),
+        "Wall::blur must clear active lasso"
+    );
     assert!(
         f_blurred
             .terminals
@@ -3901,8 +4522,10 @@ fn notify_refreshes_clock_after_idle_window_so_notice_survives_first_tick() {
     let idle_now = 100.0 + notice_ms + 20_000.0;
 
     // Refreshing clock before notify (`notify_at` / `set_now_ms`) stamps notice expiry at `idle_now + notice_ms`.
-    h.wall
-        .notify_at("font 'Bogus' is not installed — keeping monaspace-neon", idle_now);
+    h.wall.notify_at(
+        "font 'Bogus' is not installed — keeping monaspace-neon",
+        idle_now,
+    );
     let _ = h.wall.tick(0.016, idle_now + 16.0);
     assert_eq!(
         h.frame().notice.as_deref(),
@@ -3922,7 +4545,10 @@ fn notify_refreshes_clock_after_idle_window_so_notice_survives_first_tick() {
     let _ = h.wall.run("wall.attach @bad");
     let _ = h.wall.tick(0.016, later + 16.0);
     assert!(
-        h.frame().notice.as_deref().is_some_and(|s| s.starts_with("attach:")),
+        h.frame()
+            .notice
+            .as_deref()
+            .is_some_and(|s| s.starts_with("attach:")),
         "verb notice after set_now_ms on idle window must not expire on first tick"
     );
 }
@@ -3988,7 +4614,9 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
     // Leaving asks termd for the refilled cell straight away: the saved
     // canvas grid of a tile's member is not rescaled and put back first.
     assert!(
-        h.resizes.iter().all(|(id, cols, rows)| id != &t1 || (*cols, *rows) == (100, 31)),
+        h.resizes
+            .iter()
+            .all(|(id, cols, rows)| id != &t1 || (*cols, *rows) == (100, 31)),
         "t1 went through another size on the way: {:?}",
         h.resizes
     );
@@ -4013,7 +4641,11 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
 fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
     fn cell_center_screen(h: &mut Harness, id: &str, row: usize, col: usize) -> Point {
         let f = h.frame();
-        let tf = f.terminals.iter().find(|t| t.id == id).expect("terminal frame");
+        let tf = f
+            .terminals
+            .iter()
+            .find(|t| t.id == id)
+            .expect("terminal frame");
         let geom = h.wall.model().geometry();
         let world = Point::new(
             tf.cell_origin.x + (col as f64 + 0.5) * geom.stride.x * tf.scale,
@@ -4440,7 +5072,12 @@ fn osc8_screen_view_link_takes_precedence_and_clears_on_blur_and_scroll() {
     assert_eq!(hovered.kind, LinkKind::Osc8);
     assert_eq!(hovered.url, "https://glyph3d.dev/releases");
     assert_eq!(
-        (hovered.start_row, hovered.start_col, hovered.end_row, hovered.end_col),
+        (
+            hovered.start_row,
+            hovered.start_col,
+            hovered.end_row,
+            hovered.end_col
+        ),
         (0, 6, 0, 19)
     );
 
@@ -4503,15 +5140,14 @@ fn osc8_screen_view_link_takes_precedence_and_clears_on_blur_and_scroll() {
         &lookup,
     );
     h.pump();
-    assert!(
-        h.frame()
-            .terminals
-            .into_iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .hovered_link
-            .is_some()
-    );
+    assert!(h
+        .frame()
+        .terminals
+        .into_iter()
+        .find(|t| t.id == t1)
+        .expect("t1")
+        .hovered_link
+        .is_some());
     h.wall.terminal_screen_filled(
         &t1,
         &lookup.view.screen,
@@ -4685,13 +5321,19 @@ fn pointer_leave_clears_hover_and_link_without_canceling_active_drag() {
     h.pump();
     let f_hovered = h.frame();
     assert!(f_hovered.terminals.iter().any(|t| t.id == t1 && t.hovered));
-    assert!(f_hovered.terminals.iter().any(|t| t.id == t1 && t.hovered_link.is_some()));
+    assert!(f_hovered
+        .terminals
+        .iter()
+        .any(|t| t.id == t1 && t.hovered_link.is_some()));
 
     // Leaving the window clears hover, link underline, and restores Default cursor.
     assert!(h.wall.pointer_leave());
     h.pump();
     let f_left = h.frame();
-    assert!(f_left.terminals.iter().all(|t| !t.hovered && t.hovered_link.is_none()));
+    assert!(f_left
+        .terminals
+        .iter()
+        .all(|t| !t.hovered && t.hovered_link.is_none()));
     assert_eq!(h.cursors.last().copied(), Some(CursorIcon::Default));
     // Repeated leave while already idle is a no-op (avoids spurious redraws).
     assert!(!h.wall.pointer_leave());
@@ -4714,7 +5356,10 @@ fn pointer_leave_clears_hover_and_link_without_canceling_active_drag() {
         },
         &h.screens,
     );
-    assert!(!h.wall.pointer_leave(), "pointer_leave must not interfere with an active drag");
+    assert!(
+        !h.wall.pointer_leave(),
+        "pointer_leave must not interfere with an active drag"
+    );
     assert!(h.wall.pointer().busy());
 }
 
@@ -4878,9 +5523,8 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
 
     // Simulate `Sessions::reattach("gx-coder")` succeeding with default title `coder`.
     h2.screens.insert("gx-coder".into(), Screen::new(80, 24));
-    h2.wall.terminal_appeared(
-        TerminalAppeared::new("gx-coder", 80, 24).with_title("coder"),
-    );
+    h2.wall
+        .terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("coder"));
     h2.pump();
     assert_eq!(h2.wall.focused_id(), Some("gx-coder"));
     let frame = h2.frame();
@@ -4978,7 +5622,10 @@ fn loose_agent_view_shoves_restores_side_switches_resizes_and_spawn_steps_past_c
     h.run_ok("wall.config agentViewWidth default");
     let t2_base = h.wall.terminal_rect(&t2).unwrap();
     // Place `t2` back at `t2_start` cleanly and test open -> close exact return + manual-move preservation.
-    h.run_ok(&format!("terminal.move {t2} {} {}", t2_start.min_x, t2_start.max_y));
+    h.run_ok(&format!(
+        "terminal.move {t2} {} {}",
+        t2_start.min_x, t2_start.max_y
+    ));
     let _ = t2_base;
     assert_eq!(h.wall.terminal_rect(&t2).unwrap(), t2_start);
 
@@ -5045,7 +5692,11 @@ fn sizes_asked_by(h: &mut Harness, cmd: &str) -> Vec<(u32, u32)> {
 
 fn cells_of(h: &Harness, id: &str) -> (u32, u32) {
     let snap = h.wall.snapshot();
-    let t = snap.terminals.iter().find(|t| t.id == id).expect("terminal in snapshot");
+    let t = snap
+        .terminals
+        .iter()
+        .find(|t| t.id == id)
+        .expect("terminal in snapshot");
     (t.cols, t.rows)
 }
 
@@ -5105,7 +5756,6 @@ fn new_terminal_size_is_what_spawn_and_split_ask_for_and_survives_a_restart() {
     assert_eq!(sizes_asked_by(&mut again, "wall.spawn"), vec![(100, 30)]);
 }
 
-
 // ── Panel sizes (`wall.<panel> width|size`) ──────────────────────────────────
 
 #[test]
@@ -5138,7 +5788,10 @@ fn a_resized_panel_moves_the_dock_layout_and_keeps_its_size_through_a_restart() 
         assert_eq!(after.widths.sidebar, 400.0);
         assert_eq!(after.offset(PanelKind::Settings), 400.0);
         assert_eq!(after.edges.right, 400.0 + DOCK_WIDTHS.settings);
-        assert_eq!(after.inset.right - before.inset.right, 400.0 - DOCK_WIDTHS.sidebar);
+        assert_eq!(
+            after.inset.right - before.inset.right,
+            400.0 - DOCK_WIDTHS.sidebar
+        );
         assert_eq!(h.frame().panels.sidebar.size.dock_width, Some(400.0));
 
         // A floating size and the palette's are in the frame for the panels to read.
@@ -5268,7 +5921,11 @@ fn a_rows_menu_opens_for_a_hidden_terminal_and_an_agents_attach_can_bring_its_vi
         Some(MenuTarget::Agent { target }) if target.starts_with("coder")
     ));
     let nobody = h.wall.run("wall.menu agent nobody@nowhere");
-    assert!(nobody.is_err() && nobody.text.contains("no agent 'nobody@nowhere'"), "{}", nobody.text);
+    assert!(
+        nobody.is_err() && nobody.text.contains("no agent 'nobody@nowhere'"),
+        "{}",
+        nobody.text
+    );
     h.run_ok("wall.menu close");
 
     // `attach … view`: the terminal the attach asks for lands with its
@@ -5284,12 +5941,19 @@ fn a_rows_menu_opens_for_a_hidden_terminal_and_an_agents_attach_can_bring_its_vi
         .find(|t| t.attached.is_some())
         .expect("a terminal attached to the agent");
     assert!(
-        h.wall.store().agent_view(&landed.id).is_some_and(|v| v.open),
+        h.wall
+            .store()
+            .agent_view(&landed.id)
+            .is_some_and(|v| v.open),
         "the attached terminal's Agent View is open"
     );
     // Asked again, it reveals that terminal and leaves its view open.
     let again = h.wall.run("wall.attach coder@laptop-2 view");
-    assert!(again.text.contains("revealed") && again.text.contains("with its agent view"), "{}", again.text);
+    assert!(
+        again.text.contains("revealed") && again.text.contains("with its agent view"),
+        "{}",
+        again.text
+    );
     assert_eq!(h.wall.snapshot().terminals.len(), before + 1);
 }
 
@@ -5300,7 +5964,11 @@ fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
     // Not told how it was started: no button, and no switch.
     assert_eq!(h.wall.run_mode().button(), None);
     let refused = h.wall.run("wall.mode live");
-    assert!(refused.is_err() && refused.text.contains("cannot switch"), "{}", refused.text);
+    assert!(
+        refused.is_err() && refused.text.contains("cannot switch"),
+        "{}",
+        refused.text
+    );
 
     h.wall.set_run_mode(RunModeInfo {
         mode: RunMode::Compiled,
@@ -5309,35 +5977,79 @@ fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
         log: None,
     });
     let said = h.wall.run("wall.mode");
-    assert_eq!(said.text, "OK: mode compiled\ntree /src/wall-live\nbuild e9c7f55 wall-live 2026-11-27 15:33");
+    assert_eq!(
+        said.text,
+        "OK: mode compiled\ntree /src/wall-live\nbuild e9c7f55 wall-live 2026-11-27 15:33"
+    );
     assert_eq!(said.data.unwrap()["mode"], "compiled");
-    assert_eq!(h.wall.run_mode().button().unwrap().verb.as_deref(), Some("wall.mode live"));
+    assert_eq!(
+        h.wall.run_mode().button().unwrap().verb.as_deref(),
+        Some("wall.mode live")
+    );
 
     let started = h.wall.run("wall.mode live");
-    assert!(started.text.contains("booting the tree under relax from /src/wall-live"), "{}", started.text);
+    assert!(
+        started
+            .text
+            .contains("booting the tree under relax from /src/wall-live"),
+        "{}",
+        started.text
+    );
     h.pump();
-    assert_eq!(h.mode_switches, vec![(ModeSwitch::Live, "/src/wall-live".to_string())]);
-    assert!(h.wall.notice().unwrap().starts_with("switching to live"), "{:?}", h.wall.notice());
+    assert_eq!(
+        h.mode_switches,
+        vec![(ModeSwitch::Live, "/src/wall-live".to_string())]
+    );
+    assert!(
+        h.wall.notice().unwrap().starts_with("switching to live"),
+        "{:?}",
+        h.wall.notice()
+    );
     // One at a time: a second click asks the host for nothing.
     assert!(h.wall.run("wall.mode finish").is_err());
     h.pump();
     assert_eq!(h.mode_switches.len(), 1);
 
     h.run_ok("wall.mode report relax is compiling");
-    assert_eq!(h.wall.notice(), Some("switching to live: relax is compiling"));
-    assert!(h.wall.run_mode().button().unwrap().tooltip.contains("relax is compiling"));
+    assert_eq!(
+        h.wall.notice(),
+        Some("switching to live: relax is compiling")
+    );
+    assert!(h
+        .wall
+        .run_mode()
+        .button()
+        .unwrap()
+        .tooltip
+        .contains("relax is compiling"));
 
     h.run_ok("wall.mode failed relax exited with status 101");
-    assert_eq!(h.wall.notice(), Some("the switch to live failed: relax exited with status 101"));
+    assert_eq!(
+        h.wall.notice(),
+        Some("the switch to live failed: relax exited with status 101")
+    );
     assert_eq!(h.wall.run_mode().switching, None);
-    assert!(h.wall.run("wall.mode failed again").is_err(), "nothing left to fail");
-    assert!(h.wall.run("wall.mode compiled /src/x").is_err(), "compiled takes no tree");
-    assert!(h.wall.run("wall.mode jit").text.contains("live|compiled|finish"));
+    assert!(
+        h.wall.run("wall.mode failed again").is_err(),
+        "nothing left to fail"
+    );
+    assert!(
+        h.wall.run("wall.mode compiled /src/x").is_err(),
+        "compiled takes no tree"
+    );
+    assert!(h
+        .wall
+        .run("wall.mode jit")
+        .text
+        .contains("live|compiled|finish"));
 
     // Another tree, named: the switch runs from it.
     h.run_ok("wall.mode finish /src/other tree");
     h.pump();
-    assert_eq!(h.mode_switches[1], (ModeSwitch::Finish, "/src/other tree".to_string()));
+    assert_eq!(
+        h.mode_switches[1],
+        (ModeSwitch::Finish, "/src/other tree".to_string())
+    );
 }
 
 #[test]
@@ -5356,7 +6068,11 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
         Some(AgentsSnapshot {
             gen: 1,
             host: Some("m2".to_owned()),
-            agents: vec![agent("lead", "m2", ""), agent("ui", "m2", "lead"), agent("far", "hub", "")],
+            agents: vec![
+                agent("lead", "m2", ""),
+                agent("ui", "m2", "lead"),
+                agent("far", "hub", ""),
+            ],
             ..Default::default()
         }),
         "",
@@ -5369,12 +6085,23 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
 
     // The spawn edge is read off the fleet and drawn between the two terminals.
     let listed = h.wall.run("wall.graph");
-    assert!(listed.text.contains("edge spawn lead@m2 -> ui@m2"), "{}", listed.text);
-    assert!(listed.text.contains("node far@hub agent (no terminal)"), "{}", listed.text);
+    assert!(
+        listed.text.contains("edge spawn lead@m2 -> ui@m2"),
+        "{}",
+        listed.text
+    );
+    assert!(
+        listed.text.contains("node far@hub agent (no terminal)"),
+        "{}",
+        listed.text
+    );
     let f = h.frame();
     assert_eq!(f.graph_edges.len(), 1, "{:?}", f.graph_edges);
     let spawn = &f.graph_edges[0];
-    assert_eq!((spawn.kind, spawn.from.as_str(), spawn.to.as_str()), (EdgeKind::Spawn, "lead@m2", "ui@m2"));
+    assert_eq!(
+        (spawn.kind, spawn.from.as_str(), spawn.to.as_str()),
+        (EdgeKind::Spawn, "lead@m2", "ui@m2")
+    );
     assert_ne!(spawn.from_terminal, spawn.to_terminal);
     assert!(spawn.from_rect.width() > 0.0 && spawn.to_rect.width() > 0.0);
     assert!(!f.animating && !f.ambient, "a spawn edge does not animate");
@@ -5383,18 +6110,37 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     let sent = h.wall.run("wall.graph.message lead ui review the menu fix");
     assert_eq!(sent.text, "OK: lead@m2 -> ui@m2: 1 message");
     let f = h.frame();
-    let msg = f.graph_edges.iter().find(|e| e.kind == EdgeKind::Message).expect("drawn");
-    assert_eq!((msg.count, msg.label.as_deref()), (1, Some("review the menu fix")));
+    let msg = f
+        .graph_edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Message)
+        .expect("drawn");
+    assert_eq!(
+        (msg.count, msg.label.as_deref()),
+        (1, Some("review the menu fix"))
+    );
     // A pulse fades over seconds: it asks for slow redraws, not every refresh.
-    assert!(msg.pulse > 0.99 && f.ambient && !f.animating, "pulse {}", msg.pulse);
+    assert!(
+        msg.pulse > 0.99 && f.ambient && !f.animating,
+        "pulse {}",
+        msg.pulse
+    );
     h.now_ms += PULSE_MS + 1.0;
     h.wall.tick(PULSE_MS / 1000.0, h.now_ms);
     let f = h.frame();
-    let msg = f.graph_edges.iter().find(|e| e.kind == EdgeKind::Message).unwrap();
+    let msg = f
+        .graph_edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Message)
+        .unwrap();
     assert_eq!(msg.pulse, 0.0);
     // One to an agent with no terminal is listed, not drawn; one read from a
     // backlog never pulses.
-    assert_eq!(h.wall.note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false), 1);
+    assert_eq!(
+        h.wall
+            .note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false),
+        1
+    );
     assert!(h.wall.run("wall.graph").text.contains("edge message ui@m2 -> far@hub x1 last 2026-11-28T17:00:00Z \"ping\" (not drawn: an end has no terminal)"));
     assert!(!h.frame().ambient);
 
@@ -5403,17 +6149,31 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     // A terminal an agent is in names that agent: the link is between the agents.
     let linked = h.wall.run(format!("wall.graph.link {b} {a} waits on"));
     assert_eq!(linked.text, "OK: linked ui@m2 -> lead@m2 \"waits on\"");
-    assert!(h.frame().graph_edges.iter().any(|e| e.kind == EdgeKind::Link && e.label.as_deref() == Some("waits on")));
-    assert!(h.wall.run("wall.graph.link lead lead x").is_err(), "two ends");
+    assert!(h
+        .frame()
+        .graph_edges
+        .iter()
+        .any(|e| e.kind == EdgeKind::Link && e.label.as_deref() == Some("waits on")));
+    assert!(
+        h.wall.run("wall.graph.link lead lead x").is_err(),
+        "two ends"
+    );
     h.run_ok(&format!("wall.graph.unlink {a} {b}"));
     assert!(h.wall.run(format!("wall.graph.unlink {a} {b}")).is_err());
 
     // Hidden, nothing is drawn; the graph is still listed.
     h.run_ok("wall.graph hide");
     assert!(h.frame().graph_edges.is_empty());
-    assert!(h.wall.run("wall.graph").text.starts_with("OK: graph hidden"));
+    assert!(h
+        .wall
+        .run("wall.graph")
+        .text
+        .starts_with("OK: graph hidden"));
     h.run_ok("wall.graph show");
-    assert_eq!(h.wall.run("wall.graph.clear messages").text, "OK: cleared 2 edges");
+    assert_eq!(
+        h.wall.run("wall.graph.clear messages").text,
+        "OK: cleared 2 edges"
+    );
     assert_eq!(h.frame().graph_edges.len(), 1, "the spawn edge stays");
     let data = h.wall.run("wall.graph").data.unwrap();
     assert_eq!(data["edges"][0]["kind"], "spawn");
@@ -5423,24 +6183,42 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
 fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
     use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};
     let mut h = Harness::new();
-    assert!(h.wall.run("wall.mode restart").text.contains("cannot restart"));
+    assert!(h
+        .wall
+        .run("wall.mode restart")
+        .text
+        .contains("cannot restart"));
     h.wall.set_run_mode(RunModeInfo {
         mode: RunMode::Live,
         tree: Some("/src/wall-live".to_string()),
         build: None,
         log: None,
     });
-    assert!(h.wall.run("wall.mode restart /x").is_err(), "a restart takes no tree");
+    assert!(
+        h.wall.run("wall.mode restart /x").is_err(),
+        "a restart takes no tree"
+    );
     let started = h.wall.run("wall.mode restart");
-    assert!(started.text.contains("switching to live"), "{}", started.text);
+    assert!(
+        started.text.contains("switching to live"),
+        "{}",
+        started.text
+    );
     h.pump();
-    assert_eq!(h.mode_switches, vec![(ModeSwitch::Live, "/src/wall-live".to_string())]);
-    assert_eq!(h.wall.run_mode().restart_button(), None, "hidden while a switch is under way");
+    assert_eq!(
+        h.mode_switches,
+        vec![(ModeSwitch::Live, "/src/wall-live".to_string())]
+    );
+    assert_eq!(
+        h.wall.run_mode().restart_button(),
+        None,
+        "hidden while a switch is under way"
+    );
 }
 
 #[test]
 fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
-    use wall_core::focus_publish::{FocusTarget, focus_argv};
+    use wall_core::focus_publish::{focus_argv, FocusTarget};
     let mut h = Harness::new();
     h.wall.set_bus_snapshot(
         Some(AgentsSnapshot {
@@ -5459,34 +6237,68 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
     );
     assert_eq!(h.wall.focus_target(), FocusTarget::Nothing);
     let said = h.wall.run("wall.focus.publish");
-    assert_eq!(said.text, "OK: focus publishing off · for any bot\nlast: nothing published yet");
+    assert_eq!(
+        said.text,
+        "OK: focus publishing off · for any bot\nlast: nothing published yet"
+    );
     assert!(!h.wall.config().focus_publish);
 
     h.run_ok("wall.spawn");
     h.settle();
-    let raw = h.wall.focused_id().expect("a new terminal is focused").to_string();
+    let raw = h
+        .wall
+        .focused_id()
+        .expect("a new terminal is focused")
+        .to_string();
     assert_eq!(h.wall.focus_target(), FocusTarget::Terminal(raw.clone()));
     h.run_ok("wall.attach helper");
     h.settle();
-    assert_eq!(h.wall.focus_target(), FocusTarget::Agent("helper@laptop-2".into()));
+    assert_eq!(
+        h.wall.focus_target(),
+        FocusTarget::Agent("helper@laptop-2".into())
+    );
     assert_eq!(
         focus_argv(&h.wall.focus_target(), "rs-wall", "tinybot"),
-        ["focus", "--client", "wall", "helper@laptop-2", "--for-bot", "tinybot"]
+        [
+            "focus",
+            "--client",
+            "wall",
+            "helper@laptop-2",
+            "--for-bot",
+            "tinybot"
+        ]
     );
 
     // A bot's name turns it on for that bot; `any` keeps it on for every bot;
     // each set, from the verb or wall.config, bumps the epoch the host retries on.
     let e0 = h.wall.focus_epoch();
     let on = h.wall.run("wall.focus.publish tinybot");
-    assert!(on.text.starts_with("OK: focus publishing on · for tinybot"), "{}", on.text);
+    assert!(
+        on.text.starts_with("OK: focus publishing on · for tinybot"),
+        "{}",
+        on.text
+    );
     assert!(h.wall.config().focus_publish && h.wall.config().focus_for_bot == "tinybot");
     h.run_ok("wall.focus.publish any");
     assert_eq!(h.wall.config().focus_for_bot, "");
     h.run_ok("wall.config focusPublish false");
-    assert!(h.wall.focus_epoch() >= e0 + 4, "{} -> {}", e0, h.wall.focus_epoch());
-    assert!(h.wall.run("wall.focus.publish -bad").is_err(), "not a bot's name");
-    h.wall.set_focus_report(Some("agent focus --client wall --clear · ok".into()));
-    assert!(h.wall.run("wall.focus.publish").text.ends_with("last: agent focus --client wall --clear · ok"));
+    assert!(
+        h.wall.focus_epoch() >= e0 + 4,
+        "{} -> {}",
+        e0,
+        h.wall.focus_epoch()
+    );
+    assert!(
+        h.wall.run("wall.focus.publish -bad").is_err(),
+        "not a bot's name"
+    );
+    h.wall
+        .set_focus_report(Some("agent focus --client wall --clear · ok".into()));
+    assert!(h
+        .wall
+        .run("wall.focus.publish")
+        .text
+        .ends_with("last: agent focus --client wall --clear · ok"));
 }
 
 /// termd answers a resize some frames after the wall asks. A fullscreen
@@ -5534,7 +6346,11 @@ fn a_late_resize_answer_does_not_undo_a_newer_ask() {
     run(&mut h, &mut held);
     assert!(!h.wall.fullscreen().active());
     let asked: Vec<(u32, u32)> = held.iter().map(|(_, c, r)| (*c, *r)).collect();
-    assert_eq!(asked.len(), 2, "leaving asks for the canvas size again: {asked:?}");
+    assert_eq!(
+        asked.len(),
+        2,
+        "leaving asks for the canvas size again: {asked:?}"
+    );
     assert_eq!(asked[1], canvas);
     // The answers arrive late, in order: the first is stale, the second stands.
     let (id, c, r) = held[0].clone();
@@ -5628,7 +6444,10 @@ fn an_agents_group_waits_for_the_agent_however_long_it_thinks() {
     h.wall.tick(0.016, h.now_ms);
     h.run_ok(&format!("terminal.move {t1} 20 10"));
     assert_eq!(log.steps_by("agent:x").len(), 2, "{:?}", log.lines());
-    assert!(h.wall.run("wall.history.end agent y").is_err(), "not y's burst");
+    assert!(
+        h.wall.run("wall.history.end agent y").is_err(),
+        "not y's burst"
+    );
     h.run_ok("wall.history.end agent x");
 }
 
@@ -5640,11 +6459,23 @@ fn a_persons_panel_verbs_during_an_agents_burst_are_the_persons() {
     let t1 = h.spawn();
     let log = with_history_log(&mut h);
     h.run_ok("wall.history.begin agent x");
-    assert!(!h.wall.as_person().run(format!("wall.rename {t1} mine").as_str()).is_err());
+    assert!(!h
+        .wall
+        .as_person()
+        .run(format!("wall.rename {t1} mine").as_str())
+        .is_err());
     h.run_ok(&format!("terminal.move {t1} 3 3"));
     let lines = log.lines();
-    assert!(lines.iter().any(|l| l.starts_with("person | wall.rename")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("agent:x | terminal.move")), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("person | wall.rename")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("agent:x | terminal.move")),
+        "{lines:?}"
+    );
 }
 
 /// A panel verb that panics still hands the wall back as nobody's in
@@ -5664,8 +6495,16 @@ fn a_panicking_panel_verb_leaves_later_steps_to_whoever_makes_them() {
     assert!(unwound.is_err());
     h.run_ok(&format!("terminal.move {t1} 3 3"));
     let lines = log.lines();
-    assert!(lines.iter().any(|l| l.starts_with("person | wall.rename")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("agent:x | terminal.move")), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("person | wall.rename")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("agent:x | terminal.move")),
+        "{lines:?}"
+    );
 }
 
 /// A person's drag in the middle of an agent's burst is the person's own step:
@@ -5686,11 +6525,16 @@ fn a_persons_drag_during_an_agent_group_is_the_persons_own_step() {
     h.drag_world(from, Point::new(from.x + 6.0, from.y - 3.0), MODS_NONE);
     let lines = log.lines();
     assert!(
-        lines.iter().any(|l| l.starts_with("person | pointer gesture")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("person | pointer gesture")),
         "the drag is the person's: {lines:?}"
     );
     assert!(log.steps_by("agent:x").is_empty(), "{lines:?}");
-    assert!(!lines.contains(&"end".to_string()), "the agent's burst stays open: {lines:?}");
+    assert!(
+        !lines.contains(&"end".to_string()),
+        "the agent's burst stays open: {lines:?}"
+    );
 }
 
 /// Only the group's maker closes it by name; a second end is refused.
@@ -5719,11 +6563,17 @@ fn fullscreen_sizes_never_reach_the_history() {
     h.run_ok(&format!("wall.fullscreen on {t1}"));
     h.settle();
     let fs_cols = h.wall.terminal(&t1).expect("t1").cols;
-    assert!(!canvas.ends_with(&format!("={fs_cols}x{}", h.wall.terminal(&t1).unwrap().rows)));
+    assert!(!canvas.ends_with(&format!(
+        "={fs_cols}x{}",
+        h.wall.terminal(&t1).unwrap().rows
+    )));
     h.run_ok("wall.fullscreen off");
     h.settle();
     for line in log.lines().iter().filter(|l| l.contains(" | ")) {
-        assert!(line.ends_with(&canvas), "a recorded size is the fullscreen's: {line} (canvas {canvas})");
+        assert!(
+            line.ends_with(&canvas),
+            "a recorded size is the fullscreen's: {line} (canvas {canvas})"
+        );
     }
 }
 
@@ -5747,10 +6597,18 @@ fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
     h.resizes.clear();
     h.run_ok(&format!("wall.fullscreen on {t1}"));
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "ungrouped enter should ask once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "ungrouped enter should ask once"
+    );
     h.run_ok("wall.fullscreen off");
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "ungrouped exit should ask once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "ungrouped exit should ask once"
+    );
 
     // 2. 1-member split group (matches live wall g-1) + 2-member split group (g-2).
     h.run_ok(&format!("wall.group {t1}"));
@@ -5762,24 +6620,48 @@ fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
 
     h.run_ok(&format!("wall.fullscreen on {t1}"));
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "1-member split enter should ask once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "1-member split enter should ask once"
+    );
     h.run_ok("wall.fullscreen off");
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "1-member split exit should ask once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "1-member split exit should ask once"
+    );
 
     // 3. Switch from 2-member split group fullscreen to t1 and back.
     h.run_ok("wall.fullscreen on g-2");
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t2), 1, "g-2 enter should ask t2 once");
+    assert_eq!(
+        count_resizes(&mut h, &t2),
+        1,
+        "g-2 enter should ask t2 once"
+    );
     h.run_ok(&format!("wall.focus {t1}"));
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "switch g-2 -> t1 should ask t1 once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "switch g-2 -> t1 should ask t1 once"
+    );
     h.run_ok(&format!("wall.focus {t2}"));
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t1), 1, "switch t1 -> g-2 should restore t1 once");
+    assert_eq!(
+        count_resizes(&mut h, &t1),
+        1,
+        "switch t1 -> g-2 should restore t1 once"
+    );
     h.run_ok("wall.fullscreen off");
     h.settle();
-    assert_eq!(count_resizes(&mut h, &t2), 1, "g-2 exit should restore t2 once");
+    assert_eq!(
+        count_resizes(&mut h, &t2),
+        1,
+        "g-2 exit should restore t2 once"
+    );
 }
 
 /// At medium/overview zoom where member terminals hand off to map labels, no
@@ -5815,7 +6697,10 @@ fn map_labels_never_overlap_group_headers_at_medium_zoom() {
     let g1_box = h.wall.model().terminal_rect(&t1).expect("t1 rect");
     let g1_bot = h.wall.model().terminal_rect(&t2).expect("t2 rect");
     let right_x = g1_box.max_x + 28.0;
-    h.run_ok(&format!("wall.group.move g-2 {:.1} {:.1}", right_x, g1_box.max_y));
+    h.run_ok(&format!(
+        "wall.group.move g-2 {:.1} {:.1}",
+        right_x, g1_box.max_y
+    ));
     h.run_ok(&format!(
         "terminal.move {t5} {:.1} {:.1}",
         right_x + 12.0,
@@ -5856,10 +6741,7 @@ fn map_labels_never_overlap_group_headers_at_medium_zoom() {
         for i in 0..frame.map_labels.len() {
             for j in (i + 1)..frame.map_labels.len() {
                 assert!(
-                    !boxes_overlap(
-                        frame.map_labels[i].label_box,
-                        frame.map_labels[j].label_box
-                    ),
+                    !boxes_overlap(frame.map_labels[i].label_box, frame.map_labels[j].label_box),
                     "map labels '{}' and '{}' overlap at zoom={target_zoom:.3}",
                     frame.map_labels[i].text,
                     frame.map_labels[j].text,
@@ -5914,10 +6796,7 @@ fn map_labels_in_dense_3x2_group_never_overlap_group_header() {
     for i in 0..frame.map_labels.len() {
         for j in (i + 1)..frame.map_labels.len() {
             assert!(
-                !boxes_overlap(
-                    frame.map_labels[i].label_box,
-                    frame.map_labels[j].label_box
-                ),
+                !boxes_overlap(frame.map_labels[i].label_box, frame.map_labels[j].label_box),
                 "map labels '{}' and '{}' overlap",
                 frame.map_labels[i].text,
                 frame.map_labels[j].text,
@@ -5951,7 +6830,8 @@ fn team_fleet(agents: &[(&str, &str)]) -> AgentsSnapshot {
 fn appear_agent(h: &mut Harness, name: &str) -> String {
     let id = format!("gx-{name}");
     h.screens.insert(id.clone(), Screen::new(80, 24));
-    h.wall.terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_title(name));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_title(name));
     h.pump();
     id
 }
@@ -5973,23 +6853,57 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     for name in ["lead", "ui", "ui-helper", "solo"] {
         appear_agent(&mut h, name);
     }
-    let fleet = [("lead", ""), ("ui", "lead"), ("ui-helper", "ui"), ("db", "lead"), ("solo", "")];
+    let fleet = [
+        ("lead", ""),
+        ("ui", "lead"),
+        ("ui-helper", "ui"),
+        ("db", "lead"),
+        ("solo", ""),
+    ];
     h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
     h.pump();
-    assert!(h.wall.groups().ids().is_empty(), "no teams while the knob is off");
+    assert!(
+        h.wall.groups().ids().is_empty(),
+        "no teams while the knob is off"
+    );
 
     h.run_ok("wall.agents.teams on");
     let lead_g = team_group(&h, "lead").expect("lead's team");
     let ui_g = team_group(&h, "ui").expect("ui's team");
     let groups = h.wall.groups();
-    assert_eq!(groups.group(&ui_g).unwrap().members, ["gx-ui", "gx-ui-helper"]);
+    assert_eq!(
+        groups.group(&ui_g).unwrap().members,
+        ["gx-ui", "gx-ui-helper"]
+    );
     assert_eq!(groups.group(&lead_g).unwrap().members, ["gx-lead"]);
-    assert_eq!(groups.parent_of(&ui_g), Some(lead_g.as_str()), "the sub-team nests in its lead's");
-    assert_eq!(groups.group_of("gx-solo"), None, "an agent that spawned none is no team");
-    assert_eq!(log.steps_by("agent:ui@host-a").len(), 1, "{:#?}", log.lines());
-    assert_eq!(log.steps_by("agent:lead@host-a").len(), 1, "{:#?}", log.lines());
+    assert_eq!(
+        groups.parent_of(&ui_g),
+        Some(lead_g.as_str()),
+        "the sub-team nests in its lead's"
+    );
+    assert_eq!(
+        groups.group_of("gx-solo"),
+        None,
+        "an agent that spawned none is no team"
+    );
+    assert_eq!(
+        log.steps_by("agent:ui@host-a").len(),
+        1,
+        "{:#?}",
+        log.lines()
+    );
+    assert_eq!(
+        log.steps_by("agent:lead@host-a").len(),
+        1,
+        "{:#?}",
+        log.lines()
+    );
     let reply = h.wall.run("wall.agents.teams");
-    assert!(reply.text.contains("agent teams on · 2 team(s)"), "{}", reply.text);
+    assert!(
+        reply.text.contains("agent teams on · 2 team(s)"),
+        "{}",
+        reply.text
+    );
 
     // A person takes the sub-team out: a read that plans no team (an empty
     // fleet, the bus not yet connected) does not forget it, so the same fleet
@@ -6001,24 +6915,45 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     h.pump();
     h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
     h.pump();
-    assert_eq!(h.wall.groups().parent_of(&ui_g), None, "a sub-team taken out stays out");
+    assert_eq!(
+        h.wall.groups().parent_of(&ui_g),
+        None,
+        "a sub-team taken out stays out"
+    );
 
     // A newly spawned agent joins its lead's team.
     appear_agent(&mut h, "db");
-    assert_eq!(h.wall.groups().group(&lead_g).unwrap().members, ["gx-lead", "gx-db"]);
+    assert_eq!(
+        h.wall.groups().group(&lead_g).unwrap().members,
+        ["gx-lead", "gx-db"]
+    );
 
     // A person takes it out: the next fleet read leaves it out.
     h.run_ok("wall.group.remove gx-db");
     h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
     h.pump();
-    assert_eq!(h.wall.groups().group_of("gx-db"), None, "a person's move out sticks");
+    assert_eq!(
+        h.wall.groups().group_of("gx-db"),
+        None,
+        "a person's move out sticks"
+    );
 
     // The lead ends: its team keeps its group, the header says so.
-    let without_lead: Vec<(&str, &str)> = fleet.iter().copied().filter(|(n, _)| *n != "lead").collect();
+    let without_lead: Vec<(&str, &str)> = fleet
+        .iter()
+        .copied()
+        .filter(|(n, _)| *n != "lead")
+        .collect();
     h.wall.set_bus_snapshot(Some(team_fleet(&without_lead)), "");
     h.pump();
     assert_eq!(team_group(&h, "lead"), Some(lead_g.clone()));
-    let header = h.frame().groups.into_iter().find(|g| g.id == lead_g).unwrap().name;
+    let header = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == lead_g)
+        .unwrap()
+        .name;
     assert!(header.ends_with("· ended"), "{header}");
 
     // A lead whose terminal comes after its team formed takes the first cell.
@@ -6028,7 +6963,13 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     appear_agent(&mut h, "k1");
     appear_agent(&mut h, "k2");
     let boss_g = team_group(&h, "boss").expect("a team of two spawned agents");
-    assert_eq!(h.wall.groups().group(&boss_g).unwrap().members, ["gx-k1", "gx-k2"]);
+    assert_eq!(
+        h.wall.groups().group(&boss_g).unwrap().members,
+        ["gx-k1", "gx-k2"]
+    );
     appear_agent(&mut h, "boss");
-    assert_eq!(h.wall.groups().group(&boss_g).unwrap().members, ["gx-boss", "gx-k1", "gx-k2"]);
+    assert_eq!(
+        h.wall.groups().group(&boss_g).unwrap().members,
+        ["gx-boss", "gx-k1", "gx-k2"]
+    );
 }

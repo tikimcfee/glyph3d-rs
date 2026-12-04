@@ -109,7 +109,9 @@ impl ImportReport {
     /// Human-readable multi-line report suitable for `wallctl` and control replies.
     pub fn summary_text(&self) -> String {
         let src_desc = match &self.source {
-            ImportSourceKind::LocalStorage { scope, .. } => format!("browser localStorage ({scope})"),
+            ImportSourceKind::LocalStorage { scope, .. } => {
+                format!("browser localStorage ({scope})")
+            }
             ImportSourceKind::StoreDocument => "WallStore JSON document".to_string(),
         };
         let dst_desc = match &self.target_path {
@@ -389,7 +391,9 @@ fn extract_local_storage_sections(
     }
 
     if by_scope.is_empty() {
-        return Err("no valid 'glyph3d.wall.<scope>.<section>' entries found in export".to_string());
+        return Err(
+            "no valid 'glyph3d.wall.<scope>.<section>' entries found in export".to_string(),
+        );
     }
 
     let available_scopes: Vec<String> = by_scope.keys().cloned().collect();
@@ -461,8 +465,18 @@ fn extract_local_storage_sections(
 }
 
 fn scope_weight(sections: &BTreeMap<String, Value>) -> usize {
-    let map_len = |k: &str| sections.get(k).and_then(Value::as_object).map_or(0, Map::len);
-    let arr_len = |k: &str| sections.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+    let map_len = |k: &str| {
+        sections
+            .get(k)
+            .and_then(Value::as_object)
+            .map_or(0, Map::len)
+    };
+    let arr_len = |k: &str| {
+        sections
+            .get(k)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
     map_len("positions")
         + map_len("groups")
         + map_len("names")
@@ -485,11 +499,7 @@ fn parse_point(val: &Value) -> Option<Point> {
     }
 }
 
-fn import_positions(
-    val: &Value,
-    store: &mut WallStore,
-    unmapped: &mut Vec<UnmappedItem>,
-) -> usize {
+fn import_positions(val: &Value, store: &mut WallStore, unmapped: &mut Vec<UnmappedItem>) -> usize {
     let Some(obj) = val.as_object() else {
         unmapped.push(UnmappedItem {
             key: "positions".to_string(),
@@ -671,21 +681,19 @@ fn import_groups(
         let mut split = None;
         if layout == GroupLayout::Split {
             match g_obj.get("split") {
-                Some(s_val) if !s_val.is_null() => {
-                    match parse_wall_split(s_val, &members) {
-                        Ok(ws) => {
-                            split = Some(ws);
-                            split_count += 1;
-                        }
-                        Err(reason) => {
-                            unmapped.push(UnmappedItem {
-                                key: format!("groups.{gid}.split"),
-                                reason: format!("{reason}; downgraded group layout to 'tile'"),
-                            });
-                            layout = GroupLayout::Tile;
-                        }
+                Some(s_val) if !s_val.is_null() => match parse_wall_split(s_val, &members) {
+                    Ok(ws) => {
+                        split = Some(ws);
+                        split_count += 1;
                     }
-                }
+                    Err(reason) => {
+                        unmapped.push(UnmappedItem {
+                            key: format!("groups.{gid}.split"),
+                            reason: format!("{reason}; downgraded group layout to 'tile'"),
+                        });
+                        layout = GroupLayout::Tile;
+                    }
+                },
                 _ => {
                     unmapped.push(UnmappedItem {
                         key: format!("groups.{gid}.split"),
@@ -738,13 +746,17 @@ fn parse_wall_split(val: &Value, members: &[String]) -> Result<WallSplit, String
     let tree_val = obj
         .get("tree")
         .ok_or_else(|| "missing split.tree".to_string())?;
-    let tree: SplitNode = serde_json::from_value(tree_val.clone())
-        .map_err(|e| format!("invalid split.tree: {e}"))?;
+    let tree: SplitNode =
+        serde_json::from_value(tree_val.clone()).map_err(|e| format!("invalid split.tree: {e}"))?;
     split::check_tree(&tree, members).map_err(|e| e.to_string())?;
     Ok(WallSplit { w, h, bars, tree })
 }
 
-fn parse_panel_side(val: Option<&Value>, path: &str, unmapped: &mut Vec<UnmappedItem>) -> Option<PanelSide> {
+fn parse_panel_side(
+    val: Option<&Value>,
+    path: &str,
+    unmapped: &mut Vec<UnmappedItem>,
+) -> Option<PanelSide> {
     let v = val?;
     match serde_json::from_value::<PanelSide>(v.clone()) {
         Ok(side) => Some(side),
@@ -910,8 +922,7 @@ fn import_help_panel(val: &Value, store: &mut WallStore, unmapped: &mut Vec<Unma
 fn knob_value_to_json(val: KnobValue) -> Value {
     match val {
         KnobValue::Bool(b) => Value::Bool(b),
-        KnobValue::Number(n) => serde_json::Number::from_f64(n)
-            .map_or(Value::Null, Value::Number),
+        KnobValue::Number(n) => serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number),
         KnobValue::Text(s) => Value::String(s),
     }
 }
@@ -962,7 +973,13 @@ fn parse_saved_pane(val: &Value) -> Option<SavedCanvasPane> {
     let rows = obj.get("rows")?.as_f64()?;
     let x = obj.get("x")?.as_f64()?;
     let y = obj.get("y")?.as_f64()?;
-    if cols.is_finite() && cols >= 1.0 && rows.is_finite() && rows >= 1.0 && x.is_finite() && y.is_finite() {
+    if cols.is_finite()
+        && cols >= 1.0
+        && rows.is_finite()
+        && rows >= 1.0
+        && x.is_finite()
+        && y.is_finite()
+    {
         Some(SavedCanvasPane {
             cols: cols.round() as u32,
             rows: rows.round() as u32,
@@ -974,11 +991,7 @@ fn parse_saved_pane(val: &Value) -> Option<SavedCanvasPane> {
     }
 }
 
-fn import_fullscreen(
-    val: &Value,
-    store: &mut WallStore,
-    unmapped: &mut Vec<UnmappedItem>,
-) -> bool {
+fn import_fullscreen(val: &Value, store: &mut WallStore, unmapped: &mut Vec<UnmappedItem>) -> bool {
     if val.is_null() {
         store.set_fullscreen(None);
         return false;
@@ -998,9 +1011,18 @@ fn import_fullscreen(
         return false;
     };
     let (Some(cx), Some(cy), Some(czoom)) = (
-        cam_obj.get("x").and_then(Value::as_f64).filter(|n| n.is_finite()),
-        cam_obj.get("y").and_then(Value::as_f64).filter(|n| n.is_finite()),
-        cam_obj.get("zoom").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0),
+        cam_obj
+            .get("x")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite()),
+        cam_obj
+            .get("y")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite()),
+        cam_obj
+            .get("zoom")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0),
     ) else {
         unmapped.push(UnmappedItem {
             key: "fullscreen.camera".to_string(),
@@ -1168,12 +1190,15 @@ fn import_agent_views(
             .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .to_string();
-        let filters = av_obj.get("filters").and_then(Value::as_object).map(|f_obj| {
-            f_obj
-                .iter()
-                .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
-                .collect::<BTreeMap<_, _>>()
-        });
+        let filters = av_obj
+            .get("filters")
+            .and_then(Value::as_object)
+            .map(|f_obj| {
+                f_obj
+                    .iter()
+                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .collect::<BTreeMap<_, _>>()
+            });
         store.set_agent_view(
             id,
             Some(AgentViewState {
@@ -1396,9 +1421,6 @@ mod tests {
         let g = store.group("g-1").expect("group kept");
         assert_eq!(g.layout, GroupLayout::Tile);
         assert!(g.split.is_none());
-        assert!(report
-            .unmapped
-            .iter()
-            .any(|u| u.key == "groups.g-1.split"));
+        assert!(report.unmapped.iter().any(|u| u.key == "groups.g-1.split"));
     }
 }

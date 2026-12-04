@@ -103,7 +103,11 @@ pub fn atlas_tables(dir: &Path) -> AtlasTables {
     let gm = SlugTexels::read(&dir.join("glyphmap.bin"), "G3GM");
     let cv = SlugTexels::read(&dir.join("curves.bin"), "G3CV");
     let trie = TrieTable::load(dir);
-    assert_eq!(trie.slot_count, gm.count(), "glyphmap/glyphs slot count mismatch");
+    assert_eq!(
+        trie.slot_count,
+        gm.count(),
+        "glyphmap/glyphs slot count mismatch"
+    );
     AtlasTables {
         glyphmap: glyphmap_texels(gm.width(), gm.height(), gm.payload()),
         curves: curve_texels(cv.width(), cv.height(), cv.payload()),
@@ -137,7 +141,12 @@ pub fn glyphmap_texels(width: u32, height: u32, payload: &[u32]) -> FloatTexture
             lane => exact_u32(v, "glyphmap", "slot", i / 4, LANES[lane]),
         })
         .collect();
-    FloatTexture { width, height, channels: 4, data }
+    FloatTexture {
+        width,
+        height,
+        channels: 4,
+        data,
+    }
 }
 
 /// The curve texture, two texels per curve, every lane exact.
@@ -149,7 +158,12 @@ pub fn curve_texels(width: u32, height: u32, payload: &[u32]) -> FloatTexture {
         .enumerate()
         .map(|(i, &v)| exact_u32(v, "curves", "texel", i / 4, LANES[i % 4]))
         .collect();
-    FloatTexture { width, height, channels: 4, data }
+    FloatTexture {
+        width,
+        height,
+        channels: 4,
+        data,
+    }
 }
 
 /// The group table, six texels per row, 1020 wide.
@@ -162,7 +176,11 @@ pub fn group_texels(rows: &[GroupRow]) -> FloatTexture {
 /// Write `rows` into a group table from group `first` on, and return the
 /// rectangle the write dirtied (`None` for no rows). Refuses a write past the
 /// texture's rows: growing it is a fresh [`group_texels`].
-pub fn write_group_rows(texture: &mut FloatTexture, first: u32, rows: &[GroupRow]) -> Option<TexelRect> {
+pub fn write_group_rows(
+    texture: &mut FloatTexture,
+    first: u32,
+    rows: &[GroupRow],
+) -> Option<TexelRect> {
     assert!(
         texture.width == GROUP_TABLE_WIDTH && texture.channels == 4,
         "group table: a {}x{} texture of {} channels is not one",
@@ -172,8 +190,12 @@ pub fn write_group_rows(texture: &mut FloatTexture, first: u32, rows: &[GroupRow
     );
     let end = first as usize + rows.len();
     let capacity = (texture.height * GROUPS_PER_ROW) as usize;
-    assert!(end <= capacity, "group table: rows {first}..{end} past its {capacity} rows");
-    texture.data[first as usize * 24..end * 24].copy_from_slice(bytemuck::cast_slice::<GroupRow, f32>(rows));
+    assert!(
+        end <= capacity,
+        "group table: rows {first}..{end} past its {capacity} rows"
+    );
+    texture.data[first as usize * 24..end * 24]
+        .copy_from_slice(bytemuck::cast_slice::<GroupRow, f32>(rows));
     group_rows_rect(first, end as u32)
 }
 
@@ -194,7 +216,12 @@ pub fn group_rows_rect(start: u32, end: u32) -> Option<TexelRect> {
             height: 1,
         }
     } else {
-        TexelRect { x: 0, y: first_row, width: GROUP_TABLE_WIDTH, height: last_row - first_row + 1 }
+        TexelRect {
+            x: 0,
+            y: first_row,
+            width: GROUP_TABLE_WIDTH,
+            height: last_row - first_row + 1,
+        }
     })
 }
 
@@ -249,7 +276,12 @@ pub fn override_texels(overrides: &[u32]) -> FloatTexture {
 /// (at least one row: a float texture of no texels is not a texture).
 fn zeroed(width: u32, channels: u32, texels: usize) -> FloatTexture {
     let height = texels.div_ceil(width as usize).max(1) as u32;
-    FloatTexture { width, height, channels, data: vec![0.0; (width * height * channels) as usize] }
+    FloatTexture {
+        width,
+        height,
+        channels,
+        data: vec![0.0; (width * height * channels) as usize],
+    }
 }
 
 fn assert_rgba_payload(table: &str, width: u32, height: u32, payload: &[u32]) {
@@ -285,12 +317,18 @@ mod tests {
     /// The inverse of an exact lane: the integer back, refusing a float that
     /// is not one (a lane that rounded, or was ever a bit pattern).
     fn back_u32(f: f32) -> u32 {
-        assert!(f >= 0.0 && f.fract() == 0.0 && f < EXACT_INT_LIMIT as f32, "{f} is not an exact u32 lane");
+        assert!(
+            f >= 0.0 && f.fract() == 0.0 && f < EXACT_INT_LIMIT as f32,
+            "{f} is not an exact u32 lane"
+        );
         f as u32
     }
 
     fn back_i32(f: f32) -> i32 {
-        assert!(f.fract() == 0.0 && f.abs() < EXACT_INT_LIMIT as f32, "{f} is not an exact i32 lane");
+        assert!(
+            f.fract() == 0.0 && f.abs() < EXACT_INT_LIMIT as f32,
+            "{f} is not an exact i32 lane"
+        );
         f as i32
     }
 
@@ -298,7 +336,13 @@ mod tests {
         t.data
             .iter()
             .enumerate()
-            .map(|(i, &f)| if i % 4 == 3 && f == NO_CELL_TEXEL { NO_CELL } else { back_u32(f) })
+            .map(|(i, &f)| {
+                if i % 4 == 3 && f == NO_CELL_TEXEL {
+                    NO_CELL
+                } else {
+                    back_u32(f)
+                }
+            })
             .collect()
     }
 
@@ -352,9 +396,15 @@ mod tests {
         let gm = SlugTexels::read(&dir.join("glyphmap.bin"), "G3GM");
         let cv = SlugTexels::read(&dir.join("curves.bin"), "G3CV");
 
-        assert_eq!((tables.glyphmap.width, tables.glyphmap.height), (gm.width(), gm.height()));
+        assert_eq!(
+            (tables.glyphmap.width, tables.glyphmap.height),
+            (gm.width(), gm.height())
+        );
         assert_eq!(back_glyphmap(&tables.glyphmap), gm.payload(), "glyph map");
-        assert_eq!((tables.curves.width, tables.curves.height), (cv.width(), cv.height()));
+        assert_eq!(
+            (tables.curves.width, tables.curves.height),
+            (cv.width(), cv.height())
+        );
         let curves: Vec<u32> = tables.curves.data.iter().map(|&f| back_u32(f)).collect();
         assert_eq!(curves, cv.payload(), "curves");
 
@@ -364,14 +414,32 @@ mod tests {
         let slot = |g: usize| &tables.glyphmap.data[g * 4..][..4];
         assert_eq!(slot(34), [557.0, 14.0, 0.0, 0.0]);
         assert_eq!(slot(3839), [0.0, 0.0, 1.0, 487.0]);
-        assert_eq!(&tables.curves.data[557 * 8..][..8], [55137.0, 17372.0, 51458.0, 22768.0, 47778.0, 28163.0, 0.0, 0.0]);
-        let no_cell = tables.glyphmap.data.iter().skip(3).step_by(4).filter(|&&f| f == NO_CELL_TEXEL).count();
-        assert!(no_cell > 0, "the shipped glyph map carries no NO_CELL slot: the remap went unexercised");
+        assert_eq!(
+            &tables.curves.data[557 * 8..][..8],
+            [55137.0, 17372.0, 51458.0, 22768.0, 47778.0, 28163.0, 0.0, 0.0]
+        );
+        let no_cell = tables
+            .glyphmap
+            .data
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .filter(|&&f| f == NO_CELL_TEXEL)
+            .count();
+        assert!(
+            no_cell > 0,
+            "the shipped glyph map carries no NO_CELL slot: the remap went unexercised"
+        );
 
         let advances = atlas::slot_advances(&TrieTable::load(&dir));
         assert_eq!(tables.glyph_advances.channels, 1);
-        assert!(texture_eq_bits(&tables.glyph_advances.data[..advances.len()], &advances), "advances, bit for bit");
-        assert!(tables.glyph_advances.data[advances.len()..].iter().all(|&f| f == 0.0));
+        assert!(
+            texture_eq_bits(&tables.glyph_advances.data[..advances.len()], &advances),
+            "advances, bit for bit"
+        );
+        assert!(tables.glyph_advances.data[advances.len()..]
+            .iter()
+            .all(|&f| f == 0.0));
     }
 
     #[test]
@@ -396,7 +464,10 @@ mod tests {
             ..ItemParamsGpu::default()
         };
         let items = item_texels(&[item]);
-        let int_lanes: Vec<f32> = [8, 9, 10, 11, 12, 14, 15].iter().map(|&l| items.data[l]).collect();
+        let int_lanes: Vec<f32> = [8, 9, 10, 11, 12, 14, 15]
+            .iter()
+            .map(|&l| items.data[l])
+            .collect();
         assert_no_bit_sourced_lane("item_table", &int_lanes);
     }
 
@@ -405,9 +476,31 @@ mod tests {
         let top = EXACT_INT_LIMIT - 1;
         // Glyph map: every lane at each edge, NO_CELL in emoji_cell.
         let mut gm = vec![0u32; 1024 * 4];
-        gm[..16].copy_from_slice(&[0, 0, 0, 0, top, top, top, top, 65_535, 65_535, 1, NO_CELL, 82_207, 468, 1, 3984]);
+        gm[..16].copy_from_slice(&[
+            0, 0, 0, 0, top, top, top, top, 65_535, 65_535, 1, NO_CELL, 82_207, 468, 1, 3984,
+        ]);
         let t = glyphmap_texels(1024, 1, &gm);
-        assert_eq!(&t.data[..16], [0.0, 0.0, 0.0, 0.0, 16_777_215.0, 16_777_215.0, 16_777_215.0, 16_777_215.0, 65_535.0, 65_535.0, 1.0, -1.0, 82_207.0, 468.0, 1.0, 3984.0]);
+        assert_eq!(
+            &t.data[..16],
+            [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                16_777_215.0,
+                16_777_215.0,
+                16_777_215.0,
+                16_777_215.0,
+                65_535.0,
+                65_535.0,
+                1.0,
+                -1.0,
+                82_207.0,
+                468.0,
+                1.0,
+                3984.0
+            ]
+        );
         assert_eq!(back_glyphmap(&t), gm);
 
         let mut cv = vec![0u32; 1024 * 4];
@@ -418,7 +511,10 @@ mod tests {
         let overrides = [0, 1, 4095, 65_535, top];
         let t = override_texels(&overrides);
         assert_eq!((t.width, t.height, t.channels), (1024, 1, 1));
-        assert_eq!(t.data[..5].iter().map(|&f| back_u32(f)).collect::<Vec<_>>(), overrides);
+        assert_eq!(
+            t.data[..5].iter().map(|&f| back_u32(f)).collect::<Vec<_>>(),
+            overrides
+        );
         // The Derived field's full table (index 0 "none" .. OVERRIDE_MAX).
         let full = override_texels(&vec![7; glyph_field_derived::OVERRIDE_MAX as usize + 1]);
         assert_eq!((full.width, full.height), (1024, 4));
@@ -464,7 +560,11 @@ mod tests {
         let t = item_texels(&items);
         assert_eq!((t.width, t.height, t.channels), (1024, 1, 4));
         let back = back_items(&t, items.len());
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&back), bytemuck::cast_slice::<_, u8>(&items), "bit for bit");
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&back),
+            bytemuck::cast_slice::<_, u8>(&items),
+            "bit for bit"
+        );
         // 257 items need a second row: 256 a row.
         assert_eq!(item_texels(&vec![ItemParamsGpu::default(); 257]).height, 2);
     }
@@ -473,31 +573,119 @@ mod tests {
     fn group_table_round_trips_and_names_its_dirty_rect() {
         let row = |g: u32| {
             let f = g as f32;
-            GroupRow { cols: [[f, -f, 0.5, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 0.25, f32::MIN_POSITIVE, 1.0], [2.0, 2.0, 2.0, 0.0], [1e10, -1e10, 1.0, 0.0], [0.1, 0.2, 0.3, f]] }
+            GroupRow {
+                cols: [
+                    [f, -f, 0.5, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 0.25, f32::MIN_POSITIVE, 1.0],
+                    [2.0, 2.0, 2.0, 0.0],
+                    [1e10, -1e10, 1.0, 0.0],
+                    [0.1, 0.2, 0.3, f],
+                ],
+            }
         };
         let rows: Vec<GroupRow> = (0..400).map(row).collect();
         let mut t = group_texels(&rows);
-        assert_eq!((t.width, t.height, t.channels), (1020, 3, 4), "170 groups a row");
+        assert_eq!(
+            (t.width, t.height, t.channels),
+            (1020, 3, 4),
+            "170 groups a row"
+        );
         let back: &[GroupRow] = bytemuck::cast_slice(&t.data[..rows.len() * 24]);
-        assert_eq!(bytemuck::cast_slice::<_, u8>(back), bytemuck::cast_slice::<_, u8>(&rows), "bit for bit");
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(back),
+            bytemuck::cast_slice::<_, u8>(&rows),
+            "bit for bit"
+        );
         // Group 170 starts texture row 1 at x 0: no group straddles a row.
         assert_eq!(t.data[(1020 * 4)..][..4], [170.0, -170.0, 0.5, 0.0]);
 
         let moved = [row(1000), row(1001)];
-        assert_eq!(write_group_rows(&mut t, 168, &moved), Some(TexelRect { x: 1008, y: 0, width: 12, height: 1 }));
-        assert_eq!(write_group_rows(&mut t, 169, &moved), Some(TexelRect { x: 0, y: 0, width: 1020, height: 2 }));
+        assert_eq!(
+            write_group_rows(&mut t, 168, &moved),
+            Some(TexelRect {
+                x: 1008,
+                y: 0,
+                width: 12,
+                height: 1
+            })
+        );
+        assert_eq!(
+            write_group_rows(&mut t, 169, &moved),
+            Some(TexelRect {
+                x: 0,
+                y: 0,
+                width: 1020,
+                height: 2
+            })
+        );
         let back: &[GroupRow] = bytemuck::cast_slice(&t.data[168 * 24..171 * 24]);
         let expected = [row(1000), row(1000), row(1001)];
-        assert_eq!(bytemuck::cast_slice::<_, u8>(back), bytemuck::cast_slice::<_, u8>(&expected));
-        assert_eq!(t.data[171 * 24], 171.0, "the row after the write is untouched");
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(back),
+            bytemuck::cast_slice::<_, u8>(&expected)
+        );
+        assert_eq!(
+            t.data[171 * 24],
+            171.0,
+            "the row after the write is untouched"
+        );
         assert_eq!(write_group_rows(&mut t, 5, &[]), None);
 
-        assert_eq!(group_rows_rect(0, 1), Some(TexelRect { x: 0, y: 0, width: 6, height: 1 }));
-        assert_eq!(group_rows_rect(3, 5), Some(TexelRect { x: 18, y: 0, width: 12, height: 1 }));
-        assert_eq!(group_rows_rect(169, 170), Some(TexelRect { x: 1014, y: 0, width: 6, height: 1 }));
-        assert_eq!(group_rows_rect(170, 171), Some(TexelRect { x: 0, y: 1, width: 6, height: 1 }));
-        assert_eq!(group_rows_rect(169, 171), Some(TexelRect { x: 0, y: 0, width: 1020, height: 2 }));
-        assert_eq!(group_rows_rect(10, 400), Some(TexelRect { x: 0, y: 0, width: 1020, height: 3 }));
+        assert_eq!(
+            group_rows_rect(0, 1),
+            Some(TexelRect {
+                x: 0,
+                y: 0,
+                width: 6,
+                height: 1
+            })
+        );
+        assert_eq!(
+            group_rows_rect(3, 5),
+            Some(TexelRect {
+                x: 18,
+                y: 0,
+                width: 12,
+                height: 1
+            })
+        );
+        assert_eq!(
+            group_rows_rect(169, 170),
+            Some(TexelRect {
+                x: 1014,
+                y: 0,
+                width: 6,
+                height: 1
+            })
+        );
+        assert_eq!(
+            group_rows_rect(170, 171),
+            Some(TexelRect {
+                x: 0,
+                y: 1,
+                width: 6,
+                height: 1
+            })
+        );
+        assert_eq!(
+            group_rows_rect(169, 171),
+            Some(TexelRect {
+                x: 0,
+                y: 0,
+                width: 1020,
+                height: 2
+            })
+        );
+        assert_eq!(
+            group_rows_rect(10, 400),
+            Some(TexelRect {
+                x: 0,
+                y: 0,
+                width: 1020,
+                height: 3
+            })
+        );
         assert_eq!(group_rows_rect(7, 7), None);
         assert_eq!(group_texels(&[]).height, 1);
     }
@@ -528,14 +716,32 @@ mod tests {
         );
         let mut cv = vec![0u32; 1024 * 4];
         cv[9 * 4 + 2] = EXACT_INT_LIMIT;
-        assert!(refused(&|| drop(curve_texels(1024, 1, &cv))).starts_with("curves: texel 9 z = 16777216"));
-        assert!(refused(&|| drop(override_texels(&[0, 3, EXACT_INT_LIMIT]))).starts_with("group_overrides: override 2 group = 16777216"));
+        assert!(refused(&|| drop(curve_texels(1024, 1, &cv)))
+            .starts_with("curves: texel 9 z = 16777216"));
+        assert!(refused(&|| drop(override_texels(&[0, 3, EXACT_INT_LIMIT])))
+            .starts_with("group_overrides: override 2 group = 16777216"));
         let item = |p: ItemParamsGpu| move || drop(item_texels(&[ItemParamsGpu::default(), p]));
         let limit = EXACT_INT_LIMIT as i32;
-        assert!(refused(&item(ItemParamsGpu { page_rows: limit, ..Default::default() })).starts_with("item_table: item 1 page_rows = 16777216"));
-        assert!(refused(&item(ItemParamsGpu { scroll_rows: -limit, ..Default::default() })).starts_with("item_table: item 1 scroll_rows = -16777216"));
-        assert!(refused(&item(ItemParamsGpu { group: EXACT_INT_LIMIT, ..Default::default() })).starts_with("item_table: item 1 group = 16777216"));
-        assert!(refused(&item(ItemParamsGpu { page_cols: i32::MIN, ..Default::default() })).starts_with("item_table: item 1 page_cols"));
+        assert!(refused(&item(ItemParamsGpu {
+            page_rows: limit,
+            ..Default::default()
+        }))
+        .starts_with("item_table: item 1 page_rows = 16777216"));
+        assert!(refused(&item(ItemParamsGpu {
+            scroll_rows: -limit,
+            ..Default::default()
+        }))
+        .starts_with("item_table: item 1 scroll_rows = -16777216"));
+        assert!(refused(&item(ItemParamsGpu {
+            group: EXACT_INT_LIMIT,
+            ..Default::default()
+        }))
+        .starts_with("item_table: item 1 group = 16777216"));
+        assert!(refused(&item(ItemParamsGpu {
+            page_cols: i32::MIN,
+            ..Default::default()
+        }))
+        .starts_with("item_table: item 1 page_cols"));
     }
 
     /// NO_CELL is a sentinel in the emoji_cell lane only; anywhere else it is

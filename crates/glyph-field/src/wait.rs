@@ -24,8 +24,16 @@ use std::time::Duration;
 /// Past `limit`, naming `what` and the limit: a device that does not finish
 /// a submission in that time is treated as hung, never waited on forever.
 /// On any other poll error, naming `what` and the error.
-pub fn wait_for(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>, limit: Duration, what: &str) {
-    match device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: Some(limit) }) {
+pub fn wait_for(
+    device: &wgpu::Device,
+    submission: Option<wgpu::SubmissionIndex>,
+    limit: Duration,
+    what: &str,
+) {
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: submission,
+        timeout: Some(limit),
+    }) {
         Ok(_) => {}
         Err(wgpu::PollError::Timeout) => panic!(
             "GPU wait timed out after {} s: {what}. The device did not finish the submission in \

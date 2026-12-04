@@ -82,7 +82,8 @@ impl GlyphRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        ctx.queue.write_buffer(&group_buf, 0, bytemuck::cast_slice(&scene.nodes.rows()));
+        ctx.queue
+            .write_buffer(&group_buf, 0, bytemuck::cast_slice(&scene.nodes.rows()));
 
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             // Stage L (L1): the widened FrameUniform buffer (104 B) — binds to
@@ -92,11 +93,14 @@ impl GlyphRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let emoji_view = atlas_gpu.emoji.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("emoji sheet view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let emoji_view = atlas_gpu
+            .emoji
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                label: Some("emoji sheet view"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("glyph params"),
             contents: bytemuck::bytes_of(&params),
@@ -119,7 +123,10 @@ impl GlyphRenderer {
         let mesh_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh frame bg"),
             layout: &mesh_frame_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buf.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buf.as_entire_binding(),
+            }],
         });
         let mesh_pipeline = RefCell::new(MeshPipeline::new(device, POOL_FORMAT, &mesh_frame_bgl));
 
@@ -167,16 +174,25 @@ impl GlyphRenderer {
         // Stage L (L4): create selection mask pipeline unconditionally so both
         // windowed platforms (Metal Bgra8UnormSrgb and Linux/Vulkan Rgba8UnormSrgb)
         // render selection visuals.
-        let mask_pipeline = Some(field.create_mask_pipeline(device, MASK_FORMAT, SCENE_SAMPLE_COUNT));
+        let mask_pipeline =
+            Some(field.create_mask_pipeline(device, MASK_FORMAT, SCENE_SAMPLE_COUNT));
 
         let face_instances = scene.library_faces.as_ref().map(|f| f.buffer(device));
-        let regions = scene.library_regions.as_ref().map(|r| RegionsGpu::new(device, &camera_buf, POOL_FORMAT, r));
+        let regions = scene
+            .library_regions
+            .as_ref()
+            .map(|r| RegionsGpu::new(device, &camera_buf, POOL_FORMAT, r));
         // The backdrop pass draws the CPU cull's survivors; no cull, no pass.
         // Stage L (L3): the backdrop pipeline renders into the pool.
-        let backdrops = scene
-            .cull
-            .as_ref()
-            .map(|c| BackdropGpu::new(device, POOL_FORMAT, DEPTH_FORMAT, &camera_buf, c.segments.len() as u32));
+        let backdrops = scene.cull.as_ref().map(|c| {
+            BackdropGpu::new(
+                device,
+                POOL_FORMAT,
+                DEPTH_FORMAT,
+                &camera_buf,
+                c.segments.len() as u32,
+            )
+        });
         // Stage L (L3): the composite machinery (persistent half). The
         // pooled target itself is sized by the first frame's target.
         let composite = pipelines::build_composite_state(device, color_format, mask_pipeline);

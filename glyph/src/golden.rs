@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::manifest::{Artifact, Class, GoldenView, Manifest};
 use crate::bounded::sh_within;
+use crate::manifest::{Artifact, Class, GoldenView, Manifest};
 use crate::paths::{gpu_key, gpu_profile, keep, keep_file, native, resolve_gpu, root, step, sweep};
 
 /// A golden equivalent's file-name tag: its arguments' alphanumerics, runs
@@ -38,12 +38,20 @@ fn shot_path(name: &str, equivalent: Option<&str>) -> PathBuf {
 /// than all of them while iterating. Err names a view that is not declared: a filter that selects
 /// nothing must not pass.
 fn views(m: &Manifest) -> Result<Vec<&GoldenView>, String> {
-    let Some(names) = std::env::var("GLYPH_GOLDEN_VIEWS").ok().filter(|n| !n.is_empty()) else {
+    let Some(names) = std::env::var("GLYPH_GOLDEN_VIEWS")
+        .ok()
+        .filter(|n| !n.is_empty())
+    else {
         return Ok(m.golden_view.iter().collect());
     };
     names
         .split(',')
-        .map(|n| m.golden_view.iter().find(|v| v.name == n).ok_or_else(|| format!("GLYPH_GOLDEN_VIEWS names {n:?}, which is no golden_view")))
+        .map(|n| {
+            m.golden_view
+                .iter()
+                .find(|v| v.name == n)
+                .ok_or_else(|| format!("GLYPH_GOLDEN_VIEWS names {n:?}, which is no golden_view"))
+        })
         .collect()
 }
 
@@ -79,13 +87,31 @@ fn render_views(m: &Manifest, equivalents: &[&str]) -> bool {
             );
             let under = eq.map(|e| format!(" under {e}")).unwrap_or_default();
             if let Some(record) = &o.timed_out {
-                let evidence = format!("{}\n\n== timed out after {} s; where it was, before the kill\n{record}", o.out, limit.as_secs());
-                println!("FAIL  {}{under} render timed out after {} s", v.name, limit.as_secs());
-                println!("      its output and stacks kept: {}", keep(&format!("{}{under} timed out", v.name), &evidence));
+                let evidence = format!(
+                    "{}\n\n== timed out after {} s; where it was, before the kill\n{record}",
+                    o.out,
+                    limit.as_secs()
+                );
+                println!(
+                    "FAIL  {}{under} render timed out after {} s",
+                    v.name,
+                    limit.as_secs()
+                );
+                println!(
+                    "      its output and stacks kept: {}",
+                    keep(&format!("{}{under} timed out", v.name), &evidence)
+                );
                 ok = false;
             } else if !o.ok {
-                println!("FAIL  {}{under} render errored — {}", v.name, o.out.lines().last().unwrap_or(""));
-                println!("      output kept: {}", keep(&format!("{}{under}", v.name), &o.out));
+                println!(
+                    "FAIL  {}{under} render errored — {}",
+                    v.name,
+                    o.out.lines().last().unwrap_or("")
+                );
+                println!(
+                    "      output kept: {}",
+                    keep(&format!("{}{under}", v.name), &o.out)
+                );
                 ok = false;
             }
         }
@@ -96,8 +122,15 @@ fn render_views(m: &Manifest, equivalents: &[&str]) -> bool {
 /// The directory a golden set lives in for `key`, from the artifact's own
 /// declared outputs rather than a second spelling of the path here.
 fn golden_dir(a: &Artifact, key: &str) -> PathBuf {
-    let first = a.outputs.first().expect("a golden artifact declares outputs");
-    root().join(first.replace("{gpu}", key)).parent().unwrap().to_path_buf()
+    let first = a
+        .outputs
+        .first()
+        .expect("a golden artifact declares outputs");
+    root()
+        .join(first.replace("{gpu}", key))
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 /// Provenance: the record beside a golden set versus the adapter that is
@@ -110,7 +143,10 @@ fn adapter_note(key: &str, dir: &Path) {
     match std::fs::read_to_string(&rec) {
         Err(_) => {
             println!("NOTE  no ADAPTER.txt recorded for the {key} golden set. On the machine the");
-            println!("      baselines came from:  target/release/glyph3d-native --gpu-profile > {}", rec.strip_prefix(root()).unwrap_or(&rec).display());
+            println!(
+                "      baselines came from:  target/release/glyph3d-native --gpu-profile > {}",
+                rec.strip_prefix(root()).unwrap_or(&rec).display()
+            );
         }
         Ok(recorded) if recorded == live => {}
         Ok(recorded) => {
@@ -126,7 +162,11 @@ fn adapter_note(key: &str, dir: &Path) {
 /// `inner`: the run is `glyph test --inner`, so the equivalents declared
 /// merge tier (`golden_equivalents_merge`) are skipped, each named.
 pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
-    let a = m.artifact.values().find(|a| a.class == Class::Golden).unwrap();
+    let a = m
+        .artifact
+        .values()
+        .find(|a| a.class == Class::Golden)
+        .unwrap();
     let Some(key) = gpu_key() else {
         println!("FAIL  pixel-ab — the renderer did not answer --gpu-key, so this host's golden set is unknown");
         return false;
@@ -139,7 +179,9 @@ pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
         .map(String::as_str)
         .partition(|e| !inner || !m.settings.golden_equivalents_merge.iter().any(|x| x == e));
     for e in &skipped {
-        println!("SKIP  every view under {e} — a merge-tier equivalent: runs in a full `glyph test`");
+        println!(
+            "SKIP  every view under {e} — a merge-tier equivalent: runs in a full `glyph test`"
+        );
     }
     if !render_views(m, &equivalents) {
         return false;
@@ -165,8 +207,13 @@ pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
                 if golden == std::fs::read(&shot).ok() {
                     println!("PASS  {}.png BYTE-EQUAL ({key})", v.name)
                 } else {
-                    println!("FAIL  {}.png diverges from baseline — the renderer changed.", v.name);
-                    println!("      If that was intended, re-baseline by hand and say so in the commit.");
+                    println!(
+                        "FAIL  {}.png diverges from baseline — the renderer changed.",
+                        v.name
+                    );
+                    println!(
+                        "      If that was intended, re-baseline by hand and say so in the commit."
+                    );
                     println!("      the frame kept: {}", keep_file(&v.name, &shot));
                     ok = false;
                 }
@@ -181,11 +228,16 @@ pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
                     let shot_eq = shot_path(&v.name, Some(eq));
                     let equal = golden == std::fs::read(&shot_eq).ok();
                     match (v.exemption(eq), equal) {
-                        (None, true) => println!("PASS  {}.png BYTE-EQUAL under {eq} ({key})", v.name),
+                        (None, true) => {
+                            println!("PASS  {}.png BYTE-EQUAL under {eq} ({key})", v.name)
+                        }
                         (None, false) => {
                             println!("FAIL  {}.png diverges from baseline under {eq} — that variant no longer", v.name);
                             println!("      renders what the plain view does.");
-                            println!("      the frame kept: {}", keep_file(&format!("{} {eq}", v.name), &shot_eq));
+                            println!(
+                                "      the frame kept: {}",
+                                keep_file(&format!("{} {eq}", v.name), &shot_eq)
+                            );
                             ok = false;
                         }
                         (Some(why), true) => {
@@ -198,7 +250,10 @@ pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
                                 }
                                 _ => "frames of different size or unreadable".to_string(),
                             };
-                            println!("NOTE  {}.png under {eq}: EXEMPT, {distance} — {why}", v.name);
+                            println!(
+                                "NOTE  {}.png under {eq}: EXEMPT, {distance} — {why}",
+                                v.name
+                            );
                         }
                     }
                 }
@@ -212,17 +267,27 @@ pub(crate) fn verify_golden(m: &Manifest, inner: bool) -> bool {
     if !missing.is_empty() {
         let rel = |p: &Path| p.strip_prefix(root()).unwrap_or(p).display().to_string();
         println!("      This host's key is {key} and no golden set exists for it. The frames it");
-        println!("      would be compared against are in {}/. Adopting them is a human act —", rel(&sweep()));
+        println!(
+            "      would be compared against are in {}/. Adopting them is a human act —",
+            rel(&sweep())
+        );
         println!("      look at them, and run `glyph drift` to see how far they sit from the");
         println!("      other sets — then:");
         println!("        mkdir -p {}", rel(&dir));
         println!(
             "        cp {}/{{{}}}.png {}/",
             rel(&sweep()),
-            m.golden_view.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(","),
+            m.golden_view
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
             rel(&dir)
         );
-        println!("        target/release/glyph3d-native --gpu-profile > {}/ADAPTER.txt", rel(&dir));
+        println!(
+            "        target/release/glyph3d-native --gpu-profile > {}/ADAPTER.txt",
+            rel(&dir)
+        );
         println!("      and say why in the commit.");
     } else {
         adapter_note(key, &dir);
@@ -239,19 +304,35 @@ fn png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut reader = png::Decoder::new(std::io::BufReader::new(file))
         .read_info()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let size = reader.output_buffer_size().ok_or_else(|| format!("{}: size overflow", path.display()))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| format!("{}: size overflow", path.display()))?;
     let mut buf = vec![0u8; size];
-    let info = reader.next_frame(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if info.bit_depth != png::BitDepth::Eight {
-        return Err(format!("{}: {:?} bit depth, expected 8", path.display(), info.bit_depth));
+        return Err(format!(
+            "{}: {:?} bit depth, expected 8",
+            path.display(),
+            info.bit_depth
+        ));
     }
     let px = (info.width * info.height) as usize;
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf[..px * 4].to_vec(),
-        png::ColorType::Rgb => {
-            buf[..px * 3].as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+        png::ColorType::Rgb => buf[..px * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        other => {
+            return Err(format!(
+                "{}: {other:?} colour type, expected RGB/RGBA",
+                path.display()
+            ))
         }
-        other => return Err(format!("{}: {other:?} colour type, expected RGB/RGBA", path.display())),
     };
     Ok((info.width, info.height, rgba))
 }
@@ -277,12 +358,28 @@ fn drift_stats(w: u32, h: u32, a: &[u8], b: &[u8]) -> Drift {
         .0
         .iter()
         .zip(b.as_chunks::<4>().0)
-        .map(|(p, q)| p.iter().zip(q).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0))
+        .map(|(p, q)| {
+            p.iter()
+                .zip(q)
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
     let high_at = |x: isize, y: isize| {
-        x >= 0 && y >= 0 && x < w as isize && y < h as isize && delta[y as usize * w + x as usize] >= DRIFT_HIGH
+        x >= 0
+            && y >= 0
+            && x < w as isize
+            && y < h as isize
+            && delta[y as usize * w + x as usize] >= DRIFT_HIGH
     };
-    let mut d = Drift { differing: 0, max_delta: 0, high: 0, isolated: 0, clustered: 0 };
+    let mut d = Drift {
+        differing: 0,
+        max_delta: 0,
+        high: 0,
+        isolated: 0,
+        clustered: 0,
+    };
     for y in 0..h {
         for x in 0..w {
             let v = delta[y * w + x];
@@ -294,10 +391,19 @@ fn drift_stats(w: u32, h: u32, a: &[u8], b: &[u8]) -> Drift {
             if v >= DRIFT_HIGH {
                 d.high += 1;
                 let (x, y) = (x as isize, y as isize);
-                let n = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
-                    .iter()
-                    .filter(|(dx, dy)| high_at(x + dx, y + dy))
-                    .count();
+                let n = [
+                    (-1, -1),
+                    (0, -1),
+                    (1, -1),
+                    (-1, 0),
+                    (1, 0),
+                    (-1, 1),
+                    (0, 1),
+                    (1, 1),
+                ]
+                .iter()
+                .filter(|(dx, dy)| high_at(x + dx, y + dy))
+                .count();
                 if n == 0 {
                     d.isolated += 1;
                 } else if n >= 3 {
@@ -315,12 +421,18 @@ fn drift_stats(w: u32, h: u32, a: &[u8], b: &[u8]) -> Drift {
 /// vendors is not a goal — this exists so that the day a cross-vendor
 /// difference stops looking like isolated edge flips, someone sees it.
 pub(crate) fn cmd_drift(m: &Manifest) -> bool {
-    let a = m.artifact.values().find(|a| a.class == Class::Golden).unwrap();
+    let a = m
+        .artifact
+        .values()
+        .find(|a| a.class == Class::Golden)
+        .unwrap();
     let Some(key) = gpu_key() else {
         println!("FAIL  the renderer did not answer --gpu-key; run `glyph build` first");
         return false;
     };
-    step(&format!("drift: this host ({key}) against the other golden sets"));
+    step(&format!(
+        "drift: this host ({key}) against the other golden sets"
+    ));
     if !render_views(m, &[]) {
         return false;
     }
@@ -336,7 +448,10 @@ pub(crate) fn cmd_drift(m: &Manifest) -> bool {
         .unwrap_or_default();
     others.sort();
     if others.is_empty() {
-        println!("NOTE  no other golden set under {} to compare against", base.display());
+        println!(
+            "NOTE  no other golden set under {} to compare against",
+            base.display()
+        );
         return true;
     }
     let mut ok = true;
@@ -344,10 +459,17 @@ pub(crate) fn cmd_drift(m: &Manifest) -> bool {
         let dir = base.join(other);
         let device = std::fs::read_to_string(dir.join("ADAPTER.txt"))
             .ok()
-            .and_then(|t| t.lines().find(|l| l.starts_with("device:")).map(|l| l.to_string()))
+            .and_then(|t| {
+                t.lines()
+                    .find(|l| l.starts_with("device:"))
+                    .map(|l| l.to_string())
+            })
             .unwrap_or_else(|| "device: (no ADAPTER.txt recorded)".to_string());
         println!("\n{other}  —  {device}");
-        println!("  {:<10} {:>9} {:>7} {:>5} {:>7} {:>9} {:>9}", "view", "differing", "%", "max", ">=16", "isolated", "clustered");
+        println!(
+            "  {:<10} {:>9} {:>7} {:>5} {:>7} {:>9} {:>9}",
+            "view", "differing", "%", "max", ">=16", "isolated", "clustered"
+        );
         let mut clustered_total = 0usize;
         for v in &m.golden_view {
             let mine = sweep().join(format!("{}.png", v.name));
@@ -365,7 +487,10 @@ pub(crate) fn cmd_drift(m: &Manifest) -> bool {
                 }
             };
             if (pa.0, pa.1) != (pb.0, pb.1) {
-                println!("  {:<10} FAIL size {}x{} vs {}x{}", v.name, pa.0, pa.1, pb.0, pb.1);
+                println!(
+                    "  {:<10} FAIL size {}x{} vs {}x{}",
+                    v.name, pa.0, pa.1, pb.0, pb.1
+                );
                 ok = false;
                 continue;
             }
@@ -373,7 +498,13 @@ pub(crate) fn cmd_drift(m: &Manifest) -> bool {
             let total = (pa.0 * pa.1) as f64;
             println!(
                 "  {:<10} {:>9} {:>6.2}% {:>5} {:>7} {:>9} {:>9}",
-                v.name, d.differing, 100.0 * d.differing as f64 / total, d.max_delta, d.high, d.isolated, d.clustered
+                v.name,
+                d.differing,
+                100.0 * d.differing as f64 / total,
+                d.max_delta,
+                d.high,
+                d.isolated,
+                d.clustered
             );
             clustered_total += d.clustered;
         }
@@ -400,6 +531,10 @@ mod tests {
         let plain = shot_path("text", None);
         let derived = shot_path("text", Some("--field-mode derived"));
         assert_ne!(plain, derived);
-        assert!(derived.ends_with("text@field-mode-derived.png"), "{}", derived.display());
+        assert!(
+            derived.ends_with("text@field-mode-derived.png"),
+            "{}",
+            derived.display()
+        );
     }
 }

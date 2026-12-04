@@ -130,7 +130,12 @@ impl Library {
         let tree = build_tree(&files);
         let volumes = HashMap::new();
         let p = plan(&tree, &files, &opts, &volumes, settings.form);
-        let zone_dirs = p.dirs.iter().enumerate().map(|(i, d)| (format!("dir:{}", d.path), i)).collect();
+        let zone_dirs = p
+            .dirs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (format!("dir:{}", d.path), i))
+            .collect();
         let face = settings.page_faces.then_some(FaceSpec {
             size: [opts.page_w as f32, opts.page_h as f32],
             gap: settings.page_face_gap,
@@ -167,26 +172,44 @@ impl Library {
     /// mounts, their local rows reset to the identity, their group rows
     /// kept; without, fresh file nodes are made, routing to group row i.
     /// Interior nodes route to no group row.
-    pub fn insert_nodes(&self, t: &mut NodeTables, parent: Option<NodeHandle>, files: Option<&[NodeHandle]>) -> LibNodes {
+    pub fn insert_nodes(
+        &self,
+        t: &mut NodeTables,
+        parent: Option<NodeHandle>,
+        files: Option<&[NodeHandle]>,
+    ) -> LibNodes {
         let id = Appearance::IDENTITY;
-        let root = t.insert(parent, Similarity::IDENTITY, id).expect("the parent is live");
+        let root = t
+            .insert(parent, Similarity::IDENTITY, id)
+            .expect("the parent is live");
         let mut dir: Vec<NodeHandle> = Vec::with_capacity(self.plan.dirs.len());
         let mut volume = Vec::with_capacity(self.plan.dirs.len());
         for (d, at) in self.plan.dirs.iter().zip(&self.dir_at) {
             let p = d.parent.map_or(root, |i| dir[i]);
-            let h = t.insert(Some(p), Similarity::from_translation(v3(*at)), id).expect("live");
+            let h = t
+                .insert(Some(p), Similarity::from_translation(v3(*at)), id)
+                .expect("live");
             dir.push(h);
-            volume.push(
-                (!d.books.is_empty())
-                    .then(|| t.insert(Some(h), Similarity::from_translation(v3(d.volume_pos)), id).expect("live")),
-            );
+            volume.push((!d.books.is_empty()).then(|| {
+                t.insert(Some(h), Similarity::from_translation(v3(d.volume_pos)), id)
+                    .expect("live")
+            }));
         }
         let n = self.files.len();
-        let (mut sheet, mut mount, mut file) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut sheet, mut mount, mut file) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         for (i, (fp, at)) in self.plan.files.iter().zip(&self.sheet_at).enumerate() {
             let vol = volume[fp.dir].expect("a directory with a file has a volume");
-            let sh = t.insert(Some(vol), Similarity::from_translation(v3(*at)), id).expect("live");
-            let m = Similarity { scale: fp.fit.scale as f32, ..Similarity::from_translation(v3(fp.fit.mount)) };
+            let sh = t
+                .insert(Some(vol), Similarity::from_translation(v3(*at)), id)
+                .expect("live");
+            let m = Similarity {
+                scale: fp.fit.scale as f32,
+                ..Similarity::from_translation(v3(fp.fit.mount))
+            };
             let mt = t.insert(Some(sh), m, id).expect("live");
             let f = match files {
                 Some(fs) => {
@@ -208,14 +231,25 @@ impl Library {
             mount.push(mt);
             file.push(f);
         }
-        LibNodes { root, dir, volume, sheet, mount, file }
+        LibNodes {
+            root,
+            dir,
+            volume,
+            sheet,
+            mount,
+            file,
+        }
     }
 
     /// Move the library onto the scene's tables: `files[i]` (file i's group
     /// node) is reparented under its mount, and the library keeps the
     /// handles it eases.
     pub fn attach(&mut self, t: &mut NodeTables, parent: Option<NodeHandle>, files: &[NodeHandle]) {
-        assert_eq!(files.len(), self.files.len(), "one group node per library file");
+        assert_eq!(
+            files.len(),
+            self.files.len(),
+            "one group node per library file"
+        );
         self.nodes = Some(self.insert_nodes(t, parent, Some(files)));
     }
 
@@ -230,7 +264,11 @@ impl Library {
 
     /// Directories that hold files (one volume each).
     pub fn volume_count(&self) -> usize {
-        self.plan.dirs.iter().filter(|d| !d.books.is_empty()).count()
+        self.plan
+            .dirs
+            .iter()
+            .filter(|d| !d.books.is_empty())
+            .count()
     }
 
     /// The directory node a zone id (`dir:<path>`) names, once attached.
@@ -273,13 +311,29 @@ impl Library {
     /// the same delta added to its user offset, so no later plan undoes it.
     /// Mid-ease, its ease carries on from where the drag put it toward a
     /// target moved by the same delta. Returns the node written.
-    pub fn move_zone(&mut self, t: &mut NodeTables, zone_id: &str, d: [f32; 3]) -> Option<NodeHandle> {
+    pub fn move_zone(
+        &mut self,
+        t: &mut NodeTables,
+        zone_id: &str,
+        d: [f32; 3],
+    ) -> Option<NodeHandle> {
         let di = *self.zone_dirs.get(zone_id)?;
         let h = self.nodes.as_ref()?.dir[di];
         let dl = t.parent_world(h).ok()?.world_delta_to_local(d);
         let l = t.local(h).ok()?;
-        let moved = [l.translation[0] + dl[0], l.translation[1] + dl[1], l.translation[2] + dl[2]];
-        t.set_local(h, Similarity { translation: moved, ..l }).ok()?;
+        let moved = [
+            l.translation[0] + dl[0],
+            l.translation[1] + dl[1],
+            l.translation[2] + dl[2],
+        ];
+        t.set_local(
+            h,
+            Similarity {
+                translation: moved,
+                ..l
+            },
+        )
+        .ok()?;
         self.dir_user[di] = add(self.dir_user[di], dl.map(f64::from));
         self.dir_at[di] = moved.map(f64::from);
         Some(h)
@@ -287,9 +341,16 @@ impl Library {
 
     /// The world rect of a page (its sheet's world centre ± half a page),
     /// from the sheet node's CURRENT world (O(depth)).
-    pub fn page_world_rect(&self, t: &NodeTables, sheet: NodeHandle) -> Option<([f32; 3], [f32; 3])> {
+    pub fn page_world_rect(
+        &self,
+        t: &NodeTables,
+        sheet: NodeHandle,
+    ) -> Option<([f32; 3], [f32; 3])> {
         let c = t.world(sheet).ok()?.0.translation;
-        let (hw, hh) = ((self.opts.page_w / 2.0) as f32, (self.opts.page_h / 2.0) as f32);
+        let (hw, hh) = (
+            (self.opts.page_w / 2.0) as f32,
+            (self.opts.page_h / 2.0) as f32,
+        );
         Some(([c[0] - hw, c[1] - hh, c[2]], [c[0] + hw, c[1] + hh, c[2]]))
     }
 
@@ -298,20 +359,28 @@ impl Library {
     fn scope(&self, picked: Option<usize>) -> Vec<usize> {
         match picked.and_then(|f| self.plan.files.get(f)) {
             Some(fp) => vec![fp.dir],
-            None => (0..self.plan.dirs.len()).filter(|&d| !self.plan.dirs[d].books.is_empty()).collect(),
+            None => (0..self.plan.dirs.len())
+                .filter(|&d| !self.plan.dirs[d].books.is_empty())
+                .collect(),
         }
     }
 
     fn state_of(&self, d: usize) -> VolumeState {
         let dp = &self.plan.dirs[d];
-        VolumeState { head: dp.head, form: dp.form }
+        VolumeState {
+            head: dp.head,
+            form: dp.form,
+        }
     }
 
     /// Turn the volumes in scope. Only a `z` stack pages (the shelf and the
     /// pile show every book at once).
     pub fn page(&mut self, t: &NodeTables, picked: Option<usize>, cmd: Page) -> String {
         if self.opts.stack != Stack::Z {
-            return format!("library: stack is {:?} — only a z stack (volumes) pages", self.opts.stack);
+            return format!(
+                "library: stack is {:?} — only a z stack (volumes) pages",
+                self.opts.stack
+            );
         }
         let scope = self.scope(picked);
         let mut turned = 0;
@@ -337,13 +406,20 @@ impl Library {
             let d = &self.plan.dirs[scope[0]];
             format!(" — '{}' page {}/{}", d.path, d.head + 1, d.books.len())
         });
-        format!("library: {cmd:?} turned {turned} of {} volume(s){}", scope.len(), one.unwrap_or_default())
+        format!(
+            "library: {cmd:?} turned {turned} of {} volume(s){}",
+            scope.len(),
+            one.unwrap_or_default()
+        )
     }
 
     /// Set or toggle the form of the volumes in scope (each toggles its own).
     pub fn form(&mut self, t: &NodeTables, picked: Option<usize>, cmd: FormCmd) -> String {
         if self.opts.stack != Stack::Z {
-            return format!("library: stack is {:?} — forms are a z stack's (volumes)", self.opts.stack);
+            return format!(
+                "library: stack is {:?} — forms are a z stack's (volumes)",
+                self.opts.stack
+            );
         }
         let scope = self.scope(picked);
         for &d in &scope {
@@ -378,13 +454,22 @@ impl Library {
         self.opts.sort = sort;
         self.opts.reverse = reverse;
         self.replan(t);
-        format!("library: sort {sort:?}{}", if reverse { " reversed" } else { "" })
+        format!(
+            "library: sort {sort:?}{}",
+            if reverse { " reversed" } else { "" }
+        )
     }
 
     /// Recompute every target; each node's ease starts from its live local
     /// row (mid-ease, or dragged), so nothing teleports.
     fn replan(&mut self, t: &NodeTables) {
-        self.plan = plan(&self.tree, &self.files, &self.opts, &self.volumes, self.default_form);
+        self.plan = plan(
+            &self.tree,
+            &self.files,
+            &self.opts,
+            &self.volumes,
+            self.default_form,
+        );
         if let Some(n) = &self.nodes {
             let live = |h: NodeHandle| t.local(h).ok().map(|l| l.translation.map(f64::from));
             for (at, &h) in self.dir_at.iter_mut().zip(&n.dir) {
@@ -401,9 +486,14 @@ impl Library {
         // A node already at its target eases to no write (`ease_step`
         // returns it unmoved), so leaving it out changes nothing.
         let away = |at: &[[f64; 3]], target: &dyn Fn(usize) -> [f64; 3]| -> Vec<u32> {
-            (0..at.len()).filter(|&i| at[i] != target(i)).map(|i| i as u32).collect()
+            (0..at.len())
+                .filter(|&i| at[i] != target(i))
+                .map(|i| i as u32)
+                .collect()
         };
-        self.dir_active = away(&self.dir_at, &|d| add(self.plan.dirs[d].pos, self.dir_user[d]));
+        self.dir_active = away(&self.dir_at, &|d| {
+            add(self.plan.dirs[d].pos, self.dir_user[d])
+        });
         self.sheet_active = away(&self.sheet_at, &|f| self.plan.files[f].slot);
         self.animating = true;
     }
@@ -426,21 +516,50 @@ impl Library {
             if did {
                 *at = next;
                 let l = t.local(h).expect("library nodes stay live");
-                t.set_local(h, Similarity { translation: v3(next), ..l }).expect("live");
+                t.set_local(
+                    h,
+                    Similarity {
+                        translation: v3(next),
+                        ..l
+                    },
+                )
+                .expect("live");
                 moved.push(h);
             }
             next != target
         };
-        let (dir_at, sheet_at, plan, user) = (&mut self.dir_at, &mut self.sheet_at, &self.plan, &self.dir_user);
+        let (dir_at, sheet_at, plan, user) = (
+            &mut self.dir_at,
+            &mut self.sheet_at,
+            &self.plan,
+            &self.dir_user,
+        );
         self.dir_active.retain(|&d| {
             let d = d as usize;
-            step(&mut dir_at[d], add(plan.dirs[d].pos, user[d]), nodes.dir[d], t)
+            step(
+                &mut dir_at[d],
+                add(plan.dirs[d].pos, user[d]),
+                nodes.dir[d],
+                t,
+            )
         });
-        self.sheet_active.retain(|&f| step(&mut sheet_at[f as usize], plan.files[f as usize].slot, nodes.sheet[f as usize], t));
+        self.sheet_active.retain(|&f| {
+            step(
+                &mut sheet_at[f as usize],
+                plan.files[f as usize].slot,
+                nodes.sheet[f as usize],
+                t,
+            )
+        });
         let pending = !self.dir_active.is_empty() || !self.sheet_active.is_empty();
         let ease_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.animating = pending;
-        Some(LibraryTick { nodes_moved: moved.len(), moved, ease_ms, still_animating: pending })
+        Some(LibraryTick {
+            nodes_moved: moved.len(),
+            moved,
+            ease_ms,
+            still_animating: pending,
+        })
     }
 }
 

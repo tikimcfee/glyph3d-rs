@@ -201,9 +201,7 @@ impl PanelLimits {
 
     /// A floating height a verb asked for.
     pub fn check_float_height(&self, name: &str, height: f64) -> Result<f64, String> {
-        if height.is_finite()
-            && height >= self.float_min_height
-            && height <= self.float_max_height
+        if height.is_finite() && height >= self.float_min_height && height <= self.float_max_height
         {
             Ok(height)
         } else {
@@ -429,7 +427,13 @@ mod tests {
             status_window: panel(true, DockSide::Float),
             ..Default::default()
         });
-        assert_eq!(layout.inset, EdgeWidths { left: EDGE, right: EDGE });
+        assert_eq!(
+            layout.inset,
+            EdgeWidths {
+                left: EDGE,
+                right: EDGE
+            }
+        );
     }
 
     #[test]
@@ -566,9 +570,13 @@ mod tests {
         // Every panel's defaults are inside its own limits.
         for kind in PanelKind::ALL {
             let l = kind.limits();
-            assert!(l.check_dock_width(kind.name(), l.dock_default).is_ok(), "{kind:?}");
             assert!(
-                l.check_float_width(kind.name(), l.float_default_width).is_ok(),
+                l.check_dock_width(kind.name(), l.dock_default).is_ok(),
+                "{kind:?}"
+            );
+            assert!(
+                l.check_float_width(kind.name(), l.float_default_width)
+                    .is_ok(),
                 "{kind:?}"
             );
             if let Some(h) = l.float_default_height {
@@ -577,7 +585,10 @@ mod tests {
         }
         // Settings floats as a window of its own size; the rest are as
         // tall as what they hold.
-        assert_eq!(PanelKind::Settings.limits().float_default_height, Some(560.0));
+        assert_eq!(
+            PanelKind::Settings.limits().float_default_height,
+            Some(560.0)
+        );
         assert_eq!(PanelKind::Sidebar.limits().float_default_height, None);
         assert!(PALETTE_LIMITS
             .check_float_width("palette", PALETTE_LIMITS.float_default_width)
@@ -594,7 +605,11 @@ mod tests {
         };
         assert_eq!(
             size.within(&limits),
-            PanelSize { dock_width: Some(320.0), float_width: None, float_height: None }
+            PanelSize {
+                dock_width: Some(320.0),
+                float_width: None,
+                float_height: None
+            }
         );
         assert!(PanelSize::default().is_default());
         assert!(!size.is_default());
@@ -606,10 +621,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"dockWidth":320.0}"#);
-        let back: PanelSize = serde_json::from_str(r#"{"floatWidth":500,"floatHeight":400}"#).unwrap();
+        let back: PanelSize =
+            serde_json::from_str(r#"{"floatWidth":500,"floatHeight":400}"#).unwrap();
         assert_eq!(
             back,
-            PanelSize { dock_width: None, float_width: Some(500.0), float_height: Some(400.0) }
+            PanelSize {
+                dock_width: None,
+                float_width: Some(500.0),
+                float_height: Some(400.0)
+            }
         );
     }
 }

@@ -133,7 +133,10 @@ impl EmojiSheetArchive {
         };
         let version = word(1);
         let header_bytes = word(2);
-        assert_eq!(version, SHEET_VERSION, "{what}: unsupported G3ES version {version}");
+        assert_eq!(
+            version, SHEET_VERSION,
+            "{what}: unsupported G3ES version {version}"
+        );
         assert_eq!(
             header_bytes as usize,
             SHEET_HEADER_WORDS * 4,
@@ -149,7 +152,11 @@ impl EmojiSheetArchive {
         let png_start = word(24) as usize;
         let png_len = word(25) as usize;
         assert!(cell_w > 0 && cell_h > 0, "{what}: zero cell dimensions");
-        assert_eq!(png_start + png_len, bytes.len(), "{what}: PNG blob does not end file");
+        assert_eq!(
+            png_start + png_len,
+            bytes.len(),
+            "{what}: PNG blob does not end file"
+        );
 
         let mut at = SHEET_HEADER_WORDS;
         let mut cells = Vec::with_capacity(cell_count);
@@ -196,7 +203,10 @@ impl EmojiSheetArchive {
         for s in 0..seq_count {
             let base = at + s * seq_stride;
             let len = word(base);
-            assert!(len >= 2 && len <= seq_max, "{what}: invalid sequence length {len}");
+            assert!(
+                len >= 2 && len <= seq_max,
+                "{what}: invalid sequence length {len}"
+            );
             seq_leads.insert(word(base + 2));
             for k in 0..seq_stride {
                 sequences.push(word(base + k));
@@ -250,7 +260,10 @@ impl EmojiSheetArchive {
 
     /// Look up the archive cell index for a single Unicode scalar.
     pub fn sheet_cell_for_single(&self, cp: u32) -> Option<u32> {
-        let idx = self.codepoints.binary_search_by_key(&cp, |&(k, _)| k).ok()?;
+        let idx = self
+            .codepoints
+            .binary_search_by_key(&cp, |&(k, _)| k)
+            .ok()?;
         let glyph_id = self.codepoints[idx].1;
         self.cell_index_for_glyph(glyph_id)
     }
@@ -1146,7 +1159,13 @@ impl GlyphSource {
     /// Measure the unclipped world width of `text` drawn at `height_world` in the active family.
     pub fn measure_label_width(&mut self, text: &str, height_world: f32) -> f32 {
         let metrics = self.cell_metrics();
-        super::labels::measure_label_width(metrics, &mut self.atlas, self.active_family, text, height_world)
+        super::labels::measure_label_width(
+            metrics,
+            &mut self.atlas,
+            self.active_family,
+            text,
+            height_world,
+        )
     }
 
     /// Snapped world-space [`CellMetrics`] for the active family (`CELL_HEIGHT_WORLD = 1.0`).
@@ -1158,8 +1177,8 @@ impl GlyphSource {
     pub fn cell_metrics_for(&self, family: FamilyId) -> CellMetrics {
         let m = self.atlas.family_metrics(family);
         let cell_height = CELL_HEIGHT_WORLD * self.line_height_scale as f32;
-        let raw_width = (f64::from(m.advance_fu) * f64::from(cell_height)
-            / m.extents.em_height()) as f32;
+        let raw_width =
+            (f64::from(m.advance_fu) * f64::from(cell_height) / m.extents.em_height()) as f32;
         CellMetrics::snapped(raw_width, cell_height)
     }
 
@@ -1268,7 +1287,8 @@ impl GlyphSource {
                 &mut stats,
             );
             if let Some(range) = dirty.glyphmap.texel_range.clone() {
-                self.banded.sync_slots(&self.atlas, range, device, queue, &mut stats);
+                self.banded
+                    .sync_slots(&self.atlas, range, device, queue, &mut stats);
             }
         }
         self.emoji.sync(device, queue, &mut stats);
@@ -1313,20 +1333,13 @@ impl BandedSlugGpu {
     fn new(device: &wgpu::Device, curve_rows: u32, map_rows: u32) -> Self {
         let curve_rows = curve_rows.max(1);
         let map_rows = map_rows.max(1);
-        let curve_len = (TEXTURE_WIDTH as usize) * (curve_rows as usize) * (U32S_PER_TEXEL as usize);
+        let curve_len =
+            (TEXTURE_WIDTH as usize) * (curve_rows as usize) * (U32S_PER_TEXEL as usize);
         let map_len = (TEXTURE_WIDTH as usize) * (map_rows as usize) * (U32S_PER_TEXEL as usize);
-        let (curves_tex, curves_view) = create_uint_texture(
-            device,
-            "wall banded slug curves",
-            TEXTURE_WIDTH,
-            curve_rows,
-        );
-        let (glyphmap_tex, glyphmap_view) = create_uint_texture(
-            device,
-            "wall banded slug glyphmap",
-            TEXTURE_WIDTH,
-            map_rows,
-        );
+        let (curves_tex, curves_view) =
+            create_uint_texture(device, "wall banded slug curves", TEXTURE_WIDTH, curve_rows);
+        let (glyphmap_tex, glyphmap_view) =
+            create_uint_texture(device, "wall banded slug glyphmap", TEXTURE_WIDTH, map_rows);
         Self {
             curve_data: vec![0u32; curve_len],
             curve_rows,
@@ -1366,8 +1379,10 @@ impl BandedSlugGpu {
                 next_rows *= 2;
             }
             self.map_rows = next_rows;
-            self.map_data
-                .resize((TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize), 0);
+            self.map_data.resize(
+                (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
+                0,
+            );
             self.map_gen += 1;
             map_grew = true;
         }
@@ -1376,7 +1391,8 @@ impl BandedSlugGpu {
             let entry = atlas.map_entry(slot);
             let [curve_start, curve_count, mode, arg] = entry;
             let mapped = if (mode == 0 || mode == 3) && curve_count > 0 {
-                let (bbox_u32, texels) = encode_banded_glyph_texels(raw_curves, curve_start, curve_count, mode == 3);
+                let (bbox_u32, texels) =
+                    encode_banded_glyph_texels(raw_curves, curve_start, curve_count, mode == 3);
                 let n_texels = (texels.len() / 4) as u32;
                 let base_texel = self.curve_texels;
                 let end_texel = base_texel + n_texels;
@@ -1397,7 +1413,12 @@ impl BandedSlugGpu {
                 let dst_word = (base_texel as usize) * 4;
                 self.curve_data[dst_word..dst_word + texels.len()].copy_from_slice(&texels);
                 self.curve_texels = end_texel;
-                [base_texel, curve_count, mode, if mode == 0 { bbox_u32 } else { arg }]
+                [
+                    base_texel,
+                    curve_count,
+                    mode,
+                    if mode == 0 { bbox_u32 } else { arg },
+                ]
             } else {
                 entry
             };
@@ -1502,7 +1523,18 @@ pub(crate) fn encode_banded_glyph_texels(
         gy0 = gy0.min(min_y);
         gx1 = gx1.max(max_x);
         gy1 = gy1.max(max_y);
-        curves.push(C { p0x, p0y, p1x, p1y, p2x, p2y, min_x, max_x, min_y, max_y });
+        curves.push(C {
+            p0x,
+            p0y,
+            p1x,
+            p1y,
+            p2x,
+            p2y,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        });
     }
     let (bx0_u8, by0_u8, bx1_u8, by1_u8) = if full_cell_domain || curves.is_empty() {
         (0u32, 0u32, 255u32, 255u32)
@@ -1533,8 +1565,16 @@ pub(crate) fn encode_banded_glyph_texels(
             let cy0 = c.min_y as f32 / 65535.0;
             let cy1 = c.max_y as f32 / 65535.0;
             for (b, band) in h_bands.iter_mut().enumerate() {
-                let lo = if b == 0 { f32::NEG_INFINITY } else { by0 + (b as f32) * 0.25 * bh - EPS };
-                let hi = if b == 3 { f32::INFINITY } else { by0 + ((b + 1) as f32) * 0.25 * bh + EPS };
+                let lo = if b == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    by0 + (b as f32) * 0.25 * bh - EPS
+                };
+                let hi = if b == 3 {
+                    f32::INFINITY
+                } else {
+                    by0 + ((b + 1) as f32) * 0.25 * bh + EPS
+                };
                 if cy1 >= lo && cy0 <= hi {
                     band.push(c);
                 }
@@ -1544,8 +1584,16 @@ pub(crate) fn encode_banded_glyph_texels(
             let cx0 = c.min_x as f32 / 65535.0;
             let cx1 = c.max_x as f32 / 65535.0;
             for (b, band) in v_bands.iter_mut().enumerate() {
-                let lo = if b == 0 { f32::NEG_INFINITY } else { bx0 + (b as f32) * 0.25 * bw - EPS };
-                let hi = if b == 3 { f32::INFINITY } else { bx0 + ((b + 1) as f32) * 0.25 * bw + EPS };
+                let lo = if b == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    bx0 + (b as f32) * 0.25 * bw - EPS
+                };
+                let hi = if b == 3 {
+                    f32::INFINITY
+                } else {
+                    bx0 + ((b + 1) as f32) * 0.25 * bw + EPS
+                };
                 if cx1 >= lo && cx0 <= hi {
                     band.push(c);
                 }
@@ -1628,11 +1676,7 @@ fn create_and_upload_full(
 }
 
 #[cfg(feature = "wgpu")]
-fn upload_full_texture(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    backing: TextureBacking<'_>,
-) {
+fn upload_full_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, backing: TextureBacking<'_>) {
     assert_eq!(
         backing.data.len(),
         (backing.width as usize) * (backing.height as usize) * (U32S_PER_TEXEL as usize),
@@ -1738,7 +1782,10 @@ mod archive_tests {
         let archive = EmojiSheetArchive::load(&sheet_path);
         let baked = crate::atlas::Atlas::load(&sheet_path);
 
-        assert_eq!(archive.cell_size(), (baked.emoji.sheet.cell_w, baked.emoji.sheet.cell_h));
+        assert_eq!(
+            archive.cell_size(),
+            (baked.emoji.sheet.cell_w, baked.emoji.sheet.cell_h)
+        );
         assert_eq!(archive.cell_count(), baked.emoji.sheet.cells.len());
         assert_eq!(archive.mip_levels(), baked.emoji.mip_levels);
 
@@ -1925,11 +1972,7 @@ mod tests {
         out
     }
 
-    fn assert_gpu_matches_atlas(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        glyphs: &GlyphSource,
-    ) {
+    fn assert_gpu_matches_atlas(device: &wgpu::Device, queue: &wgpu::Queue, glyphs: &GlyphSource) {
         let gpu_map = readback_uint_texture(device, queue, glyphs.glyphmap_texture());
         let cpu_map = glyphs.atlas().glyphmap_texture();
         assert_eq!(
@@ -1946,7 +1989,10 @@ mod tests {
             cpu_curves.data.len(),
             "curves GPU length != CPU length"
         );
-        assert_eq!(gpu_curves, cpu_curves.data, "curves GPU texels != FontAtlas");
+        assert_eq!(
+            gpu_curves, cpu_curves.data,
+            "curves GPU texels != FontAtlas"
+        );
     }
 
     fn assert_emoji_cell_matches_archive(
@@ -2035,7 +2081,9 @@ mod tests {
         screen.clusters.push("e\u{0301}".to_owned()); // CLUSTER_BASE + 0 (NFC é)
         screen.clusters.push("x\u{0301}".to_owned()); // CLUSTER_BASE + 1 (composite x́)
         screen.clusters.push("q\u{0308}\u{0304}".to_owned()); // CLUSTER_BASE + 2 (stacked q̈̄)
-        screen.clusters.push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_owned()); // +3 ZWJ
+        screen
+            .clusters
+            .push("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".to_owned()); // +3 ZWJ
         screen.clusters.push("\u{2764}\u{FE0F}".to_owned()); // +4 VS16 colour heart
         screen.clusters.push("\u{2764}\u{FE0E}".to_owned()); // +5 VS15 text heart
 
@@ -2078,18 +2126,51 @@ mod tests {
         assert_eq!(glyphs.atlas().map_entry(r1(6).slot)[3], 128);
         assert!(glyphs.atlas().is_composite_slot(r1(8).slot));
         assert_eq!(r1(10).span_cols, 2);
-        assert_eq!(glyphs.atlas().map_entry(r1(10).slot), [0, 0, GLYPH_MODE_BITMAP, 0]);
-        assert_eq!(r1(11), ResolvedCell { slot: BLANK_SLOT, span_cols: 0 });
+        assert_eq!(
+            glyphs.atlas().map_entry(r1(10).slot),
+            [0, 0, GLYPH_MODE_BITMAP, 0]
+        );
+        assert_eq!(
+            r1(11),
+            ResolvedCell {
+                slot: BLANK_SLOT,
+                span_cols: 0
+            }
+        );
         assert_eq!(r1(12).span_cols, 2);
-        assert_eq!(glyphs.atlas().map_entry(r1(12).slot), [0, 0, GLYPH_MODE_BITMAP, 1]);
-        assert_eq!(glyphs.atlas().map_entry(r1(14).slot), [0, 0, GLYPH_MODE_BITMAP, 2]);
-        assert_eq!(glyphs.atlas().map_entry(resolved[32].slot)[2], GLYPH_MODE_OUTLINE);
-        assert_eq!(resolved[33], ResolvedCell { slot: BLANK_SLOT, span_cols: 1 });
-        assert_eq!(resolved[34], ResolvedCell { slot: BLANK_SLOT, span_cols: 1 });
+        assert_eq!(
+            glyphs.atlas().map_entry(r1(12).slot),
+            [0, 0, GLYPH_MODE_BITMAP, 1]
+        );
+        assert_eq!(
+            glyphs.atlas().map_entry(r1(14).slot),
+            [0, 0, GLYPH_MODE_BITMAP, 2]
+        );
+        assert_eq!(
+            glyphs.atlas().map_entry(resolved[32].slot)[2],
+            GLYPH_MODE_OUTLINE
+        );
+        assert_eq!(
+            resolved[33],
+            ResolvedCell {
+                slot: BLANK_SLOT,
+                span_cols: 1
+            }
+        );
+        assert_eq!(
+            resolved[34],
+            ResolvedCell {
+                slot: BLANK_SLOT,
+                span_cols: 1
+            }
+        );
 
         // First sync: allocates 8x2 sparse emoji texture (rebound = true), uploads 3 emoji cells.
         let s1 = glyphs.sync(&ctx.device, &ctx.queue);
-        assert!(s1.rebound, "first emoji allocation grows 1x1 placeholder -> 8x2");
+        assert!(
+            s1.rebound,
+            "first emoji allocation grows 1x1 placeholder -> 8x2"
+        );
         assert_eq!(s1.emoji_cells_uploaded, 3);
         assert_eq!(glyphs.emoji_layout().allocated_cells, 3);
         assert!(
@@ -2178,7 +2259,10 @@ mod tests {
         }
 
         let s2 = glyphs.sync(&ctx.device, &ctx.queue);
-        assert!(s2.rebound, "growth must flag rebound so caller rebuilds shared_bg");
+        assert!(
+            s2.rebound,
+            "growth must flag rebound so caller rebuilds shared_bg"
+        );
         assert!(
             glyphs.curves_texture().height() > 1,
             "curves texture must have grown past 1 row (got {})",
@@ -2237,7 +2321,10 @@ mod tests {
         assert!(s1.rebound);
         assert_eq!(s1.emoji_cells_uploaded, 3);
         let l1 = glyphs.emoji_layout();
-        assert_eq!((l1.cols, l1.rows, l1.layers, l1.allocated_cells), (4, 1, 1, 3));
+        assert_eq!(
+            (l1.cols, l1.rows, l1.layers, l1.allocated_cells),
+            (4, 1, 1, 3)
+        );
 
         // Frame 2: 3 more emoji (total 6) -> grows rows 1 -> 2 (4x2x1), preserving cells 0..3.
         for ch in ['🎉', '🦀', '🌈'] {
@@ -2247,7 +2334,10 @@ mod tests {
         assert!(s2.rebound);
         assert_eq!(s2.emoji_cells_uploaded, 3);
         let l2 = glyphs.emoji_layout();
-        assert_eq!((l2.cols, l2.rows, l2.layers, l2.allocated_cells), (4, 2, 1, 6));
+        assert_eq!(
+            (l2.cols, l2.rows, l2.layers, l2.allocated_cells),
+            (4, 2, 1, 6)
+        );
         for idx in 0..6 {
             assert_emoji_cell_matches_archive(&ctx.device, &ctx.queue, &glyphs, idx);
         }
@@ -2260,7 +2350,10 @@ mod tests {
         assert!(s3.rebound);
         assert_eq!(s3.emoji_cells_uploaded, 5);
         let l3 = glyphs.emoji_layout();
-        assert_eq!((l3.cols, l3.rows, l3.layers, l3.allocated_cells), (4, 2, 2, 11));
+        assert_eq!(
+            (l3.cols, l3.rows, l3.layers, l3.allocated_cells),
+            (4, 2, 2, 11)
+        );
         for idx in 0..11 {
             assert_emoji_cell_matches_archive(&ctx.device, &ctx.queue, &glyphs, idx);
         }
@@ -2492,9 +2585,7 @@ mod tests {
         let specs = glyph_font::default_font_chain_lazy(&fonts_dir, MONASPACE_NEON_FAMILY);
         let mut atlas = glyph_font::FontAtlas::load(&specs).expect("load default font chain");
         let fam = atlas.default_family();
-        let test_chars: Vec<char> = ('!'..='~')
-            .chain("─│┌┐└┘├┤┬┴┼█▀▄░▒▓".chars())
-            .collect();
+        let test_chars: Vec<char> = ('!'..='~').chain("─│┌┐└┘├┤┬┴┼█▀▄░▒▓".chars()).collect();
 
         let fw = [1.0f32 / 16.0, 1.0f32 / 32.0];
         let mut checked = 0usize;
@@ -2508,7 +2599,8 @@ mod tests {
                 continue;
             }
             let raw = atlas.curve_texture().data;
-            let (bbox_u32, texels) = encode_banded_glyph_texels(raw, curve_start, curve_count, mode == 3);
+            let (bbox_u32, texels) =
+                encode_banded_glyph_texels(raw, curve_start, curve_count, mode == 3);
             let bx0 = (bbox_u32 & 0xFF) as f32 / 255.0;
             let by0 = ((bbox_u32 >> 8) & 0xFF) as f32 / 255.0;
             let bx1 = ((bbox_u32 >> 16) & 0xFF) as f32 / 255.0;
@@ -2526,18 +2618,31 @@ mod tests {
                         hi = [hi[0].min(1.0), hi[1].min(1.0)];
                         at = [at[0].clamp(1e-4, 1.0 - 1e-4), at[1].clamp(1e-4, 1.0 - 1e-4)];
                     }
-                    let inv_w = [1.0 / (hi[0] - lo[0]).max(1e-6), 1.0 / (hi[1] - lo[1]).max(1e-6)];
+                    let inv_w = [
+                        1.0 / (hi[0] - lo[0]).max(1e-6),
+                        1.0 / (hi[1] - lo[1]).max(1e-6),
+                    ];
                     let lo_abs = lo;
                     let lo_rel = [lo[0] - at[0], lo[1] - at[1]];
 
                     let mut ref_cov = 0.0f32;
                     for i in 0..curve_count.min(512) {
                         let base = ((curve_start + i) as usize) * 8;
-                        let p0 = [raw[base] as f32 / 65535.0 - at[0], raw[base + 1] as f32 / 65535.0 - at[1]];
-                        let p1 = [raw[base + 2] as f32 / 65535.0 - at[0], raw[base + 3] as f32 / 65535.0 - at[1]];
-                        let p2 = [raw[base + 4] as f32 / 65535.0 - at[0], raw[base + 5] as f32 / 65535.0 - at[1]];
+                        let p0 = [
+                            raw[base] as f32 / 65535.0 - at[0],
+                            raw[base + 1] as f32 / 65535.0 - at[1],
+                        ];
+                        let p1 = [
+                            raw[base + 2] as f32 / 65535.0 - at[0],
+                            raw[base + 3] as f32 / 65535.0 - at[1],
+                        ];
+                        let p2 = [
+                            raw[base + 4] as f32 / 65535.0 - at[0],
+                            raw[base + 5] as f32 / 65535.0 - at[1],
+                        ];
                         ref_cov += compute_cov(lo_rel[0], inv_w[0], p0, p1, p2);
-                        ref_cov += compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
+                        ref_cov +=
+                            compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
                     }
                     let ref_final = (ref_cov.abs() * 0.5).clamp(0.0, 1.0);
 
@@ -2553,9 +2658,18 @@ mod tests {
                             if max_x <= lo_abs[0] {
                                 break;
                             }
-                            let p0 = [(texels[w] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w] >> 16) as f32 / 65535.0 - at[1]];
-                            let p1 = [(texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 1] >> 16) as f32 / 65535.0 - at[1]];
-                            let p2 = [(texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 2] >> 16) as f32 / 65535.0 - at[1]];
+                            let p0 = [
+                                (texels[w] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w] >> 16) as f32 / 65535.0 - at[1],
+                            ];
+                            let p1 = [
+                                (texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w + 1] >> 16) as f32 / 65535.0 - at[1],
+                            ];
+                            let p2 = [
+                                (texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w + 2] >> 16) as f32 / 65535.0 - at[1],
+                            ];
                             ban_cov += compute_cov(lo_rel[0], inv_w[0], p0, p1, p2);
                         }
                         let bw = (bx1 - bx0).max(1.0 / 255.0);
@@ -2568,10 +2682,20 @@ mod tests {
                             if max_y <= lo_abs[1] {
                                 break;
                             }
-                            let p0 = [(texels[w] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w] >> 16) as f32 / 65535.0 - at[1]];
-                            let p1 = [(texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 1] >> 16) as f32 / 65535.0 - at[1]];
-                            let p2 = [(texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0], (texels[w + 2] >> 16) as f32 / 65535.0 - at[1]];
-                            ban_cov += compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
+                            let p0 = [
+                                (texels[w] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w] >> 16) as f32 / 65535.0 - at[1],
+                            ];
+                            let p1 = [
+                                (texels[w + 1] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w + 1] >> 16) as f32 / 65535.0 - at[1],
+                            ];
+                            let p2 = [
+                                (texels[w + 2] & 0xFFFF) as f32 / 65535.0 - at[0],
+                                (texels[w + 2] >> 16) as f32 / 65535.0 - at[1],
+                            ];
+                            ban_cov +=
+                                compute_cov(lo_rel[1], inv_w[1], rot90(p0), rot90(p1), rot90(p2));
                         }
                     }
                     let ban_final = (ban_cov.abs() * 0.5).clamp(0.0, 1.0);

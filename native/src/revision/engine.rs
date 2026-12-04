@@ -3,14 +3,16 @@
 //! Maintains file revision histories across successive agent turns ($R_0 \dots R_N$)
 //! with automatic forward delta derivation and backward reconstruction.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use super::patch::{
+    apply_hunks, apply_string_replace, compute_line_diff, reconstruct_base_from_hunks,
+};
+use super::types::{DiffStats, FileRevision, FileRevisionHistory};
 use crate::agent_transcript::types::Replacement;
 use crate::agent_transcript::{AgentSession, FileActionRecord, TranscriptEventKind};
 use crate::spatial_scene::workdesk::FileActionKind;
-use super::patch::{apply_hunks, apply_string_replace, compute_line_diff, reconstruct_base_from_hunks};
-use super::types::{DiffStats, FileRevision, FileRevisionHistory};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Callback type for resolving current on-disk file content.
 pub type DiskResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -82,7 +84,11 @@ impl RevisionEngine {
         let cwd = session.cwd().map(PathBuf::from);
         let mut engine = Self::new().with_disk_resolver(move |target: &str| {
             let path = Path::new(target);
-            let full = if path.is_absolute() { path.to_path_buf() } else { cwd.as_ref()?.join(path) };
+            let full = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.as_ref()?.join(path)
+            };
             std::fs::read_to_string(full).ok()
         });
         engine.ingest_session(session);
@@ -96,7 +102,11 @@ impl RevisionEngine {
             | TranscriptEventKind::FileEdit { action_record, .. }
             | TranscriptEventKind::FileWrite { action_record, .. } = &beat.kind
             {
-                self.ingest_file_action_with_event(beat.turn_index, Some(beat.index), action_record);
+                self.ingest_file_action_with_event(
+                    beat.turn_index,
+                    Some(beat.index),
+                    action_record,
+                );
             }
         }
     }
@@ -139,7 +149,8 @@ impl RevisionEngine {
             let (diff_stats, computed) = match prev {
                 Some(prev) => compute_line_diff(prev, &text),
                 None => {
-                    let (added, removed) = action.added_removed.unwrap_or((text.lines().count(), 0));
+                    let (added, removed) =
+                        action.added_removed.unwrap_or((text.lines().count(), 0));
                     (DiffStats::new(added, removed), Vec::new())
                 }
             };
@@ -151,7 +162,11 @@ impl RevisionEngine {
                 summary: action.summary.clone(),
                 text: Arc::new(text),
                 diff_stats,
-                hunks: if action.hunks.is_empty() { computed } else { action.hunks.clone() },
+                hunks: if action.hunks.is_empty() {
+                    computed
+                } else {
+                    action.hunks.clone()
+                },
             }
         };
 
@@ -165,7 +180,11 @@ impl RevisionEngine {
                     .unwrap_or_default();
                 let history = self.history_entry(path);
                 let prev = history.latest().map(|r| r.text.clone());
-                history.push_revision(changed_rev(FileActionKind::Write, prev.as_deref().map(String::as_str), new_text));
+                history.push_revision(changed_rev(
+                    FileActionKind::Write,
+                    prev.as_deref().map(String::as_str),
+                    new_text,
+                ));
             }
             FileActionKind::Edit => {
                 if let Some(post) = action.file.as_ref().map(|f| f.text.clone()) {
@@ -181,20 +200,32 @@ impl RevisionEngine {
                         }
                     }
                     let prev = history.latest().map(|r| r.text.clone());
-                    history.push_revision(changed_rev(FileActionKind::Edit, prev.as_deref().map(String::as_str), post));
+                    history.push_revision(changed_rev(
+                        FileActionKind::Edit,
+                        prev.as_deref().map(String::as_str),
+                        post,
+                    ));
                     return;
                 }
                 // No file text: replay the edit's input.
-                let latest = self.history(path).and_then(|h| h.latest()).map(|r| r.text.clone());
+                let latest = self
+                    .history(path)
+                    .and_then(|h| h.latest())
+                    .map(|r| r.text.clone());
                 if let Some(prev) = latest {
                     let derived = if !action.replacements.is_empty() {
-                        redo_replacements(&prev, &action.replacements).unwrap_or_else(|| prev.to_string())
+                        redo_replacements(&prev, &action.replacements)
+                            .unwrap_or_else(|| prev.to_string())
                     } else if !action.hunks.is_empty() {
                         apply_hunks(&prev, &action.hunks).unwrap_or_else(|_| prev.to_string())
                     } else {
                         prev.to_string()
                     };
-                    self.history_entry(path).push_revision(changed_rev(FileActionKind::Edit, Some(prev.as_str()), derived));
+                    self.history_entry(path).push_revision(changed_rev(
+                        FileActionKind::Edit,
+                        Some(prev.as_str()),
+                        derived,
+                    ));
                     return;
                 }
                 // The first sight of the file: backward from the disk head.
@@ -212,7 +243,14 @@ impl RevisionEngine {
                     // Neither the event nor the disk has the file: the
                     // replaced snippets are all there is.
                     None if !action.replacements.is_empty() => {
-                        let join = |f: fn(&Replacement) -> &str| action.replacements.iter().map(f).collect::<Vec<_>>().join("\n");
+                        let join = |f: fn(&Replacement) -> &str| {
+                            action
+                                .replacements
+                                .iter()
+                                .map(f)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
                         (join(|r| r.old.as_str()), Some(join(|r| r.new.as_str())))
                     }
                     None => return,
@@ -220,9 +258,12 @@ impl RevisionEngine {
                 let derived = match summary_base {
                     Some(snippet) => snippet,
                     None if !action.replacements.is_empty() => {
-                        redo_replacements(&base, &action.replacements).unwrap_or_else(|| base.clone())
+                        redo_replacements(&base, &action.replacements)
+                            .unwrap_or_else(|| base.clone())
                     }
-                    None if !action.hunks.is_empty() => apply_hunks(&base, &action.hunks).unwrap_or_else(|_| base.clone()),
+                    None if !action.hunks.is_empty() => {
+                        apply_hunks(&base, &action.hunks).unwrap_or_else(|_| base.clone())
+                    }
                     None => base.clone(),
                 };
                 let history = self.history_entry(path);
@@ -237,7 +278,10 @@ impl RevisionEngine {
                 };
                 if let Some(content) = text {
                     let history = self.history_entry(path);
-                    if history.latest().is_none_or(|lat| lat.text.as_str() != content) {
+                    if history
+                        .latest()
+                        .is_none_or(|lat| lat.text.as_str() != content)
+                    {
                         let mut rev = base_rev(content);
                         rev.summary = action.summary.clone();
                         history.push_revision(rev);
@@ -256,9 +300,9 @@ impl RevisionEngine {
 
 /// An edit's replacements made, in order; None if one doesn't apply.
 fn redo_replacements(text: &str, replacements: &[Replacement]) -> Option<String> {
-    replacements
-        .iter()
-        .try_fold(text.to_string(), |t, r| apply_string_replace(&t, &r.old, &r.new, r.all).ok())
+    replacements.iter().try_fold(text.to_string(), |t, r| {
+        apply_string_replace(&t, &r.old, &r.new, r.all).ok()
+    })
 }
 
 /// An edit's replacements undone, last first; None if one doesn't apply.
@@ -269,5 +313,7 @@ fn undo_replacements(text: &str, replacements: &[Replacement]) -> Option<String>
     replacements
         .iter()
         .rev()
-        .try_fold(text.to_string(), |t, r| apply_string_replace(&t, &r.new, &r.old, r.all).ok())
+        .try_fold(text.to_string(), |t, r| {
+            apply_string_replace(&t, &r.new, &r.old, r.all).ok()
+        })
 }

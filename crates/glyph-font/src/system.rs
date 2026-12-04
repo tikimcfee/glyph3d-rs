@@ -278,9 +278,7 @@ fn fc_list_candidates(name: &str) -> Vec<ScannedFace> {
         let Some((file, families)) = line.split_once('\t') else {
             continue;
         };
-        let matched = families
-            .split(',')
-            .any(|f| normalize_family_key(f) == want);
+        let matched = families.split(',').any(|f| normalize_family_key(f) == want);
         if !matched {
             continue;
         }
@@ -301,9 +299,9 @@ fn pick_best(faces: &[ScannedFace], want_italic: bool, target_weight: u16) -> Op
             // Prefer a static or variable face whose natural weight is closest to target_weight.
             let dist = (f.weight as i32 - target_weight as i32).unsigned_abs();
             // Tie-break: prefer variable wght covering target, else lower face_index.
-            let covers = f
-                .wght_range
-                .is_some_and(|(lo, hi)| (target_weight as f32) >= lo && (target_weight as f32) <= hi);
+            let covers = f.wght_range.is_some_and(|(lo, hi)| {
+                (target_weight as f32) >= lo && (target_weight as f32) <= hi
+            });
             (if covers { 0u32 } else { dist }, f.face_index)
         })
 }
@@ -382,11 +380,14 @@ fn build_spec_from_faces(requested_id: &str, faces: &[ScannedFace]) -> Option<Fo
     };
 
     Some(
-        FontSpec::new(regular.display_name.clone(), FontSource::path(&regular.path))
-            .with_family(requested_id.trim().to_owned())
-            .with_face_index(regular.face_index)
-            .with_variations(reg_vars)
-            .with_faces(bold, italic, bold_italic),
+        FontSpec::new(
+            regular.display_name.clone(),
+            FontSource::path(&regular.path),
+        )
+        .with_family(requested_id.trim().to_owned())
+        .with_face_index(regular.face_index)
+        .with_variations(reg_vars)
+        .with_faces(bold, italic, bold_italic),
     )
 }
 
@@ -430,8 +431,8 @@ pub fn resolve_family_chain(
     family_name: &str,
     line_height_scale: f64,
 ) -> Result<Vec<FontSpec>, FontError> {
-    let primary = resolve_family_spec(fonts_dir, family_name)?
-        .with_line_height_scale(line_height_scale);
+    let primary =
+        resolve_family_spec(fonts_dir, family_name)?.with_line_height_scale(line_height_scale);
     let mut chain = vec![primary];
     for fb in fallback_font_chain(fonts_dir) {
         chain.push(fb.with_line_height_scale(line_height_scale).with_lazy(true));
@@ -459,7 +460,10 @@ mod tests {
         assert_eq!(cousine.family.as_deref(), Some("cousine"));
 
         let err = resolve_family_spec(&dir, "NoSuchMonospaceFamilyXYZ999").unwrap_err();
-        assert!(matches!(err, FontError::FamilyNotFound(_)), "unexpected err: {err}");
+        assert!(
+            matches!(err, FontError::FamilyNotFound(_)),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -489,9 +493,16 @@ mod tests {
     fn macos_system_monospace_fonts_resolve_and_encode_faces() {
         let dir = assets_fonts_dir();
         // Menlo.ttc is a TrueType Collection with Regular/Bold/Italic/BoldItalic face indices.
-        let menlo_chain = resolve_family_chain(&dir, "Menlo", 1.0).expect("Menlo installed on macOS");
-        assert!(menlo_chain[0].bold.is_some(), "Menlo should resolve Bold from Menlo.ttc");
-        assert!(menlo_chain[0].italic.is_some(), "Menlo should resolve Italic from Menlo.ttc");
+        let menlo_chain =
+            resolve_family_chain(&dir, "Menlo", 1.0).expect("Menlo installed on macOS");
+        assert!(
+            menlo_chain[0].bold.is_some(),
+            "Menlo should resolve Bold from Menlo.ttc"
+        );
+        assert!(
+            menlo_chain[0].italic.is_some(),
+            "Menlo should resolve Italic from Menlo.ttc"
+        );
         let mut atlas = FontAtlas::load(&menlo_chain).expect("load Menlo FontAtlas");
         let fam = atlas.default_family();
         let reg_a = atlas.glyph(fam, Face::Regular, 'A');
@@ -500,18 +511,33 @@ mod tests {
         assert_ne!(reg_a, 0);
         assert_ne!(bold_a, 0);
         assert_ne!(ital_a, 0);
-        assert_ne!(reg_a, bold_a, "Menlo Regular and Bold must allocate distinct slots");
-        assert_ne!(reg_a, ital_a, "Menlo Regular and Italic must allocate distinct slots");
+        assert_ne!(
+            reg_a, bold_a,
+            "Menlo Regular and Bold must allocate distinct slots"
+        );
+        assert_ne!(
+            reg_a, ital_a,
+            "Menlo Regular and Italic must allocate distinct slots"
+        );
 
         // SF Mono (.SF NS Mono variable TTF + separate italic file) and Monaco also resolve.
         let sf = resolve_family_chain(&dir, "SF Mono", 1.0).expect("SF Mono installed on macOS");
         let mut sf_atlas = FontAtlas::load(&sf).expect("load SF Mono FontAtlas");
-        assert_ne!(sf_atlas.glyph(sf_atlas.default_family(), Face::Regular, 'M'), 0);
-        assert_ne!(sf_atlas.glyph(sf_atlas.default_family(), Face::Bold, 'M'), 0);
+        assert_ne!(
+            sf_atlas.glyph(sf_atlas.default_family(), Face::Regular, 'M'),
+            0
+        );
+        assert_ne!(
+            sf_atlas.glyph(sf_atlas.default_family(), Face::Bold, 'M'),
+            0
+        );
 
         let monaco = resolve_family_chain(&dir, "Monaco", 1.0).expect("Monaco installed on macOS");
         let mut monaco_atlas = FontAtlas::load(&monaco).expect("load Monaco FontAtlas");
-        assert_ne!(monaco_atlas.glyph(monaco_atlas.default_family(), Face::Regular, 'M'), 0);
+        assert_ne!(
+            monaco_atlas.glyph(monaco_atlas.default_family(), Face::Regular, 'M'),
+            0
+        );
     }
 
     #[test]

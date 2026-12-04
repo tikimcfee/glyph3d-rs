@@ -16,8 +16,8 @@ use std::time::Duration;
 use wall_core::geom::Point;
 use wall_core::input::Platform;
 use wall_core::menu::{
-    ChoiceOption, MenuConfig, MenuDimensions, MenuItem, MenuState, MenuTarget, SizeEdit,
-    check_size, menu_items, place_menu,
+    check_size, menu_items, place_menu, ChoiceOption, MenuConfig, MenuDimensions, MenuItem,
+    MenuState, MenuTarget, SizeEdit,
 };
 
 /// Default hold-to-close duration in milliseconds (`closeHoldMs` in `wall/wallConfig.js`).
@@ -313,7 +313,13 @@ fn estimate_menu_size(menu: &OpenContextMenu, _menu_hint: bool) -> egui::Vec2 {
     let row_h = menu
         .items
         .iter()
-        .map(|it| if it.is_sep() { 9.0 } else { ROW_MIN_HEIGHT + 2.0 })
+        .map(|it| {
+            if it.is_sep() {
+                9.0
+            } else {
+                ROW_MIN_HEIGHT + 2.0
+            }
+        })
         .sum::<f32>()
         .max(ROW_MIN_HEIGHT);
     egui::vec2(236.0, 24.0 + row_h)
@@ -410,9 +416,10 @@ pub fn show(
         }
     }
     if let Some(sz) = &state.sizing {
-        if !non_sep.iter().any(
-            |it| matches!(it, MenuItem::Choice { id, edit: Some(_), .. } if id == &sz.item_id),
-        ) {
+        if !non_sep
+            .iter()
+            .any(|it| matches!(it, MenuItem::Choice { id, edit: Some(_), .. } if id == &sz.item_id))
+        {
             state.sizing = None;
         }
     }
@@ -554,10 +561,7 @@ pub fn show(
                     } => {
                         let idx = row_cursor;
                         row_cursor += 1;
-                        let is_sizing = state
-                            .sizing
-                            .as_ref()
-                            .is_some_and(|sz| &sz.item_id == id)
+                        let is_sizing = state.sizing.as_ref().is_some_and(|sz| &sz.item_id == id)
                             && edit.is_some();
                         if let (true, Some(size_edit)) = (is_sizing, edit.as_ref()) {
                             draw_sizing_editor_row(
@@ -632,15 +636,15 @@ pub fn show(
         && ctx.input(|i| {
             i.events.iter().any(|ev| {
                 matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        pos,
-                        pressed: true,
-                        ..
-                } if !rect.contains(*pos)
-            )
-        })
-    });
+                        ev,
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed: true,
+                            ..
+                    } if !rect.contains(*pos)
+                )
+            })
+        });
     if clicked_outside {
         emit_close(out);
     }
@@ -665,9 +669,7 @@ fn take_key_press(input: &mut egui::InputState, target: egui::Key) -> bool {
     let mut matched = false;
     input.events.retain(|ev| match ev {
         egui::Event::Key {
-            key,
-            pressed: true,
-            ..
+            key, pressed: true, ..
         } if *key == target => {
             matched = true;
             false
@@ -986,13 +988,19 @@ fn draw_plain_row(
     let full_rect = egui::Rect::from_min_max(
         egui::pos2(ui.min_rect().left(), inner.response.rect.top()),
         egui::pos2(
-            inner.response.rect.right().max(ui.min_rect().left() + MENU_MIN_WIDTH),
+            inner
+                .response
+                .rect
+                .right()
+                .max(ui.min_rect().left() + MENU_MIN_WIDTH),
             inner.response.rect.bottom(),
         ),
     );
     if is_active {
-        ui.painter()
-            .set(bg_idx, egui::Shape::rect_filled(full_rect, 0.0, ACTIVE_ROW_BG));
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(full_rect, 0.0, ACTIVE_ROW_BG),
+        );
     }
     // `next_auto_id` does not advance the counter: without the skip, the
     // widget after this row (a separator, say) takes the same id, and its
@@ -1104,111 +1112,114 @@ fn draw_choice_row(
             .id_salt(("wall_menu_choice_row", item_id))
             .sense(egui::Sense::click()),
         |ui| {
-    egui::Frame::new()
-        .inner_margin(egui::Margin {
-            left: 6,
-            right: 10,
-            top: 3,
-            bottom: 3,
-        })
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(MENU_MIN_WIDTH - 16.0));
-            ui.set_min_height(ROW_MIN_HEIGHT - 6.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.allocate_exact_size(
-                    egui::vec2(MARK_BOX_SIZE, MARK_BOX_SIZE),
-                    egui::Sense::hover(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label)
-                            .font(egui::FontId::monospace(12.5))
-                            .color(TEXT_COLOR),
-                    )
-                    .selectable(false),
-                );
-                if let Some(detail_text) = detail {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(detail_text)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(DETAIL_COLOR),
-                        )
-                        .selectable(false),
-                    );
-                }
-                ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (opt_idx, opt) in options.iter().enumerate().rev() {
-                        let opt_highlighted =
-                            is_active && state.active_option.min(options.len().saturating_sub(1)) == opt_idx;
-                        let font_px = if item_id == "add-to" {
-                            fit_font_size(&opt.label, 12.0, 9.0, 108.0)
-                        } else {
-                            12.0
-                        };
-                        let chip_fill = if opt.on {
-                            CHIP_ON_BG
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        let chip_stroke = if opt_highlighted {
-                            egui::Stroke::new(1.0, CHIP_ACTIVE_BORDER)
-                        } else {
-                            egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
-                        };
-                        let chip_text_color = if opt.on {
-                            CHIP_ON_TEXT
-                        } else {
-                            CHIP_TEXT_COLOR
-                        };
-                        let chip_inner = egui::Frame::new()
-                            .fill(chip_fill)
-                            .stroke(chip_stroke)
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&opt.label)
-                                            .font(egui::FontId::monospace(font_px))
-                                            .color(chip_text_color),
-                                    )
-                                    .selectable(false),
-                                )
-                            });
-                        let chip_resp = ui.interact(
-                            chip_inner.response.rect,
-                            egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
-                            egui::Sense::click(),
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 6,
+                    right: 10,
+                    top: 3,
+                    bottom: 3,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().max(MENU_MIN_WIDTH - 16.0));
+                    ui.set_min_height(ROW_MIN_HEIGHT - 6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.allocate_exact_size(
+                            egui::vec2(MARK_BOX_SIZE, MARK_BOX_SIZE),
+                            egui::Sense::hover(),
                         );
-                        state
-                            .chip_rects
-                            .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
-                        if pointer_moved && chip_resp.hovered() {
-                            set_active_row(state, non_sep, row_idx);
-                            state.active_option = opt_idx;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .font(egui::FontId::monospace(12.5))
+                                    .color(TEXT_COLOR),
+                            )
+                            .selectable(false),
+                        );
+                        if let Some(detail_text) = detail {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(detail_text)
+                                        .font(egui::FontId::monospace(10.5))
+                                        .color(DETAIL_COLOR),
+                                )
+                                .selectable(false),
+                            );
                         }
-                        if chip_resp.clicked() {
-                            clicked_chip = true;
-                            set_active_row(state, non_sep, row_idx);
-                            state.active_option = opt_idx;
-                            pick_choice_option(state, row_idx, item_id, opt, edit, out);
-                        }
-                    }
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (opt_idx, opt) in options.iter().enumerate().rev() {
+                                let opt_highlighted = is_active
+                                    && state.active_option.min(options.len().saturating_sub(1))
+                                        == opt_idx;
+                                let font_px = if item_id == "add-to" {
+                                    fit_font_size(&opt.label, 12.0, 9.0, 108.0)
+                                } else {
+                                    12.0
+                                };
+                                let chip_fill = if opt.on {
+                                    CHIP_ON_BG
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+                                let chip_stroke = if opt_highlighted {
+                                    egui::Stroke::new(1.0, CHIP_ACTIVE_BORDER)
+                                } else {
+                                    egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
+                                };
+                                let chip_text_color = if opt.on {
+                                    CHIP_ON_TEXT
+                                } else {
+                                    CHIP_TEXT_COLOR
+                                };
+                                let chip_inner = egui::Frame::new()
+                                    .fill(chip_fill)
+                                    .stroke(chip_stroke)
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&opt.label)
+                                                    .font(egui::FontId::monospace(font_px))
+                                                    .color(chip_text_color),
+                                            )
+                                            .selectable(false),
+                                        )
+                                    });
+                                let chip_resp = ui.interact(
+                                    chip_inner.response.rect,
+                                    egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
+                                    egui::Sense::click(),
+                                );
+                                state
+                                    .chip_rects
+                                    .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
+                                if pointer_moved && chip_resp.hovered() {
+                                    set_active_row(state, non_sep, row_idx);
+                                    state.active_option = opt_idx;
+                                }
+                                if chip_resp.clicked() {
+                                    clicked_chip = true;
+                                    set_active_row(state, non_sep, row_idx);
+                                    state.active_option = opt_idx;
+                                    pick_choice_option(state, row_idx, item_id, opt, edit, out);
+                                }
+                            }
+                        });
+                    });
                 });
-            });
-        });
         },
     );
 
     let row_resp = scope.response;
     let row_rect = row_resp.rect;
     if state.active_row == Some(row_idx) {
-        ui.painter()
-            .set(bg_idx, egui::Shape::rect_filled(row_rect, 0.0, ACTIVE_ROW_BG));
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(row_rect, 0.0, ACTIVE_ROW_BG),
+        );
     }
     if pointer_moved && row_resp.hovered() {
         set_active_row(state, non_sep, row_idx);
@@ -1279,14 +1290,16 @@ fn draw_sizing_editor_row(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if let Some(sz) = &mut state.sizing {
                         let rows_focused = sz.focused_field == SizeField::Rows;
-                        let rows_resp = draw_numeric_size_box(ui, rows_id, &mut sz.rows, rows_focused);
+                        let rows_resp =
+                            draw_numeric_size_box(ui, rows_id, &mut sz.rows, rows_focused);
                         ui.label(
                             egui::RichText::new("×")
                                 .font(egui::FontId::monospace(12.0))
                                 .color(DETAIL_COLOR),
                         );
                         let cols_focused = sz.focused_field == SizeField::Cols;
-                        let cols_resp = draw_numeric_size_box(ui, cols_id, &mut sz.cols, cols_focused);
+                        let cols_resp =
+                            draw_numeric_size_box(ui, cols_id, &mut sz.cols, cols_focused);
 
                         if !inline_tab {
                             if rows_resp.clicked() {
@@ -1502,14 +1515,15 @@ fn draw_hold_row(
             emit_verb(out, verb, false);
         } else {
             progress = (elapsed / hold_secs).clamp(0.0, 1.0) as f32;
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(16));
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
 
     if state.active_row == Some(row_idx) {
-        ui.painter()
-            .set(bg_idx, egui::Shape::rect_filled(row_rect, 0.0, ACTIVE_ROW_BG));
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(row_rect, 0.0, ACTIVE_ROW_BG),
+        );
     }
 
     let mark_color = if progress > 0.0 {
@@ -1529,12 +1543,7 @@ fn draw_hold_row(
     }
 }
 
-fn paint_hold_ring(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    radius: f32,
-    progress: f32,
-) {
+fn paint_hold_ring(painter: &egui::Painter, center: egui::Pos2, radius: f32, progress: f32) {
     let track_color = egui::Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, 48);
     painter.circle_stroke(center, radius, egui::Stroke::new(1.4, track_color));
 
@@ -1548,7 +1557,10 @@ fn paint_hold_ring(
         let t = (step as f32 / steps as f32) * clamped;
         let angle = -FRAC_PI_2 + t * TAU;
         let (sin_a, cos_a) = angle.sin_cos();
-        points.push(egui::pos2(center.x + radius * cos_a, center.y + radius * sin_a));
+        points.push(egui::pos2(
+            center.x + radius * cos_a,
+            center.y + radius * sin_a,
+        ));
     }
     painter.add(egui::Shape::line(
         points,
@@ -1676,10 +1688,18 @@ mod tests {
             let ctx = egui::Context::default();
             let mut state = ContextMenuState::default();
             // Run two frames so measured_size settles.
-            let (wants1, out1, _) =
-                run_frame(&ctx, &mut state, &input, make_raw_input((w, h), 0.0, vec![]));
-            let (wants2, out2, _) =
-                run_frame(&ctx, &mut state, &input, make_raw_input((w, h), 0.016, vec![]));
+            let (wants1, out1, _) = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input((w, h), 0.0, vec![]),
+            );
+            let (wants2, out2, _) = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input((w, h), 0.016, vec![]),
+            );
             assert!(wants1 && wants2);
             assert!(out1.is_empty() && out2.is_empty());
             let rect = state.last_rect().expect("menu rect recorded");
@@ -1719,7 +1739,11 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input((800.0, 600.0), 0.0, vec![key_down(egui::Key::ArrowDown), key_down(egui::Key::Enter)]),
+            make_raw_input(
+                (800.0, 600.0),
+                0.0,
+                vec![key_down(egui::Key::ArrowDown), key_down(egui::Key::Enter)],
+            ),
         );
         assert_eq!(out, vec!["wall.copy t1", "wall.menu close"]);
 
@@ -1812,7 +1836,10 @@ mod tests {
             &input,
             make_raw_input((800.0, 600.0), 0.05, vec![key_down(egui::Key::Enter)]),
         );
-        assert_eq!(out1, vec!["wall.group.rename g1 \"my workers\"", "wall.menu close"]);
+        assert_eq!(
+            out1,
+            vec!["wall.group.rename g1 \"my workers\"", "wall.menu close"]
+        );
 
         // Re-enter rename, clear text, press Enter -> bare verb without trailing empty arg.
         let _ = run_frame(
@@ -1886,10 +1913,7 @@ mod tests {
             make_raw_input((800.0, 600.0), 0.05, vec![key_down(egui::Key::Enter)]),
         );
         assert!(out_bad.is_empty());
-        assert_eq!(
-            state.sizing.as_ref().unwrap().error,
-            "cols: at least 1"
-        );
+        assert_eq!(state.sizing.as_ref().unwrap().error, "cols: at least 1");
 
         // Escape exits sizing back to chips without closing; a second Escape closes.
         let (_, out_back, _) = run_frame(
@@ -1924,11 +1948,7 @@ mod tests {
             &ctx,
             &mut state,
             &input,
-            make_raw_input(
-                (800.0, 600.0),
-                0.25,
-                vec![key_down(egui::Key::Tab)],
-            ),
+            make_raw_input((800.0, 600.0), 0.25, vec![key_down(egui::Key::Tab)]),
         );
         let (_, out_ok, _) = run_frame(
             &ctx,

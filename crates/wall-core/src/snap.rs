@@ -151,16 +151,32 @@ pub fn snap_resize(
     let mut cols = f64::from(start.cols);
     let mut rows = f64::from(start.rows);
     if edges.right {
-        cols = fit_cells(snap_to(rect.max_x + dx, step) - rect.min_x, padding_x, stride.x);
+        cols = fit_cells(
+            snap_to(rect.max_x + dx, step) - rect.min_x,
+            padding_x,
+            stride.x,
+        );
     }
     if edges.left {
-        cols = fit_cells(rect.max_x - snap_to(rect.min_x + dx, step), padding_x, stride.x);
+        cols = fit_cells(
+            rect.max_x - snap_to(rect.min_x + dx, step),
+            padding_x,
+            stride.x,
+        );
     }
     if edges.top {
-        rows = fit_cells(snap_to(rect.max_y + dy, step) - rect.min_y, padding_y, stride.y);
+        rows = fit_cells(
+            snap_to(rect.max_y + dy, step) - rect.min_y,
+            padding_y,
+            stride.y,
+        );
     }
     if edges.bottom {
-        rows = fit_cells(rect.max_y - snap_to(rect.min_y + dy, step), padding_y, stride.y);
+        rows = fit_cells(
+            rect.max_y - snap_to(rect.min_y + dy, step),
+            padding_y,
+            stride.y,
+        );
     }
 
     let clamped_cols = cols.max(f64::from(min.min_cols)) as u32;
@@ -241,10 +257,22 @@ mod tests {
         let below_major_floor = grid_levels(GRID, 0.29);
         assert!(!below_major_floor.minor && !below_major_floor.major);
 
-        let every_line_major = grid_levels(GridSpec { grid_major_every: 1, ..GRID }, 4.0);
+        let every_line_major = grid_levels(
+            GridSpec {
+                grid_major_every: 1,
+                ..GRID
+            },
+            4.0,
+        );
         assert!(!every_line_major.minor && every_line_major.major);
 
-        let zero_floor = grid_levels(GridSpec { grid_min_px: 0.0, ..GRID }, 0.05);
+        let zero_floor = grid_levels(
+            GridSpec {
+                grid_min_px: 0.0,
+                ..GRID
+            },
+            0.05,
+        );
         assert!(zero_floor.minor && zero_floor.major);
     }
 
@@ -285,12 +313,18 @@ mod tests {
     #[test]
     fn resize_right_edge_lands_on_or_inside_line_in_whole_cells() {
         let body = sample_body();
-        let right_only = Edges { right: true, ..Edges::default() };
+        let right_only = Edges {
+            right: true,
+            ..Edges::default()
+        };
         for dx in [-30.0, -7.3, -1.0, 0.0, 0.4, 3.3, 9.99, 25.0] {
             let resized = snap_resize(right_only, body, START, STRIDE, dx, 0.0, MIN, 4.0);
             let line = snap_to(body.max_x + dx, 4.0);
             let edge = body.min_x + width_of(resized.cols);
-            assert!(edge <= line + 1e-9, "dx={dx}: edge {edge} exceeded line {line}");
+            assert!(
+                edge <= line + 1e-9,
+                "dx={dx}: edge {edge} exceeded line {line}"
+            );
             assert!(
                 line - edge < STRIDE.x,
                 "dx={dx}: gap {} >= cell width {}",
@@ -306,7 +340,10 @@ mod tests {
     #[test]
     fn resize_left_top_bottom_edges_keep_opposite_edge_still() {
         let body = sample_body();
-        let left_only = Edges { left: true, ..Edges::default() };
+        let left_only = Edges {
+            left: true,
+            ..Edges::default()
+        };
         for dx in [-13.0, -4.1, 2.0, 11.0] {
             let resized = snap_resize(left_only, body, START, STRIDE, dx, 0.0, MIN, 4.0);
             let line = snap_to(body.min_x + dx, 4.0);
@@ -316,7 +353,10 @@ mod tests {
             assert!(left - line < STRIDE.x);
         }
 
-        let top_only = Edges { top: true, ..Edges::default() };
+        let top_only = Edges {
+            top: true,
+            ..Edges::default()
+        };
         for dy in [-9.0, 3.0, 14.0] {
             let resized = snap_resize(top_only, body, START, STRIDE, 0.0, dy, MIN, 4.0);
             let line = snap_to(body.max_y + dy, 4.0);
@@ -326,7 +366,10 @@ mod tests {
             assert!(line - top < STRIDE.y);
         }
 
-        let bottom_only = Edges { bottom: true, ..Edges::default() };
+        let bottom_only = Edges {
+            bottom: true,
+            ..Edges::default()
+        };
         let bottom = snap_resize(bottom_only, body, START, STRIDE, 0.0, -10.0, MIN, 4.0);
         let bottom_line = snap_to(body.min_y - 10.0, 4.0);
         assert!(body.max_y - height_of(bottom.rows) >= bottom_line - 1e-9);
@@ -345,7 +388,10 @@ mod tests {
         assert!(resized.cols > 80);
         assert!(resized.rows > 24);
 
-        let right_only = Edges { right: true, ..Edges::default() };
+        let right_only = Edges {
+            right: true,
+            ..Edges::default()
+        };
         assert_eq!(
             snap_resize(right_only, body, START, STRIDE, -500.0, 0.0, MIN, 4.0).cols,
             20

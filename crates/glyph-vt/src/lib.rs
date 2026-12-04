@@ -482,11 +482,12 @@ impl Vt {
             _pad: 0,
         };
 
-        let full_scroll_shift = if same_screen && !resized && scroll_scope == ScrollScope::FullScreen {
-            Some(scrolled_top as usize)
-        } else {
-            None
-        };
+        let full_scroll_shift =
+            if same_screen && !resized && scroll_scope == ScrollScope::FullScreen {
+                Some(scrolled_top as usize)
+            } else {
+                None
+            };
 
         for row_idx in 0..rows {
             let y = usize::from(row_idx);
@@ -911,9 +912,7 @@ impl Vt {
 
                     let col = x as u16;
                     match (open, mapped) {
-                        (Some((start, end, id)), Some(next_id))
-                            if id == next_id && end == col =>
-                        {
+                        (Some((start, end, id)), Some(next_id)) if id == next_id && end == col => {
                             open = Some((start, col + 1, id));
                         }
                         (prev, Some(next_id)) => {
@@ -962,7 +961,10 @@ impl Vt {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "split-borrow fields of Vt keep row slice unaliased")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split-borrow fields of Vt keep row slice unaliased"
+)]
 fn resolve_styled_cell(
     src: &term::page::Cell,
     palette: &term::color::Palette,
@@ -1101,10 +1103,7 @@ fn diff_row_span(
     debug_assert_eq!(cols, prev.len());
     let mut span = (0u16, 0u16);
     if let Some(lo) = (0..cols).find(|&x| next[x] != prev[x]) {
-        let hi_inclusive = (lo..cols)
-            .rev()
-            .find(|&x| next[x] != prev[x])
-            .unwrap_or(lo);
+        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != prev[x]).unwrap_or(lo);
         let mut hi = hi_inclusive + 1;
         if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
             hi += 1;

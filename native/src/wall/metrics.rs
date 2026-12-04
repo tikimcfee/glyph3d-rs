@@ -229,15 +229,28 @@ mod tests {
         let origin = Vec2::new(10.0, 20.0);
         let r0 = metrics.cell_rect(origin, 3, 2, 1);
         let r1 = metrics.cell_rect(origin, 4, 2, 1);
-        assert_eq!(r0.max.x.to_bits(), r1.min.x.to_bits(), "adjacent cells share exact edge");
+        assert_eq!(
+            r0.max.x.to_bits(),
+            r1.min.x.to_bits(),
+            "adjacent cells share exact edge"
+        );
 
         let wide = metrics.cell_rect(origin, 3, 2, 2);
         assert_eq!(wide.min, r0.min);
         assert_eq!(wide.max, r1.max);
 
-        assert_eq!(metrics.cell_at_world(origin, 80, 24, r0.center()), Some((3, 2)));
-        assert_eq!(metrics.cell_at_world(origin, 80, 24, origin + Vec2::new(-0.01, -0.5)), None);
-        assert_eq!(metrics.cell_at_world(origin, 80, 24, origin + Vec2::new(0.1, 0.01)), None);
+        assert_eq!(
+            metrics.cell_at_world(origin, 80, 24, r0.center()),
+            Some((3, 2))
+        );
+        assert_eq!(
+            metrics.cell_at_world(origin, 80, 24, origin + Vec2::new(-0.01, -0.5)),
+            None
+        );
+        assert_eq!(
+            metrics.cell_at_world(origin, 80, 24, origin + Vec2::new(0.1, 0.01)),
+            None
+        );
 
         let panel = metrics.panel_rect(origin, 80, 24, 0.3);
         let grid = metrics.grid_rect(origin, 80, 24);
@@ -249,7 +262,12 @@ mod tests {
         assert!((half_panel.width() - panel.width() * 0.5).abs() < 1e-4);
         assert!((half_panel.height() - panel.height() * 0.5).abs() < 1e-4);
         let half_cell = metrics.scaled(0.5).cell_rect(origin, 3, 2, 1);
-        assert_eq!(metrics.scaled(0.5).cell_at_world(origin, 80, 24, half_cell.center()), Some((3, 2)));
+        assert_eq!(
+            metrics
+                .scaled(0.5)
+                .cell_at_world(origin, 80, 24, half_cell.center()),
+            Some((3, 2))
+        );
         assert_eq!(sanitize_scale(0.0), 1.0);
         assert_eq!(sanitize_scale(-2.0), 1.0);
         assert_eq!(sanitize_scale(f32::NAN), 1.0);

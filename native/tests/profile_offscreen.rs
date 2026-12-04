@@ -33,7 +33,12 @@ fn a_profiled_offscreen_run_measures_every_frame() {
     std::fs::create_dir_all(&dir).expect("create the scratch dir");
     let output = Command::new(env!("CARGO_BIN_EXE_glyph3d-native"))
         .env("GLYPH_PROFILE", "1")
-        .args(["--load-repo", "fixtures/g-pick-repo", "--frames", &FRAMES.to_string()])
+        .args([
+            "--load-repo",
+            "fixtures/g-pick-repo",
+            "--frames",
+            &FRAMES.to_string(),
+        ])
         .arg("--screenshot")
         .arg(dir.join("profiled.png"))
         .output()
@@ -48,7 +53,17 @@ fn a_profiled_offscreen_run_measures_every_frame() {
     let line = stdout.lines().find(|l| l.starts_with("profile:")).unwrap_or_else(|| {
         panic!("no profile line: was the profiler built (timestamp queries)?\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
     });
-    let measured: u32 = line.split_whitespace().nth(1).and_then(|n| n.parse().ok()).expect("frame count");
-    assert_eq!(measured, FRAMES, "every profiled frame was measured, none dropped at the cap: {line}");
-    assert!(line.contains("glyph field pass"), "the glyph pass was timed: {line}");
+    let measured: u32 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .expect("frame count");
+    assert_eq!(
+        measured, FRAMES,
+        "every profiled frame was measured, none dropped at the cap: {line}"
+    );
+    assert!(
+        line.contains("glyph field pass"),
+        "the glyph pass was timed: {line}"
+    );
 }

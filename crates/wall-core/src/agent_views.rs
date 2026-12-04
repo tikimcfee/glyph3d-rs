@@ -236,8 +236,13 @@ impl AgentStreamFrame {
         };
         let at_val = obj.get("at");
         let at = at_val
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64)))
-            .ok_or_else(|| format!("[agentEvents] {where_ctx}: event {id} has no byte offset (at)"))?;
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+            })
+            .ok_or_else(|| {
+                format!("[agentEvents] {where_ctx}: event {id} has no byte offset (at)")
+            })?;
         let line = obj.get("line").and_then(|v| v.as_u64());
         let seq = obj.get("seq").and_then(|v| v.as_u64());
         let is_noise_tool =
@@ -673,11 +678,7 @@ pub enum AgentViewsEffect {
     /// [`AgentViews::set_open`] / [`AgentViews::set_side`] when not using `*_on_canvas`).
     FootprintChanged { id: String },
     /// Canvas shove or give-room-back moved group `group_id` by `(dx, dy)`.
-    MoveGroup {
-        group_id: String,
-        dx: f64,
-        dy: f64,
-    },
+    MoveGroup { group_id: String, dx: f64, dy: f64 },
     /// Canvas shove or give-room-back moved terminal `id` by `(dx, dy)`.
     MoveTerminal { id: String, dx: f64, dy: f64 },
     /// Display a user-facing wall notice (`wall.notify`).
@@ -812,7 +813,12 @@ pub const fn edge_knob(side: AgentSide) -> &'static str {
 /// Dragging away from the terminal grows the view. The value is held to the
 /// knob's own limits (it is never refused: a drag stops at them) and lands
 /// on half world units, so a drag sends a new value only every so often.
-pub fn dial_from_edge_drag(side: AgentSide, start: f64, drag_px: (f64, f64), zoom: f64) -> EdgeDial {
+pub fn dial_from_edge_drag(
+    side: AgentSide,
+    start: f64,
+    drag_px: (f64, f64),
+    zoom: f64,
+) -> EdgeDial {
     let knob = edge_knob(side);
     let outward_px = match side {
         AgentSide::Right => drag_px.0,
@@ -821,10 +827,9 @@ pub fn dial_from_edge_drag(side: AgentSide, start: f64, drag_px: (f64, f64), zoo
         AgentSide::Top => -drag_px.1,
     };
     let (min, max) = match crate::settings::knob_def(knob).map(|def| def.kind) {
-        Some(crate::settings::KnobKind::Number { min, max, .. }) => (
-            min.unwrap_or(f64::MIN_POSITIVE),
-            max.unwrap_or(f64::MAX),
-        ),
+        Some(crate::settings::KnobKind::Number { min, max, .. }) => {
+            (min.unwrap_or(f64::MIN_POSITIVE), max.unwrap_or(f64::MAX))
+        }
         _ => (f64::MIN_POSITIVE, f64::MAX),
     };
     let world = if zoom.is_finite() && zoom > 0.0 {
@@ -1338,7 +1343,9 @@ impl AgentViews {
             return grid.map_or(0, |t| t.scrolled_rows);
         };
         let live_delta = if !sync.alt && sync.view == 0 {
-            grid.map_or(0, |t| t.scrolled_rows.saturating_sub(sync.grid_scrolled_at_sync))
+            grid.map_or(0, |t| {
+                t.scrolled_rows.saturating_sub(sync.grid_scrolled_at_sync)
+            })
         } else {
             0
         };
@@ -1428,9 +1435,7 @@ impl AgentViews {
             None => None,
         };
         let out = self.apply_open_state(host, store, id, how, parsed_side)?;
-        self.emit_effect(AgentViewsEffect::FootprintChanged {
-            id: id.to_string(),
-        });
+        self.emit_effect(AgentViewsEffect::FootprintChanged { id: id.to_string() });
         self.bump_and_redraw();
         Ok(out)
     }
@@ -1772,7 +1777,11 @@ impl AgentViews {
             }
         }
 
-        let offset = compute_jump_offset(anchor.as_ref(), now_scrollback as f64, DEFAULT_JUMP_CONTEXT_ROWS);
+        let offset = compute_jump_offset(
+            anchor.as_ref(),
+            now_scrollback as f64,
+            DEFAULT_JUMP_CONTEXT_ROWS,
+        );
         if let Some(v) = self.views.get_mut(id) {
             v.jumped_event_id = Some(target.to_string());
         }
@@ -1857,11 +1866,7 @@ impl AgentViews {
     /// Apply a `termd/status` terminal snapshot, updating primary scrollback baselines
     /// and rebinding sessions if any terminal's `pwd` or `cwd` changed
     /// (`WallAgentViews._onTermdStatus`).
-    pub fn sync_termd_status(
-        &mut self,
-        host: &dyn AgentViewsHost,
-        rows: &[TermdTerminalStatus],
-    ) {
+    pub fn sync_termd_status(&mut self, host: &dyn AgentViewsHost, rows: &[TermdTerminalStatus]) {
         let mut rebind_needed = false;
         for row in rows {
             let grid_scrolled = host.terminal(&row.id).map_or(0, |t| t.scrolled_rows);
@@ -2006,10 +2011,7 @@ impl AgentViews {
             }
             // Adopt any orphan update that landed inside the newer window while keeping
             // the position (`pos`) of this introducing `add`.
-            let adopted = stream
-                .orphans
-                .remove(eid)
-                .unwrap_or_else(|| frame.clone());
+            let adopted = stream.orphans.remove(eid).unwrap_or_else(|| frame.clone());
             stream.entries.insert(
                 eid.clone(),
                 StreamEntry {
@@ -2421,8 +2423,7 @@ impl AgentViews {
         let mut out = Vec::new();
         for id_ref in order {
             let id = id_ref.as_ref();
-            if let ScreenPlacement::Visible(placement) =
-                self.screen_placement_of(host, camera, id)
+            if let ScreenPlacement::Visible(placement) = self.screen_placement_of(host, camera, id)
             {
                 out.push((id.to_string(), placement));
             }
@@ -2594,7 +2595,8 @@ impl AgentViews {
 
         if !shoves.is_empty() {
             let at = Self::stand_of(canvas, id);
-            self.shoves.insert(id.to_string(), ShoveMemory { at, shoves });
+            self.shoves
+                .insert(id.to_string(), ShoveMemory { at, shoves });
         }
     }
 
@@ -2624,12 +2626,7 @@ impl AgentViews {
         canvas.terminal(id).map(|t| t.position)
     }
 
-    fn give_room_back<C: FootprintCanvas>(
-        &mut self,
-        canvas: &mut C,
-        id: &str,
-        room: Option<Rect>,
-    ) {
+    fn give_room_back<C: FootprintCanvas>(&mut self, canvas: &mut C, id: &str, room: Option<Rect>) {
         let Some(rec) = self.shoves.remove(id) else {
             return;
         };
@@ -2716,9 +2713,7 @@ impl AgentViews {
             .or_else(|| sync.map(|s| s.title.clone()).filter(|s| !s.is_empty()))
             .or_else(|| grid.map(|g| g.window_title).filter(|s| !s.is_empty()))
             .unwrap_or_default();
-        let session_id = bus_agent
-            .and_then(|b| b.session_id)
-            .unwrap_or_default();
+        let session_id = bus_agent.and_then(|b| b.session_id).unwrap_or_default();
 
         TerminalSessionMeta {
             id: Some(id.to_string()),
@@ -2826,9 +2821,7 @@ impl AgentViews {
             if let Some(mut stream) = self.streams.remove(&sid) {
                 stream.generation += 1;
                 if stream.following {
-                    self.emit_effect(AgentViewsEffect::UnfollowSession {
-                        session_id: sid,
-                    });
+                    self.emit_effect(AgentViewsEffect::UnfollowSession { session_id: sid });
                 }
             }
         }
@@ -3504,7 +3497,10 @@ mod tests {
                 canvas: self,
                 views,
             };
-            self.groups.box_rect(&bridge, gid, zoom, bare).ok().flatten()
+            self.groups
+                .box_rect(&bridge, gid, zoom, bare)
+                .ok()
+                .flatten()
         }
 
         fn move_group(&mut self, gid: &str, dx: f64, dy: f64) {
@@ -3528,7 +3524,12 @@ mod tests {
     }
 
     impl HeadlessCanvas {
-        fn create_group(&mut self, views: &AgentViews, ids: &[&str], opts: CreateGroupOptions) -> String {
+        fn create_group(
+            &mut self,
+            views: &AgentViews,
+            ids: &[&str],
+            opts: CreateGroupOptions,
+        ) -> String {
             let mut bridge = GroupsBridge {
                 terminals: &mut self.terminals,
                 order: &self.order,
@@ -3539,7 +3540,13 @@ mod tests {
             self.groups.create(&mut bridge, ids, opts).unwrap()
         }
 
-        fn insert_pane(&mut self, views: &AgentViews, at: &str, id: &str, dir: SplitInsertDir) -> String {
+        fn insert_pane(
+            &mut self,
+            views: &AgentViews,
+            at: &str,
+            id: &str,
+            dir: SplitInsertDir,
+        ) -> String {
             let mut bridge = GroupsBridge {
                 terminals: &mut self.terminals,
                 order: &self.order,
@@ -3605,7 +3612,9 @@ mod tests {
         );
         let ids = ["a", "b", "c", "d"];
         for (id, side) in ids.iter().zip(AGENT_SIDES) {
-            views.set_side_on_canvas(&mut canvas, None, id, side.as_str()).unwrap();
+            views
+                .set_side_on_canvas(&mut canvas, None, id, side.as_str())
+                .unwrap();
         }
 
         let room = canvas.group_config.split_bar_rows * sy;
@@ -3614,23 +3623,40 @@ mod tests {
             let pr = *panes.get(id).unwrap();
             let body = canvas.terminals[*id].body_rect();
             let view = agent_view_rect(body, room, side, canvas.av_config.dims);
-            let win = Rect { max_y: body.max_y + room, ..body };
+            let win = Rect {
+                max_y: body.max_y + room,
+                ..body
+            };
             for r in [view, win] {
                 assert!(
-                    r.min_x >= pr.min_x - 1e-9 && r.max_x <= pr.max_x + 1e-9 && r.min_y >= pr.min_y - 1e-9 && r.max_y <= pr.max_y + 1e-9,
+                    r.min_x >= pr.min_x - 1e-9
+                        && r.max_x <= pr.max_x + 1e-9
+                        && r.min_y >= pr.min_y - 1e-9
+                        && r.max_y <= pr.max_y + 1e-9,
                     "{id}'s {side:?} view or window leaves its cell: {r:?} in {pr:?}"
                 );
             }
         }
-        let footprints: Vec<Rect> = ids.iter().map(|id| canvas.footprint_rect(&views, id, 4.0)).collect();
+        let footprints: Vec<Rect> = ids
+            .iter()
+            .map(|id| canvas.footprint_rect(&views, id, 4.0))
+            .collect();
         for i in 0..footprints.len() {
             for j in (i + 1)..footprints.len() {
-                assert!(!overlaps(footprints[i], footprints[j]), "{i} and {j} overlap");
+                assert!(
+                    !overlaps(footprints[i], footprints[j]),
+                    "{i} and {j} overlap"
+                );
             }
         }
         let frame = canvas.frame_rect(&views, &gid, 4.0);
         let all = union_rect(&footprints).unwrap();
-        assert!(frame.min_x <= all.min_x && frame.max_x >= all.max_x && frame.min_y <= all.min_y && frame.max_y >= all.max_y);
+        assert!(
+            frame.min_x <= all.min_x
+                && frame.max_x >= all.max_x
+                && frame.min_y <= all.min_y
+                && frame.max_y >= all.max_y
+        );
     }
 
     #[test]
@@ -3672,9 +3698,7 @@ mod tests {
             assert!(canvas.at(id).x > start_pos.x);
         }
         // The freeform group {c, d} moved as one rigid unit.
-        assert!(
-            ((canvas.at("d").x - canvas.at("c").x) - (start_d.x - start_c.x)).abs() < 1e-9
-        );
+        assert!(((canvas.at("d").x - canvas.at("c").x) - (start_d.x - start_c.x)).abs() < 1e-9);
         assert!(!overlaps(
             canvas.footprint_rect(&views, "b", zoom),
             canvas.frame_rect(&views, &gid, zoom)
@@ -3742,18 +3766,34 @@ mod tests {
         let w0 = canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w;
         let sizes0 = [canvas.terminals["a"].cols, canvas.terminals["b"].cols];
 
-        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
-        assert!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w > w0, "the tile grew");
+        views
+            .set_side_on_canvas(&mut canvas, None, "a", "right")
+            .unwrap();
+        assert!(
+            canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w > w0,
+            "the tile grew"
+        );
         let room = canvas.group_config.split_bar_rows * sy;
         let body = canvas.terminals["a"].body_rect();
         let view = agent_view_rect(body, room, AgentSide::Right, canvas.av_config.dims);
         let pa = *canvas.pane_rects(&views, &gid).get("a").unwrap();
-        assert!(view.max_x <= pa.max_x + 1e-9, "a's view stays in a's cell: {view:?} in {pa:?}");
+        assert!(
+            view.max_x <= pa.max_x + 1e-9,
+            "a's view stays in a's cell: {view:?} in {pa:?}"
+        );
         assert!(!overlaps(view, canvas.window_rect("b", 4.0)), "and off b");
 
-        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
-        assert_eq!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w, w0);
-        assert_eq!([canvas.terminals["a"].cols, canvas.terminals["b"].cols], sizes0);
+        views
+            .set_open_on_canvas(&mut canvas, None, "a", "close", None)
+            .unwrap();
+        assert_eq!(
+            canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w,
+            w0
+        );
+        assert_eq!(
+            [canvas.terminals["a"].cols, canvas.terminals["b"].cols],
+            sizes0
+        );
     }
 
     /// The reviewer's case: a tile's cells go even again when the view that
@@ -3775,16 +3815,46 @@ mod tests {
                 ..CreateGroupOptions::default()
             },
         );
-        let rect = |canvas: &HeadlessCanvas| canvas.groups.split_rect(&ReadGroupsBridge { canvas, views: &AgentViews::new() }, &gid).unwrap();
-        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
-        let fitted = match &canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().tree {
+        let rect = |canvas: &HeadlessCanvas| {
+            canvas
+                .groups
+                .split_rect(
+                    &ReadGroupsBridge {
+                        canvas,
+                        views: &AgentViews::new(),
+                    },
+                    &gid,
+                )
+                .unwrap()
+        };
+        views
+            .set_side_on_canvas(&mut canvas, None, "a", "right")
+            .unwrap();
+        let fitted = match &canvas
+            .groups
+            .get(&gid)
+            .unwrap()
+            .split
+            .as_ref()
+            .unwrap()
+            .tree
+        {
             SplitNode::Branch { ratio, .. } => *ratio,
             SplitNode::Leaf { .. } => panic!("two cells"),
         };
         assert!(fitted > 0.5, "the view's cell was fitted wider: {fitted}");
         let r = rect(&canvas);
-        canvas.resize_split(&views, &gid, Rect { max_x: r.max_x + 4.0, ..r });
-        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
+        canvas.resize_split(
+            &views,
+            &gid,
+            Rect {
+                max_x: r.max_x + 4.0,
+                ..r
+            },
+        );
+        views
+            .set_open_on_canvas(&mut canvas, None, "a", "close", None)
+            .unwrap();
         let (a, b) = (canvas.terminals["a"].cols, canvas.terminals["b"].cols);
         assert!(a.abs_diff(b) <= 1, "even again: {a} and {b}");
     }
@@ -3807,7 +3877,9 @@ mod tests {
                 ..CreateGroupOptions::default()
             },
         );
-        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        views
+            .set_side_on_canvas(&mut canvas, None, "a", "right")
+            .unwrap();
         {
             let mut bridge = GroupsBridge {
                 terminals: &mut canvas.terminals,
@@ -3818,7 +3890,9 @@ mod tests {
             };
             canvas.groups.set_gap(&mut bridge, &gid, 7.0).unwrap();
         }
-        views.set_open_on_canvas(&mut canvas, None, "a", "close", None).unwrap();
+        views
+            .set_open_on_canvas(&mut canvas, None, "a", "close", None)
+            .unwrap();
         for _ in 0..3 {
             let mut bridge = GroupsBridge {
                 terminals: &mut canvas.terminals,
@@ -3841,7 +3915,9 @@ mod tests {
         let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 80, 24), ("b", 80, 24)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
         let mut views = AgentViews::new();
-        views.set_side_on_canvas(&mut canvas, None, "a", "right").unwrap();
+        views
+            .set_side_on_canvas(&mut canvas, None, "a", "right")
+            .unwrap();
         let gid = canvas.create_group(
             &views,
             &["a", "b"],
@@ -3856,8 +3932,14 @@ mod tests {
         let body = canvas.terminals["a"].body_rect();
         let view = agent_view_rect(body, room, AgentSide::Right, canvas.av_config.dims);
         let pa = *canvas.pane_rects(&views, &gid).get("a").unwrap();
-        assert!(view.max_x <= pa.max_x + 1e-9 && view.min_x >= pa.min_x - 1e-9, "{view:?} in {pa:?}");
-        assert!(!overlaps(canvas.footprint_rect(&views, "a", 4.0), canvas.footprint_rect(&views, "b", 4.0)));
+        assert!(
+            view.max_x <= pa.max_x + 1e-9 && view.min_x >= pa.min_x - 1e-9,
+            "{view:?} in {pa:?}"
+        );
+        assert!(!overlaps(
+            canvas.footprint_rect(&views, "a", 4.0),
+            canvas.footprint_rect(&views, "b", 4.0)
+        ));
     }
 
     #[test]
@@ -3880,12 +3962,23 @@ mod tests {
         let b0 = (canvas.terminals["b"].cols, canvas.terminals["b"].rows);
         let a0 = canvas.terminals["a"].body_rect();
 
-        views.set_open_on_canvas(&mut canvas, None, "b", "right", None).unwrap();
-        assert!(canvas.terminals["b"].cols < b0.0, "b gives the view part of its cell");
-        assert_eq!(canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w, w0, "the tile keeps its rect");
+        views
+            .set_open_on_canvas(&mut canvas, None, "b", "right", None)
+            .unwrap();
+        assert!(
+            canvas.terminals["b"].cols < b0.0,
+            "b gives the view part of its cell"
+        );
+        assert_eq!(
+            canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w,
+            w0,
+            "the tile keeps its rect"
+        );
         assert_eq!(canvas.terminals["a"].body_rect(), a0, "a is untouched");
 
-        views.set_open_on_canvas(&mut canvas, None, "b", "close", None).unwrap();
+        views
+            .set_open_on_canvas(&mut canvas, None, "b", "close", None)
+            .unwrap();
         assert_eq!((canvas.terminals["b"].cols, canvas.terminals["b"].rows), b0);
     }
 
@@ -3974,7 +4067,10 @@ mod tests {
             },
             KeyMode::Canvas,
         );
-        assert_eq!(chord_a.and_then(|c| c.action), Some(ChordAction::ToggleAgentView));
+        assert_eq!(
+            chord_a.and_then(|c| c.action),
+            Some(ChordAction::ToggleAgentView)
+        );
 
         let open_res = views
             .set_open_on_canvas(&mut canvas, Some(&mut store), "t1", "toggle", None)
@@ -4096,27 +4192,33 @@ mod tests {
         let jump_res = views.jump(&canvas, "t1", "t-read").unwrap();
         assert_eq!(jump_res.offset, 56);
         assert!(jump_res.exact);
-        assert!(views.drain_effects().contains(&AgentViewsEffect::ScrollTerminal {
-            id: "t1".to_string(),
-            target: ScrollTarget::Offset(56),
-        }));
+        assert!(views
+            .drain_effects()
+            .contains(&AgentViewsEffect::ScrollTerminal {
+                id: "t1".to_string(),
+                target: ScrollTarget::Offset(56),
+            }));
 
         // Jump to `s-reply` (protocol terminal_line = 150): desired_top = 148 -> offset = 32.
         let proto_jump = views.jump(&canvas, "t1", "s-reply").unwrap();
         assert_eq!(proto_jump.offset, 32);
-        assert!(views.drain_effects().contains(&AgentViewsEffect::ScrollTerminal {
-            id: "t1".to_string(),
-            target: ScrollTarget::Offset(32),
-        }));
+        assert!(views
+            .drain_effects()
+            .contains(&AgentViewsEffect::ScrollTerminal {
+                id: "t1".to_string(),
+                target: ScrollTarget::Offset(32),
+            }));
 
         // Return to live (`offset = 0`).
         let live_jump = views.jump(&canvas, "t1", "live").unwrap();
         assert!(live_jump.live);
         assert_eq!(live_jump.offset, 0);
-        assert!(views.drain_effects().contains(&AgentViewsEffect::ScrollTerminal {
-            id: "t1".to_string(),
-            target: ScrollTarget::Live,
-        }));
+        assert!(views
+            .drain_effects()
+            .contains(&AgentViewsEffect::ScrollTerminal {
+                id: "t1".to_string(),
+                target: ScrollTarget::Live,
+            }));
 
         // Alternate screen refuses scrollback jump with a clear notice.
         canvas.terminals.get_mut("t1").unwrap().alt_screen = true;
@@ -4205,7 +4307,8 @@ mod tests {
 
         // Screen transform sizing snaps outer card to whole pixels and keeps `hairline_px >= 1`.
         canvas.camera.set_pose(CameraPose::new(0.0, 0.0, 10.0));
-        let ScreenPlacement::Visible(p_in) = views.screen_placement_of(&canvas, &canvas.camera, "t1")
+        let ScreenPlacement::Visible(p_in) =
+            views.screen_placement_of(&canvas, &canvas.camera, "t1")
         else {
             panic!("expected visible placement at zoom 10");
         };
@@ -4233,8 +4336,7 @@ mod tests {
 
         // Reloading from shared storage preserves open + side + filters.
         let mut reloaded_store = WallStore::with_storage(Box::new(mem), "port-8199");
-        let reloaded_views =
-            AgentViews::from_store(&reloaded_store, canvas.av_config.default_side);
+        let reloaded_views = AgentViews::from_store(&reloaded_store, canvas.av_config.default_side);
         assert!(reloaded_views.is_open(&canvas, "t1"));
         assert_eq!(reloaded_views.side_of(&canvas, "t1"), Some(AgentSide::Left));
         assert_eq!(
@@ -4248,9 +4350,11 @@ mod tests {
             .set_open_on_canvas(&mut canvas, Some(&mut store), "t1", "close", None)
             .unwrap();
         assert!(!views.is_open(&canvas, "t1"));
-        assert!(views.drain_effects().contains(&AgentViewsEffect::UnfollowSession {
-            session_id: "sess-1".to_string(),
-        }));
+        assert!(views
+            .drain_effects()
+            .contains(&AgentViewsEffect::UnfollowSession {
+                session_id: "sess-1".to_string(),
+            }));
 
         // Forgetting / pruning a terminal cleans its stored Agent View entry.
         reloaded_store.forget("t1");
@@ -4282,11 +4386,8 @@ mod tests {
     #[test]
     fn agent_view_on_split_pane_takes_share_of_pane_and_closing_gives_it_back() {
         let (sx, sy) = (0.6, 1.2);
-        let mut canvas = HeadlessCanvas::new_split_cells(
-            &[("a", 80, 24), ("b", 80, 24), ("c", 80, 24)],
-            sx,
-            sy,
-        );
+        let mut canvas =
+            HeadlessCanvas::new_split_cells(&[("a", 80, 24), ("b", 80, 24), ("c", 80, 24)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
         let mut views = AgentViews::new();
 
@@ -4333,8 +4434,7 @@ mod tests {
     #[test]
     fn small_split_pane_grows_split_and_adjusts_ratio_for_agent_view_and_restores_on_close() {
         let (sx, sy) = (0.6, 1.2);
-        let mut canvas =
-            HeadlessCanvas::new_split_cells(&[("a", 44, 24), ("b", 44, 24)], sx, sy);
+        let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 44, 24), ("b", 44, 24)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(30.0, 8.0, 0.5);
         let mut views = AgentViews::new();
 
@@ -4425,8 +4525,7 @@ mod tests {
         assert!(pinned_out.missing.is_none());
 
         let reloaded_store = WallStore::with_storage(Box::new(mem), "pin-test");
-        let reloaded_views =
-            AgentViews::from_store(&reloaded_store, canvas.av_config.default_side);
+        let reloaded_views = AgentViews::from_store(&reloaded_store, canvas.av_config.default_side);
         assert_eq!(
             reloaded_views.session_binding_of("t1"),
             SessionBinding::Pinned("live-older".to_string())

@@ -34,7 +34,10 @@ pub const X_PAGE_MAX: u32 = (1 << (32 - ROW_BITS)) - 1;
 #[inline(always)]
 pub fn pack_row(row: u32, x_page: u32) -> u32 {
     debug_assert!(row <= ROW_MAX, "Derived row {row} exceeds {ROW_MAX}");
-    debug_assert!(x_page <= X_PAGE_MAX, "Derived column page {x_page} exceeds {X_PAGE_MAX}");
+    debug_assert!(
+        x_page <= X_PAGE_MAX,
+        "Derived column page {x_page} exceeds {X_PAGE_MAX}"
+    );
     (row.min(ROW_MAX)) | (x_page.min(X_PAGE_MAX) << ROW_BITS)
 }
 
@@ -83,7 +86,10 @@ pub fn item_lane(item: u32) -> u32 {
 /// (1..=OVERRIDE_MAX; 0 is the plain item lane).
 #[inline(always)]
 pub fn override_lane(item: u32, override_idx: u32) -> u32 {
-    debug_assert!(override_idx <= OVERRIDE_MAX, "Derived override {override_idx} exceeds {OVERRIDE_MAX}");
+    debug_assert!(
+        override_idx <= OVERRIDE_MAX,
+        "Derived override {override_idx} exceeds {OVERRIDE_MAX}"
+    );
     item_lane(item) | (override_idx.min(OVERRIDE_MAX) << ITEM_BITS)
 }
 
@@ -147,7 +153,13 @@ mod tests {
 
     #[test]
     fn row_lane_packs_and_unpacks() {
-        for (row, xp) in [(0u32, 0u32), (1, 0), (0, 1), (123_456, 7), (ROW_MAX, X_PAGE_MAX)] {
+        for (row, xp) in [
+            (0u32, 0u32),
+            (1, 0),
+            (0, 1),
+            (123_456, 7),
+            (ROW_MAX, X_PAGE_MAX),
+        ] {
             let lane = pack_row(row, xp);
             assert_eq!(row_of(lane), row);
             assert_eq!(x_page_of(lane), xp);
@@ -163,25 +175,60 @@ mod tests {
         let item_groups = [0u32, 1, 2, 3];
         let overrides = [u32::MAX, 7, 9];
         for item in 0..4u32 {
-            assert_eq!(item_lane(item), item, "a plain lane is the item number, the pre-2026-10-10 word");
-            assert_eq!(resolve_group(item_lane(item), &item_groups, &overrides), item);
-            assert_eq!(resolve_group(override_lane(item, 1), &item_groups, &overrides), 7);
-            assert_eq!(resolve_group(override_lane(item, 2), &item_groups, &overrides), 9);
-            assert_eq!(item_of(override_lane(item, 2)), item, "the override leaves the item intact");
+            assert_eq!(
+                item_lane(item),
+                item,
+                "a plain lane is the item number, the pre-2026-10-10 word"
+            );
+            assert_eq!(
+                resolve_group(item_lane(item), &item_groups, &overrides),
+                item
+            );
+            assert_eq!(
+                resolve_group(override_lane(item, 1), &item_groups, &overrides),
+                7
+            );
+            assert_eq!(
+                resolve_group(override_lane(item, 2), &item_groups, &overrides),
+                9
+            );
+            assert_eq!(
+                item_of(override_lane(item, 2)),
+                item,
+                "the override leaves the item intact"
+            );
             assert_eq!(override_of(override_lane(item, 2)), 2);
         }
         assert_eq!(item_of(override_lane(ITEM_MAX, OVERRIDE_MAX)), ITEM_MAX);
-        assert_eq!(override_of(override_lane(ITEM_MAX, OVERRIDE_MAX)), OVERRIDE_MAX);
+        assert_eq!(
+            override_of(override_lane(ITEM_MAX, OVERRIDE_MAX)),
+            OVERRIDE_MAX
+        );
     }
 
     #[test]
     fn wgsl_resolves_the_group_from_the_item_or_the_override_table() {
         let wgsl = crate::GLYPH_FIELD_DERIVED_WGSL;
-        assert!(wgsl.contains("let item_idx = inst.item_and_group & 0xFFFFFu;"), "the shader masks the item");
-        assert!(wgsl.contains("let override_idx = inst.item_and_group >> 20u;"), "the shader unpacks the override");
-        assert!(wgsl.contains("var group_id = item.group;"), "the group is the item's by default");
-        assert!(wgsl.contains("group_id = group_overrides[override_idx];"), "an override names the group");
-        assert!(wgsl.contains("@binding(10) var<storage, read> group_overrides: array<u32>;"), "the override table is bound");
+        assert!(
+            wgsl.contains("let item_idx = inst.item_and_group & 0xFFFFFu;"),
+            "the shader masks the item"
+        );
+        assert!(
+            wgsl.contains("let override_idx = inst.item_and_group >> 20u;"),
+            "the shader unpacks the override"
+        );
+        assert!(
+            wgsl.contains("var group_id = item.group;"),
+            "the group is the item's by default"
+        );
+        assert!(
+            wgsl.contains("group_id = group_overrides[override_idx];"),
+            "an override names the group"
+        );
+        assert!(
+            wgsl.contains("@binding(10) var<storage, read> group_overrides: array<u32>;"),
+            "the override table is bound"
+        );
     }
 
     #[test]
@@ -189,8 +236,17 @@ mod tests {
         // The shader is the contract; this pins the term the transcription
         // reproduces, so the two cannot silently part on it.
         let wgsl = crate::GLYPH_FIELD_DERIVED_WGSL;
-        assert!(wgsl.contains("let x_page = row_lane >> 24u;"), "the shader unpacks the column page from the row lane");
-        assert!(wgsl.contains("fma(f32(x_page), item.depth_per_col, z_banded)"), "the shader adds x_page * depth_per_col");
-        assert!(wgsl.contains("let row = row_lane & 0xFFFFFFu;"), "the shader masks the row");
+        assert!(
+            wgsl.contains("let x_page = row_lane >> 24u;"),
+            "the shader unpacks the column page from the row lane"
+        );
+        assert!(
+            wgsl.contains("fma(f32(x_page), item.depth_per_col, z_banded)"),
+            "the shader adds x_page * depth_per_col"
+        );
+        assert!(
+            wgsl.contains("let row = row_lane & 0xFFFFFFu;"),
+            "the shader masks the row"
+        );
     }
 }

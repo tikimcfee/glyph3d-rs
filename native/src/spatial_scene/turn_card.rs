@@ -5,12 +5,10 @@
 //! - Right Page: Material Impact (Output responses, tool results, diffs, touched files).
 //! - Spine Gap: Physical separation and visual hinge between the two pages.
 
+use super::{deck::DeckItem, ChildOf, LocalBounds, SceneMeshKind, SceneMeshMaterial, SpatialScene};
 use bevy_ecs::prelude::*;
 use bevy_transform::prelude::*;
 use glam::Vec3;
-use super::{
-    deck::DeckItem, ChildOf, LocalBounds, SceneMeshKind, SceneMeshMaterial, SpatialScene,
-};
 
 /// Role or cognitive category of a page within an Agent Turn Card.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +33,10 @@ pub struct AgentTurnCard {
 
 impl SpatialScene {
     /// Spawn a 2-page Agent Turn/Beat Card container with Left (Spec) and Right (Artifact) pages.
-    #[expect(clippy::too_many_arguments, reason = "a spawn constructor: its parameters are the card's fields")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a spawn constructor: its parameters are the card's fields"
+    )]
     pub fn spawn_agent_turn_card(
         &mut self,
         parent: Entity,
@@ -52,8 +53,8 @@ impl SpatialScene {
         let half_gap = spine_gap * 0.5;
 
         let cards = &crate::config::settings().agent_cards;
-        let (left_banner_col, right_banner_col) = banner_colors
-            .unwrap_or((cards.default_banners[0], cards.default_banners[1]));
+        let (left_banner_col, right_banner_col) =
+            banner_colors.unwrap_or((cards.default_banners[0], cards.default_banners[1]));
 
         // Container bounds enclose both pages and the spine gap
         let card_bounds = LocalBounds {

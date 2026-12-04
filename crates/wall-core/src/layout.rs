@@ -326,9 +326,7 @@ impl TileOptions {
             ));
         }
         if gap < 0.0 || gap.is_nan() {
-            return Err(format!(
-                "[wall] tileLayout: gap must be ≥ 0, got {gap}"
-            ));
+            return Err(format!("[wall] tileLayout: gap must be ≥ 0, got {gap}"));
         }
         Ok(TileOptions {
             origin,
@@ -1054,7 +1052,12 @@ pub fn tile_layout(sizes: &[Size], options: TileOptions) -> Result<TileLayout, S
     }
 
     let places = (0..sizes.len())
-        .map(|index| Point::new(col_xs[index % cols], row_ys[index / cols] - options.bar_room))
+        .map(|index| {
+            Point::new(
+                col_xs[index % cols],
+                row_ys[index / cols] - options.bar_room,
+            )
+        })
         .collect();
     let extent = Some(Rect {
         min_x: options.origin.x,
@@ -1117,13 +1120,11 @@ fn js_sign(value: f64) -> f64 {
 
 /// Whether closed segments `ab` and `cd` cross or touch.
 fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
-    let orientation =
-        |p: Point, q: Point, r: Point| js_sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x));
+    let orientation = |p: Point, q: Point, r: Point| {
+        js_sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x))
+    };
     let on_box = |p: Point, q: Point, r: Point| {
-        p.x.min(q.x) <= r.x
-            && r.x <= p.x.max(q.x)
-            && p.y.min(q.y) <= r.y
-            && r.y <= p.y.max(q.y)
+        p.x.min(q.x) <= r.x && r.x <= p.x.max(q.x) && p.y.min(q.y) <= r.y && r.y <= p.y.max(q.y)
     };
     let o1 = orientation(a, b, c);
     let o2 = orientation(a, b, d);
@@ -1159,7 +1160,11 @@ pub fn lasso_touches(poly: &[Point], rect: Rect) -> bool {
         Point::new(rect.max_x, rect.max_y),
         Point::new(rect.min_x, rect.max_y),
     ];
-    if poly.len() >= 3 && corners.iter().any(|corner| point_in_polygon(poly, corner.x, corner.y)) {
+    if poly.len() >= 3
+        && corners
+            .iter()
+            .any(|corner| point_in_polygon(poly, corner.x, corner.y))
+    {
         return true;
     }
     for index in 0..poly.len() {
@@ -1315,7 +1320,11 @@ mod tests {
 
     #[test]
     fn hit_test_top_terminal_keeps_body_over_lower_border_band() {
-        let a = HitTarget::new("a", rect(0.0, 4.0, 100.0, 54.0), rect(0.0, 0.0, 100.0, 50.0));
+        let a = HitTarget::new(
+            "a",
+            rect(0.0, 4.0, 100.0, 54.0),
+            rect(0.0, 0.0, 100.0, 50.0),
+        );
         let b = HitTarget::new(
             "b",
             rect(80.0, -6.0, 100.0, 34.0),
@@ -1602,9 +1611,11 @@ mod tests {
 
     #[test]
     fn tiling_defaults_bar_room_clamps_columns_and_refuses_nonsense() {
-        let TileLayout { places, .. } =
-            tile_layout(&[Size::new(10.0, 10.0)], TileOptions::new(Point::new(0.0, 0.0), 4, 1.0))
-                .unwrap();
+        let TileLayout { places, .. } = tile_layout(
+            &[Size::new(10.0, 10.0)],
+            TileOptions::new(Point::new(0.0, 0.0), 4, 1.0),
+        )
+        .unwrap();
         assert_eq!(places, vec![Point::new(0.0, -BAR_ROOM)]);
 
         assert_eq!(
@@ -1615,18 +1626,22 @@ mod tests {
             }
         );
 
-        let err_zero_cols =
-            tile_layout(&[Size::new(1.0, 1.0)], TileOptions::new(Point::new(0.0, 0.0), 0, 0.0))
-                .unwrap_err();
+        let err_zero_cols = tile_layout(
+            &[Size::new(1.0, 1.0)],
+            TileOptions::new(Point::new(0.0, 0.0), 0, 0.0),
+        )
+        .unwrap_err();
         assert!(err_zero_cols.contains("columns"));
 
         let err_frac_cols =
             TileOptions::try_from_numbers(Point::new(0.0, 0.0), 1.5, 0.0, BAR_ROOM).unwrap_err();
         assert!(err_frac_cols.contains("columns"));
 
-        let err_neg_gap =
-            tile_layout(&[Size::new(1.0, 1.0)], TileOptions::new(Point::new(0.0, 0.0), 1, -1.0))
-                .unwrap_err();
+        let err_neg_gap = tile_layout(
+            &[Size::new(1.0, 1.0)],
+            TileOptions::new(Point::new(0.0, 0.0), 1, -1.0),
+        )
+        .unwrap_err();
         assert!(err_neg_gap.contains("gap"));
     }
 
@@ -1823,7 +1838,10 @@ mod tests {
         // b and a move together, to where the frontmost of them was.
         assert_eq!(order, vec!["c", "b", "a", "x"]);
         assert!(groups["g1"] > terminals["c"] + 0.1);
-        assert!(groups["g2"] > groups["g1"] + 0.25, "the nested frame is above its parent's");
+        assert!(
+            groups["g2"] > groups["g1"] + 0.25,
+            "the nested frame is above its parent's"
+        );
         assert!(terminals["b"] - 1.0 > groups["g2"] + 0.25);
         assert!(terminals["a"] - 1.0 > terminals["b"] + 0.1);
     }
@@ -2002,7 +2020,8 @@ mod tests {
             .iter()
             .map(|place| rect(place.x, place.y, 100.0, 50.0).centre())
             .collect();
-        let dragged_centre = rect(row_places[2].x + 10.0, row_places[2].y - 5.0, 100.0, 50.0).centre();
+        let dragged_centre =
+            rect(row_places[2].x + 10.0, row_places[2].y - 5.0, 100.0, 50.0).centre();
         assert_eq!(nearest_place(&tile_centres, dragged_centre), Some(2));
 
         // Switching freeform { a: [100, 50, 0, 0], b: [80, 40, 400, -300] } to 2-column tile.

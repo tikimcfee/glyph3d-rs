@@ -146,7 +146,10 @@ struct StagedBlock {
 
 /// Lay out colored text lines into glyph instances, and record the block
 /// (`block_item`, its group row) for its view.
-#[expect(clippy::too_many_arguments, reason = "the text, its placement box and the three outputs it appends to, passed apart; not yet bundled")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the text, its placement box and the three outputs it appends to, passed apart; not yet bundled"
+)]
 fn layout_colored_lines(
     trie: &TrieTable,
     lines: &[(String, [u8; 3])],
@@ -162,8 +165,16 @@ fn layout_colored_lines(
     let cell_w = trie.metrics.advance_fu as f32 / fu_per_world;
     let line_h = CELL_HEIGHT_WORLD * LINE_HEIGHT_FACTOR;
     // The block's buffer: its lines as staged, a newline after each.
-    let byte_len = lines.iter().take(max_lines).map(|(line, _)| line.len() as u32 + 1).sum();
-    blocks.push(StagedBlock { group_row: group_id, recipe: block_item(start_pos, line_h), byte_len });
+    let byte_len = lines
+        .iter()
+        .take(max_lines)
+        .map(|(line, _)| line.len() as u32 + 1)
+        .sum();
+    blocks.push(StagedBlock {
+        group_row: group_id,
+        recipe: block_item(start_pos, line_h),
+        byte_len,
+    });
 
     for (row, (line, color)) in lines.iter().take(max_lines).enumerate() {
         let mut col = 0;
@@ -202,12 +213,8 @@ fn format_beat_left_header(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
     let (tag, subtitle) = match &event.kind {
         TranscriptEventKind::UserPrompt { .. } => ("USER REQUEST", "Interactive Input • Mind"),
         TranscriptEventKind::Thinking { .. } => ("INTERNAL REASONING", "Chain of Thought • Mind"),
-        TranscriptEventKind::FileRead { .. } => {
-            ("FILE READ", "Inspection • Workspace Spec")
-        }
-        TranscriptEventKind::FileEdit { .. } => {
-            ("FILE EDIT", "Source Mutation • Spec & Hunks")
-        }
+        TranscriptEventKind::FileRead { .. } => ("FILE READ", "Inspection • Workspace Spec"),
+        TranscriptEventKind::FileEdit { .. } => ("FILE EDIT", "Source Mutation • Spec & Hunks"),
         TranscriptEventKind::FileWrite { .. } => {
             ("FILE WRITE", "New File Creation • Workspace Spec")
         }
@@ -227,10 +234,7 @@ fn format_beat_left_header(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
     };
 
     vec![
-        (
-            format!("BEAT {}: {tag}", event.index + 1),
-            pal().title,
-        ),
+        (format!("BEAT {}: {tag}", event.index + 1), pal().title),
         (
             format!("{} • {subtitle}", event.turn_label()),
             pal().subtitle,
@@ -256,7 +260,12 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
     let mut lines = Vec::new();
 
     match &event.kind {
-        TranscriptEventKind::UserPrompt { prompt, origin, command, images } => {
+        TranscriptEventKind::UserPrompt {
+            prompt,
+            origin,
+            command,
+            images,
+        } => {
             lines.push(("[ USER REQUEST SPEC ]".to_string(), pal().kinds.user_prompt));
             lines.push((format!("  From: {}", origin.label()), pal().emphasis));
             if let Some(command) = command {
@@ -319,10 +328,7 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             lines.push(("[ FILE READ SPEC ]".to_string(), pal().kinds.file_read));
             lines.push((format!("  Target: {file_path}"), pal().emphasis));
             if !action_record.summary.is_empty() {
-                lines.push((
-                    format!("  Summary: {}", action_record.summary),
-                    pal().meta,
-                ));
+                lines.push((format!("  Summary: {}", action_record.summary), pal().meta));
             }
             if let Some(c) = content {
                 lines.push((
@@ -339,13 +345,14 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
                 pal().rule,
             ));
             lines.push(("[ ACTION METADATA ]".to_string(), pal().kinds.file_read));
-            lines.push((
-                format!("  Tool ID: {}", action_record.tool_id),
-                pal().meta,
-            ));
+            lines.push((format!("  Tool ID: {}", action_record.tool_id), pal().meta));
             let kind = match (&action_record.file, content) {
                 (Some(f), Some(c)) if !f.is_whole() => {
-                    format!("  Kind: Read lines {}-{} into context", first_line, first_line + c.lines().count().saturating_sub(1))
+                    format!(
+                        "  Kind: Read lines {}-{} into context",
+                        first_line,
+                        first_line + c.lines().count().saturating_sub(1)
+                    )
                 }
                 _ => "  Kind: Inspect / Read whole file into context".to_string(),
             };
@@ -359,10 +366,7 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             lines.push(("[ FILE EDIT SPEC ]".to_string(), pal().kinds.file_edit));
             lines.push((format!("  Target: {file_path}"), pal().emphasis));
             if !action_record.summary.is_empty() {
-                lines.push((
-                    format!("  Summary: {}", action_record.summary),
-                    pal().meta,
-                ));
+                lines.push((format!("  Summary: {}", action_record.summary), pal().meta));
             }
             lines.push((
                 "─────────────────────────────────────────────────────────────".to_string(),
@@ -370,9 +374,15 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             ));
             lines.push(("[ DIFF STATISTICS ]".to_string(), pal().kinds.file_edit));
             let count = |c: char| -> usize {
-                action_record.hunks.iter().map(|h| h.lines.iter().filter(|l| l.starts_with(c)).count()).sum()
+                action_record
+                    .hunks
+                    .iter()
+                    .map(|h| h.lines.iter().filter(|l| l.starts_with(c)).count())
+                    .sum()
             };
-            let (added, removed) = action_record.added_removed.unwrap_or_else(|| (count('+'), count('-')));
+            let (added, removed) = action_record
+                .added_removed
+                .unwrap_or_else(|| (count('+'), count('-')));
             lines.push((
                 format!(
                     "  +{added} additions │ -{removed} deletions │ {} hunks",
@@ -417,18 +427,11 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             lines.push(("[ FILE WRITE SPEC ]".to_string(), pal().kinds.file_write));
             lines.push((format!("  Created: {file_path}"), pal().emphasis));
             if !action_record.summary.is_empty() {
-                lines.push((
-                    format!("  Summary: {}", action_record.summary),
-                    pal().meta,
-                ));
+                lines.push((format!("  Summary: {}", action_record.summary), pal().meta));
             }
             if let Some(c) = content {
                 lines.push((
-                    format!(
-                        "  Size: {} lines │ {} bytes",
-                        c.lines().count(),
-                        c.len()
-                    ),
+                    format!("  Size: {} lines │ {} bytes", c.lines().count(), c.len()),
                     pal().meta,
                 ));
             }
@@ -437,10 +440,7 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
                 pal().rule,
             ));
             lines.push(("[ ACTION METADATA ]".to_string(), pal().kinds.file_write));
-            lines.push((
-                format!("  Tool ID: {}", action_record.tool_id),
-                pal().meta,
-            ));
+            lines.push((format!("  Tool ID: {}", action_record.tool_id), pal().meta));
             lines.push((
                 "  Kind: Write new file to workspace".to_string(),
                 pal().meta,
@@ -491,13 +491,26 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             status,
             sub_sessions,
         } => {
-            let accent = if event.kind.is_noise() { pal().kinds.noise } else { pal().kinds.tool_invocation };
+            let accent = if event.kind.is_noise() {
+                pal().kinds.noise
+            } else {
+                pal().kinds.tool_invocation
+            };
             lines.push(("[ TOOL INVOCATION SPEC ]".to_string(), accent));
             lines.push((format!("  Tool: {name} ({action})"), pal().emphasis));
-            lines.push((format!("  Status: {}", status.label().to_uppercase()), status_color(*status)));
+            lines.push((
+                format!("  Status: {}", status.label().to_uppercase()),
+                status_color(*status),
+            ));
             if !detail.is_empty() {
                 let first = detail.lines().next().unwrap_or("");
-                lines.push((format!("  Detail: {}", super::types::truncate_with_ellipsis(first, 60)), pal().meta));
+                lines.push((
+                    format!(
+                        "  Detail: {}",
+                        super::types::truncate_with_ellipsis(first, 60)
+                    ),
+                    pal().meta,
+                ));
             }
             for s in sub_sessions {
                 lines.push((format!("  Started session: {s}"), pal().meta));
@@ -523,7 +536,10 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             }
         }
         TranscriptEventKind::AssistantResponse { message, is_final } => {
-            lines.push(("[ ASSISTANT MESSAGE SPEC ]".to_string(), pal().kinds.assistant_response));
+            lines.push((
+                "[ ASSISTANT MESSAGE SPEC ]".to_string(),
+                pal().kinds.assistant_response,
+            ));
             if *is_final {
                 lines.push(("  The turn's closing reply".to_string(), pal().emphasis));
             }
@@ -539,7 +555,10 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
                 "─────────────────────────────────────────────────────────────".to_string(),
                 pal().rule,
             ));
-            lines.push(("[ MESSAGE SUMMARY ]".to_string(), pal().kinds.assistant_response));
+            lines.push((
+                "[ MESSAGE SUMMARY ]".to_string(),
+                pal().kinds.assistant_response,
+            ));
             for l in wrap_prose(message, 72).into_iter().take(20) {
                 lines.push((format!("  {l}"), pal().body));
             }
@@ -548,7 +567,11 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
             lines.push(("[ HARNESS RECORD ]".to_string(), pal().kinds.system));
             lines.push((format!("  Subtype: {subtype}"), pal().emphasis));
             lines.push((
-                format!("  Length: {} chars │ {} lines", text.len(), text.lines().count()),
+                format!(
+                    "  Length: {} chars │ {} lines",
+                    text.len(),
+                    text.lines().count()
+                ),
                 pal().meta,
             ));
         }
@@ -561,16 +584,15 @@ fn format_beat_left_body(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
 fn format_beat_right_header(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
     let (tag, subtitle) = match &event.kind {
         TranscriptEventKind::UserPrompt { .. } => ("USER PROMPT PAYLOAD", "Raw User Prompt Text"),
-        TranscriptEventKind::Thinking { .. } => ("FULL CHAIN OF THOUGHT", "Internal Model Deliberation"),
-        TranscriptEventKind::FileRead { .. } => {
-            ("FILE SNAPSHOT", "Scale-presented whole file")
+        TranscriptEventKind::Thinking { .. } => {
+            ("FULL CHAIN OF THOUGHT", "Internal Model Deliberation")
         }
-        TranscriptEventKind::FileEdit { .. } => {
-            ("FILE ARTIFACT & DIFF", "Edited lines highlighted in context")
-        }
-        TranscriptEventKind::FileWrite { .. } => {
-            ("CREATED FILE ARTIFACT", "Complete file content")
-        }
+        TranscriptEventKind::FileRead { .. } => ("FILE SNAPSHOT", "Scale-presented whole file"),
+        TranscriptEventKind::FileEdit { .. } => (
+            "FILE ARTIFACT & DIFF",
+            "Edited lines highlighted in context",
+        ),
+        TranscriptEventKind::FileWrite { .. } => ("CREATED FILE ARTIFACT", "Complete file content"),
         TranscriptEventKind::Command { .. } => {
             ("TERMINAL CONSOLE OUTPUT", "Stdout / Stderr Stream Capture")
         }
@@ -584,10 +606,7 @@ fn format_beat_right_header(event: &TranscriptEvent) -> Vec<(String, [u8; 3])> {
     };
 
     vec![
-        (
-            format!("ARTIFACT: {tag}"),
-            pal().title,
-        ),
+        (format!("ARTIFACT: {tag}"), pal().title),
         (
             format!("Beat {} • {subtitle}", event.index + 1),
             pal().subtitle,
@@ -716,9 +735,7 @@ fn format_beat_right_body(
             }
         }
         TranscriptEventKind::FileWrite {
-            file_path,
-            content,
-            ..
+            file_path, content, ..
         } => {
             let text_opt = content.as_deref().or_else(|| {
                 revision_engine
@@ -735,9 +752,7 @@ fn format_beat_right_body(
                 lines.push(("  (Empty file created)".to_string(), pal().muted));
             }
         }
-        TranscriptEventKind::Command {
-            output, status, ..
-        } => {
+        TranscriptEventKind::Command { output, status, .. } => {
             if let Some(raw_out) = output {
                 let out = normalize_multiline_text(raw_out);
                 let color = if *status == ToolStatus::Error {
@@ -755,9 +770,7 @@ fn format_beat_right_body(
                 ));
             }
         }
-        TranscriptEventKind::ToolInvocation {
-            output, status, ..
-        } => {
+        TranscriptEventKind::ToolInvocation { output, status, .. } => {
             if let Some(raw_out) = output {
                 let out = normalize_multiline_text(raw_out);
                 let color = if *status == ToolStatus::Error {
@@ -815,12 +828,10 @@ fn format_revision_card_header(rev: &FileRevision, file_path: &str) -> Vec<(Stri
         crate::spatial_scene::workdesk::FileActionKind::Read => ("Read", pal().kinds.file_read),
     };
     let short_name = format_short_file_name(file_path);
-    vec![
-        (
-            format!("R{} • {action_str} • {short_name}", rev.revision_index),
-            color,
-        ),
-    ]
+    vec![(
+        format!("R{} • {action_str} • {short_name}", rev.revision_index),
+        color,
+    )]
 }
 
 /// Format the body lines for a Workdesk File Revision Card ($R_k$).
@@ -877,10 +888,7 @@ fn format_revision_card_body(rev: &FileRevision) -> Vec<(String, [u8; 3])> {
             }
         }
     } else {
-        lines.push((
-            "  (Empty file)".to_string(),
-            pal().muted,
-        ));
+        lines.push(("  (Empty file)".to_string(), pal().muted));
     }
 
     lines
@@ -900,7 +908,11 @@ pub fn stage_agent_session_with_options(
     };
     let mut controller = LayoutController::new(params);
 
-    controller.spawn_agent_carrel_session_with_options(session.clone(), revision_engine.clone(), layout_options);
+    controller.spawn_agent_carrel_session_with_options(
+        session.clone(),
+        revision_engine.clone(),
+        layout_options,
+    );
 
     // Dynamic bounding volume enclosing the carrel (Deck + Workdesk):
     let (bounds_min, bounds_max) = if let Some(carrel_e) = controller.active_carrel {
@@ -964,38 +976,39 @@ pub fn stage_agent_session_with_options(
     }
 
     let mut group_info: Vec<Option<GroupInfo>> = Vec::new();
-    let record_group = |gid: u32, instances: &[GlyphInstance], base: u32, info: &mut Vec<Option<GroupInfo>>| {
-        let count = (instances.len() as u32).saturating_sub(base);
-        let (min, max) = if count > 0 {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut min_z = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            let mut max_z = f32::NEG_INFINITY;
-            for inst in &instances[base as usize..] {
-                min_x = min_x.min(inst.pos[0]);
-                min_y = min_y.min(inst.pos[1] - inst.height);
-                min_z = min_z.min(inst.pos[2]);
-                max_x = max_x.max(inst.pos[0] + inst.advance);
-                max_y = max_y.max(inst.pos[1]);
-                max_z = max_z.max(inst.pos[2]);
+    let record_group =
+        |gid: u32, instances: &[GlyphInstance], base: u32, info: &mut Vec<Option<GroupInfo>>| {
+            let count = (instances.len() as u32).saturating_sub(base);
+            let (min, max) = if count > 0 {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut min_z = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let mut max_z = f32::NEG_INFINITY;
+                for inst in &instances[base as usize..] {
+                    min_x = min_x.min(inst.pos[0]);
+                    min_y = min_y.min(inst.pos[1] - inst.height);
+                    min_z = min_z.min(inst.pos[2]);
+                    max_x = max_x.max(inst.pos[0] + inst.advance);
+                    max_y = max_y.max(inst.pos[1]);
+                    max_z = max_z.max(inst.pos[2]);
+                }
+                ([min_x, min_y, min_z], [max_x, max_y, max_z])
+            } else {
+                ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+            };
+            let idx = gid as usize;
+            if idx >= info.len() {
+                info.resize_with(idx + 1, || None);
             }
-            ([min_x, min_y, min_z], [max_x, max_y, max_z])
-        } else {
-            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+            info[idx] = Some(GroupInfo {
+                slot_base: base,
+                slot_count: count,
+                local_min: min,
+                local_max: max,
+            });
         };
-        let idx = gid as usize;
-        if idx >= info.len() {
-            info.resize_with(idx + 1, || None);
-        }
-        info[idx] = Some(GroupInfo {
-            slot_base: base,
-            slot_count: count,
-            local_min: min,
-            local_max: max,
-        });
-    };
 
     // 1. Turn Deck Turn Cards: Left (Mind) and Right (Impact) Pages
     let mut turn_query = controller
@@ -1022,138 +1035,137 @@ pub fn stage_agent_session_with_options(
                 continue;
             };
 
-            let unscaled_h = (left_body.len() as f32 * line_h).max(1.0);
-            let max_cols = left_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
-            let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
-            let s_y = 31.5 / unscaled_h;
-            let s_x = 51.0 / unscaled_w;
-            let s_left = s_y.min(s_x).clamp(0.005, 1.0);
+        let unscaled_h = (left_body.len() as f32 * line_h).max(1.0);
+        let max_cols = left_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+        let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
+        let s_y = 31.5 / unscaled_h;
+        let s_x = 51.0 / unscaled_w;
+        let s_left = s_y.min(s_x).clamp(0.005, 1.0);
 
-            let left_hdr_gid = next_gid;
-            next_gid += 1;
-            controller.scene.world.spawn((
-                Transform::from_translation(Vec3::new(-25.5, -2.0, 0.2)),
-                ChildOf(card.left_page),
-                GlyphGroupBinding {
-                    group_id: left_hdr_gid,
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                },
-            ));
+        let left_hdr_gid = next_gid;
+        next_gid += 1;
+        controller.scene.world.spawn((
+            Transform::from_translation(Vec3::new(-25.5, -2.0, 0.2)),
+            ChildOf(card.left_page),
+            GlyphGroupBinding {
+                group_id: left_hdr_gid,
+                tint: [1.0, 1.0, 1.0, 1.0],
+            },
+        ));
 
-            let left_body_gid = next_gid;
-            next_gid += 1;
-            controller.scene.world.spawn((
-                Transform {
-                    translation: Vec3::new(-25.5, -7.0, 0.2),
-                    scale: Vec3::new(s_left, s_left, 1.0),
-                    rotation: Quat::IDENTITY,
-                },
-                ChildOf(card.left_page),
-                GlyphGroupBinding {
-                    group_id: left_body_gid,
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                },
-            ));
+        let left_body_gid = next_gid;
+        next_gid += 1;
+        controller.scene.world.spawn((
+            Transform {
+                translation: Vec3::new(-25.5, -7.0, 0.2),
+                scale: Vec3::new(s_left, s_left, 1.0),
+                rotation: Quat::IDENTITY,
+            },
+            ChildOf(card.left_page),
+            GlyphGroupBinding {
+                group_id: left_body_gid,
+                tint: [1.0, 1.0, 1.0, 1.0],
+            },
+        ));
 
-            let base_lh = raw_instances.len() as u32;
-            if let Some(trie) = trie {
-                layout_colored_lines(
-                    trie,
-                    &left_hdr,
-                    [0.0, 0.0, 0.0],
-                    80,
-                    4,
-                    left_hdr_gid,
-                    &mut raw_instances,
-                    &mut blocks,
-                    &mut codepoints_decoded,
-                );
-            }
-            record_group(left_hdr_gid, &raw_instances, base_lh, &mut group_info);
-
-            let base_lb = raw_instances.len() as u32;
-            if let Some(trie) = trie {
-                layout_colored_lines(
-                    trie,
-                    &left_body,
-                    [0.0, 0.0, 0.0],
-                    usize::MAX,
-                    usize::MAX,
-                    left_body_gid,
-                    &mut raw_instances,
-                    &mut blocks,
-                    &mut codepoints_decoded,
-                );
-            }
-            record_group(left_body_gid, &raw_instances, base_lb, &mut group_info);
-
-            // Right Page
-            let unscaled_h = (right_body.len() as f32 * line_h).max(1.0);
-            let max_cols = right_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
-            let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
-            let s_y = 31.5 / unscaled_h;
-            let s_x = 51.0 / unscaled_w;
-            let s_right = s_y.min(s_x).clamp(0.005, 1.0);
-
-            let right_hdr_gid = next_gid;
-            next_gid += 1;
-            controller.scene.world.spawn((
-                Transform::from_translation(Vec3::new(-25.5, -2.0, 0.2)),
-                ChildOf(card.right_page),
-                GlyphGroupBinding {
-                    group_id: right_hdr_gid,
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                },
-            ));
-
-            let right_body_gid = next_gid;
-            next_gid += 1;
-            controller.scene.world.spawn((
-                Transform {
-                    translation: Vec3::new(-25.5, -7.0, 0.2),
-                    scale: Vec3::new(s_right, s_right, 1.0),
-                    rotation: Quat::IDENTITY,
-                },
-                ChildOf(card.right_page),
-                GlyphGroupBinding {
-                    group_id: right_body_gid,
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                },
-            ));
-
-            let base_rh = raw_instances.len() as u32;
-            if let Some(trie) = trie {
-                layout_colored_lines(
-                    trie,
-                    &right_hdr,
-                    [0.0, 0.0, 0.0],
-                    80,
-                    4,
-                    right_hdr_gid,
-                    &mut raw_instances,
-                    &mut blocks,
-                    &mut codepoints_decoded,
-                );
-            }
-            record_group(right_hdr_gid, &raw_instances, base_rh, &mut group_info);
-
-            let base_rb = raw_instances.len() as u32;
-            if let Some(trie) = trie {
-                layout_colored_lines(
-                    trie,
-                    &right_body,
-                    [0.0, 0.0, 0.0],
-                    usize::MAX,
-                    usize::MAX,
-                    right_body_gid,
-                    &mut raw_instances,
-                    &mut blocks,
-                    &mut codepoints_decoded,
-                );
-            }
-            record_group(right_body_gid, &raw_instances, base_rb, &mut group_info);
+        let base_lh = raw_instances.len() as u32;
+        if let Some(trie) = trie {
+            layout_colored_lines(
+                trie,
+                &left_hdr,
+                [0.0, 0.0, 0.0],
+                80,
+                4,
+                left_hdr_gid,
+                &mut raw_instances,
+                &mut blocks,
+                &mut codepoints_decoded,
+            );
         }
+        record_group(left_hdr_gid, &raw_instances, base_lh, &mut group_info);
 
+        let base_lb = raw_instances.len() as u32;
+        if let Some(trie) = trie {
+            layout_colored_lines(
+                trie,
+                &left_body,
+                [0.0, 0.0, 0.0],
+                usize::MAX,
+                usize::MAX,
+                left_body_gid,
+                &mut raw_instances,
+                &mut blocks,
+                &mut codepoints_decoded,
+            );
+        }
+        record_group(left_body_gid, &raw_instances, base_lb, &mut group_info);
+
+        // Right Page
+        let unscaled_h = (right_body.len() as f32 * line_h).max(1.0);
+        let max_cols = right_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+        let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
+        let s_y = 31.5 / unscaled_h;
+        let s_x = 51.0 / unscaled_w;
+        let s_right = s_y.min(s_x).clamp(0.005, 1.0);
+
+        let right_hdr_gid = next_gid;
+        next_gid += 1;
+        controller.scene.world.spawn((
+            Transform::from_translation(Vec3::new(-25.5, -2.0, 0.2)),
+            ChildOf(card.right_page),
+            GlyphGroupBinding {
+                group_id: right_hdr_gid,
+                tint: [1.0, 1.0, 1.0, 1.0],
+            },
+        ));
+
+        let right_body_gid = next_gid;
+        next_gid += 1;
+        controller.scene.world.spawn((
+            Transform {
+                translation: Vec3::new(-25.5, -7.0, 0.2),
+                scale: Vec3::new(s_right, s_right, 1.0),
+                rotation: Quat::IDENTITY,
+            },
+            ChildOf(card.right_page),
+            GlyphGroupBinding {
+                group_id: right_body_gid,
+                tint: [1.0, 1.0, 1.0, 1.0],
+            },
+        ));
+
+        let base_rh = raw_instances.len() as u32;
+        if let Some(trie) = trie {
+            layout_colored_lines(
+                trie,
+                &right_hdr,
+                [0.0, 0.0, 0.0],
+                80,
+                4,
+                right_hdr_gid,
+                &mut raw_instances,
+                &mut blocks,
+                &mut codepoints_decoded,
+            );
+        }
+        record_group(right_hdr_gid, &raw_instances, base_rh, &mut group_info);
+
+        let base_rb = raw_instances.len() as u32;
+        if let Some(trie) = trie {
+            layout_colored_lines(
+                trie,
+                &right_body,
+                [0.0, 0.0, 0.0],
+                usize::MAX,
+                usize::MAX,
+                right_body_gid,
+                &mut raw_instances,
+                &mut blocks,
+                &mut codepoints_decoded,
+            );
+        }
+        record_group(right_body_gid, &raw_instances, base_rb, &mut group_info);
+    }
 
     // 2. Workdesk File Revision Cards ($R_k$)
     let mut rev_query = controller
@@ -1291,9 +1303,21 @@ pub fn stage_agent_session_with_options(
     for (gid, g) in groups.iter().enumerate().take(total_groups) {
         let off = [g.cols[0][0], g.cols[0][1], g.cols[0][2]];
         let sc = [
-            if g.cols[3][0].abs() > 1e-6 { g.cols[3][0] } else { 1.0 },
-            if g.cols[3][1].abs() > 1e-6 { g.cols[3][1] } else { 1.0 },
-            if g.cols[3][2].abs() > 1e-6 { g.cols[3][2] } else { 1.0 },
+            if g.cols[3][0].abs() > 1e-6 {
+                g.cols[3][0]
+            } else {
+                1.0
+            },
+            if g.cols[3][1].abs() > 1e-6 {
+                g.cols[3][1]
+            } else {
+                1.0
+            },
+            if g.cols[3][2].abs() > 1e-6 {
+                g.cols[3][2]
+            } else {
+                1.0
+            },
         ];
         if let Some(Some(data)) = group_info.get(gid) {
             if data.slot_count > 0 {
@@ -1337,7 +1361,11 @@ pub fn stage_agent_session_with_options(
             .iter()
             .enumerate()
             .map(|(block, b)| {
-                let info = group_info.get(b.group_row as usize).copied().flatten().expect("every staged block's group was measured");
+                let info = group_info
+                    .get(b.group_row as usize)
+                    .copied()
+                    .flatten()
+                    .expect("every staged block's group was measured");
                 crate::views::View {
                     buffer: block as u32,
                     bytes: 0..b.byte_len,

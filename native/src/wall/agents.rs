@@ -45,13 +45,13 @@ use wall_core::agent_views::{
     BusAgentHint, ScrollTarget, TermdTerminalStatus,
 };
 use wall_core::bus::{AgentRecord, AgentsSnapshot};
-use wall_core::sidebar::BusStale;
 use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
 };
 use wall_core::config::AgentSide;
 use wall_core::layout::BAR_ROOM;
 use wall_core::router::{redact_relay_secrets, CommandReply};
+use wall_core::sidebar::BusStale;
 use wall_core::snap::GridSpec;
 use wall_core::store::AgentViewState;
 use wall_core::wall::{ScreenLookup, Wall};
@@ -110,7 +110,10 @@ impl WallAgentsOptions {
             agy_brain_dir: cfg.agy_brain_dir.clone(),
             kimi_sessions_dir: cfg.kimi_sessions_dir.clone(),
         })?;
-        let mut options = Self { cli, ..Self::default() };
+        let mut options = Self {
+            cli,
+            ..Self::default()
+        };
         options.fleet_options.hosts = cfg.agent_hosts.clone().unwrap_or_else(|| "all".to_string());
         Ok(options)
     }
@@ -221,7 +224,11 @@ fn fleet_agent_to_bus(
         .clone()
         .filter(|m| !m.is_empty())
         .or_else(|| {
-            let host = a.host.as_deref().filter(|h| !h.is_empty()).unwrap_or(snap_host);
+            let host = a
+                .host
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .unwrap_or(snap_host);
             model_by_agent
                 .get(&(host.to_string(), a.name.clone()))
                 .or_else(|| model_by_agent.get(&(String::new(), a.name.clone())))
@@ -284,13 +291,22 @@ fn bus_stale_at(at: std::time::SystemTime) -> BusStale {
     let since_ms = at
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    BusStale { since_ms, clock: local_clock_hhmm(since_ms / 1000) }
+    BusStale {
+        since_ms,
+        clock: local_clock_hhmm(since_ms / 1000),
+    }
 }
 
 /// `unix_secs` on this machine's wall clock, `HH:MM`: what a person reads beside
 /// "last seen". UTC where the C library cannot say (it always can on macOS and Linux).
 pub(crate) fn local_clock_hhmm(unix_secs: u64) -> String {
-    let utc = || format!("{:02}:{:02}", (unix_secs / 3600) % 24, (unix_secs / 60) % 60);
+    let utc = || {
+        format!(
+            "{:02}:{:02}",
+            (unix_secs / 3600) % 24,
+            (unix_secs / 60) % 60
+        )
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::raw::{c_char, c_int, c_long};
@@ -326,9 +342,15 @@ pub(crate) fn local_clock_hhmm(unix_secs: u64) -> String {
         // SAFETY: `localtime_r` returned non-null, so it filled every field; the struct
         // was zeroed first, and all-zero is a valid `Tm` (integers and a null pointer).
         let tm = unsafe { tm.assume_init() };
-        let _ = (tm.tm_sec, tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_wday, tm.tm_yday);
+        let _ = (
+            tm.tm_sec, tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_wday, tm.tm_yday,
+        );
         let _ = (tm.tm_isdst, tm.tm_gmtoff, tm.tm_zone);
-        format!("{:02}:{:02}", tm.tm_hour.rem_euclid(24), tm.tm_min.rem_euclid(60))
+        format!(
+            "{:02}:{:02}",
+            tm.tm_hour.rem_euclid(24),
+            tm.tm_min.rem_euclid(60)
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -708,8 +730,7 @@ impl WallAgents {
         // 1. Prune departed terminals from AgentViews & cached live metadata.
         self.scrolled_rows
             .retain(|id, _| wall.terminal(id).is_some());
-        self.live_meta
-            .retain(|id, _| wall.terminal(id).is_some());
+        self.live_meta.retain(|id, _| wall.terminal(id).is_some());
         for st in wall.termd().terminals() {
             let acc = self.scrolled_rows.entry(st.id.clone()).or_insert(0);
             if st.scrollback_rows > *acc {
@@ -789,7 +810,9 @@ impl WallAgents {
             FleetPoll::Updated(snap, _, _) => snap.gen == 0,
         };
         if unconfirmed && self.last_fleet.is_some() && wall.bus_stale().is_none() {
-            let at = self.fleet_seen_at.unwrap_or_else(std::time::SystemTime::now);
+            let at = self
+                .fleet_seen_at
+                .unwrap_or_else(std::time::SystemTime::now);
             if wall.set_bus_stale(Some(bus_stale_at(at))) {
                 bus_changed = true;
             }
@@ -873,15 +896,21 @@ impl WallAgents {
                         fleet: self.last_fleet.as_ref(),
                         live_meta: &self.live_meta,
                     };
-                    self.views.apply_session_list(&host, mapped, restart_follows);
+                    self.views
+                        .apply_session_list(&host, mapped, restart_follows);
                 }
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
                 }
-                WorkerEvent::Managed { action, target, result } => {
+                WorkerEvent::Managed {
+                    action,
+                    target,
+                    result,
+                } => {
                     let said = match result {
                         Ok(out) => {
-                            let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
+                            let first =
+                                out.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
                             format!("agent {action} {target}: {}", first.trim())
                         }
                         Err(err) => format!("agent {action} {target} failed: {}", err.trim()),
@@ -1063,8 +1092,7 @@ impl WallAgents {
                             delta.clamp(i128::from(i32::MIN / 2), i128::from(i32::MAX / 2)) as i32;
                         if lines != 0 {
                             let lines_arg = lines.to_string();
-                            let _ =
-                                wall.run(["terminal.scroll", id.as_str(), lines_arg.as_str()]);
+                            let _ = wall.run(["terminal.scroll", id.as_str(), lines_arg.as_str()]);
                             if let Some(meta) = self.live_meta.get_mut(&id) {
                                 meta.view = target_off;
                             }
@@ -1105,18 +1133,22 @@ impl WallAgents {
 
         // Best-effort model enrichment (`agent fleet --json` + `agent sessions --json`) while
         // the sidebar or palette is open and at least one live agent has no model yet.
-        if (wall.store().sidebar().open || wall.palette_open())
-            && !self.models_refresh_in_flight
-        {
+        if (wall.store().sidebar().open || wall.palette_open()) && !self.models_refresh_in_flight {
             if let Some(snap) = &self.last_fleet {
                 let snap_host = snap.host.as_deref().unwrap_or("");
                 let any_missing_model = snap.agents.iter().any(|a| {
                     if !a.live {
                         return false;
                     }
-                    let host = a.host.as_deref().filter(|h| !h.is_empty()).unwrap_or(snap_host);
+                    let host = a
+                        .host
+                        .as_deref()
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or(snap_host);
                     a.model.as_deref().unwrap_or("").is_empty()
-                        && !self.model_by_agent.contains_key(&(host.to_string(), a.name.clone()))
+                        && !self
+                            .model_by_agent
+                            .contains_key(&(host.to_string(), a.name.clone()))
                         && !a
                             .session_id
                             .as_deref()
@@ -1134,7 +1166,11 @@ impl WallAgents {
 
         // 10. Who sent whom a message: the fleet feed's message lines, every host's
         // (`agent export --hosts`), each once by its msg id.
-        let fleet = self.fleet_slot.lock().expect("fleet slot mutex poisoned").clone();
+        let fleet = self
+            .fleet_slot
+            .lock()
+            .expect("fleet slot mutex poisoned")
+            .clone();
         if let Some(fleet) = fleet {
             for (m, live) in fleet.drain_messages() {
                 if wall.note_message(&m.from, &m.to, &m.preview, Some(&m.at), live) > 0 {
@@ -1365,12 +1401,7 @@ impl WallAgents {
     fn collect_termd_rows(&self, wall: &Wall) -> Vec<TermdTerminalStatus> {
         let mut by_id: BTreeMap<String, TermdTerminalStatus> = BTreeMap::new();
         for st in wall.termd().terminals() {
-            let max_view = st
-                .subscribers
-                .iter()
-                .map(|s| s.view)
-                .max()
-                .unwrap_or(0);
+            let max_view = st.subscribers.iter().map(|s| s.view).max().unwrap_or(0);
             by_id.insert(
                 st.id.clone(),
                 TermdTerminalStatus {
@@ -1409,9 +1440,7 @@ impl WallAgents {
         if *current == self.synced_store_views {
             // Also check if a previously unmounted terminal with `saved.open == true` just mounted!
             let newly_mounted_open = current.iter().any(|(id, saved)| {
-                saved.open
-                    && wall.terminal(id).is_some()
-                    && !self.views.is_marked_open(id)
+                saved.open && wall.terminal(id).is_some() && !self.views.is_marked_open(id)
             });
             if !newly_mounted_open {
                 return;
@@ -1430,10 +1459,7 @@ impl WallAgents {
         // Close any view that was previously open in `synced_store_views` and was removed or closed.
         let prev_ids: Vec<String> = self.synced_store_views.keys().cloned().collect();
         for id in prev_ids {
-            let was_open = self
-                .synced_store_views
-                .get(&id)
-                .is_some_and(|s| s.open);
+            let was_open = self.synced_store_views.get(&id).is_some_and(|s| s.open);
             let now_open = current.get(&id).is_some_and(|s| s.open);
             if was_open && !now_open && wall.terminal(&id).is_some() {
                 let _ = self.views.set_open(&host, None, &id, "close", None);
@@ -1507,9 +1533,7 @@ impl WallAgents {
             }
             if let Some(st) = wall.termd().terminal(id) {
                 let looks_like_agent = st.argv.iter().any(|arg| {
-                    arg == "agent"
-                        || arg.ends_with("/agent")
-                        || arg.contains("wall-attach")
+                    arg == "agent" || arg.ends_with("/agent") || arg.contains("wall-attach")
                 });
                 if looks_like_agent {
                     return true;
@@ -1547,12 +1571,18 @@ impl WallAgents {
             _ => return None,
         };
         let usage = || {
-            format!("usage: wall.agent.manage <{}> <name[@host]>", MANAGE_ACTIONS.join("|"))
+            format!(
+                "usage: wall.agent.manage <{}> <name[@host]>",
+                MANAGE_ACTIONS.join("|")
+            )
         };
         let (Some(action), Some(target)) = (args.first(), args.get(1)) else {
             return Some(CommandReply::err(usage()));
         };
-        if !MANAGE_ACTIONS.contains(&action.as_str()) || target.is_empty() || target.starts_with('-') {
+        if !MANAGE_ACTIONS.contains(&action.as_str())
+            || target.is_empty()
+            || target.starts_with('-')
+        {
             return Some(CommandReply::err(usage()));
         }
         {
@@ -1564,7 +1594,10 @@ impl WallAgents {
             });
             cvar.notify_one();
         }
-        Some(CommandReply::ok(format!("agent {action} {target}: asked"), None))
+        Some(CommandReply::ok(
+            format!("agent {action} {target}: asked"),
+            None,
+        ))
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
@@ -1635,7 +1668,11 @@ impl WallAgents {
                         return Err(format!("show takes toggle|on|off|full, not '{how}'"));
                     }
                     let out = self.views.toggle_event(&host, id, event_id, how)?;
-                    let word = if out.expanded { "expanded" } else { "collapsed" };
+                    let word = if out.expanded {
+                        "expanded"
+                    } else {
+                        "collapsed"
+                    };
                     let payload = AgentToggleEventResult {
                         event_id: out.event_id,
                         expanded: out.expanded,
@@ -1729,7 +1766,13 @@ fn run_agents_worker(
                     );
                 }
                 if let Some(cmd) = ctrl.commands.pop_front() {
-                    break (false, ctrl.want_fleet, ctrl.want_sessions_poll, Some(cmd), false);
+                    break (
+                        false,
+                        ctrl.want_fleet,
+                        ctrl.want_sessions_poll,
+                        Some(cmd),
+                        false,
+                    );
                 }
                 if !ctrl.want_sessions_poll {
                     next_poll_at = None;
@@ -1992,7 +2035,11 @@ fn handle_worker_cmd(
                         .lock()
                         .expect("agents inbox mutex poisoned")
                         .events
-                        .push_back(WorkerEvent::Managed { action, target, result });
+                        .push_back(WorkerEvent::Managed {
+                            action,
+                            target,
+                            result,
+                        });
                     wake();
                 });
             if let Err(err) = spawned {
@@ -2149,7 +2196,10 @@ mod tests {
             let _ = agents.pump(&mut wall);
             !bus_rows(&wall).is_empty()
         }));
-        assert_eq!(bus_rows(&wall), vec![("helper@laptop-2".to_string(), "processing".to_string())]);
+        assert_eq!(
+            bus_rows(&wall),
+            vec![("helper@laptop-2".to_string(), "processing".to_string())]
+        );
         assert_eq!(wall.bus_stale(), None, "a feed that is up marks nothing");
         assert_eq!(wall.sidebar_bus_snapshot().stale, None);
 
@@ -2160,7 +2210,11 @@ mod tests {
             .as_millis() as u64;
         fs::write(&down, "").unwrap();
         let export_pid = fs::read_to_string(&pid).unwrap().trim().to_string();
-        assert!(std::process::Command::new("kill").arg(&export_pid).status().unwrap().success());
+        assert!(std::process::Command::new("kill")
+            .arg(&export_pid)
+            .status()
+            .unwrap()
+            .success());
         let mut redrawn = false;
         assert!(wait_until(STUB_WAIT, || {
             redrawn |= agents.pump(&mut wall);
@@ -2168,21 +2222,32 @@ mod tests {
         }));
         assert!(redrawn, "going stale asks for a frame");
         let stale = wall.bus_stale().cloned().unwrap();
-        assert!(stale.since_ms >= before_ms.saturating_sub(1_000), "{stale:?} vs {before_ms}");
+        assert!(
+            stale.since_ms >= before_ms.saturating_sub(1_000),
+            "{stale:?} vs {before_ms}"
+        );
         let clock: Vec<&str> = stale.clock.split(':').collect();
         assert!(
-            clock.len() == 2 && clock.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit())),
+            clock.len() == 2
+                && clock
+                    .iter()
+                    .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit())),
             "a wall-clock HH:MM: {:?}",
             stale.clock
         );
         assert_eq!(stale.clock, local_clock_hhmm(stale.since_ms / 1000));
         // The fleet it last read is still listed, and everything that draws it is told.
-        assert_eq!(bus_rows(&wall), vec![("helper@laptop-2".to_string(), "processing".to_string())]);
+        assert_eq!(
+            bus_rows(&wall),
+            vec![("helper@laptop-2".to_string(), "processing".to_string())]
+        );
         assert_eq!(wall.sidebar_bus_snapshot().stale, Some(stale.clone()));
         let said = wall.run("wall.bus").text;
         assert!(
-            said.starts_with(&format!("agents: last seen {} (the agents feed is down: ", stale.clock))
-                && said.contains("helper@laptop-2 processing"),
+            said.starts_with(&format!(
+                "agents: last seen {} (the agents feed is down: ",
+                stale.clock
+            )) && said.contains("helper@laptop-2 processing"),
             "{said}"
         );
         // Still down several failed restarts later, since the same moment, and saying
@@ -2191,7 +2256,11 @@ mod tests {
             let _ = agents.pump(&mut wall);
             wall.bus_reason().contains("the bus is down")
         }));
-        assert_eq!(wall.bus_stale(), Some(&stale), "down since the first failure");
+        assert_eq!(
+            wall.bus_stale(),
+            Some(&stale),
+            "down since the first failure"
+        );
 
         // The bus is back, with the helper idle now: the mark goes, the fleet moves.
         fs::write(&fleet, fleet_line("helper", "idle")).unwrap();
@@ -2200,7 +2269,10 @@ mod tests {
             let _ = agents.pump(&mut wall);
             wall.bus_stale().is_none()
         }));
-        assert_eq!(bus_rows(&wall), vec![("helper@laptop-2".to_string(), "idle".to_string())]);
+        assert_eq!(
+            bus_rows(&wall),
+            vec![("helper@laptop-2".to_string(), "idle".to_string())]
+        );
         assert!(!wall.run("wall.bus").text.contains("last seen"));
         agents.shutdown();
     }
@@ -2228,7 +2300,10 @@ mod tests {
             let _ = agents.pump(&mut wall);
             !bus_rows(&wall).is_empty()
         }));
-        assert_eq!(bus_rows(&wall), vec![("helper@laptop-2".to_string(), "processing".to_string())]);
+        assert_eq!(
+            bus_rows(&wall),
+            vec![("helper@laptop-2".to_string(), "processing".to_string())]
+        );
         assert_eq!(agents.last_fleet.as_ref().map(|f| f.gen), Some(1));
 
         // Sidebar closed: nothing wants the fleet, and the follower is stopped.
@@ -2241,7 +2316,10 @@ mod tests {
         // one was up, and says so.
         let _ = agents.pump(&mut wall);
         let closed = wall.bus_stale().cloned();
-        assert!(closed.is_some(), "a fleet no feed is reading is marked stale");
+        assert!(
+            closed.is_some(),
+            "a fleet no feed is reading is marked stale"
+        );
 
         // Meanwhile the helper is cleaned up and another agent is at work.
         fs::write(&fleet, fleet_line("other", "waiting")).unwrap();
@@ -2254,16 +2332,24 @@ mod tests {
                 // Until the new follower's first snapshot the old list shows, and
                 // never as live: marked as of the moment the last feed was up.
                 if bus_rows(&wall) != other && wall.bus_stale() != closed.as_ref() {
-                    shown_unmarked.get_or_insert_with(|| (bus_rows(&wall), wall.bus_stale().cloned()));
+                    shown_unmarked
+                        .get_or_insert_with(|| (bus_rows(&wall), wall.bus_stale().cloned()));
                 }
                 bus_rows(&wall) == other
             }),
             "the reopened sidebar still lists {:?}",
             bus_rows(&wall)
         );
-        assert_eq!(shown_unmarked, None, "the old list, before the first snapshot, as (rows, stale)");
+        assert_eq!(
+            shown_unmarked, None,
+            "the old list, before the first snapshot, as (rows, stale)"
+        );
         assert_eq!(wall.bus_stale(), None, "the first snapshot clears the mark");
-        assert_eq!(agents.last_fleet.as_ref().map(|f| f.gen), Some(1), "the same generation, another fleet");
+        assert_eq!(
+            agents.last_fleet.as_ref().map(|f| f.gen),
+            Some(1),
+            "the same generation, another fleet"
+        );
         agents.shutdown();
     }
 
@@ -2271,7 +2357,13 @@ mod tests {
     fn local_clock_is_an_hh_mm_of_this_machines_zone() {
         // Every zone's offset from UTC is a multiple of 15 minutes, so the minutes agree
         // with UTC's to that step whatever zone the test runs in.
-        for secs in [0u64, 1_795_000_000, 1_795_000_000 + 59, 1_795_003_540, 4_102_444_800] {
+        for secs in [
+            0u64,
+            1_795_000_000,
+            1_795_000_000 + 59,
+            1_795_003_540,
+            4_102_444_800,
+        ] {
             let got = local_clock_hhmm(secs);
             let (h, m) = got.split_once(':').expect("HH:MM");
             let (h, m): (u64, u64) = (h.parse().unwrap(), m.parse().unwrap());
@@ -2306,7 +2398,11 @@ mod tests {
             Arc::new(|| {}),
         );
 
-        for bad in ["wall.agent.manage", "wall.agent.manage shutdown lead", "wall.agent.manage cleanup --all"] {
+        for bad in [
+            "wall.agent.manage",
+            "wall.agent.manage shutdown lead",
+            "wall.agent.manage cleanup --all",
+        ] {
             assert!(agents.run_verb(&mut wall, bad).is_err(), "{bad}");
         }
         let asked = agents.run_verb(&mut wall, "wall.agent.manage cleanup lead@laptop-2");
@@ -2331,7 +2427,10 @@ mod tests {
             wall.notice()
         );
         let calls = fs::read_to_string(&calls_file).unwrap_or_default();
-        assert_eq!(calls.lines().collect::<Vec<_>>(), ["cleanup lead@laptop-2", "revive old-helper"]);
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["cleanup lead@laptop-2", "revive old-helper"]
+        );
         agents.shutdown();
     }
 
@@ -2616,7 +2715,11 @@ mod tests {
         // Open Agent View on `gx-coder`: `pump` polls `agent sessions --json`, pairs `sess-coder-1`,
         // reads the tail window, prunes the provisional reply, and starts `--follow`!
         let open_reply = agents.run_verb(&mut wall, "wall.agent gx-coder open");
-        assert!(open_reply.text.contains("open"), "reply: {}", open_reply.text);
+        assert!(
+            open_reply.text.contains("open"),
+            "reply: {}",
+            open_reply.text
+        );
 
         assert!(
             wait_until(STUB_WAIT, || {
@@ -2842,7 +2945,10 @@ mod tests {
         agents.note_terminal_scrolled("t1", 9, false, false, true); // alt screen: ignored
         agents.note_terminal_scrolled("t1", 12, false, false, false);
 
-        assert_eq!(agents.live_meta.get("t1").map(|m| m.scrollback_rows), Some(30));
+        assert_eq!(
+            agents.live_meta.get("t1").map(|m| m.scrollback_rows),
+            Some(30)
+        );
         agents.shutdown();
     }
 
@@ -3001,10 +3107,7 @@ mod tests {
         let _ = agents.pump(&mut wall);
 
         let session_count = agents.views().sessions().len();
-        let fleet_count = agents
-            .last_fleet
-            .as_ref()
-            .map_or(0, |f| f.agents.len());
+        let fleet_count = agents.last_fleet.as_ref().map_or(0, |f| f.agents.len());
         let paired = agents.views().resolved_session_of("t1").map(str::to_owned);
         println!(
             "live readonly pump smoke: ready={ready}, sessions={session_count}, fleet_agents={fleet_count}, t1_paired={paired:?}, unavailable={:?}",
@@ -3015,7 +3118,10 @@ mod tests {
             "real host agent CLI should be available: {:?}",
             agents.views().unavailable_reason()
         );
-        assert!(session_count > 0, "expected real host to report >= 1 session");
+        assert!(
+            session_count > 0,
+            "expected real host to report >= 1 session"
+        );
 
         agents.shutdown();
     }
@@ -3024,11 +3130,25 @@ mod tests {
     fn fleet_follows_every_host_unless_the_config_says_otherwise() {
         use crate::launch_config::LaunchConfig;
         let hosts = |agent_hosts: Option<&str>| {
-            let cfg = LaunchConfig { agent_hosts: agent_hosts.map(str::to_string), ..LaunchConfig::default() };
-            WallAgentsOptions::from_launch_config(&cfg).expect("options").fleet_options.hosts
+            let cfg = LaunchConfig {
+                agent_hosts: agent_hosts.map(str::to_string),
+                ..LaunchConfig::default()
+            };
+            WallAgentsOptions::from_launch_config(&cfg)
+                .expect("options")
+                .fleet_options
+                .hosts
         };
-        assert_eq!(hosts(None), "all", "unset follows every host, as the JS relay did");
-        assert_eq!(hosts(Some("")), "", "an empty value keeps this machine only");
+        assert_eq!(
+            hosts(None),
+            "all",
+            "unset follows every host, as the JS relay did"
+        );
+        assert_eq!(
+            hosts(Some("")),
+            "",
+            "an empty value keeps this machine only"
+        );
         assert_eq!(hosts(Some("workstation,far-host")), "workstation,far-host");
     }
 }

@@ -118,7 +118,15 @@ pub struct Cell {
 
 impl Cell {
     /// A blank cell that draws nothing and fills nothing.
-    pub const BLANK: Cell = Cell { content: 0, fg: 0, bg: 0, ul: 0, attrs: 0, width: 1, _pad: 0 };
+    pub const BLANK: Cell = Cell {
+        content: 0,
+        fg: 0,
+        bg: 0,
+        ul: 0,
+        attrs: 0,
+        width: 1,
+        _pad: 0,
+    };
 }
 
 /// The cursor's shape (DECSCUSR).
@@ -253,7 +261,11 @@ pub struct Screen {
 impl Screen {
     /// A blank screen of `cols` by `rows`.
     pub fn new(cols: u16, rows: u16) -> Screen {
-        let mut s = Screen { default_fg: rgb(0xd8, 0xde, 0xe9), default_bg: rgb(0x0d, 0x10, 0x17), ..Screen::default() };
+        let mut s = Screen {
+            default_fg: rgb(0xd8, 0xde, 0xe9),
+            default_bg: rgb(0x0d, 0x10, 0x17),
+            ..Screen::default()
+        };
         s.resize(cols, rows);
         s
     }
@@ -265,7 +277,8 @@ impl Screen {
         self.rows = rows;
         self.generation += 1;
         self.cells.clear();
-        self.cells.resize(cols as usize * rows as usize, Cell::BLANK);
+        self.cells
+            .resize(cols as usize * rows as usize, Cell::BLANK);
         self.row_gen.clear();
         self.row_gen.resize(rows as usize, self.generation);
         self.wrapped.clear();
@@ -316,7 +329,9 @@ impl Screen {
         if col >= self.cols || row >= self.rows || self.link_spans.is_empty() {
             return None;
         }
-        let idx = self.link_spans.partition_point(|s| (s.row, s.start_col) <= (row, col));
+        let idx = self
+            .link_spans
+            .partition_point(|s| (s.row, s.start_col) <= (row, col));
         if idx == 0 {
             return None;
         }
@@ -327,7 +342,9 @@ impl Screen {
     /// Return the `OSC 8` hyperlink URI at `(col, row)`, if any.
     pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<&str> {
         let span = self.hyperlink_span_at(col, row)?;
-        self.hyperlinks.get(span.link_id as usize).map(String::as_str)
+        self.hyperlinks
+            .get(span.link_id as usize)
+            .map(String::as_str)
     }
 
     /// Return the `OSC 8` hyperlink at `(col, row)` together with its full
@@ -336,7 +353,9 @@ impl Screen {
         if col >= self.cols || row >= self.rows || self.link_spans.is_empty() {
             return None;
         }
-        let pos = self.link_spans.partition_point(|s| (s.row, s.start_col) <= (row, col));
+        let pos = self
+            .link_spans
+            .partition_point(|s| (s.row, s.start_col) <= (row, col));
         if pos == 0 {
             return None;
         }
@@ -349,10 +368,17 @@ impl Screen {
         let target_id = hit.link_id;
 
         let mut lo_idx = hit_idx;
-        while lo_idx > 0 && self.link_spans[lo_idx].start_col == 0 && self.link_spans[lo_idx].row > 0 {
+        while lo_idx > 0
+            && self.link_spans[lo_idx].start_col == 0
+            && self.link_spans[lo_idx].row > 0
+        {
             let prev_row = self.link_spans[lo_idx].row - 1;
             let prev = self.link_spans[lo_idx - 1];
-            if self.wrapped.get(usize::from(prev_row)).copied().unwrap_or(false)
+            if self
+                .wrapped
+                .get(usize::from(prev_row))
+                .copied()
+                .unwrap_or(false)
                 && prev.row == prev_row
                 && prev.end_col == self.cols
                 && prev.link_id == target_id
@@ -370,7 +396,11 @@ impl Screen {
         {
             let cur_row = self.link_spans[hi_idx].row;
             let next = self.link_spans[hi_idx + 1];
-            if self.wrapped.get(usize::from(cur_row)).copied().unwrap_or(false)
+            if self
+                .wrapped
+                .get(usize::from(cur_row))
+                .copied()
+                .unwrap_or(false)
                 && next.row == cur_row + 1
                 && next.start_col == 0
                 && next.link_id == target_id
@@ -410,10 +440,30 @@ mod tests {
         // Row 0 wraps onto row 1; row 1 does NOT wrap onto row 2.
         s.wrapped[0] = true;
         s.link_spans = vec![
-            LinkSpan { row: 0, start_col: 4, end_col: 10, link_id: 0 },
-            LinkSpan { row: 1, start_col: 0, end_col: 6, link_id: 0 },
-            LinkSpan { row: 2, start_col: 0, end_col: 5, link_id: 0 },
-            LinkSpan { row: 2, start_col: 6, end_col: 10, link_id: 1 },
+            LinkSpan {
+                row: 0,
+                start_col: 4,
+                end_col: 10,
+                link_id: 0,
+            },
+            LinkSpan {
+                row: 1,
+                start_col: 0,
+                end_col: 6,
+                link_id: 0,
+            },
+            LinkSpan {
+                row: 2,
+                start_col: 0,
+                end_col: 5,
+                link_id: 0,
+            },
+            LinkSpan {
+                row: 2,
+                start_col: 6,
+                end_col: 10,
+                link_id: 1,
+            },
         ];
 
         assert_eq!(s.hyperlink_at(3, 0), None);

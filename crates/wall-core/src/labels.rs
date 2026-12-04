@@ -185,9 +185,7 @@ pub fn leader_for(label_box: ScreenBox, target: ScreenBox, slack: f64) -> Option
             target_x - target.left,
             target.right - target_x,
         ];
-        let min_distance = distances
-            .into_iter()
-            .fold(f64::INFINITY, f64::min);
+        let min_distance = distances.into_iter().fold(f64::INFINITY, f64::min);
         if min_distance == distances[0] {
             target_y = target.top;
         } else if min_distance == distances[1] {
@@ -279,7 +277,11 @@ pub fn place_labels_avoiding(
 
         let mut hit: Option<Placement> = None;
         for strict in [true, false] {
-            let order = if strict { &strict_order } else { &RELAXED_ORDER };
+            let order = if strict {
+                &strict_order
+            } else {
+                &RELAXED_ORDER
+            };
             for &cand in order {
                 let mut candidate = candidate_box(cand, item.target, item.w, item.h, view.gap);
                 if cand == Candidate::Above2 && !hard_obstacles.is_empty() {
@@ -367,8 +369,8 @@ mod tests {
             w: 80.0,
             h: 16.0,
         }];
-        let placement = place_labels(&items, VIEW, &HashMap::new(), None)["a"]
-            .expect("lone label must place");
+        let placement =
+            place_labels(&items, VIEW, &HashMap::new(), None)["a"].expect("lone label must place");
         assert_eq!(placement.cand, Candidate::Above);
         assert_eq!(
             placement.label_box,
@@ -466,7 +468,10 @@ mod tests {
         }];
         let out = place_labels(&items, VIEW, &HashMap::new(), Some(&targets));
         let placement = out["mid"].expect("mid placed in relaxed ring");
-        assert!(matches!(placement.cand, Candidate::Above2 | Candidate::Below2));
+        assert!(matches!(
+            placement.cand,
+            Candidate::Above2 | Candidate::Below2
+        ));
         assert!(placement.leader.is_some());
     }
 
@@ -531,6 +536,9 @@ mod tests {
             "Above2 should lift to header.top - gap: {:?}",
             p.label_box
         );
-        assert!(p.leader.is_some(), "lifted Above2 should draw a leader line");
+        assert!(
+            p.leader.is_some(),
+            "lifted Above2 should draw a leader line"
+        );
     }
 }

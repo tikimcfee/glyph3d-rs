@@ -152,13 +152,16 @@ impl TextParser {
                     None => true,
                     Some(c) => {
                         c.is_ascii_alphanumeric()
-                            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                            && chars
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
                     }
                 };
                 if ok {
                     Ok(s.to_string())
                 } else {
-                    Err(format!("'{s}' is not a bot's name (letters, digits, . _ -; empty for any bot)"))
+                    Err(format!(
+                        "'{s}' is not a bot's name (letters, digits, . _ -; empty for any bot)"
+                    ))
                 }
             }
         }
@@ -1281,7 +1284,13 @@ pub fn check_knob(
             }
             Ok(KnobValue::Text(s))
         }
-        KnobKind::Number { min, above, max, whole, .. } => {
+        KnobKind::Number {
+            min,
+            above,
+            max,
+            whole,
+            ..
+        } => {
             let display = input.as_js_string();
             let parsed = match input {
                 KnobInput::Number(n) => Some(n),
@@ -1479,7 +1488,10 @@ pub fn search_settings_in<'a>(
                 def.description.to_lowercase(),
                 title_low.clone(),
             ];
-            if !terms.iter().all(|t| hay.iter().any(|h| h.contains(t.as_str()))) {
+            if !terms
+                .iter()
+                .all(|t| hay.iter().any(|h| h.contains(t.as_str())))
+            {
                 continue;
             }
             items.push(SettingsItem {
@@ -1715,7 +1727,10 @@ mod tests {
             let default_val = default_knob_value(key).unwrap();
             assert_eq!(check_config(key, &default_val).unwrap(), default_val);
             // As a verb sends it: stringified.
-            assert_eq!(check_config(key, default_val.to_string()).unwrap(), default_val);
+            assert_eq!(
+                check_config(key, default_val.to_string()).unwrap(),
+                default_val
+            );
         }
         for section in SECTIONS {
             assert!(
@@ -1729,7 +1744,10 @@ mod tests {
     #[test]
     fn values_are_checked_by_type_and_refused_naming_the_knob() {
         assert_eq!(check_config("snap", "off").unwrap(), KnobValue::Bool(false));
-        assert_eq!(check_config("gridShow", "true").unwrap(), KnobValue::Bool(true));
+        assert_eq!(
+            check_config("gridShow", "true").unwrap(),
+            KnobValue::Bool(true)
+        );
         assert!(check_config("snap", "sometimes")
             .unwrap_err()
             .contains("snap is on or off"));
@@ -1743,12 +1761,20 @@ mod tests {
         assert!(check_config("gridMinor", "0")
             .unwrap_err()
             .contains("gridMinor takes a number > 0"));
-        assert_eq!(check_config("gridMinor", "0.5").unwrap(), KnobValue::Number(0.5));
-        assert_eq!(check_config("gridMinor", "1e6").unwrap(), KnobValue::Number(1e6));
+        assert_eq!(
+            check_config("gridMinor", "0.5").unwrap(),
+            KnobValue::Number(0.5)
+        );
+        assert_eq!(
+            check_config("gridMinor", "1e6").unwrap(),
+            KnobValue::Number(1e6)
+        );
         assert!(check_config("gridMajorEvery", "2.5")
             .unwrap_err()
             .contains("whole number"));
-        assert!(check_config("gridMajorEvery", "0").unwrap_err().contains("≥ 1"));
+        assert!(check_config("gridMajorEvery", "0")
+            .unwrap_err()
+            .contains("≥ 1"));
         assert!(check_config("gridLinePx", "thin")
             .unwrap_err()
             .contains("gridLinePx takes a number"));
@@ -1776,7 +1802,10 @@ mod tests {
             KnobValue::Number(1.25)
         );
         assert!(check_config("lineHeight", "0.2").is_err());
-        assert_eq!(check_config("boldIsBright", "on").unwrap(), KnobValue::Bool(true));
+        assert_eq!(
+            check_config("boldIsBright", "on").unwrap(),
+            KnobValue::Bool(true)
+        );
         assert!(check_config("nope", "1")
             .unwrap_err()
             .contains("unknown wall knob 'nope'"));
@@ -1835,7 +1864,10 @@ mod tests {
                 .collect()
         };
         let sections = |q: &str| -> Vec<&str> {
-            search_settings(q).into_iter().map(|g| g.section.id).collect()
+            search_settings(q)
+                .into_iter()
+                .map(|g| g.section.id)
+                .collect()
         };
 
         let expected_all: Vec<&str> = KNOBS
@@ -1890,7 +1922,10 @@ mod tests {
         assert_eq!(major_groups.len(), 1);
         assert_eq!(major_groups[0].section.id, "canvas");
         let major_keys: Vec<&str> = major_groups[0].items.iter().map(|it| it.key).collect();
-        assert_eq!(major_keys, vec!["gridMajorEvery", "gridMinPx", "gridMajorColor"]);
+        assert_eq!(
+            major_keys,
+            vec!["gridMajorEvery", "gridMinPx", "gridMajorColor"]
+        );
 
         let canvas_group = search_settings("grid line")
             .into_iter()
@@ -2048,7 +2083,10 @@ mod tests {
     #[test]
     fn the_window_shows_one_section_or_a_search_over_all_of_them() {
         let keys = |v: &SettingsView<'_>| -> Vec<&'static str> {
-            v.rows.iter().map(|r| KNOBS.iter().find(|(k, _)| *k == r.key).unwrap().0).collect()
+            v.rows
+                .iter()
+                .map(|r| KNOBS.iter().find(|(k, _)| *k == r.key).unwrap().0)
+                .collect()
         };
         let counts = |v: &SettingsView<'_>| -> Vec<(&'static str, usize)> {
             v.sections.iter().map(|s| (s.section.id, s.count)).collect()
@@ -2084,7 +2122,10 @@ mod tests {
             ]
         );
         let starts: Vec<bool> = v.rows.iter().map(|r| r.starts_section).collect();
-        assert_eq!(starts, vec![true, false, false, false, false, false, false, false]);
+        assert_eq!(
+            starts,
+            vec![true, false, false, false, false, false, false, false]
+        );
 
         let v = settings_view("", Some("text"), HIDDEN);
         assert_eq!(v.shown, Some("text"));
@@ -2092,8 +2133,14 @@ mod tests {
         assert_eq!(selected(&v), vec!["text"]);
         // A section that is not one (a name from before the regrouping)
         // shows the first.
-        assert_eq!(settings_view("", Some("menu"), HIDDEN).shown, Some("terminals"));
-        assert_eq!(settings_view("   ", Some("nope"), HIDDEN).shown, Some("terminals"));
+        assert_eq!(
+            settings_view("", Some("menu"), HIDDEN).shown,
+            Some("terminals")
+        );
+        assert_eq!(
+            settings_view("   ", Some("nope"), HIDDEN).shown,
+            Some("terminals")
+        );
 
         // Searching: every section's matches, in the list's order, each run
         // starting with its section; the list counts the matches in each.
@@ -2147,7 +2194,10 @@ mod tests {
         // Narrowed to one section's matches; the counts stay the search's.
         let v = settings_view("colour", Some("canvas"), HIDDEN);
         assert_eq!(v.shown, Some("canvas"));
-        assert_eq!(keys(&v), vec!["background", "gridMinorColor", "gridMajorColor"]);
+        assert_eq!(
+            keys(&v),
+            vec!["background", "gridMinorColor", "gridMajorColor"]
+        );
         assert_eq!(selected(&v), vec!["canvas"]);
         assert_eq!(v.matched, 6);
         assert_eq!(counts(&v)[2], ("canvas", 3));

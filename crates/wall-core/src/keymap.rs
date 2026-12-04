@@ -11,10 +11,9 @@
 use std::collections::HashMap;
 
 use crate::chord::{
-    alt_label, block_select_label, chord_label, copy_label, focus_history_dir,
-    focus_history_label, group_cycle_dir, group_cycle_label, is_chord, is_copy_chord,
-    is_paste_chord, nest_group_label, snap_invert_label, zoom_wheel_label, zoom_wheel_label_keys, CycleDir,
-    ZoomKey,
+    alt_label, block_select_label, chord_label, copy_label, focus_history_dir, focus_history_label,
+    group_cycle_dir, group_cycle_label, is_chord, is_copy_chord, is_paste_chord, nest_group_label,
+    snap_invert_label, zoom_wheel_label, zoom_wheel_label_keys, CycleDir, ZoomKey,
 };
 use crate::input::{KeyEvent, Platform};
 
@@ -608,13 +607,21 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
     let nest = nest_group_label(platform);
     let g = |section: SectionId, how: String, does: String| Gesture { section, how, does };
     vec![
-        g(SectionId::Terminals, "click".into(), "give a terminal the keys".into()),
+        g(
+            SectionId::Terminals,
+            "click".into(),
+            "give a terminal the keys".into(),
+        ),
         g(
             SectionId::Text,
             "drag a terminal's body".into(),
             "select its text (twice: a word, three times: a line)".into(),
         ),
-        g(SectionId::Text, format!("{block}+drag"), "select a block of columns".into()),
+        g(
+            SectionId::Text,
+            format!("{block}+drag"),
+            "select a block of columns".into(),
+        ),
         g(
             SectionId::Text,
             "⇧-drag".into(),
@@ -630,7 +637,11 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "drag a title bar".into(),
             format!("move a terminal (or {alt}-drag anywhere on it)"),
         ),
-        g(SectionId::Terminals, "drag a border".into(), "resize a terminal".into()),
+        g(
+            SectionId::Terminals,
+            "drag a border".into(),
+            "resize a terminal".into(),
+        ),
         g(
             SectionId::Terminals,
             "drag an agent view's header".into(),
@@ -646,7 +657,11 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "⇧-drag empty canvas".into(),
             "lasso terminals into the selection (⇧-click toggles one)".into(),
         ),
-        g(SectionId::Groups, "drag a group header".into(), "move every member".into()),
+        g(
+            SectionId::Groups,
+            "drag a group header".into(),
+            "move every member".into(),
+        ),
         // The grouping key (Ivan, 2026-12-04): held at release, the only
         // drop that changes what holds what; a plain drag moves or
         // rearranges.
@@ -690,7 +705,11 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "drag a pane's title bar".into(),
             "rearrange: drop it on a pane to trade places, near its edge to dock beside it".into(),
         ),
-        g(SectionId::Splits, format!("{alt}-drag a pane"), "move the whole split".into()),
+        g(
+            SectionId::Splits,
+            format!("{alt}-drag a pane"),
+            "move the whole split".into(),
+        ),
         g(
             SectionId::Groups,
             "drag a tiled member's title bar".into(),
@@ -736,13 +755,34 @@ pub struct HelpSection {
 
 /// The help panel's sections, in display order (`HELP_SECTIONS` in `wallKeymap.js`).
 pub const HELP_SECTIONS: &[HelpSection] = &[
-    HelpSection { id: SectionId::Terminals, title: "Terminals" },
-    HelpSection { id: SectionId::Fullscreen, title: "Fullscreen" },
-    HelpSection { id: SectionId::Text, title: "Text" },
-    HelpSection { id: SectionId::Splits, title: "Splits" },
-    HelpSection { id: SectionId::Groups, title: "Groups" },
-    HelpSection { id: SectionId::Canvas, title: "Canvas" },
-    HelpSection { id: SectionId::Panels, title: "Panels" },
+    HelpSection {
+        id: SectionId::Terminals,
+        title: "Terminals",
+    },
+    HelpSection {
+        id: SectionId::Fullscreen,
+        title: "Fullscreen",
+    },
+    HelpSection {
+        id: SectionId::Text,
+        title: "Text",
+    },
+    HelpSection {
+        id: SectionId::Splits,
+        title: "Splits",
+    },
+    HelpSection {
+        id: SectionId::Groups,
+        title: "Groups",
+    },
+    HelpSection {
+        id: SectionId::Canvas,
+        title: "Canvas",
+    },
+    HelpSection {
+        id: SectionId::Panels,
+        title: "Panels",
+    },
 ];
 
 /// Verb metadata supplied to [`help_sections`] (`HelpPanel.helpSections` in `HelpPanel.jsx`).
@@ -781,15 +821,28 @@ pub fn help_sections(
     for section in HELP_SECTIONS {
         let mut rows = Vec::new();
         for c in KEYMAP.iter().filter(|c| c.section == section.id) {
-            rows.push(HelpRow { how: chord_text(platform, c), does: c.does.to_string() });
+            rows.push(HelpRow {
+                how: chord_text(platform, c),
+                does: c.does.to_string(),
+            });
         }
         for k in plain_list.iter().filter(|k| k.section == section.id) {
-            rows.push(HelpRow { how: k.key.to_string(), does: k.does.to_string() });
+            rows.push(HelpRow {
+                how: k.key.to_string(),
+                does: k.does.to_string(),
+            });
         }
         for g in gesture_list.iter().filter(|g| g.section == section.id) {
-            rows.push(HelpRow { how: g.how.clone(), does: g.does.clone() });
+            rows.push(HelpRow {
+                how: g.how.clone(),
+                does: g.does.clone(),
+            });
         }
-        out.push(HelpGroup { id: section.id.as_str(), title: section.title, rows });
+        out.push(HelpGroup {
+            id: section.id.as_str(),
+            title: section.title,
+            rows,
+        });
     }
     let verb_rows = verbs
         .iter()
@@ -834,7 +887,11 @@ pub fn search_help(sections: &[HelpGroup], query: &str) -> Vec<HelpGroup> {
             if rows.is_empty() {
                 None
             } else {
-                Some(HelpGroup { id: section.id, title: section.title, rows })
+                Some(HelpGroup {
+                    id: section.id,
+                    title: section.title,
+                    rows,
+                })
             }
         })
         .collect()
@@ -1078,9 +1135,7 @@ pub enum KeyDecision {
     ///
     /// On an initial press `terminal` is `Some(focused_id)` (`["wall.copy", id]`); on key
     /// repeat `terminal` is `None` (still claimed, without copying a second time).
-    Copy {
-        terminal: Option<String>,
-    },
+    Copy { terminal: Option<String> },
     /// The event matched `KeyK` in [`KEYMAP`] (`action: None`), which `WallKeys` leaves
     /// unclaimed so the command/search palette can handle it.
     Palette,
@@ -1095,9 +1150,7 @@ pub enum KeyDecision {
     },
     /// Leave the event unclaimed (menu open, ordinary input inside a text field, unbound `⌘`
     /// shortcut on macOS, paste chord, modifier-only key, or key press with nothing focused).
-    Pass {
-        release_close_hold: bool,
-    },
+    Pass { release_close_hold: bool },
 }
 
 impl KeyDecision {
@@ -1113,8 +1166,12 @@ impl KeyDecision {
     /// (`barButtons.releaseKey()` in `WallKeys._keyUp`).
     pub const fn releases_close_hold(&self) -> bool {
         match self {
-            KeyDecision::Chord { release_close_hold, .. }
-            | KeyDecision::TerminalKey { release_close_hold, .. }
+            KeyDecision::Chord {
+                release_close_hold, ..
+            }
+            | KeyDecision::TerminalKey {
+                release_close_hold, ..
+            }
             | KeyDecision::Pass { release_close_hold } => *release_close_hold,
             KeyDecision::Copy { .. } | KeyDecision::Palette => false,
         }
@@ -1169,17 +1226,14 @@ pub fn resolve_chord_action(
                 None
             }
         }
-        ChordAction::FullscreenText(step) => {
-            Some(verb(["wall.fullscreen.text", step.as_str()]))
-        }
+        ChordAction::FullscreenText(step) => Some(verb(["wall.fullscreen.text", step.as_str()])),
         ChordAction::Spawn => Some(WallCommand::Spawn),
-        ChordAction::ToggleAgentView => {
-            ctx.focused_id.map(|id| verb(["wall.agent", id, "toggle"]))
-        }
+        ChordAction::ToggleAgentView => ctx.focused_id.map(|id| verb(["wall.agent", id, "toggle"])),
         ChordAction::HideFocused => ctx.focused_id.map(|id| verb(["wall.hide", id])),
         ChordAction::HoldCloseFocused => {
             if !repeat {
-                ctx.focused_id.map(|id| WallCommand::HoldClose(id.to_string()))
+                ctx.focused_id
+                    .map(|id| WallCommand::HoldClose(id.to_string()))
             } else {
                 None
             }
@@ -1267,7 +1321,9 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
     }
 
     if ctx.menu_open {
-        return KeyDecision::Pass { release_close_hold: false };
+        return KeyDecision::Pass {
+            release_close_hold: false,
+        };
     }
 
     if ctx.field_focus != FieldFocus::None {
@@ -1290,7 +1346,9 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
                 }
             }
         }
-        return KeyDecision::Pass { release_close_hold: false };
+        return KeyDecision::Pass {
+            release_close_hold: false,
+        };
     }
 
     if let Some(dir) = focus_history_dir(event) {
@@ -1312,7 +1370,11 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
     if is_copy_chord(platform, event) && ctx.focused_has_selection {
         if let Some(id) = ctx.focused_id {
             return KeyDecision::Copy {
-                terminal: if event.repeat { None } else { Some(id.to_string()) },
+                terminal: if event.repeat {
+                    None
+                } else {
+                    Some(id.to_string())
+                },
             };
         }
     }
@@ -1337,7 +1399,9 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
             };
         }
         if matches!(platform, Platform::Mac) {
-            return KeyDecision::Pass { release_close_hold: false };
+            return KeyDecision::Pass {
+                release_close_hold: false,
+            };
         }
     }
 
@@ -1349,11 +1413,15 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
                 release_close_hold: false,
             };
         }
-        return KeyDecision::Pass { release_close_hold: false };
+        return KeyDecision::Pass {
+            release_close_hold: false,
+        };
     };
 
     let Some(key) = terminal_key_for(platform, event, true, ctx.option_as_alt) else {
-        return KeyDecision::Pass { release_close_hold: false };
+        return KeyDecision::Pass {
+            release_close_hold: false,
+        };
     };
 
     KeyDecision::TerminalKey {
@@ -1429,7 +1497,13 @@ mod tests {
     fn the_help_lists_the_nest_combo_for_each_platform() {
         for (platform, combo) in [(Platform::Mac, "⌃⌥"), (Platform::Other, "Ctrl+Alt")] {
             let listed = gestures(platform, DEFAULT_ZOOM_KEYS).unwrap();
-            for does in ["the grouping key", "nest the group", "unnest it", "move the terminal into that group", "take it out of its group"] {
+            for does in [
+                "the grouping key",
+                "nest the group",
+                "unnest it",
+                "move the terminal into that group",
+                "take it out of its group",
+            ] {
                 let line = listed
                     .iter()
                     .find(|g| g.section == SectionId::Groups && g.does.starts_with(does))
@@ -1437,7 +1511,14 @@ mod tests {
                 assert!(line.how.contains(combo), "{platform:?}: {}", line.how);
             }
         }
-        let held = |ctrl, alt, meta| crate::chord::nests_group(Mods { shift: false, ctrl, alt, meta });
+        let held = |ctrl, alt, meta| {
+            crate::chord::nests_group(Mods {
+                shift: false,
+                ctrl,
+                alt,
+                meta,
+            })
+        };
         assert!(held(true, true, false));
         assert!(!held(false, true, false) && !held(true, false, false) && !held(true, true, true));
     }
@@ -1460,7 +1541,12 @@ mod tests {
             code: code.to_string(),
             key: String::new(),
             text: None,
-            mods: Mods { ctrl: true, shift, alt: false, meta: false },
+            mods: Mods {
+                ctrl: true,
+                shift,
+                alt: false,
+                meta: false,
+            },
             repeat: false,
             pressed: true,
         }
@@ -1479,10 +1565,23 @@ mod tests {
 
     fn copy_chord_ev(platform: Platform) -> KeyEvent {
         match platform {
-            Platform::Mac => down("c", "KeyC", Mods { meta: true, ..Mods::default() }),
-            Platform::Other => {
-                down("C", "KeyC", Mods { ctrl: true, shift: true, ..Mods::default() })
-            }
+            Platform::Mac => down(
+                "c",
+                "KeyC",
+                Mods {
+                    meta: true,
+                    ..Mods::default()
+                },
+            ),
+            Platform::Other => down(
+                "C",
+                "KeyC",
+                Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            ),
         }
     }
 
@@ -1491,7 +1590,10 @@ mod tests {
             code: "KeyA".to_string(),
             key: "å".to_string(),
             text: None,
-            mods: Mods { alt: true, ..Mods::default() },
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
             repeat: false,
             pressed,
         }
@@ -1570,12 +1672,18 @@ mod tests {
             at("ArrowDown", KeyMode::Fullscreen, true),
             at("ArrowDown", KeyMode::Canvas, true)
         );
-        assert!(at("Minus", KeyMode::Canvas, false).unwrap().does.contains("hide"));
+        assert!(at("Minus", KeyMode::Canvas, false)
+            .unwrap()
+            .does
+            .contains("hide"));
         assert!(at("Minus", KeyMode::Fullscreen, false)
             .unwrap()
             .does
             .contains("smaller text"));
-        assert!(at("Digit0", KeyMode::Canvas, false).unwrap().does.contains("fit every"));
+        assert!(at("Digit0", KeyMode::Canvas, false)
+            .unwrap()
+            .does
+            .contains("fit every"));
         assert!(at("Digit0", KeyMode::Fullscreen, false)
             .unwrap()
             .does
@@ -1595,7 +1703,10 @@ mod tests {
             let apply =
                 |ev: &KeyEvent, ctx: &KeyContext<'_>, ran: &mut Vec<WallCommand>| -> KeyDecision {
                     let d = decide_key(platform, ev, ctx);
-                    if let KeyDecision::Chord { command: Some(cmd), .. } = &d {
+                    if let KeyDecision::Chord {
+                        command: Some(cmd), ..
+                    } = &d
+                    {
                         ran.push(cmd.clone());
                     }
                     d
@@ -1605,8 +1716,7 @@ mod tests {
             let prev_pane = apply(&chord_key(platform, "BracketLeft", false), &ctx, &mut ran);
             let browser_tab_next =
                 apply(&chord_key(platform, "BracketRight", true), &ctx, &mut ran);
-            let browser_tab_prev =
-                apply(&chord_key(platform, "BracketLeft", true), &ctx, &mut ran);
+            let browser_tab_prev = apply(&chord_key(platform, "BracketLeft", true), &ctx, &mut ran);
 
             let back = apply(&ctrl_key("Comma", false), &ctx, &mut ran);
             let fwd = apply(&ctrl_key("Period", true), &ctx, &mut ran);
@@ -1658,7 +1768,12 @@ mod tests {
 
             // Shortcut claiming on keyup and inside a focused Help/Settings panel search input.
             let bracket_right = chord_key(platform, "BracketRight", false);
-            assert!(claims_shortcut(platform, &bracket_right, KeyMode::Fullscreen, false));
+            assert!(claims_shortcut(
+                platform,
+                &bracket_right,
+                KeyMode::Fullscreen,
+                false
+            ));
             let mut ku = bracket_right.clone();
             ku.pressed = false;
             let ku_dec = apply(&ku, &ctx, &mut ran);
@@ -1689,14 +1804,14 @@ mod tests {
                     release_close_hold: false,
                 }
             );
-            assert_eq!(ran.last(), Some(&WallCommand::CycleGroupFocus(CycleDir::Prev)));
+            assert_eq!(
+                ran.last(),
+                Some(&WallCommand::CycleGroupFocus(CycleDir::Prev))
+            );
 
             // Ordinary chords and keys inside a focused panel input stay with the input.
-            let comma_in_panel = decide_key(
-                platform,
-                &chord_key(platform, "Comma", false),
-                &panel_ctx,
-            );
+            let comma_in_panel =
+                decide_key(platform, &chord_key(platform, "Comma", false), &panel_ctx);
             assert!(!comma_in_panel.claimed());
         }
     }
@@ -1705,8 +1820,16 @@ mod tests {
     fn help_lists_every_chord_plain_key_gesture_and_verb_and_search_keeps_every_word() {
         for platform in [Platform::Mac, Platform::Other] {
             let verbs = [
-                HelpVerb { name: "call", usage: "<base64-json>", description: "Call JSON" },
-                HelpVerb { name: "help", usage: "[namespace|verb]", description: "List verbs" },
+                HelpVerb {
+                    name: "call",
+                    usage: "<base64-json>",
+                    description: "Call JSON",
+                },
+                HelpVerb {
+                    name: "help",
+                    usage: "[namespace|verb]",
+                    description: "List verbs",
+                },
                 HelpVerb {
                     name: "wall.hide",
                     usage: "<id…>",
@@ -1739,12 +1862,18 @@ mod tests {
                 .collect();
             assert_eq!(
                 verb_hows,
-                vec!["call <base64-json>", "help [namespace|verb]", "wall.hide <id…>"]
+                vec![
+                    "call <base64-json>",
+                    "help [namespace|verb]",
+                    "wall.hide <id…>"
+                ]
             );
 
             let found = search_help(&sections, "hide terminal");
-            let found_hows: Vec<&str> =
-                found.iter().flat_map(|s| s.rows.iter().map(|r| r.how.as_str())).collect();
+            let found_hows: Vec<&str> = found
+                .iter()
+                .flat_map(|s| s.rows.iter().map(|r| r.how.as_str()))
+                .collect();
             assert!(found_hows.contains(&"wall.hide <id…>"));
             assert!(found.iter().all(|s| {
                 s.rows.iter().all(|r| {
@@ -1783,9 +1912,7 @@ mod tests {
             };
 
             for ev in [option_a(true), option_a(false)] {
-                if let KeyDecision::TerminalKey { key, .. } =
-                    tracker.decide(platform, &ev, &ctx)
-                {
+                if let KeyDecision::TerminalKey { key, .. } = tracker.decide(platform, &ev, &ctx) {
                     sent.push(key);
                 }
             }
@@ -1846,7 +1973,11 @@ mod tests {
                     KeyDecision::Copy { terminal: Some(id) } => {
                         ran.push(vec!["wall.copy".into(), id.clone()]);
                     }
-                    KeyDecision::TerminalKey { key, clear_selection, .. } => {
+                    KeyDecision::TerminalKey {
+                        key,
+                        clear_selection,
+                        ..
+                    } => {
                         sent.push(key.clone());
                         if *clear_selection {
                             *has_selection = false;
@@ -1859,7 +1990,12 @@ mod tests {
 
             // Nothing selected: nothing is copied. Off macOS Ctrl+Shift+C reaches the program;
             // on macOS ⌘C is left unclaimed for the browser/OS.
-            let bare = step(&copy_chord_ev(platform), &mut has_selection, &mut sent, &mut ran);
+            let bare = step(
+                &copy_chord_ev(platform),
+                &mut has_selection,
+                &mut sent,
+                &mut ran,
+            );
             assert!(ran.is_empty());
             match platform {
                 Platform::Mac => {
@@ -1876,7 +2012,12 @@ mod tests {
             // A selection: the chord copies it, claims the key, keeps the selection, and sends nothing.
             has_selection = true;
             let n = sent.len();
-            let chord = step(&copy_chord_ev(platform), &mut has_selection, &mut sent, &mut ran);
+            let chord = step(
+                &copy_chord_ev(platform),
+                &mut has_selection,
+                &mut sent,
+                &mut ran,
+            );
             assert_eq!(ran, vec![vec!["wall.copy".to_string(), "t1".to_string()]]);
             assert_eq!(sent.len(), n);
             assert!(chord.claimed());
@@ -1884,7 +2025,14 @@ mod tests {
 
             // Ctrl+C is SIGINT: reaches the program whether selected or not, and typing drops selection.
             step(
-                &down("c", "KeyC", Mods { ctrl: true, ..Mods::default() }),
+                &down(
+                    "c",
+                    "KeyC",
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                ),
                 &mut has_selection,
                 &mut sent,
                 &mut ran,
@@ -1909,8 +2057,9 @@ mod tests {
                     selection_clear_on_typing: clear_on_typing,
                     ..KeyContext::default()
                 };
-                if let KeyDecision::TerminalKey { clear_selection, .. } =
-                    decide_key(platform, ev, &ctx)
+                if let KeyDecision::TerminalKey {
+                    clear_selection, ..
+                } = decide_key(platform, ev, &ctx)
                 {
                     if clear_selection {
                         *has_selection = false;
@@ -1918,15 +2067,30 @@ mod tests {
                 }
             };
 
-            send(&down("a", "KeyA", Mods::default()), false, &mut has_selection);
+            send(
+                &down("a", "KeyA", Mods::default()),
+                false,
+                &mut has_selection,
+            );
             assert!(has_selection);
 
-            let shift_only = down("Shift", "ShiftLeft", Mods { shift: true, ..Mods::default() });
+            let shift_only = down(
+                "Shift",
+                "ShiftLeft",
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            );
             send(&shift_only, false, &mut has_selection);
             send(&shift_only, true, &mut has_selection);
             assert!(has_selection);
 
-            send(&down("a", "KeyA", Mods::default()), true, &mut has_selection);
+            send(
+                &down("a", "KeyA", Mods::default()),
+                true,
+                &mut has_selection,
+            );
             assert!(!has_selection);
         }
     }
@@ -1943,17 +2107,39 @@ mod tests {
             let mut sent: Vec<(String, Vec<&'static str>)> = Vec::new();
 
             for ev in [
-                down("[", "BracketLeft", Mods { ctrl: true, ..Mods::default() }),
-                down("]", "BracketRight", Mods { ctrl: true, ..Mods::default() }),
+                down(
+                    "[",
+                    "BracketLeft",
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                ),
+                down(
+                    "]",
+                    "BracketRight",
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                ),
                 down(
                     "{",
                     "BracketLeft",
-                    Mods { ctrl: true, shift: true, ..Mods::default() },
+                    Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
                 ),
                 down(
                     "}",
                     "BracketRight",
-                    Mods { ctrl: true, shift: true, ..Mods::default() },
+                    Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
                 ),
             ] {
                 match decide_key(platform, &ev, &ctx) {
@@ -1987,7 +2173,10 @@ mod tests {
             let empty_ctx = KeyContext::default();
             assert!(!decide_key(platform, &esc, &empty_ctx).claimed());
 
-            let sel_ctx = KeyContext { has_wall_selection: true, ..KeyContext::default() };
+            let sel_ctx = KeyContext {
+                has_wall_selection: true,
+                ..KeyContext::default()
+            };
             assert_eq!(
                 decide_key(platform, &esc, &sel_ctx),
                 KeyDecision::Chord {
@@ -1999,7 +2188,14 @@ mod tests {
 
             // ContextMenu and Shift+F10 open the menu; while menu_open is true, keys pass.
             let menu_ev = down("ContextMenu", "ContextMenu", Mods::default());
-            let shift_f10 = down("F10", "F10", Mods { shift: true, ..Mods::default() });
+            let shift_f10 = down(
+                "F10",
+                "F10",
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            );
             assert_eq!(
                 decide_key(platform, &menu_ev, &empty_ctx),
                 KeyDecision::Chord {
@@ -2016,11 +2212,17 @@ mod tests {
                     release_close_hold: false,
                 }
             );
-            let menu_open_ctx = KeyContext { menu_open: true, ..KeyContext::default() };
+            let menu_open_ctx = KeyContext {
+                menu_open: true,
+                ..KeyContext::default()
+            };
             assert!(!decide_key(platform, &menu_ev, &menu_open_ctx).claimed());
 
             // KeyX hold-to-close ignores key repeat, and releasing KeyX or dropping the chord releases hold.
-            let focused_ctx = KeyContext { focused_id: Some("t1"), ..KeyContext::default() };
+            let focused_ctx = KeyContext {
+                focused_id: Some("t1"),
+                ..KeyContext::default()
+            };
             let hold_x = chord_key(platform, "KeyX", false);
             assert_eq!(
                 decide_key(platform, &hold_x, &focused_ctx),
@@ -2095,7 +2297,11 @@ mod tests {
                 }
             );
             assert_eq!(
-                decide_key(platform, &chord_key(platform, "ArrowLeft", true), &focused_ctx),
+                decide_key(
+                    platform,
+                    &chord_key(platform, "ArrowLeft", true),
+                    &focused_ctx
+                ),
                 KeyDecision::Chord {
                     command: None,
                     blur_field: false,
@@ -2103,7 +2309,11 @@ mod tests {
                 }
             );
             assert_eq!(
-                decide_key(platform, &chord_key(platform, "ArrowLeft", true), &grouped_ctx),
+                decide_key(
+                    platform,
+                    &chord_key(platform, "ArrowLeft", true),
+                    &grouped_ctx
+                ),
                 KeyDecision::Chord {
                     command: Some(verb(["wall.pane.move", "left"])),
                     blur_field: false,
@@ -2129,13 +2339,33 @@ mod tests {
 
             // Paste chord is never sent to the terminal, while Ctrl+V still reaches the program.
             let paste = match platform {
-                Platform::Mac => down("v", "KeyV", Mods { meta: true, ..Mods::default() }),
-                Platform::Other => {
-                    down("V", "KeyV", Mods { ctrl: true, shift: true, ..Mods::default() })
-                }
+                Platform::Mac => down(
+                    "v",
+                    "KeyV",
+                    Mods {
+                        meta: true,
+                        ..Mods::default()
+                    },
+                ),
+                Platform::Other => down(
+                    "V",
+                    "KeyV",
+                    Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    },
+                ),
             };
             assert!(!decide_key(platform, &paste, &focused_ctx).claimed());
-            let ctrl_v = down("v", "KeyV", Mods { ctrl: true, ..Mods::default() });
+            let ctrl_v = down(
+                "v",
+                "KeyV",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
             assert!(matches!(
                 decide_key(platform, &ctrl_v, &focused_ctx),
                 KeyDecision::TerminalKey { .. }

@@ -97,7 +97,11 @@ mod layout_tests {
 
     #[test]
     fn glyph_instance_size_and_offsets() {
-        assert_eq!(<GlyphInstance as ShaderSize>::SHADER_SIZE.get(), 48, "WGSL lane map is 12 x 4 B");
+        assert_eq!(
+            <GlyphInstance as ShaderSize>::SHADER_SIZE.get(),
+            48,
+            "WGSL lane map is 12 x 4 B"
+        );
         assert_eq!(std::mem::size_of::<GlyphInstance>(), 48);
         // Lane map from the glyph_field.wgsl header (offset in bytes).
         // (Metadata is by-value; METADATA is a const, so re-instantiate it.)
@@ -114,13 +118,21 @@ mod layout_tests {
             ("_pad", 44),
         ];
         for (i, (name, off)) in expected.iter().enumerate() {
-            assert_eq!(GlyphInstance::METADATA.offset(i), *off as u64, "field {name} offset");
+            assert_eq!(
+                GlyphInstance::METADATA.offset(i),
+                *off as u64,
+                "field {name} offset"
+            );
         }
     }
 
     #[test]
     fn group_row_size_and_offsets() {
-        assert_eq!(<GroupRow as ShaderSize>::SHADER_SIZE.get(), 96, "GROUP_STRIDE=6 vec4s");
+        assert_eq!(
+            <GroupRow as ShaderSize>::SHADER_SIZE.get(),
+            96,
+            "GROUP_STRIDE=6 vec4s"
+        );
         assert_eq!(std::mem::size_of::<GroupRow>(), 96);
         assert_eq!(GroupRow::METADATA.offset(0), 0, "cols offset");
     }
@@ -254,4 +266,3 @@ impl Default for ItemParamsGpu {
         }
     }
 }
-

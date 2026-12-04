@@ -139,7 +139,9 @@ pub struct DirNode {
 /// `localeCompare(…, { sensitivity: 'base' })` for the ASCII names a repo
 /// carries; the tie-break only makes the order total).
 fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
 }
 
 /// The directory tree of `files` (paths split on '/'), siblings sorted
@@ -160,7 +162,11 @@ pub fn build_tree(files: &[LibFile]) -> DirNode {
             let pos = match node.dirs.iter().position(|d| d.name == *seg) {
                 Some(p) => p,
                 None => {
-                    node.dirs.push(DirNode { path: path.clone(), name: seg.to_string(), ..Default::default() });
+                    node.dirs.push(DirNode {
+                        path: path.clone(),
+                        name: seg.to_string(),
+                        ..Default::default()
+                    });
                     node.dirs.len() - 1
                 }
             };
@@ -169,7 +175,8 @@ pub fn build_tree(files: &[LibFile]) -> DirNode {
         node.files.push(i);
     }
     fn finish(node: &mut DirNode, files: &[LibFile]) {
-        node.files.sort_by(|&a, &b| by_name(files[a].name(), files[b].name()));
+        node.files
+            .sort_by(|&a, &b| by_name(files[a].name(), files[b].name()));
         node.dirs.sort_by(|a, b| by_name(&a.name, &b.name));
         let dirs = std::mem::take(&mut node.dirs);
         node.dirs = dirs.into_iter().map(collapse_chain).collect();
@@ -253,7 +260,10 @@ pub fn sort_books(books: &mut [usize], files: &[LibFile], sort: Sort, reverse: b
                 .then_with(|| by_name(files[a].name(), files[b].name()))
         }),
         Sort::Ext => books.sort_by(|&a, &b| {
-            files[a].ext().cmp(&files[b].ext()).then_with(|| by_name(files[a].name(), files[b].name()))
+            files[a]
+                .ext()
+                .cmp(&files[b].ext())
+                .then_with(|| by_name(files[a].name(), files[b].name()))
         }),
     }
     if reverse {
@@ -294,9 +304,15 @@ pub struct FlowSlot {
 /// with `serpentine`, odd rows run right to left (mirrored across the
 /// cluster width) so consecutive boxes stay adjacent across a row break.
 /// Returns the slots and the cluster's (width, height).
-pub fn flow_boxes(sizes: &[[f64; 2]], margin: f64, wrap_width: f64, serpentine: bool) -> (Vec<FlowSlot>, f64, f64) {
+pub fn flow_boxes(
+    sizes: &[[f64; 2]],
+    margin: f64,
+    wrap_width: f64,
+    serpentine: bool,
+) -> (Vec<FlowSlot>, f64, f64) {
     let mut slots = Vec::with_capacity(sizes.len());
-    let (mut cx, mut top_y, mut row_h, mut max_w, mut row) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+    let (mut cx, mut top_y, mut row_h, mut max_w, mut row) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
     for s in sizes {
         if cx > 0.0 && cx + s[0] > wrap_width {
             max_w = max_w.max(cx - margin);
@@ -305,7 +321,11 @@ pub fn flow_boxes(sizes: &[[f64; 2]], margin: f64, wrap_width: f64, serpentine: 
             row_h = 0.0;
             row += 1;
         }
-        slots.push(FlowSlot { x: cx, y: top_y, row });
+        slots.push(FlowSlot {
+            x: cx,
+            y: top_y,
+            row,
+        });
         cx += s[0] + margin;
         row_h = row_h.max(s[1]);
     }
@@ -328,7 +348,11 @@ pub fn ordered_pack(sizes: &[[f64; 2]], gap: f64, aspect: f64) -> (Vec<FlowSlot>
         area += (s[0] + gap) * (s[1] + gap);
         max_w = max_w.max(s[0]);
     }
-    let wrap = if sizes.len() <= 1 { f64::INFINITY } else { (area * aspect).sqrt().max(max_w + gap) };
+    let wrap = if sizes.len() <= 1 {
+        f64::INFINITY
+    } else {
+        (area * aspect).sqrt().max(max_w + gap)
+    };
     flow_boxes(sizes, gap, wrap, true)
 }
 
@@ -337,7 +361,11 @@ pub fn slot_for(i: usize, n: usize, head: usize, form: Form, o: &Opts) -> [f64; 
     match o.stack {
         Stack::X => {
             let w = stack_extent(n, o, form)[0];
-            [-w / 2.0 + o.page_w / 2.0 + i as f64 * (o.page_w + o.gap), 0.0, 0.0]
+            [
+                -w / 2.0 + o.page_w / 2.0 + i as f64 * (o.page_w + o.gap),
+                0.0,
+                0.0,
+            ]
         }
         Stack::Y => [0.0, -(i as f64) * (o.page_h + o.gap), 0.0],
         Stack::Z => match form {
@@ -350,7 +378,13 @@ pub fn slot_for(i: usize, n: usize, head: usize, form: Form, o: &Opts) -> [f64; 
 /// Measure post-order, place pre-order. `volumes` carries each directory's
 /// head and form by path (a directory not in it opens at page 0 in
 /// `default_form`); a head past the end is clamped.
-pub fn plan(tree: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<String, VolumeState>, default_form: Form) -> Plan {
+pub fn plan(
+    tree: &DirNode,
+    files: &[LibFile],
+    o: &Opts,
+    volumes: &HashMap<String, VolumeState>,
+    default_form: Form,
+) -> Plan {
     struct Measured {
         books: Vec<usize>,
         form: Form,
@@ -360,13 +394,26 @@ pub fn plan(tree: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<Strin
         kids: Vec<Measured>,
         pack: Option<(Vec<FlowSlot>, f64, f64)>,
     }
-    fn measure(node: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<String, VolumeState>, default_form: Form) -> Measured {
+    fn measure(
+        node: &DirNode,
+        files: &[LibFile],
+        o: &Opts,
+        volumes: &HashMap<String, VolumeState>,
+        default_form: Form,
+    ) -> Measured {
         let mut books = node.files.clone();
         sort_books(&mut books, files, o.sort, o.reverse);
-        let st = volumes.get(&node.path).copied().unwrap_or(VolumeState { head: 0, form: default_form });
+        let st = volumes.get(&node.path).copied().unwrap_or(VolumeState {
+            head: 0,
+            form: default_form,
+        });
         let head = st.head.min(books.len().saturating_sub(1));
         let ext = stack_extent(books.len(), o, st.form);
-        let kids: Vec<Measured> = node.dirs.iter().map(|d| measure(d, files, o, volumes, default_form)).collect();
+        let kids: Vec<Measured> = node
+            .dirs
+            .iter()
+            .map(|d| measure(d, files, o, volumes, default_form))
+            .collect();
         let sizes: Vec<[f64; 2]> = kids.iter().map(|k| [k.size[0], k.size[1]]).collect();
         let pack = (!kids.is_empty()).then(|| ordered_pack(&sizes, o.dir_gap, o.aspect));
         let empty = books.is_empty() && pack.is_none();
@@ -375,11 +422,32 @@ pub fn plan(tree: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<Strin
         let h = if empty {
             0.0
         } else {
-            ext[1] + if !books.is_empty() && pack.is_some() { o.dir_gap } else { 0.0 } + ph
+            ext[1]
+                + if !books.is_empty() && pack.is_some() {
+                    o.dir_gap
+                } else {
+                    0.0
+                }
+                + ph
         };
-        let deepest = kids.iter().map(|k| k.size[2]).fold(f64::NEG_INFINITY, f64::max);
-        let d = ext[2].max(if kids.is_empty() { 0.0 } else { o.depth_z + deepest });
-        Measured { books, form: st.form, head, ext, size: [w, h, d], kids, pack }
+        let deepest = kids
+            .iter()
+            .map(|k| k.size[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let d = ext[2].max(if kids.is_empty() {
+            0.0
+        } else {
+            o.depth_z + deepest
+        });
+        Measured {
+            books,
+            form: st.form,
+            head,
+            ext,
+            size: [w, h, d],
+            kids,
+            pack,
+        }
     }
     struct Placer<'a> {
         o: &'a Opts,
@@ -405,10 +473,24 @@ pub fn plan(tree: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<Strin
             let n = m.books.len();
             for (i, &f) in m.books.iter().enumerate() {
                 let file = &self.files[f];
-                let fit = contain_fit(file.ink_min, file.ink_max, o.page_w, o.page_h, o.max_upscale, o.depth_front);
-                self.out[f] = Some(FilePlan { dir: me, order: i, slot: slot_for(i, n, m.head, m.form, o), fit });
+                let fit = contain_fit(
+                    file.ink_min,
+                    file.ink_max,
+                    o.page_w,
+                    o.page_h,
+                    o.max_upscale,
+                    o.depth_front,
+                );
+                self.out[f] = Some(FilePlan {
+                    dir: me,
+                    order: i,
+                    slot: slot_for(i, n, m.head, m.form, o),
+                    fit,
+                });
             }
-            let Some((slots, pack_w, _)) = &m.pack else { return };
+            let Some((slots, pack_w, _)) = &m.pack else {
+                return;
+            };
             let c_left = -pack_w / 2.0;
             let c_top = -(if n > 0 { m.ext[1] + o.dir_gap } else { 0.0 });
             for (j, (child, km)) in node.dirs.iter().zip(&m.kids).enumerate() {
@@ -419,10 +501,19 @@ pub fn plan(tree: &DirNode, files: &[LibFile], o: &Opts, volumes: &HashMap<Strin
         }
     }
     let m = measure(tree, files, o, volumes, default_form);
-    let mut placer = Placer { o, files, dirs: Vec::new(), out: vec![None; files.len()] };
+    let mut placer = Placer {
+        o,
+        files,
+        dirs: Vec::new(),
+        out: vec![None; files.len()],
+    };
     placer.place(tree, &m, None, [0.0; 3]);
     Plan {
         dirs: placer.dirs,
-        files: placer.out.into_iter().map(|f| f.expect("every file sits in exactly one directory")).collect(),
+        files: placer
+            .out
+            .into_iter()
+            .map(|f| f.expect("every file sits in exactly one directory"))
+            .collect(),
     }
 }

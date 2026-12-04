@@ -201,7 +201,10 @@ mod tests {
         let d_max = (m * Vec4::new(0.0, 0.0, cam.z_max, 1.0)).z;
         assert!((d_min - 0.0).abs() < 1e-6);
         assert!((d_max - 1.0).abs() < 1e-6);
-        assert!(d_near > d_far, "nearer z=12 ({d_near}) must beat farther z=-5 ({d_far})");
+        assert!(
+            d_near > d_far,
+            "nearer z=12 ({d_near}) must beat farther z=-5 ({d_far})"
+        );
         assert!((d_near - cam.ndc_depth(12.0)).abs() < 1e-6);
     }
 

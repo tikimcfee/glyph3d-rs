@@ -11,15 +11,15 @@
 //!   vertex stage re-derives from the slot's row, its item's `ItemParamsGpu`
 //!   and its wrap segment.
 
-use rayon::prelude::*;
-use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
-use crate::glyph_scene::{BlockCull, SUBSEG_BLOCK_SIZE};
-use crate::layout::{FileTintAccum, InkExtent, ItemPlacement, PageExtent, Paint};
-use glyph_field_derived::DerivedSlot;
 use super::char_resolve::{resolve_byte_char, ResolveCtx};
 use super::page::Pager;
 use super::tab_stop::TabStops;
 use super::types::Pass2DeviceOutput;
+use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
+use crate::glyph_scene::{BlockCull, SUBSEG_BLOCK_SIZE};
+use crate::layout::{FileTintAccum, InkExtent, ItemPlacement, PageExtent, Paint};
+use glyph_field_derived::DerivedSlot;
+use rayon::prelude::*;
 
 /// What every glyph of one row run shares, computed once per run and handed
 /// to the run emitters (`emit_fast`, `emit_burst8/4`) by value: `Copy`,
@@ -44,7 +44,10 @@ pub(crate) trait SlotEmit: Sync {
     /// The general path: one glyph, every field it can carry. A constructor —
     /// its arguments ARE the slot's fields, so a struct of them would be a
     /// second copy of the slot (C3 keeps this allow on purpose).
-    #[expect(clippy::too_many_arguments, reason = "a constructor: its arguments are the slot's fields, and a struct of them would be a second copy of the slot (C3)")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a constructor: its arguments are the slot's fields, and a struct of them would be a second copy of the slot (C3)"
+    )]
     fn emit(
         pos_x: f32,
         pos_y: f32,
@@ -59,12 +62,7 @@ pub(crate) trait SlotEmit: Sync {
         wrap_segment: i64,
         x_page: i64,
     ) -> Self::Slot;
-    fn emit_fast(
-        pos_x: f32,
-        glyph_id: u32,
-        color: u32,
-        frame: RowFrame,
-    ) -> Self::Slot;
+    fn emit_fast(pos_x: f32, glyph_id: u32, color: u32, frame: RowFrame) -> Self::Slot;
     /// # Safety
     /// `dest` must be valid for writes of 8 consecutive slots.
     unsafe fn emit_burst8(
@@ -118,13 +116,12 @@ impl SlotEmit for DerivedEmit {
         )
     }
     #[inline(always)]
-    fn emit_fast(
-        pos_x: f32,
-        glyph_id: u32,
-        color: u32,
-        frame: RowFrame,
-    ) -> DerivedSlot {
-        let RowFrame { row: row_u32, wrap_high, item_and_group } = frame;
+    fn emit_fast(pos_x: f32, glyph_id: u32, color: u32, frame: RowFrame) -> DerivedSlot {
+        let RowFrame {
+            row: row_u32,
+            wrap_high,
+            item_and_group,
+        } = frame;
         DerivedSlot {
             x: pos_x,
             row: row_u32,
@@ -141,15 +138,67 @@ impl SlotEmit for DerivedEmit {
         colors: [u32; 8],
         frame: RowFrame,
     ) {
-        let RowFrame { row: row_u32, wrap_high, item_and_group } = frame;
-        dest.write(DerivedSlot { x: pos_xs[0], row: row_u32, glyph_and_wrap: (glyph_ids[0] & 0xFFFF) | wrap_high, color: colors[0], item_and_group });
-        dest.add(1).write(DerivedSlot { x: pos_xs[1], row: row_u32, glyph_and_wrap: (glyph_ids[1] & 0xFFFF) | wrap_high, color: colors[1], item_and_group });
-        dest.add(2).write(DerivedSlot { x: pos_xs[2], row: row_u32, glyph_and_wrap: (glyph_ids[2] & 0xFFFF) | wrap_high, color: colors[2], item_and_group });
-        dest.add(3).write(DerivedSlot { x: pos_xs[3], row: row_u32, glyph_and_wrap: (glyph_ids[3] & 0xFFFF) | wrap_high, color: colors[3], item_and_group });
-        dest.add(4).write(DerivedSlot { x: pos_xs[4], row: row_u32, glyph_and_wrap: (glyph_ids[4] & 0xFFFF) | wrap_high, color: colors[4], item_and_group });
-        dest.add(5).write(DerivedSlot { x: pos_xs[5], row: row_u32, glyph_and_wrap: (glyph_ids[5] & 0xFFFF) | wrap_high, color: colors[5], item_and_group });
-        dest.add(6).write(DerivedSlot { x: pos_xs[6], row: row_u32, glyph_and_wrap: (glyph_ids[6] & 0xFFFF) | wrap_high, color: colors[6], item_and_group });
-        dest.add(7).write(DerivedSlot { x: pos_xs[7], row: row_u32, glyph_and_wrap: (glyph_ids[7] & 0xFFFF) | wrap_high, color: colors[7], item_and_group });
+        let RowFrame {
+            row: row_u32,
+            wrap_high,
+            item_and_group,
+        } = frame;
+        dest.write(DerivedSlot {
+            x: pos_xs[0],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[0] & 0xFFFF) | wrap_high,
+            color: colors[0],
+            item_and_group,
+        });
+        dest.add(1).write(DerivedSlot {
+            x: pos_xs[1],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[1] & 0xFFFF) | wrap_high,
+            color: colors[1],
+            item_and_group,
+        });
+        dest.add(2).write(DerivedSlot {
+            x: pos_xs[2],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[2] & 0xFFFF) | wrap_high,
+            color: colors[2],
+            item_and_group,
+        });
+        dest.add(3).write(DerivedSlot {
+            x: pos_xs[3],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[3] & 0xFFFF) | wrap_high,
+            color: colors[3],
+            item_and_group,
+        });
+        dest.add(4).write(DerivedSlot {
+            x: pos_xs[4],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[4] & 0xFFFF) | wrap_high,
+            color: colors[4],
+            item_and_group,
+        });
+        dest.add(5).write(DerivedSlot {
+            x: pos_xs[5],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[5] & 0xFFFF) | wrap_high,
+            color: colors[5],
+            item_and_group,
+        });
+        dest.add(6).write(DerivedSlot {
+            x: pos_xs[6],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[6] & 0xFFFF) | wrap_high,
+            color: colors[6],
+            item_and_group,
+        });
+        dest.add(7).write(DerivedSlot {
+            x: pos_xs[7],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[7] & 0xFFFF) | wrap_high,
+            color: colors[7],
+            item_and_group,
+        });
     }
     #[inline(always)]
     unsafe fn emit_burst4(
@@ -159,11 +208,39 @@ impl SlotEmit for DerivedEmit {
         colors: [u32; 4],
         frame: RowFrame,
     ) {
-        let RowFrame { row: row_u32, wrap_high, item_and_group } = frame;
-        dest.write(DerivedSlot { x: pos_xs[0], row: row_u32, glyph_and_wrap: (glyph_ids[0] & 0xFFFF) | wrap_high, color: colors[0], item_and_group });
-        dest.add(1).write(DerivedSlot { x: pos_xs[1], row: row_u32, glyph_and_wrap: (glyph_ids[1] & 0xFFFF) | wrap_high, color: colors[1], item_and_group });
-        dest.add(2).write(DerivedSlot { x: pos_xs[2], row: row_u32, glyph_and_wrap: (glyph_ids[2] & 0xFFFF) | wrap_high, color: colors[2], item_and_group });
-        dest.add(3).write(DerivedSlot { x: pos_xs[3], row: row_u32, glyph_and_wrap: (glyph_ids[3] & 0xFFFF) | wrap_high, color: colors[3], item_and_group });
+        let RowFrame {
+            row: row_u32,
+            wrap_high,
+            item_and_group,
+        } = frame;
+        dest.write(DerivedSlot {
+            x: pos_xs[0],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[0] & 0xFFFF) | wrap_high,
+            color: colors[0],
+            item_and_group,
+        });
+        dest.add(1).write(DerivedSlot {
+            x: pos_xs[1],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[1] & 0xFFFF) | wrap_high,
+            color: colors[1],
+            item_and_group,
+        });
+        dest.add(2).write(DerivedSlot {
+            x: pos_xs[2],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[2] & 0xFFFF) | wrap_high,
+            color: colors[2],
+            item_and_group,
+        });
+        dest.add(3).write(DerivedSlot {
+            x: pos_xs[3],
+            row: row_u32,
+            glyph_and_wrap: (glyph_ids[3] & 0xFFFF) | wrap_high,
+            color: colors[3],
+            item_and_group,
+        });
     }
     #[inline(always)]
     fn tint_pair(s: &DerivedSlot) -> [u32; 2] {
@@ -217,7 +294,12 @@ fn layout_pass2_chunk<E: SlotEmit>(
     let bytes = chunk_bytes;
     let p = &item.params;
     let cluster = super::char_resolve::clusters(p);
-    let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
+    let rctx = ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    };
     let group_id = item.group_id;
     let mut max_row_seen = -1i64;
 
@@ -232,7 +314,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
     let page_active = pager.active;
     // A column-paged item's cells change frame every `page_cols` columns;
     // the line fast path cuts its runs there too.
-    let page_cols_run = if page_active { std::num::NonZeroUsize::new(pager.cols() as usize) } else { None };
+    let page_cols_run = if page_active {
+        std::num::NonZeroUsize::new(pager.cols() as usize)
+    } else {
+        None
+    };
 
     let mut page_right = 0.0f32;
     let mut page_bottom = 0.0f32;
@@ -263,9 +349,18 @@ fn layout_pass2_chunk<E: SlotEmit>(
     // counted, by the same resolution and the same blank rule. Held by
     // hyper-oracle, which compares every slot of every device tier; checked at
     // run time only on the emoji-scratch path (`chunk {c} emitted ...`).
-    let out_ptr = dest_addr.wrapping_add(slot_base as usize * std::mem::size_of::<E::Slot>()) as *mut E::Slot;
-    let flat_color = if let Paint::Flat(c) = item.paint { Some(c) } else { None };
-    let per_record_colors = if let Paint::PerRecord(c) = item.paint { Some(c) } else { None };
+    let out_ptr =
+        dest_addr.wrapping_add(slot_base as usize * std::mem::size_of::<E::Slot>()) as *mut E::Slot;
+    let flat_color = if let Paint::Flat(c) = item.paint {
+        Some(c)
+    } else {
+        None
+    };
+    let per_record_colors = if let Paint::PerRecord(c) = item.paint {
+        Some(c)
+    } else {
+        None
+    };
     let mut file_s0 = 0.0f64;
     let mut file_s1 = 0.0f64;
     let mut file_s2 = 0.0f64;
@@ -360,7 +455,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
                 // (the segment advance resets) and, for a column-paged item,
                 // where the column page turns. Without column paging a run is
                 // a wrap segment, as it always was.
-                let seg_limit = if fold_unit > 0 { fold_unit as usize } else { usize::MAX };
+                let seg_limit = if fold_unit > 0 {
+                    fold_unit as usize
+                } else {
+                    usize::MAX
+                };
                 let mut seg_offset = 0usize;
                 let mut wrap_segment = 0i64;
                 let mut x_page = 0i64;
@@ -377,7 +476,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
                             // seg_limit is finite here: a column-paged item
                             // folds at wrap_width, or at page_cols itself.
                             let page_cols = page_cols.get();
-                            wrap_segment = if wrap_w > 0 { seg_offset as i64 / wrap_w } else { 0 };
+                            wrap_segment = if wrap_w > 0 {
+                                seg_offset as i64 / wrap_w
+                            } else {
+                                0
+                            };
                             x_page = (seg_offset / page_cols) as i64;
                             (line_len - seg_offset)
                                 .min(seg_limit - seg_offset % seg_limit)
@@ -422,12 +525,17 @@ fn layout_pass2_chunk<E: SlotEmit>(
                     let row_py = cached_py;
                     let row_pz = cached_pz;
                     // The Derived row lane carries the column page (derive.rs).
-                    let row_u32 = glyph_field_derived::pack_row(row.max(0) as u32, x_page.max(0) as u32);
+                    let row_u32 =
+                        glyph_field_derived::pack_row(row.max(0) as u32, x_page.max(0) as u32);
                     let wrap_high = ((wrap_segment.max(0) as u32) & 0xFFFF) << 16;
                     // The Derived lane is the ITEM (its group comes from the item
                     // table; an override rides the high 12 bits, derive.rs).
                     let item_and_group = glyph_field_derived::item_lane(item_idx);
-                    let frame = RowFrame { row: row_u32, wrap_high, item_and_group };
+                    let frame = RowFrame {
+                        row: row_u32,
+                        wrap_high,
+                        item_and_group,
+                    };
                     let start_survivors = survivor_out;
 
                     let qw = ascii_adv.max(crate::text::CELL_HEIGHT_WORLD);
@@ -475,8 +583,14 @@ fn layout_pass2_chunk<E: SlotEmit>(
                         let g6 = trie.fast_byte_table[b6 as usize].glyph_id;
                         let g7 = trie.fast_byte_table[b7 as usize].glyph_id;
 
-                        if g0 != 0 && g1 != 0 && g2 != 0 && g3 != 0
-                            && g4 != 0 && g5 != 0 && g6 != 0 && g7 != 0
+                        if g0 != 0
+                            && g1 != 0
+                            && g2 != 0
+                            && g3 != 0
+                            && g4 != 0
+                            && g5 != 0
+                            && g6 != 0
+                            && g7 != 0
                             && (!has_blocks || cur_blk_count + 8 <= SUBSEG_BLOCK_SIZE)
                         {
                             let char_idx0 = seg_offset + char_idx_in_seg;
@@ -525,20 +639,21 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 )
                             };
 
-                            let (pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7) = if page_active {
-                                (
-                                    (x0 as f64 + cached_page_x_off) as f32,
-                                    (x1 as f64 + cached_page_x_off) as f32,
-                                    (x2 as f64 + cached_page_x_off) as f32,
-                                    (x3 as f64 + cached_page_x_off) as f32,
-                                    (x4 as f64 + cached_page_x_off) as f32,
-                                    (x5 as f64 + cached_page_x_off) as f32,
-                                    (x6 as f64 + cached_page_x_off) as f32,
-                                    (x7 as f64 + cached_page_x_off) as f32,
-                                )
-                            } else {
-                                (x0, x1, x2, x3, x4, x5, x6, x7)
-                            };
+                            let (pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7) =
+                                if page_active {
+                                    (
+                                        (x0 as f64 + cached_page_x_off) as f32,
+                                        (x1 as f64 + cached_page_x_off) as f32,
+                                        (x2 as f64 + cached_page_x_off) as f32,
+                                        (x3 as f64 + cached_page_x_off) as f32,
+                                        (x4 as f64 + cached_page_x_off) as f32,
+                                        (x5 as f64 + cached_page_x_off) as f32,
+                                        (x6 as f64 + cached_page_x_off) as f32,
+                                        (x7 as f64 + cached_page_x_off) as f32,
+                                    )
+                                } else {
+                                    (x0, x1, x2, x3, x4, x5, x6, x7)
+                                };
                             last_char_pos_x = pos_x7;
 
                             if seg_first_survivor_x.is_nan() {
@@ -570,7 +685,10 @@ fn layout_pass2_chunk<E: SlotEmit>(
                             unsafe {
                                 E::emit_burst8(
                                     out_ptr.add(survivor_out),
-                                    [pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7],
+                                    [
+                                        pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6,
+                                        pos_x7,
+                                    ],
                                     [g0, g1, g2, g3, g4, g5, g6, g7],
                                     [c0, c1, c2, c3, c4, c5, c6, c7],
                                     frame,
@@ -600,11 +718,14 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 }
                                 cur_blk_count += 8;
                                 if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y {
+                                    if cur_blk_min_x <= cur_blk_max_x
+                                        && cur_blk_min_y <= cur_blk_max_y
+                                    {
                                         local_blocks.push(BlockCull {
                                             min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
                                             max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                            slot_base: chunk_rel_slot
+                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
                                             slot_count: SUBSEG_BLOCK_SIZE as u32,
                                         });
                                     }
@@ -637,9 +758,12 @@ fn layout_pass2_chunk<E: SlotEmit>(
                         let g2 = trie.fast_byte_table[b2 as usize].glyph_id;
                         let g3 = trie.fast_byte_table[b3 as usize].glyph_id;
 
-                        if g0 != 0 && g1 != 0 && g2 != 0 && g3 != 0 && (!has_blocks || cur_blk_count + 4 <= SUBSEG_BLOCK_SIZE) {
-
-
+                        if g0 != 0
+                            && g1 != 0
+                            && g2 != 0
+                            && g3 != 0
+                            && (!has_blocks || cur_blk_count + 4 <= SUBSEG_BLOCK_SIZE)
+                        {
                             let char_idx0 = seg_offset + char_idx_in_seg;
 
                             let adv0 = line_adv_f64;
@@ -741,11 +865,14 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 }
                                 cur_blk_count += 4;
                                 if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y {
+                                    if cur_blk_min_x <= cur_blk_max_x
+                                        && cur_blk_min_y <= cur_blk_max_y
+                                    {
                                         local_blocks.push(BlockCull {
                                             min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
                                             max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                            slot_base: chunk_rel_slot
+                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
                                             slot_count: SUBSEG_BLOCK_SIZE as u32,
                                         });
                                     }
@@ -766,7 +893,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
                         // Fallback single character:
                         let b = seg_bytes[char_idx_in_seg];
                         let char_idx = seg_offset + char_idx_in_seg;
-                        let item_rel_x = if fold_unit > 0 { seg_adv_f32 as f64 } else { line_adv_f64 };
+                        let item_rel_x = if fold_unit > 0 {
+                            seg_adv_f32 as f64
+                        } else {
+                            line_adv_f64
+                        };
                         let base_x = (item_rel_x + origin_x) as f32;
                         let pos_x = if page_active {
                             (base_x as f64 + cached_page_x_off) as f32
@@ -789,12 +920,9 @@ fn layout_pass2_chunk<E: SlotEmit>(
                             // SAFETY: a survivor (`g0 != 0`), so slot `survivor_out` is
                             // inside this chunk's range; see the note at `out_ptr`.
                             unsafe {
-                                out_ptr.add(survivor_out).write(E::emit_fast(
-                                    pos_x,
-                                    g0,
-                                    color,
-                                    frame,
-                                ));
+                                out_ptr
+                                    .add(survivor_out)
+                                    .write(E::emit_fast(pos_x, g0, color, frame));
                             }
                             survivor_out += 1;
 
@@ -821,11 +949,14 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 cur_blk_count += 1;
 
                                 if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y {
+                                    if cur_blk_min_x <= cur_blk_max_x
+                                        && cur_blk_min_y <= cur_blk_max_y
+                                    {
                                         local_blocks.push(BlockCull {
                                             min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
                                             max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                            slot_base: chunk_rel_slot
+                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
                                             slot_count: SUBSEG_BLOCK_SIZE as u32,
                                         });
                                     }
@@ -840,14 +971,17 @@ fn layout_pass2_chunk<E: SlotEmit>(
                             }
                         }
                         char_idx_in_seg += 1;
-
                     }
 
                     // Trailing 0..3 characters in segment:
                     while char_idx_in_seg < seg_bytes.len() {
                         let b = seg_bytes[char_idx_in_seg];
                         let char_idx = seg_offset + char_idx_in_seg;
-                        let item_rel_x = if fold_unit > 0 { seg_adv_f32 as f64 } else { line_adv_f64 };
+                        let item_rel_x = if fold_unit > 0 {
+                            seg_adv_f32 as f64
+                        } else {
+                            line_adv_f64
+                        };
                         let base_x = (item_rel_x + origin_x) as f32;
                         let pos_x = if page_active {
                             (base_x as f64 + cached_page_x_off) as f32
@@ -871,12 +1005,9 @@ fn layout_pass2_chunk<E: SlotEmit>(
                             // `survivor_out` is inside this chunk's range; see the note
                             // at `out_ptr`.
                             unsafe {
-                                out_ptr.add(survivor_out).write(E::emit_fast(
-                                    pos_x,
-                                    glyph_id,
-                                    color,
-                                    frame,
-                                ));
+                                out_ptr
+                                    .add(survivor_out)
+                                    .write(E::emit_fast(pos_x, glyph_id, color, frame));
                             }
                             survivor_out += 1;
 
@@ -903,11 +1034,14 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 cur_blk_count += 1;
 
                                 if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y {
+                                    if cur_blk_min_x <= cur_blk_max_x
+                                        && cur_blk_min_y <= cur_blk_max_y
+                                    {
                                         local_blocks.push(BlockCull {
                                             min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
                                             max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                            slot_base: chunk_rel_slot
+                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
                                             slot_count: SUBSEG_BLOCK_SIZE as u32,
                                         });
                                     }
@@ -992,7 +1126,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
                     let nl_seg = crate::fold::wrap_segment_of(nl_col, wrap_w, true);
                     let nl_x_page = if page_active { pager.x_page(nl_col) } else { 0 };
                     {
-                        let row = if is_wrap_back { base_row } else { base_row + nl_seg };
+                        let row = if is_wrap_back {
+                            base_row
+                        } else {
+                            base_row + nl_seg
+                        };
                         if row != last_row || nl_seg != last_wrap_seg || nl_x_page != last_x_page {
                             last_row = row;
                             last_wrap_seg = nl_seg;
@@ -1019,12 +1157,20 @@ fn layout_pass2_chunk<E: SlotEmit>(
                         }
                     }
                     let nl_rel_x = if fold_unit > 0 {
-                        if line_len.is_multiple_of(fold_unit as usize) { 0.0 } else { last_seg_adv as f64 }
+                        if line_len.is_multiple_of(fold_unit as usize) {
+                            0.0
+                        } else {
+                            last_seg_adv as f64
+                        }
                     } else {
                         line_adv
                     };
                     let nl_x = (nl_rel_x + origin_x) as f32;
-                    let nl_x = if page_active { (nl_x as f64 + cached_page_x_off) as f32 } else { nl_x };
+                    let nl_x = if page_active {
+                        (nl_x as f64 + cached_page_x_off) as f32
+                    } else {
+                        nl_x
+                    };
                     let right = nl_x + trie.fast_byte_table[b'\n' as usize].advance;
                     if right > page_right {
                         page_right = right;
@@ -1085,7 +1231,11 @@ fn layout_pass2_chunk<E: SlotEmit>(
             }
         }
 
-        let item_rel_x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+        let item_rel_x = if fold_unit > 0 {
+            seg_adv as f64
+        } else {
+            line_adv
+        };
         let base_x = (item_rel_x + origin_x) as f32;
         let pos_x = if page_active {
             (base_x as f64 + cached_page_x_off) as f32
@@ -1189,15 +1339,27 @@ fn layout_pass2_chunk<E: SlotEmit>(
             if has_blocks {
                 let qw = r.advance.max(r.height);
                 let half_h = 0.5 * r.height;
-                if pos_x < cur_blk_min_x { cur_blk_min_x = pos_x; }
+                if pos_x < cur_blk_min_x {
+                    cur_blk_min_x = pos_x;
+                }
                 let x_hi = pos_x + qw;
-                if x_hi > cur_blk_max_x { cur_blk_max_x = x_hi; }
+                if x_hi > cur_blk_max_x {
+                    cur_blk_max_x = x_hi;
+                }
                 let y_lo = pos_y - half_h;
                 let y_hi = pos_y + half_h;
-                if y_lo < cur_blk_min_y { cur_blk_min_y = y_lo; }
-                if y_hi > cur_blk_max_y { cur_blk_max_y = y_hi; }
-                if pos_z < cur_blk_min_z { cur_blk_min_z = pos_z; }
-                if pos_z > cur_blk_max_z { cur_blk_max_z = pos_z; }
+                if y_lo < cur_blk_min_y {
+                    cur_blk_min_y = y_lo;
+                }
+                if y_hi > cur_blk_max_y {
+                    cur_blk_max_y = y_hi;
+                }
+                if pos_z < cur_blk_min_z {
+                    cur_blk_min_z = pos_z;
+                }
+                if pos_z > cur_blk_max_z {
+                    cur_blk_max_z = pos_z;
+                }
                 cur_blk_count += 1;
 
                 if cur_blk_count == SUBSEG_BLOCK_SIZE {
@@ -1330,25 +1492,41 @@ pub(crate) fn pass2_merge<E: SlotEmit>(
             let cr = &chunk_results[chunk_idx];
             total_slots += cr.slot_count;
             total_records += cr.record_count;
-            if cr.page_right > page_right { page_right = cr.page_right; }
-            if cr.page_bottom < page_bottom { page_bottom = cr.page_bottom; }
-            if cr.page_z_min < page_z_min { page_z_min = cr.page_z_min; }
-            if cr.page_z_max > page_z_max { page_z_max = cr.page_z_max; }
+            if cr.page_right > page_right {
+                page_right = cr.page_right;
+            }
+            if cr.page_bottom < page_bottom {
+                page_bottom = cr.page_bottom;
+            }
+            if cr.page_z_min < page_z_min {
+                page_z_min = cr.page_z_min;
+            }
+            if cr.page_z_max > page_z_max {
+                page_z_max = cr.page_z_max;
+            }
 
             for d in 0..3 {
-                if cr.ink_min[d] < ink_min[d] { ink_min[d] = cr.ink_min[d]; }
-                if cr.ink_max[d] > ink_max[d] { ink_max[d] = cr.ink_max[d]; }
+                if cr.ink_min[d] < ink_min[d] {
+                    ink_min[d] = cr.ink_min[d];
+                }
+                if cr.ink_max[d] > ink_max[d] {
+                    ink_max[d] = cr.ink_max[d];
+                }
             }
 
             file_s0 += cr.file_s0;
             file_s1 += cr.file_s1;
             file_s2 += cr.file_s2;
             file_cells += cr.file_cells;
-            if cr.file_has_emoji { file_has_emoji = true; }
+            if cr.file_has_emoji {
+                file_has_emoji = true;
+            }
             emoji_cells += cr.emoji_cells;
 
             item_blocks.extend_from_slice(&cr.local_blocks);
-            if cr.max_row_seen > max_row_seen { max_row_seen = cr.max_row_seen; }
+            if cr.max_row_seen > max_row_seen {
+                max_row_seen = cr.max_row_seen;
+            }
         }
 
         if let Paint::Flat(c) = inputs.items[item_idx].paint {
@@ -1423,9 +1601,19 @@ pub(crate) struct SlotWindow {
 /// a window of its own. Chunk `i` owns slots `chunk_slot_bases[i] ..` the
 /// next chunk's base (Pass 1 lays them out in chunk order), so a window is
 /// a contiguous slot range and its address is known before Pass 2 runs.
-pub(crate) fn plan_windows(chunk_slot_bases: &[u32], total_slots: usize, window_slots: usize) -> Vec<SlotWindow> {
+pub(crate) fn plan_windows(
+    chunk_slot_bases: &[u32],
+    total_slots: usize,
+    window_slots: usize,
+) -> Vec<SlotWindow> {
     let n = chunk_slot_bases.len();
-    let end_of = |i: usize| if i + 1 < n { chunk_slot_bases[i + 1] as usize } else { total_slots };
+    let end_of = |i: usize| {
+        if i + 1 < n {
+            chunk_slot_bases[i + 1] as usize
+        } else {
+            total_slots
+        }
+    };
     let mut windows = Vec::new();
     let mut i = 0;
     while i < n {
@@ -1434,7 +1622,10 @@ pub(crate) fn plan_windows(chunk_slot_bases: &[u32], total_slots: usize, window_
         while j < n && end_of(j) - start <= window_slots {
             j += 1;
         }
-        windows.push(SlotWindow { chunks: i..j, slots: start..end_of(j - 1) });
+        windows.push(SlotWindow {
+            chunks: i..j,
+            slots: start..end_of(j - 1),
+        });
         i = j;
     }
     windows
@@ -1467,7 +1658,13 @@ pub(crate) fn emit_windows<E: SlotEmit>(
 ) -> (Pass2DeviceOutput, Vec<Vec<u32>>) {
     let lut = crate::glyph_scene::srgb_to_linear_table();
     let n = inputs.chunks.len();
-    let slot_end = |c: usize| if c + 1 < n { inputs.chunk_slot_bases[c + 1] as usize } else { total_slots };
+    let slot_end = |c: usize| {
+        if c + 1 < n {
+            inputs.chunk_slot_bases[c + 1] as usize
+        } else {
+            total_slots
+        }
+    };
     let size = std::mem::size_of::<E::Slot>();
     let mut results: Vec<ChunkPass2Output> = Vec::with_capacity(n);
     let mut chunk_pairs: Vec<Vec<u32>> = Vec::with_capacity(n);
@@ -1483,17 +1680,27 @@ pub(crate) fn emit_windows<E: SlotEmit>(
             .map(|c| {
                 let item = inputs.chunks[c].item_index;
                 if !inputs.prepasses[item].has_emoji {
-                    return (layout_pass2_chunk::<E>(inputs, c, dest_addr, lut), Vec::new());
+                    return (
+                        layout_pass2_chunk::<E>(inputs, c, dest_addr, lut),
+                        Vec::new(),
+                    );
                 }
                 let base = inputs.chunk_slot_bases[c] as usize;
                 let count = slot_end(c) - base;
-                let mut scratch: Vec<std::mem::MaybeUninit<E::Slot>> = Vec::with_capacity(count.max(1));
+                let mut scratch: Vec<std::mem::MaybeUninit<E::Slot>> =
+                    Vec::with_capacity(count.max(1));
                 let scratch_addr = scratch.as_mut_ptr() as usize;
-                let out = layout_pass2_chunk::<E>(inputs, c, scratch_addr.wrapping_sub(base * size), lut);
-                assert_eq!(out.slot_count as usize, count, "chunk {c} emitted {} of its {count} slots", out.slot_count);
+                let out =
+                    layout_pass2_chunk::<E>(inputs, c, scratch_addr.wrapping_sub(base * size), lut);
+                assert_eq!(
+                    out.slot_count as usize, count,
+                    "chunk {c} emitted {} of its {count} slots",
+                    out.slot_count
+                );
                 // SAFETY: the chunk wrote exactly `count` slots into scratch
                 // (asserted), and the window has room for them at `base`.
-                let slots = unsafe { std::slice::from_raw_parts(scratch_addr as *const E::Slot, count) };
+                let slots =
+                    unsafe { std::slice::from_raw_parts(scratch_addr as *const E::Slot, count) };
                 let mut pairs = Vec::with_capacity(count * 2);
                 for slot in slots {
                     pairs.extend_from_slice(&E::tint_pair(slot));
@@ -1517,7 +1724,11 @@ pub(crate) fn emit_windows<E: SlotEmit>(
             chunk_pairs.push(pairs);
         }
     }
-    assert_eq!(results.len(), n, "windows must cover every chunk exactly once");
+    assert_eq!(
+        results.len(),
+        n,
+        "windows must cover every chunk exactly once"
+    );
     let out = pass2_merge::<E>(inputs, &results);
     let pairs = inputs
         .item_chunk_ranges
@@ -1527,7 +1738,10 @@ pub(crate) fn emit_windows<E: SlotEmit>(
             if !inputs.prepasses[item].has_emoji {
                 return Vec::new();
             }
-            range.clone().flat_map(|c| chunk_pairs[c].iter().copied()).collect()
+            range
+                .clone()
+                .flat_map(|c| chunk_pairs[c].iter().copied())
+                .collect()
         })
         .collect();
     (out, pairs)

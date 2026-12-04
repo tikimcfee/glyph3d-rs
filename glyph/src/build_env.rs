@@ -50,7 +50,13 @@ const BUILD_VARS: &[&str] = &[
 ];
 
 fn is_build_var(name: &str) -> bool {
-    BUILD_VARS.iter().any(|v| if v.ends_with('_') { name.starts_with(v) } else { name == *v })
+    BUILD_VARS.iter().any(|v| {
+        if v.ends_with('_') {
+            name.starts_with(v)
+        } else {
+            name == *v
+        }
+    })
 }
 
 /// The cargo config files a cargo started in `start` reads, in its order:
@@ -79,8 +85,12 @@ fn push_with_includes(file: &Path, out: &mut Vec<PathBuf>) {
         return;
     }
     out.push(file.to_path_buf());
-    let Ok(text) = std::fs::read_to_string(file) else { return };
-    let Ok(table) = text.parse::<toml::Table>() else { return };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return;
+    };
     let dir = file.parent().unwrap_or(Path::new("."));
     for path in included(table.get("include")) {
         push_with_includes(&dir.join(path), out);
@@ -105,7 +115,11 @@ fn included(v: Option<&toml::Value>) -> Vec<String> {
 /// The environment as text, one fact per line, so a stamp can say what
 /// moved: each build variable, each config file with a hash of its content,
 /// and the compiler's version.
-pub(crate) fn describe(vars: impl IntoIterator<Item = (String, String)>, configs: &[PathBuf], rustc: &str) -> String {
+pub(crate) fn describe(
+    vars: impl IntoIterator<Item = (String, String)>,
+    configs: &[PathBuf],
+    rustc: &str,
+) -> String {
     let mut lines: Vec<String> = vars
         .into_iter()
         .filter(|(k, _)| is_build_var(k))
@@ -114,7 +128,11 @@ pub(crate) fn describe(vars: impl IntoIterator<Item = (String, String)>, configs
     lines.sort();
     for f in configs {
         match std::fs::read(f) {
-            Ok(bytes) => lines.push(format!("config {} sha256:{:x}", f.display(), Sha256::digest(&bytes))),
+            Ok(bytes) => lines.push(format!(
+                "config {} sha256:{:x}",
+                f.display(),
+                Sha256::digest(&bytes)
+            )),
             Err(_) => lines.push(format!("config {} (absent)", f.display())),
         }
     }
@@ -141,7 +159,11 @@ pub(crate) fn current() -> &'static str {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_else(|e| format!("(rustc -vV failed: {e})"));
-        describe(std::env::vars(), &config_files(&root(), &cargo_home()), &rustc)
+        describe(
+            std::env::vars(),
+            &config_files(&root(), &cargo_home()),
+            &rustc,
+        )
     })
 }
 
@@ -153,7 +175,9 @@ pub(crate) fn current() -> &'static str {
 pub(crate) fn unselected_host_profile() -> Option<String> {
     let host = hostname()?;
     let profile = root().join(".cargo/hosts").join(format!("{host}.toml"));
-    let selected = config_files(&root(), &cargo_home()).iter().any(|f| f.ends_with(".cargo/host.toml") && f.is_file());
+    let selected = config_files(&root(), &cargo_home())
+        .iter()
+        .any(|f| f.ends_with(".cargo/host.toml") && f.is_file());
     (profile.is_file() && !selected).then(|| {
         format!(
             "NOTE  .cargo/hosts/{host}.toml is this host's build profile and this checkout does not select it;\n      \
@@ -174,7 +198,9 @@ mod tests {
     use super::*;
 
     fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     /// A profile, target or flags variable is part of the environment; what
@@ -182,15 +208,38 @@ mod tests {
     #[test]
     fn the_build_variables_are_the_ones_cargo_builds_by() {
         let base = describe(
-            vars(&[("HOME", "/h"), ("CARGO_PKG_NAME", "glyph"), ("CARGO_MANIFEST_DIR", "/r"), ("CARGO_HOME", "/h/.cargo")]),
+            vars(&[
+                ("HOME", "/h"),
+                ("CARGO_PKG_NAME", "glyph"),
+                ("CARGO_MANIFEST_DIR", "/r"),
+                ("CARGO_HOME", "/h/.cargo"),
+            ]),
             &[],
             "rustc 1",
         );
-        assert_eq!(base, describe(vec![], &[], "rustc 1"), "unrelated variables moved the environment");
-        for k in ["CARGO_PROFILE_RELEASE_DEBUG", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "RUSTFLAGS", "RUSTC_BOOTSTRAP", "CARGO_BUILD_JOBS"] {
-            assert_ne!(describe(vars(&[(k, "1")]), &[], "rustc 1"), base, "{k} did not move the environment");
+        assert_eq!(
+            base,
+            describe(vec![], &[], "rustc 1"),
+            "unrelated variables moved the environment"
+        );
+        for k in [
+            "CARGO_PROFILE_RELEASE_DEBUG",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "RUSTFLAGS",
+            "RUSTC_BOOTSTRAP",
+            "CARGO_BUILD_JOBS",
+        ] {
+            assert_ne!(
+                describe(vars(&[(k, "1")]), &[], "rustc 1"),
+                base,
+                "{k} did not move the environment"
+            );
         }
-        assert_ne!(describe(vec![], &[], "rustc 2"), base, "the toolchain did not move the environment");
+        assert_ne!(
+            describe(vec![], &[], "rustc 2"),
+            base,
+            "the toolchain did not move the environment"
+        );
     }
 
     /// Cargo's config files above the start and in CARGO_HOME are found, and
@@ -203,13 +252,21 @@ mod tests {
         std::fs::create_dir_all(repo.join(".cargo")).unwrap();
         std::fs::create_dir_all(t.join("a/.cargo")).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(repo.join(".cargo/config.toml"), "include = [{ path = \"host.toml\", optional = true }]\n").unwrap();
+        std::fs::write(
+            repo.join(".cargo/config.toml"),
+            "include = [{ path = \"host.toml\", optional = true }]\n",
+        )
+        .unwrap();
         std::fs::write(t.join("a/.cargo/config"), "[build]\njobs = 4\n").unwrap();
         std::fs::write(home.join("config.toml"), "include = \"more.toml\"\n").unwrap();
         let found = config_files(&repo, &home);
         // Only the files under the test's own tree: the temp dir's real
         // ancestors are the host's business.
-        let ours: Vec<PathBuf> = found.iter().filter(|f| f.starts_with(&t)).cloned().collect();
+        let ours: Vec<PathBuf> = found
+            .iter()
+            .filter(|f| f.starts_with(&t))
+            .cloned()
+            .collect();
         assert_eq!(
             ours,
             [
@@ -221,9 +278,16 @@ mod tests {
             ]
         );
         let before = describe(vec![], &found, "rustc 1");
-        std::fs::write(repo.join(".cargo/host.toml"), "[profile.release]\nincremental = true\n").unwrap();
+        std::fs::write(
+            repo.join(".cargo/host.toml"),
+            "[profile.release]\nincremental = true\n",
+        )
+        .unwrap();
         let after = describe(vec![], &config_files(&repo, &home), "rustc 1");
         let _ = std::fs::remove_dir_all(&t);
-        assert_ne!(before, after, "a host profile appearing did not move the environment");
+        assert_ne!(
+            before, after,
+            "a host profile appearing did not move the environment"
+        );
     }
 }

@@ -81,7 +81,9 @@ fn run_loop(
 ) -> io::Result<()> {
     loop {
         terminal.draw(|f| draw::draw_ui(f, l))?;
-        let Event::Key(key) = event::read()? else { continue };
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
         if key.kind != KeyEventKind::Press {
             continue;
         }
@@ -160,12 +162,21 @@ fn launch(terminal: &mut Terminal<CrosstermBackend<Stdout>>, l: &mut Launcher) {
     let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
     let _ = terminal.hide_cursor();
     let _ = terminal.clear();
-    l.status = if saved.is_empty() { status } else { format!("{status}; {saved}") };
+    l.status = if saved.is_empty() {
+        status
+    } else {
+        format!("{status}; {saved}")
+    };
     l.last_launch = Some(file);
 }
 
 fn child(exe: &Path, file: &Path, cwd: &Path) -> String {
-    match Command::new(exe).arg("--launch-config").arg(file).current_dir(cwd).status() {
+    match Command::new(exe)
+        .arg("--launch-config")
+        .arg(file)
+        .current_dir(cwd)
+        .status()
+    {
         Ok(s) if s.success() => "Renderer exited cleanly".to_string(),
         Ok(s) => format!("Renderer exited with {s}"),
         Err(e) => format!("Renderer did not start: {e}"),

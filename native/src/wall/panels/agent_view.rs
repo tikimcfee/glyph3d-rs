@@ -24,13 +24,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wall_core::agent_view::{
-    category_by_id, category_hue, expand_category_tokens, group_selection_state,
-    is_default_filter, is_exact_filter, pick_agent_side, CategoryGroupNode, CategorySubgroup,
-    GroupSelection, CATEGORY_GROUPS_TREE, CATEGORY_IDS,
+    category_by_id, category_hue, expand_category_tokens, group_selection_state, is_default_filter,
+    is_exact_filter, pick_agent_side, CategoryGroupNode, CategorySubgroup, GroupSelection,
+    CATEGORY_GROUPS_TREE, CATEGORY_IDS,
 };
 use wall_core::agent_views::{
-    dial_from_edge_drag, edge_knob, AgentEventRow, AgentViewDescriptor, AgentViews,
-    AgentViewsHost, ScreenPlacement, VisibleScreenPlacement,
+    dial_from_edge_drag, edge_knob, AgentEventRow, AgentViewDescriptor, AgentViews, AgentViewsHost,
+    ScreenPlacement, VisibleScreenPlacement,
 };
 use wall_core::camera::WallCamera as CoreWallCamera;
 use wall_core::config::AgentSide;
@@ -454,7 +454,12 @@ fn brighten(c: egui::Color32, delta: u8) -> egui::Color32 {
     )
 }
 
-fn truncate_to_width(painter: &egui::Painter, text: &str, font: &egui::FontId, max_w: f32) -> String {
+fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &egui::FontId,
+    max_w: f32,
+) -> String {
     if text.is_empty() || max_w <= 4.0 {
         return String::new();
     }
@@ -526,7 +531,13 @@ fn preview_ghost_screen_rect(
     }
 }
 
-fn draw_dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: egui::Stroke, dash: f32, gap: f32) {
+fn draw_dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
     let corners = [
         (rect.left_top(), rect.right_top()),
         (rect.right_top(), rect.right_bottom()),
@@ -633,7 +644,11 @@ fn card_edge_grip(
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
         let from = ui
-            .input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+            .input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+            })
             .unwrap_or_else(|| strip.center());
         state.resize = Some(EdgeResize {
             id: id.clone(),
@@ -646,9 +661,10 @@ fn card_edge_grip(
     }
     let mine = state.resize.as_ref().is_some_and(|r| &r.id == id);
     if mine && resp.dragged_by(egui::PointerButton::Primary) {
-        if let (Some(pointer), Some(drag)) =
-            (ui.input(|i| i.pointer.interact_pos()), state.resize.as_mut())
-        {
+        if let (Some(pointer), Some(drag)) = (
+            ui.input(|i| i.pointer.interact_pos()),
+            state.resize.as_mut(),
+        ) {
             let moved = pointer - drag.from;
             let dial = dial_from_edge_drag(
                 drag.side,
@@ -770,7 +786,8 @@ pub fn show(
     let mut order_indices: Vec<usize> = (0..input.cards.len()).collect();
     order_indices.sort_by_key(|&idx| input.cards[idx].placement.z_index);
 
-    let pointer_hover_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+    let pointer_hover_pos =
+        ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
 
     for idx in order_indices {
         let card = &input.cards[idx];
@@ -1116,16 +1133,7 @@ fn render_full_card(
     );
     cursor_y += header_h;
 
-    render_header(
-        ui,
-        state,
-        card,
-        header_rect,
-        m,
-        focused,
-        unread_count,
-        out,
-    );
+    render_header(ui, state, card, header_rect, m, focused, unread_count, out);
 
     if cursor_y >= inner_rect.max.y - 2.0 {
         return;
@@ -1140,15 +1148,7 @@ fn render_full_card(
     cursor_y += toolbar_h;
 
     let was_menu_open = menu_open;
-    let filter_trigger_rect = render_toolbar(
-        ui,
-        state,
-        view,
-        toolbar_rect,
-        m,
-        menu_open,
-        out,
-    );
+    let filter_trigger_rect = render_toolbar(ui, state, view, toolbar_rect, m, menu_open, out);
     let mut menu_open = state.cards.get(&view.id).is_some_and(|cs| cs.menu_open);
 
     // ── 3. Quick Category Filter Chips (`20 * s` when session is paired & height permits) ──
@@ -1161,10 +1161,8 @@ fn render_full_card(
         render_category_chips(ui, &mut state.hit_rects, view, chips_rect, m, out);
     }
 
-    let body_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_rect.min.x, cursor_y),
-        inner_rect.max,
-    );
+    let body_rect =
+        egui::Rect::from_min_max(egui::pos2(inner_rect.min.x, cursor_y), inner_rect.max);
     if body_rect.height() <= 2.0 {
         return;
     }
@@ -1172,10 +1170,8 @@ fn render_full_card(
     // Dismiss open menu drawer if primary click landed outside both the drawer and trigger button.
     if menu_open {
         let drawer_max_h = (body_rect.height() - 6.0 * m.s).max(20.0);
-        let drawer_rect = egui::Rect::from_min_size(
-            body_rect.min,
-            egui::vec2(body_rect.width(), drawer_max_h),
-        );
+        let drawer_rect =
+            egui::Rect::from_min_size(body_rect.min, egui::vec2(body_rect.width(), drawer_max_h));
         if was_menu_open {
             if let Some(press_pos) = pointer_pressed_pos {
                 if !drawer_rect.contains(press_pos) && !filter_trigger_rect.contains(press_pos) {
@@ -1193,7 +1189,8 @@ fn render_full_card(
     }
 
     // Reserve bottom jump-to-latest / unread bar when `!stick_bottom && !view.rows.is_empty()`.
-    let show_follow_bar = !stick_bottom && !view.rows.is_empty() && body_rect.height() > m.follow_h * 1.8;
+    let show_follow_bar =
+        !stick_bottom && !view.rows.is_empty() && body_rect.height() > m.follow_h * 1.8;
     let (list_rect, follow_rect_opt) = if show_follow_bar {
         let split_y = body_rect.max.y - m.follow_h;
         (
@@ -1231,7 +1228,15 @@ fn render_full_card(
             render_empty_or_status_states(ui, &mut state.hit_rects, view, m, out);
 
             for row in &view.rows {
-                render_event_row(ui, &mut state.hit_rects, &view.id, row, list_rect.width(), m, out);
+                render_event_row(
+                    ui,
+                    &mut state.hit_rects,
+                    &view.id,
+                    row,
+                    list_rect.width(),
+                    m,
+                    out,
+                );
             }
 
             if force_scroll_tail {
@@ -1256,7 +1261,9 @@ fn render_full_card(
                 if now_at_bottom {
                     cs.local_unread = 0;
                 }
-                state.stick_bottom_changes.push((view.id.clone(), now_at_bottom));
+                state
+                    .stick_bottom_changes
+                    .push((view.id.clone(), now_at_bottom));
             }
         }
     }
@@ -1466,7 +1473,8 @@ fn render_header(
         } else {
             egui::Sense::hover()
         };
-        let drag_resp = hdr_ui.interact(title_rect, egui::Id::new(("av_hdr_drag", &view.id)), sense);
+        let drag_resp =
+            hdr_ui.interact(title_rect, egui::Id::new(("av_hdr_drag", &view.id)), sense);
         state
             .hit_rects
             .insert(format!("{}:header", view.id), title_rect);
@@ -1475,9 +1483,11 @@ fn render_header(
             && state.drag.is_none()
             && (drag_resp.drag_started() || drag_resp.is_pointer_button_down_on())
         {
-            let origin = hdr_ui
-                .ctx()
-                .input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
+            let origin = hdr_ui.ctx().input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+            });
             if let Some(pos) = origin.or_else(|| drag_resp.interact_pointer_pos()) {
                 state.drag = Some(HeaderDragState {
                     id: view.id.clone(),
@@ -1492,13 +1502,17 @@ fn render_header(
         let font = egui::FontId::monospace(m.font_header);
         let dot_galley = painter.layout_no_wrap(dot.glyph.to_string(), font.clone(), dot.color);
         painter.galley(
-            egui::pos2(title_rect.min.x, rect.center().y - dot_galley.size().y * 0.5),
+            egui::pos2(
+                title_rect.min.x,
+                rect.center().y - dot_galley.size().y * 0.5,
+            ),
             dot_galley.clone(),
             dot.color,
         );
 
         let (label_text, label_color, hover_tip) = if let Some(sid) = &view.session_id {
-            let via_note = if view.session_via == Some(wall_core::agent_view::ResolveVia::Directory) {
+            let via_note = if view.session_via == Some(wall_core::agent_view::ResolveVia::Directory)
+            {
                 " (the only live agent in this terminal's directory)"
             } else {
                 ""
@@ -1510,7 +1524,10 @@ fn render_header(
                 } else {
                     rgb_hex(0xd4d9e4)
                 },
-                format!("{} · {sid}{via_note} (status: {})", view.session_label, dot.label),
+                format!(
+                    "{} · {sid}{via_note} (status: {})",
+                    view.session_label, dot.label
+                ),
             )
         } else {
             (
@@ -1787,7 +1804,8 @@ fn render_category_chips(
                     // (and when empty session, show the core categories so chips are still inspectable).
                     let show_chip = count > 0
                         || is_non_default
-                        || (view.total_count == 0 && matches!(cid, "prompt" | "say" | "read" | "edit" | "run"));
+                        || (view.total_count == 0
+                            && matches!(cid, "prompt" | "say" | "read" | "edit" | "run"));
                     if !show_chip {
                         continue;
                     }
@@ -2153,10 +2171,7 @@ fn render_menu_group_row(
         },
         0.0,
         true,
-        &format!(
-            "{} {label}",
-            if is_folded { "Unfold" } else { "Fold" }
-        ),
+        &format!("{} {label}", if is_folded { "Unfold" } else { "Fold" }),
     )
     .clicked()
     {
@@ -2200,7 +2215,11 @@ fn render_menu_group_row(
             .on_hover_text(format!("Toggle all categories in {label}"))
             .clicked()
         {
-            let mode = if sel == GroupSelection::All { "off" } else { "on" };
+            let mode = if sel == GroupSelection::All {
+                "off"
+            } else {
+                "on"
+            };
             out.push(format!("wall.agent.filter {} {mode} {token}", view.id));
         }
     }
@@ -2430,10 +2449,8 @@ fn draw_checkbox_and_label(
     let mut x = box_rect.max.x + (4.0 * s).max(2.0);
     if let Some(dot_col) = swatch {
         let d = (7.0 * s).max(4.5);
-        let d_rect = egui::Rect::from_min_size(
-            egui::pos2(x, rect.center().y - d * 0.5),
-            egui::vec2(d, d),
-        );
+        let d_rect =
+            egui::Rect::from_min_size(egui::pos2(x, rect.center().y - d * 0.5), egui::vec2(d, d));
         painter.rect_filled(d_rect, 0.0, dot_col);
         x = d_rect.max.x + (4.0 * s).max(2.0);
     }
@@ -2450,7 +2467,12 @@ fn draw_checkbox_and_label(
     }
 
     let label_font = egui::FontId::monospace(m.font_small);
-    let truncated = truncate_to_width(painter, label, &label_font, (count_x - x - 3.0 * s).max(0.0));
+    let truncated = truncate_to_width(
+        painter,
+        label,
+        &label_font,
+        (count_x - x - 3.0 * s).max(0.0),
+    );
     if !truncated.is_empty() {
         let lg = painter.layout_no_wrap(truncated, label_font, label_color);
         painter.galley(
@@ -2631,10 +2653,7 @@ fn render_event_row(
     let s = m.s;
     let sum = &row.summary;
     let alpha = if sum.abandoned { 0.48 } else { 1.0 };
-    let hue = with_alpha(
-        parse_css_hex(&sum.hue).unwrap_or(rgb_hex(0x8b95a7)),
-        alpha,
-    );
+    let hue = with_alpha(parse_css_hex(&sum.hue).unwrap_or(rgb_hex(0x8b95a7)), alpha);
 
     let (line_rect, _) = ui.allocate_exact_size(egui::vec2(width, m.row_h), egui::Sense::hover());
     let row_bg = if row.jumped {
@@ -3470,7 +3489,11 @@ mod tests {
         fn config_get(&self, _: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::Value::Bool(true))
         }
-        fn config_set(&mut self, _: &str, v: serde_json::Value) -> Result<serde_json::Value, String> {
+        fn config_set(
+            &mut self,
+            _: &str,
+            v: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
             Ok(v)
         }
         fn config_reset(&mut self, _: &str) -> Result<serde_json::Value, String> {
@@ -3565,7 +3588,13 @@ mod tests {
         let vp = egui::vec2(1280.0, 800.0);
 
         // Empty and fullscreen inputs emit nothing and want no keyboard.
-        let (out, kb) = run_frame(&ctx, vp, Vec::new(), &mut state, &AgentViewPanelInput::default());
+        let (out, kb) = run_frame(
+            &ctx,
+            vp,
+            Vec::new(),
+            &mut state,
+            &AgentViewPanelInput::default(),
+        );
         assert!(out.is_empty() && !kb);
 
         let fs_input = AgentViewPanelInput {
@@ -3638,60 +3667,127 @@ mod tests {
 
         // Clicking an unfocused card records `clicked_focus_id` and fires the button's verb.
         assert_eq!(
-            click_key(&mut state, &card_input, "side-left", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "side-left",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.side t1 left"]
         );
         assert_eq!(state.take_clicked_focus_id().as_deref(), Some("t1"));
         assert_eq!(
-            click_key(&mut state, &card_input, "side-top", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "side-top",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.side t1 top"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "side-bottom", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "side-bottom",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.side t1 bottom"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "jump-live", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "jump-live",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.jump t1 live"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "expand-all", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "expand-all",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.expand t1 all"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "collapse-all", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "collapse-all",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.collapse t1 all"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "chip-read", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "chip-read",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.filter t1 toggle read"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "chip-read", egui::PointerButton::Secondary),
+            click_key(
+                &mut state,
+                &card_input,
+                "chip-read",
+                egui::PointerButton::Secondary
+            ),
             vec!["wall.agent.filter t1 only read"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "load-earlier", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "load-earlier",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.earlier t1"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "show-e-prompt", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "show-e-prompt",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.show t1 e-prompt toggle"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "jump-e-prompt", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "jump-e-prompt",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.jump t1 e-prompt"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "show-full-e-edit", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "show-full-e-edit",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.show t1 e-edit full"]
         );
 
         // Clicking `follow-tail` clears unread state and records `stick_bottom = true`.
-        let follow_out =
-            click_key(&mut state, &card_input, "follow-tail", egui::PointerButton::Primary);
+        let follow_out = click_key(
+            &mut state,
+            &card_input,
+            "follow-tail",
+            egui::PointerButton::Primary,
+        );
         assert!(follow_out.is_empty());
-        assert_eq!(state.take_stick_bottom_changes(), vec![("t1".to_string(), true)]);
+        assert_eq!(
+            state.take_stick_bottom_changes(),
+            vec![("t1".to_string(), true)]
+        );
 
         // Open category menu drawer -> wants_keyboard becomes true; subset buttons emit verbs;
         // Escape closes the drawer and clears wants_keyboard.
@@ -3706,11 +3802,21 @@ mod tests {
         assert!(kb_open && state.card("t1").unwrap().menu_open);
 
         assert_eq!(
-            click_key(&mut state, &card_input, "only-tools", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "only-tools",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.filter t1 only tools"]
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "exp-noise", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "exp-noise",
+                egui::PointerButton::Primary
+            ),
             vec![
                 "wall.agent.filter t1 on noise",
                 "wall.agent.expand t1 noise"
@@ -3718,7 +3824,12 @@ mod tests {
             "expanding a currently disabled category enables its filter first"
         );
         assert_eq!(
-            click_key(&mut state, &card_input, "col-tools", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "col-tools",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent.collapse t1 tools"]
         );
 
@@ -3740,7 +3851,12 @@ mod tests {
 
         // Close button (`×`)
         assert_eq!(
-            click_key(&mut state, &card_input, "close", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &card_input,
+                "close",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.agent t1 close"]
         );
 
@@ -3756,7 +3872,12 @@ mod tests {
         };
         let _ = run_frame(&ctx, vp, Vec::new(), &mut state, &badge_input);
         assert_eq!(
-            click_key(&mut state, &badge_input, "badge", egui::PointerButton::Primary),
+            click_key(
+                &mut state,
+                &badge_input,
+                "badge",
+                egui::PointerButton::Primary
+            ),
             vec!["wall.reveal t1"]
         );
 
@@ -3808,7 +3929,16 @@ mod tests {
         assert_eq!((strip.top(), strip.bottom()), (100.0, 372.0));
         let from = strip.center();
         let mut sent = Vec::new();
-        sent.extend(run_frame(&ctx, vp, vec![egui::Event::PointerMoved(from)], &mut state, &input).0);
+        sent.extend(
+            run_frame(
+                &ctx,
+                vp,
+                vec![egui::Event::PointerMoved(from)],
+                &mut state,
+                &input,
+            )
+            .0,
+        );
         sent.extend(run_frame(&ctx, vp, vec![press(from, true)], &mut state, &input).0);
         assert!(sent.is_empty(), "{sent:?}");
         // 40 px outward is 5 world units on 56: each new value is sent
@@ -3823,11 +3953,24 @@ mod tests {
             )
             .0
         };
-        assert_eq!(step(20.0, &mut state), vec!["wall.config agentViewWidth 58.5"]);
-        assert_eq!(step(40.0, &mut state), vec!["wall.config agentViewWidth 61"]);
+        assert_eq!(
+            step(20.0, &mut state),
+            vec!["wall.config agentViewWidth 58.5"]
+        );
+        assert_eq!(
+            step(40.0, &mut state),
+            vec!["wall.config agentViewWidth 61"]
+        );
         assert!(step(41.0, &mut state).is_empty());
         assert!(state.wants_pointer);
-        let done = run_frame(&ctx, vp, vec![press(from + egui::vec2(41.0, 2.0), false)], &mut state, &input).0;
+        let done = run_frame(
+            &ctx,
+            vp,
+            vec![press(from + egui::vec2(41.0, 2.0), false)],
+            &mut state,
+            &input,
+        )
+        .0;
         assert!(done.is_empty(), "{done:?}");
         assert!(state.resize.is_none());
 
@@ -3845,7 +3988,13 @@ mod tests {
         let strip = state.hit_rect("t1", "resize").unwrap();
         assert_eq!(strip.left(), 400.0);
         let from = strip.center();
-        let _ = run_frame(&ctx, vp, vec![egui::Event::PointerMoved(from)], &mut state, &input);
+        let _ = run_frame(
+            &ctx,
+            vp,
+            vec![egui::Event::PointerMoved(from)],
+            &mut state,
+            &input,
+        );
         let _ = run_frame(&ctx, vp, vec![press(from, true)], &mut state, &input);
         let grew = run_frame(
             &ctx,
@@ -3856,16 +4005,31 @@ mod tests {
         )
         .0;
         assert_eq!(grew, vec!["wall.config agentViewWidth 58"]);
-        let _ = run_frame(&ctx, vp, vec![press(from - egui::vec2(16.0, 0.0), false)], &mut state, &input);
+        let _ = run_frame(
+            &ctx,
+            vp,
+            vec![press(from - egui::vec2(16.0, 0.0), false)],
+            &mut state,
+            &input,
+        );
 
         // Above its terminal: the top edge, the height knob, and up grows it.
         let input = card_on(AgentSide::Top);
         let mut state = AgentViewPanelState::new();
         let _ = run_frame(&ctx, vp, Vec::new(), &mut state, &input);
         let strip = state.hit_rect("t1", "resize").unwrap();
-        assert_eq!((strip.top(), strip.height(), strip.width()), (100.0, EDGE_GRIP_PX, 448.0));
+        assert_eq!(
+            (strip.top(), strip.height(), strip.width()),
+            (100.0, EDGE_GRIP_PX, 448.0)
+        );
         let from = strip.center();
-        let _ = run_frame(&ctx, vp, vec![egui::Event::PointerMoved(from)], &mut state, &input);
+        let _ = run_frame(
+            &ctx,
+            vp,
+            vec![egui::Event::PointerMoved(from)],
+            &mut state,
+            &input,
+        );
         let _ = run_frame(&ctx, vp, vec![press(from, true)], &mut state, &input);
         let grew = run_frame(
             &ctx,
@@ -3923,7 +4087,9 @@ mod tests {
             Vec::new(),
         ] {
             frame(events, &mut state);
-            let card = ctx.layer_id_at(on_card).expect("the card is hit where no panel is");
+            let card = ctx
+                .layer_id_at(on_card)
+                .expect("the card is hit where no panel is");
             assert_eq!(card.order, crate::wall::panels::layer::WORLD);
             assert_eq!(
                 ctx.layer_id_at(under_panel).map(|l| l.id),
@@ -3935,7 +4101,8 @@ mod tests {
 
     #[test]
     fn header_drag_picks_top_bottom_left_right_with_screen_y_down() {
-        let term_rect = egui::Rect::from_min_max(egui::pos2(300.0, 200.0), egui::pos2(600.0, 400.0));
+        let term_rect =
+            egui::Rect::from_min_max(egui::pos2(300.0, 200.0), egui::pos2(600.0, 400.0));
         assert_eq!(
             pick_side_screen_space(term_rect, egui::pos2(450.0, 120.0)),
             AgentSide::Top,
@@ -4086,7 +4253,8 @@ mod tests {
             crate::wall::WallStyle::default(),
         );
 
-        let placed = crate::wall::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
+        let placed =
+            crate::wall::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
         let draws: Vec<crate::wall::TerminalDraw<'_>> = placed
             .iter()
             .take(1)
@@ -4162,11 +4330,8 @@ mod tests {
 
         let egui_ctx = egui::Context::default();
         let mut panel_state = AgentViewPanelState::new();
-        let mut egui_renderer = egui_wgpu::Renderer::new(
-            &gpu.device,
-            format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
 
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("agent view offscreen preview"),
@@ -4197,7 +4362,14 @@ mod tests {
             width,
             height,
         };
-        wall_renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, &camera, &wall_frame);
+        wall_renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &target,
+            &camera,
+            &wall_frame,
+        );
 
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -4329,7 +4501,10 @@ mod tests {
 
         let out_png = std::env::var_os("GLYPH_AGENT_VIEW_PREVIEW_PNG")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/glyph-scratch/agent-view-preview.png"));
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../target/glyph-scratch/agent-view-preview.png")
+            });
         if let Some(parent) = out_png.parent() {
             std::fs::create_dir_all(parent).expect("create preview dir");
         }

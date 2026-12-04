@@ -36,13 +36,11 @@ use super::cell::{CellLinkHover, CellSelection};
 #[cfg(feature = "wgpu")]
 use super::chrome::ChromeFonts;
 #[cfg(feature = "wgpu")]
-use super::describe::{TerminalScrollback, describe_frame_chrome_with_options};
+use super::describe::{describe_frame_chrome_with_options, TerminalScrollback};
 #[cfg(feature = "wgpu")]
 use super::labels::Label;
 #[cfg(feature = "wgpu")]
-use super::renderer::{
-    TerminalDraw, WallFrame, WallRenderer, WallStyle, render_wall_to_png,
-};
+use super::renderer::{render_wall_to_png, TerminalDraw, WallFrame, WallRenderer, WallStyle};
 #[cfg(any(feature = "wgpu", test))]
 use super::replay::replay_screen;
 #[cfg(feature = "wgpu")]
@@ -130,7 +128,13 @@ struct TermFixture {
 
 #[cfg(any(feature = "wgpu", test))]
 impl TermFixture {
-    fn load(id: &'static str, name: &'static str, fixture_file: &str, cols: u16, rows: u16) -> Self {
+    fn load(
+        id: &'static str,
+        name: &'static str,
+        fixture_file: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
         let path = resolve_replay_fixture(fixture_file);
         let bytes = std::fs::read(&path).unwrap_or_else(|e| {
             panic!("--wall-golden fixture '{}' unreadable: {e}", path.display());
@@ -448,7 +452,8 @@ pub fn render_wall_golden_offscreen(
         f64::from(pad),
         f64::from(pad),
     );
-    let char_widths = CharWidths::from_unit_width(f64::from(metrics.cell_width / metrics.cell_height));
+    let char_widths =
+        CharWidths::from_unit_width(f64::from(metrics.cell_width / metrics.cell_height));
 
     let (mut wall, fixtures) = build_scene(scene, geometry, char_widths, vp);
     let described = wall.frame();
@@ -591,10 +596,17 @@ mod tests {
                 frame.camera.zoom
             );
             if scene == WallGoldenScene::Fullscreen {
-                assert!(frame.fullscreen_backdrop.is_some(), "fullscreen scene must have backdrop");
+                assert!(
+                    frame.fullscreen_backdrop.is_some(),
+                    "fullscreen scene must have backdrop"
+                );
             }
             if scene == WallGoldenScene::Labels {
-                assert_eq!(frame.groups.len(), 2, "labels scene must have logs and code groups");
+                assert_eq!(
+                    frame.groups.len(),
+                    2,
+                    "labels scene must have logs and code groups"
+                );
                 assert_eq!(
                     frame.map_labels.len(),
                     5,

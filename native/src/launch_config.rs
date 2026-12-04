@@ -43,7 +43,12 @@ pub struct LaunchConfig {
     /// left, and a config file outlives the command line that dropped
     /// `--color-mode` — but the key is read into nothing and never written
     /// back; `"syntax"` is refused, naming the retirement.
-    #[serde(default, rename = "color_mode", skip_serializing, deserialize_with = "retired_color_mode")]
+    #[serde(
+        default,
+        rename = "color_mode",
+        skip_serializing,
+        deserialize_with = "retired_color_mode"
+    )]
     pub retired_color_mode: (),
     pub no_cull: Option<bool>,
     pub no_ui: Option<bool>,
@@ -105,7 +110,10 @@ pub struct LaunchConfig {
 /// A `ValueEnum` variant's CLI spelling. No option enum of the renderer
 /// skips a variant, so every variant has one.
 pub fn value_name<T: clap::ValueEnum>(v: &T) -> String {
-    v.to_possible_value().expect("no option enum skips a variant").get_name().to_string()
+    v.to_possible_value()
+        .expect("no option enum skips a variant")
+        .get_name()
+        .to_string()
 }
 
 /// Serde for an optional clap `ValueEnum`: written as its CLI name, read
@@ -115,20 +123,28 @@ mod value_enum {
     use clap::ValueEnum;
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<T: ValueEnum, S: Serializer>(value: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<T: ValueEnum, S: Serializer>(
+        value: &Option<T>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         match value {
             Some(v) => s.serialize_some(&super::value_name(v)),
             None => s.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, T: ValueEnum, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    pub fn deserialize<'de, T: ValueEnum, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
         let Some(name) = Option::<String>::deserialize(d)? else {
             return Ok(None);
         };
         T::from_str(&name, true).map(Some).map_err(|_| {
             let names: Vec<String> = T::value_variants().iter().map(super::value_name).collect();
-            D::Error::custom(format!("unknown value '{name}' (expected {})", names.join(" | ")))
+            D::Error::custom(format!(
+                "unknown value '{name}' (expected {})",
+                names.join(" | ")
+            ))
         })
     }
 }
@@ -154,9 +170,12 @@ impl LaunchConfig {
     /// parse is logged as an error and the defaults are used — this is the mid-session
     /// re-read; startup refuses the same file (`cli::args::parse_cli_from`).
     pub fn load_or_default() -> Self {
-        let path = [Path::new("launch_config.toml"), Path::new("../launch_config.toml")]
-            .into_iter()
-            .find(|p| p.is_file());
+        let path = [
+            Path::new("launch_config.toml"),
+            Path::new("../launch_config.toml"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
         match path.map(Self::from_file) {
             Some(Ok(cfg)) => cfg,
             Some(Err(e)) => {
@@ -219,7 +238,9 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Expand a leading `~` or `~/` to the home directory.
 pub fn expand_home(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    let Some(home) = home_dir() else { return path.to_path_buf() };
+    let Some(home) = home_dir() else {
+        return path.to_path_buf();
+    };
     if s == "~" {
         return home;
     }
@@ -273,26 +294,52 @@ mod tests {
         assert_eq!(cfg.text_detail_px, Some(12.0));
         assert_eq!(cfg.load_repo, Some(PathBuf::from("/path/to/repo")));
         assert_eq!(cfg.field_mode, Some(GlyphFieldMode::Derived));
-        assert_eq!(cfg.claude_projects_dir, Some(PathBuf::from("~/my_claude_projects")));
-        assert_eq!(cfg.agy_brain_dir, Some(PathBuf::from("~/my_antigravity_brain")));
+        assert_eq!(
+            cfg.claude_projects_dir,
+            Some(PathBuf::from("~/my_claude_projects"))
+        );
+        assert_eq!(
+            cfg.agy_brain_dir,
+            Some(PathBuf::from("~/my_antigravity_brain"))
+        );
         // An empty value parses as an empty path, which disables that harness.
         assert_eq!(cfg.kimi_sessions_dir, Some(PathBuf::new()));
-        assert_eq!(cfg.repo_presets, Some(vec![".".to_string(), "~/src/big-repo".to_string()]));
-        assert_eq!(cfg.agent_session, Some("~/sessions/my_session.jsonl".to_string()));
+        assert_eq!(
+            cfg.repo_presets,
+            Some(vec![".".to_string(), "~/src/big-repo".to_string()])
+        );
+        assert_eq!(
+            cfg.agent_session,
+            Some("~/sessions/my_session.jsonl".to_string())
+        );
 
         // The dirs reach rmuxai as its app config, key for key, "" included.
-        let agent = crate::agent_transcript::AgentCli::from_launch_config(&cfg).expect("the app config writes");
+        let agent = crate::agent_transcript::AgentCli::from_launch_config(&cfg)
+            .expect("the app config writes");
         assert_eq!(agent.program, PathBuf::from("/opt/rmuxai/agent"));
-        let written = std::fs::read_to_string(agent.app_config.as_ref().expect("dirs are set")).unwrap();
+        let written =
+            std::fs::read_to_string(agent.app_config.as_ref().expect("dirs are set")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&written).unwrap();
-        assert_eq!(json, serde_json::json!({
-            "claude_projects_dir": "~/my_claude_projects",
-            "agy_brain_dir": "~/my_antigravity_brain",
-            "kimi_sessions_dir": "",
-        }));
-        assert!(agent.describe(&["sessions", "--json"]).contains("--backend-config"), "the app config goes before the subcommand");
-        let bare = crate::agent_transcript::AgentCli::from_launch_config(&LaunchConfig::default()).unwrap();
-        assert_eq!((bare.program, bare.app_config), (PathBuf::from("agent"), None));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "claude_projects_dir": "~/my_claude_projects",
+                "agy_brain_dir": "~/my_antigravity_brain",
+                "kimi_sessions_dir": "",
+            })
+        );
+        assert!(
+            agent
+                .describe(&["sessions", "--json"])
+                .contains("--backend-config"),
+            "the app config goes before the subcommand"
+        );
+        let bare = crate::agent_transcript::AgentCli::from_launch_config(&LaunchConfig::default())
+            .unwrap();
+        assert_eq!(
+            (bare.program, bare.app_config),
+            (PathBuf::from("agent"), None)
+        );
         assert_eq!(cfg.frames, Some(1));
     }
 
@@ -321,7 +368,10 @@ mod tests {
     #[test]
     fn unknown_key_is_an_error_naming_it() {
         let err = LaunchConfig::from_toml_str("file_backgroundz = true\n").unwrap_err();
-        assert!(err.contains("file_backgroundz"), "error should name the key: {err}");
+        assert!(
+            err.contains("file_backgroundz"),
+            "error should name the key: {err}"
+        );
     }
 
     /// A mode the CLI does not know is refused at load, naming the value and
@@ -330,14 +380,24 @@ mod tests {
     #[test]
     fn unknown_mode_value_is_an_error_naming_it() {
         let err = LaunchConfig::from_toml_str("field_mode = \"visable\"\n").unwrap_err();
-        assert!(err.contains("visable"), "error should name the value: {err}");
-        assert!(err.contains("expected derived"), "error should list the modes: {err}");
+        assert!(
+            err.contains("visable"),
+            "error should name the value: {err}"
+        );
+        assert!(
+            err.contains("expected derived"),
+            "error should list the modes: {err}"
+        );
         // The Instanced field, retired 2026-10-31, is refused like any
         // unknown mode.
         let err = LaunchConfig::from_toml_str("field_mode = \"instanced\"\n").unwrap_err();
-        assert!(err.contains("instanced") && err.contains("expected derived"), "{err}");
+        assert!(
+            err.contains("instanced") && err.contains("expected derived"),
+            "{err}"
+        );
         // Case is forgiven, as the launcher always forgave it.
-        let cfg = LaunchConfig::from_toml_str("repo_engine = \"Hyper\"\n").expect("case-insensitive");
+        let cfg =
+            LaunchConfig::from_toml_str("repo_engine = \"Hyper\"\n").expect("case-insensitive");
         assert_eq!(cfg.repo_engine, Some(Strategy::Hyper));
     }
 
@@ -370,10 +430,24 @@ mod tests {
         )
         .expect("parse failed");
         let text = cfg.to_toml_string();
-        assert!(text.contains("field_mode = \"derived\"") && text.contains("present_mode = \"mailbox\""), "modes are written by CLI name: {text}");
-        assert_eq!(LaunchConfig::from_toml_str(&text).expect("re-parse failed"), cfg);
-        let other = LaunchConfig { demo: Some(true), render_file: Some("/f.rs".into()), ..Default::default() };
-        assert_eq!(LaunchConfig::from_toml_str(&other.to_toml_string()).expect("re-parse failed"), other);
+        assert!(
+            text.contains("field_mode = \"derived\"")
+                && text.contains("present_mode = \"mailbox\""),
+            "modes are written by CLI name: {text}"
+        );
+        assert_eq!(
+            LaunchConfig::from_toml_str(&text).expect("re-parse failed"),
+            cfg
+        );
+        let other = LaunchConfig {
+            demo: Some(true),
+            render_file: Some("/f.rs".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            LaunchConfig::from_toml_str(&other.to_toml_string()).expect("re-parse failed"),
+            other
+        );
     }
 
     /// The retired `color_mode` key (2026-10-11): `"flat"` still parses, to
@@ -381,11 +455,21 @@ mod tests {
     /// `"syntax"` is refused naming the retirement.
     #[test]
     fn retired_color_mode_key_parses_flat_and_refuses_syntax() {
-        let cfg = LaunchConfig::from_toml_str("color_mode = \"flat\"\nwrap_mode = \"down\"\n").expect("flat must parse");
-        assert_eq!(cfg, LaunchConfig::from_toml_str("wrap_mode = \"down\"\n").unwrap());
-        assert!(!cfg.to_toml_string().contains("color_mode"), "the retired key is never written back");
+        let cfg = LaunchConfig::from_toml_str("color_mode = \"flat\"\nwrap_mode = \"down\"\n")
+            .expect("flat must parse");
+        assert_eq!(
+            cfg,
+            LaunchConfig::from_toml_str("wrap_mode = \"down\"\n").unwrap()
+        );
+        assert!(
+            !cfg.to_toml_string().contains("color_mode"),
+            "the retired key is never written back"
+        );
         let err = LaunchConfig::from_toml_str("color_mode = \"syntax\"\n").unwrap_err();
-        assert!(err.contains("retired"), "the refusal must name the retirement: {err}");
+        assert!(
+            err.contains("retired"),
+            "the refusal must name the retirement: {err}"
+        );
     }
 
     #[test]
@@ -398,7 +482,8 @@ mod tests {
     /// written before it still parses, into the new fields.
     #[test]
     fn old_lod_keys_are_aliases() {
-        let cfg = LaunchConfig::from_toml_str("lod_min_px = 2\ngreek_onset_px = 12.0\n").expect("parse failed");
+        let cfg = LaunchConfig::from_toml_str("lod_min_px = 2\ngreek_onset_px = 12.0\n")
+            .expect("parse failed");
         assert_eq!(cfg.show_glyphs_px, Some(2.0));
         assert_eq!(cfg.text_detail_px, Some(12.0));
     }

@@ -334,7 +334,10 @@ fn flood_single_terminal_and_key_during_flood() {
         yes_stats.publishes,
         yes_stats.publishes as f64 / yes_elapsed.as_secs_f64(),
     );
-    assert!(flood_ready, "yes flood did not reach 1 MiB before key injection");
+    assert!(
+        flood_ready,
+        "yes flood did not reach 1 MiB before key injection"
+    );
 
     let t_key = Instant::now();
     yes_sess.send_key(Key {
@@ -351,7 +354,10 @@ fn flood_single_terminal_and_key_during_flood() {
         key_rx_marker.exists()
     });
     let key_delivered_at = t_key.elapsed();
-    assert!(key_reached_pty, "key sent during yes flood never reached PTY program");
+    assert!(
+        key_reached_pty,
+        "key sent during yes flood never reached PTY program"
+    );
 
     // Step 2: verify `yes` halted cleanly, the buffered flood tail drained without loss,
     // and the final marker rendered on screen.
@@ -429,7 +435,10 @@ fn flood_fourteen_terminals_concurrently() {
             s.exit_status().and_then(|e| e.code) == Some(0) && last_non_empty_line(s) == "300000"
         })
     });
-    assert!(all_done, "not all 14 flooded terminals settled cleanly to 300000");
+    assert!(
+        all_done,
+        "not all 14 flooded terminals settled cleanly to 300000"
+    );
 
     let elapsed = t_start.elapsed();
     let rss_after = current_rss_kb();
@@ -526,7 +535,13 @@ fn typing_echo_latency_after_quiet_spell() {
             let row0 = String::from_utf8(
                 session.screen().row(0)[..expected_prefix.len()]
                     .iter()
-                    .map(|c| if c.content == 0 { b' ' } else { c.content as u8 })
+                    .map(|c| {
+                        if c.content == 0 {
+                            b' '
+                        } else {
+                            c.content as u8
+                        }
+                    })
                     .collect(),
             )
             .unwrap_or_default();
@@ -541,8 +556,7 @@ fn typing_echo_latency_after_quiet_spell() {
     let p50_ms = samples_us[samples_us.len() / 2] as f64 / 1000.0;
     let p95_ms = samples_us[(samples_us.len() * 95) / 100] as f64 / 1000.0;
     let max_ms = *samples_us.last().expect("non-empty") as f64 / 1000.0;
-    let mean_ms =
-        (samples_us.iter().sum::<u64>() as f64 / samples_us.len() as f64) / 1000.0;
+    let mean_ms = (samples_us.iter().sum::<u64>() as f64 / samples_us.len() as f64) / 1000.0;
 
     println!(
         "[bench quiet-spell echo latency (12 keys)] min={min_ms:.3} ms · p50={p50_ms:.3} ms · \
@@ -619,7 +633,8 @@ fn scrollback_view_out_and_back_to_live() {
         .expect("open scratch hub");
 
     let done_file = scratch.dir.join("scroll-done");
-    let script = "i=1; while [ $i -le 50 ]; do printf 'HIST-ROW-%02d\\r\\n' \"$i\"; i=$((i + 1)); done; \
+    let script =
+        "i=1; while [ $i -le 50 ]; do printf 'HIST-ROW-%02d\\r\\n' \"$i\"; i=$((i + 1)); done; \
                   printf 'LIVE-PROMPT>' && printf d > \"$1\"; exec sleep 60";
     let mut session = hub
         .spawn(&SpawnOptions {
@@ -643,7 +658,9 @@ fn scrollback_view_out_and_back_to_live() {
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             session.pump();
             done_file.exists()
-                && screen_lines(&session).iter().any(|l| l.contains("LIVE-PROMPT>"))
+                && screen_lines(&session)
+                    .iter()
+                    .any(|l| l.contains("LIVE-PROMPT>"))
                 && session.screen().cursor.visible
                 && session.scrollback().offset == 0
         }),
@@ -654,7 +671,11 @@ fn scrollback_view_out_and_back_to_live() {
     seen = wake.current();
     let reply = session.view(View::Delta(20)).expect("view delta 20");
     assert_eq!(reply.offset, 20);
-    assert!(reply.max >= 40, "expected >= 40 scrollback rows, got {}", reply.max);
+    assert!(
+        reply.max >= 40,
+        "expected >= 40 scrollback rows, got {}",
+        reply.max
+    );
 
     let scrolled_back = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
         session.pump();
@@ -683,7 +704,9 @@ fn scrollback_view_out_and_back_to_live() {
         !session.scrollback().viewing
             && session.scrollback().offset == 0
             && session.screen().cursor.visible
-            && screen_lines(&session).iter().any(|l| l.contains("LIVE-PROMPT>"))
+            && screen_lines(&session)
+                .iter()
+                .any(|l| l.contains("LIVE-PROMPT>"))
     });
     assert!(back_live, "did not return cleanly to live screen");
 }
@@ -784,7 +807,11 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
         session.mouse_sgr(),
         session.row_text(0),
     );
-    assert_eq!(session.take_bell(), 0, "second take_bell with no new BEL must be 0");
+    assert_eq!(
+        session.take_bell(),
+        0,
+        "second take_bell with no new BEL must be 0"
+    );
 
     // Rest > 16ms so the upcoming ?2026h frame arrives after a genuine quiet spell.
     std::thread::sleep(Duration::from_millis(35));
@@ -904,8 +931,12 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
             s2.pump();
             r1.exists()
                 && r2.exists()
-                && screen_lines(&s1).iter().any(|l| l.contains("ALIVE_BANNER_ONE"))
-                && screen_lines(&s2).iter().any(|l| l.contains("ALIVE_BANNER_TWO"))
+                && screen_lines(&s1)
+                    .iter()
+                    .any(|l| l.contains("ALIVE_BANNER_ONE"))
+                && screen_lines(&s2)
+                    .iter()
+                    .any(|l| l.contains("ALIVE_BANNER_TWO"))
                 && s1.title() == "SurvivorOne"
                 && s2.title() == "SurvivorTwo"
         }),
@@ -931,10 +962,17 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
         saw_reconnected
             && matches!(
                 hub.daemon_state(),
-                DaemonState::Connected { restarted: true, .. }
+                DaemonState::Connected {
+                    restarted: true,
+                    ..
+                }
             )
-            && screen_lines(&s1).iter().any(|l| l.contains("ALIVE_BANNER_ONE"))
-            && screen_lines(&s2).iter().any(|l| l.contains("ALIVE_BANNER_TWO"))
+            && screen_lines(&s1)
+                .iter()
+                .any(|l| l.contains("ALIVE_BANNER_ONE"))
+            && screen_lines(&s2)
+                .iter()
+                .any(|l| l.contains("ALIVE_BANNER_TWO"))
             && s1.title() == "SurvivorOne"
             && s2.title() == "SurvivorTwo"
     });
@@ -946,11 +984,14 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
     );
 
     // Verify input/output works immediately on the re-subscribed handle after restart.
-    s1.paste("AFTER_RESTART_ECHO\r\n").expect("paste post-restart");
+    s1.paste("AFTER_RESTART_ECHO\r\n")
+        .expect("paste post-restart");
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             s1.pump();
-            screen_lines(&s1).iter().any(|l| l.contains("AFTER_RESTART_ECHO"))
+            screen_lines(&s1)
+                .iter()
+                .any(|l| l.contains("AFTER_RESTART_ECHO"))
         }),
         "post-restart input did not echo onto s1 screen"
     );
@@ -1205,7 +1246,11 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
         "grow1 did not finish printing 1..30 at 80x24: {:?}",
         screen_lines(&session)
     );
-    assert_eq!(session.row_text(0), "8", "lines 1..=7 should be in scrollback at 80x24");
+    assert_eq!(
+        session.row_text(0),
+        "8",
+        "lines 1..=7 should be in scrollback at 80x24"
+    );
     assert_eq!(session.stats().repaints_sent, 0);
 
     // Drag across 14 resize steps from 80x24 to 132x40 (4 cols / ~1 row per step, 2 ms apart).
@@ -1383,7 +1428,9 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let _ = sessions.pump();
             burst_ready.exists()
-                && sessions.session(&bid).is_some_and(|s| s.stats().publishes >= 1)
+                && sessions
+                    .session(&bid)
+                    .is_some_and(|s| s.stats().publishes >= 1)
         }),
         "burst terminal initial publish did not arrive"
     );
@@ -1526,7 +1573,9 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let _ = sessions.pump();
-            sessions.scrollback(&t1).is_some_and(|sb| sb.offset == 8 && !sb.at_bottom)
+            sessions
+                .scrollback(&t1)
+                .is_some_and(|sb| sb.offset == 8 && !sb.at_bottom)
         }),
         "scroll(-8) did not move to offset=8"
     );
@@ -1585,7 +1634,11 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
     assert_eq!(sessions.take_bells(), vec![(t2.clone(), 3)]);
     assert_eq!(sessions.unread_bells(&t2), 0);
     assert_eq!(sessions.take_bell(&t2), 0);
-    assert_eq!(sessions.bell_count(&t2), 3, "cumulative bell_count stays monotonic after drain");
+    assert_eq!(
+        sessions.bell_count(&t2),
+        3,
+        "cumulative bell_count stays monotonic after drain"
+    );
 
     // Immediate startup bell (no sleep gate before `printf '\007'`), exercising `create_and_subscribe`.
     let mut caught_startup_bells = 0usize;
@@ -1678,7 +1731,11 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
     }
     // Columns 4..=10: " plain " -> None
     for c in 4..=10 {
-        assert_eq!(sessions.link_at(&t3, c, 0), None, "col {c} must be unlinked");
+        assert_eq!(
+            sessions.link_at(&t3, c, 0),
+            None,
+            "col {c} must be unlinked"
+        );
     }
     // Columns 11..=14: "漢字" (two wide CJK chars, 2 cells each; both head and tail cells resolve)
     for c in 11..=14 {
@@ -1730,9 +1787,12 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     // while also testing a third extra namespace `probe_late` that is NOT running yet at open time!
     let probe2_hub = SessionHub::open_with(&probe2_target, HubOptions::default(), wake.waker())
         .expect("start scratch probe2 daemon");
-    let agents_hub =
-        SessionHub::open_with(&scratch_agents.target(), HubOptions::default(), wake.waker())
-            .expect("start scratch agents daemon");
+    let agents_hub = SessionHub::open_with(
+        &scratch_agents.target(),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .expect("start scratch agents daemon");
     let late_target = Target::namespace_in(&primary.dir, "probe_late");
 
     let p2_ready = primary.dir.join("p2-ready");
@@ -1835,8 +1895,16 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
         ]
     );
 
-    assert_eq!(sessions.adopt("probe2/worker1").expect("adopt probe2/worker1"), (64, 12));
-    assert_eq!(sessions.adopt("gx-planner").expect("adopt gx-planner"), (70, 16));
+    assert_eq!(
+        sessions
+            .adopt("probe2/worker1")
+            .expect("adopt probe2/worker1"),
+        (64, 12)
+    );
+    assert_eq!(
+        sessions.adopt("gx-planner").expect("adopt gx-planner"),
+        (70, 16)
+    );
     assert_eq!(
         sessions.default_title_for("gx-planner").as_deref(),
         Some("planner"),
@@ -1918,7 +1986,9 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     std::thread::sleep(Duration::from_millis(650));
     let _ = sessions.pump();
     assert!(
-        !sessions.take_external_appeared().contains(&"gx-planner".to_string()),
+        !sessions
+            .take_external_appeared()
+            .contains(&"gx-planner".to_string()),
         "detached extra-namespace terminal must not auto-reappear from status_follow"
     );
     let still_alive = agents_hub.list().expect("agents list after detach");
@@ -1933,7 +2003,9 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     // Verify `Sessions::reattach("gx-planner")` removes `agent-planner` from `detached_raw_ids`
     // and re-subscribes directly (`Role::Own`, `Flow::Lossy`) with its preserved screen!
     assert_eq!(
-        sessions.reattach("gx-planner").expect("reattach gx-planner"),
+        sessions
+            .reattach("gx-planner")
+            .expect("reattach gx-planner"),
         (88, 22)
     );
     seen = wake.current();
@@ -2084,9 +2156,9 @@ fn set_bold_is_bright_updates_live_and_new_sessions() {
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let _ = sessions.pump();
-            sessions.screen(&id2).is_some_and(|s| {
-                s.cells[0].content == 'Y' as u32 && s.cells[0].fg == bright_red
-            })
+            sessions
+                .screen(&id2)
+                .is_some_and(|s| s.cells[0].content == 'Y' as u32 && s.cells[0].fg == bright_red)
         }),
         "newly spawned terminal did not inherit bold_is_bright=true"
     );
@@ -2097,8 +2169,12 @@ fn set_bold_is_bright_updates_live_and_new_sessions() {
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(5), || {
             let _ = sessions.pump();
-            sessions.screen(&id1).is_some_and(|s| s.cells[0].fg == std_red)
-                && sessions.screen(&id2).is_some_and(|s| s.cells[0].fg == std_red)
+            sessions
+                .screen(&id1)
+                .is_some_and(|s| s.cells[0].fg == std_red)
+                && sessions
+                    .screen(&id2)
+                    .is_some_and(|s| s.cells[0].fg == std_red)
         }),
         "bold_is_bright=false did not restore standard red on live terminals"
     );
@@ -2112,7 +2188,11 @@ fn sessions_pump_surfaces_live_news_status_updates() {
     let mut sessions =
         term_session::Sessions::open_target(&scratch.target(), wake.waker()).expect("open");
     let (id, _, _) = sessions
-        .spawn(Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]), 80, 24)
+        .spawn(
+            Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+            80,
+            24,
+        )
         .expect("spawn");
 
     let mut seen = wake.current();
@@ -2154,7 +2234,11 @@ fn sessions_pump_hands_over_the_exiting_document_before_the_disconnect() {
     let mut sessions =
         term_session::Sessions::open_target(&scratch.target(), wake.waker()).expect("open");
     let (id, _, _) = sessions
-        .spawn(Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]), 80, 24)
+        .spawn(
+            Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+            80,
+            24,
+        )
         .expect("spawn");
 
     // Stopped from another connection, as `g3d stop` does it.
@@ -2178,7 +2262,9 @@ fn sessions_pump_hands_over_the_exiting_document_before_the_disconnect() {
                             order.push("exiting document".into());
                         }
                     }
-                    News::Disconnected { message } => order.push(format!("disconnected: {message}")),
+                    News::Disconnected { message } => {
+                        order.push(format!("disconnected: {message}"))
+                    }
                     _ => {}
                 }
             }
@@ -2196,9 +2282,15 @@ fn sessions_pump_hands_over_the_exiting_document_before_the_disconnect() {
     // this required the end first. A daemon whose stop tells its connections at once, where
     // the one before it waited 200 ms, hands the document over first whenever the worker is
     // the slower: seen once in a full battery run.)
-    let disconnected =
-        format!("disconnected: {}", termd_client::namespace_left(said.as_deref()));
-    assert_eq!(order.last(), Some(&disconnected), "the close is the last news: {order:?}");
+    let disconnected = format!(
+        "disconnected: {}",
+        termd_client::namespace_left(said.as_deref())
+    );
+    assert_eq!(
+        order.last(),
+        Some(&disconnected),
+        "the close is the last news: {order:?}"
+    );
     let mut before = order[..order.len() - 1].to_vec();
     before.sort();
     assert_eq!(
@@ -2222,9 +2314,17 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
     let mut sessions =
         term_session::Sessions::open_target(&scratch.target(), wake.waker()).expect("open");
     assert!(!sessions.primary_gone());
-    assert_eq!(sessions.revive(), Ok(false), "nothing to revive while the daemon answers");
+    assert_eq!(
+        sessions.revive(),
+        Ok(false),
+        "nothing to revive while the daemon answers"
+    );
     sessions
-        .spawn(Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]), 80, 24)
+        .spawn(
+            Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+            80,
+            24,
+        )
         .expect("spawn");
 
     let stopper = Termd::connect(&scratch.target(), "stopper", Box::new(|| {})).expect("connect");
@@ -2243,16 +2343,24 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
         wait_for(&wake, &mut seen, Duration::from_secs(5), || !sock.exists()),
         "the stopped daemon's socket is still there"
     );
-    assert!(sessions.take_reconnected().is_none(), "nobody started a daemon");
+    assert!(
+        sessions.take_reconnected().is_none(),
+        "nobody started a daemon"
+    );
 
     // What a new terminal did until now: fail, on the connection of the daemon that left.
     let dead = sessions.spawn(None, 80, 24);
-    assert!(dead.is_err(), "a spawn on the dead connection cannot work: {dead:?}");
+    assert!(
+        dead.is_err(),
+        "a spawn on the dead connection cannot work: {dead:?}"
+    );
 
     // The person asked for a terminal: start a daemon for it.
     assert_eq!(sessions.revive(), Ok(true));
     assert!(sock.exists(), "a fresh daemon listens on the namespace");
-    let ids = sessions.take_reconnected().expect("the fresh daemon is handed over");
+    let ids = sessions
+        .take_reconnected()
+        .expect("the fresh daemon is handed over");
     assert!(ids.is_empty(), "a fresh daemon holds no terminal: {ids:?}");
     assert!(!sessions.primary_gone());
     assert_eq!(sessions.revive(), Ok(false));
@@ -2285,7 +2393,9 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
     while Instant::now() < until {
         let (_, news) = sessions.pump();
         assert!(
-            !news.iter().any(|n| matches!(n, News::Ended { .. } | News::Disconnected { .. })),
+            !news
+                .iter()
+                .any(|n| matches!(n, News::Ended { .. } | News::Disconnected { .. })),
             "the revived daemon's terminal was disturbed: {news:?}"
         );
         assert!(
@@ -2382,7 +2492,8 @@ fn key_after_large_paste_stays_in_order() {
         &captured[captured.len().saturating_sub(32)..]
     );
     let expected = format!("{paste}!");
-    assert_eq!(captured, expected, "captured bytes did not match paste + trailing key");
+    assert_eq!(
+        captured, expected,
+        "captured bytes did not match paste + trailing key"
+    );
 }
-
-

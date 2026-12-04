@@ -95,7 +95,10 @@ pub(crate) struct Exemption {
 impl GoldenView {
     /// The reason this view is exempt from `equivalent`, if it is.
     pub(crate) fn exemption(&self, equivalent: &str) -> Option<&str> {
-        self.exempt.iter().find(|e| e.equivalent == equivalent).map(|e| e.why.as_str())
+        self.exempt
+            .iter()
+            .find(|e| e.equivalent == equivalent)
+            .map(|e| e.why.as_str())
     }
 }
 
@@ -178,7 +181,11 @@ pub(crate) fn load() -> Result<Manifest, String> {
 /// to remove.
 pub(crate) fn provides(kind: Kind, m: &Manifest) -> Vec<&str> {
     let of = |c: Class| {
-        m.artifact.iter().filter(|(_, a)| a.class == c).map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        m.artifact
+            .iter()
+            .filter(|(_, a)| a.class == c)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
     };
     match kind {
         Kind::VerifyCommitted => of(Class::Committed),
@@ -216,15 +223,21 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
             )),
             Class::Committed => {
                 if a.verify_cmd.is_none() && a.verify_scratch.is_none() && a.counts.is_none() {
-                    p.push(format!("artifact {name} is committed but declares no way to verify it"));
+                    p.push(format!(
+                        "artifact {name} is committed but declares no way to verify it"
+                    ));
                 }
                 if a.build.is_none() {
-                    p.push(format!("artifact {name} is committed but has no build command"));
+                    p.push(format!(
+                        "artifact {name} is committed but has no build command"
+                    ));
                 }
             }
             Class::Product => {
                 if a.build.is_none() {
-                    p.push(format!("artifact {name} is a product with no build command"));
+                    p.push(format!(
+                        "artifact {name} is a product with no build command"
+                    ));
                 }
                 if a.inputs.is_empty() {
                     p.push(format!(
@@ -261,15 +274,22 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
     // Products are current before any gate runs, so they are available from the
     // start. A gate may satisfy its own needs — `needs` carries both "someone
     // before me must make this ready" and "this is what I operate on".
-    let mut avail: BTreeSet<&str> =
-        m.artifact.iter().filter(|(_, a)| a.class == Class::Product).map(|(n, _)| n.as_str()).collect();
+    let mut avail: BTreeSet<&str> = m
+        .artifact
+        .iter()
+        .filter(|(_, a)| a.class == Class::Product)
+        .map(|(n, _)| n.as_str())
+        .collect();
     for g in &m.gate {
         for pr in provides(g.kind, m) {
             avail.insert(pr);
         }
         for n in &g.needs {
             if !known.contains(n.as_str()) {
-                p.push(format!("gate {} needs '{n}', which is not a declared artifact", g.name));
+                p.push(format!(
+                    "gate {} needs '{n}', which is not a declared artifact",
+                    g.name
+                ));
             } else if !avail.contains(n.as_str()) {
                 p.push(format!(
                     "gate {} needs '{n}' but nothing before it provides that — the declared \
@@ -280,14 +300,20 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
         }
         for a in &g.apart_from {
             if !gates.contains(a.as_str()) || *a == g.name {
-                p.push(format!("gate {} is apart_from '{a}', which is not another declared gate", g.name));
+                p.push(format!(
+                    "gate {} is apart_from '{a}', which is not another declared gate",
+                    g.name
+                ));
             }
         }
         if g.kind == Kind::Cmd && g.cmd.is_none() {
             p.push(format!("gate {} is kind=cmd but declares no cmd", g.name));
         }
         if g.pass_line.is_some() && g.cmd.is_none() {
-            p.push(format!("gate {} declares pass_line but has no cmd to match it against", g.name));
+            p.push(format!(
+                "gate {} declares pass_line but has no cmd to match it against",
+                g.name
+            ));
         }
     }
 
@@ -295,7 +321,11 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
         let stems: BTreeSet<String> = golden
             .outputs
             .iter()
-            .filter_map(|o| Path::new(o).file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .filter_map(|o| {
+                Path::new(o)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
             .collect();
         let views: BTreeSet<String> = m.golden_view.iter().map(|v| v.name.clone()).collect();
         for v in views.difference(&stems) {
@@ -309,16 +339,23 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
         }
         for v in &m.golden_view {
             if v.cmd.trim().is_empty() {
-                p.push(format!("golden_view '{}' has an empty render command", v.name));
+                p.push(format!(
+                    "golden_view '{}' has an empty render command",
+                    v.name
+                ));
             }
         }
         let mut tags = BTreeSet::new();
         for e in &m.settings.golden_equivalents {
             if equivalent_tag(e).is_empty() || e.contains("--screenshot") {
-                p.push(format!("golden equivalent '{e}' must be render arguments (and not --screenshot)"));
+                p.push(format!(
+                    "golden equivalent '{e}' must be render arguments (and not --screenshot)"
+                ));
             }
             if !tags.insert(equivalent_tag(e)) {
-                p.push(format!("golden equivalent '{e}' collides with another's file tag"));
+                p.push(format!(
+                    "golden equivalent '{e}' collides with another's file tag"
+                ));
             }
         }
         for e in &m.settings.golden_equivalents_merge {
@@ -342,10 +379,16 @@ pub(crate) fn validate(m: &Manifest) -> Vec<String> {
                     ));
                 }
                 if e.why.trim().is_empty() {
-                    p.push(format!("golden_view '{}' is exempt from '{}' with no why", v.name, e.equivalent));
+                    p.push(format!(
+                        "golden_view '{}' is exempt from '{}' with no why",
+                        v.name, e.equivalent
+                    ));
                 }
                 if !seen.insert(e.equivalent.as_str()) {
-                    p.push(format!("golden_view '{}' is exempt from '{}' twice", v.name, e.equivalent));
+                    p.push(format!(
+                        "golden_view '{}' is exempt from '{}' twice",
+                        v.name, e.equivalent
+                    ));
                 }
             }
         }

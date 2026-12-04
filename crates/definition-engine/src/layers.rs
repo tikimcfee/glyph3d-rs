@@ -25,7 +25,14 @@ pub const SNIFF_BYTES: usize = 8192;
 
 /// Directory names [`walk`] does not descend into: version control and
 /// build output, which would bury what the tree is about.
-pub const SKIPPED_DIRECTORIES: &[&str] = &[".git", "target", "node_modules", ".pixi", ".venv", "__pycache__"];
+pub const SKIPPED_DIRECTORIES: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".pixi",
+    ".venv",
+    "__pycache__",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,21 +142,35 @@ pub fn looks_binary(prefix: &[u8], whole_file: bool) -> bool {
 /// Classify one path. Reads up to [`SNIFF_BYTES`] of a file; a file that
 /// cannot be read is classified by its name alone.
 pub fn classify(path: &Path) -> Result<LayerSet, String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     if metadata.is_dir() {
-        return Ok(LayerSet { directory: true, ..Default::default() });
+        return Ok(LayerSet {
+            directory: true,
+            ..Default::default()
+        });
     }
-    let extension = path.extension().and_then(|e| e.to_str()).map(str::to_lowercase);
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase);
     let code = extension.as_deref().and_then(language_of);
     let binary = match fs::File::open(path) {
         Ok(file) => {
             let mut prefix = Vec::with_capacity(SNIFF_BYTES);
-            file.take(SNIFF_BYTES as u64).read_to_end(&mut prefix).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            file.take(SNIFF_BYTES as u64)
+                .read_to_end(&mut prefix)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             looks_binary(&prefix, (prefix.len() as u64) == metadata.len())
         }
         Err(_) => false,
     };
-    Ok(LayerSet { code, binary, directory: false, extension })
+    Ok(LayerSet {
+        code,
+        binary,
+        directory: false,
+        extension,
+    })
 }
 
 /// One classified path of a walk, relative to the walk's root.
@@ -174,17 +195,29 @@ fn walk_into(root: &Path, directory: &Path, out: &mut Vec<Classified>) -> Result
         .map_err(|e| format!("cannot list {}: {e}", directory.display()))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        let kind = entry.file_type().map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
         if kind.is_symlink() {
             continue;
         }
         let path = entry.path();
-        if kind.is_dir() && SKIPPED_DIRECTORIES.iter().any(|skip| entry.file_name() == *skip) {
+        if kind.is_dir()
+            && SKIPPED_DIRECTORIES
+                .iter()
+                .any(|skip| entry.file_name() == *skip)
+        {
             continue;
         }
         let layers = classify(&path)?;
-        let relative = path.strip_prefix(root).expect("a walked path is under its root").to_path_buf();
-        out.push(Classified { path: relative, layers });
+        let relative = path
+            .strip_prefix(root)
+            .expect("a walked path is under its root")
+            .to_path_buf();
+        out.push(Classified {
+            path: relative,
+            layers,
+        });
         if kind.is_dir() {
             walk_into(root, &path, out)?;
         }
@@ -194,10 +227,15 @@ fn walk_into(root: &Path, directory: &Path, out: &mut Vec<Classified>) -> Result
 
 /// A walk filed by layer: each layer's paths, in walk order.
 pub fn by_layer(classified: &[Classified]) -> BTreeMap<Layer, Vec<&Classified>> {
-    let mut map: BTreeMap<Layer, Vec<&Classified>> = Layer::ALL.iter().map(|&layer| (layer, Vec::new())).collect();
+    let mut map: BTreeMap<Layer, Vec<&Classified>> = Layer::ALL
+        .iter()
+        .map(|&layer| (layer, Vec::new()))
+        .collect();
     for item in classified {
         for layer in item.layers.layers() {
-            map.get_mut(&layer).expect("every layer is in the map").push(item);
+            map.get_mut(&layer)
+                .expect("every layer is in the map")
+                .push(item);
         }
     }
     map
@@ -222,14 +260,28 @@ mod tests {
         fs::write(root.join("blob"), [0xffu8, 0xfe, 0x41]).unwrap();
 
         let walked = walk(root).unwrap();
-        let find = |path: &str| walked.iter().find(|c| c.path == Path::new(path)).unwrap_or_else(|| panic!("{path} not walked")).layers.clone();
+        let find = |path: &str| {
+            walked
+                .iter()
+                .find(|c| c.path == Path::new(path))
+                .unwrap_or_else(|| panic!("{path} not walked"))
+                .layers
+                .clone()
+        };
         assert_eq!(find("src").layers(), [Layer::Directory]);
         assert_eq!(find("src/main.rs").layers(), [Layer::Code, Layer::Named]);
-        assert_eq!(find("notes.R").code, Some("r"), "extensions are matched lowercased");
+        assert_eq!(
+            find("notes.R").code,
+            Some("r"),
+            "extensions are matched lowercased"
+        );
         assert_eq!(find("disk.img").layers(), [Layer::Binary, Layer::Named]);
         assert_eq!(find("README").layers(), Vec::<Layer>::new());
         assert_eq!(find("blob").layers(), [Layer::Binary]);
-        assert!(walked.iter().all(|c| !c.path.starts_with(".git")), "version control is skipped");
+        assert!(
+            walked.iter().all(|c| !c.path.starts_with(".git")),
+            "version control is skipped"
+        );
 
         let map = by_layer(&walked);
         assert_eq!(map[&Layer::Named].len(), 3);
@@ -241,7 +293,10 @@ mod tests {
         let text = "é".repeat(10);
         let cut = &text.as_bytes()[..5];
         assert!(!looks_binary(cut, false));
-        assert!(looks_binary(cut, true), "the same cut at the file's end is invalid UTF-8");
+        assert!(
+            looks_binary(cut, true),
+            "the same cut at the file's end is invalid UTF-8"
+        );
         assert!(looks_binary(b"a\0b", false));
     }
 }

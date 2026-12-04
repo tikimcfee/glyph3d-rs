@@ -149,13 +149,17 @@ impl RunModeState {
     /// came from), or why it cannot start.
     pub fn begin(&mut self, to: ModeSwitch, tree: Option<&str>) -> Result<Switching, String> {
         let Some(info) = &self.info else {
-            return Err("this wall was not told how it was started, so it cannot switch".to_string());
+            return Err(
+                "this wall was not told how it was started, so it cannot switch".to_string(),
+            );
         };
         if let Some(cur) = &self.switching {
             return Err(format!(
                 "already switching to {}{}",
                 cur.to.as_str(),
-                cur.progress.as_ref().map_or_else(String::new, |p| format!(" ({p})"))
+                cur.progress
+                    .as_ref()
+                    .map_or_else(String::new, |p| format!(" ({p})"))
             ));
         }
         let tree = match tree.map(str::trim).filter(|t| !t.is_empty()) {
@@ -169,7 +173,11 @@ impl RunModeState {
             })?,
             None => info.tree.clone().unwrap_or_default(),
         };
-        let switching = Switching { to, tree, progress: None };
+        let switching = Switching {
+            to,
+            tree,
+            progress: None,
+        };
         self.switching = Some(switching.clone());
         Ok(switching)
     }
@@ -212,7 +220,8 @@ impl RunModeState {
                 "Restart: boot {tree} under relax again, for an edit relax holds until a restart (a struct that changed its layout).\nThe terminals and the layout carry over."
             )
         } else {
-            "Restart: start the installed build again.\nThe terminals and the layout carry over.".to_string()
+            "Restart: start the installed build again.\nThe terminals and the layout carry over."
+                .to_string()
         };
         Some(ModeButton {
             label: "restart".to_string(),
@@ -231,12 +240,21 @@ impl RunModeState {
                 ModeSwitch::Finish => "finishing…",
                 ModeSwitch::Live | ModeSwitch::Compiled => "switching…",
             };
-            let mut tooltip = format!("Switching to {}: {}", cur.to.lands_in().as_str(), cur.to.doing());
+            let mut tooltip = format!(
+                "Switching to {}: {}",
+                cur.to.lands_in().as_str(),
+                cur.to.doing()
+            );
             if let Some(p) = &cur.progress {
                 tooltip.push_str(&format!("\n{p}"));
             }
             tooltip.push_str("\nThis wall stays until the new one is up.");
-            return Some(ModeButton { label: label.to_string(), tooltip, verb: None, live });
+            return Some(ModeButton {
+                label: label.to_string(),
+                tooltip,
+                verb: None,
+                live,
+            });
         }
         let tree = info.tree.as_deref()?;
         Some(if live {
@@ -267,7 +285,10 @@ impl RunModeState {
             return "mode unknown: this wall was not told how it was started".to_string();
         };
         let mut lines = vec![format!("mode {}", info.mode.as_str())];
-        lines.push(format!("tree {}", info.tree.as_deref().unwrap_or("unknown")));
+        lines.push(format!(
+            "tree {}",
+            info.tree.as_deref().unwrap_or("unknown")
+        ));
         if let Some(b) = &info.build {
             lines.push(format!("build {b}"));
         }
@@ -278,7 +299,9 @@ impl RunModeState {
             lines.push(format!(
                 "switching to {}{}",
                 cur.to.as_str(),
-                cur.progress.as_ref().map_or_else(String::new, |p| format!(": {p}"))
+                cur.progress
+                    .as_ref()
+                    .map_or_else(String::new, |p| format!(": {p}"))
             ));
         }
         lines.join("\n")
@@ -314,11 +337,29 @@ mod tests {
 
     #[test]
     fn the_button_offers_live_when_compiled_and_finish_when_live() {
-        let compiled = state(RunMode::Compiled, Some("/src/wall-live")).button().unwrap();
-        assert_eq!((compiled.label.as_str(), compiled.verb.as_deref(), compiled.live), ("edit live", Some("wall.mode live"), false));
-        assert!(compiled.tooltip.contains("/src/wall-live"), "{}", compiled.tooltip);
-        let live = state(RunMode::Live, Some("/src/wall-live")).button().unwrap();
-        assert_eq!((live.label.as_str(), live.verb.as_deref(), live.live), ("live · finish", Some("wall.mode finish"), true));
+        let compiled = state(RunMode::Compiled, Some("/src/wall-live"))
+            .button()
+            .unwrap();
+        assert_eq!(
+            (
+                compiled.label.as_str(),
+                compiled.verb.as_deref(),
+                compiled.live
+            ),
+            ("edit live", Some("wall.mode live"), false)
+        );
+        assert!(
+            compiled.tooltip.contains("/src/wall-live"),
+            "{}",
+            compiled.tooltip
+        );
+        let live = state(RunMode::Live, Some("/src/wall-live"))
+            .button()
+            .unwrap();
+        assert_eq!(
+            (live.label.as_str(), live.verb.as_deref(), live.live),
+            ("live · finish", Some("wall.mode finish"), true)
+        );
         // No tree, or no word from the host: nothing to offer.
         assert_eq!(state(RunMode::Compiled, None).button(), None);
         assert_eq!(RunModeState::default().button(), None);
@@ -328,7 +369,10 @@ mod tests {
     fn a_switch_runs_from_the_tree_named_or_the_one_the_wall_came_from() {
         let mut st = state(RunMode::Compiled, Some("/src/wall-live"));
         let s = st.begin(ModeSwitch::Live, None).unwrap();
-        assert_eq!((s.to, s.tree.as_str()), (ModeSwitch::Live, "/src/wall-live"));
+        assert_eq!(
+            (s.to, s.tree.as_str()),
+            (ModeSwitch::Live, "/src/wall-live")
+        );
         st.fail();
         let s = st.begin(ModeSwitch::Live, Some("/src/other")).unwrap();
         assert_eq!(s.tree, "/src/other");
@@ -337,10 +381,15 @@ mod tests {
         let mut bare = state(RunMode::Compiled, None);
         let err = bare.begin(ModeSwitch::Finish, None).unwrap_err();
         assert!(err.contains("wall.mode finish <path>"), "{err}");
-        assert_eq!(bare.switching, None, "a refused switch leaves nothing under way");
+        assert_eq!(
+            bare.switching, None,
+            "a refused switch leaves nothing under way"
+        );
         assert_eq!(bare.begin(ModeSwitch::Compiled, None).unwrap().tree, "");
 
-        let err = RunModeState::default().begin(ModeSwitch::Live, Some("/x")).unwrap_err();
+        let err = RunModeState::default()
+            .begin(ModeSwitch::Live, Some("/x"))
+            .unwrap_err();
         assert!(err.contains("cannot switch"), "{err}");
     }
 
@@ -354,12 +403,24 @@ mod tests {
         assert_eq!(err, "already switching to finish (building)");
         let b = st.button().unwrap();
         assert_eq!((b.label.as_str(), b.verb.as_deref()), ("finishing…", None));
-        assert!(b.tooltip.contains("building") && b.tooltip.contains("stays until"), "{}", b.tooltip);
-        assert!(st.describe().ends_with("switching to finish: building"), "{}", st.describe());
+        assert!(
+            b.tooltip.contains("building") && b.tooltip.contains("stays until"),
+            "{}",
+            b.tooltip
+        );
+        assert!(
+            st.describe().ends_with("switching to finish: building"),
+            "{}",
+            st.describe()
+        );
 
         assert_eq!(st.fail(), Some(ModeSwitch::Finish));
         assert_eq!(st.fail(), None);
-        assert_eq!(st.button().unwrap().verb.as_deref(), Some("wall.mode finish"), "back as it was");
+        assert_eq!(
+            st.button().unwrap().verb.as_deref(),
+            Some("wall.mode finish"),
+            "back as it was"
+        );
     }
 
     #[test]
@@ -367,11 +428,18 @@ mod tests {
         let live = state(RunMode::Live, Some("/src/wall-live"));
         assert_eq!(live.restart_switch(), Some(ModeSwitch::Live));
         let b = live.restart_button().unwrap();
-        assert_eq!((b.label.as_str(), b.verb.as_deref(), b.live), ("restart", Some("wall.mode restart"), true));
+        assert_eq!(
+            (b.label.as_str(), b.verb.as_deref(), b.live),
+            ("restart", Some("wall.mode restart"), true)
+        );
         assert!(b.tooltip.contains("/src/wall-live"), "{}", b.tooltip);
         let compiled = state(RunMode::Compiled, None);
         assert_eq!(compiled.restart_switch(), Some(ModeSwitch::Compiled));
-        assert!(compiled.restart_button().unwrap().tooltip.contains("installed build"));
+        assert!(compiled
+            .restart_button()
+            .unwrap()
+            .tooltip
+            .contains("installed build"));
         // A live wall with no tree cannot boot it again; a switch under way hides it.
         assert_eq!(state(RunMode::Live, None).restart_button(), None);
         let mut busy = state(RunMode::Live, Some("/src/wall-live"));
@@ -386,6 +454,8 @@ mod tests {
             state(RunMode::Live, Some("/src/wall-live")).describe(),
             "mode live\ntree /src/wall-live\nbuild e9c7f55 wall-live 2026-11-27 15:33\nlog g3d --ns wall-host capture wall-rs-wall-live"
         );
-        assert!(RunModeState::default().describe().starts_with("mode unknown"));
+        assert!(RunModeState::default()
+            .describe()
+            .starts_with("mode unknown"));
     }
 }

@@ -213,7 +213,11 @@ pub struct RgbHue {
     pub b: f64,
 }
 
-const IMAGE_HUE: RgbHue = RgbHue { r: 0.32, g: 0.80, b: 0.94 };
+const IMAGE_HUE: RgbHue = RgbHue {
+    r: 0.32,
+    g: 0.80,
+    b: 0.94,
+};
 
 /// Identity bucket an action colours/sorts under (`toolRegistry.kindForAction`).
 pub fn kind_for_action(action: &str) -> &'static str {
@@ -237,18 +241,66 @@ pub fn kind_for_action(action: &str) -> &'static str {
 /// Default per-kind identity hue (`toolRegistry.ACTION_HUES`).
 pub fn action_hue(kind: &str) -> RgbHue {
     match kind {
-        "read" => RgbHue { r: 0.35, g: 0.66, b: 0.92 },
-        "search" => RgbHue { r: 0.70, g: 0.50, b: 0.85 },
-        "edit" | "write" => RgbHue { r: 0.90, g: 0.66, b: 0.36 },
-        "run" => RgbHue { r: 0.44, g: 0.76, b: 0.46 },
-        "ask" => RgbHue { r: 0.95, g: 0.58, b: 0.55 },
-        "fetch" => RgbHue { r: 0.45, g: 0.82, b: 0.78 },
-        "say" => RgbHue { r: 0.92, g: 0.94, b: 0.98 },
-        "think" => RgbHue { r: 0.58, g: 0.52, b: 0.78 },
-        "prompt" => RgbHue { r: 0.96, g: 0.42, b: 0.78 },
-        "system" => RgbHue { r: 0.80, g: 0.74, b: 0.52 },
-        "noise" => RgbHue { r: 0.34, g: 0.36, b: 0.40 },
-        _ => RgbHue { r: 0.62, g: 0.64, b: 0.68 },
+        "read" => RgbHue {
+            r: 0.35,
+            g: 0.66,
+            b: 0.92,
+        },
+        "search" => RgbHue {
+            r: 0.70,
+            g: 0.50,
+            b: 0.85,
+        },
+        "edit" | "write" => RgbHue {
+            r: 0.90,
+            g: 0.66,
+            b: 0.36,
+        },
+        "run" => RgbHue {
+            r: 0.44,
+            g: 0.76,
+            b: 0.46,
+        },
+        "ask" => RgbHue {
+            r: 0.95,
+            g: 0.58,
+            b: 0.55,
+        },
+        "fetch" => RgbHue {
+            r: 0.45,
+            g: 0.82,
+            b: 0.78,
+        },
+        "say" => RgbHue {
+            r: 0.92,
+            g: 0.94,
+            b: 0.98,
+        },
+        "think" => RgbHue {
+            r: 0.58,
+            g: 0.52,
+            b: 0.78,
+        },
+        "prompt" => RgbHue {
+            r: 0.96,
+            g: 0.42,
+            b: 0.78,
+        },
+        "system" => RgbHue {
+            r: 0.80,
+            g: 0.74,
+            b: 0.52,
+        },
+        "noise" => RgbHue {
+            r: 0.34,
+            g: 0.36,
+            b: 0.40,
+        },
+        _ => RgbHue {
+            r: 0.62,
+            g: 0.64,
+            b: 0.68,
+        },
     }
 }
 
@@ -368,10 +420,7 @@ pub fn event_record(
     let at = at_override
         .or_else(|| obj.get("at").and_then(|v| v.as_i64()))
         .unwrap_or(0);
-    let ts = obj
-        .get("ts")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let ts = obj.get("ts").and_then(|v| v.as_str()).map(str::to_string);
     let turn = obj.get("turn").and_then(|t| {
         let tobj = t.as_object()?;
         Some(TurnInfo {
@@ -381,7 +430,10 @@ pub fn event_record(
                 .unwrap_or_default()
                 .to_string(),
             index: tobj.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
-            derived: tobj.get("derived").and_then(|v| v.as_bool()).unwrap_or(false),
+            derived: tobj
+                .get("derived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         })
     });
     let agent = obj
@@ -504,10 +556,7 @@ pub fn event_record(
             } else {
                 out
             };
-            rec.meta = body
-                .get("meta")
-                .filter(|m| m.is_object())
-                .cloned();
+            rec.meta = body.get("meta").filter(|m| m.is_object()).cloned();
             rec.file = body.get("file").and_then(|f| {
                 let fobj = f.as_object()?;
                 let text = fobj.get("text")?.as_str()?.to_string();
@@ -560,9 +609,7 @@ pub fn event_record(
                 .to_string();
         }
         other => {
-            return Err(format!(
-                "[agentEvents] event {id}: unknown kind {other:?}"
-            ));
+            return Err(format!("[agentEvents] event {id}: unknown kind {other:?}"));
         }
     }
     Ok(Some(rec))
@@ -1047,7 +1094,11 @@ pub fn summarize_event_row(rec: &EventRecord, abandoned: bool) -> EventRowSummar
                     cmd.to_string()
                 };
             } else {
-                let raw_tag = rec.tag.as_deref().filter(|s| !s.is_empty()).unwrap_or("you");
+                let raw_tag = rec
+                    .tag
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("you");
                 tag = raw_tag
                     .split('·')
                     .map(str::trim)
@@ -1550,12 +1601,24 @@ fn parse_rfc3339_ms(raw: &str) -> i64 {
     {
         return 0;
     }
-    let Ok(year) = s[0..4].parse::<i64>() else { return 0 };
-    let Ok(month) = s[5..7].parse::<i64>() else { return 0 };
-    let Ok(day) = s[8..10].parse::<i64>() else { return 0 };
-    let Ok(hour) = s[11..13].parse::<i64>() else { return 0 };
-    let Ok(minute) = s[14..16].parse::<i64>() else { return 0 };
-    let Ok(second) = s[17..19].parse::<i64>() else { return 0 };
+    let Ok(year) = s[0..4].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(month) = s[5..7].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(day) = s[8..10].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(hour) = s[11..13].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(minute) = s[14..16].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(second) = s[17..19].parse::<i64>() else {
+        return 0;
+    };
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
@@ -1568,10 +1631,7 @@ fn parse_rfc3339_ms(raw: &str) -> i64 {
     let mut rest = &s[19..];
     let mut millis = 0i64;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return 0;
         }
@@ -1597,12 +1657,20 @@ fn parse_rfc3339_ms(raw: &str) -> i64 {
     } {
         let tz = &rest[1..];
         let (tz_h, tz_m) = if let Some((h_str, m_str)) = tz.split_once(':') {
-            let Ok(h) = h_str.parse::<i64>() else { return 0 };
-            let Ok(m) = m_str.parse::<i64>() else { return 0 };
+            let Ok(h) = h_str.parse::<i64>() else {
+                return 0;
+            };
+            let Ok(m) = m_str.parse::<i64>() else {
+                return 0;
+            };
             (h, m)
         } else if tz.len() == 4 {
-            let Ok(h) = tz[0..2].parse::<i64>() else { return 0 };
-            let Ok(m) = tz[2..4].parse::<i64>() else { return 0 };
+            let Ok(h) = tz[0..2].parse::<i64>() else {
+                return 0;
+            };
+            let Ok(m) = tz[2..4].parse::<i64>() else {
+                return 0;
+            };
             (h, m)
         } else {
             return 0;
@@ -1782,10 +1850,7 @@ pub fn resolve_terminal_session(
 
     if !agent_name.is_empty() {
         if let Some(wg) = candidates.iter().find(|s| {
-            s.parent_session.is_none()
-                && s.workgroup
-                    .as_ref()
-                    .is_some_and(|w| w.name == agent_name)
+            s.parent_session.is_none() && s.workgroup.as_ref().is_some_and(|w| w.name == agent_name)
         }) {
             return found(wg, ResolveVia::Workgroup);
         }
@@ -2250,10 +2315,19 @@ mod tests {
         }
 
         let win = Rect::new(0.0, -60.0, 120.0, 10.0); // centre = (60, -25)
-        assert_eq!(pick_agent_side(win, Point::new(140.0, -25.0)), AgentSide::Right);
-        assert_eq!(pick_agent_side(win, Point::new(-20.0, -25.0)), AgentSide::Left);
+        assert_eq!(
+            pick_agent_side(win, Point::new(140.0, -25.0)),
+            AgentSide::Right
+        );
+        assert_eq!(
+            pick_agent_side(win, Point::new(-20.0, -25.0)),
+            AgentSide::Left
+        );
         assert_eq!(pick_agent_side(win, Point::new(60.0, 30.0)), AgentSide::Top);
-        assert_eq!(pick_agent_side(win, Point::new(60.0, -80.0)), AgentSide::Bottom);
+        assert_eq!(
+            pick_agent_side(win, Point::new(60.0, -80.0)),
+            AgentSide::Bottom
+        );
 
         // Pure tiling verification for 4 terminals wearing Agent Views on all 4 distinct sides:
         let sides = [
@@ -2303,7 +2377,12 @@ mod tests {
 
         assert_eq!(
             agent_inset(Some(AgentSide::Left), dims),
-            AgentInset { left: 77.5, right: 0.0, top: 0.0, bottom: 0.0 }
+            AgentInset {
+                left: 77.5,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0
+            }
         );
         assert_eq!(agent_inset(None, dims), AgentInset::default());
     }

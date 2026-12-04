@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termd_client::{
-    code, find_termd, ConnectOptions, Create, Error, Event, Key, Mouse, MouseAction, MouseButton,
-    Role, Subscribe, Target, Termd, View, Mode,
+    code, find_termd, ConnectOptions, Create, Error, Event, Key, Mode, Mouse, MouseAction,
+    MouseButton, Role, Subscribe, Target, Termd, View,
 };
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -82,8 +82,13 @@ impl ScratchDaemon {
     }
 
     fn start_client(&self, wake: Box<dyn Fn() + Send>) -> Termd {
-        Termd::connect_or_start_with(&self.target(), "termd-client-it", self.connect_options(), wake)
-            .expect("connect_or_start against scratch g3d-termd")
+        Termd::connect_or_start_with(
+            &self.target(),
+            "termd-client-it",
+            self.connect_options(),
+            wake,
+        )
+        .expect("connect_or_start against scratch g3d-termd")
     }
 }
 
@@ -186,13 +191,17 @@ fn collect_output_until(client: &Termd, handle: u32, needle: &[u8], timeout: Dur
     let mut collected = Vec::new();
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match client.events().recv_timeout(remaining) {
-            Ok(Event::Output { handle: h, bytes, .. }) if h == handle => {
+            Ok(Event::Output {
+                handle: h, bytes, ..
+            }) if h == handle => {
                 collected.extend_from_slice(&bytes);
                 if collected.windows(needle.len()).any(|win| win == needle) {
                     return collected;
                 }
             }
-            Ok(Event::Repaint { handle: h, bytes, .. }) if h == handle => {
+            Ok(Event::Repaint {
+                handle: h, bytes, ..
+            }) if h == handle => {
                 collected.extend_from_slice(&bytes);
                 if collected.windows(needle.len()).any(|win| win == needle) {
                     return collected;
@@ -217,16 +226,33 @@ fn collect_output_until(client: &Termd, handle: u32, needle: &[u8], timeout: Dur
 
 #[test]
 fn handshake_and_list_round_trip() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("ls", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
     let welcome = client.welcome();
     assert_eq!(welcome.proto[0], 1);
-    assert!(welcome.proto[1] >= 5, "expected protocol >= 1.5, got {:?}", welcome.proto);
+    assert!(
+        welcome.proto[1] >= 5,
+        "expected protocol >= 1.5, got {:?}",
+        welcome.proto
+    );
     assert_eq!(welcome.ns.as_deref(), Some(scratch.ns.as_str()));
-    for feature in ["raw", "view", "key", "paste", "mouse", "paste_stream", "status"] {
-        assert!(welcome.has_feature(feature), "missing feature {feature} in {welcome:?}");
+    for feature in [
+        "raw",
+        "view",
+        "key",
+        "paste",
+        "mouse",
+        "paste_stream",
+        "status",
+    ] {
+        assert!(
+            welcome.has_feature(feature),
+            "missing feature {feature} in {welcome:?}"
+        );
     }
 
     assert!(client.list().unwrap().is_empty());
@@ -255,7 +281,9 @@ fn handshake_and_list_round_trip() {
 
 #[test]
 fn create_subscribe_sees_repaint_then_live_output() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("out", bin);
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
@@ -282,14 +310,18 @@ fn create_subscribe_sees_repaint_then_live_output() {
         ))
         .unwrap();
 
-    let sub = client.subscribe("t-print", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-print", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     assert_eq!(sub.handle, created.handle);
     assert_eq!(sub.role, Role::Own);
 
     // First frame for the subscription must be its initial `Repaint`.
-    let first = wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, .. } | Event::Output { handle, .. } if *handle == sub.handle)
-    });
+    let first = wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, .. } | Event::Output { handle, .. } if *handle == sub.handle),
+    );
     assert!(
         matches!(first, Event::Repaint { handle, view: false, cols: 80, rows: 24, .. } if handle == sub.handle),
         "expected initial live Repaint before Output, got {first:?}"
@@ -301,19 +333,26 @@ fn create_subscribe_sees_repaint_then_live_output() {
     let mut output_bytes = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Event::Output { handle, bytes, .. } =
-            client.events().recv_timeout(Duration::from_secs(3)).unwrap()
+        if let Event::Output { handle, bytes, .. } = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
         {
             if handle == sub.handle {
                 output_bytes.extend_from_slice(&bytes);
-                if output_bytes.windows(b"STREAM-MARKER-99".len()).any(|w| w == b"STREAM-MARKER-99") {
+                if output_bytes
+                    .windows(b"STREAM-MARKER-99".len())
+                    .any(|w| w == b"STREAM-MARKER-99")
+                {
                     break;
                 }
             }
         }
     }
     assert!(
-        output_bytes.windows(b"STREAM-MARKER-99".len()).any(|w| w == b"STREAM-MARKER-99"),
+        output_bytes
+            .windows(b"STREAM-MARKER-99".len())
+            .any(|w| w == b"STREAM-MARKER-99"),
         "did not observe STREAM-MARKER-99 in Output frames: {:?}",
         String::from_utf8_lossy(&output_bytes)
     );
@@ -322,7 +361,9 @@ fn create_subscribe_sees_repaint_then_live_output() {
 
 #[test]
 fn key_events_and_raw_input_reach_echoing_program() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("key", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -338,7 +379,9 @@ fn key_events_and_raw_input_reach_echoing_program() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-echo", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-echo", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"READY", Duration::from_secs(5));
 
     for ch in ['h', 'i'] {
@@ -356,18 +399,32 @@ fn key_events_and_raw_input_reach_echoing_program() {
             .unwrap();
     }
     client
-        .key(sub.handle, &Key { code: "Enter".into(), key: "Enter".into(), ..Key::default() })
+        .key(
+            sub.handle,
+            &Key {
+                code: "Enter".into(),
+                key: "Enter".into(),
+                ..Key::default()
+            },
+        )
         .unwrap();
 
     collect_output_until(&client, sub.handle, b"ECHO:hi:", Duration::from_secs(5));
 
     client.input(sub.handle, b"rawbytes\r").unwrap();
-    collect_output_until(&client, sub.handle, b"RAW:rawbytes:", Duration::from_secs(5));
+    collect_output_until(
+        &client,
+        sub.handle,
+        b"RAW:rawbytes:",
+        Duration::from_secs(5),
+    );
 }
 
 #[test]
 fn resize_and_take_produce_size_events() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("sz", bin);
     let owner = scratch.start_client(Box::new(|| {}));
     let attach_client = Termd::connect_with(
@@ -378,34 +435,55 @@ fn resize_and_take_produce_size_events() {
     )
     .unwrap();
 
-    owner.create(&fast_create("t-size", 80, 24, vec!["/bin/sleep", "30"])).unwrap();
-    let own_sub = owner.subscribe("t-size", Role::Own, Some((80, 24)), 0).unwrap();
-    let att_sub = attach_client.subscribe("t-size", Role::Attach, None, 0).unwrap();
+    owner
+        .create(&fast_create("t-size", 80, 24, vec!["/bin/sleep", "30"]))
+        .unwrap();
+    let own_sub = owner
+        .subscribe("t-size", Role::Own, Some((80, 24)), 0)
+        .unwrap();
+    let att_sub = attach_client
+        .subscribe("t-size", Role::Attach, None, 0)
+        .unwrap();
 
     // Non-owner resize must fail with `not_owner`.
     let resize_err = attach_client.resize(att_sub.handle, 100, 30).unwrap_err();
     assert!(resize_err.is_code(code::NOT_OWNER), "got {resize_err:?}");
 
     owner.resize(own_sub.handle, 110, 35).unwrap();
-    let size_ev = wait_for_event(&owner, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Size { handle, cols: 110, rows: 35, .. } if *handle == own_sub.handle)
-    });
-    assert!(matches!(size_ev, Event::Size { cols: 110, rows: 35, .. }));
+    let size_ev = wait_for_event(
+        &owner,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Size { handle, cols: 110, rows: 35, .. } if *handle == own_sub.handle),
+    );
+    assert!(matches!(
+        size_ev,
+        Event::Size {
+            cols: 110,
+            rows: 35,
+            ..
+        }
+    ));
 
     // `take` from the attach client demotes the first owner and resizes in one step.
     let new_role = attach_client.take(att_sub.handle, Some((120, 42))).unwrap();
     assert_eq!(new_role, Role::Own);
-    wait_for_event(&owner, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Role { handle, role: Role::Attach } if *handle == own_sub.handle)
-    });
-    wait_for_event(&attach_client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Size { handle, cols: 120, rows: 42, .. } if *handle == att_sub.handle)
-    });
+    wait_for_event(
+        &owner,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Role { handle, role: Role::Attach } if *handle == own_sub.handle),
+    );
+    wait_for_event(
+        &attach_client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Size { handle, cols: 120, rows: 42, .. } if *handle == att_sub.handle),
+    );
 }
 
 #[test]
 fn paste_covers_safe_unsafe_and_multi_megabyte_chunked_streams() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("pst", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -426,18 +504,25 @@ fn paste_covers_safe_unsafe_and_multi_megabyte_chunked_streams() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-paste", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-paste", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"PASTE-READY", Duration::from_secs(5));
 
     // Unbracketed newline with `allow_unsafe = false` must be refused with `unsafe_paste`.
-    let unsafe_err = client.paste_checked(sub.handle, "line1\nline2", false).unwrap_err();
+    let unsafe_err = client
+        .paste_checked(sub.handle, "line1\nline2", false)
+        .unwrap_err();
     assert!(unsafe_err.is_code(code::UNSAFE_PASTE), "got {unsafe_err:?}");
 
     // 2,400,000 bytes (> 2 x 1 MiB chunk cap) exercises protocol 1.5 `more: true` chunk streaming!
     let mut payload = String::with_capacity(2_400_000);
     for idx in 0..40_000usize {
         use std::fmt::Write as _;
-        let _ = write!(&mut payload, "chunk-row-{idx:05}-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH");
+        let _ = write!(
+            &mut payload,
+            "chunk-row-{idx:05}-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+        );
     }
     assert_eq!(payload.len(), 2_400_000);
 
@@ -451,7 +536,9 @@ fn paste_covers_safe_unsafe_and_multi_megabyte_chunked_streams() {
 
 #[test]
 fn mouse_view_scrollback_unsubscribe_and_status_follow_work() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("misc", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -469,21 +556,30 @@ fn mouse_view_scrollback_unsubscribe_and_status_follow_work() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-misc", Role::Own, Some((60, 10)), 0).unwrap();
+    let sub = client
+        .subscribe("t-misc", Role::Own, Some((60, 10)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"MOUSE-READY", Duration::from_secs(5));
 
     // Scroll back 5 rows and observe a view repaint (`view: true`), then return `Live`.
     let view_back = client.view(sub.handle, View::Delta(5)).unwrap();
-    assert!(view_back.offset > 0 && view_back.max >= view_back.offset, "got {view_back:?}");
-    wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, view: true, .. } if *handle == sub.handle)
-    });
+    assert!(
+        view_back.offset > 0 && view_back.max >= view_back.offset,
+        "got {view_back:?}"
+    );
+    wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, view: true, .. } if *handle == sub.handle),
+    );
 
     let view_live = client.view(sub.handle, View::Live).unwrap();
     assert_eq!(view_live.offset, 0);
-    wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, view: false, .. } if *handle == sub.handle)
-    });
+    wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, view: false, .. } if *handle == sub.handle),
+    );
 
     // Send a left mouse press at (2, 3) -> SGR `ESC [ < 0 ; 3 ; 4 M` (9 bytes, ending in `4d`).
     client
@@ -507,7 +603,9 @@ fn mouse_view_scrollback_unsubscribe_and_status_follow_work() {
         matches!(ev, Event::Status(_))
     });
     if let Event::Status(doc) = status_ev {
-        let terms = doc["terminals"].as_array().expect("terminals array in status");
+        let terms = doc["terminals"]
+            .as_array()
+            .expect("terminals array in status");
         assert!(terms.iter().any(|t| t["id"] == "t-misc"));
     }
     client.status_unfollow().unwrap();
@@ -516,12 +614,18 @@ fn mouse_view_scrollback_unsubscribe_and_status_follow_work() {
 
 #[test]
 fn kill_ends_in_exit_and_closed() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("kill", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
-    client.create(&fast_create("t-kill", 80, 24, vec!["/bin/sleep", "60"])).unwrap();
-    let sub = client.subscribe("t-kill", Role::Own, Some((80, 24)), 0).unwrap();
+    client
+        .create(&fast_create("t-kill", 80, 24, vec!["/bin/sleep", "60"]))
+        .unwrap();
+    let sub = client
+        .subscribe("t-kill", Role::Own, Some((80, 24)), 0)
+        .unwrap();
 
     client.kill("t-kill").unwrap();
 
@@ -529,7 +633,11 @@ fn kill_ends_in_exit_and_closed() {
     let mut saw_closed = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !saw_closed && Instant::now() < deadline {
-        match client.events().recv_timeout(Duration::from_secs(3)).unwrap() {
+        match client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+        {
             Event::Exit { handle, .. } if handle == sub.handle => saw_exit = true,
             Event::Closed { handle } if handle == sub.handle => {
                 assert!(saw_exit, "Exit must precede Closed");
@@ -544,7 +652,9 @@ fn kill_ends_in_exit_and_closed() {
 
 #[test]
 fn two_threads_make_requests_while_output_streams() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("conc", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -560,7 +670,9 @@ fn two_threads_make_requests_while_output_streams() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-stream", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-stream", Role::Own, Some((80, 24)), 0)
+        .unwrap();
 
     let handle_a = client.handle();
     let handle_b = client.handle();
@@ -583,14 +695,21 @@ fn two_threads_make_requests_while_output_streams() {
         }
     });
 
-    collect_output_until(&client, sub.handle, b"STREAM-FINISHED", Duration::from_secs(10));
+    collect_output_until(
+        &client,
+        sub.handle,
+        b"STREAM-FINISHED",
+        Duration::from_secs(10),
+    );
     thread_a.join().unwrap();
     thread_b.join().unwrap();
 }
 
 #[test]
 fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("upg", bin.clone());
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -607,7 +726,9 @@ fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-survive", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-survive", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"BOOTED", Duration::from_secs(5));
 
     // Trigger an engine upgrade via a separate control connection so our main client experiences
@@ -628,7 +749,10 @@ fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
         matches!(ev, Event::Reconnected { .. })
     });
     match reconn_ev {
-        Event::Reconnected { restart, generation } => {
+        Event::Reconnected {
+            restart,
+            generation,
+        } => {
             assert!(restart, "expected planned restart=true on upgrade");
             assert!(
                 generation.unwrap_or(0) > gen_before,
@@ -638,18 +762,27 @@ fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
         other => panic!("unexpected event {other:?}"),
     }
 
-    wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle)
-    });
+    wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle),
+    );
 
     // Verify the terminal is still alive and taking input on the new brain generation!
     client.paste(sub.handle, "after-upgrade\n").unwrap();
-    collect_output_until(&client, sub.handle, b"SURVIVED:after-upgrade:", Duration::from_secs(5));
+    collect_output_until(
+        &client,
+        sub.handle,
+        b"SURVIVED:after-upgrade:",
+        Duration::from_secs(5),
+    );
 }
 
 #[test]
 fn rides_unplanned_brain_crash_and_restores_subscription() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("crash", bin);
     let client = scratch.start_client(Box::new(|| {}));
 
@@ -670,7 +803,9 @@ fn rides_unplanned_brain_crash_and_restores_subscription() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-crash", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-crash", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"CRASH-BOOT", Duration::from_secs(5));
 
     // Kill ONLY the brain with SIGKILL; the holder stays alive and spawns brain generation 2.
@@ -683,14 +818,27 @@ fn rides_unplanned_brain_crash_and_restores_subscription() {
     let reconn_ev = wait_for_event(&client, Duration::from_secs(10), |ev| {
         matches!(ev, Event::Reconnected { .. })
     });
-    assert_eq!(reconn_ev, Event::Reconnected { restart: false, generation: Some(2) });
+    assert_eq!(
+        reconn_ev,
+        Event::Reconnected {
+            restart: false,
+            generation: Some(2)
+        }
+    );
 
-    wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle)
-    });
+    wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle),
+    );
 
     client.paste(sub.handle, "still-here\n").unwrap();
-    collect_output_until(&client, sub.handle, b"AFTER-CRASH:still-here:", Duration::from_secs(5));
+    collect_output_until(
+        &client,
+        sub.handle,
+        b"AFTER-CRASH:still-here:",
+        Duration::from_secs(5),
+    );
 }
 
 /// The `g3d` CLI beside the daemon under test, run against the scratch namespace alone
@@ -741,11 +889,15 @@ fn stop_while_subscribed(tag: &str, follow_status: bool) -> Option<StopOutcome> 
             vec!["/bin/sh", "-c", "printf 'UP\\n'; exec sleep 60"],
         ))
         .unwrap();
-    let sub = client.subscribe("t-stop", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-stop", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"UP", Duration::from_secs(5));
     if follow_status {
         client.status_follow(Some(500)).unwrap();
-        wait_for_event(&client, Duration::from_secs(5), |ev| matches!(ev, Event::Status(_)));
+        wait_for_event(&client, Duration::from_secs(5), |ev| {
+            matches!(ev, Event::Status(_))
+        });
     }
 
     let sock = scratch.dir.join(format!("termd-{}.sock", scratch.ns));
@@ -820,7 +972,9 @@ fn stop_while_subscribed(tag: &str, follow_status: bool) -> Option<StopOutcome> 
 
 #[test]
 fn stop_ends_a_subscribed_client_at_once_with_the_daemons_message() {
-    let Some(out) = stop_while_subscribed("exit", false) else { return };
+    let Some(out) = stop_while_subscribed("exit", false) else {
+        return;
+    };
     println!(
         "[1.6 exiting] g3d stop while subscribed: {:?} · {:.1} ms after the daemon's notice (the daemon took {} ms after stop returned; {} ms after stop was asked) · {} reconnect attempt(s)",
         out.event,
@@ -851,7 +1005,9 @@ fn stop_ends_a_status_follower_at_once_too() {
     // The wall's shape: `term_session::Sessions` follows the status document on the
     // connection it subscribes on. A follower gets no `ERROR exiting`: its notice is a last
     // document with `daemon.exiting: true`, and then the close.
-    let Some(out) = stop_while_subscribed("exitf", true) else { return };
+    let Some(out) = stop_while_subscribed("exitf", true) else {
+        return;
+    };
     println!(
         "[1.6 exiting, status follower] g3d stop while subscribed: {:?} · {:.1} ms after the daemon's notice (the daemon took {} ms after stop returned; {} ms after stop was asked) · exiting document seen: {} · {} reconnect attempt(s)",
         out.event,
@@ -861,7 +1017,10 @@ fn stop_ends_a_status_follower_at_once_too() {
         out.saw_exiting_document,
         out.reconnect_attempts
     );
-    assert!(out.saw_exiting_document, "a follower's last document says exiting");
+    assert!(
+        out.saw_exiting_document,
+        "a follower's last document says exiting"
+    );
     let Event::Disconnected { restart, message } = &out.event else {
         panic!("expected Disconnected, got {:?}", out.event);
     };
@@ -870,7 +1029,10 @@ fn stop_ends_a_status_follower_at_once_too() {
         message.contains("left on purpose"),
         "expected the client to say the namespace left, got {message:?}"
     );
-    assert_eq!(out.reconnect_attempts, 0, "no reconnect after `daemon.exiting`");
+    assert_eq!(
+        out.reconnect_attempts, 0,
+        "no reconnect after `daemon.exiting`"
+    );
     assert!(
         out.after_notice <= Duration::from_millis(100),
         "Disconnected {:?} after the daemon's notice",
@@ -880,7 +1042,9 @@ fn stop_ends_a_status_follower_at_once_too() {
 
 #[test]
 fn g3d_upgrade_of_the_brain_alone_still_reconnects() {
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("upcli", bin);
     let client = scratch.start_client(Box::new(|| {}));
     let gen_before = client.welcome().generation.unwrap_or(1);
@@ -896,7 +1060,9 @@ fn g3d_upgrade_of_the_brain_alone_still_reconnects() {
             ],
         ))
         .unwrap();
-    let sub = client.subscribe("t-up", Role::Own, Some((80, 24)), 0).unwrap();
+    let sub = client
+        .subscribe("t-up", Role::Own, Some((80, 24)), 0)
+        .unwrap();
     collect_output_until(&client, sub.handle, b"BOOTED", Duration::from_secs(5));
     client.status_follow(Some(500)).unwrap();
 
@@ -925,7 +1091,10 @@ fn g3d_upgrade_of_the_brain_alone_still_reconnects() {
     );
     assert!(!exiting_document, "an upgrade is not a namespace leaving");
     match reconn_ev {
-        Event::Reconnected { restart, generation } => {
+        Event::Reconnected {
+            restart,
+            generation,
+        } => {
             assert!(restart, "expected planned restart=true on upgrade");
             assert!(
                 generation.unwrap_or(0) > gen_before,
@@ -934,11 +1103,18 @@ fn g3d_upgrade_of_the_brain_alone_still_reconnects() {
         }
         other => panic!("unexpected event {other:?}"),
     }
-    wait_for_event(&client, Duration::from_secs(5), |ev| {
-        matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle)
-    });
+    wait_for_event(
+        &client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, .. } if *handle == sub.handle),
+    );
     client.paste(sub.handle, "after-upgrade\n").unwrap();
-    collect_output_until(&client, sub.handle, b"SURVIVED:after-upgrade:", Duration::from_secs(5));
+    collect_output_until(
+        &client,
+        sub.handle,
+        b"SURVIVED:after-upgrade:",
+        Duration::from_secs(5),
+    );
 }
 
 #[test]
@@ -947,12 +1123,9 @@ fn target_namespace_honours_g3d_termd_dir_env_in_subprocess() {
     if let Ok(child_dir) = std::env::var("TERMD_ENV_CHILD_DIR") {
         let dir_path = Path::new(&child_dir);
         assert_eq!(termd_client::paths::socket_dir(), dir_path);
-        let client = Termd::connect_or_start(
-            &Target::namespace("env-sub"),
-            "env-child",
-            Box::new(|| {}),
-        )
-        .expect("connect_or_start with G3D_TERMD_DIR");
+        let client =
+            Termd::connect_or_start(&Target::namespace("env-sub"), "env-child", Box::new(|| {}))
+                .expect("connect_or_start with G3D_TERMD_DIR");
         assert!(dir_path.join("termd-env-sub.sock").exists());
         assert!(client.list().unwrap().is_empty());
         client.stop().unwrap();
@@ -961,7 +1134,9 @@ fn target_namespace_honours_g3d_termd_dir_env_in_subprocess() {
         return;
     }
 
-    let Some(bin) = require_termd_bin() else { return };
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
     let scratch = ScratchDaemon::new("env", bin);
     let current_test_exe = std::env::current_exe().unwrap();
     let output = Command::new(current_test_exe)

@@ -43,7 +43,9 @@ impl GlyphScene {
         };
         let mode = ctrl.mode;
         let Some(lib) = ctrl.library.as_mut() else {
-            return format!("library: this load's layout mode is {mode}, not library (--layout-mode library)");
+            return format!(
+                "library: this load's layout mode is {mode}, not library (--layout-mode library)"
+            );
         };
         let t = self.nodes.tables();
         match *verb {
@@ -56,7 +58,9 @@ impl GlyphScene {
 
     /// Whether this scene holds a library (the windowed keys route to it).
     pub(super) fn has_library(&self) -> bool {
-        self.controller.as_ref().is_some_and(|c| c.library.is_some())
+        self.controller
+            .as_ref()
+            .is_some_and(|c| c.library.is_some())
     }
 
     fn library(&self) -> Option<&crate::library::Library> {
@@ -75,7 +79,10 @@ impl GlyphScene {
                 tree.note_moved(h.index());
             }
         }
-        MoveCost { nodes: moved.len(), note_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        MoveCost {
+            nodes: moved.len(),
+            note_ms: t0.elapsed().as_secs_f64() * 1e3,
+        }
     }
 
     /// Bring the group table (pick, the verbs, the HUD read it) up to date
@@ -96,7 +103,11 @@ impl GlyphScene {
     /// the subtree), and the library keeps it through every later re-plan
     /// (`Library::move_zone`). Returns the move's cost, or None for no such
     /// zone.
-    pub(super) fn library_move_zone(&mut self, zone_id: &str, d: [f32; 3]) -> Option<(f64, MoveCost)> {
+    pub(super) fn library_move_zone(
+        &mut self,
+        zone_id: &str,
+        d: [f32; 3],
+    ) -> Option<(f64, MoveCost)> {
         let t0 = Instant::now();
         // The library keeps the drag (its user offset): no re-plan undoes it.
         let lib = self.controller.as_mut()?.library.as_mut()?;
@@ -107,10 +118,20 @@ impl GlyphScene {
 
     /// Scale a library zone by `f` (its directory node's uniform scale).
     pub(super) fn library_scale_zone(&mut self, zone_id: &str, f: f32) -> bool {
-        let Some(h) = self.library().and_then(|l| l.zone_node(zone_id)) else { return false };
+        let Some(h) = self.library().and_then(|l| l.zone_node(zone_id)) else {
+            return false;
+        };
         let t = self.nodes.tables_mut();
         let Ok(l) = t.local(h) else { return false };
-        if t.set_local(h, glyph_scene_graph::Similarity { scale: l.scale * f, ..l }).is_err() {
+        if t.set_local(
+            h,
+            glyph_scene_graph::Similarity {
+                scale: l.scale * f,
+                ..l
+            },
+        )
+        .is_err()
+        {
             return false;
         }
         self.note_tree_move(&[h]);
@@ -120,16 +141,26 @@ impl GlyphScene {
     /// One animation step: nothing at all when the library is settled (or
     /// absent — every other scene returns on the first line).
     pub(crate) fn animate_library(&mut self, dt: f32) {
-        let Some(ctrl) = self.controller.as_mut() else { return };
-        let Some(lib) = ctrl.library.as_mut() else { return };
-        let Some(tick) = lib.tick(self.nodes.tables_mut(), dt) else { return };
+        let Some(ctrl) = self.controller.as_mut() else {
+            return;
+        };
+        let Some(lib) = ctrl.library.as_mut() else {
+            return;
+        };
+        let Some(tick) = lib.tick(self.nodes.tables_mut(), dt) else {
+            return;
+        };
         let cost = self.note_tree_move(&tick.moved);
         // The next frame carries them (`FrameCosts::library`) for a renderer
         // that profiles.
         self.library_tick_ms.set((tick.ease_ms, cost.note_ms));
         if std::env::var_os("GLYPH_LIBRARY_TIMING").is_some() {
             let (rows, resolved) = self.nodes.last_flush();
-            let faces = self.library_faces.as_ref().map(|f| f.last_update()).unwrap_or_default();
+            let faces = self
+                .library_faces
+                .as_ref()
+                .map(|f| f.last_update())
+                .unwrap_or_default();
             let (cull_ms, visited, cands) = self.last_tree_cull();
             println!(
                 "LIBTIME nodes_moved={} ease_ms={:.4} note_ms={:.4} local_bytes={} last_flush_resolved={} last_flush_rows={} \

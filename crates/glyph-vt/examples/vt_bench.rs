@@ -129,7 +129,11 @@ fn populate_styled_screen(vt: &mut Vt, variant: u32) {
             "\x1b[{row};1H\x1b[1;38;5;{fg};48;5;{bg}m[{row:02}:{variant:04}]\x1b[0m "
         );
         for col in 0..108 {
-            let c = if col % 12 == 0 { ch.to_ascii_uppercase() } else { ch };
+            let c = if col % 12 == 0 {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            };
             buf.push(c);
         }
     }

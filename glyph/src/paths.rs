@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 pub(crate) fn native() -> PathBuf {
@@ -21,7 +24,9 @@ pub(crate) fn stamps() -> PathBuf {
 /// `GLYPH_SCRATCH` overrides it, so two runs of one gate at once (by hand)
 /// never share its scratch.
 pub(crate) fn scratch() -> PathBuf {
-    std::env::var_os("GLYPH_SCRATCH").map(PathBuf::from).unwrap_or_else(|| root().join("target/glyph-scratch"))
+    std::env::var_os("GLYPH_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("target/glyph-scratch"))
 }
 /// Where a failure's evidence is kept: `target/glyph-scratch/kept/`, named
 /// by when, which process, and what, so nothing overwrites it.
@@ -30,14 +35,29 @@ fn kept_path(what: &str, ext: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
-    let what: String = what.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    scratch().join("kept").join(format!("{ms}-{}-{what}.{ext}", std::process::id()))
+    let what: String = what
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    scratch()
+        .join("kept")
+        .join(format!("{ms}-{}-{what}.{ext}", std::process::id()))
 }
 
 /// The path to print for a kept file, or why it was not kept.
 fn shown(path: &Path, result: std::io::Result<()>) -> String {
     match result {
-        Ok(()) => path.strip_prefix(root()).unwrap_or(path).display().to_string(),
+        Ok(()) => path
+            .strip_prefix(root())
+            .unwrap_or(path)
+            .display()
+            .to_string(),
         Err(e) => format!("(not kept: {e})"),
     }
 }
@@ -49,16 +69,21 @@ fn shown(path: &Path, result: std::io::Result<()>) -> String {
 /// again.
 pub(crate) fn keep(what: &str, text: &str) -> String {
     let path = kept_path(what, "log");
-    let r = std::fs::create_dir_all(scratch().join("kept")).and_then(|()| std::fs::write(&path, text));
+    let r =
+        std::fs::create_dir_all(scratch().join("kept")).and_then(|()| std::fs::write(&path, text));
     shown(&path, r)
 }
 
 /// A failure's file (a diverging frame), copied beside `keep`'s logs: the
 /// sweep dir it was rendered into is overwritten by the next run.
 pub(crate) fn keep_file(what: &str, file: &Path) -> String {
-    let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = file
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let path = kept_path(what, &ext);
-    let r = std::fs::create_dir_all(scratch().join("kept")).and_then(|()| std::fs::copy(file, &path).map(|_| ()));
+    let r = std::fs::create_dir_all(scratch().join("kept"))
+        .and_then(|()| std::fs::copy(file, &path).map(|_| ()));
     shown(&path, r)
 }
 
@@ -66,7 +91,9 @@ pub(crate) fn keep_file(what: &str, file: &Path) -> String {
 /// rendering at once never share a frame), otherwise the battery's untracked
 /// sweep directory.
 pub(crate) fn sweep() -> PathBuf {
-    std::env::var_os("GLYPH_SWEEP").map(PathBuf::from).unwrap_or_else(|| root().join("out/tooling-ab/sweep"))
+    std::env::var_os("GLYPH_SWEEP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("out/tooling-ab/sweep"))
 }
 
 /// The renderer the gates run: `GLYPH_RENDERER` when it is set (`test --relax`
@@ -86,12 +113,20 @@ pub(crate) const UNDER_RELAX: &str = "GLYPH_UNDER_RELAX";
 /// Whether this run is `glyph test --relax`, and its suite's job count: the
 /// gates read the tree from source under relax, and no product is built.
 pub(crate) fn under_relax() -> Option<usize> {
-    std::env::var(UNDER_RELAX).ok().and_then(|v| v.parse().ok()).filter(|&j| j > 0)
+    std::env::var(UNDER_RELAX)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&j| j > 0)
 }
 
 /// Every external command goes through here so failures look the same.
 pub(crate) fn sh(cmd: &str, cwd: &Path) -> (bool, String) {
-    let out = Command::new("bash").arg("-c").arg(cmd).current_dir(cwd).env("GLYPH_RENDERER", renderer()).output();
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .env("GLYPH_RENDERER", renderer())
+        .output();
     match out {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -126,10 +161,15 @@ pub(crate) fn gpu_key() -> Option<&'static str> {
         if !bin.exists() {
             return None;
         }
-        let out = Command::new(&bin).arg("--gpu-key").current_dir(native()).output().ok()?;
+        let out = Command::new(&bin)
+            .arg("--gpu-key")
+            .current_dir(native())
+            .output()
+            .ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let safe = !s.is_empty()
-            && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         (out.status.success() && safe).then_some(s)
     })
     .as_deref()
@@ -140,8 +180,14 @@ pub(crate) fn gpu_profile() -> Option<&'static str> {
     static TEXT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
         let bin = renderer();
-        let out = Command::new(&bin).arg("--gpu-profile").current_dir(native()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        let out = Command::new(&bin)
+            .arg("--gpu-profile")
+            .current_dir(native())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     })
     .as_deref()
 }

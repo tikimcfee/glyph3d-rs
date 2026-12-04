@@ -2,8 +2,7 @@
 
 use super::FileView;
 use crate::glyph_scene::{
-    BlockCull, GlyphInstance, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN,
-    SUBSEG_BLOCK_SIZE,
+    BlockCull, GlyphInstance, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
 };
 
 /// Live loop resolves envelope folds against owned content with it.

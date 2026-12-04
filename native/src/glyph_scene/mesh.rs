@@ -61,10 +61,26 @@ pub enum UnitMesh {
 
 #[cfg(feature = "wgpu")]
 const QUAD_VERTS: &[MeshVertex] = &[
-    MeshVertex { position: [-0.5,  0.5, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [-0.5, -0.5, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [ 0.5, -0.5, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [ 0.5,  0.5, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [-0.5, 0.5, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, 0.5, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [1.0, 0.0],
+    },
 ];
 #[cfg(feature = "wgpu")]
 const QUAD_IDXS: &[u32] = &[0, 1, 2, 0, 2, 3];
@@ -72,41 +88,137 @@ const QUAD_IDXS: &[u32] = &[0, 1, 2, 0, 2, 3];
 #[cfg(feature = "wgpu")]
 const CUBE_VERTS: &[MeshVertex] = &[
     // +Z Front
-    MeshVertex { position: [-0.5,  0.5,  0.5], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [-0.5, -0.5,  0.5], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [ 0.5, -0.5,  0.5], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [ 0.5,  0.5,  0.5], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [-0.5, 0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, 0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        uv: [1.0, 0.0],
+    },
     // -Z Back
-    MeshVertex { position: [ 0.5,  0.5, -0.5], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [ 0.5, -0.5, -0.5], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [-0.5, -0.5, -0.5], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [-0.5,  0.5, -0.5], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [0.5, 0.5, -0.5],
+        normal: [0.0, 0.0, -1.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, -0.5],
+        normal: [0.0, 0.0, -1.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, -0.5],
+        normal: [0.0, 0.0, -1.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [-0.5, 0.5, -0.5],
+        normal: [0.0, 0.0, -1.0],
+        uv: [1.0, 0.0],
+    },
     // -X Left
-    MeshVertex { position: [-0.5,  0.5, -0.5], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [-0.5, -0.5, -0.5], normal: [-1.0, 0.0, 0.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [-0.5, -0.5,  0.5], normal: [-1.0, 0.0, 0.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [-0.5,  0.5,  0.5], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [-0.5, 0.5, -0.5],
+        normal: [-1.0, 0.0, 0.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, -0.5],
+        normal: [-1.0, 0.0, 0.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, 0.5],
+        normal: [-1.0, 0.0, 0.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [-0.5, 0.5, 0.5],
+        normal: [-1.0, 0.0, 0.0],
+        uv: [1.0, 0.0],
+    },
     // +X Right
-    MeshVertex { position: [ 0.5,  0.5,  0.5], normal: [1.0, 0.0, 0.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [ 0.5, -0.5,  0.5], normal: [1.0, 0.0, 0.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [ 0.5, -0.5, -0.5], normal: [1.0, 0.0, 0.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [ 0.5,  0.5, -0.5], normal: [1.0, 0.0, 0.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [0.5, 0.5, 0.5],
+        normal: [1.0, 0.0, 0.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, 0.5],
+        normal: [1.0, 0.0, 0.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, -0.5],
+        normal: [1.0, 0.0, 0.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, 0.5, -0.5],
+        normal: [1.0, 0.0, 0.0],
+        uv: [1.0, 0.0],
+    },
     // +Y Top
-    MeshVertex { position: [-0.5,  0.5, -0.5], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [-0.5,  0.5,  0.5], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [ 0.5,  0.5,  0.5], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [ 0.5,  0.5, -0.5], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [-0.5, 0.5, -0.5],
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [-0.5, 0.5, 0.5],
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, 0.5, 0.5],
+        normal: [0.0, 1.0, 0.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, 0.5, -0.5],
+        normal: [0.0, 1.0, 0.0],
+        uv: [1.0, 0.0],
+    },
     // -Y Bottom
-    MeshVertex { position: [-0.5, -0.5,  0.5], normal: [0.0, -1.0, 0.0], uv: [0.0, 0.0] },
-    MeshVertex { position: [-0.5, -0.5, -0.5], normal: [0.0, -1.0, 0.0], uv: [0.0, 1.0] },
-    MeshVertex { position: [ 0.5, -0.5, -0.5], normal: [0.0, -1.0, 0.0], uv: [1.0, 1.0] },
-    MeshVertex { position: [ 0.5, -0.5,  0.5], normal: [0.0, -1.0, 0.0], uv: [1.0, 0.0] },
+    MeshVertex {
+        position: [-0.5, -0.5, 0.5],
+        normal: [0.0, -1.0, 0.0],
+        uv: [0.0, 0.0],
+    },
+    MeshVertex {
+        position: [-0.5, -0.5, -0.5],
+        normal: [0.0, -1.0, 0.0],
+        uv: [0.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, -0.5],
+        normal: [0.0, -1.0, 0.0],
+        uv: [1.0, 1.0],
+    },
+    MeshVertex {
+        position: [0.5, -0.5, 0.5],
+        normal: [0.0, -1.0, 0.0],
+        uv: [1.0, 0.0],
+    },
 ];
 #[cfg(feature = "wgpu")]
 const CUBE_IDXS: &[u32] = &[
-    0, 1, 2, 0, 2, 3,       // Front
-    4, 5, 6, 4, 6, 7,       // Back
-    8, 9, 10, 8, 10, 11,    // Left
+    0, 1, 2, 0, 2, 3, // Front
+    4, 5, 6, 4, 6, 7, // Back
+    8, 9, 10, 8, 10, 11, // Left
     12, 13, 14, 12, 14, 15, // Right
     16, 17, 18, 16, 18, 19, // Top
     20, 21, 22, 20, 22, 23, // Bottom
@@ -274,7 +386,14 @@ impl MeshPipeline {
     /// The scene meshes at `revision` (`FrameData::meshes_generation`):
     /// quads, then cubes, into the instance buffer, unless that revision is
     /// already there.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, revision: u64, quads: &[MeshInstance], cubes: &[MeshInstance]) {
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        revision: u64,
+        quads: &[MeshInstance],
+        cubes: &[MeshInstance],
+    ) {
         if self.last_revision == revision && revision != 0 {
             return;
         }
@@ -299,7 +418,13 @@ impl MeshPipeline {
         instances_range: std::ops::Range<u32>,
         bind_group: &'a wgpu::BindGroup,
     ) {
-        self.render_from(pass, mesh_type, instances_range, bind_group, &self.instance_buffer);
+        self.render_from(
+            pass,
+            mesh_type,
+            instances_range,
+            bind_group,
+            &self.instance_buffer,
+        );
     }
 
     /// Renders instances of a unit mesh from an instance buffer someone

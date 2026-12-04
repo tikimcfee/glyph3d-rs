@@ -12,7 +12,10 @@ use crate::glyph_scene::GroupRow;
 use crate::spatial_scene::SpatialScene;
 
 use super::book::{contain_fit, deck_slot, ease_k, ease_step, splay_grid, splay_slot, SplayDims};
-use super::plan::{build_tree, flow_boxes, ordered_pack, plan, slot_for, sort_books, stack_extent, Form, LibFile, Opts, Sort, Stack};
+use super::plan::{
+    build_tree, flow_boxes, ordered_pack, plan, slot_for, sort_books, stack_extent, Form, LibFile,
+    Opts, Sort, Stack,
+};
 use super::{FormCmd, Library, LibraryVerb, Page};
 
 fn close(a: f64, b: f64) -> bool {
@@ -20,7 +23,14 @@ fn close(a: f64, b: f64) -> bool {
 }
 
 fn dims(cols: u32, aspect: f64, page_w: f64, page_h: f64, gap_x: f64, gap_y: f64) -> SplayDims {
-    SplayDims { cols, aspect, page_w, page_h, gap_x, gap_y }
+    SplayDims {
+        cols,
+        aspect,
+        page_w,
+        page_h,
+        gap_x,
+        gap_y,
+    }
 }
 
 /// The JS test's small page: 20 x 30, splay gaps 4/6, two columns, lift 8.
@@ -48,7 +58,11 @@ fn opts() -> Opts {
 /// A mock file whose content box is `w` x `h` from its origin, as a repo
 /// file's ink runs right and down from (0, 0).
 fn file(path: &str, w: f32, h: f32) -> LibFile {
-    LibFile { rel_path: path.to_string(), ink_min: [0.0, -h, 0.0], ink_max: [w, 0.0, 0.0] }
+    LibFile {
+        rel_path: path.to_string(),
+        ink_min: [0.0, -h, 0.0],
+        ink_max: [w, 0.0, 0.0],
+    }
 }
 
 #[test]
@@ -103,17 +117,29 @@ fn contain_fit_is_uniform_capped_and_centred() {
     assert_eq!(f.scale, 2.0);
     assert_eq!(f.mount, [-10.0, 5.0, -0.0]);
     // The height term binds.
-    assert_eq!(contain_fit([0.0, -60.0, 0.0], [10.0, 0.0, 0.0], 20.0, 30.0, 10.0, false).scale, 0.5);
+    assert_eq!(
+        contain_fit([0.0, -60.0, 0.0], [10.0, 0.0, 0.0], 20.0, 30.0, 10.0, false).scale,
+        0.5
+    );
     // A one-liner is capped at max_upscale: no giant.
-    assert_eq!(contain_fit([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 20.0, 30.0, 4.0, false).scale, 4.0);
+    assert_eq!(
+        contain_fit([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 20.0, 30.0, 4.0, false).scale,
+        4.0
+    );
     // An empty file seats neutrally (scale 1 at the page centre), never NaN.
     let e = contain_fit([0.0; 3], [0.0; 3], 20.0, 30.0, 4.0, false);
     assert_eq!((e.scale, e.mount), (1.0, [0.0; 3]));
     // Depth: centred (the JS) or the front on the page plane.
     let deep_min = [0.0, -5.0, -40.0];
     let deep_max = [10.0, 0.0, 0.0];
-    assert_eq!(contain_fit(deep_min, deep_max, 20.0, 30.0, 10.0, false).mount[2], 40.0);
-    assert_eq!(contain_fit(deep_min, deep_max, 20.0, 30.0, 10.0, true).mount[2], -0.0);
+    assert_eq!(
+        contain_fit(deep_min, deep_max, 20.0, 30.0, 10.0, false).mount[2],
+        40.0
+    );
+    assert_eq!(
+        contain_fit(deep_min, deep_max, 20.0, 30.0, 10.0, true).mount[2],
+        -0.0
+    );
 }
 
 #[test]
@@ -122,16 +148,29 @@ fn stack_extents_and_shelf_pile_slots_match_the_js_footprints() {
     // Deck: one page, (n − 1)·gap deep.
     assert_eq!(stack_extent(3, &o, Form::Deck), [20.0, 30.0, 10.0]);
     // Splay: the grid (2 cols, 3 pages → 2 rows), lift deep.
-    assert_eq!(stack_extent(3, &o, Form::Splay), [2.0 * 24.0 - 4.0, 2.0 * 36.0 - 6.0, 8.0]);
-    let shelf = Opts { stack: Stack::X, ..o };
+    assert_eq!(
+        stack_extent(3, &o, Form::Splay),
+        [2.0 * 24.0 - 4.0, 2.0 * 36.0 - 6.0, 8.0]
+    );
+    let shelf = Opts {
+        stack: Stack::X,
+        ..o
+    };
     assert_eq!(stack_extent(3, &shelf, Form::Deck), [70.0, 30.0, 0.0]);
     // The JS shelf books sit at x = −25, 0, 25 (the volume adds nothing on x).
-    let xs: Vec<f64> = (0..3).map(|i| slot_for(i, 3, 0, Form::Deck, &shelf)[0]).collect();
+    let xs: Vec<f64> = (0..3)
+        .map(|i| slot_for(i, 3, 0, Form::Deck, &shelf)[0])
+        .collect();
     assert_eq!(xs, [-25.0, 0.0, 25.0]);
-    let pile = Opts { stack: Stack::Y, ..o };
+    let pile = Opts {
+        stack: Stack::Y,
+        ..o
+    };
     assert_eq!(stack_extent(2, &pile, Form::Deck), [20.0, 65.0, 0.0]);
     // The JS pile books sit at y = −15, −50: the volume's −pageH/2 + the slot.
-    let ys: Vec<f64> = (0..2).map(|i| -o.page_h / 2.0 + slot_for(i, 2, 0, Form::Deck, &pile)[1]).collect();
+    let ys: Vec<f64> = (0..2)
+        .map(|i| -o.page_h / 2.0 + slot_for(i, 2, 0, Form::Deck, &pile)[1])
+        .collect();
     assert_eq!(ys, [-15.0, -50.0]);
     assert_eq!(stack_extent(0, &o, Form::Deck), [0.0; 3]);
 }
@@ -155,25 +194,42 @@ fn flow_boxes_snake_and_ordered_pack_wraps_by_area() {
 #[test]
 fn sorts_ask_their_questions() {
     // name: aa < b.css < zzz; width: zzz > b.css > aa.
-    let files = vec![file("lib/aa.js", 2.0, 1.0), file("lib/zzzzzzzz.js", 8.0, 1.0), file("lib/b.css", 5.0, 1.0)];
+    let files = vec![
+        file("lib/aa.js", 2.0, 1.0),
+        file("lib/zzzzzzzz.js", 8.0, 1.0),
+        file("lib/b.css", 5.0, 1.0),
+    ];
     let order = |sort, reverse| {
         let mut b = vec![0, 1, 2];
         sort_books(&mut b, &files, sort, reverse);
         b
     };
     assert_eq!(order(Sort::Name, false), [0, 2, 1]);
-    assert_eq!(order(Sort::Size, false)[0], 1, "size fronts the biggest book");
+    assert_eq!(
+        order(Sort::Size, false)[0],
+        1,
+        "size fronts the biggest book"
+    );
     assert_eq!(order(Sort::Ext, false)[0], 2, "ext shelves css before js");
     assert_eq!(order(Sort::Name, true)[0], 1, "reverse flips the name deck");
 }
 
 #[test]
 fn the_tree_sorts_siblings_and_compresses_chains() {
-    let files = vec![file("a/b/c/y.rs", 1.0, 1.0), file("a/b/c/X.rs", 1.0, 1.0), file("Top.md", 1.0, 1.0), file("d/e.rs", 1.0, 1.0)];
+    let files = vec![
+        file("a/b/c/y.rs", 1.0, 1.0),
+        file("a/b/c/X.rs", 1.0, 1.0),
+        file("Top.md", 1.0, 1.0),
+        file("d/e.rs", 1.0, 1.0),
+    ];
     let t = build_tree(&files);
     assert_eq!(t.files, [2]);
     let names: Vec<&str> = t.dirs.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["a/b/c", "d"], "the single-child chain a → b → c lays out as its tail");
+    assert_eq!(
+        names,
+        ["a/b/c", "d"],
+        "the single-child chain a → b → c lays out as its tail"
+    );
     assert_eq!(t.dirs[0].path, "a/b/c");
     assert_eq!(t.dirs[0].files, [1, 0], "names sort case-insensitively");
 }
@@ -194,14 +250,27 @@ fn dir_world(p: &super::plan::Plan, mut d: usize) -> [f64; 3] {
 
 #[test]
 fn child_collections_hang_below_one_depth_step_back() {
-    let o = Opts { depth_z: 100.0, dir_gap: 8.0, ..opts() };
+    let o = Opts {
+        depth_z: 100.0,
+        dir_gap: 8.0,
+        ..opts()
+    };
     let files = vec![file("top.js", 1.0, 1.0), file("sub/inner.js", 1.0, 1.0)];
     let p = plan(&build_tree(&files), &files, &o, &HashMap::new(), Form::Deck);
-    let world_z = |f: usize| dir_world(&p, p.files[f].dir)[2] + p.dirs[p.files[f].dir].volume_pos[2] + p.files[f].slot[2];
+    let world_z = |f: usize| {
+        dir_world(&p, p.files[f].dir)[2] + p.dirs[p.files[f].dir].volume_pos[2] + p.files[f].slot[2]
+    };
     assert_eq!(world_z(0), 0.0, "the root book fronts at z = 0");
-    assert_eq!(world_z(1), -100.0, "the child collection sits exactly one depth step back");
+    assert_eq!(
+        world_z(1),
+        -100.0,
+        "the child collection sits exactly one depth step back"
+    );
     let sub = p.dirs.iter().position(|d| d.path == "sub").unwrap();
-    assert!(p.dirs[sub].pos[1] <= -(30.0 + 8.0) + 1e-9, "and hangs below the parent's stack");
+    assert!(
+        p.dirs[sub].pos[1] <= -(30.0 + 8.0) + 1e-9,
+        "and hangs below the parent's stack"
+    );
     // The root's footprint: its page, the dir gap, the child tier.
     assert_eq!(p.dirs[0].size[1], 30.0 + 8.0 + 30.0);
     assert_eq!(p.dirs[0].size[2], 100.0);
@@ -209,7 +278,12 @@ fn child_collections_hang_below_one_depth_step_back() {
 
 #[test]
 fn the_plan_is_the_same_whatever_the_load_order() {
-    let a = vec![file("src/b.rs", 3.0, 4.0), file("src/a.rs", 5.0, 2.0), file("x/y/z.md", 9.0, 9.0), file("r.txt", 1.0, 7.0)];
+    let a = vec![
+        file("src/b.rs", 3.0, 4.0),
+        file("src/a.rs", 5.0, 2.0),
+        file("x/y/z.md", 9.0, 9.0),
+        file("r.txt", 1.0, 7.0),
+    ];
     let mut b = a.clone();
     b.reverse();
     let o = opts();
@@ -219,7 +293,12 @@ fn the_plan_is_the_same_whatever_the_load_order() {
         let j = b.iter().position(|g| g.rel_path == f.rel_path).unwrap();
         let (fa, fb) = (&pa.files[i], &pb.files[j]);
         assert_eq!(fa.slot, fb.slot, "{}", f.rel_path);
-        assert_eq!(dir_world(&pa, fa.dir), dir_world(&pb, fb.dir), "{}", f.rel_path);
+        assert_eq!(
+            dir_world(&pa, fa.dir),
+            dir_world(&pb, fb.dir),
+            "{}",
+            f.rel_path
+        );
         assert_eq!(fa.fit, fb.fit);
     }
 }
@@ -233,7 +312,13 @@ fn easing_is_frame_rate_independent_and_settles() {
     // Two half-steps land where one whole step does (to rounding).
     let one = ease_step([0.0; 3], [10.0, 0.0, 0.0], 1.0 - (-0.2f64).exp(), 1e-6).0;
     let h = 1.0 - (-0.1f64).exp();
-    let two = ease_step(ease_step([0.0; 3], [10.0, 0.0, 0.0], h, 1e-6).0, [10.0, 0.0, 0.0], h, 1e-6).0;
+    let two = ease_step(
+        ease_step([0.0; 3], [10.0, 0.0, 0.0], h, 1e-6).0,
+        [10.0, 0.0, 0.0],
+        h,
+        1e-6,
+    )
+    .0;
     assert!((one[0] - two[0]).abs() < 1e-12);
     // The JS test's 40 updates of dt = 1 settle a page onto its slot.
     let mut at = [0.0, 0.0, -10.0];
@@ -242,33 +327,65 @@ fn easing_is_frame_rate_independent_and_settles() {
     }
     assert_eq!(at, [0.0; 3]);
     // Within settle: snaps (and reports the move); exactly there: still.
-    assert_eq!(ease_step([0.0, 0.0, 0.01], [0.0; 3], 0.1, 0.05), ([0.0; 3], true));
+    assert_eq!(
+        ease_step([0.0, 0.0, 0.01], [0.0; 3], 0.1, 0.05),
+        ([0.0; 3], true)
+    );
     assert_eq!(ease_step([0.0; 3], [0.0; 3], 0.1, 0.05), ([0.0; 3], false));
 }
 
 #[test]
 fn library_verbs_parse_and_refuse() {
-    assert_eq!(LibraryVerb::parse("page-to", &["3"]), Ok(LibraryVerb::Page(Page::To(2))));
-    assert!(LibraryVerb::parse("page-to", &["0"]).is_err(), "pages count from 1");
-    assert_eq!(LibraryVerb::parse("form", &["toggle"]), Ok(LibraryVerb::Form(FormCmd::Toggle)));
-    assert_eq!(LibraryVerb::parse("library-stack", &["y"]), Ok(LibraryVerb::Stack(Stack::Y)));
-    assert_eq!(LibraryVerb::parse("library-sort", &["ext", "reverse"]), Ok(LibraryVerb::Sort(Sort::Ext, true)));
+    assert_eq!(
+        LibraryVerb::parse("page-to", &["3"]),
+        Ok(LibraryVerb::Page(Page::To(2)))
+    );
+    assert!(
+        LibraryVerb::parse("page-to", &["0"]).is_err(),
+        "pages count from 1"
+    );
+    assert_eq!(
+        LibraryVerb::parse("form", &["toggle"]),
+        Ok(LibraryVerb::Form(FormCmd::Toggle))
+    );
+    assert_eq!(
+        LibraryVerb::parse("library-stack", &["y"]),
+        Ok(LibraryVerb::Stack(Stack::Y))
+    );
+    assert_eq!(
+        LibraryVerb::parse("library-sort", &["ext", "reverse"]),
+        Ok(LibraryVerb::Sort(Sort::Ext, true))
+    );
     assert!(LibraryVerb::parse("form", &["open"]).is_err());
     assert!(LibraryVerb::parse("library-sort", &["size", "up"]).is_err());
-    assert!(crate::cli::parse_verb("page-next").is_ok(), "--verb reaches the library parser");
+    assert!(
+        crate::cli::parse_verb("page-next").is_ok(),
+        "--verb reaches the library parser"
+    );
 }
 
 /// A library on node tables the way the scene holds it: one flat group node
 /// per file under an identity root (`GroupNodes`), then `attach` moves the
 /// files under their mounts.
-fn attached(files: &[LibFile], s: &crate::config::LibrarySettings) -> (Library, NodeTables, NodeHandle) {
+fn attached(
+    files: &[LibFile],
+    s: &crate::config::LibrarySettings,
+) -> (Library, NodeTables, NodeHandle) {
     let mut lib = Library::new(files.to_vec(), s);
     let mut t = NodeTables::default();
-    let root = t.insert(None, Similarity::IDENTITY, Appearance::IDENTITY).unwrap();
+    let root = t
+        .insert(None, Similarity::IDENTITY, Appearance::IDENTITY)
+        .unwrap();
     let file_nodes: Vec<NodeHandle> = (0..files.len())
         .map(|i| {
             // Whatever the load row was: attach resets it to the identity.
-            let h = t.insert(Some(root), Similarity::from_translation([i as f32 * 7.0, -3.0, 1.0]), Appearance::IDENTITY).unwrap();
+            let h = t
+                .insert(
+                    Some(root),
+                    Similarity::from_translation([i as f32 * 7.0, -3.0, 1.0]),
+                    Appearance::IDENTITY,
+                )
+                .unwrap();
             t.set_group_row(h, Some(i as u32)).unwrap();
             h
         })
@@ -282,14 +399,22 @@ fn attached(files: &[LibFile], s: &crate::config::LibrarySettings) -> (Library, 
 /// sheet → face plate / mount → file card), every node's Transform taken
 /// from the tree's LOCAL row, then bevy's propagation, `sync_all_to_group_
 /// rows` and its mesh extraction — what the renderer drew from.
-fn bevy_reference(lib: &Library, t: &NodeTables, tints: &[[f32; 3]]) -> (Vec<GroupRow>, Vec<MeshInstance>) {
+fn bevy_reference(
+    lib: &Library,
+    t: &NodeTables,
+    tints: &[[f32; 3]],
+) -> (Vec<GroupRow>, Vec<MeshInstance>) {
     use bevy_transform::components::Transform;
     use glam::{Quat, Vec3};
     let n = lib.nodes.as_ref().unwrap();
     let tf = |h: NodeHandle| {
         let l = t.local(h).unwrap();
         let q = l.rotation;
-        Transform { translation: Vec3::from(l.translation), rotation: Quat::from_xyzw(q[0], q[1], q[2], q[3]), scale: Vec3::splat(l.scale) }
+        Transform {
+            translation: Vec3::from(l.translation),
+            rotation: Quat::from_xyzw(q[0], q[1], q[2], q[3]),
+            scale: Vec3::splat(l.scale),
+        }
     };
     let mut scene = SpatialScene::new();
     let root = scene.spawn_root("library_root");
@@ -305,13 +430,31 @@ fn bevy_reference(lib: &Library, t: &NodeTables, tints: &[[f32; 3]]) -> (Vec<Gro
         let sheet = scene.spawn_child(vol_e[fp.dir].unwrap(), tf(n.sheet[i]), "sheet");
         if let Some(face) = &lib.face {
             let (pw, ph) = (face.size[0], face.size[1]);
-            scene.spawn_plate(sheet, "lib:face", Transform::from_xyz(0.0, 0.0, -face.gap), [pw, ph], [-pw / 2.0, -ph / 2.0], face.color);
+            scene.spawn_plate(
+                sheet,
+                "lib:face",
+                Transform::from_xyz(0.0, 0.0, -face.gap),
+                [pw, ph],
+                [-pw / 2.0, -ph / 2.0],
+                face.color,
+            );
         }
         let mount = scene.spawn_child(sheet, tf(n.mount[i]), "mount");
-        scene.spawn_file_card(mount, format!("f{i}"), "", i as u32, tf(n.file[i]), ([0.0; 3], [1.0; 3]), tints[i]);
+        scene.spawn_file_card(
+            mount,
+            format!("f{i}"),
+            "",
+            i as u32,
+            tf(n.file[i]),
+            ([0.0; 3], [1.0; 3]),
+            tints[i],
+        );
     }
     scene.update_transforms();
-    let mut rows: Vec<GroupRow> = tints.iter().map(|t| GroupRow::tinted([0.0; 3], *t)).collect();
+    let mut rows: Vec<GroupRow> = tints
+        .iter()
+        .map(|t| GroupRow::tinted([0.0; 3], *t))
+        .collect();
     scene.sync_all_to_group_rows(&mut rows);
     (rows, scene.mesh_draws().quads.clone())
 }
@@ -322,14 +465,33 @@ fn assert_tree_matches_bevy(lib: &Library, t: &NodeTables, tints: &[[f32; 3]], w
     let (want_rows, want_faces) = bevy_reference(lib, t, tints);
     let got_rows = crate::library::seated_rows(t, n, tints);
     for (i, (g, w)) in got_rows.iter().zip(&want_rows).enumerate() {
-        let (gb, wb): (&[u32; 24], &[u32; 24]) = (bytemuck::cast_ref(&g.cols), bytemuck::cast_ref(&w.cols));
-        assert_eq!(gb[..16], wb[..16], "{what}: file {i}'s group row (cols 0-3): tree {:?} bevy {:?}", &g.cols[..4], &w.cols[..4]);
+        let (gb, wb): (&[u32; 24], &[u32; 24]) =
+            (bytemuck::cast_ref(&g.cols), bytemuck::cast_ref(&w.cols));
+        assert_eq!(
+            gb[..16],
+            wb[..16],
+            "{what}: file {i}'s group row (cols 0-3): tree {:?} bevy {:?}",
+            &g.cols[..4],
+            &w.cols[..4]
+        );
     }
     let spec = lib.face.as_ref().expect("the default settings draw faces");
-    let got_faces: Vec<MeshInstance> = n.sheet.iter().map(|&s| crate::glyph_scene::faces::face_instance(&t.world(s).unwrap().0, spec)).collect();
-    assert_eq!(got_faces.len(), want_faces.len(), "{what}: one face per sheet, in file order");
+    let got_faces: Vec<MeshInstance> = n
+        .sheet
+        .iter()
+        .map(|&s| crate::glyph_scene::faces::face_instance(&t.world(s).unwrap().0, spec))
+        .collect();
+    assert_eq!(
+        got_faces.len(),
+        want_faces.len(),
+        "{what}: one face per sheet, in file order"
+    );
     for (i, (g, w)) in got_faces.iter().zip(&want_faces).enumerate() {
-        assert_eq!(bytemuck::bytes_of(g), bytemuck::bytes_of(w), "{what}: face {i}: tree {g:?} bevy {w:?}");
+        assert_eq!(
+            bytemuck::bytes_of(g),
+            bytemuck::bytes_of(w),
+            "{what}: face {i}: tree {g:?} bevy {w:?}"
+        );
     }
 }
 
@@ -353,7 +515,9 @@ fn the_tree_resolves_the_rows_bevy_composed() {
         file("docs/readme.md", 77.7, 66.6),
         file("docs/n.txt", 0.0, 0.0),
     ];
-    let tints: Vec<[f32; 3]> = (0..files.len()).map(|i| [0.1 * i as f32, 0.5, 0.9]).collect();
+    let tints: Vec<[f32; 3]> = (0..files.len())
+        .map(|i| [0.1 * i as f32, 0.5, 0.9])
+        .collect();
     let (mut lib, mut t, _root) = attached(&files, s);
     assert_tree_matches_bevy(&lib, &t, &tints, "seated");
     // A whole-library form change: every dir and sheet eases.
@@ -365,16 +529,36 @@ fn the_tree_resolves_the_rows_bevy_composed() {
             assert_tree_matches_bevy(&lib, &t, &tints, &format!("splay frame {frame}"));
         }
     }
-    while lib.tick(&mut t, 1.0 / 60.0).is_some_and(|k| k.still_animating) {}
+    while lib
+        .tick(&mut t, 1.0 / 60.0)
+        .is_some_and(|k| k.still_animating)
+    {}
     assert_tree_matches_bevy(&lib, &t, &tints, "splay settled");
     // A directory drag: one local row, the world delta in its parent's frame.
     let zone = lib.zone_node("dir:src/deep").expect("a zone per directory");
-    let d = t.parent_world(zone).unwrap().world_delta_to_local([13.25, -7.5, 0.125]);
+    let d = t
+        .parent_world(zone)
+        .unwrap()
+        .world_delta_to_local([13.25, -7.5, 0.125]);
     let l = t.local(zone).unwrap();
-    t.set_local(zone, Similarity { translation: [l.translation[0] + d[0], l.translation[1] + d[1], l.translation[2] + d[2]], ..l }).unwrap();
+    t.set_local(
+        zone,
+        Similarity {
+            translation: [
+                l.translation[0] + d[0],
+                l.translation[1] + d[1],
+                l.translation[2] + d[2],
+            ],
+            ..l
+        },
+    )
+    .unwrap();
     // A file drag under its scaled mount (E10, through the tree).
     let f = lib.nodes.as_ref().unwrap().file[1];
-    let d = t.parent_world(f).unwrap().world_delta_to_local([2.5, 1.0, 0.0]);
+    let d = t
+        .parent_world(f)
+        .unwrap()
+        .world_delta_to_local([2.5, 1.0, 0.0]);
     t.set_local(f, Similarity::from_translation(d)).unwrap();
     assert_tree_matches_bevy(&lib, &t, &tints, "after the drags");
     lib.page(&t, None, Page::Next);
@@ -391,7 +575,12 @@ fn the_tree_resolves_the_rows_bevy_composed() {
 #[test]
 fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
     let s = &crate::config::settings().library;
-    let files = vec![file("d/a.rs", 50.0, 70.0), file("d/b.rs", 10.0, 10.0), file("d/c.rs", 30.0, 5.0), file("e/x.rs", 40.0, 40.0)];
+    let files = vec![
+        file("d/a.rs", 50.0, 70.0),
+        file("d/b.rs", 10.0, 10.0),
+        file("d/c.rs", 30.0, 5.0),
+        file("e/x.rs", 40.0, 40.0),
+    ];
     let (mut lib, mut t, _root) = attached(&files, s);
 
     let expect = |lib: &Library, f: usize| -> ([f64; 3], f64) {
@@ -402,12 +591,18 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
         let t = [0, 1, 2].map(|a| d[a] + v[a] + fp.slot[a] + fp.fit.mount[a]);
         (t, fp.fit.scale)
     };
-    let world = |t: &NodeTables, lib: &Library, f: usize| t.world(lib.nodes.as_ref().unwrap().file[f]).unwrap().0;
+    let world = |t: &NodeTables, lib: &Library, f: usize| {
+        t.world(lib.nodes.as_ref().unwrap().file[f]).unwrap().0
+    };
     for f in 0..files.len() {
         let (want, sc) = expect(&lib, f);
         let w = world(&t, &lib, f);
         for (a, ta) in want.iter().enumerate() {
-            assert!((f64::from(w.translation[a]) - ta).abs() < 1e-3, "file {f} axis {a}: {} vs {ta}", w.translation[a]);
+            assert!(
+                (f64::from(w.translation[a]) - ta).abs() < 1e-3,
+                "file {f} axis {a}: {} vs {ta}",
+                w.translation[a]
+            );
         }
         assert!((f64::from(w.scale) - sc).abs() < 1e-5, "file {f} scale");
     }
@@ -421,7 +616,12 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
     while let Some(tick) = lib.tick(&mut t, 1.0 / 60.0) {
         frames += 1;
         for h in &tick.moved {
-            moved.insert(sheets.iter().position(|s| s == h).expect("a page turn moves sheets only"));
+            moved.insert(
+                sheets
+                    .iter()
+                    .position(|s| s == h)
+                    .expect("a page turn moves sheets only"),
+            );
         }
         if !tick.still_animating {
             break;
@@ -429,12 +629,19 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
         assert!(frames < 2000, "the ease never settled");
     }
     assert!(!lib.is_animating());
-    assert_eq!(moved.into_iter().collect::<Vec<_>>(), [0, 1, 2], "only the turned volume's sheets moved");
+    assert_eq!(
+        moved.into_iter().collect::<Vec<_>>(),
+        [0, 1, 2],
+        "only the turned volume's sheets moved"
+    );
     for f in 0..files.len() {
         let (want, _) = expect(&lib, f);
         let w = world(&t, &lib, f);
         for (a, ta) in want.iter().enumerate() {
-            assert!((f64::from(w.translation[a]) - ta).abs() < 1e-2, "settled file {f} axis {a}");
+            assert!(
+                (f64::from(w.translation[a]) - ta).abs() < 1e-2,
+                "settled file {f} axis {a}"
+            );
         }
     }
     // Page order: page 2 (b.rs) now fronts at z = 0 in its volume.
@@ -442,7 +649,9 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
     // A settled library does nothing at all.
     assert!(lib.tick(&mut t, 1.0 / 60.0).is_none());
     // A form change retargets every volume when nothing is picked.
-    assert!(lib.form(&t, None, FormCmd::Set(Form::Splay)).contains("2 volume(s)"));
+    assert!(lib
+        .form(&t, None, FormCmd::Set(Form::Splay))
+        .contains("2 volume(s)"));
     assert!(lib.is_animating());
 }
 
@@ -495,17 +704,35 @@ fn a_dragged_directory_keeps_its_place_through_every_replan() {
         settle(&mut twin, &mut tt);
     }
     let want = [0, 1, 2].map(|a| f64::from(d1[a] + d2[a]));
-    let world = |l: &Library, t: &NodeTables, zone: &str| t.world(l.zone_node(zone).unwrap()).unwrap().0.translation;
-    let (g, w) = (world(&lib, &t, "dir:src/deep"), world(&twin, &tt, "dir:src/deep"));
+    let world = |l: &Library, t: &NodeTables, zone: &str| {
+        t.world(l.zone_node(zone).unwrap()).unwrap().0.translation
+    };
+    let (g, w) = (
+        world(&lib, &t, "dir:src/deep"),
+        world(&twin, &tt, "dir:src/deep"),
+    );
     for a in 0..3 {
         let got = f64::from(g[a]) - f64::from(w[a]);
-        assert!((got - want[a]).abs() < 1e-2, "dragged dir axis {a}: {got} from its twin, dragged {}", want[a]);
+        assert!(
+            (got - want[a]).abs() < 1e-2,
+            "dragged dir axis {a}: {got} from its twin, dragged {}",
+            want[a]
+        );
     }
-    let file_world = |l: &Library, t: &NodeTables, f: usize| t.world(l.nodes.as_ref().unwrap().file[f]).unwrap().0.translation;
+    let file_world = |l: &Library, t: &NodeTables, f: usize| {
+        t.world(l.nodes.as_ref().unwrap().file[f])
+            .unwrap()
+            .0
+            .translation
+    };
     let (g, w) = (file_world(&lib, &t, 4), file_world(&twin, &tt, 4));
     for a in 0..3 {
         let got = f64::from(g[a]) - f64::from(w[a]);
-        assert!((got - want[a]).abs() < 1e-2, "file under the dragged dir, axis {a}: {got}, dragged {}", want[a]);
+        assert!(
+            (got - want[a]).abs() < 1e-2,
+            "file under the dragged dir, axis {a}: {got}, dragged {}",
+            want[a]
+        );
     }
     let (g, w) = (world(&lib, &t, "dir:docs"), world(&twin, &tt, "dir:docs"));
     assert_eq!(g, w, "an undragged directory sits where its twin does");

@@ -202,9 +202,8 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
             if !has_fill && !has_stroke {
                 return;
             }
-            let opaque = r.corner_radius_px <= 0.0
-                && fill[3] >= 1.0
-                && (!has_stroke || stroke[3] >= 1.0);
+            let opaque =
+                r.corner_radius_px <= 0.0 && fill[3] >= 1.0 && (!has_stroke || stroke[3] >= 1.0);
             let (dash_px, gap_px) = if r.dash.is_dashed() {
                 (r.dash.dash_px, r.dash.gap_px)
             } else {
@@ -339,7 +338,11 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
                 } else {
                     (0.0, 0.0)
                 };
-                let safe_zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+                let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+                    zoom
+                } else {
+                    1.0
+                };
                 let mut offset_px = 0.0_f32;
                 let n = p.points.len();
                 for i in 0..n {
@@ -375,7 +378,11 @@ pub fn expand_shape(shape: &Shape, zoom: f32, mut emit: impl FnMut(bool, ShapeGp
             } else {
                 (0.0, 0.0)
             };
-            let safe_zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+            let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+                zoom
+            } else {
+                1.0
+            };
             let mut offset_px = 0.0_f32;
             for w in p.points.windows(2) {
                 let (a, b) = (w[0], w[1]);
@@ -435,7 +442,8 @@ pub fn triangulate_polygon(points: &[Vec2]) -> Vec<[Vec2; 3]> {
             clean.push(pt);
         }
     }
-    while clean.len() >= 2 && (clean[0] - *clean.last().expect("non-empty")).length_squared() <= 1e-12
+    while clean.len() >= 2
+        && (clean[0] - *clean.last().expect("non-empty")).length_squared() <= 1e-12
     {
         clean.pop();
     }
@@ -553,7 +561,11 @@ mod tests {
     #[test]
     fn expand_path_is_open_and_runs_its_dashes_on() {
         let path = Shape::Path(PathShape {
-            points: vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 5.0)],
+            points: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 5.0),
+            ],
             z: 1.0,
             color: [0.5, 0.7, 1.0, 0.85],
             width_px: 1.5,

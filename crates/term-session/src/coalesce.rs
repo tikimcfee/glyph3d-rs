@@ -174,7 +174,9 @@ impl Coalescer {
         }
 
         if sync_output && !self.policy.sync_timeout.is_zero() {
-            let deadline = *self.sync_deadline.get_or_insert_with(|| now + self.policy.sync_timeout);
+            let deadline = *self
+                .sync_deadline
+                .get_or_insert_with(|| now + self.policy.sync_timeout);
             if now < deadline {
                 return PublishDecision::WaitUntil(deadline);
             }
@@ -282,9 +284,15 @@ mod tests {
         // The program clears at 30 ms (past the usual 16 ms interval, so it would go out
         // at once) and repaints at 40 ms: held until 20 ms after the repaint.
         c.note_output(ms(30));
-        assert_eq!(c.poll(ms(30), false), PublishDecision::WaitUntil(ms(30) + quiet));
+        assert_eq!(
+            c.poll(ms(30), false),
+            PublishDecision::WaitUntil(ms(30) + quiet)
+        );
         c.note_output(ms(40));
-        assert_eq!(c.poll(ms(45), false), PublishDecision::WaitUntil(ms(40) + quiet));
+        assert_eq!(
+            c.poll(ms(45), false),
+            PublishDecision::WaitUntil(ms(40) + quiet)
+        );
         assert_eq!(c.poll(ms(40) + quiet, false), PublishDecision::PublishNow);
         c.record_published(ms(60));
 
@@ -292,10 +300,7 @@ mod tests {
         for n in (70..150).step_by(10) {
             c.note_output(ms(n));
         }
-        assert_eq!(
-            c.poll(ms(145), false),
-            PublishDecision::WaitUntil(ms(150))
-        );
+        assert_eq!(c.poll(ms(145), false), PublishDecision::WaitUntil(ms(150)));
         assert_eq!(c.poll(ms(150), false), PublishDecision::PublishNow);
         c.record_published(ms(150));
 

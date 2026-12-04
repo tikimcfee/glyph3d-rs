@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wall_core::dock::{
-    DockLayout, DockPanel, DockSide, DockState, PanelKind, PanelSize, dock_layout,
+    dock_layout, DockLayout, DockPanel, DockSide, DockState, PanelKind, PanelSize,
 };
 use wall_core::geom::Point;
 use wall_core::input::Platform;
@@ -33,10 +33,10 @@ use wall_core::menu::{
 use wall_core::model::WallSnapshot;
 use wall_core::palette::{PaletteGroup, PaletteSnapshot, PaletteTerminal};
 use wall_core::sidebar::{
-    SidebarGroup, SidebarInput as CoreSidebarInput, SidebarMode, SidebarTerminal, build_sidebar,
+    build_sidebar, SidebarGroup, SidebarInput as CoreSidebarInput, SidebarMode, SidebarTerminal,
 };
-use wall_core::status::{TermdStatus, chip_look};
-use wall_core::wall::{Wall, WallFrame, help_sections};
+use wall_core::status::{chip_look, TermdStatus};
+use wall_core::wall::{help_sections, Wall, WallFrame};
 
 use super::panels::{
     self, bar_buttons, context_menu, help, palette, selection_bar, settings, status, topbar,
@@ -70,7 +70,13 @@ pub struct Panels {
     last_size_error: Option<String>,
     last_key_frame: Option<u64>,
     cached_help: Option<(Platform, String, Vec<HelpGroup>)>,
-    cached_sidebar: Option<(u64, u64, SidebarMode, Vec<String>, wall_core::sidebar::SidebarModel)>,
+    cached_sidebar: Option<(
+        u64,
+        u64,
+        SidebarMode,
+        Vec<String>,
+        wall_core::sidebar::SidebarModel,
+    )>,
 }
 
 impl Panels {
@@ -91,7 +97,10 @@ impl Panels {
     /// panels, palette, menus) stays put on screen.
     pub fn follows_camera(&self, described: &WallFrame) -> bool {
         self.bar_buttons.hold_target().is_some()
-            || described.terminals.iter().any(|t| t.close_hold_progress.is_some())
+            || described
+                .terminals
+                .iter()
+                .any(|t| t.close_hold_progress.is_some())
             || (!self.wall_dragging && described.title_bars.iter().any(|b| b.hovered))
             || !described.selection_outlines.is_empty()
     }
@@ -114,7 +123,10 @@ impl Panels {
             return true;
         }
         self.bar_buttons.is_holding()
-            || described.terminals.iter().any(|t| t.close_hold_progress.is_some())
+            || described
+                .terminals
+                .iter()
+                .any(|t| t.close_hold_progress.is_some())
             || (!described.selection_outlines.is_empty() && described.lasso.is_none())
             || (!self.wall_dragging && described.title_bars.iter().any(|b| b.hovered))
             || described.palette_open
@@ -160,7 +172,11 @@ impl Panels {
         let dragged = [
             (PanelKind::Sidebar, p.sidebar.side, &self.sidebar.resize),
             (PanelKind::Status, p.status_window.side, &self.status.resize),
-            (PanelKind::Settings, p.settings_panel.side, &self.settings.resize),
+            (
+                PanelKind::Settings,
+                p.settings_panel.side,
+                &self.settings.resize,
+            ),
             (PanelKind::Help, p.help_panel.side, &self.help.resize),
         ];
         let mut any = false;
@@ -188,12 +204,7 @@ impl Panels {
     /// Draw the topbar, hovered title-bar buttons, and every open panel into
     /// `ctx`, returning every emitted `wall.*` / `terminal.*` verb line (including
     /// `wall.palette`) to run through `wall.run` after the pass.
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        wall: &Wall,
-        described: &WallFrame,
-    ) -> Vec<String> {
+    pub fn show(&mut self, ctx: &egui::Context, wall: &Wall, described: &WallFrame) -> Vec<String> {
         let mut out = Vec::new();
         let platform = wall.platform();
         let viewport = panels::safe_viewport_rect(ctx);
@@ -320,10 +331,10 @@ impl Panels {
 
         // 0a. Hovered terminal title-bar buttons (`panels::bar_buttons`), plus
         //     keyboard close-hold progress ring (`⌘X` / `Ctrl+Alt+X`).
-        let key_hold = described
-            .terminals
-            .iter()
-            .find_map(|t| t.close_hold_progress.map(|p| (t.id.as_str(), p as f32, t.body_rect)));
+        let key_hold = described.terminals.iter().find_map(|t| {
+            t.close_hold_progress
+                .map(|p| (t.id.as_str(), p as f32, t.body_rect))
+        });
         let bar_target_id: Option<String> = self
             .bar_buttons
             .hold_target()
@@ -341,10 +352,7 @@ impl Panels {
                     .flatten()
             });
         let bar_screen_rect = bar_target_id.as_deref().and_then(|tid| {
-            let bar = described
-                .title_bars
-                .iter()
-                .find(|b| b.terminal_id == tid)?;
+            let bar = described.title_bars.iter().find(|b| b.terminal_id == tid)?;
             let sbox = described.camera.to_screen_box(
                 bar.rect,
                 described.viewport.w,
@@ -460,12 +468,9 @@ impl Panels {
             },
             &mut out,
         );
-        let chip_pos = topbar_out.termd_chip_rect.map(|r| {
-            egui::pos2(
-                r.min.x,
-                r.min.y + ((r.height() - 22.0) * 0.5).max(0.0),
-            )
-        });
+        let chip_pos = topbar_out
+            .termd_chip_rect
+            .map(|r| egui::pos2(r.min.x, r.min.y + ((r.height() - 22.0) * 0.5).max(0.0)));
 
         let now_ms = epoch_now_ms();
         let restart_ms = wall.config().restart_notice_ms.max(0.0).round() as u64;
@@ -473,12 +478,15 @@ impl Panels {
             described.panels.status_window.open || described.status_notice.is_some();
 
         let sidebar_cache_hit = described.panels.sidebar.open
-            && self.cached_sidebar.as_ref().is_some_and(|(mg, bg, mode, col, _)| {
-                *mg == wall.model().generation()
-                    && *bg == wall.bus_gen()
-                    && *mode == described.panels.sidebar.mode
-                    && *col == described.panels.sidebar.collapsed
-            });
+            && self
+                .cached_sidebar
+                .as_ref()
+                .is_some_and(|(mg, bg, mode, col, _)| {
+                    *mg == wall.model().generation()
+                        && *bg == wall.bus_gen()
+                        && *mode == described.panels.sidebar.mode
+                        && *col == described.panels.sidebar.collapsed
+                });
         let needs_snapshot = self.palette.open
             || described.menu.is_some()
             || (described.panels.sidebar.open && !sidebar_cache_hit)
@@ -662,7 +670,8 @@ impl Panels {
             // agents, so the two agree on what can be attached or managed.
             if matches!(
                 open_menu.target,
-                wall_core::menu::MenuTarget::Agent { .. } | wall_core::menu::MenuTarget::Terminal { .. }
+                wall_core::menu::MenuTarget::Agent { .. }
+                    | wall_core::menu::MenuTarget::Terminal { .. }
             ) {
                 let sb = &described.panels.sidebar;
                 let listed = build_sidebar(&build_core_sidebar_input(
@@ -831,17 +840,19 @@ impl Panels {
         });
         if let Some(tid) = bar_target_id {
             if let Some(bar) = described.title_bars.iter().find(|b| b.terminal_id == tid) {
-                let sbox =
-                    described
-                        .camera
-                        .to_screen_box(bar.rect, described.viewport.w, described.viewport.h);
+                let sbox = described.camera.to_screen_box(
+                    bar.rect,
+                    described.viewport.w,
+                    described.viewport.h,
+                );
                 let bar_egui = egui::Rect::from_min_max(
                     egui::pos2(sbox.left as f32, sbox.top as f32),
                     egui::pos2(sbox.right as f32, sbox.bottom as f32),
                 );
-                if let Some((cluster, [agent, hide, close], _)) =
-                    bar_buttons::button_cluster_rects(bar_egui, wall.config().bar_buttons_min_px as f32)
-                {
+                if let Some((cluster, [agent, hide, close], _)) = bar_buttons::button_cluster_rects(
+                    bar_egui,
+                    wall.config().bar_buttons_min_px as f32,
+                ) {
                     lines.push(format!(
                         "bar_buttons terminal={tid} rect={} agent={} hide={} close={} holding={}",
                         fmt_rect(cluster),
@@ -1031,8 +1042,16 @@ impl Panels {
             "context_menu open={} rect={} items={} chips={}",
             described.menu.is_some(),
             fmt_opt_rect(self.context_menu.last_rect()),
-            if menu_items.is_empty() { "none".to_string() } else { menu_items.join(";") },
-            if chips.is_empty() { "none".to_string() } else { chips.join(";") },
+            if menu_items.is_empty() {
+                "none".to_string()
+            } else {
+                menu_items.join(";")
+            },
+            if chips.is_empty() {
+                "none".to_string()
+            } else {
+                chips.join(";")
+            },
         ));
 
         lines.join("\n")
@@ -1069,7 +1088,10 @@ fn dock_side_name(side: DockSide) -> &'static str {
 }
 
 fn fmt_rect(r: egui::Rect) -> String {
-    format!("{:.2},{:.2},{:.2},{:.2}", r.min.x, r.min.y, r.max.x, r.max.y)
+    format!(
+        "{:.2},{:.2},{:.2},{:.2}",
+        r.min.x, r.min.y, r.max.x, r.max.y
+    )
 }
 
 fn fmt_opt_rect(r: Option<egui::Rect>) -> String {
@@ -1184,12 +1206,7 @@ fn is_palette_chord(platform: Platform, modifiers: egui::Modifiers) -> bool {
     }
 }
 
-fn dock_rect(
-    viewport: egui::Rect,
-    side: DockSide,
-    offset: f64,
-    width: f64,
-) -> Option<egui::Rect> {
+fn dock_rect(viewport: egui::Rect, side: DockSide, offset: f64, width: f64) -> Option<egui::Rect> {
     let w = (width as f32).min(viewport.width().max(1.0));
     let off = offset as f32;
     match side {
@@ -1419,8 +1436,14 @@ mod tests {
 
         // Hover t1's body so `t1.hovered == true` and `topbar` + `bar_buttons` are mounted.
         let term = wall.frame().terminals[0].clone();
-        let sbox = wall.frame().camera.to_screen_box(term.body_rect, 1400.0, 900.0);
-        let body_pt = Point::new(0.5 * (sbox.left + sbox.right), 0.5 * (sbox.top + sbox.bottom));
+        let sbox = wall
+            .frame()
+            .camera
+            .to_screen_box(term.body_rect, 1400.0, 900.0);
+        let body_pt = Point::new(
+            0.5 * (sbox.left + sbox.right),
+            0.5 * (sbox.top + sbox.bottom),
+        );
         wall.pointer_move(
             &PointerEvent {
                 pointer_id: 1,
@@ -1435,7 +1458,10 @@ mod tests {
         );
         let described = wall.frame();
         assert!(described.terminals[0].hovered);
-        assert!(!described.animating, "resting hover must not report wall animating");
+        assert!(
+            !described.animating,
+            "resting hover must not report wall animating"
+        );
 
         // Run a few frames to finish initial Area sizing, then verify egui asks for no further repaint.
         let mut last_delay = std::time::Duration::ZERO;
@@ -1515,7 +1541,10 @@ mod tests {
             &mut panels,
             &mut wall,
         );
-        assert!(shapes_bar > shapes0, "hovered title bar should add bar_buttons shapes");
+        assert!(
+            shapes_bar > shapes0,
+            "hovered title bar should add bar_buttons shapes"
+        );
         let _ = run_pass_at(
             &ctx,
             1.2,
@@ -1759,7 +1788,10 @@ mod tests {
 
         assert!(wall.run("wall.sidebar mode group").text.starts_with("OK"));
         let _ = run_pass_at(&ctx, 1.4, Vec::new(), &mut panels, &mut wall);
-        assert_eq!(panels.sidebar.rows_drawn[0], "g:g-1[workstation=2,far-host=1]");
+        assert_eq!(
+            panels.sidebar.rows_drawn[0],
+            "g:g-1[workstation=2,far-host=1]"
+        );
     }
 
     #[test]
@@ -1794,10 +1826,14 @@ mod tests {
             .find(|t| t.id == "t1")
             .and_then(|t| t.close_hold_progress)
             .expect("keyboard Chord+X hold should set close_hold_progress");
-        assert!(hold_p > 0.4 && hold_p < 0.7, "expected mid-hold progress, got {hold_p}");
+        assert!(
+            hold_p > 0.4 && hold_p < 0.7,
+            "expected mid-hold progress, got {hold_p}"
+        );
 
         let want = egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(0xe5, 0x53, 0x4b));
-        let full = crate::wall::ui::headless_pass(&ctx, 
+        let full = crate::wall::ui::headless_pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -1811,14 +1847,19 @@ mod tests {
                 assert!(verbs.is_empty(), "mount must not emit duplicate wall.close");
             },
         );
-        let has_ring = full.shapes.iter().any(|cs| match &cs.shape {
+        let has_ring = full.shapes.iter().any(|cs| {
+            match &cs.shape {
             egui::Shape::Path(p) => p.stroke.color == want && p.points.len() >= 3,
             egui::Shape::Vec(v) => v.iter().any(|s| {
                 matches!(s, egui::Shape::Path(p) if p.stroke.color == want && p.points.len() >= 3)
             }),
             _ => false,
+        }
         });
-        assert!(has_ring, "expected #e5534b close-hold ring painted during keyboard Chord+X hold");
+        assert!(
+            has_ring,
+            "expected #e5534b close-hold ring painted during keyboard Chord+X hold"
+        );
     }
 
     #[test]
@@ -1839,7 +1880,10 @@ mod tests {
         wall.on_termd_disconnected(false, 2_000);
         wall.on_termd_socket_absent(3_000);
         assert!(
-            wall.frame().status_notice.as_ref().is_some_and(|n| n.dismiss),
+            wall.frame()
+                .status_notice
+                .as_ref()
+                .is_some_and(|n| n.dismiss),
             "expected dismissible Lost outage notice"
         );
 
@@ -1924,13 +1968,29 @@ mod tests {
         assert_eq!((sp.right(), sp.width()), (view_w - sidebar_w, settings_w));
 
         // Drag the sidebar's canvas-facing edge 100 px left.
-        let grip = panels.sidebar.resize.grip_rect(Grip::Left).unwrap().center();
+        let grip = panels
+            .sidebar
+            .resize
+            .grip_rect(Grip::Left)
+            .unwrap()
+            .center();
         let to = grip - egui::vec2(100.0, 0.0);
-        pass(vec![egui::Event::PointerMoved(grip)], &mut panels, &mut wall);
+        pass(
+            vec![egui::Event::PointerMoved(grip)],
+            &mut panels,
+            &mut wall,
+        );
         pass(vec![button(grip, true)], &mut panels, &mut wall);
-        pass(vec![egui::Event::PointerMoved(grip - egui::vec2(40.0, 0.0))], &mut panels, &mut wall);
+        pass(
+            vec![egui::Event::PointerMoved(grip - egui::vec2(40.0, 0.0))],
+            &mut panels,
+            &mut wall,
+        );
         let during = pass(vec![egui::Event::PointerMoved(to)], &mut panels, &mut wall);
-        assert!(during.is_empty(), "nothing is sent while the drag lasts: {during:?}");
+        assert!(
+            during.is_empty(),
+            "nothing is sent while the drag lasts: {during:?}"
+        );
         // The next pass draws with the dragged width: the sidebar is wider,
         // settings has moved over with its edge, and the topbar clears both;
         // the wall's own layout waits for the release.
@@ -1938,9 +1998,15 @@ mod tests {
         let sb = panels.sidebar.last_rect.unwrap();
         assert_eq!((sb.right(), sb.width()), (view_w, sidebar_w + 100.0));
         let sp = panels.settings.last_rect.unwrap();
-        assert_eq!((sp.right(), sp.width()), (view_w - sidebar_w - 100.0, settings_w));
+        assert_eq!(
+            (sp.right(), sp.width()),
+            (view_w - sidebar_w - 100.0, settings_w)
+        );
         let bar = panels.topbar.last_bar_rect.unwrap();
-        assert!(bar.right() <= sp.left(), "topbar {bar:?} under settings {sp:?}");
+        assert!(
+            bar.right() <= sp.left(),
+            "topbar {bar:?} under settings {sp:?}"
+        );
         assert_eq!(wall.frame().panels.dock.widths.sidebar, DOCK_WIDTHS.sidebar);
 
         // Release: the width goes to the wall as a verb, and is stored.
@@ -1949,14 +2015,31 @@ mod tests {
         assert_eq!(wall.store().sidebar().size.dock_width, Some(348.0));
         pass(Vec::new(), &mut panels, &mut wall);
         assert_eq!(panels.sidebar.last_rect.unwrap().width(), 348.0);
-        assert_eq!(wall.frame().panels.dock.offset(wall_core::dock::PanelKind::Settings), 348.0);
+        assert_eq!(
+            wall.frame()
+                .panels
+                .dock
+                .offset(wall_core::dock::PanelKind::Settings),
+            348.0
+        );
         let described = wall.frame();
         let line = panels.format_where(&wall, &described);
-        let sidebar_line = line.lines().find(|l| l.starts_with("panel sidebar ")).unwrap();
-        assert!(sidebar_line.contains(" size=dock=348,float=-x- grips=left:"), "{sidebar_line}");
+        let sidebar_line = line
+            .lines()
+            .find(|l| l.starts_with("panel sidebar "))
+            .unwrap();
+        assert!(
+            sidebar_line.contains(" size=dock=348,float=-x- grips=left:"),
+            "{sidebar_line}"
+        );
 
         // A double click on the edge puts the default back.
-        let grip = panels.sidebar.resize.grip_rect(Grip::Left).unwrap().center();
+        let grip = panels
+            .sidebar
+            .resize
+            .grip_rect(Grip::Left)
+            .unwrap()
+            .center();
         let mut sent = Vec::new();
         for pressed in [true, false, true, false] {
             sent.extend(pass(vec![button(grip, pressed)], &mut panels, &mut wall));
@@ -1977,8 +2060,14 @@ mod tests {
             for other in ["wall.settings", "wall.help", "wall.status", "wall.sidebar"] {
                 let _ = wall.run(format!("{other} close"));
             }
-            assert!(wall.run(format!("{verb} float {} {}", at.0, at.1)).text.starts_with("OK"));
-            assert!(wall.run(format!("{verb} size {} {}", size.0, size.1)).text.starts_with("OK"));
+            assert!(wall
+                .run(format!("{verb} float {} {}", at.0, at.1))
+                .text
+                .starts_with("OK"));
+            assert!(wall
+                .run(format!("{verb} size {} {}", size.0, size.1))
+                .text
+                .starts_with("OK"));
             for _ in 0..3 {
                 pass(Vec::new(), &mut panels, &mut wall);
             }
@@ -1998,19 +2087,38 @@ mod tests {
 
         // A floating panel's right edge, dragged: its place is pinned and
         // its width set; the height it had is kept.
-        let grip = panels.sidebar.resize.grip_rect(Grip::Right).unwrap().center();
+        let grip = panels
+            .sidebar
+            .resize
+            .grip_rect(Grip::Right)
+            .unwrap()
+            .center();
         let to = grip + egui::vec2(70.0, 0.0);
-        pass(vec![egui::Event::PointerMoved(grip)], &mut panels, &mut wall);
+        pass(
+            vec![egui::Event::PointerMoved(grip)],
+            &mut panels,
+            &mut wall,
+        );
         pass(vec![button(grip, true)], &mut panels, &mut wall);
-        pass(vec![egui::Event::PointerMoved(grip + egui::vec2(30.0, 0.0))], &mut panels, &mut wall);
+        pass(
+            vec![egui::Event::PointerMoved(grip + egui::vec2(30.0, 0.0))],
+            &mut panels,
+            &mut wall,
+        );
         pass(vec![egui::Event::PointerMoved(to)], &mut panels, &mut wall);
         let sent = pass(vec![button(to, false)], &mut panels, &mut wall);
         assert_eq!(
             sent,
-            vec!["wall.sidebar float 700 80".to_string(), "wall.sidebar size 400".to_string()]
+            vec![
+                "wall.sidebar float 700 80".to_string(),
+                "wall.sidebar size 400".to_string()
+            ]
         );
         let stored = wall.store().sidebar().size;
-        assert_eq!((stored.float_width, stored.float_height), (Some(400.0), Some(350.0)));
+        assert_eq!(
+            (stored.float_width, stored.float_height),
+            (Some(400.0), Some(350.0))
+        );
 
         // The palette is as wide as it was sized, and stays centred.
         let _ = wall.run("wall.sidebar close");
@@ -2025,7 +2133,10 @@ mod tests {
         let described = wall.frame();
         let line = panels.format_where(&wall, &described);
         let palette_line = line.lines().find(|l| l.starts_with("palette ")).unwrap();
-        assert!(palette_line.contains(" size=dock=-,float=700x380 grips=left:"), "{palette_line}");
+        assert!(
+            palette_line.contains(" size=dock=-,float=700x380 grips=left:"),
+            "{palette_line}"
+        );
     }
 
     #[test]
@@ -2061,7 +2172,11 @@ mod tests {
         // A click on a line of its list goes to the wall as the verb, and
         // the wall's store holds the choice.
         let line = panels.settings.section_rects["selection"].center();
-        pass(vec![egui::Event::PointerMoved(line)], &mut panels, &mut wall);
+        pass(
+            vec![egui::Event::PointerMoved(line)],
+            &mut panels,
+            &mut wall,
+        );
         pass(vec![button(line, true)], &mut panels, &mut wall);
         let sent = pass(vec![button(line, false)], &mut panels, &mut wall);
         assert_eq!(sent, vec!["wall.settings section selection".to_string()]);
@@ -2079,7 +2194,10 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("panel settings "))
             .unwrap();
-        assert!(line.contains(" section=selection sections=terminals:"), "{line}");
+        assert!(
+            line.contains(" section=selection sections=terminals:"),
+            "{line}"
+        );
         assert!(line.contains(" items=6 "), "{line}");
 
         // Closed and opened again, it is where it was left.
@@ -2120,7 +2238,10 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         for (chip, layout) in [("layout.split", "split"), ("layout.freeform", "freeform")] {
-            assert!(wall.run(format!("wall.menu group {gid} 300 200")).text.starts_with("OK"));
+            assert!(wall
+                .run(format!("wall.menu group {gid} 300 200"))
+                .text
+                .starts_with("OK"));
             pass(Vec::new(), &mut panels, &mut wall);
             pass(Vec::new(), &mut panels, &mut wall);
             let at = panels
@@ -2205,7 +2326,11 @@ mod tests {
         let sent = click(row, right, &mut panels, &mut wall, &mut pass);
         assert_eq!(
             sent,
-            vec![format!("wall.menu row t2 {} {}", row.x.round(), row.y.round())]
+            vec![format!(
+                "wall.menu row t2 {} {}",
+                row.x.round(),
+                row.y.round()
+            )]
         );
         assert_eq!(
             wall.menu().map(|m| m.target.clone()),
@@ -2218,7 +2343,15 @@ mod tests {
         pass(Vec::new(), &mut panels, &mut wall);
         // (`item_rects` holds the rows a click runs: not the rename field
         // or the rows of choices.)
-        for id in ["paste", "frame", "select", "split-right", "redraw", "hide", "close"] {
+        for id in [
+            "paste",
+            "frame",
+            "select",
+            "split-right",
+            "redraw",
+            "hide",
+            "close",
+        ] {
             assert!(
                 panels.context_menu.item_rects.contains_key(id),
                 "no '{id}' in the row's menu: {:?}",
@@ -2229,7 +2362,10 @@ mod tests {
         // `hide`, from the menu: the terminal is hidden and the menu closes.
         let hide = panels.context_menu.item_rects["hide"].center();
         let sent = click(hide, left, &mut panels, &mut wall, &mut pass);
-        assert_eq!(sent, vec!["wall.hide t2".to_string(), "wall.menu close".to_string()]);
+        assert_eq!(
+            sent,
+            vec!["wall.hide t2".to_string(), "wall.menu close".to_string()]
+        );
         assert!(wall.store().hidden("t2"));
         assert!(wall.menu().is_none());
         pass(Vec::new(), &mut panels, &mut wall);
@@ -2250,7 +2386,10 @@ mod tests {
         assert_eq!(ids, ["close", "show"]);
         let show = panels.context_menu.item_rects["show"].center();
         let sent = click(show, left, &mut panels, &mut wall, &mut pass);
-        assert_eq!(sent, vec!["wall.show t2".to_string(), "wall.menu close".to_string()]);
+        assert_eq!(
+            sent,
+            vec!["wall.show t2".to_string(), "wall.menu close".to_string()]
+        );
         assert!(!wall.store().hidden("t2"));
         pass(Vec::new(), &mut panels, &mut wall);
 
@@ -2265,7 +2404,10 @@ mod tests {
             .expect("probe has a row of its own");
         let sent = click(rect.center(), right, &mut panels, &mut wall, &mut pass);
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with(&format!("wall.menu agent {target} ")), "{sent:?}");
+        assert!(
+            sent[0].starts_with(&format!("wall.menu agent {target} ")),
+            "{sent:?}"
+        );
         assert!(matches!(
             wall.menu().map(|m| &m.target),
             Some(MenuTarget::Agent { .. })
@@ -2283,18 +2425,21 @@ mod tests {
         assert_eq!(ids, ["agent-cleanup", "attach", "attach-view"]);
         // `app.where` names the menu's target as a row or an agent.
         let described = wall.frame();
-        let report = crate::wall::script::format_where(
-            &described,
-            Point::new(0.0, 0.0),
-            wall.platform(),
+        let report =
+            crate::wall::script::format_where(&described, Point::new(0.0, 0.0), wall.platform());
+        assert!(
+            report.contains(&format!("menu agent:{target} at=")),
+            "{report}"
         );
-        assert!(report.contains(&format!("menu agent:{target} at=")), "{report}");
 
         let attach = panels.context_menu.item_rects["attach-view"].center();
         let sent = click(attach, left, &mut panels, &mut wall, &mut pass);
         assert_eq!(
             sent,
-            vec![format!("wall.attach {target} view"), "wall.menu close".to_string()]
+            vec![
+                format!("wall.attach {target} view"),
+                "wall.menu close".to_string()
+            ]
         );
         assert!(wall.menu().is_none());
     }

@@ -55,10 +55,19 @@ impl ChunkRanges {
         let mut ranges = Vec::with_capacity(pairs.len());
         starts.push(0);
         for k in 0..chunk_count {
-            ranges.extend(pairs.iter().filter(|(c, _)| *c == k).map(|(_, r)| r.clone()));
+            ranges.extend(
+                pairs
+                    .iter()
+                    .filter(|(c, _)| *c == k)
+                    .map(|(_, r)| r.clone()),
+            );
             starts.push(ranges.len());
         }
-        assert_eq!(ranges.len(), pairs.len(), "every glyph range names a chunk below {chunk_count}");
+        assert_eq!(
+            ranges.len(),
+            pairs.len(),
+            "every glyph range names a chunk below {chunk_count}"
+        );
         Self { ranges, starts }
     }
 
@@ -81,7 +90,9 @@ impl ChunkRanges {
 
     /// (chunk, range) pairs in record order (the wgpu glyph pass's form).
     pub fn pairs(&self) -> Vec<(u32, Range<u32>)> {
-        (0..self.chunk_count()).flat_map(|k| self.chunk(k).iter().map(move |r| (k as u32, r.clone()))).collect()
+        (0..self.chunk_count())
+            .flat_map(|k| self.chunk(k).iter().map(move |r| (k as u32, r.clone())))
+            .collect()
     }
 
     /// Ranges over every chunk.
@@ -197,7 +208,11 @@ impl GlyphScene {
         let (plan, group_runs) = self.nodes.prepare();
         // The library's page faces follow their sheets' resolved worlds: the
         // faces of the sheets the resolve reached (faces.rs).
-        let face_runs = self.library_faces.as_ref().map(|f| f.prepare(&self.nodes.tables(), &plan)).unwrap_or_default();
+        let face_runs = self
+            .library_faces
+            .as_ref()
+            .map(|f| f.prepare(&self.nodes.tables(), &plan))
+            .unwrap_or_default();
         let aspect = width as f32 / height.max(1) as f32;
         self.viewport.set((width, height));
         let frame = self.camera_frame(t, aspect);
@@ -242,8 +257,14 @@ impl GlyphScene {
             _pad1: 0,
         };
         let env = self.environment.is_on().then(|| {
-            let env_cam = EnvCamera { eye: frame.eye.as_dvec3(), vp_rel: frame.view_proj_rel, far: frame.far, fit: self.fit };
-            self.environment.frame_uniform(&env_cam, self.environment.ground_y(self.scene_min_y))
+            let env_cam = EnvCamera {
+                eye: frame.eye.as_dvec3(),
+                vp_rel: frame.view_proj_rel,
+                far: frame.far,
+                fit: self.fit,
+            };
+            self.environment
+                .frame_uniform(&env_cam, self.environment.ground_y(self.scene_min_y))
         });
 
         // --- Stage F: CPU segment cull (frustum + LOD) --------------------
@@ -269,12 +290,29 @@ impl GlyphScene {
             let phase_draws = match &cull.tree {
                 // A library load: top-down over the transform tree, the flat
                 // cull's draws without a per-file box write per move.
-                Some(tree) => tree.borrow_mut().cull(&self.nodes.tables(), cull, &view, chunk_cap, chunk_count),
-                None => cull_segments(&cull.segments, &cull.hidden, &cull.em_scale, &view, chunk_cap, chunk_count),
+                Some(tree) => tree.borrow_mut().cull(
+                    &self.nodes.tables(),
+                    cull,
+                    &view,
+                    chunk_cap,
+                    chunk_count,
+                ),
+                None => cull_segments(
+                    &cull.segments,
+                    &cull.hidden,
+                    &cull.em_scale,
+                    &view,
+                    chunk_cap,
+                    chunk_count,
+                ),
             };
             cull_ms = cull_t0.elapsed().as_secs_f32() * 1000.0;
             if std::env::var_os("GLYPH_CULL_DEBUG").is_some() && t == 0.0 {
-                let insts: u64 = phase_draws.glyph_ranges.iter().map(|(_, r)| (r.end - r.start) as u64).sum();
+                let insts: u64 = phase_draws
+                    .glyph_ranges
+                    .iter()
+                    .map(|(_, r)| (r.end - r.start) as u64)
+                    .sum();
                 println!(
                     "CULLDBG glyph draws={} instances={} | backdrops={}",
                     phase_draws.glyph_ranges.len(),
@@ -286,7 +324,13 @@ impl GlyphScene {
         } else {
             PhaseDraws {
                 backdrops: Vec::new(),
-                glyph_ranges: self.field.chunk_glyph_counts().iter().enumerate().map(|(c, &n)| (c as u32, 0..n)).collect(),
+                glyph_ranges: self
+                    .field
+                    .chunk_glyph_counts()
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &n)| (c as u32, 0..n))
+                    .collect(),
             }
         };
         let glyph_ranges = ChunkRanges::from_pairs(&phase_draws.glyph_ranges, chunk_count);
@@ -294,32 +338,59 @@ impl GlyphScene {
         // The library's regions: the cull's refits re-pad their boxes, and
         // the regions whose box changed or whose directory resolved are
         // composed with their directories' worlds.
-        let (region_cost, region_runs) = match (&self.library_regions, self.cull.as_ref().and_then(|c| c.tree.as_ref())) {
-            (Some(regions), Some(tree)) => regions.prepare(&mut tree.borrow_mut(), &self.nodes.tables(), Some(&plan)),
+        let (region_cost, region_runs) = match (
+            &self.library_regions,
+            self.cull.as_ref().and_then(|c| c.tree.as_ref()),
+        ) {
+            (Some(regions), Some(tree)) => {
+                regions.prepare(&mut tree.borrow_mut(), &self.nodes.tables(), Some(&plan))
+            }
             _ => (RegionCost::default(), Vec::new()),
         };
 
         let selection = self.selection.as_ref().map(|sel| FrameSelection {
             ranges: match sel {
-                Selection::Glyph { chunk, local } => ChunkRanges::from_pairs(&[(*chunk, *local..*local + 1)], self.field.chunk_count()),
+                Selection::Glyph { chunk, local } => ChunkRanges::from_pairs(
+                    &[(*chunk, *local..*local + 1)],
+                    self.field.chunk_count(),
+                ),
                 // Per-chunk split — the same math cull_segments uses.
-                Selection::Segment { slot_base, slot_count } => {
-                    let pairs: Vec<(u32, Range<u32>)> = glyph_field::split_at_chunks(*slot_base, *slot_count, self.field.chunk_capacity())
-                        .filter(|(chunk, _, _)| *chunk < self.field.chunk_count())
-                        .map(|(chunk, local, _)| (chunk, local))
-                        .collect();
+                Selection::Segment {
+                    slot_base,
+                    slot_count,
+                } => {
+                    let pairs: Vec<(u32, Range<u32>)> = glyph_field::split_at_chunks(
+                        *slot_base,
+                        *slot_count,
+                        self.field.chunk_capacity(),
+                    )
+                    .filter(|(chunk, _, _)| *chunk < self.field.chunk_count())
+                    .map(|(chunk, local, _)| (chunk, local))
+                    .collect();
                     ChunkRanges::from_pairs(&pairs, self.field.chunk_count())
                 }
             },
             tint: crate::config::settings().glyph_scene.selection_tint,
         });
 
-        self.sync_probe(&frame.eye, &glyph_ranges, phase_draws.backdrops.len(), cull_ms);
+        self.sync_probe(
+            &frame.eye,
+            &glyph_ranges,
+            phase_draws.backdrops.len(),
+            cull_ms,
+        );
 
         let meshes = self.controller.as_ref().map(|ctrl| ctrl.scene.mesh_draws());
         let costs = FrameCosts {
             rows: self.nodes.last_flush().0,
-            faces: if face_runs.is_empty() { UploadCost::default() } else { self.library_faces.as_ref().map(|f| f.last_update()).unwrap_or_default() },
+            faces: if face_runs.is_empty() {
+                UploadCost::default()
+            } else {
+                self.library_faces
+                    .as_ref()
+                    .map(|f| f.last_update())
+                    .unwrap_or_default()
+            },
             regions: region_cost,
             cull_ms,
             library: self.library_tick_ms.replace((0.0, 0.0)),
@@ -338,7 +409,11 @@ impl GlyphScene {
             regions: self.library_regions.as_ref().map(|r| r.image()),
             region_runs,
             region_params: self.library_regions.as_ref().map(|r| r.params()),
-            picked_region: self.library_regions.as_ref().and_then(|r| r.picked()).map(|r| r as usize),
+            picked_region: self
+                .library_regions
+                .as_ref()
+                .and_then(|r| r.picked())
+                .map(|r| r as usize),
             params_generation: self.params_generation.get(),
             params: self.params.get(),
             groups_generation: self.nodes.generation(),
@@ -366,7 +441,13 @@ impl GlyphScene {
     /// this frame's ACTUAL products; the pick line is the same string
     /// format_pick produces for the stdout log; the K4 cull counters are
     /// the same sums GLYPH_CULL_DEBUG prints (zeros under --no-cull).
-    fn sync_probe(&self, eye: &glam::Vec3, glyph_ranges: &ChunkRanges, backdrops: usize, cull_ms: f32) {
+    fn sync_probe(
+        &self,
+        eye: &glam::Vec3,
+        glyph_ranges: &ChunkRanges,
+        backdrops: usize,
+        cull_ms: f32,
+    ) {
         let Some(probe) = &self.ui_probe else { return };
         let mut p = probe.borrow_mut();
         p.camera_mode = Some(self.camera_mode);
@@ -374,7 +455,10 @@ impl GlyphScene {
         p.yaw = self.fly.yaw;
         p.pitch = self.fly.pitch;
         p.environment = self.environment.mode.get();
-        p.last_pick = self.picked.as_ref().map(|h| format_pick(h, self.views.group_row(h.view)));
+        p.last_pick = self
+            .picked
+            .as_ref()
+            .map(|h| format_pick(h, self.views.group_row(h.view)));
         p.selection = self.selection.as_ref().map(Selection::describe);
         p.pick_key = self.picked.as_ref().map(|h| match &h.glyph {
             Some(g) => format!("{} byte {}", h.rel_path, g.byte_off),
@@ -392,30 +476,51 @@ impl GlyphScene {
         });
         p.carrel = self.controller.as_ref().and_then(|ctrl| {
             let carrel_e = ctrl.active_carrel?;
-            let carrel_comp = ctrl.scene.world.get::<crate::spatial_scene::AgentCarrel>(carrel_e)?;
+            let carrel_comp = ctrl
+                .scene
+                .world
+                .get::<crate::spatial_scene::AgentCarrel>(carrel_e)?;
             let session = ctrl.session.as_ref()?;
             let prompt = session.turn_prompt(carrel_comp.active_turn).unwrap_or("—");
-            let touched = if let Some(desk) = ctrl.scene.world.get::<crate::spatial_scene::workdesk::Workdesk>(carrel_comp.workdesk_entity) {
-                let mut files: Vec<(String, usize, usize)> = desk.file_stacks.iter().map(|(path, &stack_e)| {
-                    let (act, cnt) = if let Some(st) = ctrl.scene.world.get::<crate::spatial_scene::workdesk::FileRevisionStack>(stack_e) {
-                        (st.active_revision, st.revision_count)
-                    } else {
-                        (0, 0)
-                    };
-                    (path.clone(), act, cnt)
-                }).collect();
+            let touched = if let Some(desk) =
+                ctrl.scene
+                    .world
+                    .get::<crate::spatial_scene::workdesk::Workdesk>(carrel_comp.workdesk_entity)
+            {
+                let mut files: Vec<(String, usize, usize)> = desk
+                    .file_stacks
+                    .iter()
+                    .map(|(path, &stack_e)| {
+                        let (act, cnt) = if let Some(st) =
+                            ctrl.scene
+                                .world
+                                .get::<crate::spatial_scene::workdesk::FileRevisionStack>(stack_e)
+                        {
+                            (st.active_revision, st.revision_count)
+                        } else {
+                            (0, 0)
+                        };
+                        (path.clone(), act, cnt)
+                    })
+                    .collect();
                 files.sort_by(|a, b| a.0.cmp(&b.0));
                 files
             } else {
                 Vec::new()
             };
             let events = session.linearize_events(ctrl.revision_engine.as_ref());
-            let beat_summary = events.get(carrel_comp.active_beat).map(|e| e.summary()).unwrap_or_default();
+            let beat_summary = events
+                .get(carrel_comp.active_beat)
+                .map(|e| e.summary())
+                .unwrap_or_default();
 
             let total_items = carrel_comp.beat_count;
             let limit = carrel_comp.layout_options.deck_window_limit.max(1);
             let max_deck_scroll = total_items.saturating_sub(limit);
-            let k = carrel_comp.layout_options.deck_scroll_offset.min(max_deck_scroll);
+            let k = carrel_comp
+                .layout_options
+                .deck_scroll_offset
+                .min(max_deck_scroll);
             let m = limit.min(total_items.saturating_sub(k));
             let window_item_range = if total_items > 0 && m > 0 {
                 let newest = total_items - k;
@@ -425,9 +530,21 @@ impl GlyphScene {
                 (0, 0)
             };
 
-            let max_desk_scroll = ctrl.revision_engine.as_ref().map(|re| {
-                re.all_histories().values().map(|h| h.revisions.len().saturating_sub(carrel_comp.layout_options.desk_revision_limit.max(1))).max().unwrap_or(0)
-            }).unwrap_or(0);
+            let max_desk_scroll = ctrl
+                .revision_engine
+                .as_ref()
+                .map(|re| {
+                    re.all_histories()
+                        .values()
+                        .map(|h| {
+                            h.revisions.len().saturating_sub(
+                                carrel_comp.layout_options.desk_revision_limit.max(1),
+                            )
+                        })
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
 
             Some(crate::glyph_scene::UiCarrelState {
                 session_id: carrel_comp.session_id.clone(),
@@ -457,12 +574,19 @@ impl GlyphScene {
         p.field_mode = Some(self.field.mode());
         p.cull_cpu_ms = cull_ms;
         p.segments = self.cull.as_ref().map_or(0, |c| c.segments.len());
-        p.hidden_segments = self.cull.as_ref().map_or(0, |c| c.hidden.iter().filter(|h| **h).count());
+        p.hidden_segments = self
+            .cull
+            .as_ref()
+            .map_or(0, |c| c.hidden.iter().filter(|h| **h).count());
         // The layout dial's readout: the field's depth extent over the
         // segment table (per frame, so group z-moves show too). None
         // under --no-cull — no segment table to measure.
         p.z_extent = self.cull.as_ref().map(|c| {
-            c.segments.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], s| [lo.min(s.min[2]), hi.max(s.max[2])])
+            c.segments
+                .iter()
+                .fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], s| {
+                    [lo.min(s.min[2]), hi.max(s.max[2])]
+                })
         });
         // K5: refresh the browser's dynamic row state (world pose under
         // the live group TRS, hidden, tint) for the rows the browser drew
@@ -478,8 +602,13 @@ impl GlyphScene {
                 st.file_dyn = vec![UiFileDyn::default(); st.files.len()];
             }
             for &i in &st.browser_rows {
-                let (Some(r), Some(slot)) = (st.files.get(i), st.file_dyn.get_mut(i)) else { continue };
-                let (Some(g), Some((o, s))) = (self.nodes.row(r.group_id), self.nodes.world_offset_scale(r.group_id)) else {
+                let (Some(r), Some(slot)) = (st.files.get(i), st.file_dyn.get_mut(i)) else {
+                    continue;
+                };
+                let (Some(g), Some((o, s))) = (
+                    self.nodes.row(r.group_id),
+                    self.nodes.world_offset_scale(r.group_id),
+                ) else {
                     *slot = UiFileDyn::default();
                     continue;
                 };

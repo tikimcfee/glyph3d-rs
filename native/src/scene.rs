@@ -81,7 +81,11 @@ pub trait SceneLike {
     /// wgpu type (`glyph_scene::FrameData`): what every renderer draws.
     /// None for a scene without one (the quad demo, which its own renderer
     /// draws).
-    fn prepare_frame(&self, _viewport: (u32, u32), _t: f32) -> Option<crate::glyph_scene::FrameData<'_>> {
+    fn prepare_frame(
+        &self,
+        _viewport: (u32, u32),
+        _t: f32,
+    ) -> Option<crate::glyph_scene::FrameData<'_>> {
         None
     }
 
@@ -162,7 +166,11 @@ pub trait SceneLike {
     #[cfg(feature = "wgpu")]
     /// The scene's draw on a wgpu device, drawing into `color_format`.
     /// Built after the scene, and again for every scene a relayout builds.
-    fn make_renderer(&self, ctx: &GpuContext, color_format: wgpu::TextureFormat) -> Box<dyn SceneRenderer>;
+    fn make_renderer(
+        &self,
+        ctx: &GpuContext,
+        color_format: wgpu::TextureFormat,
+    ) -> Box<dyn SceneRenderer>;
 }
 
 #[cfg(feature = "wgpu")]
@@ -173,7 +181,14 @@ pub trait SceneRenderer {
     fn depth_format(&self) -> wgpu::TextureFormat;
     /// Upload what `scene`'s frame at `t` changed and encode it into
     /// `encoder`, at `target`'s size.
-    fn render(&mut self, ctx: &GpuContext, encoder: &mut wgpu::CommandEncoder, target: &FrameTarget<'_>, scene: &dyn SceneLike, t: f32);
+    fn render(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &FrameTarget<'_>,
+        scene: &dyn SceneLike,
+        t: f32,
+    );
     /// Stage G debug: read back the device's slot words at a global slot
     /// (partial-upload verification, `GLYPH_G_DUMP`). Default no-op.
     fn debug_dump_instances(&self, _ctx: &GpuContext, _slot: u64, _out: &mut [u32]) {}
@@ -389,7 +404,11 @@ impl DemoRenderer {
     fn camera(&self, t: f32, aspect: f32) -> Mat4 {
         let c = &crate::config::settings().quad_demo;
         let angle = t * c.orbit_rate;
-        let eye = Vec3::new(c.orbit_radius * angle.cos(), c.orbit_height, c.orbit_radius * angle.sin());
+        let eye = Vec3::new(
+            c.orbit_radius * angle.cos(),
+            c.orbit_height,
+            c.orbit_radius * angle.sin(),
+        );
         let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
         let proj = glam::camera::rh::proj::directx::perspective(
             c.fov_y_deg.to_radians(),
@@ -477,7 +496,11 @@ impl SceneLike for DemoScene {
         INSTANCE_COUNT
     }
     #[cfg(feature = "wgpu")]
-    fn make_renderer(&self, ctx: &GpuContext, color_format: wgpu::TextureFormat) -> Box<dyn SceneRenderer> {
+    fn make_renderer(
+        &self,
+        ctx: &GpuContext,
+        color_format: wgpu::TextureFormat,
+    ) -> Box<dyn SceneRenderer> {
         Box::new(DemoRenderer::new(ctx, color_format))
     }
 }
@@ -487,7 +510,14 @@ impl SceneRenderer for DemoRenderer {
     fn depth_format(&self) -> wgpu::TextureFormat {
         self.depth_format
     }
-    fn render(&mut self, ctx: &GpuContext, encoder: &mut wgpu::CommandEncoder, target: &FrameTarget<'_>, _scene: &dyn SceneLike, t: f32) {
+    fn render(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &FrameTarget<'_>,
+        _scene: &dyn SceneLike,
+        t: f32,
+    ) {
         // Delegate to the inherent implementation.
         DemoRenderer::render(self, ctx, encoder, target, t);
     }

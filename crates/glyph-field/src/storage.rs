@@ -24,7 +24,6 @@ pub(crate) const SLOT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
 
-
 /// A queued write's staging range, handed to the rayon worker that fills
 /// it. wgpu-types 30 makes `WriteOnly<T>` `Send` for a sized `T` only, so a
 /// range of bytes is not, though it is exclusive access to them as a
@@ -107,7 +106,11 @@ impl<S: SlotRecord> SlotStorage<S> {
                 .enumerate()
                 .map(|(i, block)| {
                     let k = b * per_batch + i;
-                    let label = if n == 1 { labels.buffers.to_string() } else { format!("{} {k}/{n}", labels.buffers) };
+                    let label = if n == 1 {
+                        labels.buffers.to_string()
+                    } else {
+                        format!("{} {k}/{n}", labels.buffers)
+                    };
                     let bytes = std::mem::size_of_val::<[u32]>(block) as wgpu::BufferAddress;
                     device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(&label),
@@ -120,28 +123,49 @@ impl<S: SlotRecord> SlotStorage<S> {
             let mut views: Vec<wgpu::QueueWriteBufferView> = buffers
                 .iter()
                 .map(|buffer| {
-                    let size = wgpu::BufferSize::new(buffer.size()).expect("a host block holds at least one slot");
-                    queue.write_buffer_with(buffer, 0, size).expect("a slot buffer takes a write of its whole size")
+                    let size = wgpu::BufferSize::new(buffer.size())
+                        .expect("a host block holds at least one slot");
+                    queue
+                        .write_buffer_with(buffer, 0, size)
+                        .expect("a slot buffer takes a write of its whole size")
                 })
                 .collect();
-            let ranges: Vec<StagingRange<'_>> = views.iter_mut().map(|view| StagingRange(view.slice(..))).collect();
-            ranges.into_par_iter().zip(batch.par_iter()).for_each(|(StagingRange(mut range), block)| {
-                range.copy_from_slice(bytemuck::cast_slice(block));
-            });
+            let ranges: Vec<StagingRange<'_>> = views
+                .iter_mut()
+                .map(|view| StagingRange(view.slice(..)))
+                .collect();
+            ranges.into_par_iter().zip(batch.par_iter()).for_each(
+                |(StagingRange(mut range), block)| {
+                    range.copy_from_slice(bytemuck::cast_slice(block));
+                },
+            );
             // A view queues its copy into its buffer when it drops.
             drop(views);
             for (i, buffer) in buffers.into_iter().enumerate() {
-                chunks.push(SlotChunk { buffer, offset: 0, slots: slots.block_len(b * per_batch + i) as u32 });
+                chunks.push(SlotChunk {
+                    buffer,
+                    offset: 0,
+                    slots: slots.block_len(b * per_batch + i) as u32,
+                });
             }
             // An empty submit carries the batch's staging copies; waiting on
             // the one before frees that batch's staging buffers.
             let submitted = queue.submit([]);
             if let Some(previous) = in_flight.replace(submitted) {
-                crate::wait_for(device, Some(previous), wait_limit, "the host-block upload's previous batch");
+                crate::wait_for(
+                    device,
+                    Some(previous),
+                    wait_limit,
+                    "the host-block upload's previous batch",
+                );
             }
         }
         let chunk_counts = chunks.iter().map(|c| c.slots).collect();
-        let uploaded = RefCell::new((0..slots.blocks().len()).map(|k| slots.version(k)).collect());
+        let uploaded = RefCell::new(
+            (0..slots.blocks().len())
+                .map(|k| slots.version(k))
+                .collect(),
+        );
         Self {
             chunks,
             chunk_counts,
@@ -158,11 +182,19 @@ impl<S: SlotRecord> SlotStorage<S> {
     /// blocks, same shape: the field never resizes.
     pub fn sync(&self, queue: &wgpu::Queue, slots: &HostSlots) {
         let mut uploaded = self.uploaded.borrow_mut();
-        assert_eq!(uploaded.len(), slots.blocks().len(), "the host blocks are the ones the buffers were built from");
+        assert_eq!(
+            uploaded.len(),
+            slots.blocks().len(),
+            "the host blocks are the ones the buffers were built from"
+        );
         for (k, done) in uploaded.iter_mut().enumerate() {
             let now = slots.version(k);
             if *done != now {
-                queue.write_buffer(&self.chunks[k].buffer, 0, bytemuck::cast_slice(&slots.blocks()[k]));
+                queue.write_buffer(
+                    &self.chunks[k].buffer,
+                    0,
+                    bytemuck::cast_slice(&slots.blocks()[k]),
+                );
                 *done = now;
             }
         }
@@ -189,6 +221,9 @@ impl<S: SlotRecord> SlotStorage<S> {
     pub fn address(&self, slot: u32, field_offset: u64) -> (&wgpu::Buffer, u64) {
         let chunk = &self.chunks[(slot / self.chunk_capacity) as usize];
         let local = (slot % self.chunk_capacity) as u64;
-        (&chunk.buffer, chunk.offset + local * Self::SLOT_BYTES + field_offset)
+        (
+            &chunk.buffer,
+            chunk.offset + local * Self::SLOT_BYTES + field_offset,
+        )
     }
 }

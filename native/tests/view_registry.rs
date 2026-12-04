@@ -92,7 +92,9 @@ fn difference(a: &image::RgbaImage, b: &image::RgbaImage) -> (usize, Option<(u32
 /// `pick: <file> view=<v> group=<g> ...` → (v, g), for each pick line.
 fn picked_views_and_groups(stdout: &str) -> Vec<(String, u32, u32)> {
     let field = |line: &str, key: &str| -> Option<u32> {
-        line.split_whitespace().find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok())
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+            .and_then(|v| v.parse().ok())
     };
     stdout
         .lines()
@@ -115,23 +117,54 @@ struct Case {
 const ALL_FIELDS: &[&str] = &["derived"];
 
 const CASES: &[Case] = &[
-    Case { name: "repo-wide", args: &[], fields: ALL_FIELDS },
+    Case {
+        name: "repo-wide",
+        args: &[],
+        fields: ALL_FIELDS,
+    },
     Case {
         name: "repo-highlight",
-        args: &["--focus-file", "alpha.rs", "--zoom", "1", "--highlight", "fixtures/highlight-alpha.tsv"],
+        args: &[
+            "--focus-file",
+            "alpha.rs",
+            "--zoom",
+            "1",
+            "--highlight",
+            "fixtures/highlight-alpha.tsv",
+        ],
         fields: ALL_FIELDS,
     },
     Case {
         name: "verbs",
         args: &[
-            "--pick-file", "long.md", "--verb", "hide-group",
-            "--pick-file", "alpha.rs", "--pick-row", "3", "--pick-col", "8",
-            "--verb", "recolor-line e01010", "--verb", "set-glyph-background 1010e0",
-            "--pick-file", "deep.py", "--verb", "tint-group ff3333", "--verb", "move-group 4 -3 0",
+            "--pick-file",
+            "long.md",
+            "--verb",
+            "hide-group",
+            "--pick-file",
+            "alpha.rs",
+            "--pick-row",
+            "3",
+            "--pick-col",
+            "8",
+            "--verb",
+            "recolor-line e01010",
+            "--verb",
+            "set-glyph-background 1010e0",
+            "--pick-file",
+            "deep.py",
+            "--verb",
+            "tint-group ff3333",
+            "--verb",
+            "move-group 4 -3 0",
         ],
         fields: ALL_FIELDS,
     },
-    Case { name: "library", args: &["--layout-mode", "library"], fields: &["derived"] },
+    Case {
+        name: "library",
+        args: &["--layout-mode", "library"],
+        fields: &["derived"],
+    },
 ];
 
 /// One (case, field) pair rendered plain and permuted: the pixels that
@@ -147,7 +180,10 @@ struct Outcome {
 fn a_permuted_group_table_renders_the_unpermuted_frames() {
     let dir = scratch();
     // Every (case, field) pair renders twice; run the pairs side by side.
-    let jobs: Vec<(&Case, &str)> = CASES.iter().flat_map(|c| c.fields.iter().map(move |f| (c, *f))).collect();
+    let jobs: Vec<(&Case, &str)> = CASES
+        .iter()
+        .flat_map(|c| c.fields.iter().map(move |f| (c, *f)))
+        .collect();
     let results: Vec<Outcome> = std::thread::scope(|s| {
         let handles: Vec<_> = jobs
             .iter()
@@ -156,38 +192,84 @@ fn a_permuted_group_table_renders_the_unpermuted_frames() {
                 s.spawn(move || {
                     let mut args = case.args.to_vec();
                     args.extend(["--field-mode", field]);
-                    let (plain, _) = render(&dir.join(format!("{}-{field}-plain.png", case.name)), &args, false);
-                    let (permuted, log) = render(&dir.join(format!("{}-{field}-permuted.png", case.name)), &args, true);
+                    let (plain, _) = render(
+                        &dir.join(format!("{}-{field}-plain.png", case.name)),
+                        &args,
+                        false,
+                    );
+                    let (permuted, log) = render(
+                        &dir.join(format!("{}-{field}-permuted.png", case.name)),
+                        &args,
+                        true,
+                    );
                     let (differing, bbox) = difference(&plain, &permuted);
-                    Outcome { name: format!("{} / {field}", case.name), differing, bbox, permuted_log: log }
+                    Outcome {
+                        name: format!("{} / {field}", case.name),
+                        differing,
+                        bbox,
+                        permuted_log: log,
+                    }
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("render thread")).collect()
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("render thread"))
+            .collect()
     });
     let mut failures = Vec::new();
-    for Outcome { name, differing, bbox, .. } in &results {
-        println!("{name:28} {differing:7} px differ{}", bbox.map_or(String::new(), |b| format!(", bbox {b:?}")));
+    for Outcome {
+        name,
+        differing,
+        bbox,
+        ..
+    } in &results
+    {
+        println!(
+            "{name:28} {differing:7} px differ{}",
+            bbox.map_or(String::new(), |b| format!(", bbox {b:?}"))
+        );
         if *differing != 0 {
             failures.push(format!("{name}: {differing} px differ in {bbox:?}"));
         }
     }
-    assert!(failures.is_empty(), "the permuted load drew differently from the plain one:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "the permuted load drew differently from the plain one:\n{}",
+        failures.join("\n")
+    );
     // Not vacuous: the verb chain moved pixels (same camera and paint as
     // repo-wide, so every difference is the verbs').
     for field in ALL_FIELDS {
-        let open = |case: &str| image::open(dir.join(format!("{case}-{field}-plain.png"))).expect("read the frame").to_rgba8();
+        let open = |case: &str| {
+            image::open(dir.join(format!("{case}-{field}-plain.png")))
+                .expect("read the frame")
+                .to_rgba8()
+        };
         let (count, bbox) = difference(&open("repo-wide"), &open("verbs"));
-        println!("verbs vs repo-wide / {field}: {count} px{}", bbox.map_or(String::new(), |b| format!(", bbox {b:?}")));
-        assert!(count > 1_000, "{field}: the verb chain changed only {count} px of the frame");
+        println!(
+            "verbs vs repo-wide / {field}: {count} px{}",
+            bbox.map_or(String::new(), |b| format!(", bbox {b:?}"))
+        );
+        assert!(
+            count > 1_000,
+            "{field}: the verb chain changed only {count} px of the frame"
+        );
     }
     // The permutation landed: every pick the verb chain made names a view
     // whose group row is not its index (rows run n..1 over files 0..n-1).
-    let log = &results.iter().find(|o| o.name == "verbs / derived").expect("the verb chain ran").permuted_log;
+    let log = &results
+        .iter()
+        .find(|o| o.name == "verbs / derived")
+        .expect("the verb chain ran")
+        .permuted_log;
     let picks = picked_views_and_groups(log);
     assert_eq!(picks.len(), 3, "three picks in the verb chain: {log}");
     for (file, view, group) in &picks {
         println!("permuted pick: {file} view={view} group={group}");
-        assert_ne!(view, group, "{file}: the permuted load filed view {view} under its own index");
+        assert_ne!(
+            view, group,
+            "{file}: the permuted load filed view {view} under its own index"
+        );
     }
 }

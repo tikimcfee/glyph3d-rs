@@ -1,20 +1,16 @@
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use bevy_ecs::prelude::Entity;
 use bevy_transform::components::Transform;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use crate::glyph_scene::GroupRow;
 use crate::repo::{dir_tint, FileView, RepoLayoutMode, RepoParams};
 
-
-use super::{LayoutController, LayoutZone, SpatialLayoutStrategy, MacroArrangement};
+use super::{LayoutController, LayoutZone, MacroArrangement, SpatialLayoutStrategy};
 use crate::spatial_scene::SpatialScene;
 
 impl LayoutController {
-    pub fn apply(
-        &mut self,
-        views: &mut [FileView],
-    ) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
+    pub fn apply(&mut self, views: &mut [FileView]) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
         // Fast-path: pure unmodified shelf layout
         if self.mode == RepoLayoutMode::Shelf
             && self.stack.zones.is_empty()
@@ -44,16 +40,17 @@ impl LayoutController {
     /// (`RepoLoad::into_staged`'s cull boxes, `CullState`'s local boxes).
     /// Bounds are the union of every file's scaled ink box and every page
     /// rect, so the camera frames the pages, not only the text.
-    fn apply_library(
-        &mut self,
-        views: &mut [FileView],
-    ) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
+    fn apply_library(&mut self, views: &mut [FileView]) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
         self.scene = SpatialScene::new();
         self.zone_entities.clear();
         self.file_entities.clear();
         let files: Vec<crate::library::plan::LibFile> = views
             .iter()
-            .map(|v| crate::library::plan::LibFile { rel_path: v.rel_path.clone(), ink_min: v.ink.min, ink_max: v.ink.max })
+            .map(|v| crate::library::plan::LibFile {
+                rel_path: v.rel_path.clone(),
+                ink_min: v.ink.min,
+                ink_max: v.ink.max,
+            })
             .collect();
         let tints: Vec<[f32; 3]> = views.iter().map(|v| dir_tint(&v.dir)).collect();
         let lib = crate::library::Library::new(files, &crate::config::settings().library);
@@ -110,15 +107,22 @@ impl LayoutController {
 
         // 2. Evaluate each zone locally
         for (zid, files) in zone_membership {
-            let (title, strategy, custom_tint, pin_origin) = if let Some(existing) = self.stack.zones.iter().find(|z| z.id == zid) {
-                (existing.title.clone(), existing.strategy, existing.custom_tint, existing.pin_origin)
-            } else if let Some(dir) = zid.strip_prefix("dir:") {
-                (dir.to_string(), self.stack.base_strategy, None, None)
-            } else {
-                (zid.clone(), self.stack.base_strategy, None, None)
-            };
+            let (title, strategy, custom_tint, pin_origin) =
+                if let Some(existing) = self.stack.zones.iter().find(|z| z.id == zid) {
+                    (
+                        existing.title.clone(),
+                        existing.strategy,
+                        existing.custom_tint,
+                        existing.pin_origin,
+                    )
+                } else if let Some(dir) = zid.strip_prefix("dir:") {
+                    (dir.to_string(), self.stack.base_strategy, None, None)
+                } else {
+                    (zid.clone(), self.stack.base_strategy, None, None)
+                };
 
-            let (local_offsets, w, h) = Self::layout_local_zone(views, &files, strategy, &self.params);
+            let (local_offsets, w, h) =
+                Self::layout_local_zone(views, &files, strategy, &self.params);
 
             let mut zone = LayoutZone::new(zid, title, strategy);
             zone.custom_tint = custom_tint;
@@ -138,7 +142,9 @@ impl LayoutController {
 
         let total_macro_area: f32 = evaluated_zones
             .iter()
-            .map(|z| (z.zone.computed_size[0] + avenue_gap_x) * (z.zone.computed_size[1] + avenue_gap_y))
+            .map(|z| {
+                (z.zone.computed_size[0] + avenue_gap_x) * (z.zone.computed_size[1] + avenue_gap_y)
+            })
             .sum();
         let target_macro_w = (total_macro_area * self.params.grid_aspect).sqrt().max(1.0);
 
@@ -204,8 +210,17 @@ impl LayoutController {
 
             // Spawn the zone's container plate as a child entity of zone_node
             let pad = 2.0f32;
-            let custom_tint = self.stack.zones.iter().find(|zk| zk.id == z.zone.id).and_then(|zk| zk.custom_tint);
-            let dir_for_zone = z.files.first().map(|&idx| views[idx].dir.as_str()).unwrap_or("");
+            let custom_tint = self
+                .stack
+                .zones
+                .iter()
+                .find(|zk| zk.id == z.zone.id)
+                .and_then(|zk| zk.custom_tint);
+            let dir_for_zone = z
+                .files
+                .first()
+                .map(|&idx| views[idx].dir.as_str())
+                .unwrap_or("");
             let tint = custom_tint.unwrap_or_else(|| dir_tint(dir_for_zone));
             let plate_color = [tint[0] * 0.15, tint[1] * 0.15, tint[2] * 0.18, 0.95];
 
@@ -220,11 +235,7 @@ impl LayoutController {
 
             for (file_in_zone, &file_view_idx) in z.files.iter().enumerate() {
                 let [rel_x, rel_y] = z.local_offsets[file_in_zone];
-                views[file_view_idx].offset = [
-                    origin[0] + rel_x,
-                    origin[1] + rel_y,
-                    origin[2],
-                ];
+                views[file_view_idx].offset = [origin[0] + rel_x, origin[1] + rel_y, origin[2]];
 
                 let v = &views[file_view_idx];
                 let tint = z.zone.custom_tint.unwrap_or_else(|| dir_tint(&v.dir));
@@ -243,7 +254,9 @@ impl LayoutController {
         self.scene.update_transforms();
 
         let min_macro_y = match self.stack.macro_arrangement {
-            MacroArrangement::CanvasAvenues | MacroArrangement::LinearColumn => macro_top - macro_shelf_h,
+            MacroArrangement::CanvasAvenues | MacroArrangement::LinearColumn => {
+                macro_top - macro_shelf_h
+            }
             MacroArrangement::LinearRow => -macro_shelf_h,
         };
 
@@ -254,7 +267,12 @@ impl LayoutController {
             min_z = min_z.min(v.offset[2] + v.z_min);
             max_z = max_z.max(v.offset[2] + v.z_max);
             let zid = self.zone_for_file(&v.rel_path, &v.dir);
-            let custom_tint = self.stack.zones.iter().find(|z| z.id == zid).and_then(|z| z.custom_tint);
+            let custom_tint = self
+                .stack
+                .zones
+                .iter()
+                .find(|z| z.id == zid)
+                .and_then(|z| z.custom_tint);
             let tint = custom_tint.unwrap_or_else(|| dir_tint(&v.dir));
             groups.push(GroupRow::tinted(v.offset, tint));
         }
@@ -284,7 +302,10 @@ impl LayoutController {
         match strategy {
             SpatialLayoutStrategy::Carrel => {
                 let entry_score = |path: &str| -> usize {
-                    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let name = Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
                     match name {
                         "lib.rs" | "main.rs" | "index.ts" | "index.js" => 0,
                         "mod.rs" => 1,
@@ -297,7 +318,8 @@ impl LayoutController {
                 sorted_files.sort_by(|&a, &b| {
                     let sa = entry_score(&views[a].rel_path);
                     let sb = entry_score(&views[b].rel_path);
-                    sa.cmp(&sb).then_with(|| views[a].rel_path.cmp(&views[b].rel_path))
+                    sa.cmp(&sb)
+                        .then_with(|| views[a].rel_path.cmp(&views[b].rel_path))
                 });
 
                 let carrel_area: f32 = sorted_files
@@ -418,4 +440,3 @@ impl LayoutController {
         }
     }
 }
-

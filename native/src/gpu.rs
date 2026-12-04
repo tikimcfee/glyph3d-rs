@@ -113,9 +113,7 @@ impl ErrorTracker {
             wgpu::Error::Validation { description, .. } => {
                 (ErrorKind::Validation, description.clone())
             }
-            wgpu::Error::Internal { description, .. } => {
-                (ErrorKind::Internal, description.clone())
-            }
+            wgpu::Error::Internal { description, .. } => (ErrorKind::Internal, description.clone()),
             wgpu::Error::OutOfMemory { .. } => (ErrorKind::OutOfMemory, err.to_string()),
         };
         let decision = tracker
@@ -271,9 +269,7 @@ impl GpuProfile {
             0x5143 => "qualcomm",
             0x1414 => "microsoft",
             0x10005 => "mesa",
-            0 if self.backend == wgpu::Backend::Metal
-                && self.device_name.starts_with("Apple") =>
-            {
+            0 if self.backend == wgpu::Backend::Metal && self.device_name.starts_with("Apple") => {
                 "apple"
             }
             other => {
@@ -566,7 +562,9 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
     // for diagnostics only — the fixed-slot args scheme doesn't use it.
     log::info!(
         "adapter features: MULTI_DRAW_INDIRECT_COUNT={}",
-        adapter.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        adapter
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
     );
 
     // Stage H: TIMESTAMP_QUERY is requested whenever the adapter has it, so
@@ -737,7 +735,10 @@ pub(crate) mod test_device {
     /// it before anything made on it, so all of that drops first.
     pub(crate) fn context() -> TestGpu {
         let section = section();
-        TestGpu { ctx: Some(pollster::block_on(super::init(None))), _section: section }
+        TestGpu {
+            ctx: Some(pollster::block_on(super::init(None))),
+            _section: section,
+        }
     }
 
     /// The lock serializes what it guards: eight threads, each taking it
@@ -759,8 +760,15 @@ pub(crate) mod test_device {
                 })
             })
             .collect();
-        let overlapped = threads.into_iter().map(std::thread::JoinHandle::join).filter(Result::is_err).count();
-        assert_eq!(overlapped, 0, "{overlapped} of 8 threads saw another GPU test section inside their own");
+        let overlapped = threads
+            .into_iter()
+            .map(std::thread::JoinHandle::join)
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(
+            overlapped, 0,
+            "{overlapped} of 8 threads saw another GPU test section inside their own"
+        );
     }
 
     /// `init` refuses a test thread that does not hold the lock, so a new
@@ -770,8 +778,14 @@ pub(crate) mod test_device {
     fn a_device_made_without_the_lock_is_refused() {
         let made = std::thread::spawn(|| pollster::block_on(super::init(None))).join();
         let message = match made {
-            Ok(_) => panic!("init made a device on a test thread that does not hold the GPU test lock"),
-            Err(p) => p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default(),
+            Ok(_) => {
+                panic!("init made a device on a test thread that does not hold the GPU test lock")
+            }
+            Err(p) => p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default(),
         };
         assert!(message.contains("test_device::context()"), "{message}");
     }
@@ -785,9 +799,18 @@ mod profile_tests {
     /// be stable across machines with the same rasterizer and safe as a path.
     #[test]
     fn key_is_backend_dash_vendor() {
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Metal, 0x106b).key(), "metal-apple");
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x10de).key(), "vulkan-nvidia");
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x1002).key(), "vulkan-amd");
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Metal, 0x106b).key(),
+            "metal-apple"
+        );
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x10de).key(),
+            "vulkan-nvidia"
+        );
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x1002).key(),
+            "vulkan-amd"
+        );
     }
 
     /// C35: only Apple TBDR takes the analytic glyph footprint; the 5090 and
@@ -795,12 +818,27 @@ mod profile_tests {
     #[test]
     fn only_apple_metal_takes_the_analytic_footprint() {
         use glyph_field::Footprint;
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Metal, 0x106b).glyph_footprint(), Footprint::Analytic);
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Metal, 0x106b).glyph_footprint(),
+            Footprint::Analytic
+        );
         // What an M2 really reports: no vendor id, an "Apple" device name.
-        assert_eq!(GpuProfile::synthetic_named(wgpu::Backend::Metal, 0, "Apple M2").glyph_footprint(), Footprint::Analytic);
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x10de).glyph_footprint(), Footprint::Hardware);
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Metal, 0x1002).glyph_footprint(), Footprint::Hardware);
-        assert_eq!(GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x106b).glyph_footprint(), Footprint::Hardware);
+        assert_eq!(
+            GpuProfile::synthetic_named(wgpu::Backend::Metal, 0, "Apple M2").glyph_footprint(),
+            Footprint::Analytic
+        );
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x10de).glyph_footprint(),
+            Footprint::Hardware
+        );
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Metal, 0x1002).glyph_footprint(),
+            Footprint::Hardware
+        );
+        assert_eq!(
+            GpuProfile::synthetic(wgpu::Backend::Vulkan, 0x106b).glyph_footprint(),
+            Footprint::Hardware
+        );
     }
 
     /// THE SHAPE REAL APPLE HARDWARE REPORTS, which the synthetic 0x106b case
@@ -830,7 +868,11 @@ mod profile_tests {
     fn a_non_apple_metal_adapter_does_not_adopt_apples_set() {
         let amd = GpuProfile::synthetic_named(wgpu::Backend::Metal, 0x0000, "AMD Radeon Pro 5500M");
         let apple = GpuProfile::synthetic_named(wgpu::Backend::Metal, 0x0000, "Apple M2");
-        assert_ne!(amd.key(), apple.key(), "a non-Apple Metal part must not adopt metal-apple");
+        assert_ne!(
+            amd.key(),
+            apple.key(),
+            "a non-Apple Metal part must not adopt metal-apple"
+        );
         assert_eq!(apple.key(), "metal-apple");
         assert!(
             amd.key().starts_with("metal-vendor0000-"),
@@ -857,7 +899,11 @@ mod profile_tests {
     fn two_adapters_that_report_no_vendor_id_do_not_share_a_key() {
         let amd = GpuProfile::synthetic_named(wgpu::Backend::Metal, 0, "AMD Radeon Pro 5500M");
         let intel = GpuProfile::synthetic_named(wgpu::Backend::Metal, 0, "Intel UHD Graphics 630");
-        assert_ne!(amd.key(), intel.key(), "two unidentified adapters must not share a golden set");
+        assert_ne!(
+            amd.key(),
+            intel.key(),
+            "two unidentified adapters must not share a golden set"
+        );
         assert_eq!(amd.key(), "metal-vendor0000-amd-radeon-pro-5500m");
         assert_eq!(intel.key(), "metal-vendor0000-intel-uhd-graphics-630");
     }
@@ -872,17 +918,27 @@ mod profile_tests {
         );
         let k = p.key();
         assert!(
-            k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
             "key must be one safe path segment, got {k:?}",
         );
-        assert!(!k.contains(".."), "key must not contain a traversal, got {k:?}");
-        assert!(k.len() < 80, "key must stay a sane directory name, got {k:?}");
+        assert!(
+            !k.contains(".."),
+            "key must not contain a traversal, got {k:?}"
+        );
+        assert!(
+            k.len() < 80,
+            "key must stay a sane directory name, got {k:?}"
+        );
     }
 
     #[test]
     fn key_is_filesystem_safe_and_record_leads_with_it() {
         let p = GpuProfile::synthetic(wgpu::Backend::Dx12, 0x8086);
-        assert!(p.key().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(p
+            .key()
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
         assert!(p.render_text().starts_with(&format!("key: {}\n", p.key())));
     }
 
@@ -930,9 +986,18 @@ mod error_tracker_tests {
     #[test]
     fn first_occurrence_logs_then_repeats_count() {
         let mut t = ErrorTracker::default();
-        assert_eq!(t.track(ErrorKind::Validation, "bad buffer"), TrackDecision::First);
-        assert_eq!(t.track(ErrorKind::Validation, "bad buffer"), TrackDecision::Repeat(2));
-        assert_eq!(t.track(ErrorKind::Validation, "bad buffer"), TrackDecision::Repeat(3));
+        assert_eq!(
+            t.track(ErrorKind::Validation, "bad buffer"),
+            TrackDecision::First
+        );
+        assert_eq!(
+            t.track(ErrorKind::Validation, "bad buffer"),
+            TrackDecision::Repeat(2)
+        );
+        assert_eq!(
+            t.track(ErrorKind::Validation, "bad buffer"),
+            TrackDecision::Repeat(3)
+        );
     }
 
     #[test]
@@ -942,9 +1007,15 @@ mod error_tracker_tests {
         assert_eq!(t.track(ErrorKind::Validation, "boom"), TrackDecision::First);
         assert_eq!(t.track(ErrorKind::Internal, "boom"), TrackDecision::First);
         // Same kind, different description → a distinct error.
-        assert_eq!(t.track(ErrorKind::Validation, "other"), TrackDecision::First);
+        assert_eq!(
+            t.track(ErrorKind::Validation, "other"),
+            TrackDecision::First
+        );
         // And the originals still count as repeats.
-        assert_eq!(t.track(ErrorKind::Validation, "boom"), TrackDecision::Repeat(2));
+        assert_eq!(
+            t.track(ErrorKind::Validation, "boom"),
+            TrackDecision::Repeat(2)
+        );
     }
 
     #[test]
@@ -980,17 +1051,27 @@ mod error_tracker_tests {
         // handled.
         let first = render_log_line(ErrorKind::Validation, "bad buffer", &TrackDecision::First)
             .expect("first occurrence logs");
-        assert!(first.starts_with("[GPU-ERROR] wgpu Validation error"), "{first}");
+        assert!(
+            first.starts_with("[GPU-ERROR] wgpu Validation error"),
+            "{first}"
+        );
         assert!(first.contains("first occurrence"), "{first}");
         assert!(first.contains("summarized"), "{first}");
         assert!(first.contains("bad buffer"), "{first}");
 
         // Ordinary repeats stay silent; milestones log with the count.
-        assert!(render_log_line(ErrorKind::Validation, "bad buffer", &TrackDecision::Repeat(2))
-            .is_none());
-        let milestone =
-            render_log_line(ErrorKind::Validation, "bad buffer", &TrackDecision::Repeat(100))
-                .expect("milestone logs");
+        assert!(render_log_line(
+            ErrorKind::Validation,
+            "bad buffer",
+            &TrackDecision::Repeat(2)
+        )
+        .is_none());
+        let milestone = render_log_line(
+            ErrorKind::Validation,
+            "bad buffer",
+            &TrackDecision::Repeat(100),
+        )
+        .expect("milestone logs");
         assert!(milestone.starts_with("[GPU-ERROR]"), "{milestone}");
         assert!(milestone.contains("100x"), "{milestone}");
     }
@@ -1052,11 +1133,19 @@ fn main() {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("busy test"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("busy test") });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("busy test"),
+        });
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("busy test"), timestamp_writes: None });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("busy test"),
+                timestamp_writes: None,
+            });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(1, 1, 1);
@@ -1064,14 +1153,29 @@ fn main() {
         let busy = ctx.queue.submit([encoder.finish()]);
 
         let short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            glyph_field::wait_for(device, Some(busy.clone()), Duration::from_millis(1), "the busy test dispatch");
+            glyph_field::wait_for(
+                device,
+                Some(busy.clone()),
+                Duration::from_millis(1),
+                "the busy test dispatch",
+            );
         }));
         // Settle the device before judging, so it drops idle either way.
-        glyph_field::wait_for(device, Some(busy), crate::config::settings().gpu.wait_limit(), "the busy test dispatch, settling");
+        glyph_field::wait_for(
+            device,
+            Some(busy),
+            crate::config::settings().gpu.wait_limit(),
+            "the busy test dispatch, settling",
+        );
         let message = match short {
-            Ok(()) => panic!("a wait of 1 ms on 1e8 dependent GPU steps returned: the limit did not bound it"),
+            Ok(()) => panic!(
+                "a wait of 1 ms on 1e8 dependent GPU steps returned: the limit did not bound it"
+            ),
             Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_default(),
         };
-        assert!(message.contains("GPU wait timed out after 0.001 s: the busy test dispatch"), "{message}");
+        assert!(
+            message.contains("GPU wait timed out after 0.001 s: the busy test dispatch"),
+            "{message}"
+        );
     }
 }

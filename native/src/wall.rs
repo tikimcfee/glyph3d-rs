@@ -15,11 +15,15 @@ pub mod camera;
 pub mod cell;
 pub mod chrome;
 pub mod describe;
+#[cfg(feature = "windowed")]
+pub mod focus_publish;
 pub mod glyphs;
 pub mod golden;
 #[cfg(feature = "windowed")]
 pub mod keys;
 pub mod labels;
+#[cfg(feature = "windowed")]
+pub mod latency;
 pub mod metrics;
 #[cfg(feature = "egui-ui")]
 pub mod mount;
@@ -27,14 +31,10 @@ pub mod mount;
 pub mod panels;
 pub mod paper;
 #[cfg(feature = "windowed")]
-pub mod latency;
-#[cfg(feature = "windowed")]
 pub mod perf;
 #[cfg(feature = "wgpu")]
 pub mod renderer;
 pub mod replay;
-#[cfg(feature = "windowed")]
-pub mod focus_publish;
 #[cfg(feature = "windowed")]
 pub mod run_mode;
 #[cfg(feature = "windowed")]
@@ -51,33 +51,35 @@ pub mod window;
 
 pub use camera::WallCamera;
 pub use cell::{
-    CellGpu, CellLinkHover, CellSelection, apply_hover_link_to_cell, apply_selection_to_cell,
-    dirty_row_ranges, dirty_row_ranges_with_overlays, dirty_row_ranges_with_selection, pack_cell,
-    pack_cell_resolved, pack_cell_style, resolve_cell_glyph, resolve_str_glyphs,
-    snap_row_span_to_wide,
+    apply_hover_link_to_cell, apply_selection_to_cell, dirty_row_ranges,
+    dirty_row_ranges_with_overlays, dirty_row_ranges_with_selection, pack_cell, pack_cell_resolved,
+    pack_cell_style, resolve_cell_glyph, resolve_str_glyphs, snap_row_span_to_wide, CellGpu,
+    CellLinkHover, CellSelection,
 };
 pub use glyphs::{EmojiSheetArchive, SparseEmojiSource};
 #[cfg(feature = "wgpu")]
 pub use glyphs::{GlyphSource, GlyphSyncStats, SparseEmojiLayout};
-pub use labels::{Label, LabelGlyphGpu, LabelHeight, measure_label_width, pack_label_glyphs};
-pub use metrics::{CellMetrics, WorldRect, snap_cell_dimension};
-pub use paper::PaperStyle;
-#[cfg(feature = "wgpu")]
-pub use renderer::{
-    TerminalDraw, UploadStats, WALL_DEPTH_FORMAT, WallFrame, WallRenderer, WallStyle, WallTarget,
-    render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
-    render_wall_to_png_with_overlay,
-};
 #[cfg(feature = "wgpu")]
 pub use golden::render_wall_golden_offscreen;
 pub use golden::WallGoldenScene;
+pub use labels::{measure_label_width, pack_label_glyphs, Label, LabelGlyphGpu, LabelHeight};
+pub use metrics::{snap_cell_dimension, CellMetrics, WorldRect};
+pub use paper::PaperStyle;
+#[cfg(feature = "wgpu")]
+pub use renderer::{
+    render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
+    render_wall_to_png_with_overlay, TerminalDraw, UploadStats, WallFrame, WallRenderer, WallStyle,
+    WallTarget, WALL_DEPTH_FORMAT,
+};
 #[cfg(feature = "wgpu")]
 pub use replay::render_replay_offscreen;
-pub use shapes::{DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape};
+pub use shapes::{
+    DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape,
+};
 #[cfg(feature = "egui-ui")]
 pub use ui::{
-    DebugHudInput, HudTerminalInfo, PaintedUi, UiEventOutcome, UiFrame, WallUi,
-    configure_wall_context, show_debug_hud,
+    configure_wall_context, show_debug_hud, DebugHudInput, HudTerminalInfo, PaintedUi,
+    UiEventOutcome, UiFrame, WallUi,
 };
 
 /// Convert a 24-bit `0xRRGGBB` sRGB hex colour and `alpha` into normalized sRGB RGBA (`0.0..=1.0`).

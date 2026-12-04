@@ -85,7 +85,16 @@ fn repaint_frame(seq: u64, cols: u16, rows: u16) -> Vec<u8> {
             vt.push_str("\r\n");
         }
     }
-    frame::encode_repaint(HANDLE, RepaintHead { seq, cols, rows, flags: 0 }, vt.as_bytes())
+    frame::encode_repaint(
+        HANDLE,
+        RepaintHead {
+            seq,
+            cols,
+            rows,
+            flags: 0,
+        },
+        vt.as_bytes(),
+    )
 }
 
 /// Starts a mock daemon speaking `proto` whose every `resize` is followed as `after` says.
@@ -96,13 +105,20 @@ fn mock_daemon(proto: [u32; 2], after: AfterSize) -> Mock {
     fs::create_dir_all(&dir).expect("create scratch dir");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let mock = Mock { dir, seen: Arc::clone(&seen) };
+    let mock = Mock {
+        dir,
+        seen: Arc::clone(&seen),
+    };
     let listener = UnixListener::bind(mock.socket()).expect("bind the mock's socket");
 
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else { return };
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
         let mut dec = FrameDecoder::default();
-        let Some(hello) = read_frame(&mut stream, &mut dec) else { return };
+        let Some(hello) = read_frame(&mut stream, &mut dec) else {
+            return;
+        };
         assert_eq!(hello.ty, ty::HELLO);
         let welcome = serde_json::json!({
             "proto": proto,
@@ -114,7 +130,10 @@ fn mock_daemon(proto: [u32; 2], after: AfterSize) -> Mock {
             "instance": "inst-1",
             "generation": 1,
         });
-        if stream.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).is_err() {
+        if stream
+            .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+            .is_err()
+        {
             return;
         }
         let (mut cols, mut rows) = (80u16, 24u16);
@@ -123,7 +142,8 @@ fn mock_daemon(proto: [u32; 2], after: AfterSize) -> Mock {
             if req.ty != ty::REQUEST {
                 continue;
             }
-            let body: serde_json::Value = serde_json::from_slice(&req.payload).expect("a JSON request");
+            let body: serde_json::Value =
+                serde_json::from_slice(&req.payload).expect("a JSON request");
             let id = body["req"].clone();
             let op = body["op"].as_str().unwrap_or_default().to_owned();
             {
@@ -148,8 +168,14 @@ fn mock_daemon(proto: [u32; 2], after: AfterSize) -> Mock {
                     out.extend(repaint_frame(seq, cols, rows));
                 }
                 "resize" => {
-                    cols = body["cols"].as_u64().and_then(|c| u16::try_from(c).ok()).unwrap_or(cols);
-                    rows = body["rows"].as_u64().and_then(|r| u16::try_from(r).ok()).unwrap_or(rows);
+                    cols = body["cols"]
+                        .as_u64()
+                        .and_then(|c| u16::try_from(c).ok())
+                        .unwrap_or(cols);
+                    rows = body["rows"]
+                        .as_u64()
+                        .and_then(|r| u16::try_from(r).ok())
+                        .unwrap_or(rows);
                     seq += 1;
                     // As the daemon orders them: `size` before the resize's reply.
                     out.extend(frame::encode_json(
@@ -161,15 +187,27 @@ fn mock_daemon(proto: [u32; 2], after: AfterSize) -> Mock {
                         seq += 1;
                         out.extend(repaint_frame(seq, cols, rows));
                     }
-                    out.extend(frame::encode_json(ty::REPLY, 0, &serde_json::json!({"req": id, "ok": true})));
+                    out.extend(frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({"req": id, "ok": true}),
+                    ));
                 }
                 "repaint" => {
-                    out.extend(frame::encode_json(ty::REPLY, 0, &serde_json::json!({"req": id, "ok": true})));
+                    out.extend(frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({"req": id, "ok": true}),
+                    ));
                     seq += 1;
                     out.extend(repaint_frame(seq, cols, rows));
                 }
                 _ => {
-                    out.extend(frame::encode_json(ty::REPLY, 0, &serde_json::json!({"req": id, "ok": true})));
+                    out.extend(frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({"req": id, "ok": true}),
+                    ));
                 }
             }
             if stream.write_all(&out).is_err() {
@@ -196,8 +234,12 @@ fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
 /// the shrink)`, each counted by the mock, after the session's settle time has run out.
 fn drag(proto: [u32; 2], after: AfterSize) -> (usize, usize) {
     let mock = mock_daemon(proto, after);
-    let hub = SessionHub::connect_with(&Target::socket(mock.socket()), HubOptions::default(), Arc::new(|| {}))
-        .expect("connect to the mock");
+    let hub = SessionHub::connect_with(
+        &Target::socket(mock.socket()),
+        HubOptions::default(),
+        Arc::new(|| {}),
+    )
+    .expect("connect to the mock");
     assert_eq!(hub.welcome().proto, proto);
     let mut session = hub.attach_owner("t1", Some((80, 24))).expect("subscribe");
     wait_until("the first screen", || {
@@ -247,12 +289,20 @@ fn a_1_5_daemon_is_asked_once_per_grow_and_a_1_6_daemon_never() {
     assert_eq!(drag([1, 5], AfterSize::Nothing), (1, 0), "protocol 1.5");
 
     // 1.6, rows pulled: the daemon repaints after each `size`. Nothing to ask.
-    assert_eq!(drag([1, 6], AfterSize::Repaint), (0, 0), "protocol 1.6, the daemon repaints");
+    assert_eq!(
+        drag([1, 6], AfterSize::Repaint),
+        (0, 0),
+        "protocol 1.6, the daemon repaints"
+    );
 
     // 1.6, nothing pulled (no scrollback left): `size` comes alone, as from a 1.5 daemon,
     // and there is still nothing to ask: no row came out of history. Until 2026-11-27 the
     // session asked here, once per drag, for a copy of the screen it already had.
-    assert_eq!(drag([1, 6], AfterSize::Nothing), (0, 0), "protocol 1.6, nothing pulled");
+    assert_eq!(
+        drag([1, 6], AfterSize::Nothing),
+        (0, 0),
+        "protocol 1.6, nothing pulled"
+    );
 
     // Any later minor repaints as 1.6 does. (Another major never gets this far: the client
     // refuses its `WELCOME`.)

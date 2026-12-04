@@ -162,7 +162,9 @@ mod tests {
         // Construct a 250 KiB single line with no newlines, containing multi-byte UTF-8 sequences
         let mut text = Vec::with_capacity(250 * 1024);
         while text.len() < 250 * 1024 {
-            text.extend_from_slice("The quick brown fox jumps over the lazy dog! 🚀 🦀 世界 ".as_bytes());
+            text.extend_from_slice(
+                "The quick brown fox jumps over the lazy dog! 🚀 🦀 世界 ".as_bytes(),
+            );
         }
 
         let params = ItemParams::default();
@@ -174,7 +176,11 @@ mod tests {
         }];
 
         let (chunks, ranges) = slice_items_into_chunks(&items);
-        assert!(chunks.len() >= 3, "Expected at least 3 chunks for 250 KiB single line, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 3,
+            "Expected at least 3 chunks for 250 KiB single line, got {}",
+            chunks.len()
+        );
         assert_eq!(ranges[0], 0..chunks.len());
 
         // Verify each chunk is valid UTF-8
@@ -183,7 +189,10 @@ mod tests {
             std::str::from_utf8(chunk.bytes).expect("Each chunk must be valid UTF-8 boundary");
             reconstructed.extend_from_slice(chunk.bytes);
         }
-        assert_eq!(reconstructed, text, "Concatenated chunks must match original bytes byte-for-byte");
+        assert_eq!(
+            reconstructed, text,
+            "Concatenated chunks must match original bytes byte-for-byte"
+        );
     }
 
     /// C15 (2026-10-09): an intra-line cut lands only before an ASCII byte,
@@ -197,14 +206,21 @@ mod tests {
         text.extend_from_slice(&[b'b'; 2 * CHUNK_THRESHOLD_BYTES]);
         let (defs, _) = slice_byte_buffers_into_chunk_defs(&[&text]);
         assert!(defs.len() >= 3, "{defs:?}");
-        assert_eq!(defs[0].byte_len, CHUNK_THRESHOLD_BYTES - 4 + family.len(), "the family must stay in chunk 0");
+        assert_eq!(
+            defs[0].byte_len,
+            CHUNK_THRESHOLD_BYTES - 4 + family.len(),
+            "the family must stay in chunk 0"
+        );
         for d in &defs[1..] {
             assert!(text[d.byte_offset] < 0x80, "cut at a non-ASCII byte: {d:?}");
         }
 
         let cjk = "\u{4E16}".repeat(3 * CHUNK_THRESHOLD_BYTES / 3);
         let (defs, _) = slice_byte_buffers_into_chunk_defs(&[cjk.as_bytes()]);
-        assert_eq!(defs.len(), 1, "a run with no ASCII byte must not be cut: {defs:?}");
+        assert_eq!(
+            defs.len(),
+            1,
+            "a run with no ASCII byte must not be cut: {defs:?}"
+        );
     }
 }
-

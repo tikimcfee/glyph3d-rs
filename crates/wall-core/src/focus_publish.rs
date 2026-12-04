@@ -38,7 +38,12 @@ pub fn focus_argv(target: &FocusTarget, ns: &str, for_bot: &str) -> Vec<String> 
         }
         FocusTarget::Agent(agent) => argv.push(agent.clone()),
         FocusTarget::Terminal(id) => {
-            argv.extend(["--terminal".to_string(), id.clone(), "--ns".to_string(), ns.to_string()]);
+            argv.extend([
+                "--terminal".to_string(),
+                id.clone(),
+                "--ns".to_string(),
+                ns.to_string(),
+            ]);
         }
     }
     let bot = for_bot.trim();
@@ -57,11 +62,26 @@ mod tests {
         let agent = FocusTarget::Agent("helper@laptop-2".into());
         assert_eq!(
             focus_argv(&agent, "rs-wall", "tinybot"),
-            ["focus", "--client", "wall", "helper@laptop-2", "--for-bot", "tinybot"]
+            [
+                "focus",
+                "--client",
+                "wall",
+                "helper@laptop-2",
+                "--for-bot",
+                "tinybot"
+            ]
         );
         assert_eq!(
             focus_argv(&FocusTarget::Terminal("t3".into()), "rs-wall", " "),
-            ["focus", "--client", "wall", "--terminal", "t3", "--ns", "rs-wall"]
+            [
+                "focus",
+                "--client",
+                "wall",
+                "--terminal",
+                "t3",
+                "--ns",
+                "rs-wall"
+            ]
         );
         // A clear names no bot: it clears the wall's focus for every one.
         assert_eq!(

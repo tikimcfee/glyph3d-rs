@@ -1,5 +1,8 @@
+use super::{
+    pick::{PickCommand, Verb},
+    CameraMode, GlyphScene,
+};
 use glam::{DVec3, Vec3};
-use super::{CameraMode, GlyphScene, pick::{PickCommand, Verb}};
 
 impl GlyphScene {
     pub fn set_cam_pose(&mut self, eye: [f32; 3], yaw: f32, pitch: f32) {
@@ -52,11 +55,17 @@ impl GlyphScene {
     /// deltas, since every delta lies in that plane). `GLYPH_DRAG_TIMING=1`
     /// prints a `DRAGTIME` line per applied drag.
     pub(super) fn apply_drag(&mut self) {
-        let Some((prev, events)) = self.drag_pending.take() else { return };
+        let Some((prev, events)) = self.drag_pending.take() else {
+            return;
+        };
         let to = self.cursor;
         let t0 = std::time::Instant::now();
         let mut stages = DragStages::default();
-        let kind = if self.grabbed_zone.is_some() { "zone" } else { "file" };
+        let kind = if self.grabbed_zone.is_some() {
+            "zone"
+        } else {
+            "file"
+        };
         self.drag_from_to(prev, to, &mut stages);
         if std::env::var_os("GLYPH_DRAG_TIMING").is_some() {
             println!(
@@ -75,7 +84,9 @@ impl GlyphScene {
 
     /// The controller's moved groups to the GPU: rows, then segments.
     fn sync_controller_groups(&mut self, stages: &mut DragStages) {
-        let Some(ctrl) = &mut self.controller else { return };
+        let Some(ctrl) = &mut self.controller else {
+            return;
+        };
         let t = std::time::Instant::now();
         let updated_gids = ctrl.sync_gpu_groups(self.nodes.external_rows());
         stages.sync_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -112,7 +123,9 @@ impl GlyphScene {
             let zone_center = if self.has_library() {
                 self.library_zone_translation(zid)
             } else {
-                self.controller.as_ref().and_then(|c| c.zone_world_translation(zid))
+                self.controller
+                    .as_ref()
+                    .and_then(|c| c.zone_world_translation(zid))
             }
             .map(|t| DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64));
 
@@ -144,7 +157,10 @@ impl GlyphScene {
                 return;
             }
             let t = std::time::Instant::now();
-            let moved = self.controller.as_mut().is_some_and(|ctrl| ctrl.move_zone(&zid_str, d_vec));
+            let moved = self
+                .controller
+                .as_mut()
+                .is_some_and(|ctrl| ctrl.move_zone(&zid_str, d_vec));
             stages.move_ms = t.elapsed().as_secs_f64() * 1e3;
             if moved {
                 self.sync_controller_groups(stages);
@@ -153,7 +169,9 @@ impl GlyphScene {
         }
 
         // Branch 2: Dragging an individual file group (`KeyG`)
-        let Some(gid) = self.grabbed_group else { return };
+        let Some(gid) = self.grabbed_group else {
+            return;
+        };
         let (Some((o0, d0)), Some((o1, d1))) =
             (self.pixel_ray(prev.0, prev.1), self.pixel_ray(x, y))
         else {
@@ -165,7 +183,11 @@ impl GlyphScene {
         };
         // The group's live offset and scale from the tree (O(depth)): a
         // library move's rows wait for the flush (2026-10-10).
-        let Some((off, sc)) = self.nodes.world_offset_scale(gid).map(|(o, s)| (Vec3::from(o), Vec3::from(s))) else {
+        let Some((off, sc)) = self
+            .nodes
+            .world_offset_scale(gid)
+            .map(|(o, s)| (Vec3::from(o), Vec3::from(s)))
+        else {
             return;
         };
         // The drag plane goes through the first view drawn with the group.
@@ -208,7 +230,11 @@ impl GlyphScene {
             if let Some(&entity) = ctrl.file_entities.get(gid as usize) {
                 let t = std::time::Instant::now();
                 let local = card_local_delta(&ctrl.scene, entity, d_vec);
-                if let Some(mut transform) = ctrl.scene.world.get_mut::<bevy_transform::components::Transform>(entity) {
+                if let Some(mut transform) = ctrl
+                    .scene
+                    .world
+                    .get_mut::<bevy_transform::components::Transform>(entity)
+                {
                     transform.translation += local;
                 }
                 ctrl.scene.update_transforms();
@@ -261,7 +287,11 @@ impl GlyphScene {
             let mut s = 0.0;
             if let Some(ctrl) = &mut self.controller {
                 if let Some(&entity) = ctrl.file_entities.get(gid as usize) {
-                    if let Some(mut transform) = ctrl.scene.world.get_mut::<bevy_transform::components::Transform>(entity) {
+                    if let Some(mut transform) =
+                        ctrl.scene
+                            .world
+                            .get_mut::<bevy_transform::components::Transform>(entity)
+                    {
                         transform.scale *= f;
                     }
                     ctrl.scene.update_transforms();
@@ -301,8 +331,12 @@ impl GlyphScene {
         if self.has_library() {
             use crate::library::{FormCmd, LibraryVerb, Page};
             let verb = match key {
-                K::BracketRight | K::N | K::ArrowRight | K::Period => Some(LibraryVerb::Page(Page::Next)),
-                K::BracketLeft | K::P | K::ArrowLeft | K::Comma => Some(LibraryVerb::Page(Page::Prev)),
+                K::BracketRight | K::N | K::ArrowRight | K::Period => {
+                    Some(LibraryVerb::Page(Page::Next))
+                }
+                K::BracketLeft | K::P | K::ArrowLeft | K::Comma => {
+                    Some(LibraryVerb::Page(Page::Prev))
+                }
                 K::Home => Some(LibraryVerb::Page(Page::First)),
                 K::End => Some(LibraryVerb::Page(Page::Last)),
                 K::V => Some(LibraryVerb::Form(FormCmd::Toggle)),
@@ -417,11 +451,7 @@ impl GlyphScene {
             }
             K::Home => {
                 if let Some(ctrl) = &mut self.controller {
-                    let total = ctrl
-                        .session
-                        .as_ref()
-                        .map(|s| s.events.len())
-                        .unwrap_or(0);
+                    let total = ctrl.session.as_ref().map(|s| s.events.len()).unwrap_or(0);
                     if total > 0 {
                         if let Some(msg) = ctrl.carrel_set_beat(total - 1) {
                             let updated_gids = ctrl.sync_gpu_groups(self.nodes.external_rows());
@@ -468,7 +498,11 @@ impl GlyphScene {
 /// (`region_zone`, `dir:<path>`); `c` without one takes the picked file's
 /// zone (`file_zone`), and `g` without one grabs the file itself (None
 /// here: the caller's group grab).
-pub(super) fn grab_target(key_c: bool, region_zone: Option<String>, file_zone: Option<String>) -> Option<String> {
+pub(super) fn grab_target(
+    key_c: bool,
+    region_zone: Option<String>,
+    file_zone: Option<String>,
+) -> Option<String> {
     match region_zone {
         Some(z) => Some(z),
         None if key_c => file_zone,
@@ -507,9 +541,20 @@ impl DragStages {
 /// which carries the contain-fit scale — moved `s` times the cursor when the
 /// world delta was added to its local translation as is. A parent at the
 /// identity (the shelf, the carrel) gets the delta back unchanged.
-pub(crate) fn card_local_delta(scene: &crate::spatial_scene::SpatialScene, card: bevy_ecs::entity::Entity, world: Vec3) -> Vec3 {
-    let parent = scene.world.get::<bevy_ecs::hierarchy::ChildOf>(card).map(|c| c.parent());
-    match parent.and_then(|p| scene.world.get::<bevy_transform::components::GlobalTransform>(p)) {
+pub(crate) fn card_local_delta(
+    scene: &crate::spatial_scene::SpatialScene,
+    card: bevy_ecs::entity::Entity,
+    world: Vec3,
+) -> Vec3 {
+    let parent = scene
+        .world
+        .get::<bevy_ecs::hierarchy::ChildOf>(card)
+        .map(|c| c.parent());
+    match parent.and_then(|p| {
+        scene
+            .world
+            .get::<bevy_transform::components::GlobalTransform>(p)
+    }) {
         Some(g) => g.affine().inverse().transform_vector3(world),
         None => world,
     }
@@ -532,20 +577,52 @@ mod tests {
         let root = scene.spawn_root("root");
         let mount = scene.spawn_child(
             root,
-            Transform { translation: Vec3::new(10.0, -5.0, 2.0), scale: Vec3::splat(0.25), ..Transform::IDENTITY },
+            Transform {
+                translation: Vec3::new(10.0, -5.0, 2.0),
+                scale: Vec3::splat(0.25),
+                ..Transform::IDENTITY
+            },
             "mount",
         );
-        let card = scene.spawn_file_card(mount, "a.rs", "", 0, Transform::IDENTITY, ([0.0; 3], [1.0; 3]), [1.0; 3]);
+        let card = scene.spawn_file_card(
+            mount,
+            "a.rs",
+            "",
+            0,
+            Transform::IDENTITY,
+            ([0.0; 3], [1.0; 3]),
+            [1.0; 3],
+        );
         scene.update_transforms();
-        let before = scene.world.get::<GlobalTransform>(card).unwrap().translation();
+        let before = scene
+            .world
+            .get::<GlobalTransform>(card)
+            .unwrap()
+            .translation();
         let world = Vec3::new(3.0, -2.0, 0.5);
         let local = card_local_delta(&scene, card, world);
         scene.world.get_mut::<Transform>(card).unwrap().translation += local;
         scene.update_transforms();
-        let moved = scene.world.get::<GlobalTransform>(card).unwrap().translation() - before;
-        assert!((moved - world).length() < 1e-5, "the card moved {moved:?} for a world delta of {world:?} under a 0.25 mount");
+        let moved = scene
+            .world
+            .get::<GlobalTransform>(card)
+            .unwrap()
+            .translation()
+            - before;
+        assert!(
+            (moved - world).length() < 1e-5,
+            "the card moved {moved:?} for a world delta of {world:?} under a 0.25 mount"
+        );
         // Under an identity parent the delta is the world delta, unchanged.
-        let flat = scene.spawn_file_card(root, "b.rs", "", 1, Transform::IDENTITY, ([0.0; 3], [1.0; 3]), [1.0; 3]);
+        let flat = scene.spawn_file_card(
+            root,
+            "b.rs",
+            "",
+            1,
+            Transform::IDENTITY,
+            ([0.0; 3], [1.0; 3]),
+            [1.0; 3],
+        );
         scene.update_transforms();
         assert_eq!(card_local_delta(&scene, flat, world), world);
     }

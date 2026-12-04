@@ -761,7 +761,12 @@ pub trait PointerHost {
     /// (a drag still over its own group's frame drops into no other). When
     /// `skip_except` is true (pointer already outside `except`'s starting
     /// frame), `except` is ignored before picking the frontmost target.
-    fn group_frame_at(&self, _world: Point, _except: Option<&str>, _skip_except: bool) -> Option<String> {
+    fn group_frame_at(
+        &self,
+        _world: Point,
+        _except: Option<&str>,
+        _skip_except: bool,
+    ) -> Option<String> {
         None
     }
     /// The group group `group_id`, dragged by its header, would nest in if
@@ -1346,9 +1351,7 @@ impl WallPointer {
             return;
         }
         // On macOS, Ctrl+left-click is the OS secondary click (handled by the context menu).
-        if config.platform == Platform::Mac
-            && event.mods.ctrl
-            && event.button == Some(Button::Left)
+        if config.platform == Platform::Mac && event.mods.ctrl && event.button == Some(Button::Left)
         {
             return;
         }
@@ -1901,7 +1904,9 @@ impl WallPointer {
                         // held, its header is lit: a drop with the combo
                         // still held nests the dragged group there.
                         let into = host.group_drop_target(&group, world);
-                        let lit = into.as_deref().filter(|_| crate::chord::nests_group(event.mods));
+                        let lit = into
+                            .as_deref()
+                            .filter(|_| crate::chord::nests_group(event.mods));
                         host.set_hovered_group(lit);
                         if let Some(drag) = self.drag.as_mut() {
                             drag.into_group = into;
@@ -1939,9 +1944,10 @@ impl WallPointer {
                     self.end_drag(host);
                     return;
                 }
-                let needs_raise = self.drag.as_ref().is_some_and(|d| {
-                    matches!(&d.payload, DragPayload::Pane { raised: false, .. })
-                });
+                let needs_raise = self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| matches!(&d.payload, DragPayload::Pane { raised: false, .. }));
                 if needs_raise {
                     if let Some(drag) = self.drag.as_mut() {
                         if let DragPayload::Pane { raised, .. } = &mut drag.payload {
@@ -1951,7 +1957,10 @@ impl WallPointer {
                     host.bring_to_front(&term_id);
                 }
                 if let Some(start_pos) = self.drag.as_ref().and_then(|d| d.start_pos) {
-                    host.set_terminal_position(&term_id, Point::new(start_pos.x + dx, start_pos.y + dy));
+                    host.set_terminal_position(
+                        &term_id,
+                        Point::new(start_pos.x + dx, start_pos.y + dy),
+                    );
                 }
                 let grouping = crate::chord::nests_group(event.mods);
                 let outside_own = self
@@ -1988,7 +1997,10 @@ impl WallPointer {
                 if let Some(start_pos) = self.drag.as_ref().and_then(|d| d.start_pos) {
                     host.set_terminal_position(
                         &term_id,
-                        Point::new(start_pos.x + dx + snap_shift.x, start_pos.y + dy + snap_shift.y),
+                        Point::new(
+                            start_pos.x + dx + snap_shift.x,
+                            start_pos.y + dy + snap_shift.y,
+                        ),
                     );
                 }
                 let grouping = crate::chord::nests_group(event.mods);
@@ -2027,7 +2039,15 @@ impl WallPointer {
                             if start_rect.is_none() {
                                 *start_rect = init_rect;
                             }
-                            Some((moved, *edges, *stride, *start, *last, start_pos, *start_rect))
+                            Some((
+                                moved,
+                                *edges,
+                                *stride,
+                                *start,
+                                *last,
+                                start_pos,
+                                *start_rect,
+                            ))
                         } else {
                             None
                         }
@@ -2153,7 +2173,10 @@ impl WallPointer {
                     && host.has_terminal(id) =>
             {
                 host.set_hovered_group(None);
-                let moved = drag.into_group.as_deref().is_some_and(|gid| host.move_into_group(id, gid));
+                let moved = drag
+                    .into_group
+                    .as_deref()
+                    .is_some_and(|gid| host.move_into_group(id, gid));
                 if moved {
                     // Kept where it was dropped in a freeform group (a tile or
                     // split places it anew).
@@ -2305,10 +2328,16 @@ impl WallPointer {
             self.drag.as_ref().map(|d| d.payload.kind()),
             Some(GestureKind::Group | GestureKind::Press | GestureKind::Pane)
         );
-        if event.key == "Control" || (matches!(event.key.as_str(), "Alt" | "Meta") && grouping_drag) {
+        if event.key == "Control" || (matches!(event.key.as_str(), "Alt" | "Meta") && grouping_drag)
+        {
             let re_snap = matches!(
                 self.drag.as_ref().map(|d| d.payload.kind()),
-                Some(GestureKind::Press | GestureKind::Pane | GestureKind::Resize | GestureKind::Group)
+                Some(
+                    GestureKind::Press
+                        | GestureKind::Pane
+                        | GestureKind::Resize
+                        | GestureKind::Group
+                )
             );
             if re_snap {
                 if let (Some(last), Some(pointer_id)) =
@@ -2484,7 +2513,13 @@ impl WallPointer {
         Some(drag)
     }
 
-    fn anchor_of(&self, host: &impl PointerHost, id: &str, screen_x: f64, screen_y: f64) -> Option<Point> {
+    fn anchor_of(
+        &self,
+        host: &impl PointerHost,
+        id: &str,
+        screen_x: f64,
+        screen_y: f64,
+    ) -> Option<Point> {
         host.cell_at(id, screen_x, screen_y)
             .map(|at| Point::new(at.x, at.y))
     }
@@ -2579,7 +2614,13 @@ impl WallPointer {
     /// While a terminal is dragged: track whether the pointer is over another
     /// group's frame; with the grouping key held, light its header and clear
     /// the in-group drop preview so a release there moves the terminal into it.
-    fn track_group_drop(&mut self, host: &mut impl PointerHost, id: &str, world: Point, mods: Mods) {
+    fn track_group_drop(
+        &mut self,
+        host: &mut impl PointerHost,
+        id: &str,
+        world: Point,
+        mods: Mods,
+    ) {
         let own = host.group_of(id);
         let outside_own = self
             .drag
@@ -2690,7 +2731,8 @@ impl WallPointer {
             match fs {
                 FullscreenState::Group { group_layout, .. } => {
                     host.set_hovered(hovered_id);
-                    self.mouse.hover(host, screen_x, screen_y, mods, hit.as_ref());
+                    self.mouse
+                        .hover(host, screen_x, screen_y, mods, hit.as_ref());
                     let freeform = group_layout == GroupLayoutKind::Freeform;
                     let cursor = match &hit {
                         None => CursorIcon::Default,
@@ -2727,7 +2769,8 @@ impl WallPointer {
                 }
                 FullscreenState::Single { .. } => {
                     host.set_hovered(None);
-                    self.mouse.hover(host, screen_x, screen_y, mods, hit.as_ref());
+                    self.mouse
+                        .hover(host, screen_x, screen_y, mods, hit.as_ref());
                     let cursor = if hit.is_none()
                         || ProgramMouse::claims(host, Some(Button::Left), claim_mods, hit.as_ref())
                     {
@@ -2743,7 +2786,8 @@ impl WallPointer {
 
         host.set_hovered(hovered_id);
         host.set_hovered_group(hovered_group_id);
-        self.mouse.hover(host, screen_x, screen_y, mods, hit.as_ref());
+        self.mouse
+            .hover(host, screen_x, screen_y, mods, hit.as_ref());
         let cursor = match &hit {
             None => {
                 if mods.shift {
@@ -2752,9 +2796,7 @@ impl WallPointer {
                     CursorIcon::Grab
                 }
             }
-            Some(_)
-                if ProgramMouse::claims(host, Some(Button::Left), claim_mods, hit.as_ref()) =>
-            {
+            Some(_) if ProgramMouse::claims(host, Some(Button::Left), claim_mods, hit.as_ref()) => {
                 CursorIcon::Default
             }
             Some(CanvasHit::Divider { axis, .. }) => match axis {

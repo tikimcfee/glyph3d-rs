@@ -175,7 +175,8 @@ impl SlugBuffer {
     pub fn with_initial_rows(curve_rows: u32, map_rows: u32) -> Self {
         let curve_rows = curve_rows.max(1);
         let map_rows = map_rows.max(1);
-        let curve_len = (TEXTURE_WIDTH as usize) * (curve_rows as usize) * (U32S_PER_TEXEL as usize);
+        let curve_len =
+            (TEXTURE_WIDTH as usize) * (curve_rows as usize) * (U32S_PER_TEXEL as usize);
         let map_len = (TEXTURE_WIDTH as usize) * (map_rows as usize) * (U32S_PER_TEXEL as usize);
         Self {
             curve_data: vec![0u32; curve_len],

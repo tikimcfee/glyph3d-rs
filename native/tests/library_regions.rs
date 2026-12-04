@@ -34,7 +34,14 @@ fn render(out: &Path, extra: &[&str], env: &[(&str, &str)]) -> (image::RgbaImage
     let bin = env!("CARGO_BIN_EXE_glyph3d-native");
     let output = Command::new(bin)
         .current_dir(native_dir())
-        .args(["--load-repo", "fixtures/g-pick-repo", "--layout-mode", "library", "--frames", "2"])
+        .args([
+            "--load-repo",
+            "fixtures/g-pick-repo",
+            "--layout-mode",
+            "library",
+            "--frames",
+            "2",
+        ])
         .args(extra)
         .arg("--screenshot")
         .arg(out)
@@ -42,24 +49,64 @@ fn render(out: &Path, extra: &[&str], env: &[(&str, &str)]) -> (image::RgbaImage
         .output()
         .expect("run the renderer");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(output.status.success(), "renderer failed: {}\n{stdout}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "renderer failed: {}\n{stdout}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let img = image::open(out).expect("read the screenshot").to_rgba8();
-    (img, stdout.lines().filter(|l| l.starts_with("pick:") || l.starts_with("grab")).map(str::to_string).collect())
+    (
+        img,
+        stdout
+            .lines()
+            .filter(|l| l.starts_with("pick:") || l.starts_with("grab"))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// On deep.py's text; inside sub/'s region on its page's margin; inside it
 /// on the padding beside the page; outside everything.
-const PICKS: [&str; 12] = ["--pick-px", "790", "710", "--pick-px", "700", "560", "--pick-px", "645", "700", "--pick-px", "300", "500"];
+const PICKS: [&str; 12] = [
+    "--pick-px",
+    "790",
+    "710",
+    "--pick-px",
+    "700",
+    "560",
+    "--pick-px",
+    "645",
+    "700",
+    "--pick-px",
+    "300",
+    "500",
+];
 
 #[test]
 fn regions_pick_after_content_and_draw_only_where_they_are() {
     let dir = scratch();
     let (on, lines) = render(&dir.join("on.png"), &PICKS, &[]);
     assert_eq!(lines.len(), 4, "{lines:?}");
-    assert!(lines[0].starts_with("pick: sub/deep.py "), "content out-picks the region: {}", lines[0]);
-    assert!(lines[1].starts_with("pick: region sub/ (dir:sub, depth 1"), "the page margin is the region: {}", lines[1]);
-    assert!(lines[2].starts_with("pick: region sub/ "), "the padding is the region: {}", lines[2]);
-    assert!(lines[3].starts_with("pick: MISS"), "outside every region: {}", lines[3]);
+    assert!(
+        lines[0].starts_with("pick: sub/deep.py "),
+        "content out-picks the region: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("pick: region sub/ (dir:sub, depth 1"),
+        "the page margin is the region: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].starts_with("pick: region sub/ "),
+        "the padding is the region: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].starts_with("pick: MISS"),
+        "outside every region: {}",
+        lines[3]
+    );
 
     let off_cfg = dir.join("off.toml");
     std::fs::write(&off_cfg, "[library]\nregions = false\n").expect("write the launch config");
@@ -68,7 +115,10 @@ fn regions_pick_after_content_and_draw_only_where_they_are() {
     args.extend_from_slice(&PICKS);
     let (off, lines) = render(&dir.join("off.png"), &args, &[]);
     assert!(lines[0].starts_with("pick: sub/deep.py "), "{}", lines[0]);
-    assert!(lines[1].starts_with("pick: MISS") && lines[2].starts_with("pick: MISS"), "no regions, no region picks: {lines:?}");
+    assert!(
+        lines[1].starts_with("pick: MISS") && lines[2].starts_with("pick: MISS"),
+        "no regions, no region picks: {lines:?}"
+    );
 
     // The picks above leave no selection on the region frames (a region
     // pick selects nothing; the last pick is a miss): only regions differ.
@@ -82,14 +132,34 @@ fn regions_pick_after_content_and_draw_only_where_they_are() {
         n
     };
     let inside = differs(640, 500, 960, 925);
-    assert!(inside > 20_000, "sub/'s region draws over its box ({inside} pixels differ)");
-    assert_eq!(differs(640, 40, 960, 480), 0, "the root's page is in no region");
+    assert!(
+        inside > 20_000,
+        "sub/'s region draws over its box ({inside} pixels differ)"
+    );
+    assert_eq!(
+        differs(640, 40, 960, 480),
+        0,
+        "the root's page is in no region"
+    );
     assert_eq!(differs(0, 0, 500, 1000), 0, "nothing left of the library");
-    assert_eq!(differs(1100, 0, 1600, 1000), 0, "nothing right of the library");
+    assert_eq!(
+        differs(1100, 0, 1600, 1000),
+        0,
+        "nothing right of the library"
+    );
 
     // g grabs the picked region and drags it: the box leaves where it was.
-    let (dragged, lines) = render(&dir.join("drag.png"), &["--pick-px", "645", "700"], &[("GLYPH_DRAG_SCRIPT", "g:12:0:1:10")]);
-    assert!(lines.iter().any(|l| l.starts_with("grab: region 'dir:sub'")), "g grabs the picked region: {lines:?}");
+    let (dragged, lines) = render(
+        &dir.join("drag.png"),
+        &["--pick-px", "645", "700"],
+        &[("GLYPH_DRAG_SCRIPT", "g:12:0:1:10")],
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("grab: region 'dir:sub'")),
+        "g grabs the picked region: {lines:?}"
+    );
     let (still, _) = render(&dir.join("still.png"), &["--pick-px", "645", "700"], &[]);
     let mut moved = 0;
     for y in 500..925 {
@@ -97,6 +167,9 @@ fn regions_pick_after_content_and_draw_only_where_they_are() {
             moved += usize::from(dragged.get_pixel(x, y) != still.get_pixel(x, y));
         }
     }
-    assert!(moved > 20_000, "the region and its page move with the drag ({moved} pixels)");
+    assert!(
+        moved > 20_000,
+        "the region and its page move with the drag ({moved} pixels)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

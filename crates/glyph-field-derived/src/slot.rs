@@ -22,7 +22,15 @@ pub struct DerivedSlot {
 
 impl DerivedSlot {
     #[inline(always)]
-    pub fn new(x: f32, row: u32, glyph_id: u16, wrap_segment: u16, color: u32, item_idx: u16, _group_id: u16) -> Self {
+    pub fn new(
+        x: f32,
+        row: u32,
+        glyph_id: u16,
+        wrap_segment: u16,
+        color: u32,
+        item_idx: u16,
+        _group_id: u16,
+    ) -> Self {
         Self {
             x,
             row,
@@ -83,9 +91,18 @@ mod tests {
         assert_eq!(std::mem::align_of::<DerivedSlot>(), 4);
         assert_eq!(core::mem::offset_of!(DerivedSlot, x) as u64, X_OFFSET);
         assert_eq!(core::mem::offset_of!(DerivedSlot, row) as u64, ROW_OFFSET);
-        assert_eq!(core::mem::offset_of!(DerivedSlot, glyph_and_wrap) as u64, GLYPH_AND_WRAP_OFFSET);
-        assert_eq!(core::mem::offset_of!(DerivedSlot, color) as u64, COLOR_OFFSET);
-        assert_eq!(core::mem::offset_of!(DerivedSlot, item_and_group) as u64, ITEM_AND_GROUP_OFFSET);
+        assert_eq!(
+            core::mem::offset_of!(DerivedSlot, glyph_and_wrap) as u64,
+            GLYPH_AND_WRAP_OFFSET
+        );
+        assert_eq!(
+            core::mem::offset_of!(DerivedSlot, color) as u64,
+            COLOR_OFFSET
+        );
+        assert_eq!(
+            core::mem::offset_of!(DerivedSlot, item_and_group) as u64,
+            ITEM_AND_GROUP_OFFSET
+        );
     }
 
     #[test]

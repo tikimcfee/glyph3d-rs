@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use glyph_font::{FamilyId, FontAtlas};
 
-use super::cell::{GLYPH_ID_MASK, resolve_str_glyphs};
+use super::cell::{resolve_str_glyphs, GLYPH_ID_MASK};
 use super::metrics::{CellMetrics, WorldRect};
 
 /// Line height specification for a [`Label`].
@@ -259,8 +259,10 @@ mod tests {
         // 4 characters "ABCD" at height 1.0 -> x spans [0, 4*cw], y spans [-1, 0].
         // Clip at x = [0.5*cw, 2.5*cw]: A is right-half clipped [0.5, 1.0], B is full [0, 1],
         // C is left-half clipped [0, 0.5], D is completely dropped.
-        let label = Label::new("ABCD", Vec2::ZERO, LabelHeight::World(1.0), [1.0; 4], 3.0)
-            .with_clip(WorldRect::new(Vec2::new(0.5 * cw, -1.0), Vec2::new(2.5 * cw, 0.0)));
+        let label =
+            Label::new("ABCD", Vec2::ZERO, LabelHeight::World(1.0), [1.0; 4], 3.0).with_clip(
+                WorldRect::new(Vec2::new(0.5 * cw, -1.0), Vec2::new(2.5 * cw, 0.0)),
+            );
         let mut out = Vec::new();
         pack_label_glyphs(metrics, &mut atlas, family, &label, 20.0, |g| out.push(g));
         assert_eq!(out.len(), 3, "D should be clipped out");

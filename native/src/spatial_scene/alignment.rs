@@ -55,7 +55,7 @@ pub enum VerticalAlign {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HorizontalAlign {
     #[default]
-    Left,   // flush at min x (x = 0)
+    Left, // flush at min x (x = 0)
     Center, // centered along X
     Right,  // flush at max x
 }
@@ -206,8 +206,7 @@ impl SpatialScene {
                 compute_alignment_layout(&alignment, &child_bounds);
 
             // Apply transforms to children
-            for (child, (translation, rotation)) in
-                children_entities.iter().zip(target_transforms)
+            for (child, (translation, rotation)) in children_entities.iter().zip(target_transforms)
             {
                 if let Some(mut transform) = self.world.get_mut::<Transform>(*child) {
                     transform.translation = translation;
@@ -251,7 +250,9 @@ pub fn compute_alignment_layout(
                 let w = (max[0] - min[0]).max(0.0);
                 let should_wrap = match alignment.wrap {
                     WrapConstraint::None => false,
-                    WrapConstraint::Count(k) => !current_track.is_empty() && current_track.len() >= k,
+                    WrapConstraint::Count(k) => {
+                        !current_track.is_empty() && current_track.len() >= k
+                    }
                     WrapConstraint::Extent(limit) => {
                         !current_track.is_empty() && (track_w + w > limit)
                     }
@@ -315,7 +316,11 @@ pub fn compute_alignment_layout(
             results = temp_results;
         }
 
-        AlignmentAxis::ColumnY { spacing, align_x, downwards } => {
+        AlignmentAxis::ColumnY {
+            spacing,
+            align_x,
+            downwards,
+        } => {
             let mut tracks: Vec<Vec<usize>> = Vec::new();
             let mut current_track: Vec<usize> = Vec::new();
             let mut track_h = 0.0f32;
@@ -324,7 +329,9 @@ pub fn compute_alignment_layout(
                 let h = (max[1] - min[1]).max(0.0);
                 let should_wrap = match alignment.wrap {
                     WrapConstraint::None => false,
-                    WrapConstraint::Count(k) => !current_track.is_empty() && current_track.len() >= k,
+                    WrapConstraint::Count(k) => {
+                        !current_track.is_empty() && current_track.len() >= k
+                    }
                     WrapConstraint::Extent(limit) => {
                         !current_track.is_empty() && (track_h + h > limit)
                     }
@@ -361,7 +368,9 @@ pub fn compute_alignment_layout(
 
                     let x = match align_x {
                         HorizontalAlign::Left => current_track_x - min[0],
-                        HorizontalAlign::Center => current_track_x - min[0] + (track_max_w - w) * 0.5,
+                        HorizontalAlign::Center => {
+                            current_track_x - min[0] + (track_max_w - w) * 0.5
+                        }
                         HorizontalAlign::Right => current_track_x - min[0] + (track_max_w - w),
                     };
 
@@ -395,7 +404,12 @@ pub fn compute_alignment_layout(
             results = temp_results;
         }
 
-        AlignmentAxis::DepthZ { z_step, cascade_x, cascade_y, pitch_rad } => {
+        AlignmentAxis::DepthZ {
+            z_step,
+            cascade_x,
+            cascade_y,
+            pitch_rad,
+        } => {
             let rot = if pitch_rad.abs() > 1e-5 {
                 Quat::from_rotation_x(pitch_rad)
             } else {

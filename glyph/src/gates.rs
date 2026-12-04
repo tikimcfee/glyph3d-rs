@@ -9,7 +9,9 @@ use crate::test_build::test_build;
 use std::process::Command;
 
 fn warn_count(out: &str) -> usize {
-    out.lines().filter(|l| l.starts_with("warning") && !l.contains("generated")).count()
+    out.lines()
+        .filter(|l| l.starts_with("warning") && !l.contains("generated"))
+        .count()
 }
 
 /// The command a `kind = "cargo"` gate's `cmd` names.
@@ -57,7 +59,17 @@ fn gate_cargo(g: &Gate) -> bool {
     };
     let (good, out) = sh(cmd, &root());
     if !good {
-        println!("{}", out.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+        println!(
+            "{}",
+            out.lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         println!("      cargo's output kept: {}", keep(&g.name, &out));
         println!("FAIL  {} errored", g.name);
         return false;
@@ -116,24 +128,44 @@ fn run_test_jobs(jobs: Vec<TestJob>, limit: std::time::Duration, stacks: bool) -
                         j.cmd.env("RUST_BACKTRACE", "1");
                     }
                     let o = run_within(&mut j.cmd, limit, stacks);
-                    JobRun { label: j.label, ok: o.ok, out: o.out, secs: o.secs, timed_out: o.timed_out, list: j.list }
+                    JobRun {
+                        label: j.label,
+                        ok: o.ok,
+                        out: o.out,
+                        secs: o.secs,
+                        timed_out: o.timed_out,
+                        list: j.list,
+                    }
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("a test job thread panicked")).collect()
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a test job thread panicked"))
+            .collect()
     })
 }
 
 /// The tests a timed-out binary started and never finished: its list,
 /// less every test its output reports an outcome for.
 fn unfinished(list: Option<Command>, out: &str) -> Vec<String> {
-    let Some(mut list) = list else { return Vec::new() };
-    let Ok(o) = list.args(["--list", "--format", "terse"]).stdin(std::process::Stdio::null()).output() else {
+    let Some(mut list) = list else {
+        return Vec::new();
+    };
+    let Ok(o) = list
+        .args(["--list", "--format", "terse"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
         return Vec::new();
     };
     let reported: std::collections::BTreeSet<&str> = out
         .lines()
-        .filter_map(|l| l.strip_prefix("test ")?.split_once(" ... ").map(|(n, _)| n.trim_end_matches(" - should panic")))
+        .filter_map(|l| {
+            l.strip_prefix("test ")?
+                .split_once(" ... ")
+                .map(|(n, _)| n.trim_end_matches(" - should panic"))
+        })
         .collect();
     String::from_utf8_lossy(&o.stdout)
         .lines()
@@ -165,7 +197,10 @@ fn gate_cargo_test(m: &Manifest) -> bool {
             for l in rendered.lines().filter(|l| l.starts_with("error")).take(20) {
                 println!("      {l}");
             }
-            println!("      the build's output kept: {}", keep("cargo-test-build", &rendered));
+            println!(
+                "      the build's output kept: {}",
+                keep("cargo-test-build", &rendered)
+            );
             println!("FAIL  cargo test — the test build errored");
             return false;
         }
@@ -176,17 +211,26 @@ fn gate_cargo_test(m: &Manifest) -> bool {
         .filter_map(|u| {
             let exe = u.executable.as_ref()?;
             let at = |c: &mut Command| {
-                c.current_dir(&u.package_dir).env("CARGO_MANIFEST_DIR", &u.package_dir);
+                c.current_dir(&u.package_dir)
+                    .env("CARGO_MANIFEST_DIR", &u.package_dir);
             };
             let (mut cmd, mut list) = (Command::new(exe), Command::new(exe));
             at(&mut cmd);
             at(&mut list);
-            Some(TestJob { label: u.label(), cmd, list: Some(list) })
+            Some(TestJob {
+                label: u.label(),
+                cmd,
+                list: Some(list),
+            })
         })
         .collect();
     let mut doc = Command::new("cargo");
     doc.args(["test", "--release", "--doc"]).current_dir(root());
-    jobs.push(TestJob { label: "doctests".into(), cmd: doc, list: None });
+    jobs.push(TestJob {
+        label: "doctests".into(),
+        cmd: doc,
+        list: None,
+    });
     let (passed, report) = judge_jobs(m, jobs, true);
     print!("{report}");
     passed
@@ -203,53 +247,108 @@ fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool) -> (bool, String) 
     let mut good = true;
     let mut binaries = 0;
     let mut total: u32 = 0;
-    let slowest = results.iter().map(|j| (j.secs, j.label.clone())).max_by(|a, b| a.0.total_cmp(&b.0));
+    let slowest = results
+        .iter()
+        .map(|j| (j.secs, j.label.clone()))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     for j in results {
-        let JobRun { label, ok, out, timed_out, list, .. } = j;
+        let JobRun {
+            label,
+            ok,
+            out,
+            timed_out,
+            list,
+            ..
+        } = j;
         let summaries: Vec<&str> = out.lines().filter(|l| l.contains("test result")).collect();
         for l in &summaries {
             r.push_str(&format!("{l}\n"));
         }
-        binaries += summaries.iter().filter(|l| l.contains("test result: ok")).count();
+        binaries += summaries
+            .iter()
+            .filter(|l| l.contains("test result: ok"))
+            .count();
         total += summaries
             .iter()
-            .flat_map(|l| l.split_whitespace().collect::<Vec<_>>().windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>())
+            .flat_map(|l| {
+                l.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .map(|w| (w[0], w[1]))
+                    .collect::<Vec<_>>()
+            })
             .filter(|(_, w)| w.starts_with("passed"))
             .filter_map(|(n, _)| n.parse::<u32>().ok())
             .sum::<u32>();
         if let Some(record) = &timed_out {
             good = false;
-            r.push_str(&format!("FAIL  {label} timed out after {} s\n", limit.as_secs()));
+            r.push_str(&format!(
+                "FAIL  {label} timed out after {} s\n",
+                limit.as_secs()
+            ));
             let running = unfinished(list, &out);
             for t in &running {
                 r.push_str(&format!("      still running: {t}\n"));
             }
-            for l in out.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            for l in out
+                .lines()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
                 r.push_str(&format!("      {l}\n"));
             }
             let mut evidence = out.clone();
-            evidence.push_str(&format!("\n\n== {label}: timed out after {} s\n", limit.as_secs()));
+            evidence.push_str(&format!(
+                "\n\n== {label}: timed out after {} s\n",
+                limit.as_secs()
+            ));
             for t in &running {
                 evidence.push_str(&format!("still running: {t}\n"));
             }
             evidence.push_str(&format!("\n== where it was, before the kill\n{record}"));
-            r.push_str(&format!("        its output and stacks kept: {}\n", keep(&format!("cargo-test {label} timed out"), &evidence)));
+            r.push_str(&format!(
+                "        its output and stacks kept: {}\n",
+                keep(&format!("cargo-test {label} timed out"), &evidence)
+            ));
             continue;
         }
         if !ok || summaries.is_empty() {
             good = false;
             // Name the failing tests: printing only the summary discards WHY it
             // reddened.
-            for l in out.lines().filter(|l| l.contains("FAILED") || l.starts_with("panicked")) {
+            for l in out
+                .lines()
+                .filter(|l| l.contains("FAILED") || l.starts_with("panicked"))
+            {
                 r.push_str(&format!("      {l}\n"));
             }
             if summaries.is_empty() {
-                for l in out.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                for l in out
+                    .lines()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
                     r.push_str(&format!("      {l}\n"));
                 }
             }
-            r.push_str(&format!("      ^ {label}{}\n", if summaries.is_empty() { " reported no result" } else { "" }));
-            r.push_str(&format!("        its whole output kept: {}\n", keep(&format!("cargo-test {label}"), &out)));
+            r.push_str(&format!(
+                "      ^ {label}{}\n",
+                if summaries.is_empty() {
+                    " reported no result"
+                } else {
+                    ""
+                }
+            ));
+            r.push_str(&format!(
+                "        its whole output kept: {}\n",
+                keep(&format!("cargo-test {label}"), &out)
+            ));
         }
     }
     if !good {
@@ -260,7 +359,10 @@ fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool) -> (bool, String) 
     r.push_str(&verdict);
     // The figure the limit is chosen against, on every green run.
     if let Some((secs, label)) = slowest {
-        r.push_str(&format!("      slowest: {label} {secs:.1} s, of its {} s limit\n", limit.as_secs()));
+        r.push_str(&format!(
+            "      slowest: {label} {secs:.1} s, of its {} s limit\n",
+            limit.as_secs()
+        ));
     }
     (passed, r)
 }
@@ -272,12 +374,19 @@ fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool) -> (bool, String) 
 fn gate_cargo_test_under_relax(m: &Manifest, jobs: usize) -> bool {
     let (ok, out) = crate::relax::suite(m, jobs);
     for l in out.lines().filter(|l| {
-        l.contains("test result") || l.starts_with("PASS ") || l.starts_with("FAIL ") || l.starts_with("NOTE ") || l.contains("FAILED")
+        l.contains("test result")
+            || l.starts_with("PASS ")
+            || l.starts_with("FAIL ")
+            || l.starts_with("NOTE ")
+            || l.contains("FAILED")
     }) {
         println!("{l}");
     }
     if !ok {
-        println!("        its whole output kept: {}", keep("cargo-test under relax", &out));
+        println!(
+            "        its whole output kept: {}",
+            keep("cargo-test under relax", &out)
+        );
     }
     ok
 }
@@ -287,7 +396,12 @@ fn gate_cargo_test_under_relax(m: &Manifest, jobs: usize) -> bool {
 fn floor_verdict(m: &Manifest, binaries: usize, total: u32) -> (bool, String) {
     let floor = m.settings.test_floor;
     if binaries < 2 {
-        return (false, format!("FAIL  cargo test — only {binaries} test binary reported; one stopped running\n"));
+        return (
+            false,
+            format!(
+                "FAIL  cargo test — only {binaries} test binary reported; one stopped running\n"
+            ),
+        );
     }
     if total < floor {
         return (
@@ -300,9 +414,12 @@ fn floor_verdict(m: &Manifest, binaries: usize, total: u32) -> (bool, String) {
             ),
         );
     }
-    let mut s = format!("PASS  cargo test — {total} tests over {binaries} binaries (floor {floor})\n");
+    let mut s =
+        format!("PASS  cargo test — {total} tests over {binaries} binaries (floor {floor})\n");
     if total > floor {
-        s.push_str(&format!("NOTE  the floor is behind: raise test_floor to {total} in build.toml\n"));
+        s.push_str(&format!(
+            "NOTE  the floor is behind: raise test_floor to {total} in build.toml\n"
+        ));
     }
     (true, s)
 }
@@ -316,13 +433,19 @@ pub(crate) fn judge_tests(m: &Manifest, good: bool, out: &str) -> (bool, String)
         s.push_str(&format!("{l}\n"));
     }
     if !good {
-        for l in out.lines().filter(|l| l.contains("FAILED") || l.starts_with("panicked")) {
+        for l in out
+            .lines()
+            .filter(|l| l.contains("FAILED") || l.starts_with("panicked"))
+        {
             s.push_str(&format!("      {l}\n"));
         }
         s.push_str("FAIL  cargo test\n");
         return (false, s);
     }
-    let binaries = out.lines().filter(|l| l.contains("test result: ok")).count();
+    let binaries = out
+        .lines()
+        .filter(|l| l.contains("test result: ok"))
+        .count();
     let (passed, verdict) = floor_verdict(m, binaries, tests_ran(out));
     s.push_str(&verdict);
     (passed, s)
@@ -344,7 +467,10 @@ pub(crate) fn tests_ran(out: &str) -> u32 {
 fn dep_info_sources(text: &str) -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
-        let Some((_, deps)) = line.split_once(": ").or_else(|| line.strip_suffix(':').map(|t| (t, ""))) else {
+        let Some((_, deps)) = line
+            .split_once(": ")
+            .or_else(|| line.strip_suffix(':').map(|t| (t, "")))
+        else {
             continue;
         };
         let mut cur = String::new();
@@ -358,7 +484,10 @@ fn dep_info_sources(text: &str) -> Vec<std::path::PathBuf> {
         }
         v.push(cur);
     }
-    v.into_iter().filter(|p| !p.is_empty()).map(|p| root().join(p)).collect()
+    v.into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| root().join(p))
+        .collect()
 }
 
 /// A `.rs` file under a package's `src/` that no unit of the test build
@@ -376,19 +505,26 @@ fn gate_orphans() -> bool {
         }
     };
     let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let mut packages: std::collections::BTreeMap<std::path::PathBuf, (Vec<String>, std::collections::BTreeSet<std::path::PathBuf>)> =
-        Default::default();
+    let mut packages: std::collections::BTreeMap<
+        std::path::PathBuf,
+        (Vec<String>, std::collections::BTreeSet<std::path::PathBuf>),
+    > = Default::default();
     let mut ok = true;
     for u in units.iter().filter(|u| u.package_dir.starts_with(root())) {
         let entry = packages.entry(u.package_dir.clone()).or_default();
         let Some(d) = u.dep_info() else {
-            println!("FAIL  orphans — {} left no dep-info; what it compiled is unknown", u.label());
+            println!(
+                "FAIL  orphans — {} left no dep-info; what it compiled is unknown",
+                u.label()
+            );
             ok = false;
             continue;
         };
         entry.0.push(u.label());
         let text = std::fs::read_to_string(&d).unwrap_or_default();
-        entry.1.extend(dep_info_sources(&text).iter().map(|p| canon(p)));
+        entry
+            .1
+            .extend(dep_info_sources(&text).iter().map(|p| canon(p)));
     }
     if packages.is_empty() {
         println!("FAIL  orphans — the test build named no workspace unit; compared nothing");
@@ -396,22 +532,39 @@ fn gate_orphans() -> bool {
     }
     let mut files_total = 0;
     for (dir, (labels, reached)) in &packages {
-        let rel = dir.strip_prefix(root()).unwrap_or(dir).to_string_lossy().into_owned();
+        let rel = dir
+            .strip_prefix(root())
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .into_owned();
         let files = expand(&format!("{rel}/src/**/*.rs"));
         files_total += files.len();
-        let orphans: Vec<_> = files.iter().filter(|f| !reached.contains(&canon(f))).collect();
+        let orphans: Vec<_> = files
+            .iter()
+            .filter(|f| !reached.contains(&canon(f)))
+            .collect();
         if orphans.is_empty() {
-            println!("PASS  orphans {rel} — {} files, every one read by its {} units", files.len(), labels.len());
+            println!(
+                "PASS  orphans {rel} — {} files, every one read by its {} units",
+                files.len(),
+                labels.len()
+            );
         } else {
             ok = false;
-            println!("FAIL  orphans {rel} — {} file(s) no unit compiled:", orphans.len());
+            println!(
+                "FAIL  orphans {rel} — {} file(s) no unit compiled:",
+                orphans.len()
+            );
             for f in orphans {
                 println!("      {}", f.strip_prefix(root()).unwrap_or(f).display());
             }
         }
     }
     if ok {
-        println!("ORPHANS OK — {} packages, {files_total} files, no unreachable module file", packages.len());
+        println!(
+            "ORPHANS OK — {} packages, {files_total} files, no unreachable module file",
+            packages.len()
+        );
     }
     ok
 }
@@ -424,11 +577,26 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
     let limit = m.settings.process_timeout();
     let o = sh_within(cmd, &root(), limit);
     if let Some(record) = &o.timed_out {
-        for l in o.out.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+        for l in o
+            .out
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             println!("      {l}");
         }
-        let evidence = format!("{}\n\n== timed out after {} s; where it was, before the kill\n{record}", o.out, limit.as_secs());
-        println!("      its output and stacks kept: {}", keep(&format!("{} timed out", g.name), &evidence));
+        let evidence = format!(
+            "{}\n\n== timed out after {} s; where it was, before the kill\n{record}",
+            o.out,
+            limit.as_secs()
+        );
+        println!(
+            "      its output and stacks kept: {}",
+            keep(&format!("{} timed out", g.name), &evidence)
+        );
         println!("FAIL  {} timed out after {} s", g.name, limit.as_secs());
         return false;
     }
@@ -456,7 +624,11 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
             })
             .collect();
         if detail.is_empty() {
-            println!("PASS  {} — {}", g.name, out.lines().last().unwrap_or("").trim());
+            println!(
+                "PASS  {} — {}",
+                g.name,
+                out.lines().last().unwrap_or("").trim()
+            );
         } else {
             for l in &detail {
                 println!("  {l}");
@@ -469,8 +641,10 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
         // failed whenever the child is chatty afterwards — the same detail loss
         // as collapsing the success case to one line, and it made a mutation
         // report "red for an unstated reason" when the reason was printed.
-        let detail: Vec<&str> =
-            out.lines().filter(|l| l.starts_with("PASS ") || l.starts_with("FAIL ")).collect();
+        let detail: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("PASS ") || l.starts_with("FAIL "))
+            .collect();
         for l in &detail {
             println!("  {l}");
         }
@@ -482,7 +656,14 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
         // "conformance: 3 case(s) failed" — a marker that is neither PASS- nor
         // FAIL-shaped — and broke a mutation that had been passing.
         let tail = 12;
-        for l in out.lines().rev().take(tail).collect::<Vec<_>>().into_iter().rev() {
+        for l in out
+            .lines()
+            .rev()
+            .take(tail)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             println!("      {l}");
         }
         println!("      output kept: {}", keep(&g.name, &out));
@@ -524,7 +705,10 @@ fn needs_met(g: &Gate, m: &Manifest) -> bool {
             // outputs are glob PATTERNS (engine/fixtures/*.pipe.bin), so this
             // has to expand rather than stat.
             if expand(&o).is_empty() {
-                println!("FAIL  {} needs '{n}', but nothing matches {o} — run `glyph build`.", g.name);
+                println!(
+                    "FAIL  {} needs '{n}', but nothing matches {o} — run `glyph build`.",
+                    g.name
+                );
                 return false;
             }
         }
@@ -601,7 +785,9 @@ mod tests {
         };
         let hung = TestJob {
             label: "hung binary".into(),
-            cmd: bash("echo 'test fast ... ok'; echo 'test refused - should panic ... ok'; sleep 30"),
+            cmd: bash(
+                "echo 'test fast ... ok'; echo 'test refused - should panic ... ok'; sleep 30",
+            ),
             list: Some(bash("printf 'fast: test\\nrefused: test\\nslow: test\\n'")),
         };
         let done = TestJob {
@@ -612,11 +798,27 @@ mod tests {
         let t = std::time::Instant::now();
         let (passed, report) = judge_jobs(&m, vec![hung, done], false);
         assert!(!passed, "{report}");
-        assert!(t.elapsed().as_secs() < 15, "killed at its limit, not after its 30 s: {report}");
-        assert!(report.contains("FAIL  hung binary timed out after 1 s\n"), "{report}");
-        assert!(report.contains("      still running: slow\n") && report.matches("still running").count() == 1, "{report}");
-        assert!(report.contains("test fast ... ok"), "its output until the kill: {report}");
-        assert!(report.contains("test result: ok. 1 passed") && !report.contains("done binary"), "{report}");
+        assert!(
+            t.elapsed().as_secs() < 15,
+            "killed at its limit, not after its 30 s: {report}"
+        );
+        assert!(
+            report.contains("FAIL  hung binary timed out after 1 s\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("      still running: slow\n")
+                && report.matches("still running").count() == 1,
+            "{report}"
+        );
+        assert!(
+            report.contains("test fast ... ok"),
+            "its output until the kill: {report}"
+        );
+        assert!(
+            report.contains("test result: ok. 1 passed") && !report.contains("done binary"),
+            "{report}"
+        );
         let kept = report
             .lines()
             .find_map(|l| l.trim().strip_prefix("its output and stacks kept: "))
@@ -624,7 +826,10 @@ mod tests {
         let path = root().join(kept);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{kept}: {e}"));
         let _ = std::fs::remove_file(&path);
-        assert!(text.contains("test fast ... ok") && text.contains("timed out after 1 s"), "{text}");
+        assert!(
+            text.contains("test fast ... ok") && text.contains("timed out after 1 s"),
+            "{text}"
+        );
     }
 
     /// The limit is declared, and `validate` refuses one that would kill
@@ -635,7 +840,12 @@ mod tests {
         assert!((1..=86_400).contains(&m.settings.process_timeout_secs));
         for bad in [0, 86_401] {
             m.settings.process_timeout_secs = bad;
-            assert!(crate::manifest::validate(&m).iter().any(|p| p.contains("process_timeout_secs")), "{bad} is refused");
+            assert!(
+                crate::manifest::validate(&m)
+                    .iter()
+                    .any(|p| p.contains("process_timeout_secs")),
+                "{bad} is refused"
+            );
         }
     }
 

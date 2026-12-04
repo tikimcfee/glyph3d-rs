@@ -222,9 +222,17 @@ mod tests {
         // A shrinking edit replaces "there" with "t"; then an out-of-bounds
         // range clamps rather than panics — a provider bug must not take the
         // render thread down.
-        assert!(ContentDelta::Edited { range: 6..11, text: b"t".to_vec() }.apply(&mut bytes));
+        assert!(ContentDelta::Edited {
+            range: 6..11,
+            text: b"t".to_vec()
+        }
+        .apply(&mut bytes));
         assert_eq!(bytes, b"hello t");
-        assert!(ContentDelta::Edited { range: 100..200, text: Vec::new() }.apply(&mut bytes));
+        assert!(ContentDelta::Edited {
+            range: 100..200,
+            text: Vec::new()
+        }
+        .apply(&mut bytes));
         assert_eq!(bytes, b"hello t");
     }
 
@@ -299,7 +307,10 @@ mod tests {
         let u = update(1);
         assert_eq!(u.style, Vec::new());
         assert!(u.complete);
-        let run = StyleRun { range: 0..3, rgb: [0xbc, 0x74, 0xd2] };
+        let run = StyleRun {
+            range: 0..3,
+            rgb: [0xbc, 0x74, 0xd2],
+        };
         assert_eq!(run.range, 0..3);
         assert_eq!(run.rgb, [188, 116, 210]);
     }

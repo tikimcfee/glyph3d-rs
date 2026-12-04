@@ -174,7 +174,8 @@ impl SettingsState {
     /// stores the stripped refusal text on `ERR: …`, or clears any prior refusal for `key` on `OK`.
     pub fn record_reply(&mut self, key: &str, reply_text: &str) {
         if let Some(rest) = reply_text.strip_prefix("ERR:") {
-            self.refused.insert(key.to_string(), rest.trim_start().to_string());
+            self.refused
+                .insert(key.to_string(), rest.trim_start().to_string());
         } else if reply_text.starts_with("ERR") {
             self.refused.insert(key.to_string(), reply_text.to_string());
         } else {
@@ -195,9 +196,7 @@ fn knob_field_id(key: &str) -> egui::Id {
 /// empty strings (`""`), quotes, backslashes, and leading/trailing spaces without turning an empty
 /// edit into a bare `wall.config <key>` read.
 fn format_config_arg(raw: &str) -> String {
-    let needs_quotes = raw.is_empty()
-        || raw.trim() != raw
-        || raw.contains(['"', '\'', '\\']);
+    let needs_quotes = raw.is_empty() || raw.trim() != raw || raw.contains(['"', '\'', '\\']);
     if !needs_quotes {
         return raw.to_string();
     }
@@ -213,12 +212,7 @@ fn format_config_arg(raw: &str) -> String {
     escaped
 }
 
-fn emit_config_edit(
-    key: &str,
-    raw_value: &str,
-    state: &mut SettingsState,
-    out: &mut Vec<String>,
-) {
+fn emit_config_edit(key: &str, raw_value: &str, state: &mut SettingsState, out: &mut Vec<String>) {
     if raw_value == "default" {
         state.refused.remove(key);
         out.push(format!("wall.config {key} default"));
@@ -232,7 +226,10 @@ fn emit_config_edit(
             state.refused.insert(key.to_string(), reason);
         }
     }
-    out.push(format!("wall.config {key} {}", format_config_arg(raw_value)));
+    out.push(format!(
+        "wall.config {key} {}",
+        format_config_arg(raw_value)
+    ));
 }
 
 fn is_close_settings_chord(i: &egui::InputState, platform: Platform) -> bool {
@@ -386,7 +383,11 @@ pub fn show(
     // A floating panel has a 1 px border, drawn outside what it holds: the
     // size set on it is the box with its border, so what it holds is that
     // much smaller (a drag would otherwise grow it 2 px on every release).
-    let rim = if side == PanelSide::Float { resize::FLOAT_RIM_PX } else { 0.0 };
+    let rim = if side == PanelSide::Float {
+        resize::FLOAT_RIM_PX
+    } else {
+        0.0
+    };
     let width = width - 2.0 * rim;
     let max_height = max_height - 2.0 * rim;
 
@@ -593,7 +594,10 @@ pub fn show(
                     );
                     let used = draw_section_chips(&mut chips_ui, &view, state, &mut picked);
                     egui::Rect::from_min_max(
-                        egui::pos2(body_rect.left(), (body_rect.top() + used).min(body_rect.bottom())),
+                        egui::pos2(
+                            body_rect.left(),
+                            (body_rect.top() + used).min(body_rect.bottom()),
+                        ),
                         body_rect.max,
                     )
                 };
@@ -625,13 +629,19 @@ pub fn show(
             match side {
                 PanelSide::Left => {
                     ui.painter().line_segment(
-                        [egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())],
+                        [
+                            egui::pos2(r.right(), r.top()),
+                            egui::pos2(r.right(), r.bottom()),
+                        ],
                         egui::Stroke::new(1.0, BORDER),
                     );
                 }
                 PanelSide::Right => {
                     ui.painter().line_segment(
-                        [egui::pos2(r.left(), r.top()), egui::pos2(r.left(), r.bottom())],
+                        [
+                            egui::pos2(r.left(), r.top()),
+                            egui::pos2(r.left(), r.bottom()),
+                        ],
                         egui::Stroke::new(1.0, BORDER),
                     );
                 }
@@ -823,7 +833,14 @@ fn draw_section_list(
             ui.set_width(list_w);
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.add_space(6.0);
-            for SectionLine { key, title, count, selected, pick } in section_lines(view) {
+            for SectionLine {
+                key,
+                title,
+                count,
+                selected,
+                pick,
+            } in section_lines(view)
+            {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(list_w, SECTION_ROW_H), egui::Sense::hover());
                 state.section_rects.insert(key.to_string(), rect);
@@ -831,7 +848,11 @@ fn draw_section_list(
                 let resp = ui.interact(
                     rect,
                     ui.make_persistent_id(("wall_settings_section", key)),
-                    if live { egui::Sense::click() } else { egui::Sense::hover() },
+                    if live {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
                 );
                 if ui.is_rect_visible(rect) {
                     if selected {
@@ -915,7 +936,14 @@ fn draw_section_chips(
             ui.set_width((full.width() - 20.0).max(40.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                for SectionLine { key, title, count, selected, pick } in section_lines(view) {
+                for SectionLine {
+                    key,
+                    title,
+                    count,
+                    selected,
+                    pick,
+                } in section_lines(view)
+                {
                     let live = pick.is_some();
                     let text = match count {
                         Some(n) => format!("{title} {n}"),
@@ -931,21 +959,27 @@ fn draw_section_chips(
                     let galley =
                         ui.painter()
                             .layout_no_wrap(text, egui::FontId::monospace(11.5), fg);
-                    let (_id, rect) =
-                        ui.allocate_space(egui::vec2(galley.size().x + 14.0, 20.0));
+                    let (_id, rect) = ui.allocate_space(egui::vec2(galley.size().x + 14.0, 20.0));
                     state.section_rects.insert(key.to_string(), rect);
                     let resp = ui.interact(
                         rect,
                         ui.make_persistent_id(("wall_settings_section", key)),
-                        if live { egui::Sense::click() } else { egui::Sense::hover() },
+                        if live {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
                     );
                     if ui.is_rect_visible(rect) {
                         if selected {
                             ui.painter()
                                 .rect_filled(rect, egui::CornerRadius::same(4), BTN_ON_BG);
                         } else if live && resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, egui::CornerRadius::same(4), HOVER_ROW_BG);
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::CornerRadius::same(4),
+                                HOVER_ROW_BG,
+                            );
                         } else {
                             ui.painter().rect_stroke(
                                 rect,
@@ -973,11 +1007,8 @@ fn draw_section_chips(
             });
         });
     let bottom = ui.cursor().top();
-    ui.painter().hline(
-        full.x_range(),
-        bottom,
-        egui::Stroke::new(1.0, HEAD_BORDER),
-    );
+    ui.painter()
+        .hline(full.x_range(), bottom, egui::Stroke::new(1.0, HEAD_BORDER));
     bottom - top + 1.0
 }
 
@@ -1057,7 +1088,11 @@ fn draw_settings(
                             );
                         }
                         (true, None) => {
-                            let noun = if view.matched == 1 { "setting matches" } else { "settings match" };
+                            let noun = if view.matched == 1 {
+                                "setting matches"
+                            } else {
+                                "settings match"
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} {noun} “{}”",
@@ -1139,7 +1174,8 @@ fn draw_results_heading(
         );
         let title_w = title.size().x;
         let y = rect.bottom() - 6.0 - title.size().y;
-        ui.painter().galley(egui::pos2(rect.left() + 18.0, y), title, fg);
+        ui.painter()
+            .galley(egui::pos2(rect.left() + 18.0, y), title, fg);
         ui.painter().text(
             egui::pos2(rect.left() + 18.0 + title_w + 8.0, y + 1.0),
             egui::Align2::LEFT_TOP,
@@ -1397,7 +1433,11 @@ fn render_knob_control(
                             rect.center().y - galley.size().y * 0.5,
                         ),
                         galley,
-                        if is_on || resp.hovered() { BRIGHT } else { DESC_TEXT },
+                        if is_on || resp.hovered() {
+                            BRIGHT
+                        } else {
+                            DESC_TEXT
+                        },
                     );
                 }
                 if resp.clicked() {
@@ -1497,7 +1537,11 @@ fn render_size_presets(
                         rect.center().y - galley.size().y * 0.5,
                     ),
                     galley,
-                    if is_on || resp.hovered() { BRIGHT } else { DESC_TEXT },
+                    if is_on || resp.hovered() {
+                        BRIGHT
+                    } else {
+                        DESC_TEXT
+                    },
                 );
             }
             if resp.clicked() && !is_on {
@@ -1580,15 +1624,20 @@ fn render_commit_field(
         }
         edit.show(ui)
     });
-    state.control_rects.insert(key.to_string(), inner.response.rect);
+    state
+        .control_rects
+        .insert(key.to_string(), inner.response.rect);
     let mut output = inner.inner;
 
     if select_all_now {
         let char_count = buf.chars().count();
-        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(char_count),
-        )));
+        output
+            .state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_count),
+            )));
         output.state.store(ui.ctx(), output.response.id);
     }
 
@@ -1635,7 +1684,8 @@ mod tests {
             egui::vec2(viewport.0, viewport.1),
         ));
         let had_no_events = events.is_empty();
-        let mut full = crate::wall::ui::headless_pass(ctx, 
+        let mut full = crate::wall::ui::headless_pass(
+            ctx,
             egui::RawInput {
                 screen_rect,
                 events,
@@ -1647,7 +1697,8 @@ mod tests {
         );
         // Brand-new `egui::Area`s run a sizing pass on their first frame; settle it on zero-event inspection frames.
         if had_no_events && input.placement.open {
-            full = crate::wall::ui::headless_pass(ctx, 
+            full = crate::wall::ui::headless_pass(
+                ctx,
                 egui::RawInput {
                     screen_rect,
                     ..Default::default()
@@ -1915,7 +1966,10 @@ mod tests {
                 show(root_ui.ctx(), &mut state, &input, &mut unused);
             },
         );
-        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn find_text_center(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<egui::Pos2> {
             fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
                 match shape {
                     egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
@@ -2037,11 +2091,24 @@ mod tests {
         };
         assert_eq!(
             listed,
-            ["terminals", "text", "canvas", "groups", "fullscreen", "selection", "input", "agent", "status"]
+            [
+                "terminals",
+                "text",
+                "canvas",
+                "groups",
+                "fullscreen",
+                "selection",
+                "input",
+                "agent",
+                "status"
+            ]
         );
         // The list is a column down the left; the settings are right of it.
         let list_right = state.section_rects["terminals"].right();
-        assert!(state.section_rects.values().all(|r| r.left() == rect.left() + 1.0));
+        assert!(state
+            .section_rects
+            .values()
+            .all(|r| r.left() == rect.left() + 1.0));
         assert_eq!(state.shown_section.as_deref(), Some("terminals"));
         assert_eq!(state.visible_count, knobs_in("terminals").len());
         for key in knobs_in("terminals") {
@@ -2060,10 +2127,17 @@ mod tests {
             "Hold to close",
             "How long you hold the close button before a terminal is closed.",
         ] {
-            assert!(texts.iter().any(|t| t == needle), "missing {needle:?} in {texts:?}");
+            assert!(
+                texts.iter().any(|t| t == needle),
+                "missing {needle:?} in {texts:?}"
+            );
         }
-        assert!(!texts.iter().any(|t| t == "closeHoldMs" || t == "newTerminalSize"));
-        assert!(!texts.iter().any(|t| t.contains("its ring fills over this time")));
+        assert!(!texts
+            .iter()
+            .any(|t| t == "closeHoldMs" || t == "newTerminalSize"));
+        assert!(!texts
+            .iter()
+            .any(|t| t.contains("its ring fills over this time")));
 
         // A click on a section sends the verb, and the window shows the
         // section on the next pass without waiting for the wall.
@@ -2075,7 +2149,9 @@ mod tests {
         let (_, texts) = run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
         assert_eq!(state.shown_section.as_deref(), Some("text"));
         assert_eq!(state.visible_count, knobs_in("text").len());
-        assert!(texts.iter().any(|t| t == "The font terminals are drawn in."));
+        assert!(texts
+            .iter()
+            .any(|t| t == "The font terminals are drawn in."));
         // The same click again asks for nothing.
         assert!(click(&ctx, text_line, VIEW, &mut state, &input).is_empty());
 
@@ -2089,11 +2165,23 @@ mod tests {
         assert_eq!(state.shown_section.as_deref(), Some("groups"));
 
         // Page Down and Page Up step through the list, stopping at its ends.
-        let (out, _) = run_frame(&ctx, vec![key_press(egui::Key::PageDown)], VIEW, &mut state, &input);
+        let (out, _) = run_frame(
+            &ctx,
+            vec![key_press(egui::Key::PageDown)],
+            VIEW,
+            &mut state,
+            &input,
+        );
         assert_eq!(out, vec!["wall.settings section fullscreen"]);
         input.placement.section = Some("terminals".to_string());
         run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
-        let (out, _) = run_frame(&ctx, vec![key_press(egui::Key::PageUp)], VIEW, &mut state, &input);
+        let (out, _) = run_frame(
+            &ctx,
+            vec![key_press(egui::Key::PageUp)],
+            VIEW,
+            &mut state,
+            &input,
+        );
         assert!(out.is_empty(), "{out:?}");
 
         // Dragged narrower than two panes have room for, the sections are
@@ -2108,7 +2196,10 @@ mod tests {
             .map(|r| r.bottom())
             .fold(0.0_f32, f32::max);
         assert_eq!(state.section_rects.len(), 9);
-        assert!(state.section_rects.values().any(|r| r.left() > rect.center().x));
+        assert!(state
+            .section_rects
+            .values()
+            .any(|r| r.left() > rect.center().x));
         for key in knobs_in("terminals") {
             let control = state.control_rects[key];
             assert!(control.top() > chips_bottom, "{key}");
@@ -2126,15 +2217,27 @@ mod tests {
         assert_eq!(state.shown_section.as_deref(), Some("agent"));
 
         // Typing searches every section, whichever was shown.
-        run_frame(&ctx, vec![egui::Event::Text("colour".to_string())], VIEW, &mut state, &input);
+        run_frame(
+            &ctx,
+            vec![egui::Event::Text("colour".to_string())],
+            VIEW,
+            &mut state,
+            &input,
+        );
         let (_, texts) = run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
         assert_eq!(state.shown_section, None);
         assert_eq!(state.visible_count, 6);
-        assert!(texts.iter().any(|t| t == "6 settings match “colour”"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "6 settings match “colour”"),
+            "{texts:?}"
+        );
         // Each run of matches is under its section's name, and the list
         // counts the matches in each section, `All results` first.
         for heading in ["Text", "Canvas & grid", "Selection & copy", "All results"] {
-            assert!(texts.iter().any(|t| t == heading), "missing {heading:?} in {texts:?}");
+            assert!(
+                texts.iter().any(|t| t == heading),
+                "missing {heading:?} in {texts:?}"
+            );
         }
         let all = state.section_rects[ALL_RESULTS];
         assert!(state
@@ -2142,7 +2245,14 @@ mod tests {
             .iter()
             .all(|(k, r)| k == ALL_RESULTS || r.top() > all.top()));
         // The match is marked where it is: here in the label.
-        for key in ["boldIsBright", "background", "gridMinorColor", "gridMajorColor", "selectionColor", "selectionForeground"] {
+        for key in [
+            "boldIsBright",
+            "background",
+            "gridMinorColor",
+            "gridMajorColor",
+            "selectionColor",
+            "selectionForeground",
+        ] {
             assert!(state.control_rects.contains_key(key), "{key}");
         }
 
@@ -2154,7 +2264,9 @@ mod tests {
         assert_eq!(state.shown_section.as_deref(), Some("canvas"));
         assert_eq!(state.visible_count, 3);
         assert!(
-            texts.iter().any(|t| t == "3 of 6 matches for “colour”, in Canvas & grid"),
+            texts
+                .iter()
+                .any(|t| t == "3 of 6 matches for “colour”, in Canvas & grid"),
             "{texts:?}"
         );
         // A section with no match is listed, dimmed, and a click on it does nothing.
@@ -2166,13 +2278,22 @@ mod tests {
         let all = state.section_rects[ALL_RESULTS].center();
         assert!(click(&ctx, all, VIEW, &mut state, &input).is_empty());
         run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
-        assert_eq!((state.shown_section.clone(), state.visible_count), (None, 6));
+        assert_eq!(
+            (state.shown_section.clone(), state.visible_count),
+            (None, 6)
+        );
 
         // Narrowed again, then the search cleared: the window stays in that
         // section, which is the wall's to keep.
         let canvas = state.section_rects["canvas"].center();
         click(&ctx, canvas, VIEW, &mut state, &input);
-        let (out, _) = run_frame(&ctx, vec![key_press(egui::Key::Escape)], VIEW, &mut state, &input);
+        let (out, _) = run_frame(
+            &ctx,
+            vec![key_press(egui::Key::Escape)],
+            VIEW,
+            &mut state,
+            &input,
+        );
         assert_eq!(out, vec!["wall.settings section canvas"]);
         assert_eq!(state.query, "");
         run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
@@ -2188,7 +2309,12 @@ mod tests {
         state.query = "ring fills".to_string();
         let (_, texts) = run_frame(&ctx, Vec::new(), VIEW, &mut state, &input);
         assert_eq!(state.visible_count, 1);
-        assert!(texts.iter().any(|t| t.contains("its ring fills over this time")), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("its ring fills over this time")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -2209,47 +2335,47 @@ mod tests {
         // The default, then the menu's sizes, each a chip; and the field.
         for size in ["100x30", "80x24", "120x36", "160x48"] {
             assert!(
-                state.control_rects.contains_key(&format!("newTerminalSize@{size}")),
+                state
+                    .control_rects
+                    .contains_key(&format!("newTerminalSize@{size}")),
                 "no chip for {size}: {:?}",
                 state.control_rects.keys().collect::<Vec<_>>()
             );
         }
         assert!(state.control_rects.contains_key("newTerminalSize"));
 
-        let click = |ctx: &egui::Context,
-                     pos: egui::Pos2,
-                     st: &mut SettingsState,
-                     inp: &SettingsInput| {
-            let (mut out, _) = run_frame(
-                ctx,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
+        let click =
+            |ctx: &egui::Context, pos: egui::Pos2, st: &mut SettingsState, inp: &SettingsInput| {
+                let (mut out, _) = run_frame(
+                    ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    (1280.0, 900.0),
+                    st,
+                    inp,
+                );
+                let (mut released, _) = run_frame(
+                    ctx,
+                    vec![egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
-                        pressed: true,
+                        pressed: false,
                         modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                (1280.0, 900.0),
-                st,
-                inp,
-            );
-            let (mut released, _) = run_frame(
-                ctx,
-                vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                (1280.0, 900.0),
-                st,
-                inp,
-            );
-            out.append(&mut released);
-            out
-        };
+                    }],
+                    (1280.0, 900.0),
+                    st,
+                    inp,
+                );
+                out.append(&mut released);
+                out
+            };
 
         let chip = state.control_rects["newTerminalSize@120x36"].center();
         assert_eq!(
@@ -2286,12 +2412,17 @@ mod tests {
         // but must not appear in the native Settings panel.
         for hidden in ["renderLoop", "traceInput", "menuHint"] {
             assert!(
-                wall_core::config::WallConfig::default().get(hidden).is_some(),
+                wall_core::config::WallConfig::default()
+                    .get(hidden)
+                    .is_some(),
                 "{hidden} must remain in WallConfig for store/import compatibility"
             );
             state.query = hidden.to_string();
             let (_, texts) = run_frame(&ctx, Vec::new(), (1280.0, 800.0), &mut state, &input);
-            assert_eq!(state.visible_count, 0, "{hidden} should be hidden in native Settings");
+            assert_eq!(
+                state.visible_count, 0,
+                "{hidden} should be hidden in native Settings"
+            );
             assert!(
                 texts.iter().any(|t| t.contains("no setting matches")),
                 "expected empty match for hidden knob {hidden}, got {texts:?}"

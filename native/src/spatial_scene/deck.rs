@@ -9,10 +9,10 @@
 //!
 //! Pages turn in 3D space while the camera stays fixed in place.
 
+use super::{ChildOf, LocalBounds, SpatialScene};
 use bevy_ecs::prelude::*;
 use bevy_transform::prelude::*;
 use glam::{Quat, Vec3};
-use super::{ChildOf, LocalBounds, SpatialScene};
 
 /// Display mode for a 3D Deck container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,7 +228,8 @@ pub fn compute_deck_layout(
                 let bias_x = -bounds.0[0];
                 let bias_y = -bounds.1[1];
 
-                let target_x = ((col as f32) - (cols - 1) as f32 * 0.5) * pitch_x + bias_x - max_w * 0.5;
+                let target_x =
+                    ((col as f32) - (cols - 1) as f32 * 0.5) * pitch_x + bias_x - max_w * 0.5;
                 let target_y = -(row as f32 * pitch_y) + bias_y;
                 let target_z = if i == active { deck.splay_lift } else { 0.0 };
 
@@ -326,7 +327,11 @@ impl SpatialScene {
                 .iter()
                 .enumerate()
                 .map(|(seq, &e)| {
-                    let idx = self.world.get::<DeckItem>(e).map(|di| di.index).unwrap_or(seq);
+                    let idx = self
+                        .world
+                        .get::<DeckItem>(e)
+                        .map(|di| di.index)
+                        .unwrap_or(seq);
                     (idx, e)
                 })
                 .collect();
@@ -346,8 +351,7 @@ impl SpatialScene {
                 })
                 .collect();
 
-            let (target_transforms, container_bounds) =
-                compute_deck_layout(&deck, &child_bounds);
+            let (target_transforms, container_bounds) = compute_deck_layout(&deck, &child_bounds);
 
             // Apply transforms (with optional easing)
             let easing_alpha = dt.map(|delta| (1.0 - (-14.0 * delta).exp()).clamp(0.0, 1.0));

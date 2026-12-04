@@ -19,7 +19,11 @@ fn derived_wgsl_shaders_parse_and_validate() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, ["glyph_field_derived.wgsl"], "shader file set changed");
+    assert_eq!(
+        names,
+        ["glyph_field_derived.wgsl"],
+        "shader file set changed"
+    );
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -69,16 +73,35 @@ fn derived_wgsl_shaders_parse_and_validate() {
 /// lanes are exactly what made the M2's frames depend on GPU timing.
 #[test]
 fn analytic_footprint_form_validates_and_takes_no_hardware_derivative() {
-    let src = glyph_field::analytic_source(glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL, glyph_field_derived::QUAD_HEIGHT);
-    let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("analytic WGSL parse error:\n{e}"));
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("analytic WGSL validation error:\n{e}"));
-    assert_eq!(glyph_field_naga_checks::hardware_derivatives(&module), 0, "the analytic form takes a hardware derivative");
-    assert_eq!(glyph_field_naga_checks::camera_viewport_offset(&module), Some(80), "Camera.viewport must sit at FrameUniform's offset (80 B)");
+    let src = glyph_field::analytic_source(
+        glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL,
+        glyph_field_derived::QUAD_HEIGHT,
+    );
+    let module = naga::front::wgsl::parse_str(&src)
+        .unwrap_or_else(|e| panic!("analytic WGSL parse error:\n{e}"));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("analytic WGSL validation error:\n{e}"));
+    assert_eq!(
+        glyph_field_naga_checks::hardware_derivatives(&module),
+        0,
+        "the analytic form takes a hardware derivative"
+    );
+    assert_eq!(
+        glyph_field_naga_checks::camera_viewport_offset(&module),
+        Some(80),
+        "Camera.viewport must sit at FrameUniform's offset (80 B)"
+    );
     // And the hardware form, the source as written, still takes its one fwidth and one implicit sample.
     let hw = naga::front::wgsl::parse_str(glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL).unwrap();
-    assert_eq!(glyph_field_naga_checks::hardware_derivatives(&hw), 2, "the hardware form's fwidth + textureSample");
+    assert_eq!(
+        glyph_field_naga_checks::hardware_derivatives(&hw),
+        2,
+        "the hardware form's fwidth + textureSample"
+    );
 }
 
 mod glyph_field_naga_checks {
@@ -89,20 +112,35 @@ mod glyph_field_naga_checks {
                 .iter()
                 .filter(|(_, e)| match e {
                     naga::Expression::Derivative { .. } => true,
-                    naga::Expression::ImageSample { level, .. } => matches!(level, naga::SampleLevel::Auto),
+                    naga::Expression::ImageSample { level, .. } => {
+                        matches!(level, naga::SampleLevel::Auto)
+                    }
                     _ => false,
                 })
                 .count()
         };
-        module.functions.iter().map(|(_, f)| count(f)).sum::<usize>() + module.entry_points.iter().map(|ep| count(&ep.function)).sum::<usize>()
+        module
+            .functions
+            .iter()
+            .map(|(_, f)| count(f))
+            .sum::<usize>()
+            + module
+                .entry_points
+                .iter()
+                .map(|ep| count(&ep.function))
+                .sum::<usize>()
     }
 
     pub fn camera_viewport_offset(module: &naga::Module) -> Option<u32> {
-        module.types.iter().find_map(|(_, ty)| match (&ty.inner, ty.name.as_deref()) {
-            (naga::TypeInner::Struct { members, .. }, Some("Camera")) => {
-                members.iter().find(|m| m.name.as_deref() == Some("viewport")).map(|m| m.offset)
-            }
-            _ => None,
-        })
+        module
+            .types
+            .iter()
+            .find_map(|(_, ty)| match (&ty.inner, ty.name.as_deref()) {
+                (naga::TypeInner::Struct { members, .. }, Some("Camera")) => members
+                    .iter()
+                    .find(|m| m.name.as_deref() == Some("viewport"))
+                    .map(|m| m.offset),
+                _ => None,
+            })
     }
 }

@@ -58,7 +58,11 @@ fn pad_end(s: &str, width: usize) -> String {
 /// (`box` in `utils/formatResponse.js`, where `min_width` defaults to `40`).
 pub fn format_box<S: AsRef<str>>(title: &str, lines: &[S], min_width: usize) -> String {
     let title_len = char_len(title);
-    let max_line = lines.iter().map(|l| char_len(l.as_ref())).max().unwrap_or(0);
+    let max_line = lines
+        .iter()
+        .map(|l| char_len(l.as_ref()))
+        .max()
+        .unwrap_or(0);
     let content_width = min_width.saturating_sub(4).max(title_len + 2).max(max_line);
     let inner = content_width + 2;
     let right_bars = inner.saturating_sub(title_len + 3);
@@ -69,7 +73,10 @@ pub fn format_box<S: AsRef<str>>(title: &str, lines: &[S], min_width: usize) -> 
         std::iter::repeat_n(BOX_H, right_bars).collect::<String>()
     ));
     for line in lines {
-        out.push(format!("{BOX_V} {} {BOX_V}", pad_or_clip(line.as_ref(), content_width)));
+        out.push(format!(
+            "{BOX_V} {} {BOX_V}",
+            pad_or_clip(line.as_ref(), content_width)
+        ));
     }
     out.push(format!(
         "{BOX_BL}{}{BOX_BR}",
@@ -325,9 +332,7 @@ fn redact_g3d_subproto(input: &str) -> String {
     let needle = b"g3d-token.";
     while i < input.len() {
         let prev = input[..i].chars().next_back();
-        if is_word_boundary_prev(prev)
-            && input.as_bytes()[i..].starts_with(needle)
-        {
+        if is_word_boundary_prev(prev) && input.as_bytes()[i..].starts_with(needle) {
             out.push_str("g3d-token.[REDACTED]");
             i += needle.len();
             if input[i..].starts_with("[REDACTED]") {
@@ -604,17 +609,26 @@ pub struct CommandReply {
 impl CommandReply {
     /// Reply with plain `text` and `data: None`.
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), data: None }
+        Self {
+            text: text.into(),
+            data: None,
+        }
     }
 
     /// Reply with `"OK: {message}"` and optional structured `data` (`wallCommands.js`'s `OK`).
     pub fn ok(message: impl AsRef<str>, data: Option<Value>) -> Self {
-        Self { text: format!("OK: {}", message.as_ref()), data }
+        Self {
+            text: format!("OK: {}", message.as_ref()),
+            data,
+        }
     }
 
     /// Reply with `"ERR: {message}"` and `data: None` (`wallCommands.js`'s `ERR`).
     pub fn err(message: impl AsRef<str>) -> Self {
-        Self { text: format!("ERR: {}", message.as_ref()), data: None }
+        Self {
+            text: format!("ERR: {}", message.as_ref()),
+            data: None,
+        }
     }
 
     /// Whether this reply represents an error (`text.starts_with("ERR:")`).
@@ -969,9 +983,10 @@ impl<C> CommandRouter<C> {
         }
 
         match self.resolve_loose(&name, &args) {
-            LooseResolution::Hit { name: resolved, args: rest } => {
-                self.run_resolved(&resolved, rest, options)
-            }
+            LooseResolution::Hit {
+                name: resolved,
+                args: rest,
+            } => self.run_resolved(&resolved, rest, options),
             LooseResolution::Miss { typed, matches } if !matches.is_empty() => CommandReply {
                 text: format!(
                     "ERR: ambiguous command '{}'. Matches: {}",
@@ -1003,7 +1018,10 @@ impl<C> CommandRouter<C> {
             }
         }
         if let Some((hit_name, hit_args)) = best {
-            return LooseResolution::Hit { name: hit_name, args: hit_args };
+            return LooseResolution::Hit {
+                name: hit_name,
+                args: hit_args,
+            };
         }
 
         let by_name: Vec<String> = self
@@ -1013,7 +1031,10 @@ impl<C> CommandRouter<C> {
             .cloned()
             .collect();
         if by_name.len() == 1 {
-            return LooseResolution::Hit { name: by_name[0].clone(), args: args.to_vec() };
+            return LooseResolution::Hit {
+                name: by_name[0].clone(),
+                args: args.to_vec(),
+            };
         }
         if let Some(first_arg) = args.first() {
             let joined = format!("{name}.{}", first_arg.to_lowercase());
@@ -1030,10 +1051,16 @@ impl<C> CommandRouter<C> {
                 };
             }
             if by_joined.len() > 1 {
-                return LooseResolution::Miss { typed: joined, matches: by_joined };
+                return LooseResolution::Miss {
+                    typed: joined,
+                    matches: by_joined,
+                };
             }
         }
-        LooseResolution::Miss { typed: name.to_string(), matches: by_name }
+        LooseResolution::Miss {
+            typed: name.to_string(),
+            matches: by_name,
+        }
     }
 
     fn run_resolved(
@@ -1043,7 +1070,10 @@ impl<C> CommandRouter<C> {
         options: &DispatchOptions,
     ) -> CommandReply {
         self.next_cid += 1;
-        let meta = DispatchMeta { sender: options.sender.clone(), cid: self.next_cid };
+        let meta = DispatchMeta {
+            sender: options.sender.clone(),
+            cid: self.next_cid,
+        };
 
         for mw in &mut self.middleware {
             mw(name, &args, &mut self.context, &meta);
@@ -1059,7 +1089,12 @@ impl<C> CommandRouter<C> {
             Some(HandlerKind::BuiltinCall) => Some(BuiltinTag::Call),
             Some(HandlerKind::BuiltinHelp) => Some(BuiltinTag::Help),
             Some(HandlerKind::Custom(_)) => None,
-            None => return CommandReply::err(format!("unknown command '{}'. Try 'help'.", redact_relay_secrets(name))),
+            None => {
+                return CommandReply::err(format!(
+                    "unknown command '{}'. Try 'help'.",
+                    redact_relay_secrets(name)
+                ))
+            }
         };
 
         if let Some(tag) = builtin {
@@ -1078,7 +1113,10 @@ impl<C> CommandRouter<C> {
             return reply;
         }
 
-        let entry = self.commands.get_mut(name).expect("verified command exists");
+        let entry = self
+            .commands
+            .get_mut(name)
+            .expect("verified command exists");
         let HandlerKind::Custom(handler) = &mut entry.handler else {
             unreachable!()
         };
@@ -1114,8 +1152,11 @@ impl<C> CommandRouter<C> {
 
         if !args.is_empty() {
             let q = args.join(".").to_lowercase();
-            let matched: Vec<CommandMeta> =
-                cmds.iter().filter(|c| c.name.starts_with(&q)).cloned().collect();
+            let matched: Vec<CommandMeta> = cmds
+                .iter()
+                .filter(|c| c.name.starts_with(&q))
+                .cloned()
+                .collect();
             if matched.is_empty() {
                 return CommandReply::text(format!(
                     "No commands matching '{q}' — bare help maps the namespaces"
@@ -1185,8 +1226,10 @@ impl<C> CommandRouter<C> {
 
         let mut ns_sorted: Vec<(String, usize)> = ns.iter().map(|(k, v)| (k.clone(), *v)).collect();
         ns_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let cells: Vec<String> =
-            ns_sorted.iter().map(|(name, n)| format!("{name} {n}")).collect();
+        let cells: Vec<String> = ns_sorted
+            .iter()
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
         let cell_w = cells.iter().map(|s| char_len(s)).max().map_or(1, |m| m + 2);
         let per_row = (64 / cell_w).max(1);
         let mut grid = Vec::new();
@@ -1200,7 +1243,10 @@ impl<C> CommandRouter<C> {
         }
 
         solo.sort();
-        let mut lines = vec![format!("{} verbs · {} namespaces", cmds.len(), ns.len()), String::new()];
+        let mut lines = vec![
+            format!("{} verbs · {} namespaces", cmds.len(), ns.len()),
+            String::new(),
+        ];
         lines.extend(grid);
         lines.push(String::new());
         lines.push(format!("single-word: {}", solo.join(" · ")));
@@ -1230,17 +1276,13 @@ impl<C> CommandRouter<C> {
         let decoded = match decode_base64(first) {
             Ok(s) => s,
             Err(e) => {
-                return CommandReply::err(format!(
-                    "call payload must be base64-encoded JSON: {e}"
-                ))
+                return CommandReply::err(format!("call payload must be base64-encoded JSON: {e}"))
             }
         };
         let spec: Value = match serde_json::from_str(&decoded) {
             Ok(v) => v,
             Err(e) => {
-                return CommandReply::err(format!(
-                    "call payload must be base64-encoded JSON: {e}"
-                ))
+                return CommandReply::err(format!("call payload must be base64-encoded JSON: {e}"))
             }
         };
 
@@ -1255,9 +1297,7 @@ impl<C> CommandRouter<C> {
                     v
                 }
                 _ => {
-                    return CommandReply::err(
-                        "call payload must be [name, ...args] or {cmd, args}",
-                    )
+                    return CommandReply::err("call payload must be [name, ...args] or {cmd, args}")
                 }
             },
             _ => return CommandReply::err("call payload must be [name, ...args] or {cmd, args}"),
@@ -1284,7 +1324,10 @@ mod tests {
     use super::*;
 
     fn bundle(spec: &Value) -> String {
-        format!("call {}", encode_base64(&serde_json::to_string(spec).unwrap()))
+        format!(
+            "call {}",
+            encode_base64(&serde_json::to_string(spec).unwrap())
+        )
     }
 
     fn probe_router() -> CommandRouter<()> {
@@ -1324,7 +1367,10 @@ mod tests {
             ("git-commit", "git commit -m \"fix: pipe | and quotes\""),
             ("multiline-task", "Map the system.\nReport file:line refs."),
             ("path-with-space", "my notes/draft file.md"),
-            ("kitchen-sink", "awk '{print $1}' | sed \"s/x/y/\" > /tmp/o\tand"),
+            (
+                "kitchen-sink",
+                "awk '{print $1}' | sed \"s/x/y/\" > /tmp/o\tand",
+            ),
         ];
         let must_corrupt_naive = [
             "spaces",
@@ -1365,7 +1411,9 @@ mod tests {
         let mut router = probe_router();
         let r = router.execute_with_options(
             bundle(&json!({ "cmd": "probe", "args": ["a b", 3, true, null] })),
-            &DispatchOptions { sender: Some("ctrl-7".into()) },
+            &DispatchOptions {
+                sender: Some("ctrl-7".into()),
+            },
         );
         assert_eq!(
             r.data,
@@ -1401,7 +1449,11 @@ mod tests {
         let mut r = CommandRouter::new(());
         r.register(
             "grid.list",
-            RegisterMeta { description: "List grids", usage: "", returns: "{ grids }" },
+            RegisterMeta {
+                description: "List grids",
+                usage: "",
+                returns: "{ grids }",
+            },
             |_, (), _| Ok("OK".into()),
         );
         r.register(
@@ -1415,7 +1467,11 @@ mod tests {
         );
         r.register(
             "wall.hide",
-            RegisterMeta { description: "Hide a terminal", usage: "<id>", returns: "" },
+            RegisterMeta {
+                description: "Hide a terminal",
+                usage: "<id>",
+                returns: "",
+            },
             |_, (), _| Ok("OK".into()),
         );
         r
@@ -1593,7 +1649,10 @@ mod tests {
 
         let bare_ns = router.execute("camera");
         assert!(bare_ns.text.starts_with("ERR: ambiguous"));
-        assert_eq!(bare_ns.data.unwrap()["matches"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            bare_ns.data.unwrap()["matches"].as_array().unwrap().len(),
+            3
+        );
 
         assert!(router.execute("zzz nope").text.starts_with("ERR: unknown"));
     }
@@ -1612,8 +1671,14 @@ mod tests {
         assert!(scrubbed.contains("g3d-token.[REDACTED]"));
         assert!(scrubbed.contains("Bearer [REDACTED]"));
 
-        assert_eq!(redact_command_args("relay.token", &["SECRET_1".into()]), vec!["[REDACTED]"]);
-        assert_eq!(redact_command_args("wall.token", &["SECRET_2".into()]), vec!["[REDACTED]"]);
+        assert_eq!(
+            redact_command_args("relay.token", &["SECRET_1".into()]),
+            vec!["[REDACTED]"]
+        );
+        assert_eq!(
+            redact_command_args("wall.token", &["SECRET_2".into()]),
+            vec!["[REDACTED]"]
+        );
         assert_eq!(
             redact_command_args("relay.connect", &["8180".into(), "SECRET_3".into()]),
             vec!["8180", "[REDACTED]"]
@@ -1634,7 +1699,9 @@ mod tests {
         assert!(is_secret_command("wall token abc"));
         assert!(is_secret_command("relay.connect 8180 abc"));
         assert!(is_secret_command("relay.connect raw_secret"));
-        assert!(is_secret_command("relay.connect http://localhost:8180/#token=abc"));
+        assert!(is_secret_command(
+            "relay.connect http://localhost:8180/#token=abc"
+        ));
         assert!(!is_secret_command("relay.connect 8180"));
         assert!(!is_secret_command("relay.connect"));
         assert!(!is_secret_command("grid.list"));
@@ -1686,8 +1753,12 @@ mod tests {
         ));
 
         router.context.0 = true;
-        assert!(router.execute(format!("relay.token {}", secrets[5])).is_err());
-        assert!(router.execute(format!("wall.token {}", secrets[6])).is_err());
+        assert!(router
+            .execute(format!("relay.token {}", secrets[5]))
+            .is_err());
+        assert!(router
+            .execute(format!("wall.token {}", secrets[6]))
+            .is_err());
         assert!(router
             .execute(format!("relay.connect 8180 {}", secrets[7]))
             .is_err());
@@ -1698,7 +1769,10 @@ mod tests {
         for trace in router.traces() {
             let joined = format!("{trace:?}");
             for s in secrets {
-                assert!(!joined.contains(s), "secret {s} leaked into trace: {joined}");
+                assert!(
+                    !joined.contains(s),
+                    "secret {s} leaked into trace: {joined}"
+                );
             }
             assert!(trace.args.iter().any(|a| a.contains("[REDACTED]")));
         }

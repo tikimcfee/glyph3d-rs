@@ -310,7 +310,9 @@ pub const ACTION_NOISE: &str = "noise";
 
 impl ToolEvent {
     pub fn status(&self) -> ToolStatus {
-        self.result.as_ref().map_or(ToolStatus::Pending, |r| r.status)
+        self.result
+            .as_ref()
+            .map_or(ToolStatus::Pending, |r| r.status)
     }
 
     pub fn is_noise(&self) -> bool {
@@ -434,13 +436,22 @@ impl AgentSession {
             }
             match session.as_mut() {
                 Some(s) => {
-                    s.apply_line(&line).map_err(|e| format!("event stream line {}: {e}", n + 1))?;
+                    s.apply_line(&line)
+                        .map_err(|e| format!("event stream line {}: {e}", n + 1))?;
                 }
                 None => {
                     let mut s = Self::default();
-                    match s.apply_line(&line).map_err(|e| format!("event stream line {}: {e}", n + 1))? {
+                    match s
+                        .apply_line(&line)
+                        .map_err(|e| format!("event stream line {}: {e}", n + 1))?
+                    {
                         Applied::Session => session = Some(s),
-                        _ => return Err(format!("event stream line {}: an event before the session line", n + 1)),
+                        _ => {
+                            return Err(format!(
+                                "event stream line {}: an event before the session line",
+                                n + 1
+                            ))
+                        }
                     }
                 }
             }
@@ -458,7 +469,8 @@ impl AgentSession {
     /// id this session never saw added (a feed resumed with `--from` past
     /// the add) is the event's current state either way, and is appended.
     pub fn apply_line(&mut self, line: &str) -> Result<Applied, String> {
-        let parsed: StreamLine = serde_json::from_str(line).map_err(|e| format!("not a stream line ({e})"))?;
+        let parsed: StreamLine =
+            serde_json::from_str(line).map_err(|e| format!("not a stream line ({e})"))?;
         let raw = match parsed {
             StreamLine::Session(info) => {
                 self.info = *info;
@@ -473,7 +485,11 @@ impl AgentSession {
             "say" => raw.say.map(EventBody::Say),
             "tool" => raw.tool.map(|t| EventBody::Tool(Box::new(t))),
             "system" => raw.system.map(EventBody::System),
-            other => return Err(format!("event {id} has kind {other:?}, which this reader does not know")),
+            other => {
+                return Err(format!(
+                    "event {id} has kind {other:?}, which this reader does not know"
+                ))
+            }
         }
         .ok_or_else(|| format!("event {id} ({}) has no {} body", raw.kind, raw.kind))?;
         let provisional = matches!(&body, EventBody::Say(s) if s.provisional);

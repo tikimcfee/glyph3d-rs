@@ -2,9 +2,7 @@
 //! (`Theme`, `Vt`, and `term_cells::Screen`).
 
 use glyph_vt::{ScrollScope, Theme, Vt, VtEvent};
-use term_cells::{
-    attrs, rgb, CursorShape, Face, MouseFormat, MouseTracking, Screen, CLUSTER_BASE,
-};
+use term_cells::{attrs, rgb, CursorShape, Face, MouseFormat, MouseTracking, Screen, CLUSTER_BASE};
 
 fn setup(cols: u16, rows: u16) -> (Vt, Screen, Theme) {
     let theme = Theme::default();
@@ -54,9 +52,7 @@ fn sgr_colors_palette_cube_gray_truecolor_and_osc_overrides() {
     assert_eq!(row[6].bg, 0);
 
     // OSC 4/10/11/12 dynamic colour overrides and OSC 104/110/111/112 resets.
-    vt.feed(
-        b"\x1b]4;1;#112233\x07\x1b]10;#abcdef\x07\x1b]11;#102030\x07\x1b]12;#fedcba\x07",
-    );
+    vt.feed(b"\x1b]4;1;#112233\x07\x1b]10;#abcdef\x07\x1b]11;#102030\x07\x1b]12;#fedcba\x07");
     assert!(vt.fill(&mut screen));
     assert_eq!(screen.default_fg, rgb(0xab, 0xcd, 0xef));
     assert_eq!(screen.default_bg, rgb(0x10, 0x20, 0x30));
@@ -123,13 +119,9 @@ fn attributes_map_bit_for_bit_and_support_all_five_underlines_and_color() {
         b"\x1b[1mB\x1b[0;2mD\x1b[0;3mI\x1b[0;5mK\x1b[0;7mV\x1b[0;8mC\x1b[0;9mS\x1b[0;53mO\x1b[0;1;3mX\x1b[0m",
     );
     // Row 1: all 5 underline styles + reset.
-    vt.feed(
-        b"\r\n\x1b[4m1\x1b[21m2\x1b[4:3m3\x1b[4:4m4\x1b[4:5m5\x1b[4:0m0\x1b[0m",
-    );
+    vt.feed(b"\r\n\x1b[4m1\x1b[21m2\x1b[4:3m3\x1b[4:4m4\x1b[4:5m5\x1b[4:0m0\x1b[0m");
     // Row 2: underline colour with RGB, with palette, after SGR 59 reset, and SGR 58 WITHOUT underline.
-    vt.feed(
-        b"\r\n\x1b[4:3;58;2;255;128;64mu\x1b[58;5;2mp\x1b[59mr\x1b[24;58;2;1;2;3mn\x1b[0m",
-    );
+    vt.feed(b"\r\n\x1b[4:3;58;2;255;128;64mu\x1b[58;5;2mp\x1b[59mr\x1b[24;58;2;1;2;3mn\x1b[0m");
     vt.fill(&mut screen);
 
     let r0 = screen.row(0);
@@ -176,9 +168,7 @@ fn inverse_and_conceal_resolve_colors_and_blank_rendered_content() {
     let (mut vt, mut screen, theme) = setup(12, 2);
 
     // Default inverse, explicit-fg inverse, explicit-fg+bg inverse, and concealed with bg + underline.
-    vt.feed(
-        b"\x1b[7ma\x1b[31mb\x1b[44mc\x1b[0;8;4;32;41ms\x1b[0m",
-    );
+    vt.feed(b"\x1b[7ma\x1b[31mb\x1b[44mc\x1b[0;8;4;32;41ms\x1b[0m");
     vt.fill(&mut screen);
 
     let row = screen.row(0);
@@ -777,7 +767,11 @@ fn osc8_hyperlinks_populate_screen_span_table_without_bloating_cell() {
     // 3. Same URI on a separate hard-broken line deduplicates URI table without merging rows.
     vt.feed(b"\r\n\x1b]8;;https://example.org/long\x1b\\again\x1b]8;;\x1b\\");
     assert!(vt.fill(&mut screen));
-    assert_eq!(screen.hyperlinks.len(), 2, "duplicate URI must share link_id");
+    assert_eq!(
+        screen.hyperlinks.len(),
+        2,
+        "duplicate URI must share link_id"
+    );
     assert_eq!(
         screen.hyperlink_range_at(2, 3),
         Some(ScreenLink {

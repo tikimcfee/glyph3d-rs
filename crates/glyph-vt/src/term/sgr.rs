@@ -387,19 +387,13 @@ mod tests {
     #[test]
     fn unsupported_with_colon() {
         let c = csi_sep(&[0, 4, 1], &[0]);
-        assert_eq!(
-            parse_all(&c),
-            vec![Attribute::Unknown(0), Attribute::Bold]
-        );
+        assert_eq!(parse_all(&c), vec![Attribute::Unknown(0), Attribute::Bold]);
     }
 
     #[test]
     fn unsupported_with_multiple_colon() {
         let c = csi_sep(&[0, 4, 2, 1], &[0, 1]);
-        assert_eq!(
-            parse_all(&c),
-            vec![Attribute::Unknown(0), Attribute::Bold]
-        );
+        assert_eq!(parse_all(&c), vec![Attribute::Unknown(0), Attribute::Bold]);
     }
 
     #[test]
@@ -430,15 +424,33 @@ mod tests {
 
     #[test]
     fn underline_styles() {
-        assert_eq!(parse_one_colon(&[4, 2]), Attribute::Underline(Underline::Double));
+        assert_eq!(
+            parse_one_colon(&[4, 2]),
+            Attribute::Underline(Underline::Double)
+        );
         // 4:0 aliases 24.
         assert_eq!(parse_one_colon(&[4, 0]), Attribute::ResetUnderline);
-        assert_eq!(parse_one_colon(&[4, 1]), Attribute::Underline(Underline::Single));
-        assert_eq!(parse_one_colon(&[4, 3]), Attribute::Underline(Underline::Curly));
-        assert_eq!(parse_one_colon(&[4, 4]), Attribute::Underline(Underline::Dotted));
-        assert_eq!(parse_one_colon(&[4, 5]), Attribute::Underline(Underline::Dashed));
+        assert_eq!(
+            parse_one_colon(&[4, 1]),
+            Attribute::Underline(Underline::Single)
+        );
+        assert_eq!(
+            parse_one_colon(&[4, 3]),
+            Attribute::Underline(Underline::Curly)
+        );
+        assert_eq!(
+            parse_one_colon(&[4, 4]),
+            Attribute::Underline(Underline::Dotted)
+        );
+        assert_eq!(
+            parse_one_colon(&[4, 5]),
+            Attribute::Underline(Underline::Dashed)
+        );
         // Unknown styles render as a single underline.
-        assert_eq!(parse_one_colon(&[4, 9]), Attribute::Underline(Underline::Single));
+        assert_eq!(
+            parse_one_colon(&[4, 9]),
+            Attribute::Underline(Underline::Single)
+        );
     }
 
     #[test]
@@ -453,10 +465,7 @@ mod tests {
     #[test]
     fn underline_style_with_too_many_colons() {
         let c = csi_sep(&[4, 2, 3, 1], &[0, 1]);
-        assert_eq!(
-            parse_all(&c),
-            vec![Attribute::Unknown(4), Attribute::Bold]
-        );
+        assert_eq!(parse_all(&c), vec![Attribute::Unknown(4), Attribute::Bold]);
     }
 
     #[test]
@@ -500,10 +509,10 @@ mod tests {
         assert_eq!(
             parse_all(&c),
             vec![
-                Attribute::Fg8(1),          // red
-                Attribute::Bg8(3),          // yellow
-                Attribute::FgBright(8),     // bright black
-                Attribute::BgBright(11),    // bright yellow
+                Attribute::Fg8(1),       // red
+                Attribute::Bg8(3),       // yellow
+                Attribute::FgBright(8),  // bright black
+                Attribute::BgBright(11), // bright yellow
             ]
         );
     }
@@ -659,10 +668,7 @@ mod tests {
     #[test]
     fn direct_fg_colon_with_too_many_colons() {
         let c = csi_sep(&[38, 2, 0, 1, 2, 3, 4, 1], &[0, 1, 2, 3, 4, 5]);
-        assert_eq!(
-            parse_all(&c),
-            vec![Attribute::Unknown(38), Attribute::Bold]
-        );
+        assert_eq!(parse_all(&c), vec![Attribute::Unknown(38), Attribute::Bold]);
     }
 
     #[test]
@@ -708,7 +714,9 @@ mod tests {
     fn kakoune_input_underline_fg_and_bg() {
         // This used to crash.
         let c = csi_sep(
-            &[4, 3, 38, 2, 51, 51, 51, 48, 2, 170, 170, 170, 58, 2, 255, 97, 136],
+            &[
+                4, 3, 38, 2, 51, 51, 51, 48, 2, 170, 170, 170, 58, 2, 255, 97, 136,
+            ],
             &[0],
         );
         assert_eq!(

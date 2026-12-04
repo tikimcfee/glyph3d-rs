@@ -36,12 +36,10 @@ use std::str::FromStr;
 use serde_json::{json, Value};
 use term_cells::{Modes, Screen};
 
-use crate::history::{Actor, LayoutHistory, LayoutProjection, TermLayout};
 use crate::agent_view::{self, AgentViewDims};
 use crate::bus::{
-    attach_argv, bus_attachable, bus_hosts, find_bus_agent, find_departed_bus_agent,
-    agent_screen_id,
-    is_bus_target, local_bus_name, AgentsSnapshot,
+    agent_screen_id, attach_argv, bus_attachable, bus_hosts, find_bus_agent,
+    find_departed_bus_agent, is_bus_target, local_bus_name, AgentsSnapshot,
 };
 use crate::camera::{CameraPose, ScreenBox, WallCamera};
 use crate::chord::{self, is_link_open_mods, is_paste_chord};
@@ -63,27 +61,22 @@ use crate::groups::{
     CreateGroupOptions, Group, GroupConfig, GroupDrag, Groups, PaneInset, SetLayoutOptions,
     SplitInsertDir, TerminalGeometry, TileMetrics, WallHost,
 };
+use crate::history::{Actor, LayoutHistory, LayoutProjection, TermLayout};
 use crate::input::{Button, KeyEvent, Mods, Platform};
-use crate::keymap::{
-    self, FieldFocus, KeyContext, KeyDecision, PressedKeys, WallCommand,
-};
+use crate::keymap::{self, FieldFocus, KeyContext, KeyDecision, PressedKeys, WallCommand};
 use crate::labels::Leader;
 use crate::layout::{
     cycle, hit_test, reading_order, union_rect, Edges, GridSize, HitPart, HitTarget, ReadingItem,
     Size, BAR_ROOM, DEFAULT_FIT_MARGIN, FULLSCREEN_Z,
 };
 use crate::links::{is_allowed_url_scheme, link_at_cell, HoveredLink, ScreenView};
-use crate::menu::{
-    self, ContextDecision, ContextEvent, MenuTarget, TerminalPart, Verdict,
-};
+use crate::menu::{self, ContextDecision, ContextEvent, MenuTarget, TerminalPart, Verdict};
 use crate::model::{
     CellGeometry, LandedAs, MemoryStorage, OpenMenu, SplitAxis, TerminalEntry, TerminalSpec,
     WallEffect, WallModel, WallSnapshot, EDGE_GRAB_PX, FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
 };
 use crate::mouse::MouseTracking;
-use crate::names::{
-    self, NamedTerminal, NamesFrame, TitleBarModel, WallNames, GROUP_HEADER_STYLE,
-};
+use crate::names::{self, NamedTerminal, NamesFrame, TitleBarModel, WallNames, GROUP_HEADER_STYLE};
 use crate::pointer::{
     cell_at_point, CanvasHit, CellPoint, CursorIcon, DropPreview,
     FullscreenState as PointerFullscreenState, PointerConfig, PointerEvent, PointerHost,
@@ -243,8 +236,7 @@ impl CharWidths {
             } else {
                 defaults.title_unit_width
             },
-            map_label_char_px: if self.map_label_char_px.is_finite()
-                && self.map_label_char_px > 0.0
+            map_label_char_px: if self.map_label_char_px.is_finite() && self.map_label_char_px > 0.0
             {
                 self.map_label_char_px
             } else {
@@ -780,10 +772,8 @@ impl GroupsBridge<'_> {
             {
                 let geom = self.model.geometry();
                 let scale = self.model.terminal(id).map_or(1.0, |t| t.scale);
-                let width =
-                    (f64::from(sv.cols) * geom.stride.x + 2.0 * geom.padding.x) * scale;
-                let height =
-                    (f64::from(sv.rows) * geom.stride.y + 2.0 * geom.padding.y) * scale;
+                let width = (f64::from(sv.cols) * geom.stride.x + 2.0 * geom.padding.x) * scale;
+                let height = (f64::from(sv.rows) * geom.stride.y + 2.0 * geom.padding.y) * scale;
                 return Some(Rect::from_top_left(sv.x, sv.y, width, height));
             }
         }
@@ -1017,9 +1007,7 @@ impl FullscreenHost for FullscreenBridge<'_> {
     }
 
     fn group_name(&self, gid: &str) -> String {
-        self.groups
-            .name_of(gid)
-            .unwrap_or_else(|_| gid.to_owned())
+        self.groups.name_of(gid).unwrap_or_else(|_| gid.to_owned())
     }
 
     fn notify(&mut self, text: String) {
@@ -1146,9 +1134,7 @@ impl FullscreenHost for ReadFullscreenView<'_> {
     }
 
     fn group_name(&self, gid: &str) -> String {
-        self.groups
-            .name_of(gid)
-            .unwrap_or_else(|_| gid.to_owned())
+        self.groups.name_of(gid).unwrap_or_else(|_| gid.to_owned())
     }
 
     fn notify(&mut self, _text: String) {}
@@ -1214,10 +1200,8 @@ impl ReadGroupsView<'_> {
             {
                 let geom = self.model.geometry();
                 let scale = self.model.terminal(id).map_or(1.0, |t| t.scale);
-                let width =
-                    (f64::from(sv.cols) * geom.stride.x + 2.0 * geom.padding.x) * scale;
-                let height =
-                    (f64::from(sv.rows) * geom.stride.y + 2.0 * geom.padding.y) * scale;
+                let width = (f64::from(sv.cols) * geom.stride.x + 2.0 * geom.padding.x) * scale;
+                let height = (f64::from(sv.rows) * geom.stride.y + 2.0 * geom.padding.y) * scale;
                 return Some(Rect::from_top_left(sv.x, sv.y, width, height));
             }
         }
@@ -1554,10 +1538,18 @@ impl WallCore {
     /// between its panes and the frame's border, `tol` either side of the
     /// border, with a corner reaching three bands along each edge so it is
     /// easy to take. `None` off the frame and for any other layout.
-    fn split_frame_edges(&self, view: &ReadGroupsView<'_>, gid: &str, point: Point, zoom: f64, tol: f64) -> Option<Edges> {
+    fn split_frame_edges(
+        &self,
+        view: &ReadGroupsView<'_>,
+        gid: &str,
+        point: Point,
+        zoom: f64,
+        tol: f64,
+    ) -> Option<Edges> {
         let group = self.groups.get(gid).ok()?;
         // A nested group's size is its cell's: its frame resizes nothing.
-        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) || group.parent.is_some() {
+        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) || group.parent.is_some()
+        {
             return None;
         }
         let frame = self.groups.frame_rect(view, gid, zoom, None).ok()??;
@@ -1816,7 +1808,9 @@ impl WallCore {
             if !a.live || a.name.is_empty() {
                 continue;
             }
-            self.bus_index.entry(crate::bus::bus_target(a)).or_insert(idx);
+            self.bus_index
+                .entry(crate::bus::bus_target(a))
+                .or_insert(idx);
         }
         // Second pass: bare `name` aliases for agents on `snap.host` (never overwrite exact).
         if !local_host.is_empty() {
@@ -1844,7 +1838,11 @@ impl WallCore {
             .store()
             .attached(id)
             .map(str::to_owned)
-            .or_else(|| id.strip_prefix("gx-").filter(|s| !s.is_empty()).map(str::to_owned));
+            .or_else(|| {
+                id.strip_prefix("gx-")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
         let agent_status = attached_agent
             .as_deref()
             .and_then(|target| self.find_bus_agent_fast(target))
@@ -1999,17 +1997,19 @@ impl WallCore {
                     continue;
                 }
                 if layout == Some(GroupLayout::Freeform) {
-                    if let (Some(win), Some(body)) =
-                        (self.window_rect_at_zoom(id, zoom), self.model.terminal_rect(id))
-                    {
+                    if let (Some(win), Some(body)) = (
+                        self.window_rect_at_zoom(id, zoom),
+                        self.model.terminal_rect(id),
+                    ) {
                         let target = [HitTarget::new(id.clone(), win, body)];
                         if let Some(hit) = hit_test(&target, point.x, point.y, tol) {
                             return Some(CanvasHit::from(hit));
                         }
                     }
-                } else if let (Some(win), Some(body)) =
-                    (self.window_rect_at_zoom(id, zoom), self.model.terminal_rect(id))
-                {
+                } else if let (Some(win), Some(body)) = (
+                    self.window_rect_at_zoom(id, zoom),
+                    self.model.terminal_rect(id),
+                ) {
                     if win.contains(point) {
                         let part = if point.y > body.max_y {
                             HitPart::Title
@@ -2059,9 +2059,10 @@ impl WallCore {
                     }
                 }
             }
-            if let (Some(win), Some(body)) =
-                (self.window_rect_at_zoom(id, zoom), self.model.terminal_rect(id))
-            {
+            if let (Some(win), Some(body)) = (
+                self.window_rect_at_zoom(id, zoom),
+                self.model.terminal_rect(id),
+            ) {
                 let target = [HitTarget::new(id.clone(), win, body)];
                 if let Some(hit) = hit_test(&target, point.x, point.y, tol) {
                     return Some(CanvasHit::from(hit));
@@ -2070,13 +2071,16 @@ impl WallCore {
             if let Some(gid) = gid_opt {
                 if last_idx_of_group.get(&gid) == Some(&idx) {
                     checked_headers.insert(gid.clone());
-                    if let Ok(Some(header)) = self.groups.header_rect(&groups_view, &gid, zoom, None)
+                    if let Ok(Some(header)) =
+                        self.groups.header_rect(&groups_view, &gid, zoom, None)
                     {
                         if header.contains(point) {
                             return Some(CanvasHit::GroupHeader { group: gid });
                         }
                     }
-                    if let Some(edges) = self.split_frame_edges(&groups_view, &gid, point, zoom, tol) {
+                    if let Some(edges) =
+                        self.split_frame_edges(&groups_view, &gid, point, zoom, tol)
+                    {
                         return Some(CanvasHit::GroupFrame { group: gid, edges });
                     }
                 }
@@ -2352,9 +2356,8 @@ impl WallCore {
         }
         self.closing_group = None;
         self.apply_z_order();
-        self.model.push_effect(WallEffect::KillTerminal {
-            id: id.to_owned(),
-        });
+        self.model
+            .push_effect(WallEffect::KillTerminal { id: id.to_owned() });
         self.model.notify_changed();
         if existed {
             CommandReply::ok(format!("closed {id}"), Some(json!({ "id": id })))
@@ -2461,7 +2464,11 @@ impl WallCore {
             }
             let inserted = self.with_groups(|g, host| g.insert_pane(host, &at, &id, dir));
             if in_fullscreen {
-                let gid = inserted.as_ref().ok().cloned().or_else(|| self.groups.group_of(&at));
+                let gid = inserted
+                    .as_ref()
+                    .ok()
+                    .cloned()
+                    .or_else(|| self.groups.group_of(&at));
                 match gid {
                     Some(gid) => {
                         self.with_fullscreen(|fs, host| fs.enter_group(host, &gid));
@@ -2531,7 +2538,8 @@ impl WallCore {
         let newest_ask = self.model.pending_canvas_resize(id);
         let answers_an_ask = newest_ask.is_some_and(|(c, r)| {
             self.model.canvas_resize_asked(id, cols, rows)
-                || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
+                || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS
+                    && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
         });
         let in_fullscreen =
             self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
@@ -2624,25 +2632,20 @@ impl WallCore {
         // 3. Propagate `Screen::title` when the emulator's title changed (including an
         //    adopted terminal's initial `Repaint` OSC title), without clobbering a title
         //    delivered out-of-band by `Event::Title` when `screen.title` stays empty.
-        let prev_screen_title = self
-            .last_screen_titles
-            .get(id)
-            .map_or("", String::as_str);
+        let prev_screen_title = self.last_screen_titles.get(id).map_or("", String::as_str);
         if screen.title != prev_screen_title {
             let next_title = screen.title.clone();
             if let Some(slot) = self.last_screen_titles.get_mut(id) {
                 slot.clone_from(&next_title);
             } else {
-                self.last_screen_titles.insert(id.to_owned(), next_title.clone());
+                self.last_screen_titles
+                    .insert(id.to_owned(), next_title.clone());
             }
             changed |= self.model.set_terminal_title(id, next_title);
         }
 
         if (changed || preview_changed)
-            && self
-                .hovered_link
-                .as_ref()
-                .is_some_and(|(tid, _)| tid == id)
+            && self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id)
             && (delta.resized || delta.scrolled_top > 0 || !delta.rewritten_cols.is_empty())
         {
             self.set_hovered_link(None);
@@ -2819,9 +2822,11 @@ impl WallCore {
             return None;
         }
         let focused = self.model.focused_id().map(str::to_owned);
-        let cur_idx = focused
-            .as_deref()
-            .and_then(|f| units.iter().position(|(_, _, members, _)| members.iter().any(|m| m == f)));
+        let cur_idx = focused.as_deref().and_then(|f| {
+            units
+                .iter()
+                .position(|(_, _, members, _)| members.iter().any(|m| m == f))
+        });
         let idx = match cur_idx {
             None => {
                 if dir > 0 {
@@ -2895,7 +2900,8 @@ impl WallCore {
         };
         if self.cursor != desired {
             self.cursor = desired;
-            self.model.push_effect(WallEffect::SetCursor { cursor: desired });
+            self.model
+                .push_effect(WallEffect::SetCursor { cursor: desired });
         }
     }
 
@@ -2975,7 +2981,8 @@ impl WallCore {
         }
         if let Some(screen) = screens.screen(id) {
             let text = sel.text(screen);
-            self.selection_text_cache.insert(id.to_owned(), text.clone());
+            self.selection_text_cache
+                .insert(id.to_owned(), text.clone());
             self.model.set_terminal_has_selection(id, !text.is_empty());
             text
         } else {
@@ -3089,7 +3096,11 @@ impl WallCore {
         }
     }
 
-    fn build_frame(&mut self, drop_preview: Option<DropPreview>, pointer_gliding: bool) -> WallFrame {
+    fn build_frame(
+        &mut self,
+        drop_preview: Option<DropPreview>,
+        pointer_gliding: bool,
+    ) -> WallFrame {
         let camera = self.model.camera().pose();
         let (vw, vh) = self.model.camera().view();
         let zoom = camera.zoom.max(1e-9);
@@ -3151,7 +3162,10 @@ impl WallCore {
                 zoom,
             );
             let (fill_color, text_color) = if focused {
-                (GROUP_HEADER_STYLE.fill_focused, GROUP_HEADER_STYLE.text_focused)
+                (
+                    GROUP_HEADER_STYLE.fill_focused,
+                    GROUP_HEADER_STYLE.text_focused,
+                )
             } else {
                 (GROUP_HEADER_STYLE.fill_idle, GROUP_HEADER_STYLE.text_idle)
             };
@@ -3188,7 +3202,10 @@ impl WallCore {
                     &title,
                     self.char_widths.map_label_char_px,
                 ));
-                title_meta.insert(id.clone(), (name, attached_agent, agent_status, title.clone()));
+                title_meta.insert(
+                    id.clone(),
+                    (name, attached_agent, agent_status, title.clone()),
+                );
                 Some(NamedTerminal {
                     id: id.clone(),
                     name: title,
@@ -3282,16 +3299,13 @@ impl WallCore {
                 continue;
             };
             let z = self.model.terminal(&bar.id).map_or(0.0, |t| t.z);
-            let (fill_color, text_color) = self
-                .names
-                .bar(&bar.id)
-                .map_or(
-                    (
-                        names::TERMINAL_BAR_STYLE.fill_idle,
-                        names::TERMINAL_BAR_STYLE.text_idle,
-                    ),
-                    TitleBarModel::active_colors,
-                );
+            let (fill_color, text_color) = self.names.bar(&bar.id).map_or(
+                (
+                    names::TERMINAL_BAR_STYLE.fill_idle,
+                    names::TERMINAL_BAR_STYLE.text_idle,
+                ),
+                TitleBarModel::active_colors,
+            );
             let (name, attached_agent, agent_status) = match title_meta.get(&bar.id) {
                 Some((name, attached, status, _)) => (name.clone(), attached.clone(), *status),
                 None => (bar.name.clone(), None, None),
@@ -3392,9 +3406,7 @@ impl WallCore {
                         .and_then(|gid| self.groups.group(gid));
                     let is_split = group.is_some_and(|g| g.layout == GroupLayout::Split);
                     if is_split {
-                        let has_bars = group
-                            .and_then(|g| g.split.as_ref())
-                            .is_some_and(|s| s.bars);
+                        let has_bars = group.and_then(|g| g.split.as_ref()).is_some_and(|s| s.bars);
                         let rects: Vec<Rect> = fs_view_elevated
                             .iter()
                             .filter_map(|id| {
@@ -3499,7 +3511,12 @@ impl WallCore {
         if let Some(a) = self.find_bus_agent_fast(name) {
             return crate::bus::bus_target(a);
         }
-        match self.bus.as_ref().and_then(|s| s.host.as_deref()).filter(|h| !h.is_empty()) {
+        match self
+            .bus
+            .as_ref()
+            .and_then(|s| s.host.as_deref())
+            .filter(|h| !h.is_empty())
+        {
             Some(host) if !name.contains('@') => format!("{name}@{host}"),
             _ => name.to_string(),
         }
@@ -3510,7 +3527,9 @@ impl WallCore {
         let f = self.graph_node_id(from);
         let t = self.graph_node_id(to);
         if f.is_empty() || t.is_empty() {
-            return Err("an edge needs two ends: an agent (name or name@host) or a terminal id".to_string());
+            return Err(
+                "an edge needs two ends: an agent (name or name@host) or a terminal id".to_string(),
+            );
         }
         if f == t {
             return Err(format!("an edge needs two different ends, not {f} twice"));
@@ -3531,7 +3550,11 @@ impl WallCore {
                         format!("{}@{}", a.agent.parent, h.host)
                     }
                 });
-                fleet.push(FleetNode { target: a.target.clone(), parent, status: a.agent.status.clone() });
+                fleet.push(FleetNode {
+                    target: a.target.clone(),
+                    parent,
+                    status: a.agent.status.clone(),
+                });
             }
         }
         let terminals: Vec<WallTerminal> = self
@@ -3565,7 +3588,9 @@ impl WallCore {
             .into_iter()
             .filter_map(|g| self.groups.group(&g).and_then(|x| x.team.clone()))
             .collect();
-        self.model.store_mut().mark_teamed::<&str>(&[], Some(&leads));
+        self.model
+            .store_mut()
+            .mark_teamed::<&str>(&[], Some(&leads));
         for p in &plans {
             if let Some(what) = self.form_team(p) {
                 self.apply_z_order();
@@ -3700,7 +3725,8 @@ impl WallCore {
         let mut pulsing = false;
         let mut out = Vec::with_capacity(cached.len());
         for e in cached {
-            let (Some(ft), Some(tt)) = (e.from_terminal.as_deref(), e.to_terminal.as_deref()) else {
+            let (Some(ft), Some(tt)) = (e.from_terminal.as_deref(), e.to_terminal.as_deref())
+            else {
                 continue;
             };
             let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
@@ -4046,11 +4072,7 @@ impl WallApi for WallCore {
         Ok(self.with_fullscreen(|fs, host| fs.enter_default(host, id)))
     }
 
-    fn fullscreen_enter(
-        &mut self,
-        id: &str,
-        return_group: Option<&str>,
-    ) -> Result<bool, String> {
+    fn fullscreen_enter(&mut self, id: &str, return_group: Option<&str>) -> Result<bool, String> {
         let opts = EnterOptions {
             return_group: return_group.map(str::to_owned),
             solo_override: true,
@@ -4179,12 +4201,7 @@ impl WallApi for WallCore {
             None => None,
         };
         self.with_groups(|g, host| {
-            g.set_layout(
-                host,
-                gid,
-                parsed,
-                SetLayoutOptions { columns: cols, gap },
-            )
+            g.set_layout(host, gid, parsed, SetLayoutOptions { columns: cols, gap })
         })
         .map_err(|e| e.to_string())?;
         self.apply_z_order();
@@ -4233,7 +4250,10 @@ impl WallApi for WallCore {
 
     fn split_terminal(&mut self, dir: &str, id: Option<&str>) -> Result<String, String> {
         let split_dir = parse_split_dir(dir)?;
-        let Some(target) = id.map(str::to_owned).or_else(|| self.model.focused_id().map(str::to_owned)) else {
+        let Some(target) = id
+            .map(str::to_owned)
+            .or_else(|| self.model.focused_id().map(str::to_owned))
+        else {
             return Err("no terminal to split: focus one, or name it".to_owned());
         };
         if !self.model.is_shown(&target) {
@@ -4474,7 +4494,12 @@ impl WallApi for WallCore {
     fn config_entries(&self) -> Vec<(String, Value)> {
         WALL_CONFIG_KEYS
             .iter()
-            .filter_map(|&k| self.model.config().get(k).map(|v| (k.to_owned(), knob_to_json(v))))
+            .filter_map(|&k| {
+                self.model
+                    .config()
+                    .get(k)
+                    .map(|v| (k.to_owned(), knob_to_json(v)))
+            })
             .collect()
     }
 
@@ -4519,20 +4544,32 @@ impl WallApi for WallCore {
         tree: Option<&str>,
     ) -> Result<crate::run_mode::Switching, String> {
         let s = self.run_mode.begin(to, tree)?;
-        self.model.push_effect(WallEffect::SwitchMode { to, tree: s.tree.clone() });
-        self.model.notify(format!("switching to {}: {}", to.lands_in().as_str(), to.doing()), self.now_ms);
+        self.model.push_effect(WallEffect::SwitchMode {
+            to,
+            tree: s.tree.clone(),
+        });
+        self.model.notify(
+            format!("switching to {}: {}", to.lands_in().as_str(), to.doing()),
+            self.now_ms,
+        );
         Ok(s)
     }
 
     fn report_mode_switch(&mut self, text: &str) -> Result<crate::run_mode::ModeSwitch, String> {
         let to = self.run_mode.report(text)?;
-        self.model.notify(format!("switching to {}: {}", to.lands_in().as_str(), text.trim()), self.now_ms);
+        self.model.notify(
+            format!("switching to {}: {}", to.lands_in().as_str(), text.trim()),
+            self.now_ms,
+        );
         Ok(to)
     }
 
     fn fail_mode_switch(&mut self, text: &str) -> Option<crate::run_mode::ModeSwitch> {
         let to = self.run_mode.fail()?;
-        self.model.notify(format!("the switch to {} failed: {}", to.as_str(), text.trim()), self.now_ms);
+        self.model.notify(
+            format!("the switch to {} failed: {}", to.as_str(), text.trim()),
+            self.now_ms,
+        );
         Some(to)
     }
 
@@ -4555,15 +4592,27 @@ impl WallApi for WallCore {
         Ok(())
     }
 
-    fn graph_message(&mut self, from: &str, to: &str, text: &str) -> Result<(String, String, u32), String> {
+    fn graph_message(
+        &mut self,
+        from: &str,
+        to: &str,
+        text: &str,
+    ) -> Result<(String, String, u32), String> {
         let (f, t) = self.graph_ends(from, to)?;
-        let n = self.graph.note_message(&f, &t, text, None, Some(self.now_ms));
+        let n = self
+            .graph
+            .note_message(&f, &t, text, None, Some(self.now_ms));
         self.graph_gen += 1;
         self.model.notify_changed();
         Ok((f, t, n))
     }
 
-    fn graph_link(&mut self, from: &str, to: &str, label: &str) -> Result<(String, String, bool), String> {
+    fn graph_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        label: &str,
+    ) -> Result<(String, String, bool), String> {
         let (f, t) = self.graph_ends(from, to)?;
         let new = self.graph.link(&f, &t, label);
         self.graph_gen += 1;
@@ -4631,7 +4680,9 @@ impl WallApi for WallCore {
 
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String> {
         if !is_bus_target(target) {
-            return Err(format!("'{target}' isn't an agent name (name or name@host)"));
+            return Err(format!(
+                "'{target}' isn't an agent name (name or name@host)"
+            ));
         }
         let local_name = local_bus_name(target, self.bus.as_ref()).map(str::to_owned);
         let mut aliases = vec![target.to_owned()];
@@ -4683,9 +4734,7 @@ impl WallApi for WallCore {
         }
         let argv = attach_argv(target, self.agent_program.as_deref())?;
         let zoom = self.model.camera().zoom();
-        let canonical_target = found
-            .map(|a| a.target)
-            .unwrap_or_else(|| target.to_owned());
+        let canonical_target = found.map(|a| a.target).unwrap_or_else(|| target.to_owned());
         self.pending_spawns.push_back(PendingSpawn {
             window_top_left: None,
             zoom_when_asked: zoom,
@@ -4798,8 +4847,11 @@ impl WallApi for WallCore {
     ) -> Result<Value, String> {
         let parsed = agent_view::FilterMode::parse(mode)?;
         let prev = self.model.store().agent_view(id).cloned();
-        let next_filters =
-            agent_view::apply_filter_change(prev.as_ref().and_then(|p| p.filters.as_ref()), parsed, categories)?;
+        let next_filters = agent_view::apply_filter_change(
+            prev.as_ref().and_then(|p| p.filters.as_ref()),
+            parsed,
+            categories,
+        )?;
         let mut state = prev.unwrap_or(AgentViewState {
             open: true,
             side: self.model.config().agent_view_side,
@@ -4847,9 +4899,8 @@ impl WallApi for WallCore {
             return Err(msg);
         }
         if target == "live" {
-            self.model.push_effect(WallEffect::ScrollTerminalLive {
-                id: id.to_owned(),
-            });
+            self.model
+                .push_effect(WallEffect::ScrollTerminalLive { id: id.to_owned() });
             self.model.notify_changed();
             return Ok(AgentJumpResult {
                 live: true,
@@ -5444,10 +5495,13 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn send_mouse(&mut self, id: &str, event: TerminalMouseEvent) {
-        self.router.context.model.push_effect(WallEffect::SendMouse {
-            id: id.to_owned(),
-            event,
-        });
+        self.router
+            .context
+            .model
+            .push_effect(WallEffect::SendMouse {
+                id: id.to_owned(),
+                event,
+            });
     }
 
     fn run_command(&mut self, args: &[String]) {
@@ -5513,12 +5567,10 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn tile_drop(&mut self, id: &str) -> Option<DropPreview> {
         let core = &self.router.context;
         let view = core.read_groups_view();
-        core.groups
-            .tile_drop(&view, id)
-            .map(|drop| DropPreview {
-                rect: drop.rect,
-                ok: true,
-            })
+        core.groups.tile_drop(&view, id).map(|drop| DropPreview {
+            rect: drop.rect,
+            ok: true,
+        })
     }
 
     fn pane_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
@@ -5570,7 +5622,12 @@ impl PointerHost for PointerBridge<'_, '_> {
             .flatten()
     }
 
-    fn group_frame_at(&self, world: Point, except: Option<&str>, skip_except: bool) -> Option<String> {
+    fn group_frame_at(
+        &self,
+        world: Point,
+        except: Option<&str>,
+        skip_except: bool,
+    ) -> Option<String> {
         let core = &self.router.context;
         if core.fullscreen.active() {
             return None;
@@ -5581,7 +5638,13 @@ impl PointerHost for PointerBridge<'_, '_> {
             .ids()
             .into_iter()
             .filter(|gid| !skip_except || Some(gid.as_str()) != except)
-            .filter(|gid| core.groups.frame_rect(&view, gid, zoom, None).ok().flatten().is_some_and(|r| r.contains(world)))
+            .filter(|gid| {
+                core.groups
+                    .frame_rect(&view, gid, zoom, None)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.contains(world))
+            })
             .max_by(|a, b| core.groups.depth_of(a).total_cmp(&core.groups.depth_of(b)))
             .filter(|gid| Some(gid.as_str()) != except)
     }
@@ -5729,7 +5792,10 @@ impl WallCore {
         // undoable step under the verb's maker; undo restores the survivors
         // while the close stays logged under `sys:terminals` as not undoable.
         let same_terminals = last.terminals.len() == layout.terminals.len()
-            && last.terminals.keys().all(|k| layout.terminals.contains_key(k));
+            && last
+                .terminals
+                .keys()
+                .all(|k| layout.terminals.contains_key(k));
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
             Source::Agent(who) => Actor::Agent(who.to_owned()),
@@ -5778,7 +5844,10 @@ impl WallCore {
             .filter(|(_, g)| g.members.iter().any(|m| !to.terminals.contains_key(m)))
             .map(|(gid, g)| (gid.clone(), g.clone()))
             .collect();
-        let held: HashSet<String> = kept.values().flat_map(|g| g.members.iter().cloned()).collect();
+        let held: HashSet<String> = kept
+            .values()
+            .flat_map(|g| g.members.iter().cloned())
+            .collect();
         let mut groups: HashMap<String, Group> = kept.clone();
         for (gid, g) in &to.groups {
             if kept.contains_key(gid) {
@@ -5792,7 +5861,8 @@ impl WallCore {
         // A group left with no terminal goes, unless it holds a group that
         // stays (a group holding only groups, `wall.group.nest`).
         loop {
-            let parents: HashSet<String> = groups.values().filter_map(|g| g.parent.clone()).collect();
+            let parents: HashSet<String> =
+                groups.values().filter_map(|g| g.parent.clone()).collect();
             let before = groups.len();
             groups.retain(|gid, g| !g.members.is_empty() || parents.contains(gid));
             if groups.len() == before {
@@ -5809,8 +5879,10 @@ impl WallCore {
             ids.sort();
             g.members.iter().cloned().chain(ids).collect()
         };
-        let allowed: HashMap<String, Vec<String>> =
-            groups.iter().map(|(gid, g)| (gid.clone(), cells_of(&groups, gid, g))).collect();
+        let allowed: HashMap<String, Vec<String>> = groups
+            .iter()
+            .map(|(gid, g)| (gid.clone(), cells_of(&groups, gid, g)))
+            .collect();
         // A tile's tree is its grid: made again from the cells it keeps.
         for (gid, g) in groups.iter_mut() {
             let cells = &allowed[gid];
@@ -5818,8 +5890,13 @@ impl WallCore {
                 continue;
             }
             let columns = g.columns.min(cells.len()).max(1);
-            if let (Some(sp), Ok(tree)) = (g.split.as_mut(), crate::split::from_members(cells, columns)) {
-                if !crate::split::leaves(&sp.tree).iter().all(|id| cells.contains(id)) {
+            if let (Some(sp), Ok(tree)) =
+                (g.split.as_mut(), crate::split::from_members(cells, columns))
+            {
+                if !crate::split::leaves(&sp.tree)
+                    .iter()
+                    .all(|id| cells.contains(id))
+                {
                     sp.tree = tree;
                 }
             }
@@ -5827,14 +5904,18 @@ impl WallCore {
         // A split's tree names its panes; one whose pane went is not put back.
         groups.retain(|gid, g| {
             g.split.as_ref().is_none_or(|sp| {
-                crate::split::leaves(&sp.tree).iter().all(|id| allowed[gid].contains(id))
+                crate::split::leaves(&sp.tree)
+                    .iter()
+                    .all(|id| allowed[gid].contains(id))
             })
         });
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
 
         for (id, t) in &to.terminals {
-            let Some(now) = self.model.terminal(id) else { continue };
+            let Some(now) = self.model.terminal(id) else {
+                continue;
+            };
             // Compared with the durable size, not what is shown: another
             // viewer's take is theirs, and undo must not ask it back.
             let pos = now.position;
@@ -5889,7 +5970,9 @@ impl WallCore {
         let passed_note = |passed: &[String]| {
             passed
                 .iter()
-                .map(|said| format!("passed over: {said} (nothing it changed is on the wall as it was)"))
+                .map(|said| {
+                    format!("passed over: {said} (nothing it changed is on the wall as it was)")
+                })
                 .collect::<Vec<_>>()
                 .join("; ")
         };
@@ -5912,7 +5995,11 @@ impl WallCore {
         // The history moved its record to each passed-over step's layout, but
         // the wall did not move: put the record back to the wall as it is.
         let layout = self.layout_projection();
-        self.commit_layout(layout, "resync after passing over", &Actor::System("resync".into()));
+        self.commit_layout(
+            layout,
+            "resync after passing over",
+            &Actor::System("resync".into()),
+        );
         Err(format!("{}; nothing else to {label}", passed_note(&passed)))
     }
 
@@ -5966,7 +6053,16 @@ impl WallCore {
             .terminals
             .iter()
             .filter(|(id, _)| step.terminals.contains_key(*id))
-            .map(|(id, t)| (id.clone(), if held.contains(id) { names_only(t) } else { t.clone() }))
+            .map(|(id, t)| {
+                (
+                    id.clone(),
+                    if held.contains(id) {
+                        names_only(t)
+                    } else {
+                        t.clone()
+                    },
+                )
+            })
             .collect();
         let groups = now
             .groups
@@ -6002,7 +6098,14 @@ impl WallCore {
 
 /// `t` with only what undo changes on a kept group's member: name, hidden.
 fn names_only(t: &TermLayout) -> TermLayout {
-    TermLayout { x: 0.0, y: 0.0, cols: 0, rows: 0, name: t.name.clone(), hidden: t.hidden }
+    TermLayout {
+        x: 0.0,
+        y: 0.0,
+        cols: 0,
+        rows: 0,
+        name: t.name.clone(),
+        hidden: t.hidden,
+    }
 }
 
 /// Whether `layout` changed surviving terminals or surviving groups beyond the
@@ -6130,7 +6233,11 @@ impl Wall {
     }
 
     /// Open a disk-backed wall whose durable state lives at `<store_dir>/wall-<scope>.json`.
-    pub fn open(store_dir: impl Into<PathBuf>, scope: impl Into<String>, opts: WallOptions) -> Self {
+    pub fn open(
+        store_dir: impl Into<PathBuf>,
+        scope: impl Into<String>,
+        opts: WallOptions,
+    ) -> Self {
         let store = WallStore::open(store_dir, scope);
         Self::new(store, opts)
     }
@@ -6225,7 +6332,11 @@ impl Wall {
     pub fn tick(&mut self, dt_secs: f64, now_ms: f64) -> bool {
         self.router.context.now_ms = now_ms;
         self.router.context.advance_termd_clock(dt_secs, now_ms);
-        let cam_moving = self.router.context.model.step_camera_and_notice(dt_secs, now_ms);
+        let cam_moving = self
+            .router
+            .context
+            .model
+            .step_camera_and_notice(dt_secs, now_ms);
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -6355,7 +6466,9 @@ impl Wall {
         self.sync_pointer_flags();
         self.router.context.model.notify_changed();
         // A gesture that moved, resized or regrouped is one step.
-        self.router.context.record_layout("pointer gesture", Source::Input);
+        self.router
+            .context
+            .record_layout("pointer gesture", Source::Input);
     }
 
     /// Re-evaluate hovered link underline and cursor when modifier keys change
@@ -6500,12 +6613,7 @@ impl Wall {
 
     /// Evaluate and act on a right-click / context-menu request at logical screen
     /// coordinates `(screen_x, screen_y)` (`WallMenu.js:57-79`).
-    pub fn context_menu(
-        &mut self,
-        screen_x: f64,
-        screen_y: f64,
-        mods: Mods,
-    ) -> ContextDecision {
+    pub fn context_menu(&mut self, screen_x: f64, screen_y: f64, mods: Mods) -> ContextDecision {
         let world = self
             .router
             .context
@@ -6574,16 +6682,12 @@ impl Wall {
                         self.router.context.model.focused_id() == Some(id.as_str()),
                     )
                 }
-                Some(CanvasHit::GroupHeader { group }) => (
-                    Some(MenuTarget::Group { id: group.clone() }),
-                    false,
-                    false,
-                ),
-                Some(CanvasHit::Divider { group, .. } | CanvasHit::GroupFrame { group, .. }) => (
-                    Some(MenuTarget::Group { id: group.clone() }),
-                    false,
-                    false,
-                ),
+                Some(CanvasHit::GroupHeader { group }) => {
+                    (Some(MenuTarget::Group { id: group.clone() }), false, false)
+                }
+                Some(CanvasHit::Divider { group, .. } | CanvasHit::GroupFrame { group, .. }) => {
+                    (Some(MenuTarget::Group { id: group.clone() }), false, false)
+                }
                 None => (
                     Some(MenuTarget::Canvas { world: Some(world) }),
                     false,
@@ -6719,7 +6823,9 @@ impl Wall {
                             self.router.context.start_close_hold(id);
                         }
                         WallCommand::OpenMenu => {
-                            if let Some(id) = self.router.context.model.focused_id().map(str::to_owned) {
+                            if let Some(id) =
+                                self.router.context.model.focused_id().map(str::to_owned)
+                            {
                                 let _ = self.router.execute(["wall.menu", "terminal", &id]);
                             } else {
                                 let _ = self.router.execute(["wall.menu", "canvas"]);
@@ -6776,8 +6882,16 @@ impl Wall {
         self.sync_pointer_flags();
         // A chord that moved, closed or regrouped is one step. A key a
         // terminal takes (typing) changes no layout: not even compared.
-        if matches!(decision, KeyDecision::Chord { command: Some(_), .. }) {
-            self.router.context.record_layout("key chord", Source::Input);
+        if matches!(
+            decision,
+            KeyDecision::Chord {
+                command: Some(_),
+                ..
+            }
+        ) {
+            self.router
+                .context
+                .record_layout("key chord", Source::Input);
         }
         decision
     }
@@ -6823,7 +6937,9 @@ impl Wall {
         let landed = self.router.context.terminal_appeared(info);
         self.router.context.durable_sizes.entry(id).or_insert(size);
         self.sync_pointer_flags();
-        self.router.context.record_layout("a terminal appeared", Source::System("terminals"));
+        self.router
+            .context
+            .record_layout("a terminal appeared", Source::System("terminals"));
         self.router.context.teams_due = true;
         self.router.context.form_teams();
         landed
@@ -6833,7 +6949,9 @@ impl Wall {
     pub fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
         self.router.context.terminal_resized(id, cols, rows);
         self.sync_pointer_flags();
-        self.router.context.record_layout("termd answered a size", Source::System("termd"));
+        self.router
+            .context
+            .record_layout("termd answered a size", Source::System("termd"));
     }
 
     /// Notify the wall that terminal `id`'s OSC window title changed.
@@ -6877,7 +6995,9 @@ impl Wall {
         self.router.context.terminal_ended(id);
         self.router.context.durable_sizes.remove(id);
         self.sync_pointer_flags();
-        self.router.context.record_layout("a terminal ended", Source::System("terminals"));
+        self.router
+            .context
+            .record_layout("a terminal ended", Source::System("terminals"));
     }
 
     /// Reconcile durable store entries against the daemon's live terminal list on connect.
@@ -6889,7 +7009,9 @@ impl Wall {
             self.router.context.durable_sizes.remove(id);
         }
         self.sync_pointer_flags();
-        self.router.context.record_layout("termd's terminals", Source::System("terminals"));
+        self.router
+            .context
+            .record_layout("termd's terminals", Source::System("terminals"));
         gone
     }
 
@@ -6901,12 +7023,7 @@ impl Wall {
     }
 
     /// Record a `WELCOME` handshake from `g3d-termd` (`instance` and advertised `features`).
-    pub fn on_termd_welcome<S: AsRef<str>>(
-        &mut self,
-        instance: &str,
-        features: &[S],
-        now_ms: u64,
-    ) {
+    pub fn on_termd_welcome<S: AsRef<str>>(&mut self, instance: &str, features: &[S], now_ms: u64) {
         self.router.context.record_termd_now_ms(now_ms);
         self.router
             .context
@@ -7004,7 +7121,14 @@ impl Wall {
     /// takes them), seen by the host: `at` is when its source says it was sent, and
     /// `live` that it was sent just now (it pulses along its edge) rather than read
     /// from a backlog. The edge's count.
-    pub fn note_message(&mut self, from: &str, to: &str, text: &str, at: Option<&str>, live: bool) -> u32 {
+    pub fn note_message(
+        &mut self,
+        from: &str,
+        to: &str,
+        text: &str,
+        at: Option<&str>,
+        live: bool,
+    ) -> u32 {
         let c = &mut self.router.context;
         let (f, t) = (c.graph_node_id(from), c.graph_node_id(to));
         if f.is_empty() || t.is_empty() || f == t {
@@ -7334,17 +7458,14 @@ impl Wall {
         if sel.is_empty() {
             return String::new();
         }
-        screens
-            .screen(id)
-            .map(|s| sel.text(s))
-            .unwrap_or_else(|| {
-                self.router
-                    .context
-                    .selection_text_cache
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+        screens.screen(id).map(|s| sel.text(s)).unwrap_or_else(|| {
+            self.router
+                .context
+                .selection_text_cache
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 
     pub fn name_of(&self, id: &str) -> String {

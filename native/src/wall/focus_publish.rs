@@ -21,7 +21,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use wall_core::focus_publish::{FocusTarget, focus_argv};
+use wall_core::focus_publish::{focus_argv, FocusTarget};
 use wall_core::wall::Wall;
 
 /// How long focus must stay put before it is published.
@@ -89,9 +89,15 @@ fn is_clear(argv: &[String]) -> bool {
 /// (clap: `unexpected argument`; cobra: `unknown flag`, `unknown command`).
 pub fn rejects_flags(stderr: &str) -> bool {
     let s = stderr.to_ascii_lowercase();
-    ["unexpected argument", "unknown flag", "unknown command", "unrecognized", "unknown shorthand flag"]
-        .iter()
-        .any(|p| s.contains(p))
+    [
+        "unexpected argument",
+        "unknown flag",
+        "unknown command",
+        "unrecognized",
+        "unknown shorthand flag",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
 }
 
 /// Run `program argv` within `timeout`: how it went.
@@ -126,8 +132,17 @@ pub fn run_agent(program: &PathBuf, argv: &[String], timeout: Duration) -> Outco
     if let Some(mut pipe) = child.stderr.take() {
         let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
     }
-    let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-    let said = if first.is_empty() { format!("exited with {status}") } else { first };
+    let first = err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let said = if first.is_empty() {
+        format!("exited with {status}")
+    } else {
+        first
+    };
     if rejects_flags(&err) {
         Outcome::Unsupported(said)
     } else {
@@ -204,7 +219,15 @@ impl FocusPublisher {
         if let Err(e) = spawned {
             log::warn!("could not start the focus publisher: {e}");
         }
-        Self { program, ns, tx, shared, wanted: None, seen_epoch: 0, seen_gen: 0 }
+        Self {
+            program,
+            ns,
+            tx,
+            shared,
+            wanted: None,
+            seen_epoch: 0,
+            seen_gen: 0,
+        }
     }
 
     /// Say what is focused now: hands the worker a new want when it changed,
@@ -222,7 +245,11 @@ impl FocusPublisher {
             }
         }
         let want = if on {
-            Some(focus_argv(&wall.focus_target(), &self.ns, &wall.config().focus_for_bot))
+            Some(focus_argv(
+                &wall.focus_target(),
+                &self.ns,
+                &wall.config().focus_for_bot,
+            ))
         } else if self.wanted.as_deref().is_some_and(|w| !is_clear(w)) {
             // Turned off with a focus out there: take it back.
             Some(focus_argv(&FocusTarget::Nothing, &self.ns, ""))
@@ -240,7 +267,9 @@ impl FocusPublisher {
             let notice = sh.notice.take();
             let report = (sh.gen != self.seen_gen).then(|| {
                 self.seen_gen = sh.gen;
-                sh.last.as_ref().map(|(argv, outcome, _)| describe(argv, outcome))
+                sh.last
+                    .as_ref()
+                    .map(|(argv, outcome, _)| describe(argv, outcome))
             });
             (notice, report)
         };
@@ -266,7 +295,11 @@ impl FocusPublisher {
         format!(
             "focus_publish on={} for_bot={} state={state} last={last:?}",
             cfg.focus_publish,
-            if cfg.focus_for_bot.is_empty() { "-" } else { cfg.focus_for_bot.as_str() },
+            if cfg.focus_for_bot.is_empty() {
+                "-"
+            } else {
+                cfg.focus_for_bot.as_str()
+            },
         )
     }
 
@@ -301,7 +334,9 @@ mod tests {
 
     #[test]
     fn a_rejected_flag_is_unsupported_and_other_failures_are_not() {
-        assert!(rejects_flags("error: unexpected argument '--client' found\n\nUsage: agent focus"));
+        assert!(rejects_flags(
+            "error: unexpected argument '--client' found\n\nUsage: agent focus"
+        ));
         assert!(rejects_flags("Error: unknown flag: --client"));
         assert!(!rejects_flags("Error: no bus running"));
     }
@@ -309,13 +344,36 @@ mod tests {
     #[test]
     fn a_run_says_how_it_went() {
         let sh = PathBuf::from("/bin/sh");
-        let run = |script: &str| run_agent(&sh, &["-c".to_string(), script.to_string()], Duration::from_secs(5));
+        let run = |script: &str| {
+            run_agent(
+                &sh,
+                &["-c".to_string(), script.to_string()],
+                Duration::from_secs(5),
+            )
+        };
         assert_eq!(run("exit 0"), Outcome::Ok);
-        assert_eq!(run("echo 'Error: no bus running' >&2; exit 1"), Outcome::Failed("Error: no bus running".into()));
-        assert!(matches!(run("echo 'Error: unknown flag: --client' >&2; exit 1"), Outcome::Unsupported(_)));
-        let slow = run_agent(&sh, &["-c".to_string(), "sleep 5".to_string()], Duration::from_millis(100));
+        assert_eq!(
+            run("echo 'Error: no bus running' >&2; exit 1"),
+            Outcome::Failed("Error: no bus running".into())
+        );
+        assert!(matches!(
+            run("echo 'Error: unknown flag: --client' >&2; exit 1"),
+            Outcome::Unsupported(_)
+        ));
+        let slow = run_agent(
+            &sh,
+            &["-c".to_string(), "sleep 5".to_string()],
+            Duration::from_millis(100),
+        );
         assert_eq!(slow, Outcome::Failed("timed out after 100 ms".into()));
-        let missing = run_agent(&PathBuf::from("/nonexistent/agent"), &[], Duration::from_secs(1));
-        assert!(matches!(missing, Outcome::Failed(ref w) if w.contains("could not run")), "{missing:?}");
+        let missing = run_agent(
+            &PathBuf::from("/nonexistent/agent"),
+            &[],
+            Duration::from_secs(1),
+        );
+        assert!(
+            matches!(missing, Outcome::Failed(ref w) if w.contains("could not run")),
+            "{missing:?}"
+        );
     }
 }

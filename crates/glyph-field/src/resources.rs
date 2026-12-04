@@ -18,7 +18,6 @@
 //! | 6       | emoji sheet (filterable 2D array)| fragment          |
 //! | 7       | emoji sampler                    | fragment          |
 
-
 /// The frame uniform's binding (the camera block).
 pub const BINDING_FRAME_UNIFORM: u32 = 0;
 /// The one binding a mode supplies itself: its per-glyph slot storage.
@@ -102,7 +101,7 @@ pub fn shared_layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
             },
             count: None,
         },
-        uint_texture_entry(3, wgpu::ShaderStages::VERTEX),   // glyphmap
+        uint_texture_entry(3, wgpu::ShaderStages::VERTEX), // glyphmap
         uint_texture_entry(4, wgpu::ShaderStages::FRAGMENT), // curves
         uniform_entry(5, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
         // The emoji sheet: a filterable sRGB 2D array + its sampler.
@@ -127,7 +126,9 @@ pub fn shared_layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
 
 /// The shared bind-group entries matching [`shared_layout_entries`], same
 /// order (0, 2, 3, … 7).
-pub fn shared_bind_group_entries<'a>(resources: &FieldResources<'a>) -> [wgpu::BindGroupEntry<'a>; 7] {
+pub fn shared_bind_group_entries<'a>(
+    resources: &FieldResources<'a>,
+) -> [wgpu::BindGroupEntry<'a>; 7] {
     [
         wgpu::BindGroupEntry {
             binding: BINDING_FRAME_UNIFORM,

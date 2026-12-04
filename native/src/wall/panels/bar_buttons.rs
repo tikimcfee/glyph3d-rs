@@ -231,13 +231,12 @@ pub fn show(
         {
             state.hold = None;
         }
-        let fallback_rect = if let (Some(progress), Some(body)) =
-            (external_progress, input.fallback_body_rect)
-        {
-            paint_external_hold_badge(ctx, body, progress)
-        } else {
-            None
-        };
+        let fallback_rect =
+            if let (Some(progress), Some(body)) = (external_progress, input.fallback_body_rect) {
+                paint_external_hold_badge(ctx, body, progress)
+            } else {
+                None
+            };
         let (wants_repaint, repaint_after) = tick_active_hold(ctx, state, input.now_secs, out);
         return BarButtonsOutput {
             cluster_rect: fallback_rect,
@@ -418,11 +417,16 @@ fn paint_external_hold_badge(
     let vp = ctx.viewport_rect();
     let badge_size = 24.0_f32;
     let inset = 8.0_f32;
-    let x = (body_rect.max.x - inset - badge_size)
-        .clamp(vp.min.x + 4.0, (vp.max.x - badge_size - 4.0).max(vp.min.x + 4.0));
-    let y = (body_rect.min.y + inset)
-        .clamp(vp.min.y + 4.0, (vp.max.y - badge_size - 4.0).max(vp.min.y + 4.0));
-    let badge_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(badge_size, badge_size));
+    let x = (body_rect.max.x - inset - badge_size).clamp(
+        vp.min.x + 4.0,
+        (vp.max.x - badge_size - 4.0).max(vp.min.x + 4.0),
+    );
+    let y = (body_rect.min.y + inset).clamp(
+        vp.min.y + 4.0,
+        (vp.max.y - badge_size - 4.0).max(vp.min.y + 4.0),
+    );
+    let badge_rect =
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(badge_size, badge_size));
     let painter = ctx.layer_painter(egui::LayerId::new(
         super::layer::WORLD,
         egui::Id::new("wall_bar_buttons_hold_badge"),
@@ -435,7 +439,14 @@ fn paint_external_hold_badge(
         egui::StrokeKind::Inside,
     );
     let inner = badge_rect.shrink(3.0);
-    paint_bar_button(&painter, inner, BarIcon::Close, false, false, Some(progress));
+    paint_bar_button(
+        &painter,
+        inner,
+        BarIcon::Close,
+        false,
+        false,
+        Some(progress),
+    );
     Some(badge_rect)
 }
 
@@ -608,7 +619,10 @@ mod tests {
                 &mut verbs,
             );
         });
-        assert!(full_tiny.shapes.is_empty(), "bar below min_bar_px must draw nothing");
+        assert!(
+            full_tiny.shapes.is_empty(),
+            "bar below min_bar_px must draw nothing"
+        );
         assert_eq!(out_tiny.cluster_rect, None);
         assert!(!out_tiny.wants_repaint);
         assert!(verbs.is_empty());
@@ -649,7 +663,10 @@ mod tests {
                     &mut verbs,
                 );
             });
-            assert!(!full.shapes.is_empty(), "bar buttons must draw on frame {idx}");
+            assert!(
+                !full.shapes.is_empty(),
+                "bar buttons must draw on frame {idx}"
+            );
             assert!(!out.wants_repaint);
             assert_eq!(out.repaint_after, None);
             if idx > 0 {
@@ -849,12 +866,16 @@ mod tests {
             }],
             &mut verbs,
         );
-        assert!(!out_cancel.wants_repaint, "cancelled hold must stop repainting at once");
+        assert!(
+            !out_cancel.wants_repaint,
+            "cancelled hold must stop repainting at once"
+        );
         assert_eq!(out_cancel.repaint_after, None);
         assert!(verbs.is_empty(), "early release must not close terminal");
         // Once egui's built-in hover-tooltip fade (~83ms) settles, context sleeps completely idle.
         let _ = run_frame(&mut state, 1.40, Vec::new(), &mut verbs);
-        let (out_cancel_settled, delay_cancel) = run_frame(&mut state, 1.60, Vec::new(), &mut verbs);
+        let (out_cancel_settled, delay_cancel) =
+            run_frame(&mut state, 1.60, Vec::new(), &mut verbs);
         assert!(!out_cancel_settled.wants_repaint);
         assert!(
             delay_cancel >= Duration::from_secs(3600),
@@ -986,12 +1007,12 @@ mod tests {
         use std::path::PathBuf;
 
         use glam::Vec2;
-        use term_cells::{Cell, Screen, rgb};
+        use term_cells::{rgb, Cell, Screen};
 
         use crate::wall::panels::topbar::{self, TopbarInput, TopbarState};
         use crate::wall::{
-            TerminalDraw, WallCamera, WallFrame, WallRenderer, WallStyle,
-            render_wall_to_png_with_overlay,
+            render_wall_to_png_with_overlay, TerminalDraw, WallCamera, WallFrame, WallRenderer,
+            WallStyle,
         };
 
         let gpu = crate::gpu::test_device::context();
@@ -1060,7 +1081,12 @@ mod tests {
                 .layer_painter(egui::LayerId::background())
                 .rect_filled(
                     bar_rect,
-                    egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
+                    egui::CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
                     egui::Color32::from_rgb(0x16, 0x1b, 0x26),
                 );
             ui.ctx().layer_painter(egui::LayerId::background()).text(
@@ -1171,7 +1197,8 @@ mod tests {
         let mut state = BarButtonsState::default();
         let mut verbs = Vec::new();
         let bar_rect = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(400.0, 22.0));
-        let body_rect = egui::Rect::from_min_size(egui::pos2(100.0, 102.0), egui::vec2(400.0, 300.0));
+        let body_rect =
+            egui::Rect::from_min_size(egui::pos2(100.0, 102.0), egui::vec2(400.0, 300.0));
 
         // 1. External keyboard hold over a normal title bar paints `#e5534b` arc, emits zero verbs.
         let mut bar_out = BarButtonsOutput::default();
@@ -1191,8 +1218,14 @@ mod tests {
             );
         });
         assert!(bar_out.cluster_rect.is_some());
-        assert!(has_ring_shape(&full_bar.shapes), "expected #e5534b hold ring on title bar");
-        assert!(verbs.is_empty(), "external hold must not emit duplicate wall.close");
+        assert!(
+            has_ring_shape(&full_bar.shapes),
+            "expected #e5534b hold ring on title bar"
+        );
+        assert!(
+            verbs.is_empty(),
+            "external hold must not emit duplicate wall.close"
+        );
 
         // 2. When bar_rect is absent (solo fullscreen) or < min_bar_px, paints top-right fallback badge.
         let mut fb_out = BarButtonsOutput::default();
@@ -1211,8 +1244,14 @@ mod tests {
                 &mut verbs,
             );
         });
-        assert!(fb_out.cluster_rect.is_some(), "expected fallback hold badge rect");
-        assert!(has_ring_shape(&full_fb.shapes), "expected #e5534b hold ring on fallback badge");
+        assert!(
+            fb_out.cluster_rect.is_some(),
+            "expected fallback hold badge rect"
+        );
+        assert!(
+            has_ring_shape(&full_fb.shapes),
+            "expected #e5534b hold ring on fallback badge"
+        );
         assert!(verbs.is_empty());
     }
 }

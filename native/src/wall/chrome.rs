@@ -12,17 +12,21 @@ use std::collections::HashMap;
 
 use glam::Vec2;
 use glyph_font::{FamilyId, FontAtlas};
-use term_cells::{Cursor, CursorShape, Screen, attrs, rgb};
-use wall_core::labels::{Candidate, LabelItem, LabelView, Leader, Placement, ScreenBox, place_labels};
+use term_cells::{attrs, rgb, Cursor, CursorShape, Screen};
+use wall_core::labels::{
+    place_labels, Candidate, LabelItem, LabelView, Leader, Placement, ScreenBox,
+};
 use wall_core::sidebar::AgentStatus;
 
 use super::camera::WallCamera;
-use super::labels::{Label, LabelHeight, measure_label_width};
+use super::labels::{measure_label_width, Label, LabelHeight};
 use super::metrics::{CellMetrics, WorldRect};
 use super::paper::PaperStyle;
-use super::shapes::{Corners, DashStyle, DotShape, LeaderShape, PathShape, PolygonShape, RectShape, Shape};
+use super::shapes::{
+    Corners, DashStyle, DotShape, LeaderShape, PathShape, PolygonShape, RectShape, Shape,
+};
 use super::srgb_hex;
-use super::test_pattern::{RunStyle, TestPatternChrome, TestPatternTerminal, write_run};
+use super::test_pattern::{write_run, RunStyle, TestPatternChrome, TestPatternTerminal};
 
 /// Visual sizes (in logical CSS pixels unless noted as world units or fractions)
 /// and sRGB RGBA colours for all in-scene wall chrome, defaulting to the exact
@@ -672,7 +676,12 @@ pub fn push_group_frame(
         fill: Some({
             let [r, g, b, a] = style.group_backdrop_fill;
             let lift = NEST_LIFT * desc.level.min(8) as f32;
-            [(r + lift).min(1.0), (g + lift).min(1.0), (b + lift).min(1.0), a]
+            [
+                (r + lift).min(1.0),
+                (g + lift).min(1.0),
+                (b + lift).min(1.0),
+                a,
+            ]
         }),
         stroke: Some(style.group_border_color),
         stroke_px: border_px,
@@ -724,8 +733,13 @@ pub fn push_group_frame(
         let inset = bar_h * style.title_text_inset;
         let room = (header_rect.width() - 2.0 * inset).max(0.0);
         let natural_h = bar_h * style.title_text_fraction;
-        let full_w =
-            measure_label_width(fonts.metrics, fonts.atlas, fonts.family, desc.name, natural_h);
+        let full_w = measure_label_width(
+            fonts.metrics,
+            fonts.atlas,
+            fonts.family,
+            desc.name,
+            natural_h,
+        );
         let text_h = if room <= 0.0 {
             0.0
         } else if full_w > room && full_w > 1e-6 {
@@ -737,7 +751,10 @@ pub fn push_group_frame(
             labels.push(
                 Label::new(
                     desc.name.to_string(),
-                    Vec2::new(header_rect.min.x + inset, header_rect.center().y + 0.5 * text_h),
+                    Vec2::new(
+                        header_rect.min.x + inset,
+                        header_rect.center().y + 0.5 * text_h,
+                    ),
                     LabelHeight::World(text_h),
                     header_text,
                     header_z,
@@ -1304,7 +1321,8 @@ pub fn push_notice(
     let vp_w = desc.viewport.0 as f32;
     let edge_px = view.phys_px(style.notice_edge_margin_px);
     let avail_left = (view.phys_px(desc.left_inset_css_px) + edge_px).min(vp_w);
-    let avail_right = (vp_w - view.phys_px(desc.right_inset_css_px) - edge_px).max(avail_left + 32.0);
+    let avail_right =
+        (vp_w - view.phys_px(desc.right_inset_css_px) - edge_px).max(avail_left + 32.0);
     let avail_w = (avail_right - avail_left).max(32.0);
     let max_pill_w = (avail_w * style.notice_max_width_fraction).max(32.0);
 
@@ -1470,7 +1488,10 @@ pub fn push_scrollback_indicator(
                 (desc.max.saturating_sub(desc.offset) as f32 / desc.max as f32).clamp(0.0, 1.0);
             let thumb_top = (desc.body_rect.max.y - inset_y) - frac_from_top * (track_h - thumb_h);
             let thumb_rect = WorldRect::new(
-                Vec2::new(desc.body_rect.max.x - inset_x - thumb_w, thumb_top - thumb_h),
+                Vec2::new(
+                    desc.body_rect.max.x - inset_x - thumb_w,
+                    thumb_top - thumb_h,
+                ),
                 Vec2::new(desc.body_rect.max.x - inset_x, thumb_top),
             );
             let thumb_fill = if desc.focused {
@@ -1606,8 +1627,8 @@ pub fn push_ime_preedit(
     let cw = desc.cell_size.x;
     let ch = desc.cell_size.y;
     let pad_x = (cw * 0.15).min(ch * 0.25);
-    let measured_w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, desc.text, ch)
-        .max(cw);
+    let measured_w =
+        measure_label_width(fonts.metrics, fonts.atlas, fonts.family, desc.text, ch).max(cw);
     let max_box_w = desc.body_rect.width().max(cw);
     let box_w = (measured_w + 2.0 * pad_x).min(max_box_w);
 
@@ -1712,7 +1733,10 @@ pub fn fullscreen_veil_rects(bounds: WorldRect, holes: &[WorldRect]) -> Vec<Worl
         let min_y = h.min.y.clamp(bounds.min.y, bounds.max.y);
         let max_y = h.max.y.clamp(bounds.min.y, bounds.max.y);
         if max_x - min_x > EPS && max_y - min_y > EPS {
-            clamped.push(WorldRect::new(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)));
+            clamped.push(WorldRect::new(
+                Vec2::new(min_x, min_y),
+                Vec2::new(max_x, max_y),
+            ));
             ys.push(min_y);
             ys.push(max_y);
         }
@@ -2411,10 +2435,8 @@ pub fn build_chrome_pattern_scene(
     if !map_candidates.is_empty() && viewport.0 > 0 && viewport.1 > 0 {
         map_candidates.sort_by_key(|c| (!c.focused, !c.hovered, c.id));
         let inv_s = 1.0 / f64::from(view.safe_scale());
-        let label_view = LabelView::new(
-            f64::from(viewport.0) * inv_s,
-            f64::from(viewport.1) * inv_s,
-        );
+        let label_view =
+            LabelView::new(f64::from(viewport.0) * inv_s, f64::from(viewport.1) * inv_s);
         let obstacles: Vec<ScreenBox> = obstacle_world_rects
             .iter()
             .map(|&r| world_rect_to_screen_box(r, &camera, viewport, view.safe_scale()))
@@ -2482,14 +2504,7 @@ pub fn build_chrome_pattern_scene(
         40.0,
     );
     amber_notice.top_css_px = Some(14.0);
-    push_notice(
-        &mut shapes,
-        &mut labels,
-        fonts,
-        &style,
-        view,
-        &amber_notice,
-    );
+    push_notice(&mut shapes, &mut labels, fonts, &style, view, &amber_notice);
 
     let mut red_notice = NoticeDesc::new(
         "refused attach: agent has no live session · clipboard paste refused",
@@ -2542,18 +2557,34 @@ mod tests {
         let left = WorldRect::new(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0));
         let right = WorldRect::new(Vec2::new(100.0, 5.0), Vec2::new(140.0, 35.0));
         let below = WorldRect::new(Vec2::new(0.0, -100.0), Vec2::new(40.0, -70.0));
-        let desc = |from, to, style| GraphEdgeDesc { from_rect: from, to_rect: to, z: 1.0, style, count: 1, pulse: 0.0 };
+        let desc = |from, to, style| GraphEdgeDesc {
+            from_rect: from,
+            to_rect: to,
+            z: 1.0,
+            style,
+            count: 1,
+            pulse: 0.0,
+        };
         let p = graph_edge_points(&desc(left, right, GraphEdgeStyle::Spawn), 10);
-        assert_eq!((p[0], p[10]), (Vec2::new(40.0, 15.0), Vec2::new(100.0, 20.0)));
+        assert_eq!(
+            (p[0], p[10]),
+            (Vec2::new(40.0, 15.0), Vec2::new(100.0, 20.0))
+        );
         let p = graph_edge_points(&desc(left, below, GraphEdgeStyle::Spawn), 10);
-        assert_eq!((p[0], p[10]), (Vec2::new(20.0, 0.0), Vec2::new(20.0, -70.0)));
+        assert_eq!(
+            (p[0], p[10]),
+            (Vec2::new(20.0, 0.0), Vec2::new(20.0, -70.0))
+        );
         // A message bows off the straight spawn, and the one back bows the other way.
         let mid = |from, to, style| graph_edge_points(&desc(from, to, style), 10)[5];
         let spawn = mid(left, right, GraphEdgeStyle::Spawn);
         let there = mid(left, right, GraphEdgeStyle::Message);
         let back = mid(right, left, GraphEdgeStyle::Message);
         assert!((there.y - spawn.y).abs() > 4.0, "{there:?} {spawn:?}");
-        assert!((there.y - spawn.y).signum() != (back.y - spawn.y).signum(), "{there:?} {back:?}");
+        assert!(
+            (there.y - spawn.y).signum() != (back.y - spawn.y).signum(),
+            "{there:?} {back:?}"
+        );
     }
 
     #[test]
@@ -2570,13 +2601,21 @@ mod tests {
         let mut shapes = Vec::new();
         push_graph_edge(&mut shapes, view, &desc);
         assert_eq!(shapes.len(), 2);
-        let Shape::Path(path) = &shapes[0] else { panic!("{:?}", shapes[0]) };
-        assert!(path.dash.is_dashed() && path.width_px > view.phys_px(1.5), "four messages draw thicker");
+        let Shape::Path(path) = &shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
+        assert!(
+            path.dash.is_dashed() && path.width_px > view.phys_px(1.5),
+            "four messages draw thicker"
+        );
         assert!(matches!(shapes[1], Shape::Dot(d) if d.center == Vec2::new(100.0, 15.0)));
         desc.pulse = 1.0;
         let mut shapes = Vec::new();
         push_graph_edge(&mut shapes, view, &desc);
-        assert!(matches!(shapes[2], Shape::Dot(d) if d.center == Vec2::new(40.0, 15.0)), "it leaves from `from`");
+        assert!(
+            matches!(shapes[2], Shape::Dot(d) if d.center == Vec2::new(40.0, 15.0)),
+            "it leaves from `from`"
+        );
     }
 
     #[test]
@@ -2605,12 +2644,8 @@ mod tests {
         // Agent-attached `<name> · <status>` emits 3 aligned label spans (name, ` · `, status word).
         let mut agent_desc = TitleBarDesc::new(body, 2.0, "wall-layout");
         agent_desc.agent_status = Some(AgentStatus::Waiting);
-        let (agent_out, shapes, labels) = build_title_bar(
-            &mut fonts,
-            &style,
-            ChromeView::new(24.0, 1.0),
-            &agent_desc,
-        );
+        let (agent_out, shapes, labels) =
+            build_title_bar(&mut fonts, &style, ChromeView::new(24.0, 1.0), &agent_desc);
         assert!(agent_out.name_fits);
         assert_eq!(shapes.len(), 1);
         assert_eq!(labels.len(), 3);
@@ -2622,12 +2657,8 @@ mod tests {
         // Zero split bar_room suppresses the bar cleanly.
         let mut hidden_bar = TitleBarDesc::new(body, 2.0, "pane");
         hidden_bar.max_world_height = Some(0.0);
-        let (zero_out, z_shapes, z_labels) = build_title_bar(
-            &mut fonts,
-            &style,
-            ChromeView::new(24.0, 1.0),
-            &hidden_bar,
-        );
+        let (zero_out, z_shapes, z_labels) =
+            build_title_bar(&mut fonts, &style, ChromeView::new(24.0, 1.0), &hidden_bar);
         assert_eq!(zero_out.strip_rect.height(), 0.0);
         assert!(z_shapes.is_empty() && z_labels.is_empty());
     }
@@ -2796,7 +2827,11 @@ mod tests {
         // Single interior hole (20..60, 10..50) -> area 40*40 = 1600; 4 coalesced strips!
         let h1 = WorldRect::new(Vec2::new(20.0, 10.0), Vec2::new(60.0, 50.0));
         let single = fullscreen_veil_rects(bounds, &[h1]);
-        assert_eq!(single.len(), 4, "single interior hole should coalesce into 4 strips");
+        assert_eq!(
+            single.len(),
+            4,
+            "single interior hole should coalesce into 4 strips"
+        );
         let veil_area: f32 = single.iter().map(|r| r.width() * r.height()).sum();
         assert!(
             (veil_area - (total_area - 1600.0)).abs() < 1e-2,

@@ -466,24 +466,30 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
     .expect("connect hub");
     let mut sess = hub.attach_owner("t1", None).expect("attach t1");
 
-    let wait_for_char = |sess: &mut term_session::TerminalSession, needle: char, max: Duration| -> Duration {
-        let (lock, cv) = &*wake_pair;
-        let t0 = Instant::now();
-        loop {
-            let seen = *lock.lock().expect("wake lock");
-            sess.pump();
-            if sess.screen().cells.iter().any(|c| c.content == needle as u32) {
-                return t0.elapsed();
+    let wait_for_char =
+        |sess: &mut term_session::TerminalSession, needle: char, max: Duration| -> Duration {
+            let (lock, cv) = &*wake_pair;
+            let t0 = Instant::now();
+            loop {
+                let seen = *lock.lock().expect("wake lock");
+                sess.pump();
+                if sess
+                    .screen()
+                    .cells
+                    .iter()
+                    .any(|c| c.content == needle as u32)
+                {
+                    return t0.elapsed();
+                }
+                let rem = max.checked_sub(t0.elapsed()).unwrap_or_else(|| {
+                    panic!("timed out waiting for '{needle}' after {max:?}");
+                });
+                let guard = lock.lock().expect("wake lock");
+                if *guard == seen {
+                    let _ = cv.wait_timeout(guard, rem.min(Duration::from_millis(20)));
+                }
             }
-            let rem = max.checked_sub(t0.elapsed()).unwrap_or_else(|| {
-                panic!("timed out waiting for '{needle}' after {max:?}");
-            });
-            let guard = lock.lock().expect("wake lock");
-            if *guard == seen {
-                let _ = cv.wait_timeout(guard, rem.min(Duration::from_millis(20)));
-            }
-        }
-    };
+        };
 
     // 1. Initial shell prompt '$'.
     wait_for_char(&mut sess, '$', Duration::from_secs(2));
@@ -496,7 +502,9 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
 
     // 3. Program quits to plain shell; user runs `clear` (`ESC[2J` with no `?2026l`).
     // Safety timeout (300 ms) flushes the cleared screen and must drop the hold.
-    send_tx.send(b"\x1b[2J\x1b[H% ".to_vec()).expect("send clear");
+    send_tx
+        .send(b"\x1b[2J\x1b[H% ".to_vec())
+        .expect("send clear");
     let step3_dt = wait_for_char(&mut sess, '%', Duration::from_secs(2));
     assert!(
         step3_dt >= sync_timeout / 2,
@@ -527,7 +535,9 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
     // 5. A second plain `clear` in the shell followed by 'Z' must also publish
     // without re-arming `sync_timeout` (uses_sync_frames was reset).
     let gen_before_clear2 = sess.screen().generation;
-    send_tx.send(b"\x1b[2J\x1b[HZ".to_vec()).expect("send second clear");
+    send_tx
+        .send(b"\x1b[2J\x1b[HZ".to_vec())
+        .expect("send second clear");
     let clear2_dt = wait_for_char(&mut sess, 'Z', Duration::from_secs(2));
     assert!(sess.screen().generation > gen_before_clear2);
     assert!(
@@ -544,7 +554,9 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
     wait_for_char(&mut sess, 'Y', Duration::from_secs(2));
     let gen_rearmed = sess.screen().generation;
 
-    send_tx.send(b"\x1b[2J".to_vec()).expect("send lone clear after re-arm");
+    send_tx
+        .send(b"\x1b[2J".to_vec())
+        .expect("send lone clear after re-arm");
     let hold_check = Instant::now();
     while hold_check.elapsed() < Duration::from_millis(80) {
         sess.pump();
@@ -697,7 +709,12 @@ fn slow_open_sync_frame_past_safety_timeout_preserves_uses_sync_frames() {
         let t0 = Instant::now();
         while t0.elapsed() < max {
             sess.pump();
-            if sess.screen().cells.iter().any(|c| c.content == needle as u32) {
+            if sess
+                .screen()
+                .cells
+                .iter()
+                .any(|c| c.content == needle as u32)
+            {
                 return;
             }
             thread::sleep(Duration::from_millis(2));
@@ -732,7 +749,9 @@ fn slow_open_sync_frame_past_safety_timeout_preserves_uses_sync_frames() {
     // 4. Next resize's lone ESC[2J MUST STILL BE HELD because `uses_sync_frames`
     // must not have been reset while the slow frame was open!
     thread::sleep(Duration::from_millis(25));
-    send_tx.send(b"\x1b[2J".to_vec()).expect("send next lone clear");
+    send_tx
+        .send(b"\x1b[2J".to_vec())
+        .expect("send next lone clear");
     let hold_check = Instant::now();
     while hold_check.elapsed() < Duration::from_millis(80) {
         sess.pump();

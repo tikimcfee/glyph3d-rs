@@ -122,7 +122,15 @@ fn relayout(
 ) {
     let viewport = (state.config.width, state.config.height);
     let live = state.ui_probe.as_ref();
-    if let Some((scene, probe)) = rebuild_for_relayout(&crate::SceneLoad::of(ctx), viewport, choice, cull_opts, live, ui, req) {
+    if let Some((scene, probe)) = rebuild_for_relayout(
+        &crate::SceneLoad::of(ctx),
+        viewport,
+        choice,
+        cull_opts,
+        live,
+        ui,
+        req,
+    ) {
         // A new scene, a new draw of it.
         state.renderer = scene.make_renderer(ctx, state.config.format);
         state.scene = scene;
@@ -167,7 +175,11 @@ impl App<'_> {
         let count = live.step_count;
         self.live_step_ix = match cmd {
             super::LiveStep::Next => {
-                if count > 0 { (self.live_step_ix + 1).min(count - 1) } else { 0 }
+                if count > 0 {
+                    (self.live_step_ix + 1).min(count - 1)
+                } else {
+                    0
+                }
             }
             super::LiveStep::Prev => self.live_step_ix.saturating_sub(1),
             super::LiveStep::Reset => 0,
@@ -196,25 +208,38 @@ fn handle_panic_or_broken_pipe(action: &str, err: Box<dyn std::any::Any + Send>)
 
 impl ApplicationHandler for App<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.resumed_impl(event_loop))) {
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.resumed_impl(event_loop)
+        })) {
             handle_panic_or_broken_pipe("window resume / startup", err);
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.window_event_impl(event_loop, id, event))) {
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.window_event_impl(event_loop, id, event)
+        })) {
             handle_panic_or_broken_pipe("window event handling", err);
         }
     }
 
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: winit::event::DeviceId, event: DeviceEvent) {
-        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.device_event_impl(event_loop, id, event))) {
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.device_event_impl(event_loop, id, event)
+        })) {
             handle_panic_or_broken_pipe("window device_event", err);
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.about_to_wait_impl(event_loop))) {
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.about_to_wait_impl(event_loop)
+        })) {
             handle_panic_or_broken_pipe("window about_to_wait", err);
         }
     }
@@ -339,12 +364,30 @@ impl App<'_> {
         // concrete GlyphScene BEFORE type erasure (see build_scene_probed).
         #[cfg(feature = "egui-ui")]
         let (mut scene, ui_probe) = if self.ui {
-            crate::build_scene_probed(&crate::SceneLoad::of(&self.ctx), &self.choice, CameraMode::Fly, self.cull_opts)
+            crate::build_scene_probed(
+                &crate::SceneLoad::of(&self.ctx),
+                &self.choice,
+                CameraMode::Fly,
+                self.cull_opts,
+            )
         } else {
-            (crate::build_scene_with_options(&crate::SceneLoad::of(&self.ctx), &self.choice, CameraMode::Fly, self.cull_opts), None)
+            (
+                crate::build_scene_with_options(
+                    &crate::SceneLoad::of(&self.ctx),
+                    &self.choice,
+                    CameraMode::Fly,
+                    self.cull_opts,
+                ),
+                None,
+            )
         };
         #[cfg(not(feature = "egui-ui"))]
-        let mut scene = crate::build_scene_with_options(&crate::SceneLoad::of(&self.ctx), &self.choice, CameraMode::Fly, self.cull_opts);
+        let mut scene = crate::build_scene_with_options(
+            &crate::SceneLoad::of(&self.ctx),
+            &self.choice,
+            CameraMode::Fly,
+            self.cull_opts,
+        );
         // The options follow the mode the scene BUILT, as the relayout arm
         // does (a lane-limit fallback built Instanced until 2026-10-31).
         #[cfg(feature = "egui-ui")]
@@ -352,7 +395,12 @@ impl App<'_> {
             self.cull_opts.field_mode = built;
         }
         let renderer = scene.make_renderer(&self.ctx, format);
-        let depth = scene::create_depth(&self.ctx.device, renderer.depth_format(), config.width, config.height);
+        let depth = scene::create_depth(
+            &self.ctx.device,
+            renderer.depth_format(),
+            config.width,
+            config.height,
+        );
         log::info!(
             "surface: {}x{} {:?} present={:?}",
             config.width,
@@ -369,7 +417,9 @@ impl App<'_> {
         if self.ui {
             println!("debug panel: F1 toggles the egui Debug window (sliders tune the LOD threshold live)");
             println!("agent sessions: F7 toggles the Agent Sessions browser");
-            println!("field HUD: F8 toggles the top-left field readout (mode, cull tiers, per-frame ms)");
+            println!(
+                "field HUD: F8 toggles the top-left field readout (mode, cull tiers, per-frame ms)"
+            );
         }
         println!("screenshot: F2 saves the next presented frame to out/windowed-shot-<timestamp>.png (GLYPH_POSE_PRINT=1 also prints its --cam-pose)");
 
@@ -423,8 +473,15 @@ impl App<'_> {
         });
     }
 
-    fn window_event_impl(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(state) = self.state.as_mut() else { return };
+    fn window_event_impl(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
         // Stage K: egui sees every window event FIRST. Scene routing below only
         // handles events egui did not consume (0.36 semantics: pointer/wheel
         // consumed when egui wants pointer input; CursorMoved consumed while
@@ -462,7 +519,14 @@ impl App<'_> {
                         });
                     }
                     if let Some(req) = state.pending_relayout.take() {
-                        relayout(&self.ctx, &mut self.choice, &mut self.cull_opts, self.ui, state, req);
+                        relayout(
+                            &self.ctx,
+                            &mut self.choice,
+                            &mut self.cull_opts,
+                            self.ui,
+                            state,
+                            req,
+                        );
                     }
                 }
                 state.render(&self.ctx);
@@ -481,7 +545,14 @@ impl App<'_> {
                         });
                     }
                     if let Some(req) = state.pending_relayout.take() {
-                        relayout(&self.ctx, &mut self.choice, &mut self.cull_opts, self.ui, state, req);
+                        relayout(
+                            &self.ctx,
+                            &mut self.choice,
+                            &mut self.cull_opts,
+                            self.ui,
+                            state,
+                            req,
+                        );
                         state.window.request_redraw();
                     }
                 }
@@ -513,24 +584,30 @@ impl App<'_> {
             {
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::F2) => {
-                        state.capture_pending = Some(std::path::PathBuf::from(concat!(
-                            env!("CARGO_MANIFEST_DIR"),
-                            "/../out"
-                        )).join(format!(
-                            "windowed-shot-{}.png",
-                            utc_stamp(std::time::SystemTime::now())
-                        )));
+                        state.capture_pending = Some(
+                            std::path::PathBuf::from(concat!(
+                                env!("CARGO_MANIFEST_DIR"),
+                                "/../out"
+                            ))
+                            .join(format!(
+                                "windowed-shot-{}.png",
+                                utc_stamp(std::time::SystemTime::now())
+                            )),
+                        );
                         // GLYPH_POSE_PRINT=1: the shot's camera as the
                         // `--cam-pose` argument that reproduces it (degrees),
                         // so a view seen once can be a golden view's command.
                         if std::env::var_os("GLYPH_POSE_PRINT").is_some() {
                             match state.scene.cam_pose() {
-                                Some((eye, yaw, pitch)) => println!("{}", super::state::cam_pose_arg(eye, yaw, pitch)),
+                                Some((eye, yaw, pitch)) => {
+                                    println!("{}", super::state::cam_pose_arg(eye, yaw, pitch))
+                                }
                                 None => println!("pose: this scene has no fly camera"),
                             }
                         }
                     }
-                    PhysicalKey::Code(KeyCode::F8) => {
+                    PhysicalKey::Code(KeyCode::F8) =>
+                    {
                         #[cfg(feature = "egui-ui")]
                         if let Some(egui) = state.egui.as_mut() {
                             egui.hud_open = !egui.hud_open;
@@ -572,7 +649,11 @@ impl App<'_> {
             // Otherwise a grab started outside a panel would latch on
             // forever (the K1 ordering swallowed consumed releases). ungrab()
             // is a no-op when not grabbed, so panel releases stay harmless.
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
                 state.ungrab();
             }
             // The modifier state, for route_key's chord test. Tracked above
@@ -593,13 +674,15 @@ impl App<'_> {
                         // Stage K (K4): F1 toggles the Debug window — never
                         // scene input. (With a text field focused, egui
                         // consumes F1 first; release focus with Esc, then F1.)
-                        KeyRoute::DebugPanel => {
+                        KeyRoute::DebugPanel =>
+                        {
                             #[cfg(feature = "egui-ui")]
                             if let Some(egui) = state.egui.as_mut() {
                                 egui.debug_open = !egui.debug_open;
                             }
                         }
-                        KeyRoute::SessionsPanel => {
+                        KeyRoute::SessionsPanel =>
+                        {
                             #[cfg(feature = "egui-ui")]
                             if let Some(egui) = state.egui.as_mut() {
                                 egui.session_browser_open = !egui.session_browser_open;
@@ -632,10 +715,18 @@ impl App<'_> {
             // Stage G: LEFT click picks (only while the pointer is NOT
             // grabbed); RIGHT press grabs for mouse-look. (The release arm
             // lives above the egui-consumed arm — see the K2 note there.)
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
                 state.grab();
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
                 if !state.grabbed {
                     let (x, y) = state.cursor;
                     state.scene.on_click(x, y);
@@ -679,7 +770,12 @@ impl App<'_> {
         }
     }
 
-    fn device_event_impl(&mut self, _event_loop: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
+    fn device_event_impl(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
         // Raw mouse deltas drive look while grabbed (unaffected by the
         // confined pointer hitting the window edge).
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
@@ -714,7 +810,9 @@ impl App<'_> {
                 const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
                 let elapsed = state.occluded_retry_at.elapsed();
                 if elapsed < RETRY {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + (RETRY - elapsed)));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + (RETRY - elapsed),
+                    ));
                     return;
                 }
                 state.occluded_retry_at = Instant::now();
@@ -790,8 +888,7 @@ fn poll_live(
                 .count()
                 .max(bytes.len() / src.params.wrap_cols.max(1) as usize)
                 .max(1);
-            let paginated =
-                src.params.page_rows > 0 && rows_est > src.params.page_rows as usize;
+            let paginated = src.params.page_rows > 0 && rows_est > src.params.page_rows as usize;
             if paginated {
                 continue;
             }
@@ -889,22 +986,55 @@ mod key_tests {
     /// Every key the scene acts on: the fly keys and the verb keys, each
     /// one `scene_key` translates.
     const SCENE_KEYS: &[K] = &[
-        K::KeyW, K::KeyA, K::KeyS, K::KeyD, K::KeyE, K::KeyR, K::KeyQ, K::KeyF,
-        K::KeyH, K::KeyG, K::KeyT, K::KeyX, K::KeyB, K::KeyC, K::KeyV, K::KeyN, K::KeyP,
-        K::BracketLeft, K::BracketRight, K::ArrowLeft, K::ArrowRight, K::Comma, K::Period,
-        K::Home, K::End,
+        K::KeyW,
+        K::KeyA,
+        K::KeyS,
+        K::KeyD,
+        K::KeyE,
+        K::KeyR,
+        K::KeyQ,
+        K::KeyF,
+        K::KeyH,
+        K::KeyG,
+        K::KeyT,
+        K::KeyX,
+        K::KeyB,
+        K::KeyC,
+        K::KeyV,
+        K::KeyN,
+        K::KeyP,
+        K::BracketLeft,
+        K::BracketRight,
+        K::ArrowLeft,
+        K::ArrowRight,
+        K::Comma,
+        K::Period,
+        K::Home,
+        K::End,
     ];
 
     #[test]
     fn typing_in_a_field_never_reaches_the_scene() {
         for &code in SCENE_KEYS {
             assert!(scene_key(code).is_some(), "{code:?} is a scene key");
-            assert_eq!(route_key(true, true, false, code), KeyRoute::Drop, "{code:?} typed into a field");
-            assert_eq!(route_key(false, true, false, code), KeyRoute::Scene, "{code:?} over the scene");
+            assert_eq!(
+                route_key(true, true, false, code),
+                KeyRoute::Drop,
+                "{code:?} typed into a field"
+            );
+            assert_eq!(
+                route_key(false, true, false, code),
+                KeyRoute::Scene,
+                "{code:?} over the scene"
+            );
         }
         // The app keys yield to a focused field too.
         for code in [K::F1, K::F7, K::Escape, K::Backquote] {
-            assert_eq!(route_key(true, true, false, code), KeyRoute::Drop, "{code:?}");
+            assert_eq!(
+                route_key(true, true, false, code),
+                KeyRoute::Drop,
+                "{code:?}"
+            );
         }
     }
 
@@ -912,7 +1042,11 @@ mod key_tests {
     fn every_release_reaches_the_scene() {
         for &code in SCENE_KEYS {
             for (consumed, chord) in [(false, false), (true, false), (false, true), (true, true)] {
-                assert_eq!(route_key(consumed, false, chord, code), KeyRoute::Scene, "{code:?} {consumed} {chord}");
+                assert_eq!(
+                    route_key(consumed, false, chord, code),
+                    KeyRoute::Scene,
+                    "{code:?} {consumed} {chord}"
+                );
             }
         }
     }
@@ -920,11 +1054,21 @@ mod key_tests {
     #[test]
     fn a_chord_never_moves_the_scene() {
         for &code in SCENE_KEYS {
-            assert_eq!(route_key(false, true, true, code), KeyRoute::Drop, "{code:?} with Cmd/Ctrl");
+            assert_eq!(
+                route_key(false, true, true, code),
+                KeyRoute::Drop,
+                "{code:?} with Cmd/Ctrl"
+            );
         }
         assert_eq!(route_key(false, true, true, K::F1), KeyRoute::DebugPanel);
-        assert_eq!(route_key(false, true, false, K::F7), KeyRoute::SessionsPanel);
+        assert_eq!(
+            route_key(false, true, false, K::F7),
+            KeyRoute::SessionsPanel
+        );
         assert_eq!(route_key(false, true, false, K::Escape), KeyRoute::Ungrab);
-        assert_eq!(route_key(false, true, false, K::Backquote), KeyRoute::ToggleGrab);
+        assert_eq!(
+            route_key(false, true, false, K::Backquote),
+            KeyRoute::ToggleGrab
+        );
     }
 }

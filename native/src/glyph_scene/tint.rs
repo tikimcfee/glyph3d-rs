@@ -13,7 +13,12 @@ use super::{GlyphInstance, GLYPH_CELL_AREA};
 /// the text colour, a colour it does not display — and counts as the two
 /// cells its advance covers. Outline glyphs are summed exactly as before, so
 /// a segment without emoji tints to the same bits (the goldens hold).
-pub fn seg_tint(instances: &[GlyphInstance], width: f32, height: f32, slot_ink: &[Option<[f32; 4]>]) -> [f32; 4] {
+pub fn seg_tint(
+    instances: &[GlyphInstance],
+    width: f32,
+    height: f32,
+    slot_ink: &[Option<[f32; 4]>],
+) -> [f32; 4] {
     let mut acc = SegTintAccum::new(slot_ink);
     acc.add(instances);
     acc.finish(instances.len(), width, height)
@@ -39,12 +44,20 @@ static SRGB_TO_LINEAR: std::sync::LazyLock<[f64; 256]> =
 
 impl<'a> SegTintAccum<'a> {
     pub fn new(slot_ink: &'a [Option<[f32; 4]>]) -> Self {
-        Self { sum: [0f64; 3], cells: 0, slot_ink }
+        Self {
+            sum: [0f64; 3],
+            cells: 0,
+            slot_ink,
+        }
     }
 
     #[inline(always)]
     pub fn from_parts(sum: [f64; 3], cells: usize, slot_ink: &'a [Option<[f32; 4]>]) -> Self {
-        Self { sum, cells, slot_ink }
+        Self {
+            sum,
+            cells,
+            slot_ink,
+        }
     }
 
     pub fn add(&mut self, instances: &[GlyphInstance]) {

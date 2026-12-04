@@ -1,14 +1,14 @@
 //! Pass 2 parallel layout worker for host memory arena glyph instances.
 
-use rayon::prelude::*;
-use crate::atlas::TrieTable;
-use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
-use crate::glyph_scene::GlyphInstance;
-use crate::layout::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
 use super::char_resolve::{resolve_byte_char, resolve_byte_char_cluster, ResolveCtx};
 use super::page::{paged_x, Pager};
 use super::tab_stop::TabStops;
 use super::types::{ItemPrepass, SendPtr};
+use crate::atlas::TrieTable;
+use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
+use crate::glyph_scene::GlyphInstance;
+use crate::layout::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
+use rayon::prelude::*;
 
 pub fn layout_pass2_host(
     items: &[LayoutItem<'_>],
@@ -28,8 +28,16 @@ pub fn layout_pass2_host(
             let bytes = item.bytes;
             let p = &item.params;
             let cluster = super::char_resolve::clusters(p);
-            let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
-            let tabs = TabStops::of(p, crate::text::fu_to_world(trie.metrics.advance_fu as i32, em_height_fu));
+            let rctx = ResolveCtx {
+                trie,
+                bitmap_adv,
+                em_height_fu,
+                cluster,
+            };
+            let tabs = TabStops::of(
+                p,
+                crate::text::fu_to_world(trie.metrics.advance_fu as i32, em_height_fu),
+            );
             let group_id = item.group_id;
 
             let fold_unit = if p.wrap_width > 0 {
@@ -61,8 +69,16 @@ pub fn layout_pass2_host(
             // `total_survivors` slots (`GlyphArena::uninit_tail`), and `slot_base` is
             // Pass 1's prefix sum for this item, inside that total.
             let out_ptr = unsafe { (dest_addr as *mut GlyphInstance).add(slot_base as usize) };
-            let flat_color = if let Paint::Flat(c) = item.paint { Some(c) } else { None };
-            let colors_slice = if let Paint::PerRecord(c) = item.paint { Some(c) } else { None };
+            let flat_color = if let Paint::Flat(c) = item.paint {
+                Some(c)
+            } else {
+                None
+            };
+            let colors_slice = if let Paint::PerRecord(c) = item.paint {
+                Some(c)
+            } else {
+                None
+            };
 
             let wrap_w = p.wrap_width as i64;
             let is_wrap_back = p.wrap_mode == crate::fold::WrapMode::Back;
@@ -90,7 +106,11 @@ pub fn layout_pass2_host(
                     base_row + wrap_row_of(col, wrap_w, r.is_newline, p.wrap_mode)
                 };
 
-                let item_rel_x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+                let item_rel_x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
                 let base_x = (item_rel_x + origin_x) as f32;
                 let base_y = (-(row as f64) * line_height + origin_y) as f32;
                 let base_z = (-(wrap_segment as f64) * z_step + origin_z) as f32;
@@ -248,7 +268,12 @@ pub fn compute_single_item_placement(
     let mut is_multi_page = false;
     let mut has_cluster = false;
     let cluster = super::char_resolve::clusters(p);
-    let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
+    let rctx = ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    };
 
     let mut ink_min = [f32::INFINITY; 3];
     let mut ink_max = [f32::NEG_INFINITY; 3];
@@ -295,7 +320,11 @@ pub fn compute_single_item_placement(
         }
         &seg_adv_heap
     };
-    let wrap_w_u = if fold_unit > 0 && wrap_w > 0 { wrap_w as usize } else { usize::MAX };
+    let wrap_w_u = if fold_unit > 0 && wrap_w > 0 {
+        wrap_w as usize
+    } else {
+        usize::MAX
+    };
     // The newline is a record too, with the advance the trie gives LF:
     // PageExtent is measured over EVERY record (layout.rs), so a line's page
     // right is its newline's x plus that advance — what the device Pass 2
@@ -311,7 +340,11 @@ pub fn compute_single_item_placement(
             None => bytes.len(),
         };
         let line = &bytes[pos..nl_pos];
-        if col == 0 && page_cols == 0 && pos >= trailer_until && line.iter().all(|b| (0x20..0x7F).contains(b)) {
+        if col == 0
+            && page_cols == 0
+            && pos >= trailer_until
+            && line.iter().all(|b| (0x20..0x7F).contains(b))
+        {
             let l = line.len();
             if l == 0 {
                 if nl_pos < bytes.len() {
@@ -330,10 +363,18 @@ pub fn compute_single_item_placement(
                         is_multi_page = true;
                     }
                     let right = pos_x + newline_adv;
-                    if right > page_right { page_right = right; }
-                    if pos_y < page_bottom { page_bottom = pos_y; }
-                    if pos_z < page_z_min { page_z_min = pos_z; }
-                    if pos_z > page_z_max { page_z_max = pos_z; }
+                    if right > page_right {
+                        page_right = right;
+                    }
+                    if pos_y < page_bottom {
+                        page_bottom = pos_y;
+                    }
+                    if pos_z < page_z_min {
+                        page_z_min = pos_z;
+                    }
+                    if pos_z > page_z_max {
+                        page_z_max = pos_z;
+                    }
 
                     record_idx += 1;
                     base_row += rows_for_line(0, wrap_w, p.wrap_mode);
@@ -350,11 +391,7 @@ pub fn compute_single_item_placement(
             while seg_start < l {
                 let seg_len = (l - seg_start).min(wrap_w_u);
                 let wrap_segment = s;
-                let row = if is_wrap_back {
-                    base_row
-                } else {
-                    base_row + s
-                };
+                let row = if is_wrap_back { base_row } else { base_row + s };
                 if page_active && page_rows > 0 && pages_wide > 1 && row >= page_rows {
                     is_multi_page = true;
                 }
@@ -374,7 +411,11 @@ pub fn compute_single_item_placement(
                 } else {
                     origin_x as f32
                 };
-                let last_item_rel_x = if fold_u > 0 { seg_adv_table[seg_len - 1] as f64 } else { (seg_len - 1) as f64 * cell_advance as f64 };
+                let last_item_rel_x = if fold_u > 0 {
+                    seg_adv_table[seg_len - 1] as f64
+                } else {
+                    (seg_len - 1) as f64 * cell_advance as f64
+                };
                 let last_base_x = (last_item_rel_x + origin_x) as f32;
                 let pos_x_last = if let Some(f) = &frame {
                     paged_x(last_base_x, f)
@@ -383,25 +424,53 @@ pub fn compute_single_item_placement(
                 };
                 let max_right = pos_x_last + cell_advance;
                 let seg_max_rel_x = if fold_u > 0 {
-                    if seg_len > 0 { seg_adv_table[seg_len - 1] } else { 0.0 }
+                    if seg_len > 0 {
+                        seg_adv_table[seg_len - 1]
+                    } else {
+                        0.0
+                    }
                 } else {
-                    if seg_len > 0 { (seg_len - 1) as f32 * cell_advance } else { 0.0 }
+                    if seg_len > 0 {
+                        (seg_len - 1) as f32 * cell_advance
+                    } else {
+                        0.0
+                    }
                 };
                 if seg_max_rel_x > measured_max_row_extent {
                     measured_max_row_extent = seg_max_rel_x;
                 }
 
-                if max_right > page_right { page_right = max_right; }
-                if py < page_bottom { page_bottom = py; }
-                if pz < page_z_min { page_z_min = pz; }
-                if pz > page_z_max { page_z_max = pz; }
+                if max_right > page_right {
+                    page_right = max_right;
+                }
+                if py < page_bottom {
+                    page_bottom = py;
+                }
+                if pz < page_z_min {
+                    page_z_min = pz;
+                }
+                if pz > page_z_max {
+                    page_z_max = pz;
+                }
 
-                if pos_x_0 < ink_min[0] { ink_min[0] = pos_x_0; }
-                if max_right > ink_max[0] { ink_max[0] = max_right; }
-                if py - half < ink_min[1] { ink_min[1] = py - half; }
-                if py + half > ink_max[1] { ink_max[1] = py + half; }
-                if pz < ink_min[2] { ink_min[2] = pz; }
-                if pz > ink_max[2] { ink_max[2] = pz; }
+                if pos_x_0 < ink_min[0] {
+                    ink_min[0] = pos_x_0;
+                }
+                if max_right > ink_max[0] {
+                    ink_max[0] = max_right;
+                }
+                if py - half < ink_min[1] {
+                    ink_min[1] = py - half;
+                }
+                if py + half > ink_max[1] {
+                    ink_max[1] = py + half;
+                }
+                if pz < ink_min[2] {
+                    ink_min[2] = pz;
+                }
+                if pz > ink_max[2] {
+                    ink_max[2] = pz;
+                }
 
                 seg_start += seg_len;
                 s += 1;
@@ -413,7 +482,11 @@ pub fn compute_single_item_placement(
             if nl_pos < bytes.len() {
                 record_idx += 1;
                 let nl_rel_x = if fold_u > 0 {
-                    if l.is_multiple_of(fold_u) { 0.0 } else { seg_adv_table[l % fold_u] }
+                    if l.is_multiple_of(fold_u) {
+                        0.0
+                    } else {
+                        seg_adv_table[l % fold_u]
+                    }
                 } else {
                     l as f32 * cell_advance
                 };
@@ -424,7 +497,11 @@ pub fn compute_single_item_placement(
                 // closes (`wrap_segment_of(.., true)`), on that segment's row.
                 let nl_col = l as i64;
                 let nl_seg = wrap_segment_of(nl_col, wrap_w, true);
-                let nl_row = if is_wrap_back { base_row } else { base_row + nl_seg };
+                let nl_row = if is_wrap_back {
+                    base_row
+                } else {
+                    base_row + nl_seg
+                };
                 let nl_base_x = (nl_rel_x as f64 + origin_x) as f32;
                 let (nl_x, nl_y, nl_z) = if page_active {
                     let f = pager.frame(nl_row, nl_col, nl_seg);
@@ -435,10 +512,18 @@ pub fn compute_single_item_placement(
                     (nl_base_x, base_y, base_z)
                 };
                 let right = nl_x + newline_adv;
-                if right > page_right { page_right = right; }
-                if nl_y < page_bottom { page_bottom = nl_y; }
-                if nl_z < page_z_min { page_z_min = nl_z; }
-                if nl_z > page_z_max { page_z_max = nl_z; }
+                if right > page_right {
+                    page_right = right;
+                }
+                if nl_y < page_bottom {
+                    page_bottom = nl_y;
+                }
+                if nl_z < page_z_min {
+                    page_z_min = nl_z;
+                }
+                if nl_z > page_z_max {
+                    page_z_max = nl_z;
+                }
                 base_row += rows_for_line(l as i64, wrap_w, p.wrap_mode);
                 col = 0;
                 line_adv = 0.0;
@@ -453,7 +538,13 @@ pub fn compute_single_item_placement(
         // Fallback: process this line character by character from pos to nl_pos
         let mut cur_pos = pos;
         while cur_pos < nl_pos {
-            let r = match resolve_byte_char_cluster(bytes, cur_pos, rctx, &mut trailer_until, &mut has_cluster) {
+            let r = match resolve_byte_char_cluster(
+                bytes,
+                cur_pos,
+                rctx,
+                &mut trailer_until,
+                &mut has_cluster,
+            ) {
                 Some(r) => r,
                 None => {
                     cur_pos += 1;
@@ -471,7 +562,11 @@ pub fn compute_single_item_placement(
                 is_multi_page = true;
             }
 
-            let item_rel_x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+            let item_rel_x = if fold_unit > 0 {
+                seg_adv as f64
+            } else {
+                line_adv
+            };
             if item_rel_x as f32 > measured_max_row_extent {
                 measured_max_row_extent = item_rel_x as f32;
             }
@@ -554,7 +649,11 @@ pub fn compute_single_item_placement(
             if page_active && page_rows > 0 && pages_wide > 1 && row >= page_rows {
                 is_multi_page = true;
             }
-            let item_rel_x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+            let item_rel_x = if fold_unit > 0 {
+                seg_adv as f64
+            } else {
+                line_adv
+            };
             if item_rel_x as f32 > measured_max_row_extent {
                 measured_max_row_extent = item_rel_x as f32;
             }
@@ -628,7 +727,12 @@ pub fn scan_item_max_row_extent(
     tab_width: crate::fold::TabWidth,
 ) -> f32 {
     let cluster = cluster_mode == crate::fold::ClusterMode::Cluster;
-    let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
+    let rctx = ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    };
     let mut widest = 0.0f32;
     let mut trailer_until = 0usize;
     let mut pos = 0usize;
@@ -681,7 +785,11 @@ pub fn scan_item_max_row_extent(
             }
             if nl_pos < bytes.len() {
                 let nl_rel_x = if fu > 0 {
-                    if l.is_multiple_of(fu) { 0.0 } else { seg_adv_table[l % fu] }
+                    if l.is_multiple_of(fu) {
+                        0.0
+                    } else {
+                        seg_adv_table[l % fu]
+                    }
                 } else {
                     l as f32 * cell_advance
                 };
@@ -735,4 +843,3 @@ pub fn scan_item_max_row_extent(
 
     widest
 }
-

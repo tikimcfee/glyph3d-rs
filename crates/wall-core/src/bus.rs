@@ -479,10 +479,8 @@ mod tests {
     impl ScratchDir {
         fn new(prefix: &str) -> Self {
             let n = TEST_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "wall-core-bus-{prefix}-{}-{n}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("wall-core-bus-{prefix}-{}-{n}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             ScratchDir(dir)
         }
@@ -627,8 +625,15 @@ mod tests {
         let named = attach_argv("helper@workstation", Some("/opt/tools/bin/agent")).unwrap();
         assert_eq!(named[2], argv[2], "one script, whoever names the binary");
         assert!(!named[2].contains("/opt/tools"));
-        assert_eq!(&named[3..], &["wall-attach", "helper@workstation", "/opt/tools/bin/agent"]);
-        assert_eq!(attach_argv("helper", Some("")).unwrap().len(), 5, "an empty program is none");
+        assert_eq!(
+            &named[3..],
+            &["wall-attach", "helper@workstation", "/opt/tools/bin/agent"]
+        );
+        assert_eq!(
+            attach_argv("helper", Some("")).unwrap().len(),
+            5,
+            "an empty program is none"
+        );
     }
 
     /// The bug of 2026-11-27: a smoke's wall listed agents through a stub CLI, and the
@@ -695,7 +700,10 @@ mod tests {
             "named attach helper@workstation\n"
         );
         // Not named: looked up as before, PATH first, then the login shell's.
-        assert_eq!(run(None, decoy_first), "on-path attach helper@workstation\n");
+        assert_eq!(
+            run(None, decoy_first),
+            "on-path attach helper@workstation\n"
+        );
         assert_eq!(
             run(None, "/usr/bin:/bin".to_string()),
             "login-shell\nlogin attach helper@workstation\n"
@@ -844,7 +852,11 @@ mod tests {
                 stdin.write_all(input.as_bytes()).unwrap();
             }
             let out = child.wait_with_output().unwrap();
-            assert_eq!(out.status.code(), Some(0), "the wrapper itself always ends cleanly");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "the wrapper itself always ends cleanly"
+            );
             (
                 String::from_utf8_lossy(&out.stdout).into_owned(),
                 fs::read_to_string(&log_path).unwrap(),
@@ -859,9 +871,19 @@ mod tests {
             r#"Error: agent "helper" not found on host workstation (3 agents there: agent list --host workstation)"#,
             "\n\n\n",
         );
-        assert_eq!(log, "attach helper@workstation \nstatus helper@workstation \n");
-        assert_eq!(out.matches(&gone_note("helper@workstation")).count(), 1, "{out}");
-        assert!(!out.contains(retry), "a missing agent offers no retry: {out}");
+        assert_eq!(
+            log,
+            "attach helper@workstation \nstatus helper@workstation \n"
+        );
+        assert_eq!(
+            out.matches(&gone_note("helper@workstation")).count(),
+            1,
+            "{out}"
+        );
+        assert!(
+            !out.contains(retry),
+            "a missing agent offers no retry: {out}"
+        );
 
         // This host's, as the Go CLI words it (no host), and `q` closes it as well.
         let (out, log) = run("helper", r#"Error: agent "helper" not found"#, "q\n");
@@ -936,14 +958,15 @@ mod tests {
             local_bus_name("wall-m2-agy@laptop-2", Some(&snap)),
             Some("wall-m2-agy")
         );
-        assert_eq!(local_bus_name("glyph3d-lead@workstation", Some(&snap)), None);
+        assert_eq!(
+            local_bus_name("glyph3d-lead@workstation", Some(&snap)),
+            None
+        );
         assert_eq!(local_bus_name("glyph3d-lead@workstation", None), None);
         assert_eq!(agent_screen_id("wall-m2-agy"), "gx-wall-m2-agy");
 
         assert_eq!(
-            find_bus_agent(Some(&snap), "wall-m2-agy")
-                .unwrap()
-                .name,
+            find_bus_agent(Some(&snap), "wall-m2-agy").unwrap().name,
             "wall-m2-agy"
         );
         assert_eq!(

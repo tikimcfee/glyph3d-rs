@@ -6,8 +6,8 @@
 //! - Cache-resident register evaluation of positions, wrap, and pagination
 //! - Parallel execution across files
 
-use std::sync::Arc;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::atlas::TrieTable;
 use crate::fold::rows_for_line;
@@ -20,11 +20,11 @@ use glyph_field::GlyphFieldMode;
 mod types;
 pub use types::{ChunkPrepass, ItemPrepass, Pass2DeviceOutput, SendPtr};
 
-pub(crate) mod chunk;
 pub(crate) mod char_resolve;
+pub(crate) mod chunk;
 pub(crate) mod tab_stop;
-use tab_stop::TabStops;
 use char_resolve::{resolve_byte_char_cluster, ResolveCtx};
+use tab_stop::TabStops;
 
 mod emit;
 use emit::{emit_host_blocks, EmitInputs};
@@ -131,7 +131,8 @@ impl HyperLayout {
                 .iter()
                 .map(|def| chunk::LayoutChunk {
                     item_index: def.item_index,
-                    bytes: &items[def.item_index].bytes[def.byte_offset..def.byte_offset + def.byte_len],
+                    bytes: &items[def.item_index].bytes
+                        [def.byte_offset..def.byte_offset + def.byte_len],
                     byte_offset: def.byte_offset,
                 })
                 .collect();
@@ -163,7 +164,9 @@ impl HyperLayout {
             let over = derived_lane_overflow(&agg.prepasses, &params);
             if !over.is_empty() {
                 for (item, why) in &over {
-                    log::warn!("item {item}: {why}; laid out empty, the rest of the load is unaffected");
+                    log::warn!(
+                        "item {item}: {why}; laid out empty, the rest of the load is unaffected"
+                    );
                 }
                 let kept = emptied_past_a_lane(items, &over);
                 // An emptied item has no survivors, so the second Pass 1
@@ -189,7 +192,10 @@ impl HyperLayout {
 
         // A load for a field emits its Derived slots into host blocks that
         // are the field's chunks (with or without a device: 2026-10-31).
-        let emit_slots = allow_device && self.home.is_some() && total_survivors > 0 && field_mode == GlyphFieldMode::Derived;
+        let emit_slots = allow_device
+            && self.home.is_some()
+            && total_survivors > 0
+            && field_mode == GlyphFieldMode::Derived;
 
         if emit_slots {
             let home = self.home.as_ref().unwrap();
@@ -207,7 +213,11 @@ impl HyperLayout {
             match crate::budget::check(&demand, &home.machine) {
                 Ok(line) => println!("slots: {line}"),
                 Err(why) => {
-                    return Err(LayoutError { backend: "hyper", status: crate::layout::LAYOUT_PAST_BUDGET, what: why });
+                    return Err(LayoutError {
+                        backend: "hyper",
+                        status: crate::layout::LAYOUT_PAST_BUDGET,
+                        what: why,
+                    });
                 }
             }
 
@@ -234,7 +244,8 @@ impl HyperLayout {
             // (2026-10-26): the one copy the wgpu field uploads from and a
             // makepad renderer publishes.
             let block_slots = crate::config::settings().glyph_scene.derived_block_slots as usize;
-            let (slots, pass2_out, emoji_tint_pairs) = emit_host_blocks::<DerivedEmit>(&inputs, total_survivors, block_slots);
+            let (slots, pass2_out, emoji_tint_pairs) =
+                emit_host_blocks::<DerivedEmit>(&inputs, total_survivors, block_slots);
 
             let emitted = EmittedSlots {
                 slots,
@@ -278,13 +289,22 @@ impl HyperLayout {
 /// its `row_count` against `ROW_MAX`, a column-paged item's widest column
 /// page (`max_line_cols / page_cols`) against `X_PAGE_MAX`, and an item past
 /// `ITEM_MAX` that has a glyph to place (one with none packs no lane).
-pub fn derived_lane_overflow(prepasses: &[ItemPrepass], params: &[crate::layout::ItemParams]) -> Vec<(usize, String)> {
+pub fn derived_lane_overflow(
+    prepasses: &[ItemPrepass],
+    params: &[crate::layout::ItemParams],
+) -> Vec<(usize, String)> {
     use glyph_field_derived::{ITEM_MAX, ROW_MAX, X_PAGE_MAX};
     let mut over = Vec::new();
     for (i, (pre, p)) in prepasses.iter().zip(params).enumerate() {
         if i as u64 > u64::from(ITEM_MAX) {
             if pre.survivor_count > 0 {
-                over.push((i, format!("past the Derived item lane, which holds {} items (ITEM_MAX {ITEM_MAX})", u64::from(ITEM_MAX) + 1)));
+                over.push((
+                    i,
+                    format!(
+                        "past the Derived item lane, which holds {} items (ITEM_MAX {ITEM_MAX})",
+                        u64::from(ITEM_MAX) + 1
+                    ),
+                ));
             }
             continue;
         }
@@ -292,7 +312,11 @@ pub fn derived_lane_overflow(prepasses: &[ItemPrepass], params: &[crate::layout:
         if pre.row_count > 0 && pre.row_count - 1 > ROW_MAX {
             over.push((
                 i,
-                format!("{} rows, but the Derived row lane holds at most {} (ROW_MAX {ROW_MAX})", pre.row_count, u64::from(ROW_MAX) + 1),
+                format!(
+                    "{} rows, but the Derived row lane holds at most {} (ROW_MAX {ROW_MAX})",
+                    pre.row_count,
+                    u64::from(ROW_MAX) + 1
+                ),
             ));
             continue;
         }
@@ -316,7 +340,10 @@ pub fn derived_lane_overflow(prepasses: &[ItemPrepass], params: &[crate::layout:
 /// bytes): what a load packs instead of a lane it cannot hold. The one copy,
 /// so the load and the instrument that holds its device Pass 2 to the oracle
 /// (`device_pass2_derived_on_host`) empty the same items the same way.
-fn emptied_past_a_lane<'a>(items: &[LayoutItem<'a>], over: &[(usize, String)]) -> Vec<LayoutItem<'a>> {
+fn emptied_past_a_lane<'a>(
+    items: &[LayoutItem<'a>],
+    over: &[(usize, String)],
+) -> Vec<LayoutItem<'a>> {
     let mut kept: Vec<LayoutItem<'a>> = items.to_vec();
     for (item, _) in over {
         kept[*item].bytes = &[];
@@ -354,7 +381,13 @@ pub struct PrefetchedHyperData {
 /// sum, the fold's own carrier); without one it is `c * ascii_adv` in f64,
 /// which is exact. 0.0 for a line with no leader, the fold's starting value.
 #[inline]
-fn ascii_line_max_x(l: usize, terminated: bool, fu: usize, seg_adv_table: &[f32], ascii_adv: f32) -> f64 {
+fn ascii_line_max_x(
+    l: usize,
+    terminated: bool,
+    fu: usize,
+    seg_adv_table: &[f32],
+    ascii_adv: f32,
+) -> f64 {
     // The last leader's column: the newline sits at `l`, the last glyph at
     // `l - 1`; the x is increasing in the column inside a fold unit.
     let last = if terminated {
@@ -410,7 +443,12 @@ pub(crate) fn pass1_prepass_chunk_bytes(
     let mut has_cluster = false;
     let mut has_emoji = false;
     let cluster = char_resolve::clusters(p);
-    let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
+    let rctx = ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    };
     let wrap_w = p.wrap_width as i64;
     let ascii_adv = fu_to_world(1229, em_height_fu);
     // A continuing chunk's tabs are measured here from the CHUNK's start —
@@ -450,7 +488,13 @@ pub(crate) fn pass1_prepass_chunk_bytes(
             }
         } else {
             for i in 0..bytes.len() {
-                let r = match resolve_byte_char_cluster(bytes, i, rctx, &mut trailer_until, &mut has_cluster) {
+                let r = match resolve_byte_char_cluster(
+                    bytes,
+                    i,
+                    rctx,
+                    &mut trailer_until,
+                    &mut has_cluster,
+                ) {
                     Some(r) => r,
                     None => continue,
                 };
@@ -461,7 +505,11 @@ pub(crate) fn pass1_prepass_chunk_bytes(
                 }
                 // The fold's scalar 7: this leader's own x, BEFORE its
                 // advance is added.
-                let x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
                 if x > max_row_extent {
                     max_row_extent = x;
                 }
@@ -538,7 +586,13 @@ pub(crate) fn pass1_prepass_chunk_bytes(
             }
         } else {
             for i in pos..nl_pos {
-                let r = match resolve_byte_char_cluster(bytes, i, rctx, &mut trailer_until, &mut has_cluster) {
+                let r = match resolve_byte_char_cluster(
+                    bytes,
+                    i,
+                    rctx,
+                    &mut trailer_until,
+                    &mut has_cluster,
+                ) {
                     Some(r) => r,
                     None => continue,
                 };
@@ -547,7 +601,11 @@ pub(crate) fn pass1_prepass_chunk_bytes(
                 if r.glyph_id != 0 {
                     line_survivors += 1;
                 }
-                let x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
                 if x > max_row_extent {
                     max_row_extent = x;
                 }
@@ -564,7 +622,11 @@ pub(crate) fn pass1_prepass_chunk_bytes(
             }
             if nl_pos < bytes.len() {
                 // The newline is a leader too, at the x the line closed on.
-                let x = if fold_unit > 0 { seg_adv as f64 } else { line_adv };
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
                 if x > max_row_extent {
                     max_row_extent = x;
                 }
@@ -630,7 +692,15 @@ pub(crate) fn pass1_prepass_chunks(
 ) -> PrepassAggregate {
     let item_bytes: Vec<&[u8]> = items.iter().map(|it| it.bytes).collect();
     let file_params: Vec<crate::layout::ItemParams> = items.iter().map(|it| it.params).collect();
-    pass1_over_chunks(chunks, item_chunk_ranges, &item_bytes, &file_params, trie, bitmap_adv, em_height_fu)
+    pass1_over_chunks(
+        chunks,
+        item_chunk_ranges,
+        &item_bytes,
+        &file_params,
+        trie,
+        bitmap_adv,
+        em_height_fu,
+    )
 }
 
 /// Whether a chunk starts mid-line: an intra-line cut (`chunk.rs`).
@@ -699,7 +769,15 @@ pub(crate) fn pass1_over_chunks(
         bitmap_adv,
         em_height_fu,
     );
-    measure_continued_lines(&mut agg, chunks, item_bytes, file_params, trie, bitmap_adv, em_height_fu);
+    measure_continued_lines(
+        &mut agg,
+        chunks,
+        item_bytes,
+        file_params,
+        trie,
+        bitmap_adv,
+        em_height_fu,
+    );
     agg
 }
 
@@ -732,7 +810,11 @@ fn continued_segment_advance(
         return 0.0;
     }
     let last_reset = c_end - c_end % fold_unit;
-    let (tail, mut seg) = if last_reset > c0 { (c_end - last_reset, 0.0f32) } else { (c_end - c0, seg_in) };
+    let (tail, mut seg) = if last_reset > c0 {
+        (c_end - last_reset, 0.0f32)
+    } else {
+        (c_end - c0, seg_in)
+    };
     if tail == 0 {
         // A chunk with no leader carries its seed through unchanged. Not
         // reachable from the cut rule (a chunk after a cut starts at an
@@ -753,9 +835,7 @@ fn continued_segment_advance(
     }
     let mut trailer_until = 0usize;
     for pos in from..bytes.len() {
-        if let Some(r) =
-            char_resolve::resolve_byte_char(bytes, pos, rctx, &mut trailer_until)
-        {
+        if let Some(r) = char_resolve::resolve_byte_char(bytes, pos, rctx, &mut trailer_until) {
             if pos >= tail_start {
                 seg += r.advance;
             }
@@ -867,11 +947,19 @@ pub(crate) fn aggregate_chunk_prepasses(
             // The widest line: the chunk's own lines, and the line it
             // continues at its true column (the inherited prefix added).
             item_max_line_cols = item_max_line_cols.max(cp.max_line_cols);
-            let continued_total = if cp.has_newline { cur_col + cp.first_seg_col } else { cur_col + cp.delta_col };
-            item_max_line_cols = item_max_line_cols.max(u32::try_from(continued_total).unwrap_or(u32::MAX));
+            let continued_total = if cp.has_newline {
+                cur_col + cp.first_seg_col
+            } else {
+                cur_col + cp.delta_col
+            };
+            item_max_line_cols =
+                item_max_line_cols.max(u32::try_from(continued_total).unwrap_or(u32::MAX));
 
             let tabs = TabStops::of(p, cell_advance);
-            if !cp.has_newline && tabs.expands() && memchr::memchr(b'\t', chunks[chunk_index].bytes).is_some() {
+            if !cp.has_newline
+                && tabs.expands()
+                && memchr::memchr(b'\t', chunks[chunk_index].bytes).is_some()
+            {
                 // A TAB'S ADVANCE DEPENDS ON THE LINE BEFORE IT (2026-10-11),
                 // and the per-chunk walk measured this chunk's tabs from the
                 // chunk's own start: its deltas are wrong whenever the line it
@@ -882,7 +970,12 @@ pub(crate) fn aggregate_chunk_prepasses(
                     chunks[chunk_index].bytes,
                     (cur_col, cur_line_adv, cur_seg_adv),
                     fold_unit,
-                    ResolveCtx { trie, bitmap_adv, em_height_fu, cluster: char_resolve::clusters(p) },
+                    ResolveCtx {
+                        trie,
+                        bitmap_adv,
+                        em_height_fu,
+                        cluster: char_resolve::clusters(p),
+                    },
                     tabs,
                 );
                 debug_assert_eq!(col, cur_col + cp.delta_col, "a tab moved a column");
@@ -905,7 +998,12 @@ pub(crate) fn aggregate_chunk_prepasses(
                             cur_col,
                             fold_unit,
                             cur_seg_adv,
-                            ResolveCtx { trie, bitmap_adv, em_height_fu, cluster: char_resolve::clusters(p) },
+                            ResolveCtx {
+                                trie,
+                                bitmap_adv,
+                                em_height_fu,
+                                cluster: char_resolve::clusters(p),
+                            },
                         );
                     }
                 } else {
@@ -983,7 +1081,10 @@ fn measure_continued_lines(
         .filter(|&ci| {
             let c = &chunks[ci];
             chunk_continues_line(item_bytes[c.item_index], c.byte_offset)
-                && stride_reaches_output(&file_params[c.item_index], agg.prepasses[c.item_index].row_count)
+                && stride_reaches_output(
+                    &file_params[c.item_index],
+                    agg.prepasses[c.item_index].row_count,
+                )
         })
         .collect();
     if wanted.is_empty() {
@@ -1002,7 +1103,12 @@ fn measure_continued_lines(
                 0
             };
             let cluster = char_resolve::clusters(p);
-            let rctx = ResolveCtx { trie, bitmap_adv, em_height_fu, cluster };
+            let rctx = ResolveCtx {
+                trie,
+                bitmap_adv,
+                em_height_fu,
+                cluster,
+            };
             let tabs = TabStops::of(p, fu_to_world(trie.metrics.advance_fu as i32, em_height_fu));
             let mut col = agg.chunk_initial_cols[ci];
             let mut seg = agg.chunk_initial_seg_advs[ci];
@@ -1010,12 +1116,9 @@ fn measure_continued_lines(
             let mut widest = 0.0f64;
             let mut trailer_until = 0usize;
             for pos in 0..c.bytes.len() {
-                let Some(r) = char_resolve::resolve_byte_char(
-                    c.bytes,
-                    pos,
-                    rctx,
-                    &mut trailer_until,
-                ) else {
+                let Some(r) =
+                    char_resolve::resolve_byte_char(c.bytes, pos, rctx, &mut trailer_until)
+                else {
                     continue;
                 };
                 // The fold's scalar 7: each leader's x before its advance,
@@ -1027,7 +1130,8 @@ fn measure_continued_lines(
                 if r.is_newline {
                     break;
                 }
-                let (advance, line_advance_addend) = tabs.advance(c.bytes[pos], r.advance, line_adv);
+                let (advance, line_advance_addend) =
+                    tabs.advance(c.bytes[pos], r.advance, line_adv);
                 col += 1;
                 line_adv += line_advance_addend;
                 if fold_unit > 0 {
@@ -1107,8 +1211,18 @@ where
     let em_height_fu = trie.metrics.em_height_fu;
     let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
     let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
-    let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, items, trie, bitmap_adv, em_height_fu);
-    let slot_bases: Vec<u32> = item_chunk_ranges.iter().map(|r| agg.chunk_slot_bases[r.start]).collect();
+    let agg = pass1_prepass_chunks(
+        &chunks,
+        &item_chunk_ranges,
+        items,
+        trie,
+        bitmap_adv,
+        em_height_fu,
+    );
+    let slot_bases: Vec<u32> = item_chunk_ranges
+        .iter()
+        .map(|r| agg.chunk_slot_bases[r.start])
+        .collect();
     let mut slots = vec![<E::Slot as bytemuck::Zeroable>::zeroed(); agg.total_survivors.max(1)];
     let inputs = EmitInputs {
         items,
@@ -1146,13 +1260,24 @@ where
 pub(crate) fn device_pass2_derived_on_host(
     items: &[LayoutItem<'_>],
     trie: &TrieTable,
-) -> (Vec<glyph_field_derived::DerivedSlot>, Vec<ItemPlacement>, Vec<usize>) {
+) -> (
+    Vec<glyph_field_derived::DerivedSlot>,
+    Vec<ItemPlacement>,
+    Vec<usize>,
+) {
     // Pass 1 as the load runs it, for the lanes alone: `device_pass2_on_host`
     // runs its own over the items that are left.
     let em_height_fu = trie.metrics.em_height_fu;
     let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
     let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
-    let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, items, trie, bitmap_adv, em_height_fu);
+    let agg = pass1_prepass_chunks(
+        &chunks,
+        &item_chunk_ranges,
+        items,
+        trie,
+        bitmap_adv,
+        em_height_fu,
+    );
     let params: Vec<crate::layout::ItemParams> = items.iter().map(|it| it.params).collect();
     let over = derived_lane_overflow(&agg.prepasses, &params);
     let past: Vec<usize> = over.iter().map(|(item, _)| *item).collect();
@@ -1221,16 +1346,28 @@ mod tests {
         }
     }
 
-    fn windowed_matches_unwindowed<E: pass2_device::SlotEmit>(items: &[LayoutItem<'_>], window_slots: &[usize])
-    where
+    fn windowed_matches_unwindowed<E: pass2_device::SlotEmit>(
+        items: &[LayoutItem<'_>],
+        window_slots: &[usize],
+    ) where
         E::Slot: bytemuck::Pod,
     {
         let trie = crate::default_trie();
         let em_height_fu = trie.metrics.em_height_fu;
         let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
         let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
-        let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, items, &trie, bitmap_adv, em_height_fu);
-        let slot_bases: Vec<u32> = item_chunk_ranges.iter().map(|r| agg.chunk_slot_bases[r.start]).collect();
+        let agg = pass1_prepass_chunks(
+            &chunks,
+            &item_chunk_ranges,
+            items,
+            &trie,
+            bitmap_adv,
+            em_height_fu,
+        );
+        let slot_bases: Vec<u32> = item_chunk_ranges
+            .iter()
+            .map(|r| agg.chunk_slot_bases[r.start])
+            .collect();
         let inputs = EmitInputs {
             items,
             chunks: &chunks,
@@ -1252,8 +1389,14 @@ mod tests {
         let mut reference = vec![<E::Slot as bytemuck::Zeroable>::zeroed(); total.max(1)];
         let (ref_out, ref_pairs) = inputs.run::<E>(reference.as_mut_ptr() as usize);
         let ref_bytes: &[u8] = bytemuck::cast_slice(&reference[..total]);
-        assert!(ref_pairs.iter().any(|p| !p.is_empty()), "the corpus must exercise the emoji scratch path");
-        assert!(chunks.len() > items.len(), "the corpus must cut some item into several chunks");
+        assert!(
+            ref_pairs.iter().any(|p| !p.is_empty()),
+            "the corpus must exercise the emoji scratch path"
+        );
+        assert!(
+            chunks.len() > items.len(),
+            "the corpus must cut some item into several chunks"
+        );
 
         for &ws in window_slots {
             let windows = pass2_device::plan_windows(&agg.chunk_slot_bases, total, ws);
@@ -1265,9 +1408,18 @@ mod tests {
             };
             let (out, pairs) = pass2_device::emit_windows::<E>(&inputs, &windows, total, &mut sink);
             assert_eq!(sink.windows_seen, windows.len());
-            assert!(sink.stream == ref_bytes, "window_slots {ws}: windowed slot bytes differ from the unwindowed emission");
-            assert_eq!(out.placements, ref_out.placements, "window_slots {ws}: placements");
-            assert_eq!(out.file_tints, ref_out.file_tints, "window_slots {ws}: tints");
+            assert!(
+                sink.stream == ref_bytes,
+                "window_slots {ws}: windowed slot bytes differ from the unwindowed emission"
+            );
+            assert_eq!(
+                out.placements, ref_out.placements,
+                "window_slots {ws}: placements"
+            );
+            assert_eq!(
+                out.file_tints, ref_out.file_tints,
+                "window_slots {ws}: tints"
+            );
             assert_eq!(pairs, ref_pairs, "window_slots {ws}: emoji tint pairs");
         }
     }
@@ -1301,8 +1453,18 @@ mod tests {
             let em_height_fu = trie.metrics.em_height_fu;
             let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
             let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
-            let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, items, &trie, bitmap_adv, em_height_fu);
-            let slot_bases: Vec<u32> = item_chunk_ranges.iter().map(|r| agg.chunk_slot_bases[r.start]).collect();
+            let agg = pass1_prepass_chunks(
+                &chunks,
+                &item_chunk_ranges,
+                items,
+                &trie,
+                bitmap_adv,
+                em_height_fu,
+            );
+            let slot_bases: Vec<u32> = item_chunk_ranges
+                .iter()
+                .map(|r| agg.chunk_slot_bases[r.start])
+                .collect();
             let inputs = EmitInputs {
                 items,
                 chunks: &chunks,
@@ -1321,20 +1483,50 @@ mod tests {
             };
             let total = agg.total_survivors;
             let mut reference = vec![<DerivedSlot as bytemuck::Zeroable>::zeroed(); total.max(1)];
-            let (ref_out, ref_pairs) = inputs.run::<pass2_device::DerivedEmit>(reference.as_mut_ptr() as usize);
+            let (ref_out, ref_pairs) =
+                inputs.run::<pass2_device::DerivedEmit>(reference.as_mut_ptr() as usize);
             let ref_words: &[u32] = bytemuck::cast_slice(&reference[..total]);
             assert!(total > 1400, "the corpus must span many blocks of 700");
             for block_slots in [1, 7, 700, total + 3] {
-                let (slots, out, pairs) = emit::emit_host_blocks::<pass2_device::DerivedEmit>(&inputs, total, block_slots);
-                assert_eq!((slots.len(), slots.block_slots(), slots.slot_words()), (total, block_slots, 5));
-                assert_eq!(slots.blocks().len(), total.div_ceil(block_slots), "block_slots {block_slots}: block count");
-                let lens: Vec<usize> = (0..slots.blocks().len()).map(|k| slots.block_len(k)).collect();
-                assert!(lens[..lens.len() - 1].iter().all(|&n| n == block_slots), "block_slots {block_slots}: only the last block is short");
-                let words: Vec<u32> = slots.blocks().iter().flat_map(|b| b.iter().copied()).collect();
+                let (slots, out, pairs) = emit::emit_host_blocks::<pass2_device::DerivedEmit>(
+                    &inputs,
+                    total,
+                    block_slots,
+                );
+                assert_eq!(
+                    (slots.len(), slots.block_slots(), slots.slot_words()),
+                    (total, block_slots, 5)
+                );
+                assert_eq!(
+                    slots.blocks().len(),
+                    total.div_ceil(block_slots),
+                    "block_slots {block_slots}: block count"
+                );
+                let lens: Vec<usize> = (0..slots.blocks().len())
+                    .map(|k| slots.block_len(k))
+                    .collect();
+                assert!(
+                    lens[..lens.len() - 1].iter().all(|&n| n == block_slots),
+                    "block_slots {block_slots}: only the last block is short"
+                );
+                let words: Vec<u32> = slots
+                    .blocks()
+                    .iter()
+                    .flat_map(|b| b.iter().copied())
+                    .collect();
                 assert!(words == ref_words, "block_slots {block_slots}: the blocks' words differ from the contiguous emission");
-                assert_eq!(out.placements, ref_out.placements, "block_slots {block_slots}: placements");
-                assert_eq!(out.file_tints, ref_out.file_tints, "block_slots {block_slots}: tints");
-                assert_eq!(pairs, ref_pairs, "block_slots {block_slots}: emoji tint pairs");
+                assert_eq!(
+                    out.placements, ref_out.placements,
+                    "block_slots {block_slots}: placements"
+                );
+                assert_eq!(
+                    out.file_tints, ref_out.file_tints,
+                    "block_slots {block_slots}: tints"
+                );
+                assert_eq!(
+                    pairs, ref_pairs,
+                    "block_slots {block_slots}: emoji tint pairs"
+                );
             }
         });
     }
@@ -1344,12 +1536,20 @@ mod tests {
     /// item, per-glyph colour.
     fn with_window_corpus(f: impl FnOnce(&[LayoutItem<'_>])) {
         use crate::fold::WrapMode;
-        let read = |p: &str| std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).expect(p);
+        let read = |p: &str| {
+            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).expect(p)
+        };
         let emoji = read("fixtures/emoji-view.txt");
         let cluster = read("fixtures/g-cluster-repo/main.rs");
         let cut = read("fixtures/chunk-cut-paint.txt");
         let plain = b"fn main() {\n    let x = 1;\n}\n".to_vec();
-        let params = ItemParams { line_height: 1.25, wrap_width: 80, wrap_mode: WrapMode::Back, z_step: 0.15, ..Default::default() };
+        let params = ItemParams {
+            line_height: 1.25,
+            wrap_width: 80,
+            wrap_mode: WrapMode::Back,
+            z_step: 0.15,
+            ..Default::default()
+        };
         // Per-glyph colour through the windows (the syntax paint these two
         // items carried until 2026-10-11 did the same job).
         let (cut_colors, cluster_colors) = (per_leader_colors(&cut), per_leader_colors(&cluster));
@@ -1363,7 +1563,12 @@ mod tests {
         let items: Vec<LayoutItem<'_>> = bodies
             .iter()
             .enumerate()
-            .map(|(i, (bytes, paint))| LayoutItem { bytes, params, group_id: i as u32, paint: *paint })
+            .map(|(i, (bytes, paint))| LayoutItem {
+                bytes,
+                params,
+                group_id: i as u32,
+                paint: *paint,
+            })
             .collect();
         f(&items);
     }
@@ -1372,7 +1577,9 @@ mod tests {
     /// `Paint::PerRecord` paints every glyph differently.
     fn per_leader_colors(bytes: &[u8]) -> Vec<u32> {
         let leaders = bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u32;
-        (0..leaders).map(|i| 0xFF00_0000 | i.wrapping_mul(0x9E37_79B9) >> 8).collect()
+        (0..leaders)
+            .map(|i| 0xFF00_0000 | i.wrapping_mul(0x9E37_79B9) >> 8)
+            .collect()
     }
 
     #[test]
@@ -1388,7 +1595,10 @@ mod tests {
             .enumerate()
             .map(|(i, bytes)| LayoutItem {
                 bytes,
-                params: ItemParams { line_height: 1.25, ..Default::default() },
+                params: ItemParams {
+                    line_height: 1.25,
+                    ..Default::default()
+                },
                 group_id: i as u32,
                 paint: Paint::PerRecord(&colors[i]),
             })
@@ -1419,13 +1629,28 @@ mod tests {
         use crate::layout::ByteSpan;
         let text = b"fn main() {\n    let x = 42;\n}\n";
         let spans = [
-            ByteSpan { start: 0, end: 2, color: 0x1111_1111 },  // "fn"
-            ByteSpan { start: 16, end: 19, color: 0x2222_2222 }, // "let"
-            ByteSpan { start: 24, end: 26, color: 0x3333_3333 }, // "42"
+            ByteSpan {
+                start: 0,
+                end: 2,
+                color: 0x1111_1111,
+            }, // "fn"
+            ByteSpan {
+                start: 16,
+                end: 19,
+                color: 0x2222_2222,
+            }, // "let"
+            ByteSpan {
+                start: 24,
+                end: 26,
+                color: 0x3333_3333,
+            }, // "42"
         ];
         let item = LayoutItem {
             bytes: text,
-            params: ItemParams { line_height: 1.25, ..Default::default() },
+            params: ItemParams {
+                line_height: 1.25,
+                ..Default::default()
+            },
             group_id: 0,
             paint: Paint::ByteSpans(&spans),
         };
@@ -1448,9 +1673,21 @@ mod tests {
         use crate::layout::ByteSpan;
         let text = b"fn main() {\n    let x = 42;\n}\n";
         let spans = [
-            ByteSpan { start: 0, end: 2, color: 0x1111_1111 },  // "fn"
-            ByteSpan { start: 16, end: 19, color: 0x2222_2222 }, // "let"
-            ByteSpan { start: 24, end: 26, color: 0x3333_3333 }, // "42"
+            ByteSpan {
+                start: 0,
+                end: 2,
+                color: 0x1111_1111,
+            }, // "fn"
+            ByteSpan {
+                start: 16,
+                end: 19,
+                color: 0x2222_2222,
+            }, // "let"
+            ByteSpan {
+                start: 24,
+                end: 26,
+                color: 0x3333_3333,
+            }, // "42"
         ];
         let mut hyper = HyperLayout::new();
         let trie = crate::default_trie();
@@ -1458,7 +1695,10 @@ mod tests {
         // 1. Layout directly with Paint::ByteSpans
         let item_spanned = LayoutItem {
             bytes: text,
-            params: ItemParams { line_height: 1.25, ..Default::default() },
+            params: ItemParams {
+                line_height: 1.25,
+                ..Default::default()
+            },
             group_id: 0,
             paint: Paint::ByteSpans(&spans),
         };
@@ -1470,7 +1710,10 @@ mod tests {
         // 2. Layout with Paint::Flat
         let item_flat = LayoutItem {
             bytes: text,
-            params: ItemParams { line_height: 1.25, ..Default::default() },
+            params: ItemParams {
+                line_height: 1.25,
+                ..Default::default()
+            },
             group_id: 0,
             paint: Paint::Flat(crate::layout::DEFAULT_COLOR_PACKED),
         };
@@ -1482,7 +1725,8 @@ mod tests {
         assert_eq!(places_flat[0].slot_count, places_spanned[0].slot_count);
 
         // 3. Resolve spans to slot colors
-        let resolved = resolve_spans_to_slot_colors(text, &spans, &trie, crate::fold::ClusterMode::default());
+        let resolved =
+            resolve_spans_to_slot_colors(text, &spans, &trie, crate::fold::ClusterMode::default());
         assert_eq!(resolved.len(), places_flat[0].slot_count as usize);
 
         // Verify resolved colors exactly match the layout-time Paint::ByteSpans colors
@@ -1494,7 +1738,8 @@ mod tests {
         assert_eq!(updated, resolved.len());
 
         // Verify arena_flat now has identical colors to arena_spanned
-        let flat_updated_colors: Vec<u32> = arena_flat.instances().iter().map(|s| s.color).collect();
+        let flat_updated_colors: Vec<u32> =
+            arena_flat.instances().iter().map(|s| s.color).collect();
         assert_eq!(flat_updated_colors, spanned_colors);
     }
 
@@ -1505,17 +1750,25 @@ mod tests {
     /// empty item, and an emoji (non-ASCII) item.
     #[test]
     fn derived_direct_emission_matches_host_transcode() {
-        use bytemuck::Zeroable;
         use crate::fold::WrapMode;
         use crate::layout::{ItemParams, Paint};
+        use bytemuck::Zeroable;
         let long_line: Vec<u8> = b"0123456789abcdefghij".repeat(40);
         let mut wrapped = b"short\n".to_vec();
         wrapped.extend_from_slice(&long_line);
         wrapped.extend_from_slice(b"\n\n  tail line\nno newline at end");
-        let emoji = "smile \u{1F600} ok\nflag \u{1F1FA}\u{1F1F8} x\n".as_bytes().to_vec();
+        let emoji = "smile \u{1F600} ok\nflag \u{1F1FA}\u{1F1F8} x\n"
+            .as_bytes()
+            .to_vec();
         let plain = b"fn main() {\n    let x = 1;\n}\n".to_vec();
         let bodies: Vec<(&[u8], ItemParams)> = vec![
-            (&plain, ItemParams { line_height: 1.25, ..Default::default() }),
+            (
+                &plain,
+                ItemParams {
+                    line_height: 1.25,
+                    ..Default::default()
+                },
+            ),
             (
                 &wrapped,
                 ItemParams {
@@ -1537,8 +1790,22 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            (b"", ItemParams { line_height: 1.25, ..Default::default() }),
-            (&emoji, ItemParams { line_height: 1.25, wrap_width: 8, z_step: 0.1, ..Default::default() }),
+            (
+                b"",
+                ItemParams {
+                    line_height: 1.25,
+                    ..Default::default()
+                },
+            ),
+            (
+                &emoji,
+                ItemParams {
+                    line_height: 1.25,
+                    wrap_width: 8,
+                    z_step: 0.1,
+                    ..Default::default()
+                },
+            ),
         ];
         let items: Vec<LayoutItem<'_>> = bodies
             .iter()
@@ -1562,7 +1829,14 @@ mod tests {
         let em_height_fu = trie.metrics.em_height_fu;
         let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
         let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(&items);
-        let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, &items, &trie, bitmap_adv, em_height_fu);
+        let agg = pass1_prepass_chunks(
+            &chunks,
+            &item_chunk_ranges,
+            &items,
+            &trie,
+            bitmap_adv,
+            em_height_fu,
+        );
         let prepasses = agg.prepasses;
         let mut slot_bases = Vec::new();
         let mut slots_acc = 0u32;
@@ -1597,12 +1871,18 @@ mod tests {
         for (k, (d, h)) in direct.iter().zip(host).enumerate() {
             let p = &items[h.group_id as usize].params;
             let want_wrap = if p.z_step.abs() > 1e-6 {
-                ((p.origin_z as f32 - h.pos[2]) / p.z_step as f32).round().max(0.0) as u32
+                ((p.origin_z as f32 - h.pos[2]) / p.z_step as f32)
+                    .round()
+                    .max(0.0) as u32
             } else {
                 0
             };
             assert_eq!(d.x.to_bits(), h.pos[0].to_bits(), "slot {k}: x");
-            assert_eq!(d.glyph_and_wrap & 0xFFFF, h.glyph_id & 0xFFFF, "slot {k}: glyph");
+            assert_eq!(
+                d.glyph_and_wrap & 0xFFFF,
+                h.glyph_id & 0xFFFF,
+                "slot {k}: glyph"
+            );
             assert_eq!(d.glyph_and_wrap >> 16, want_wrap, "slot {k}: wrap segment");
             assert_eq!(d.color, h.color, "slot {k}: color");
             assert_eq!(d.group_id(), h.group_id, "slot {k}: group");
@@ -1614,7 +1894,11 @@ mod tests {
     fn block_cull_bounds_enclose_all_slots() {
         let mut sample = String::new();
         for line_index in 0..40 {
-            let indent = if line_index % 3 == 0 { "                    " } else { "    " };
+            let indent = if line_index % 3 == 0 {
+                "                    "
+            } else {
+                "    "
+            };
             let content = format!("let variable_{line_index} = compute_value_{line_index}(foo, bar, baz); // comment\n");
             sample.push_str(indent);
             sample.push_str(&content);
@@ -1622,7 +1906,10 @@ mod tests {
         let bytes = sample.as_bytes();
         let items = [LayoutItem {
             bytes,
-            params: ItemParams { line_height: 1.25, ..Default::default() },
+            params: ItemParams {
+                line_height: 1.25,
+                ..Default::default()
+            },
             group_id: 0,
             paint: Paint::Flat(crate::layout::DEFAULT_COLOR_PACKED),
         }];
@@ -1631,7 +1918,14 @@ mod tests {
         let em_height_fu = trie.metrics.em_height_fu;
         let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
         let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(&items);
-        let agg = pass1_prepass_chunks(&chunks, &item_chunk_ranges, &items, &trie, bitmap_adv, em_height_fu);
+        let agg = pass1_prepass_chunks(
+            &chunks,
+            &item_chunk_ranges,
+            &items,
+            &trie,
+            bitmap_adv,
+            em_height_fu,
+        );
         let prepasses = agg.prepasses;
         assert!(prepasses[0].survivor_count > crate::glyph_scene::SUBSEG_BLOCK_SIZE as u32);
 
@@ -1645,14 +1939,24 @@ mod tests {
         // must enclose from the oracle-backed reference, which every slot
         // the emitter writes is held to (hyper-oracle). Until 2026-10-31
         // the positions were the Instanced emitter's own RenderSlots.
-        let mut direct: Vec<glyph_field_derived::DerivedSlot> = vec![bytemuck::Zeroable::zeroed(); slots_acc as usize];
+        let mut direct: Vec<glyph_field_derived::DerivedSlot> =
+            vec![bytemuck::Zeroable::zeroed(); slots_acc as usize];
         let reference = {
             let r = crate::hyper_oracle::reference_item(bytes, &items[0].params, &trie);
             let mut arena = crate::layout::GlyphArena::new();
-            crate::layout::compact_records_into(&r.records, Paint::Flat(crate::layout::DEFAULT_COLOR_PACKED), 0, &mut arena);
+            crate::layout::compact_records_into(
+                &r.records,
+                Paint::Flat(crate::layout::DEFAULT_COLOR_PACKED),
+                0,
+                &mut arena,
+            );
             arena.instances().to_vec()
         };
-        assert_eq!(reference.len(), slots_acc as usize, "the reference places every survivor");
+        assert_eq!(
+            reference.len(),
+            slots_acc as usize,
+            "the reference places every survivor"
+        );
         let inputs = EmitInputs {
             items: &items,
             chunks: &chunks,
@@ -1672,7 +1976,11 @@ mod tests {
         let (out, _pairs) = inputs.run::<DerivedEmit>(direct.as_mut_ptr() as usize);
         assert!(!out.file_blocks.is_empty());
         let blocks = &out.file_blocks[0];
-        assert!(blocks.len() >= 2, "must have multiple blocks for > 512 survivors, got {}", blocks.len());
+        assert!(
+            blocks.len() >= 2,
+            "must have multiple blocks for > 512 survivors, got {}",
+            blocks.len()
+        );
 
         for (block_index, block) in blocks.iter().enumerate() {
             assert!(
@@ -1746,18 +2054,38 @@ mod tests {
     fn derived_lane_overflow_names_every_item_past_a_lane() {
         use glyph_field_derived::{ITEM_MAX, ROW_MAX, X_PAGE_MAX};
         let plain = ItemParams::default();
-        let paged = ItemParams { has_page: true, page_cols: 10, ..ItemParams::default() };
+        let paged = ItemParams {
+            has_page: true,
+            page_cols: 10,
+            ..ItemParams::default()
+        };
 
         // Within: the boundary rows and the boundary column page pass.
-        let ok = [prepass_with(ROW_MAX + 1, 5), prepass_with(1, (X_PAGE_MAX + 1) * 10 - 1), prepass_with(0, 0)];
+        let ok = [
+            prepass_with(ROW_MAX + 1, 5),
+            prepass_with(1, (X_PAGE_MAX + 1) * 10 - 1),
+            prepass_with(0, 0),
+        ];
         assert!(derived_lane_overflow(&ok, &[plain, paged, paged]).is_empty());
 
         // Rows and column pages, each named; a plain item has no column
         // page to exceed, whatever its widest line.
-        let mixed = [prepass_with(3, 1), prepass_with(ROW_MAX + 2, 1), prepass_with(1, (X_PAGE_MAX + 1) * 10), prepass_with(1, (X_PAGE_MAX + 1) * 10)];
+        let mixed = [
+            prepass_with(3, 1),
+            prepass_with(ROW_MAX + 2, 1),
+            prepass_with(1, (X_PAGE_MAX + 1) * 10),
+            prepass_with(1, (X_PAGE_MAX + 1) * 10),
+        ];
         let over = derived_lane_overflow(&mixed, &[plain, plain, paged, plain]);
-        assert_eq!(over.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 2], "{over:?}");
-        assert!(over[0].1.contains("ROW_MAX") && over[1].1.contains("X_PAGE_MAX"), "{over:?}");
+        assert_eq!(
+            over.iter().map(|o| o.0).collect::<Vec<_>>(),
+            [1, 2],
+            "{over:?}"
+        );
+        assert!(
+            over[0].1.contains("ROW_MAX") && over[1].1.contains("X_PAGE_MAX"),
+            "{over:?}"
+        );
 
         // Items: the two past the item lane are named, an empty one is not.
         let mut many = vec![prepass_with(1, 1); ITEM_MAX as usize + 4];
@@ -1765,7 +2093,11 @@ mod tests {
         let params = vec![plain; many.len()];
         let over = derived_lane_overflow(&many, &params);
         let first_past = ITEM_MAX as usize + 1;
-        assert_eq!(over.iter().map(|o| o.0).collect::<Vec<_>>(), [first_past, first_past + 2], "{over:?}");
+        assert_eq!(
+            over.iter().map(|o| o.0).collect::<Vec<_>>(),
+            [first_past, first_past + 2],
+            "{over:?}"
+        );
         assert!(over[0].1.contains("ITEM_MAX"), "{over:?}");
     }
 
@@ -1778,24 +2110,61 @@ mod tests {
     #[test]
     fn an_item_past_a_lane_is_laid_out_empty_and_the_rest_is_untouched() {
         use crate::layout::{GlyphArena, LayoutGlyphs, LayoutItem, DEFAULT_COLOR_PACKED};
-        let plain = ItemParams { line_height: 1.25, ..ItemParams::default() };
-        let paged = ItemParams { has_page: true, page_cols: 1, page_rows: 4, ..plain };
+        let plain = ItemParams {
+            line_height: 1.25,
+            ..ItemParams::default()
+        };
+        let paged = ItemParams {
+            has_page: true,
+            page_cols: 1,
+            page_rows: 4,
+            ..plain
+        };
         let wide = "x".repeat(glyph_field_derived::X_PAGE_MAX as usize + 2);
-        let item = |bytes, params, group_id| LayoutItem { bytes, params, group_id, paint: Paint::Flat(DEFAULT_COLOR_PACKED) };
+        let item = |bytes, params, group_id| LayoutItem {
+            bytes,
+            params,
+            group_id,
+            paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+        };
         let run = |items: &[LayoutItem<'_>]| {
             let mut arena = GlyphArena::new();
-            let mut engine = HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
+            let mut engine =
+                HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
             let placements = engine.layout_items(items, &mut arena).expect("layout");
-            let slots = arena.take_emitted().expect("a Derived load with a device emits host blocks").slots;
-            let words: Vec<u32> = (0..slots.len() as u32).flat_map(|k| slots.slot(k).to_vec()).collect();
+            let slots = arena
+                .take_emitted()
+                .expect("a Derived load with a device emits host blocks")
+                .slots;
+            let words: Vec<u32> = (0..slots.len() as u32)
+                .flat_map(|k| slots.slot(k).to_vec())
+                .collect();
             (placements, words)
         };
-        let (with, with_words) = run(&[item(b"fn a() {}\n", plain, 0), item(wide.as_bytes(), paged, 1), item(b"let b = 2;\n", plain, 2)]);
-        let (without, without_words) = run(&[item(b"fn a() {}\n", plain, 0), item(b"", paged, 1), item(b"let b = 2;\n", plain, 2)]);
-        assert_eq!((with[1].slot_count, with[1].record_count), (0, 0), "the item past the lane is empty");
-        assert!(with.iter().zip(&without).all(|(a, b)| a.bit_eq(b)), "placements differ from a load without the item");
+        let (with, with_words) = run(&[
+            item(b"fn a() {}\n", plain, 0),
+            item(wide.as_bytes(), paged, 1),
+            item(b"let b = 2;\n", plain, 2),
+        ]);
+        let (without, without_words) = run(&[
+            item(b"fn a() {}\n", plain, 0),
+            item(b"", paged, 1),
+            item(b"let b = 2;\n", plain, 2),
+        ]);
+        assert_eq!(
+            (with[1].slot_count, with[1].record_count),
+            (0, 0),
+            "the item past the lane is empty"
+        );
+        assert!(
+            with.iter().zip(&without).all(|(a, b)| a.bit_eq(b)),
+            "placements differ from a load without the item"
+        );
         assert_eq!(with_words, without_words, "the other items' slots differ");
-        assert!(with[0].slot_count > 0 && with[2].slot_count > 0, "the other items placed nothing");
+        assert!(
+            with[0].slot_count > 0 && with[2].slot_count > 0,
+            "the other items placed nothing"
+        );
     }
 
     /// `max_line_cols` is the widest line in leaders over the whole item,
@@ -1811,12 +2180,22 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut checked = 0usize;
         for mode in [ClusterMode::Cluster, ClusterMode::Leader] {
-            for p in ["native/fixtures/chunk-cut.txt", "native/fixtures/g-pick-repo", "native/fixtures/g-cluster-repo", "native/fixtures/cubecl-fork"] {
+            for p in [
+                "native/fixtures/chunk-cut.txt",
+                "native/fixtures/g-pick-repo",
+                "native/fixtures/g-cluster-repo",
+                "native/fixtures/cubecl-fork",
+            ] {
                 let corpus = crate::hyper_oracle::load_corpus(&root.join(p), mode).expect(p);
                 let items: Vec<LayoutItem<'_>> = corpus
                     .items
                     .iter()
-                    .map(|it| LayoutItem { bytes: &it.bytes, params: it.params, group_id: 0, paint: Paint::Flat(0) })
+                    .map(|it| LayoutItem {
+                        bytes: &it.bytes,
+                        params: it.params,
+                        group_id: 0,
+                        paint: Paint::Flat(0),
+                    })
                     .collect();
                 let (chunks, ranges) = chunk::slice_items_into_chunks(&items);
                 let agg = pass1_prepass_chunks(&chunks, &ranges, &items, &trie, bitmap_adv, em);
@@ -1824,9 +2203,15 @@ mod tests {
                     let r = crate::hyper_oracle::reference_item(&it.bytes, &it.params, &trie);
                     let mut widest = 0u32;
                     let mut start = 0usize;
-                    for nl in memchr::memchr_iter(b'\n', &it.bytes).chain(std::iter::once(it.bytes.len())) {
+                    for nl in
+                        memchr::memchr_iter(b'\n', &it.bytes).chain(std::iter::once(it.bytes.len()))
+                    {
                         if nl > start || nl < it.bytes.len() {
-                            let leaders = r.record_bytes.iter().filter(|&&b| b >= start && b < nl).count() as u32;
+                            let leaders = r
+                                .record_bytes
+                                .iter()
+                                .filter(|&&b| b >= start && b < nl)
+                                .count() as u32;
                             widest = widest.max(leaders);
                         }
                         start = nl + 1;
@@ -1834,7 +2219,11 @@ mod tests {
                             break;
                         }
                     }
-                    assert_eq!(agg.prepasses[i].max_line_cols, widest, "{} / {}", corpus.name, it.label);
+                    assert_eq!(
+                        agg.prepasses[i].max_line_cols, widest,
+                        "{} / {}",
+                        corpus.name, it.label
+                    );
                     checked += 1;
                 }
             }
@@ -1842,4 +2231,3 @@ mod tests {
         assert!(checked >= 20, "checked only {checked} items");
     }
 }
-

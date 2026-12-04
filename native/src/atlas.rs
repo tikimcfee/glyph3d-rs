@@ -25,21 +25,20 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-
 static DEFAULT_TRIE: OnceLock<Arc<TrieTable>> = OnceLock::new();
 
 /// Process-wide global accessor for the immutable font `TrieTable` (including its 2 KB L1-resident ASCII table).
 pub fn default_trie() -> Arc<TrieTable> {
-    DEFAULT_TRIE.get_or_init(|| {
-        Arc::new(TrieTable::load(&crate::atlas_dir()))
-    }).clone()
+    DEFAULT_TRIE
+        .get_or_init(|| Arc::new(TrieTable::load(&crate::atlas_dir())))
+        .clone()
 }
 
 /// Static reference to the process-wide immutable font `TrieTable`.
 pub fn default_trie_ref() -> &'static TrieTable {
-    DEFAULT_TRIE.get_or_init(|| {
-        Arc::new(TrieTable::load(&crate::atlas_dir()))
-    }).as_ref()
+    DEFAULT_TRIE
+        .get_or_init(|| Arc::new(TrieTable::load(&crate::atlas_dir())))
+        .as_ref()
 }
 
 /// Both Slug textures are row-major, 1024 texels wide (slug-constants.js
@@ -57,8 +56,8 @@ pub const FLAG_MISSING: u32 = 1;
 #[derive(Clone, Copy, Debug)]
 pub struct PrimaryMetrics {
     pub upem: u32,
-    pub advance_fu: u32,    // 1229 — monospace cell advance
-    pub em_height_fu: u32,  // 2320 — ascender - descender
+    pub advance_fu: u32,   // 1229 — monospace cell advance
+    pub em_height_fu: u32, // 2320 — ascender - descender
 }
 
 /// One decoded trie entry.
@@ -153,10 +152,7 @@ impl AsciiFastEntry {
     }
 }
 
-fn compute_cluster_tables(
-    sequences: &[u32],
-    seq_max: u32,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+fn compute_cluster_tables(sequences: &[u32], seq_max: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     if sequences.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -203,7 +199,9 @@ impl TrieTable {
     /// its tint), so the two cannot disagree about which files hold emoji.
     #[inline(always)]
     pub fn is_emoji_glyph(&self, glyph_id: u32) -> bool {
-        self.emoji_cell.get(glyph_id as usize).is_some_and(Option::is_some)
+        self.emoji_cell
+            .get(glyph_id as usize)
+            .is_some_and(Option::is_some)
     }
 
     /// Parse glyphs.bin (primary metrics) + codepoints.bin (the trie) from an
@@ -228,7 +226,8 @@ impl TrieTable {
         // Slot records follow the font records (FORMAT.md glyphs.bin): read
         // each one's emojiCell, which the backdrop tint needs to know what a
         // bitmap slot's pixels look like.
-        let (font_count, font_rec_words, slot_rec_words) = (gl[3] as usize, gl[8] as usize / 4, gl[9] as usize / 4);
+        let (font_count, font_rec_words, slot_rec_words) =
+            (gl[3] as usize, gl[8] as usize / 4, gl[9] as usize / 4);
         let slots_at = 11 + font_count * font_rec_words;
         const SLOT_FLAG_BITMAP: u32 = 1;
         const NO_CELL: u32 = 0xFFFF_FFFF;
@@ -242,7 +241,10 @@ impl TrieTable {
         // with the section descriptors at words 11..16, and the sequence +
         // class sections appended after the blocks.
         let version = cp[1];
-        assert!(version == 1 || version == 2, "codepoints.bin: version {version} (expected 1 or 2)");
+        assert!(
+            version == 1 || version == 2,
+            "codepoints.bin: version {version} (expected 1 or 2)"
+        );
         let header_words = if version == 2 { 17 } else { 11 };
         let block_shift = cp[3];
         let block_index_len = cp[4] as usize;
@@ -259,15 +261,24 @@ impl TrieTable {
             let class_off = cp[15] as usize;
             let class_words = cp[16] as usize;
             let seq_words = seq_count * (2 + seq_max as usize);
-            assert_eq!(seq_off, header_words + block_index_len + block_count * 256 * entry_stride as usize,
-                "codepoints.bin: sequence section is not appended after the blocks");
+            assert_eq!(
+                seq_off,
+                header_words + block_index_len + block_count * 256 * entry_stride as usize,
+                "codepoints.bin: sequence section is not appended after the blocks"
+            );
             sequences = cp[seq_off..seq_off + seq_words].to_vec();
             classes = cp[class_off..class_off + class_words].to_vec();
-            assert_eq!(classes[0], u32::from_le_bytes(*b"G3CC"), "codepoints.bin: class section is not a G3CC table");
+            assert_eq!(
+                classes[0],
+                u32::from_le_bytes(*b"G3CC"),
+                "codepoints.bin: class section is not a G3CC table"
+            );
         }
         let block_index = cp[header_words..header_words + block_index_len].to_vec();
         let block_words = block_count * (1usize << block_shift) * entry_stride as usize;
-        let blocks = cp[header_words + block_index_len..header_words + block_index_len + block_words].to_vec();
+        let blocks = cp
+            [header_words + block_index_len..header_words + block_index_len + block_words]
+            .to_vec();
         // The probe's rejection set: the sequence table's own first members.
         let seq_first = sequences
             .chunks_exact(2 + seq_max as usize)
@@ -388,7 +399,11 @@ impl TrieTable {
         t.fast_byte_table = fast_byte_table;
         // Sanity: 'A' must resolve to slot 34 / advance 1229 (FORMAT.md worked example).
         let a = t.lookup(0x41);
-        assert_eq!((a.glyph_id, a.advance_fu), (34, 1229), "trie sanity check failed for 'A'");
+        assert_eq!(
+            (a.glyph_id, a.advance_fu),
+            (34, 1229),
+            "trie sanity check failed for 'A'"
+        );
         t
     }
 
@@ -400,7 +415,12 @@ impl TrieTable {
     /// the CPU's advance bits, and no device-side division (with fast-math
     /// questions attached) ever runs.
     pub fn device_tables(&self) -> (&[u32], &[f32], &[u32], u32) {
-        (&self.device_block_indices, &self.device_measures, &self.device_counts, self.block_shift)
+        (
+            &self.device_block_indices,
+            &self.device_measures,
+            &self.device_counts,
+            self.block_shift,
+        )
     }
 
     /// Codepoint → trie entry (the two dependent loads of FORMAT.md).
@@ -507,8 +527,16 @@ impl TrieTable {
         if lo == 0 {
             return 0;
         }
-        let (s, e, b) = (w[header_bytes + (lo - 1) * 3], w[header_bytes + (lo - 1) * 3 + 1], w[header_bytes + (lo - 1) * 3 + 2]);
-        if cp >= s && cp <= e { b } else { 0 }
+        let (s, e, b) = (
+            w[header_bytes + (lo - 1) * 3],
+            w[header_bytes + (lo - 1) * 3 + 1],
+            w[header_bytes + (lo - 1) * 3 + 2],
+        );
+        if cp >= s && cp <= e {
+            b
+        } else {
+            0
+        }
     }
 }
 
@@ -549,9 +577,22 @@ pub struct AtlasGpu {
 #[cfg(feature = "wgpu")]
 impl AtlasGpu {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas) -> Self {
-        let curves = upload_uint_texture(device, queue, "slug curves", atlas.curves.width(), atlas.curves.height(), atlas.curves.payload());
-        let glyphmap =
-            upload_uint_texture(device, queue, "slug glyphmap", atlas.glyphmap.width(), atlas.glyphmap.height(), atlas.glyphmap.payload());
+        let curves = upload_uint_texture(
+            device,
+            queue,
+            "slug curves",
+            atlas.curves.width(),
+            atlas.curves.height(),
+            atlas.curves.payload(),
+        );
+        let glyphmap = upload_uint_texture(
+            device,
+            queue,
+            "slug glyphmap",
+            atlas.glyphmap.width(),
+            atlas.glyphmap.height(),
+            atlas.glyphmap.payload(),
+        );
         let emoji = EmojiTexture::upload(device, queue, &atlas.emoji);
         use wgpu::util::DeviceExt;
         let glyph_advances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -559,7 +600,12 @@ impl AtlasGpu {
             contents: bytemuck::cast_slice(&atlas.glyph_advances),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        Self { curves, glyphmap, emoji, glyph_advances }
+        Self {
+            curves,
+            glyphmap,
+            emoji,
+            glyph_advances,
+        }
     }
 }
 
@@ -582,9 +628,7 @@ pub const EMOJI_MAX_MIP_LEVELS: u32 = 4;
 /// dimensions. Pure, so the choice is unit-tested rather than trusted.
 pub fn mip_levels_for(cell_w: u32, cell_h: u32) -> u32 {
     let mut k = 1;
-    while k < EMOJI_MAX_MIP_LEVELS
-        && cell_w.is_multiple_of(1 << k)
-        && cell_h.is_multiple_of(1 << k)
+    while k < EMOJI_MAX_MIP_LEVELS && cell_w.is_multiple_of(1 << k) && cell_h.is_multiple_of(1 << k)
     {
         k += 1;
     }
@@ -635,25 +679,46 @@ impl EmojiSheet {
     /// Parse and assert the invariants the upload relies on. Fail-loud: a
     /// sheet that does not hold them is the wrong file, not a degraded one.
     pub fn parse(bytes: &[u8], what: &str) -> Self {
-        assert!(bytes.len() >= SHEET_HEADER_WORDS * 4, "{what}: shorter than a G3ES header");
+        assert!(
+            bytes.len() >= SHEET_HEADER_WORDS * 4,
+            "{what}: shorter than a G3ES header"
+        );
         let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         assert_eq!(&bytes[0..4], b"G3ES", "{what}: bad magic");
         assert_eq!(word(1), 1, "{what}: unknown G3ES version");
-        assert_eq!(word(2) as usize, SHEET_HEADER_WORDS * 4, "{what}: unexpected header size");
+        assert_eq!(
+            word(2) as usize,
+            SHEET_HEADER_WORDS * 4,
+            "{what}: unexpected header size"
+        );
         let (cell_w, cell_h, n) = (word(3), word(4), word(5) as usize);
-        let (cols, rows_per_layer, layers, layer_w, layer_h) = (word(6), word(7), word(8), word(9), word(10));
+        let (cols, rows_per_layer, layers, layer_w, layer_h) =
+            (word(6), word(7), word(8), word(9), word(10));
         let (ppem, bearing_y, advance_px) = (word(11), word(15) as i32, word(16));
         let (n_cp, n_seq, seq_max) = (word(21) as usize, word(22), word(23) as usize);
         let (png_start, png_len) = (word(24) as usize, word(25) as usize);
-        assert!(cell_w > 0 && cell_h > 0 && layers > 0, "{what}: degenerate geometry");
-        assert!(cols * cell_w <= layer_w && rows_per_layer * cell_h == layer_h, "{what}: layer geometry");
+        assert!(
+            cell_w > 0 && cell_h > 0 && layers > 0,
+            "{what}: degenerate geometry"
+        );
+        assert!(
+            cols * cell_w <= layer_w && rows_per_layer * cell_h == layer_h,
+            "{what}: layer geometry"
+        );
         assert!(
             (layer_w * 4).is_multiple_of(UPLOAD_PITCH_ALIGN),
             "{what}: layer width {layer_w} px gives a row pitch that is not {UPLOAD_PITCH_ALIGN}-byte aligned; \
              the generator pads it — this sheet was not made by gen_emoji_sheet.py"
         );
-        assert!((cols * rows_per_layer * layers) as usize >= n, "{what}: layers cannot hold every cell");
-        assert_eq!(png_start + png_len, bytes.len(), "{what}: PNG blob does not end the file");
+        assert!(
+            (cols * rows_per_layer * layers) as usize >= n,
+            "{what}: layers cannot hold every cell"
+        );
+        assert_eq!(
+            png_start + png_len,
+            bytes.len(),
+            "{what}: PNG blob does not end the file"
+        );
         let mut font_sha256 = [0u32; 8];
         for (i, w) in font_sha256.iter_mut().enumerate() {
             *w = word(32 + i);
@@ -672,10 +737,19 @@ impl EmojiSheet {
                 png_len: word(at + 5),
             };
             at += SHEET_CELL_STRIDE;
-            assert!(last.is_none_or(|g| c.glyph_id > g), "{what}: cell {i} glyph ids not ascending");
+            assert!(
+                last.is_none_or(|g| c.glyph_id > g),
+                "{what}: cell {i} glyph ids not ascending"
+            );
             last = Some(c.glyph_id);
-            assert!(c.layer < layers && c.x + cell_w <= layer_w && c.y + cell_h <= layer_h, "{what}: cell {i} outside its layer");
-            assert!((c.png_offset + c.png_len) as usize <= png_len, "{what}: cell {i} PNG range outside the blob");
+            assert!(
+                c.layer < layers && c.x + cell_w <= layer_w && c.y + cell_h <= layer_h,
+                "{what}: cell {i} outside its layer"
+            );
+            assert!(
+                (c.png_offset + c.png_len) as usize <= png_len,
+                "{what}: cell {i} PNG range outside the blob"
+            );
             let p = &bytes[png_start + c.png_offset as usize..][..8.min(c.png_len as usize)];
             assert_eq!(p, b"\x89PNG\r\n\x1a\n", "{what}: cell {i} is not a PNG");
             cells.push(c);
@@ -685,7 +759,10 @@ impl EmojiSheet {
             codepoints.push((word(at), word(at + 1)));
             at += 2;
         }
-        assert!(codepoints.windows(2).all(|w| w[0].0 < w[1].0), "{what}: codepoints not ascending");
+        assert!(
+            codepoints.windows(2).all(|w| w[0].0 < w[1].0),
+            "{what}: codepoints not ascending"
+        );
         // Skip the sequence table and the name table; assert they fit.
         at += n_seq as usize * (2 + seq_max);
         at += n + 1; // name offsets + blob length
@@ -723,7 +800,12 @@ impl EmojiSheet {
     pub fn decode_layers(&self) -> (Vec<Vec<u8>>, Vec<[f32; 4]>) {
         // sRGB byte → linear, the shader's pow(2.2) decode, tabulated once.
         let lut: Vec<f32> = (0..256).map(|b| (b as f32 / 255.0).powf(2.2)).collect();
-        let (lw, lh, cw, ch) = (self.layer_w as usize, self.layer_h as usize, self.cell_w as usize, self.cell_h as usize);
+        let (lw, lh, cw, ch) = (
+            self.layer_w as usize,
+            self.layer_h as usize,
+            self.cell_w as usize,
+            self.cell_h as usize,
+        );
         let per_layer = (self.cols * self.rows_per_layer) as usize;
         let mut layers: Vec<Vec<u8>> = (0..self.layers).map(|_| vec![0u8; lw * lh * 4]).collect();
         let band_bytes = ch * lw * 4;
@@ -734,9 +816,14 @@ impl EmojiSheet {
             }
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(bands.len().max(1));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(bands.len().max(1));
         let bands_ref = std::sync::Mutex::new(bands);
-        let ink: Vec<std::sync::Mutex<[f32; 4]>> = (0..self.cells.len()).map(|_| std::sync::Mutex::new([0.0; 4])).collect();
+        let ink: Vec<std::sync::Mutex<[f32; 4]>> = (0..self.cells.len())
+            .map(|_| std::sync::Mutex::new([0.0; 4]))
+            .collect();
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
@@ -752,11 +839,19 @@ impl EmojiSheet {
                     let (first_cell, band) = band;
                     for col in 0..self.cols as usize {
                         let ci = first_cell + col;
-                        let Some(cell) = self.cells.get(ci) else { break };
+                        let Some(cell) = self.cells.get(ci) else {
+                            break;
+                        };
                         let img = image::load_from_memory(self.png_of(cell))
-                            .unwrap_or_else(|e| panic!("emoji cell {ci} (glyph {}): {e}", cell.glyph_id))
+                            .unwrap_or_else(|e| {
+                                panic!("emoji cell {ci} (glyph {}): {e}", cell.glyph_id)
+                            })
                             .into_rgba8();
-                        assert_eq!(img.dimensions(), (self.cell_w, self.cell_h), "emoji cell {ci}: size");
+                        assert_eq!(
+                            img.dimensions(),
+                            (self.cell_w, self.cell_h),
+                            "emoji cell {ci}: size"
+                        );
                         let x0 = cell.x as usize * 4;
                         let mut acc = [0f64; 4];
                         for (r, row) in img.as_raw().chunks_exact(cw * 4).enumerate() {
@@ -771,7 +866,12 @@ impl EmojiSheet {
                         }
                         let n = (cw * ch) as f64;
                         let mean = if acc[3] > 0.0 {
-                            [(acc[0] / acc[3]) as f32, (acc[1] / acc[3]) as f32, (acc[2] / acc[3]) as f32, (acc[3] / n) as f32]
+                            [
+                                (acc[0] / acc[3]) as f32,
+                                (acc[1] / acc[3]) as f32,
+                                (acc[2] / acc[3]) as f32,
+                                (acc[3] / n) as f32,
+                            ]
                         } else {
                             [0.0; 4]
                         };
@@ -780,7 +880,12 @@ impl EmojiSheet {
                 });
             }
         });
-        (layers, ink.into_iter().map(|m| m.into_inner().expect("ink mutex")).collect())
+        (
+            layers,
+            ink.into_iter()
+                .map(|m| m.into_inner().expect("ink mutex"))
+                .collect(),
+        )
     }
 }
 
@@ -793,7 +898,10 @@ impl EmojiSheet {
 pub fn box_down_straight(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     use rayon::prelude::*;
 
-    assert!(w.is_multiple_of(2) && h.is_multiple_of(2), "box filter needs even dimensions, got {w}x{h}");
+    assert!(
+        w.is_multiple_of(2) && h.is_multiple_of(2),
+        "box filter needs even dimensions, got {w}x{h}"
+    );
     let (w, h) = (w as usize, h as usize);
     let (ow, oh) = (w / 2, h / 2);
     let mut out = vec![0u8; ow * oh * 4];
@@ -934,7 +1042,8 @@ fn try_load_cache(
     if mmap.len() < ink_offset + ink_bytes {
         return None;
     }
-    let cell_ink: Vec<[f32; 4]> = bytemuck::cast_slice(&mmap[ink_offset..ink_offset + ink_bytes]).to_vec();
+    let cell_ink: Vec<[f32; 4]> =
+        bytemuck::cast_slice(&mmap[ink_offset..ink_offset + ink_bytes]).to_vec();
 
     let data_offset = ink_offset + ink_bytes;
     let mut total_bytes = 0usize;
@@ -1030,34 +1139,61 @@ impl EmojiLevels {
         let mip_levels = mip_levels_for(sheet.cell_w, sheet.cell_h);
         let cache_path = path.with_extension("cache");
 
-        let (levels, cell_ink, from_cache, t_decode, t_mips) = match try_load_cache(&cache_path, path, &sheet, mip_levels) {
-            Some(cached) => {
-                let t_cache = t0.elapsed() - t_parse;
-                (cached.levels, cached.cell_ink, true, std::time::Duration::ZERO, t_cache)
-            }
-            None => {
-                let (level0, cell_ink) = sheet.decode_layers();
-                let t_decode = t0.elapsed() - t_parse;
-                let mut levels: Vec<Vec<Vec<u8>>> = Vec::with_capacity(sheet.layers as usize);
-                for base in level0 {
-                    let mut chain = vec![base];
-                    let (mut w, mut h) = (sheet.layer_w, sheet.layer_h);
-                    for _ in 1..mip_levels {
-                        let next = box_down_straight(chain.last().expect("a chain starts with its base level"), w, h);
-                        w /= 2;
-                        h /= 2;
-                        chain.push(next);
+        let (levels, cell_ink, from_cache, t_decode, t_mips) =
+            match try_load_cache(&cache_path, path, &sheet, mip_levels) {
+                Some(cached) => {
+                    let t_cache = t0.elapsed() - t_parse;
+                    (
+                        cached.levels,
+                        cached.cell_ink,
+                        true,
+                        std::time::Duration::ZERO,
+                        t_cache,
+                    )
+                }
+                None => {
+                    let (level0, cell_ink) = sheet.decode_layers();
+                    let t_decode = t0.elapsed() - t_parse;
+                    let mut levels: Vec<Vec<Vec<u8>>> = Vec::with_capacity(sheet.layers as usize);
+                    for base in level0 {
+                        let mut chain = vec![base];
+                        let (mut w, mut h) = (sheet.layer_w, sheet.layer_h);
+                        for _ in 1..mip_levels {
+                            let next = box_down_straight(
+                                chain.last().expect("a chain starts with its base level"),
+                                w,
+                                h,
+                            );
+                            w /= 2;
+                            h /= 2;
+                            chain.push(next);
+                        }
+                        levels.push(chain);
                     }
-                    levels.push(chain);
+                    let t_mips = t0.elapsed() - t_parse - t_decode;
+                    if let Err(e) =
+                        save_cache(&cache_path, path, &sheet, mip_levels, &levels, &cell_ink)
+                    {
+                        log::warn!(
+                            "failed to write atlas mip cache to {}: {e}",
+                            cache_path.display()
+                        );
+                    }
+                    (
+                        CachedLevels::Owned(levels),
+                        cell_ink,
+                        false,
+                        t_decode,
+                        t_mips,
+                    )
                 }
-                let t_mips = t0.elapsed() - t_parse - t_decode;
-                if let Err(e) = save_cache(&cache_path, path, &sheet, mip_levels, &levels, &cell_ink) {
-                    log::warn!("failed to write atlas mip cache to {}: {e}", cache_path.display());
-                }
-                (CachedLevels::Owned(levels), cell_ink, false, t_decode, t_mips)
-            }
+            };
+        let levels = Self {
+            sheet,
+            mip_levels,
+            cell_ink,
+            levels,
         };
-        let levels = Self { sheet, mip_levels, cell_ink, levels };
         let sheet = &levels.sheet;
         log::info!(
             "emoji sheet: {} cells ({}x{}, {} ppem, bearing y {}, advance {} px) in {} layer(s) of {}x{}, \
@@ -1105,7 +1241,11 @@ impl EmojiLevels {
     /// bytes directly from the mmap or owned buffers without copying.
     pub fn for_each_level(&self, mut f: impl FnMut(u32, u32, u32, u32, &[u8])) {
         match &self.levels {
-            CachedLevels::Mmap { mmap, data_offset, total_bytes } => {
+            CachedLevels::Mmap {
+                mmap,
+                data_offset,
+                total_bytes,
+            } => {
                 let src = &mmap[*data_offset..*data_offset + *total_bytes];
                 let mut cursor = 0usize;
                 for layer in 0..self.sheet.layers {
@@ -1138,16 +1278,26 @@ impl EmojiLevels {
     /// each layer's levels from 0 down, rows tight, sRGB-encoded RGBA8 with
     /// straight alpha — what the device upload stages.
     pub fn copy_into(&self, dst: &mut [u8]) {
-        assert_eq!(dst.len(), self.byte_len(), "the destination holds every layer's chain");
+        assert_eq!(
+            dst.len(),
+            self.byte_len(),
+            "the destination holds every layer's chain"
+        );
         match &self.levels {
-            CachedLevels::Mmap { mmap, data_offset, total_bytes } => {
+            CachedLevels::Mmap {
+                mmap,
+                data_offset,
+                total_bytes,
+            } => {
                 use rayon::prelude::*;
                 const CHUNK_SIZE: usize = 32 * 1024 * 1024;
                 // `try_load_cache` accepted the cache only with layers, layer
                 // size and mip count equal to the sheet's, so its data is
                 // `byte_len` long.
                 let src = &mmap[*data_offset..*data_offset + *total_bytes];
-                dst.par_chunks_mut(CHUNK_SIZE).zip(src.par_chunks(CHUNK_SIZE)).for_each(|(d, s)| d.copy_from_slice(s));
+                dst.par_chunks_mut(CHUNK_SIZE)
+                    .zip(src.par_chunks(CHUNK_SIZE))
+                    .for_each(|(d, s)| d.copy_from_slice(s));
             }
             CachedLevels::Owned(layers) => {
                 let mut cursor = 0;
@@ -1170,7 +1320,11 @@ impl EmojiTexture {
         let total_texture_bytes = host.byte_len() as u64;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("emoji sheet"),
-            size: wgpu::Extent3d { width: host.sheet.layer_w, height: host.sheet.layer_h, depth_or_array_layers: host.sheet.layers },
+            size: wgpu::Extent3d {
+                width: host.sheet.layer_w,
+                height: host.sheet.layer_h,
+                depth_or_array_layers: host.sheet.layers,
+            },
             mip_level_count: host.mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1192,7 +1346,8 @@ impl EmojiTexture {
             let dest_ptr = mapped.slice(..).as_raw_element_ptr().as_ptr();
             // SAFETY: the staging buffer was created mapped, `total_texture_bytes`
             // = `host.byte_len()` long, and this scope's mapping is its only view.
-            let dst = unsafe { std::slice::from_raw_parts_mut(dest_ptr, total_texture_bytes as usize) };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(dest_ptr, total_texture_bytes as usize) };
             host.copy_into(dst);
         }
         let (sheet, mip_levels) = (&host.sheet, host.mip_levels);
@@ -1205,7 +1360,11 @@ impl EmojiTexture {
         for layer in 0..sheet.layers {
             let (mut w, mut h) = (sheet.layer_w, sheet.layer_h);
             for level in 0..mip_levels {
-                assert!((w * 4).is_multiple_of(UPLOAD_PITCH_ALIGN), "emoji mip {level}: pitch {} not aligned", w * 4);
+                assert!(
+                    (w * 4).is_multiple_of(UPLOAD_PITCH_ALIGN),
+                    "emoji mip {level}: pitch {} not aligned",
+                    w * 4
+                );
                 let bytes = (w * h * 4) as u64;
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
@@ -1219,10 +1378,18 @@ impl EmojiTexture {
                     wgpu::TexelCopyTextureInfo {
                         texture: &texture,
                         mip_level: level,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
                 );
                 buffer_offset += bytes;
                 w /= 2;
@@ -1238,7 +1405,10 @@ impl EmojiTexture {
             mip_levels,
             t0.elapsed().as_secs_f64() * 1e3,
         );
-        Self { texture, texture_bytes }
+        Self {
+            texture,
+            texture_bytes,
+        }
     }
 }
 
@@ -1275,9 +1445,18 @@ impl SlugTexels {
     pub fn read(path: &Path, magic: &str) -> Self {
         let words = read_words(path);
         check_magic(&words, magic, path);
-        assert!(words.len() >= 8, "{}: shorter than its 8-word header", path.display());
+        assert!(
+            words.len() >= 8,
+            "{}: shorter than its 8-word header",
+            path.display()
+        );
         let texels = Self { words };
-        assert_eq!(texels.width(), ATLAS_TEX_WIDTH, "{}: texture width", path.display());
+        assert_eq!(
+            texels.width(),
+            ATLAS_TEX_WIDTH,
+            "{}: texture width",
+            path.display()
+        );
         assert_eq!(
             texels.payload().len(),
             (texels.width() * texels.height() * 4) as usize,
@@ -1308,9 +1487,13 @@ impl SlugTexels {
 }
 
 fn read_words(path: &Path) -> Vec<u32> {
-    let bytes = std::fs::read(path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    assert!(bytes.len().is_multiple_of(4), "{}: not a u32 array", path.display());
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert!(
+        bytes.len().is_multiple_of(4),
+        "{}: not a u32 array",
+        path.display()
+    );
     #[cfg(target_endian = "little")]
     {
         match bytemuck::try_cast_vec(bytes) {
@@ -1334,9 +1517,15 @@ fn read_words(path: &Path) -> Vec<u32> {
 
 fn check_magic(words: &[u32], expected: &str, path: &Path) {
     let magic = words.first().copied().unwrap_or(0);
-    let exp = u32::from_le_bytes(expected.as_bytes().try_into().expect("magic constants are exactly 4 ASCII bytes"));
+    let exp = u32::from_le_bytes(
+        expected
+            .as_bytes()
+            .try_into()
+            .expect("magic constants are exactly 4 ASCII bytes"),
+    );
     assert_eq!(
-        magic, exp,
+        magic,
+        exp,
         "{}: bad magic 0x{magic:08x}, expected {expected}",
         path.display()
     );
@@ -1412,14 +1601,22 @@ impl Atlas {
             });
             let h_emoji = s.spawn(|| EmojiLevels::load(emoji_sheet));
             let trie = TrieTable::load(dir);
-            (h_bins.join().expect("bins read"), trie, h_emoji.join().expect("emoji sheet load"))
+            (
+                h_bins.join().expect("bins read"),
+                trie,
+                h_emoji.join().expect("emoji sheet load"),
+            )
         });
 
         let metrics = trie.metrics;
 
         // --- glyphmap/glyphs slot-count agreement --------------------------
         let slot_count = trie.slot_count;
-        assert_eq!(slot_count, glyphmap.count(), "glyphmap/glyphs slot count mismatch");
+        assert_eq!(
+            slot_count,
+            glyphmap.count(),
+            "glyphmap/glyphs slot count mismatch"
+        );
 
         log::info!(
             "atlas: {} slots, {} curves ({}x{}), {} mapped codepoints, fonts upem={} cell={}fu em={}fu",
@@ -1445,7 +1642,15 @@ impl Atlas {
         );
         let glyph_advances = slot_advances(&trie);
 
-        Self { curves, glyphmap, metrics, trie, emoji, slot_ink, glyph_advances }
+        Self {
+            curves,
+            glyphmap,
+            metrics,
+            trie,
+            emoji,
+            slot_ink,
+            glyph_advances,
+        }
     }
 
     /// Codepoint → trie entry (the two dependent loads of FORMAT.md).
@@ -1462,13 +1667,19 @@ mod emoji_sheet_tests {
     /// The third texel is fully transparent BLUE — the case a straight-alpha
     /// box filter gets wrong.
     const PNG_2X2: [u8; 78] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d,
-        0x24, 0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
-        0x1f, 0x08, 0x1b, 0x18, 0xc0, 0xf4, 0xff, 0xff, 0xff, 0x01, 0x3f, 0xd7, 0x08, 0x79, 0x6e, 0x0c,
-        0xe2, 0x91, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72,
+        0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x08, 0x1b, 0x18, 0xc0, 0xf4, 0xff, 0xff, 0xff, 0x01, 0x3f, 0xd7,
+        0x08, 0x79, 0x6e, 0x0c, 0xe2, 0x91, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
     ];
-    const TEXELS: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 0], [255, 255, 255, 255]];
+    const TEXELS: [[u8; 4]; 4] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 128],
+        [0, 0, 255, 0],
+        [255, 255, 255, 255],
+    ];
 
     /// A G3ES blob with `n` copies of the 2×2 PNG as cells, laid 32 per row
     /// (32 × 2 px = 64 px, the pitch alignment), one layer.
@@ -1498,7 +1709,8 @@ mod emoji_sheet_tests {
             .collect();
         let cps = [0x41u32, 10, 0x1F600, 11];
         let names: Vec<u32> = (0..=n).collect(); // offsets + blob len 0
-        let tables = SHEET_HEADER_WORDS as u32 + cells.len() as u32 + cps.len() as u32 + names.len() as u32;
+        let tables =
+            SHEET_HEADER_WORDS as u32 + cells.len() as u32 + cps.len() as u32 + names.len() as u32;
         hdr[24] = tables * 4;
         hdr[25] = 78 * n;
         for (i, w) in hdr.iter_mut().skip(32).enumerate() {
@@ -1517,7 +1729,16 @@ mod emoji_sheet_tests {
     #[test]
     fn parses_a_synthetic_sheet_and_hands_back_the_png() {
         let sheet = EmojiSheet::parse(&synthetic(3, b"G3ES"), "synthetic");
-        assert_eq!((sheet.cell_w, sheet.cell_h, sheet.layers, sheet.layer_w, sheet.layer_h), (2, 2, 1, 64, 2));
+        assert_eq!(
+            (
+                sheet.cell_w,
+                sheet.cell_h,
+                sheet.layers,
+                sheet.layer_w,
+                sheet.layer_h
+            ),
+            (2, 2, 1, 64, 2)
+        );
         assert_eq!(sheet.cells.len(), 3);
         assert_eq!(sheet.cells[2].glyph_id, 12);
         assert_eq!((sheet.cells[2].x, sheet.cells[2].y), (4, 0));
@@ -1544,8 +1765,15 @@ mod emoji_sheet_tests {
         let a = [1.0f64, 128.0 / 255.0, 0.0, 1.0];
         let lin = |b: u8| (b as f64 / 255.0).powf(2.2);
         let want_r = (lin(255) * a[0] + lin(255) * a[3]) / a.iter().sum::<f64>();
-        assert!((ink[0][0] as f64 - want_r).abs() < 1e-5, "mean r {} vs {want_r}", ink[0][0]);
-        assert!((ink[0][2] as f64 - lin(255) * a[3] / a.iter().sum::<f64>()).abs() < 1e-5, "transparent blue must not count");
+        assert!(
+            (ink[0][0] as f64 - want_r).abs() < 1e-5,
+            "mean r {} vs {want_r}",
+            ink[0][0]
+        );
+        assert!(
+            (ink[0][2] as f64 - lin(255) * a[3] / a.iter().sum::<f64>()).abs() < 1e-5,
+            "transparent blue must not count"
+        );
         assert!((ink[0][3] as f64 - a.iter().sum::<f64>() / 4.0).abs() < 1e-6);
         assert_eq!(ink.len(), 3);
         let l = &layers[0];
@@ -1558,7 +1786,11 @@ mod emoji_sheet_tests {
         assert_eq!(texel(1, 1), TEXELS[3]);
         assert_eq!(texel(4, 1), TEXELS[2]);
         assert_eq!(texel(5, 1), TEXELS[3]);
-        assert_eq!(texel(6, 0), [0, 0, 0, 0], "padding past the last cell stays clear");
+        assert_eq!(
+            texel(6, 0),
+            [0, 0, 0, 0],
+            "padding past the last cell stays clear"
+        );
     }
 
     /// The transparent blue texel must contribute nothing to the average's
@@ -1598,7 +1830,10 @@ mod trie_v2_tests {
         let a_slow = t.lookup(0x41);
         let em = t.metrics.em_height_fu;
         assert_eq!(a_fast.glyph_id, a_slow.glyph_id);
-        assert_eq!(a_fast.advance, crate::text::fu_to_world(a_slow.advance_fu, em));
+        assert_eq!(
+            a_fast.advance,
+            crate::text::fu_to_world(a_slow.advance_fu, em)
+        );
         assert!(!a_fast.is_newline);
 
         let nl_fast = t.ascii_table[b'\n' as usize].expect("Newline fast entry exists");
@@ -1621,15 +1856,24 @@ mod trie_v2_tests {
             .collect();
         firsts.sort_unstable();
         firsts.dedup();
-        let flagged: Vec<u8> = (0..=255u8).filter(|&b| t.fast_byte_table[b as usize].seq_lead).collect();
+        let flagged: Vec<u8> = (0..=255u8)
+            .filter(|&b| t.fast_byte_table[b as usize].seq_lead)
+            .collect();
         assert_eq!(flagged, firsts);
-        assert_eq!(flagged, b"#*0123456789".to_vec(), "today's atlas: the keycap bases");
+        assert_eq!(
+            flagged,
+            b"#*0123456789".to_vec(),
+            "today's atlas: the keycap bases"
+        );
     }
 
     #[test]
     fn family_sequence_resolves_to_its_slot() {
         let t = load();
-        assert!(!t.sequences.is_empty(), "the v2 sequence section is present");
+        assert!(
+            !t.sequences.is_empty(),
+            "the v2 sequence section is present"
+        );
         // The check_atlas.py pin, checked on this side too: the family's
         // slot moves only if the sheet's sequence table does.
         let fam = [0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467];
@@ -1650,9 +1894,17 @@ mod trie_v2_tests {
         let bit = |b: u32| 1 << b;
         assert_eq!(t.class_of(0x200D) & bit(1), bit(1), "ZWJ");
         assert_eq!(t.class_of(0x1F1E6) & bit(2), bit(2), "regional indicator");
-        assert_eq!(t.class_of(0x1F600) & bit(11), bit(11), "extended pictographic");
+        assert_eq!(
+            t.class_of(0x1F600) & bit(11),
+            bit(11),
+            "extended pictographic"
+        );
         assert_eq!(t.class_of(0xFE0F) & bit(0), bit(0), "VS16 is Extend");
-        assert_eq!(t.class_of(0x1F3FB) & (bit(0) | bit(12)), bit(0) | bit(12), "skin tone is Extend+Modifier");
+        assert_eq!(
+            t.class_of(0x1F3FB) & (bit(0) | bit(12)),
+            bit(0) | bit(12),
+            "skin tone is Extend+Modifier"
+        );
         assert_eq!(t.class_of(0x0A) & bit(3), bit(3), "LF is Control");
         assert_eq!(t.class_of(0x41), 0, "'A' is Other");
         assert_eq!(t.class_of(0x110000), 0, "past the last scalar is Other");

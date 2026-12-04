@@ -43,7 +43,9 @@ impl DirtyBits {
 
     pub fn contains(&self, row: u32) -> bool {
         let row = row as usize;
-        self.bits.get(row / BITS).is_some_and(|w| w & (1 << (row % BITS)) != 0)
+        self.bits
+            .get(row / BITS)
+            .is_some_and(|w| w & (1 << (row % BITS)) != 0)
     }
 
     /// How many rows are marked.
@@ -106,7 +108,10 @@ mod tests {
         }
         assert_eq!(fresh, 7);
         assert_eq!(d.len(), 7);
-        assert_eq!(d.iter().collect::<Vec<_>>(), [0, 3, 63, 64, 4095, 4096, 70_000]);
+        assert_eq!(
+            d.iter().collect::<Vec<_>>(),
+            [0, 3, 63, 64, 4095, 4096, 70_000]
+        );
         assert!(d.contains(4096) && !d.contains(4097));
         d.clear();
         assert!(d.is_empty());

@@ -162,8 +162,16 @@ pub(crate) fn parse_hex_color(hex: &str) -> Option<egui::Color32> {
 /// headless [`egui::RawInput`] leaves `screen_rect` unbounded.
 pub(crate) fn safe_viewport_rect(ctx: &egui::Context) -> egui::Rect {
     let raw = ctx.input(|i| i.viewport_rect());
-    let min_x = if raw.min.x.is_finite() { raw.min.x } else { 0.0 };
-    let min_y = if raw.min.y.is_finite() { raw.min.y } else { 0.0 };
+    let min_x = if raw.min.x.is_finite() {
+        raw.min.x
+    } else {
+        0.0
+    };
+    let min_y = if raw.min.y.is_finite() {
+        raw.min.y
+    } else {
+        0.0
+    };
     let w = if raw.width().is_finite() && raw.width() > 0.0 && raw.width() < 32_768.0 {
         raw.width()
     } else {
@@ -208,42 +216,80 @@ pub(crate) fn paint_chrome_icon(
     match icon {
         ChromeIcon::DockLeft => {
             let x_bar = c.x - 4.5;
-            painter.line_segment([egui::pos2(x_bar, c.y - 4.5), egui::pos2(x_bar, c.y + 4.5)], stroke);
-            painter.line_segment([egui::pos2(c.x + 4.5, c.y), egui::pos2(x_bar + 1.5, c.y)], stroke);
             painter.line_segment(
-                [egui::pos2(x_bar + 4.0, c.y - 2.6), egui::pos2(x_bar + 1.4, c.y)],
+                [egui::pos2(x_bar, c.y - 4.5), egui::pos2(x_bar, c.y + 4.5)],
                 stroke,
             );
             painter.line_segment(
-                [egui::pos2(x_bar + 4.0, c.y + 2.6), egui::pos2(x_bar + 1.4, c.y)],
+                [egui::pos2(c.x + 4.5, c.y), egui::pos2(x_bar + 1.5, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x_bar + 4.0, c.y - 2.6),
+                    egui::pos2(x_bar + 1.4, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x_bar + 4.0, c.y + 2.6),
+                    egui::pos2(x_bar + 1.4, c.y),
+                ],
                 stroke,
             );
         }
         ChromeIcon::DockFloat => {
             let r = egui::Rect::from_center_size(c, egui::vec2(9.5, 8.0));
-            painter.rect_stroke(r, egui::CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                r,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             painter.line_segment(
-                [egui::pos2(r.left(), r.top() + 2.5), egui::pos2(r.right(), r.top() + 2.5)],
+                [
+                    egui::pos2(r.left(), r.top() + 2.5),
+                    egui::pos2(r.right(), r.top() + 2.5),
+                ],
                 stroke,
             );
         }
         ChromeIcon::DockRight => {
             let x_bar = c.x + 4.5;
-            painter.line_segment([egui::pos2(x_bar, c.y - 4.5), egui::pos2(x_bar, c.y + 4.5)], stroke);
-            painter.line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(x_bar - 1.5, c.y)], stroke);
             painter.line_segment(
-                [egui::pos2(x_bar - 4.0, c.y - 2.6), egui::pos2(x_bar - 1.4, c.y)],
+                [egui::pos2(x_bar, c.y - 4.5), egui::pos2(x_bar, c.y + 4.5)],
                 stroke,
             );
             painter.line_segment(
-                [egui::pos2(x_bar - 4.0, c.y + 2.6), egui::pos2(x_bar - 1.4, c.y)],
+                [egui::pos2(c.x - 4.5, c.y), egui::pos2(x_bar - 1.5, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x_bar - 4.0, c.y - 2.6),
+                    egui::pos2(x_bar - 1.4, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x_bar - 4.0, c.y + 2.6),
+                    egui::pos2(x_bar - 1.4, c.y),
+                ],
                 stroke,
             );
         }
         ChromeIcon::Close => {
             let d = 3.6;
-            painter.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], stroke);
-            painter.line_segment([egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
+                stroke,
+            );
         }
         ChromeIcon::ChevronRight => {
             painter.add(egui::Shape::convex_polygon(
@@ -269,7 +315,13 @@ pub(crate) fn paint_chrome_icon(
         }
         ChromeIcon::AgentView => {
             for dy in [-3.2_f32, 0.0, 3.2] {
-                painter.line_segment([egui::pos2(c.x - 4.0, c.y + dy), egui::pos2(c.x + 4.0, c.y + dy)], stroke);
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x - 4.0, c.y + dy),
+                        egui::pos2(c.x + 4.0, c.y + dy),
+                    ],
+                    stroke,
+                );
             }
         }
         ChromeIcon::LeaveGroup => {
@@ -284,19 +336,34 @@ pub(crate) fn paint_chrome_icon(
             painter.circle_stroke(c, 3.8, stroke);
         }
         ChromeIcon::HideDash => {
-            painter.line_segment([egui::pos2(c.x - 3.8, c.y), egui::pos2(c.x + 3.8, c.y)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 3.8, c.y), egui::pos2(c.x + 3.8, c.y)],
+                stroke,
+            );
         }
         ChromeIcon::Minus => {
-            painter.line_segment([egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)],
+                stroke,
+            );
         }
         ChromeIcon::Plus => {
-            painter.line_segment([egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)], stroke);
-            painter.line_segment([egui::pos2(c.x, c.y - 3.5), egui::pos2(c.x, c.y + 3.5)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 3.5), egui::pos2(c.x, c.y + 3.5)],
+                stroke,
+            );
         }
         ChromeIcon::Ungroup => {
             painter.circle_stroke(c, 4.0, stroke);
             painter.line_segment(
-                [egui::pos2(c.x - 2.8, c.y + 2.8), egui::pos2(c.x + 2.8, c.y - 2.8)],
+                [
+                    egui::pos2(c.x - 2.8, c.y + 2.8),
+                    egui::pos2(c.x + 2.8, c.y - 2.8),
+                ],
                 stroke,
             );
         }
@@ -359,14 +426,7 @@ pub(crate) fn dock_buttons(
         *side = DockSide::Left;
         out.push(format!("{verb} left"));
     }
-    if chrome_icon_btn(
-        ui,
-        ChromeIcon::DockFloat,
-        "float",
-        *side == DockSide::Float,
-    )
-    .clicked()
-    {
+    if chrome_icon_btn(ui, ChromeIcon::DockFloat, "float", *side == DockSide::Float).clicked() {
         *side = DockSide::Float;
         out.push(format!("{verb} float"));
     }
@@ -408,8 +468,7 @@ pub fn render_egui_offscreen_to_png(
 
     let logical_w = (width as f32) / pixels_per_point;
     let logical_h = (height as f32) / pixels_per_point;
-    let screen_rect =
-        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
 
     let size = wgpu::Extent3d {
         width,
@@ -564,7 +623,10 @@ mod tests {
     fn format_verb_line_round_trips_through_command_router_parse_line() {
         let plain = vec!["wall.reveal".to_string(), "term-3".to_string()];
         assert_eq!(format_verb_line(&plain), "wall.reveal term-3");
-        assert_eq!(CommandRouter::<()>::parse_line(&format_verb_line(&plain)), plain);
+        assert_eq!(
+            CommandRouter::<()>::parse_line(&format_verb_line(&plain)),
+            plain
+        );
 
         let spaced = vec![
             "wall.rename".to_string(),
@@ -627,16 +689,15 @@ mod tests {
         // The sidebar's one list: a group over two hosts (a local agent in
         // its `gx-` terminal, a hidden shell, another host's agent in an
         // attach terminal), a folded group, and agents with no terminal.
-        let sb_terminal = |id: &str, name: &str, group: Option<&str>, attached: Option<&str>| {
-            SidebarTerminal {
+        let sb_terminal =
+            |id: &str, name: &str, group: Option<&str>, attached: Option<&str>| SidebarTerminal {
                 id: id.to_string(),
                 name: name.to_string(),
                 group: group.map(str::to_string),
                 hidden: false,
                 attached: attached.map(str::to_string),
                 agent_view_open: false,
-            }
-        };
+            };
         let raw_sb = CoreSidebarInput {
             terminals: vec![
                 SidebarTerminal {
@@ -771,7 +832,10 @@ mod tests {
             },
             &out_path,
         );
-        assert!(out_path.exists(), "expected panel proof PNG at {out_path:?}");
+        assert!(
+            out_path.exists(),
+            "expected panel proof PNG at {out_path:?}"
+        );
         let img = image::open(&out_path).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (1280, 800));
         // Left docked sidebar (x=100, y=100) and centered palette (x=640, y=200) must differ from clear background.

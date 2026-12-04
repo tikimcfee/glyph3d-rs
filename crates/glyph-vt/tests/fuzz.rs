@@ -165,7 +165,8 @@ fn assert_screen_invariants(case_id: usize, vt: &Vt, screen: &Screen) {
                     "case {case_id}: wide head at ({c}, {r}) not followed by width-0 tail"
                 );
                 assert_eq!(
-                    tail.content, 0,
+                    tail.content,
+                    0,
                     "case {case_id}: wide tail at ({}, {r}) has non-zero content",
                     c + 1
                 );
@@ -354,27 +355,14 @@ fn push_adversarial_fragment(rng: &mut Rng, out: &mut Vec<u8>) {
         // 9: ESC sequences (DECSC/DECRC, IND, NEL, RI, SS2/SS3, charsets, DECALN, DECSTR, RIS).
         9 => {
             const ESCS: &[&[u8]] = &[
-                b"\x1b7",
-                b"\x1b8",
-                b"\x1bD",
-                b"\x1bE",
-                b"\x1bH",
-                b"\x1bM",
-                b"\x1bN",
-                b"\x1bO",
-                b"\x1b#8",
-                b"\x1b(0",
-                b"\x1b)B",
-                b"\x1b[!p",
-                b"\x1bc",
+                b"\x1b7", b"\x1b8", b"\x1bD", b"\x1bE", b"\x1bH", b"\x1bM", b"\x1bN", b"\x1bO",
+                b"\x1b#8", b"\x1b(0", b"\x1b)B", b"\x1b[!p", b"\x1bc",
             ];
             out.extend_from_slice(ESCS[rng.gen_range(ESCS.len())]);
         }
         // 10: Queries (DSR/CPR under origin, DA, DECRQM, XTWINOPS, OSC ?).
         10 => {
-            out.extend_from_slice(
-                b"\x1b[6n\x1b[?6n\x1b[c\x1b[?25$p\x1b[18t\x1b]10;?\x07\x1b[?u",
-            );
+            out.extend_from_slice(b"\x1b[6n\x1b[?6n\x1b[c\x1b[?25$p\x1b[18t\x1b]10;?\x07\x1b[?u");
         }
         // 11: Raw random noise burst.
         _ => {

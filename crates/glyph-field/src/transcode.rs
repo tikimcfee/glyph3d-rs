@@ -29,7 +29,10 @@ pub enum SlotSource<'a> {
     /// The engine's neutral records on the host, possibly in several slices
     /// that concatenate to the glyph sequence. The mode transcodes them into
     /// blocks.
-    Host { slices: Vec<&'a [GlyphInstance]>, glyph_count: usize },
+    Host {
+        slices: Vec<&'a [GlyphInstance]>,
+        glyph_count: usize,
+    },
 }
 
 /// How a mode turns one engine record into its slot.
@@ -136,7 +139,11 @@ impl ChunkSources<'_> {
 /// mapped slices): the two chunkings do not in general coincide, and a
 /// straddling range must transcode bit-identically to a contiguous one (the
 /// transcode is per record).
-fn chunk_sources<'s>(slices: &[&'s [GlyphInstance]], chunk_counts: &[u32], chunk_cap: usize) -> Vec<ChunkSources<'s>> {
+fn chunk_sources<'s>(
+    slices: &[&'s [GlyphInstance]],
+    chunk_counts: &[u32],
+    chunk_cap: usize,
+) -> Vec<ChunkSources<'s>> {
     let mut ac = 0usize;
     let mut arena_base = 0usize;
     chunk_counts
@@ -145,7 +152,11 @@ fn chunk_sources<'s>(slices: &[&'s [GlyphInstance]], chunk_counts: &[u32], chunk
         .map(|(i, &count)| {
             let first = i * chunk_cap;
             let need_end = first + count as usize;
-            let mut chunk = ChunkSources { pieces: Vec::new(), written: 0, count: count as usize };
+            let mut chunk = ChunkSources {
+                pieces: Vec::new(),
+                written: 0,
+                count: count as usize,
+            };
             while chunk.written < chunk.count && ac < slices.len() {
                 let c = slices[ac];
                 if arena_base + c.len() <= first {
@@ -184,7 +195,9 @@ pub fn transcode_host_slots<T: Transcode>(
         "a host block is u32 words: the slot must be whole words, aligned to at most 4"
     );
     let mut slots = HostSlots::zeroed(glyph_count, block_slots, slot_bytes / 4);
-    let counts: Vec<u32> = (0..slots.blocks().len()).map(|k| slots.block_len(k) as u32).collect();
+    let counts: Vec<u32> = (0..slots.blocks().len())
+        .map(|k| slots.block_len(k) as u32)
+        .collect();
     let sources = chunk_sources(slices, &counts, block_slots);
     for (block, chunk) in slots.block_words_mut().into_iter().zip(&sources) {
         // SAFETY: the block holds exactly `chunk.count` slots (its words are

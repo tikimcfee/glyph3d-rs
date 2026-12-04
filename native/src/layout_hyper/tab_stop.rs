@@ -34,7 +34,10 @@ impl TabStops {
     /// Stops of `width`, counted in `cell_advance`.
     #[inline(always)]
     pub(crate) fn new(width: TabWidth, cell_advance: f32) -> Self {
-        Self { width, cell_advance }
+        Self {
+            width,
+            cell_advance,
+        }
     }
 
     /// Whether a tab can span more than one cell.
@@ -61,7 +64,10 @@ impl TabStops {
     #[inline(always)]
     fn tab(self, line_cells: u64) -> (f32, f64) {
         let cells = self.width.tab_cells(line_cells);
-        (cells as f32 * self.cell_advance, cells as f64 * self.cell_advance as f64)
+        (
+            cells as f32 * self.cell_advance,
+            cells as f64 * self.cell_advance as f64,
+        )
     }
 }
 
@@ -70,7 +76,11 @@ impl TabStops {
 #[inline(always)]
 pub(crate) fn line_cells(line_advance: f64, cell_advance: f32) -> u64 {
     let cells = line_advance / cell_advance as f64;
-    debug_assert_eq!(cells, cells.round(), "a line advance of {line_advance} is not whole cells of {cell_advance}");
+    debug_assert_eq!(
+        cells,
+        cells.round(),
+        "a line advance of {line_advance} is not whole cells of {cell_advance}"
+    );
     cells.round() as u64
 }
 
@@ -84,13 +94,25 @@ mod tests {
     fn every_trie_advance_is_whole_cells() {
         let trie = crate::default_trie();
         let cell = trie.metrics.advance_fu as i32;
-        assert_eq!(trie.bitmap_advance_fu, 2 * cell, "the bitmap advance is two cells");
+        assert_eq!(
+            trie.bitmap_advance_fu,
+            2 * cell,
+            "the bitmap advance is two cells"
+        );
         let mut distinct = std::collections::BTreeSet::new();
         for cp in 0u32..0x11_0000 {
             let e = trie.lookup(cp);
-            assert_eq!(e.advance_fu % cell, 0, "U+{cp:04X} advance {} fu is not whole cells", e.advance_fu);
+            assert_eq!(
+                e.advance_fu % cell,
+                0,
+                "U+{cp:04X} advance {} fu is not whole cells",
+                e.advance_fu
+            );
             distinct.insert(e.advance_fu / cell);
         }
-        assert!(distinct.iter().all(|&c| (0..=2).contains(&c)), "advances in cells: {distinct:?}");
+        assert!(
+            distinct.iter().all(|&c| (0..=2).contains(&c)),
+            "advances in cells: {distinct:?}"
+        );
     }
 }

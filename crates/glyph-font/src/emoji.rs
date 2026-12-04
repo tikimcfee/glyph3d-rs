@@ -79,7 +79,9 @@ impl EmojiSheetIndex {
     /// Parse the cell, codepoint, and sequence tables from raw `G3ES` bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, EmojiSheetError> {
         if bytes.len() < G3ES_HEADER_WORDS * 4 {
-            return Err(EmojiSheetError::Invalid("shorter than 160-byte G3ES header"));
+            return Err(EmojiSheetError::Invalid(
+                "shorter than 160-byte G3ES header",
+            ));
         }
         if &bytes[0..4] != G3ES_MAGIC {
             return Err(EmojiSheetError::Invalid("bad magic (expected G3ES)"));
@@ -120,9 +122,8 @@ impl EmojiSheetIndex {
             cell_glyph_ids.push(word(at));
             at += G3ES_CELL_STRIDE;
         }
-        let cell_of_glyph = |gid: u32| -> Option<u32> {
-            cell_glyph_ids.binary_search(&gid).ok().map(|i| i as u32)
-        };
+        let cell_of_glyph =
+            |gid: u32| -> Option<u32> { cell_glyph_ids.binary_search(&gid).ok().map(|i| i as u32) };
 
         // Codepoint table: `[cp, gid]` sorted by cp. Keep only entries that have a bitmap cell.
         let mut codepoints = Vec::with_capacity(cp_count);

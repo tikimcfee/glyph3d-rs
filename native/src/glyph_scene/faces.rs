@@ -33,12 +33,19 @@ use crate::library::FaceSpec;
 /// page size. For the library's sheets, which never rotate, every product
 /// is with 1 or 0 and every sum is with 0 except the offset's, so the
 /// instance comes out bit for bit as bevy's extraction made it.
-pub(crate) fn face_instance(sheet: &glyph_scene_graph::Similarity, spec: &FaceSpec) -> MeshInstance {
+pub(crate) fn face_instance(
+    sheet: &glyph_scene_graph::Similarity,
+    spec: &FaceSpec,
+) -> MeshInstance {
     let s = sheet.scale;
     let q = sheet.rotation;
     let off = [0.0, 0.0, -spec.gap];
     let r = glyph_scene_graph::transform::rotate(q, [off[0] * s, off[1] * s, off[2] * s]);
-    let t = [sheet.translation[0] + r[0], sheet.translation[1] + r[1], sheet.translation[2] + r[2]];
+    let t = [
+        sheet.translation[0] + r[0],
+        sheet.translation[1] + r[1],
+        sheet.translation[2] + r[2],
+    ];
     let (x2, y2, z2) = (q[0] + q[0], q[1] + q[1], q[2] + q[2]);
     let (xx, xy, xz) = (q[0] * x2, q[0] * y2, q[0] * z2);
     let (yy, yz, zz) = (q[1] * y2, q[1] * z2, q[2] * z2);
@@ -84,7 +91,11 @@ impl LibraryFaces {
     /// writes every face.
     pub(crate) fn new(spec: &FaceSpec, sheet_slots: &[u32]) -> Self {
         let count = sheet_slots.len();
-        let slots = sheet_slots.iter().map(|&s| s as usize + 1).max().unwrap_or(0);
+        let slots = sheet_slots
+            .iter()
+            .map(|&s| s as usize + 1)
+            .max()
+            .unwrap_or(0);
         let mut face_of_slot = vec![NONE; slots];
         for (k, &s) in sheet_slots.iter().enumerate() {
             face_of_slot[s as usize] = k as u32;
@@ -106,7 +117,9 @@ impl LibraryFaces {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("library face instances"),
             size: (self.sheets.len().max(1) * std::mem::size_of::<MeshInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }
@@ -123,7 +136,9 @@ impl LibraryFaces {
         let mut image = self.image.borrow_mut();
         let mut changed = Vec::new();
         for slot in plan.slots(t) {
-            let Some(&k) = self.face_of_slot.get(slot as usize) else { continue };
+            let Some(&k) = self.face_of_slot.get(slot as usize) else {
+                continue;
+            };
             if k == NONE {
                 continue;
             }
@@ -139,7 +154,11 @@ impl LibraryFaces {
             self.generation.set(self.generation.get() + 1);
         }
         let bytes = run_rows(&runs) * std::mem::size_of::<MeshInstance>();
-        self.last.set(UploadCost { rows: changed.len(), bytes, ms: t0.elapsed().as_secs_f64() * 1e3 });
+        self.last.set(UploadCost {
+            rows: changed.len(),
+            bytes,
+            ms: t0.elapsed().as_secs_f64() * 1e3,
+        });
         runs
     }
 
@@ -183,7 +202,11 @@ mod tests {
     fn the_gpu_tables_hold_the_rows_and_faces_the_tree_composes() {
         let ctx = crate::gpu::test_device::context();
         let s = &crate::config::settings().library;
-        let file = |p: &str, w: f32, h: f32| LibFile { rel_path: p.to_string(), ink_min: [0.0, -h, -3.0], ink_max: [w, 0.0, 0.0] };
+        let file = |p: &str, w: f32, h: f32| LibFile {
+            rel_path: p.to_string(),
+            ink_min: [0.0, -h, -3.0],
+            ink_max: [w, 0.0, 0.0],
+        };
         let files = vec![
             file("a.rs", 41.3, 17.9),
             file("src/b.rs", 512.7, 1033.1),
@@ -192,17 +215,25 @@ mod tests {
             file("src/deep/z.md", 13.37, 900.0),
             file("docs/readme.md", 77.7, 66.6),
         ];
-        let tints: Vec<[f32; 3]> = (0..files.len()).map(|i| [0.15 * i as f32, 0.5, 0.9]).collect();
+        let tints: Vec<[f32; 3]> = (0..files.len())
+            .map(|i| [0.15 * i as f32, 0.5, 0.9])
+            .collect();
         let mut lib = Library::new(files.clone(), s);
         let n = files.len();
         let table = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test group table"),
             size: (n * std::mem::size_of::<GroupRow>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let start: Vec<GroupRow> = tints.iter().map(|t| GroupRow::tinted([0.0; 3], *t)).collect();
-        ctx.queue.write_buffer(&table, 0, bytemuck::cast_slice(&start));
+        let start: Vec<GroupRow> = tints
+            .iter()
+            .map(|t| GroupRow::tinted([0.0; 3], *t))
+            .collect();
+        ctx.queue
+            .write_buffer(&table, 0, bytemuck::cast_slice(&start));
         let mut g = GroupNodes::new(&start);
         let file_nodes: Vec<NodeHandle> = (0..n as u32).map(|i| g.node(i).unwrap()).collect();
         let root = g.root();
@@ -215,24 +246,49 @@ mod tests {
 
         let frame = |g: &GroupNodes| {
             let (plan, rows) = g.prepare();
-            write_runs(&ctx.queue, &table, bytemuck::cast_slice(&g.rows()), std::mem::size_of::<GroupRow>(), &rows);
+            write_runs(
+                &ctx.queue,
+                &table,
+                bytemuck::cast_slice(&g.rows()),
+                std::mem::size_of::<GroupRow>(),
+                &rows,
+            );
             let runs = faces.prepare(&g.tables(), &plan);
-            write_runs(&ctx.queue, &face_buf, bytemuck::cast_slice(&faces.image()), std::mem::size_of::<MeshInstance>(), &runs);
-            (g.last_flush().0.bytes, faces.last_update().bytes * usize::from(!runs.is_empty()))
+            write_runs(
+                &ctx.queue,
+                &face_buf,
+                bytemuck::cast_slice(&faces.image()),
+                std::mem::size_of::<MeshInstance>(),
+                &runs,
+            );
+            (
+                g.last_flush().0.bytes,
+                faces.last_update().bytes * usize::from(!runs.is_empty()),
+            )
         };
         let check = |g: &GroupNodes, what: &str| {
             let (rows_up, faces_up) = frame(g);
-            assert!(rows_up > 0 && faces_up > 0, "{what}: something moved ({rows_up} B of rows, {faces_up} B of faces)");
-            let rows: Vec<GroupRow> = bytemuck::cast_slice(&read_buffer(&ctx, &table, (n * 96) as u64)).to_vec();
+            assert!(
+                rows_up > 0 && faces_up > 0,
+                "{what}: something moved ({rows_up} B of rows, {faces_up} B of faces)"
+            );
+            let rows: Vec<GroupRow> =
+                bytemuck::cast_slice(&read_buffer(&ctx, &table, (n * 96) as u64)).to_vec();
             let want = crate::library::seated_rows(&g.tables(), &nodes, &tints);
             for (i, (a, b)) in rows.iter().zip(&want).enumerate() {
-                let (a, b): (&[u32; 24], &[u32; 24]) = (bytemuck::cast_ref(&a.cols), bytemuck::cast_ref(&b.cols));
+                let (a, b): (&[u32; 24], &[u32; 24]) =
+                    (bytemuck::cast_ref(&a.cols), bytemuck::cast_ref(&b.cols));
                 assert_eq!(a[..16], b[..16], "{what}: file {i}'s group row on the GPU");
             }
-            let got: Vec<MeshInstance> = bytemuck::cast_slice(&read_buffer(&ctx, &face_buf, (n * 80) as u64)).to_vec();
+            let got: Vec<MeshInstance> =
+                bytemuck::cast_slice(&read_buffer(&ctx, &face_buf, (n * 80) as u64)).to_vec();
             for (i, (a, &sheet)) in got.iter().zip(&nodes.sheet).enumerate() {
                 let b = face_instance(&g.tables().world(sheet).unwrap().0, &spec);
-                assert_eq!(bytemuck::bytes_of(a), bytemuck::bytes_of(&b), "{what}: face {i} on the GPU {a:?}, composed {b:?}");
+                assert_eq!(
+                    bytemuck::bytes_of(a),
+                    bytemuck::bytes_of(&b),
+                    "{what}: face {i} on the GPU {a:?}, composed {b:?}"
+                );
             }
         };
         check(&g, "seated");
@@ -244,7 +300,19 @@ mod tests {
         check(&g, "mid splay");
         let zone = lib.zone_node("dir:src/deep").unwrap();
         let l = g.tables().local(zone).unwrap();
-        g.tables_mut().set_local(zone, Similarity { translation: [l.translation[0] + 13.25, l.translation[1] - 7.5, l.translation[2]], ..l }).unwrap();
+        g.tables_mut()
+            .set_local(
+                zone,
+                Similarity {
+                    translation: [
+                        l.translation[0] + 13.25,
+                        l.translation[1] - 7.5,
+                        l.translation[2],
+                    ],
+                    ..l
+                },
+            )
+            .unwrap();
         check(&g, "dragged");
         lib.page(&g.tables(), None, Page::Next);
         for _ in 0..5 {

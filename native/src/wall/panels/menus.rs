@@ -10,17 +10,17 @@ pub mod help;
 mod tests {
     use std::path::PathBuf;
 
-    use wall_core::dock::{DockPanel, DockSide, DockState, dock_layout};
+    use wall_core::dock::{dock_layout, DockPanel, DockSide, DockState};
     use wall_core::geom::Point;
     use wall_core::input::Platform;
-    use wall_core::keymap::{HelpVerb, help_sections};
+    use wall_core::keymap::{help_sections, HelpVerb};
     use wall_core::menu::{
         GroupLayout, MenuConfig, MenuGroup, MenuState, MenuTarget, MenuTerminal, TerminalPart,
     };
 
     use crate::wall::camera::WallCamera;
     use crate::wall::renderer::{
-        TerminalDraw, WALL_DEPTH_FORMAT, WallRenderer, WallStyle, WallTarget,
+        TerminalDraw, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT,
     };
 
     use super::context_menu::{ContextMenuInput, ContextMenuState, OpenContextMenu};
@@ -33,13 +33,15 @@ mod tests {
     fn renders_context_menu_and_help_panel_over_wall_to_png() {
         let ctx = crate::gpu::test_device::context();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut wall_renderer =
-            WallRenderer::new(&ctx.device, &ctx.queue, &crate::default_emoji_sheet(), format, WallStyle::default());
-        let mut egui_renderer = egui_wgpu::Renderer::new(
+        let mut wall_renderer = WallRenderer::new(
             &ctx.device,
+            &ctx.queue,
+            &crate::default_emoji_sheet(),
             format,
-            egui_wgpu::RendererOptions::default(),
+            WallStyle::default(),
         );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&ctx.device, format, egui_wgpu::RendererOptions::default());
 
         let width = 1280u32;
         let height = 800u32;
@@ -148,7 +150,7 @@ mod tests {
             dock_rect: HelpPanelInput::dock_rect_for(DockSide::Right, &dock, viewport_rect),
             platform: Platform::Mac,
             sections: help_sections(Platform::Mac, "ctrl alt meta", &verbs).expect("valid"),
-    size: Default::default(),
+            size: Default::default(),
         };
 
         let egui_ctx = egui::Context::default();
@@ -208,7 +210,10 @@ mod tests {
                 &mut verbs_out,
             );
         });
-        assert!(verbs_out.is_empty(), "mid-hold frame should not fire close yet");
+        assert!(
+            verbs_out.is_empty(),
+            "mid-hold frame should not fire close yet"
+        );
 
         let size = wgpu::Extent3d {
             width,
@@ -238,9 +243,11 @@ mod tests {
             mapped_at_creation: false,
         });
 
-        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("wall panels preview encoder"),
-        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wall panels preview encoder"),
+            });
         let target = WallTarget {
             color_view: &color_view,
             depth_view: &depth_view,
@@ -253,7 +260,10 @@ mod tests {
             &mut encoder,
             &target,
             &camera,
-            &crate::wall::renderer::WallFrame { terminals: &draws, ..Default::default() },
+            &crate::wall::renderer::WallFrame {
+                terminals: &draws,
+                ..Default::default()
+            },
         );
 
         let clipped = egui_ctx.tessellate(out2.shapes, out2.pixels_per_point);
@@ -266,13 +276,8 @@ mod tests {
                 egui_renderer.update_texture(&ctx.device, &ctx.queue, id, &delta);
             }
         }
-        let user_cmds = egui_renderer.update_buffers(
-            &ctx.device,
-            &ctx.queue,
-            &mut encoder,
-            &clipped,
-            &screen,
-        );
+        let user_cmds =
+            egui_renderer.update_buffers(&ctx.device, &ctx.queue, &mut encoder, &clipped, &screen);
         if !user_cmds.is_empty() {
             ctx.queue.submit(user_cmds);
         }
@@ -312,7 +317,12 @@ mod tests {
             size,
         );
         ctx.queue.submit([encoder.finish()]);
-        for id in out1.textures_delta.free.drain().chain(out2.textures_delta.free.drain()) {
+        for id in out1
+            .textures_delta
+            .free
+            .drain()
+            .chain(out2.textures_delta.free.drain())
+        {
             egui_renderer.free_texture(&id);
         }
 

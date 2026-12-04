@@ -199,7 +199,12 @@ fn build_disjoint_rects(raw: &[PxRect], width: u32, height: u32) -> Vec<PxRect> 
             .iter()
             .copied()
             .reduce(PxRect::union)
-            .unwrap_or(PxRect { x0: 0, y0: 0, x1: width, y1: height });
+            .unwrap_or(PxRect {
+                x0: 0,
+                y0: 0,
+                x1: width,
+                y1: height,
+            });
         return vec![bbox];
     }
     accepted
@@ -248,10 +253,14 @@ pub(crate) fn extract_ui_quads(
         if !bounds.is_positive() {
             continue;
         }
-        let x0 = ((bounds.min.x * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(w)) as u32;
-        let y0 = ((bounds.min.y * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(h)) as u32;
-        let x1 = ((bounds.max.x * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(w)) as u32;
-        let y1 = ((bounds.max.y * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(h)) as u32;
+        let x0 =
+            ((bounds.min.x * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(w)) as u32;
+        let y0 =
+            ((bounds.min.y * pixels_per_point).floor() as i64 - 1).clamp(0, i64::from(h)) as u32;
+        let x1 =
+            ((bounds.max.x * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(w)) as u32;
+        let y1 =
+            ((bounds.max.y * pixels_per_point).ceil() as i64 + 1).clamp(0, i64::from(h)) as u32;
         if let Some(r) = PxRect::new(x0, y0, x1, y1) {
             raw.push(r);
         }
@@ -340,40 +349,41 @@ impl UiCompositor {
             1 => Float32x4,
             2 => Float32x4,
         ];
-        let make_pipeline = |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<UiQuadGpu>() as wgpu::BufferAddress,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &QUAD_ATTRS,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs_entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let make_pipeline =
+            |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<UiQuadGpu>() as wgpu::BufferAddress,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &QUAD_ATTRS,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target_format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let pipeline = make_pipeline("wall ui composite pipeline", None);
         let pipeline_with_depth = make_pipeline(
             "wall ui composite pipeline (depth)",
@@ -414,7 +424,11 @@ impl UiCompositor {
         }
     }
 
-    pub fn ensure_offscreen(&mut self, device: &wgpu::Device, size: [u32; 2]) -> &wgpu::TextureView {
+    pub fn ensure_offscreen(
+        &mut self,
+        device: &wgpu::Device,
+        size: [u32; 2],
+    ) -> &wgpu::TextureView {
         let size = [size[0].max(1), size[1].max(1)];
         let need_alloc = self.offscreen.as_ref().is_none_or(|o| o.size != size);
         if need_alloc {
@@ -429,7 +443,8 @@ impl UiCompositor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: OFFSCREEN_UI_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -458,7 +473,12 @@ impl UiCompositor {
         &self.offscreen.as_ref().expect("allocated above").view
     }
 
-    pub fn upload_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[UiQuadGpu]) {
+    pub fn upload_quads(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[UiQuadGpu],
+    ) {
         if quads.len() > self.quad_cap {
             self.quad_cap = quads.len().next_power_of_two();
             self.quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -736,9 +756,14 @@ impl WallUi {
         if events.is_empty() {
             return false;
         }
-        let canvas_only = events
-            .iter()
-            .all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        let canvas_only = events.iter().all(|e| {
+            matches!(
+                e,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Zoom(_)
+            )
+        });
         if over_ui || !canvas_only {
             return true;
         }
@@ -766,11 +791,7 @@ impl WallUi {
     /// Composite the cached offscreen UI texture over `color_view` using only
     /// the disjoint active panel rects (zero CPU clone, zero `update_buffers`,
     /// zero `egui` pass).
-    pub fn paint_reused(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
-    ) {
+    pub fn paint_reused(&self, encoder: &mut wgpu::CommandEncoder, color_view: &wgpu::TextureView) {
         self.compositor.composite(encoder, color_view);
     }
 
@@ -781,11 +802,7 @@ impl WallUi {
 
     /// Composite the current offscreen UI layer onto `color_view` (used both
     /// on reused frames and for `app.shot` / `GLYPH_WALL_SHOT` captures).
-    pub fn composite(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
-    ) {
+    pub fn composite(&self, encoder: &mut wgpu::CommandEncoder, color_view: &wgpu::TextureView) {
         self.compositor.composite(encoder, color_view);
     }
 
@@ -874,10 +891,12 @@ impl WallUi {
         }
         for (id, image_deltas) in painted.textures_delta.set.drain() {
             for image_delta in image_deltas {
-                self.renderer.update_texture(device, queue, id, &image_delta);
+                self.renderer
+                    .update_texture(device, queue, id, &image_delta);
             }
         }
-        self.pending_free.extend(painted.textures_delta.free.drain());
+        self.pending_free
+            .extend(painted.textures_delta.free.drain());
     }
     /// The system clipboard's text, through the window's own clipboard
     /// (`smithay-clipboard` on Wayland, where a fresh `arboard` speaks only
@@ -1013,10 +1032,12 @@ impl WallUi {
 
         for (id, image_deltas) in painted.textures_delta.set.drain() {
             for image_delta in image_deltas {
-                self.renderer.update_texture(device, queue, id, &image_delta);
+                self.renderer
+                    .update_texture(device, queue, id, &image_delta);
             }
         }
-        self.pending_free.extend(painted.textures_delta.free.drain());
+        self.pending_free
+            .extend(painted.textures_delta.free.drain());
 
         if painted.clipped.is_empty() {
             self.compositor.mark_populated(false);
@@ -1034,13 +1055,9 @@ impl WallUi {
             return false;
         }
 
-        let user_cmds = self.renderer.update_buffers(
-            device,
-            queue,
-            encoder,
-            &painted.clipped,
-            &painted.screen,
-        );
+        let user_cmds =
+            self.renderer
+                .update_buffers(device, queue, encoder, &painted.clipped, &painted.screen);
         if !user_cmds.is_empty() {
             queue.submit(user_cmds);
         }
@@ -1063,8 +1080,11 @@ impl WallUi {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            self.renderer
-                .render(&mut pass.forget_lifetime(), &painted.clipped, &painted.screen);
+            self.renderer.render(
+                &mut pass.forget_lifetime(),
+                &painted.clipped,
+                &painted.screen,
+            );
         }
 
         self.compositor.upload_quads(device, queue, &quads);
@@ -1525,11 +1545,7 @@ pub fn show_debug_hud(ctx: &egui::Context, open: &mut bool, input: &DebugHudInpu
             }
 
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("F1: toggle HUD")
-                    .color(muted)
-                    .small(),
-            );
+            ui.label(egui::RichText::new("F1: toggle HUD").color(muted).small());
         });
 }
 
@@ -1578,7 +1594,10 @@ mod tests {
         let out_closed = crate::wall::ui::headless_pass(&ctx, egui::RawInput::default(), |ui| {
             show_debug_hud(ui.ctx(), &mut closed, &input);
         });
-        assert!(out_closed.shapes.is_empty(), "closed HUD must emit zero shapes");
+        assert!(
+            out_closed.shapes.is_empty(),
+            "closed HUD must emit zero shapes"
+        );
         assert_eq!(
             extract_repaint_after(!out_closed.shapes.is_empty(), &out_closed.viewport_output),
             None,
@@ -1597,9 +1616,13 @@ mod tests {
         };
         let mut last_out = None;
         for step in 0..4 {
-            last_out = Some(crate::wall::ui::headless_pass(&ctx, make_raw(f64::from(step) * 0.5), |ui| {
-                show_debug_hud(ui.ctx(), &mut open, &input);
-            }));
+            last_out = Some(crate::wall::ui::headless_pass(
+                &ctx,
+                make_raw(f64::from(step) * 0.5),
+                |ui| {
+                    show_debug_hud(ui.ctx(), &mut open, &input);
+                },
+            ));
         }
         let settled = last_out.expect("ran at least once");
         assert!(open);
@@ -1615,9 +1638,13 @@ mod tests {
             show_debug_hud(ui.ctx(), &mut open, &input);
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         });
-        let blink_delay = extract_repaint_after(!out_blink.shapes.is_empty(), &out_blink.viewport_output)
-            .expect("timed repaint must surface");
-        assert!(blink_delay <= Duration::from_millis(250), "delay={blink_delay:?}");
+        let blink_delay =
+            extract_repaint_after(!out_blink.shapes.is_empty(), &out_blink.viewport_output)
+                .expect("timed repaint must surface");
+        assert!(
+            blink_delay <= Duration::from_millis(250),
+            "delay={blink_delay:?}"
+        );
     }
 
     #[test]
@@ -1637,11 +1664,8 @@ mod tests {
     fn gpu_egui_srgb_target_preserves_dark_panel_color() {
         let ctx = crate::gpu::test_device::context();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut egui_renderer = egui_wgpu::Renderer::new(
-            &ctx.device,
-            format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&ctx.device, format, egui_wgpu::RendererOptions::default());
         let egui_ctx = egui::Context::default();
         configure_wall_context(&egui_ctx, &crate::config::settings().wall);
 
@@ -1656,16 +1680,17 @@ mod tests {
             ..Default::default()
         };
         let mut full = egui_ctx.run_ui(raw, |ui| {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(w as f32, h as f32),
-            );
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w as f32, h as f32));
             ui.ctx()
                 .layer_painter(egui::LayerId::background())
                 .rect_filled(rect, 0.0, target_col);
         });
         let clipped = egui_ctx.tessellate(full.shapes, full.pixels_per_point);
-        assert!(!clipped.is_empty(), "sRGB probe must emit at least one clipped primitive");
+        assert!(
+            !clipped.is_empty(),
+            "sRGB probe must emit at least one clipped primitive"
+        );
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [w, h],
             pixels_per_point: full.pixels_per_point,
@@ -1673,7 +1698,11 @@ mod tests {
 
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wall ui srgb test target"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1698,13 +1727,8 @@ mod tests {
             }
         }
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        let user_cmds = egui_renderer.update_buffers(
-            &ctx.device,
-            &ctx.queue,
-            &mut encoder,
-            &clipped,
-            &screen,
-        );
+        let user_cmds =
+            egui_renderer.update_buffers(&ctx.device, &ctx.queue, &mut encoder, &clipped, &screen);
         if !user_cmds.is_empty() {
             ctx.queue.submit(user_cmds);
         }
@@ -1740,7 +1764,11 @@ mod tests {
                     rows_per_image: Some(h),
                 },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         ctx.queue.submit([encoder.finish()]);
         for id in full.textures_delta.free.drain() {
@@ -1790,7 +1818,10 @@ mod tests {
             }
         }
         // 2) Every sample point inside every input rect is covered by an output rect.
-        let covered = |x: u32, y: u32| out.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+        let covered = |x: u32, y: u32| {
+            out.iter()
+                .any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)
+        };
         for r in &inputs {
             for (x, y) in [
                 (r.x0, r.y0),
@@ -1799,7 +1830,10 @@ mod tests {
                 (r.x1 - 1, r.y1 - 1),
                 ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2),
             ] {
-                assert!(covered(x, y), "pixel ({x}, {y}) from {r:?} missing in {out:?}");
+                assert!(
+                    covered(x, y),
+                    "pixel ({x}, {y}) from {r:?} missing in {out:?}"
+                );
             }
         }
         // 3) Tightness: total composited area must stay well below 25% of fullscreen.
@@ -1851,8 +1885,17 @@ mod tests {
             size_in_pixels: [w, h],
             pixels_per_point: full.pixels_per_point,
         };
-        let quads = extract_ui_quads(&clipped, screen.size_in_pixels, screen.pixels_per_point, 1.0);
-        assert_eq!(quads.len(), 1, "single panel should produce one tight quad: {quads:?}");
+        let quads = extract_ui_quads(
+            &clipped,
+            screen.size_in_pixels,
+            screen.pixels_per_point,
+            1.0,
+        );
+        assert_eq!(
+            quads.len(),
+            1,
+            "single panel should produce one tight quad: {quads:?}"
+        );
 
         for (id, deltas) in full.textures_delta.set.drain() {
             for delta in deltas {
@@ -1862,7 +1905,8 @@ mod tests {
 
         // 1) Render egui into offscreen `Rgba8Unorm` texture once.
         let mut enc0 = ctx.device.create_command_encoder(&Default::default());
-        let user_cmds = egui_renderer.update_buffers(&ctx.device, &ctx.queue, &mut enc0, &clipped, &screen);
+        let user_cmds =
+            egui_renderer.update_buffers(&ctx.device, &ctx.queue, &mut enc0, &clipped, &screen);
         if !user_cmds.is_empty() {
             ctx.queue.submit(user_cmds);
         }
@@ -1896,7 +1940,11 @@ mod tests {
         //    cleared to a distinct colour (simulating a reused frame with zero egui pass).
         let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test ui composite target"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1922,7 +1970,12 @@ mod tests {
                     view: &target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.1, b: 0.1, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.5,
+                            g: 0.1,
+                            b: 0.1,
+                            a: 1.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1947,7 +2000,11 @@ mod tests {
                     rows_per_image: Some(h),
                 },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         ctx.queue.submit([enc1.finish()]);
 

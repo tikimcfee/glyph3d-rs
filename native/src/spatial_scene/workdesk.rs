@@ -5,13 +5,13 @@
 //! - Different files stack upwards along +Y or across +X.
 //! - Categorical separation by action kind (Read, Edit, Write, Analysis).
 
-use std::collections::HashMap;
+use super::{
+    alignment::SpatialAlignment, ChildOf, LocalBounds, SceneMeshKind, SceneMeshMaterial,
+    SpatialScene,
+};
 use bevy_ecs::prelude::*;
 use bevy_transform::prelude::*;
-use super::{
-    alignment::SpatialAlignment,
-    ChildOf, LocalBounds, SceneMeshKind, SceneMeshMaterial, SpatialScene,
-};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -200,13 +200,14 @@ impl SpatialScene {
     ) -> Entity {
         let stack_entity = self.workdesk_get_or_create_stack(workdesk_entity, file_path);
 
-        let rev_index = if let Some(mut stack) = self.world.get_mut::<FileRevisionStack>(stack_entity) {
-            let idx = stack.revision_count;
-            stack.revision_count += 1;
-            idx
-        } else {
-            0
-        };
+        let rev_index =
+            if let Some(mut stack) = self.world.get_mut::<FileRevisionStack>(stack_entity) {
+                let idx = stack.revision_count;
+                stack.revision_count += 1;
+                idx
+            } else {
+                0
+            };
 
         self.workdesk_push_revision_card(
             workdesk_entity,
@@ -233,11 +234,12 @@ impl SpatialScene {
         }
 
         for (stack_entity, stack) in stacks_to_layout {
-            let children_entities: Vec<Entity> = if let Some(children) = self.world.get::<Children>(stack_entity) {
-                children.to_vec()
-            } else {
-                continue;
-            };
+            let children_entities: Vec<Entity> =
+                if let Some(children) = self.world.get::<Children>(stack_entity) {
+                    children.to_vec()
+                } else {
+                    continue;
+                };
 
             let n = children_entities.len();
             if n == 0 {
@@ -270,11 +272,8 @@ impl SpatialScene {
                     n - 1 - (active_idx - i - 1)
                 } as f32;
 
-                let target_trans = glam::Vec3::new(
-                    delta * cascade_x,
-                    delta * cascade_y,
-                    -delta * z_pitch,
-                );
+                let target_trans =
+                    glam::Vec3::new(delta * cascade_x, delta * cascade_y, -delta * z_pitch);
 
                 if let Some(mut transform) = self.world.get_mut::<Transform>(child) {
                     if let Some(alpha) = easing_alpha {

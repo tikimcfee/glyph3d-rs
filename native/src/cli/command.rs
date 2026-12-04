@@ -1,19 +1,17 @@
 //! Strongly-typed execution commands dispatched from CLI options.
 
-use std::path::PathBuf;
-use crate::repo::{self, RepoParams, Strategy};
-use crate::{SceneChoice, SceneCullOptions};
 use super::args::{default_text_file, Cli, PresentMode};
 use super::ops::Op;
+use crate::repo::{self, RepoParams, Strategy};
 use crate::resolve_emoji_sheet;
+use crate::{SceneChoice, SceneCullOptions};
+use std::path::PathBuf;
 
 /// Top-level action requested via the CLI.
 #[derive(Debug)]
 pub enum CliCommand {
     /// Generate shell completions and exit.
-    GenerateCompletion {
-        shell: clap_complete::Shell,
-    },
+    GenerateCompletion { shell: clap_complete::Shell },
     /// Inspect and print GPU device profile / key, then exit.
     GpuInfo(GpuInfoMode),
     /// Reference port parity check over .pipe.bin fixtures.
@@ -86,7 +84,11 @@ pub enum FixtureTask {
     Fold(Vec<PathBuf>),
     /// HyperLayout vs the oracle-backed fold; the mode and the tab width
     /// apply to directory and text inputs (fixtures carry their own).
-    HyperOracle(Vec<PathBuf>, crate::fold::ClusterMode, crate::fold::TabWidth),
+    HyperOracle(
+        Vec<PathBuf>,
+        crate::fold::ClusterMode,
+        crate::fold::TabWidth,
+    ),
 }
 
 /// Execution plan for rendering a scene.
@@ -118,14 +120,16 @@ impl Cli {
     /// The tab stops a repo load lays out with: `--tab-width`, else the
     /// config's `[layout] tab_width_cells` (2026-10-11).
     pub fn resolved_tab_width(&self) -> crate::fold::TabWidth {
-        self.tab_width.unwrap_or_else(|| crate::config::settings().layout.tab_width())
+        self.tab_width
+            .unwrap_or_else(|| crate::config::settings().layout.tab_width())
     }
 
     /// The tab stops `--render-file`'s one-item load lays out with:
     /// `--tab-width`, else the config's `[layout] render_file_tab_width_cells`
     /// (4, what the CPU text stager it replaced laid out; 2026-10-11).
     pub fn resolved_render_file_tab_width(&self) -> crate::fold::TabWidth {
-        self.tab_width.unwrap_or_else(|| crate::config::settings().layout.render_file_tab_width())
+        self.tab_width
+            .unwrap_or_else(|| crate::config::settings().layout.render_file_tab_width())
     }
 
     /// Resolve the parsed CLI flags into an explicit, strongly typed command.

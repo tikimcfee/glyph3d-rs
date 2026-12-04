@@ -74,7 +74,11 @@ fn area(cp: u32, m: SpriteMetrics, n: usize) -> f64 {
     let mut hit = 0usize;
     for i in 0..n {
         for j in 0..n {
-            if winding_f64(&o.curves, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64) > 0
+            if winding_f64(
+                &o.curves,
+                (i as f64 + 0.5) / n as f64,
+                (j as f64 + 0.5) / n as f64,
+            ) > 0
             {
                 hit += 1;
             }
@@ -144,10 +148,19 @@ fn sprites_all_579_codepoints_valid_clockwise_and_in_cell() {
     }
 
     assert_eq!(count, 128 + 32 + 256 + 16 + 145 + 2);
-    assert_eq!(out_of_range, 0, "all sprite coords must lie in [0, 1] with alpha > 0");
+    assert_eq!(
+        out_of_range, 0,
+        "all sprite coords must lie in [0, 1] with alpha > 0"
+    );
     assert!(empty.is_empty(), "unexpected empty sprites: {empty:X?}");
-    assert!(negative.is_empty(), "sprites with backwards winding: {negative:X?}");
-    assert!(max_curves <= 256, "busiest sprite has {max_curves} curves (limit 256)");
+    assert!(
+        negative.is_empty(),
+        "sprites with backwards winding: {negative:X?}"
+    );
+    assert!(
+        max_curves <= 256,
+        "busiest sprite has {max_curves} curves (limit 256)"
+    );
     assert!(!is_sprite_codepoint('A' as u32));
     assert!(!is_sprite_codepoint(0x25A0));
     assert!(!is_sprite_codepoint(0xE0A0));
@@ -202,7 +215,12 @@ fn sprites_block_elements_areas_shades_and_quadrants() {
         (0x259E, &["ll", "ur"]),
         (0x259F, &["ll", "lr", "ur"]),
     ];
-    let pts = [("ll", 0.25, 0.25), ("lr", 0.75, 0.25), ("ul", 0.25, 0.75), ("ur", 0.75, 0.75)];
+    let pts = [
+        ("ll", 0.25, 0.25),
+        ("lr", 0.75, 0.25),
+        ("ul", 0.25, 0.75),
+        ("ur", 0.75, 0.75),
+    ];
     for (cp, want) in quads {
         let got: Vec<&str> = pts
             .iter()
@@ -268,7 +286,11 @@ fn sprites_box_drawing_arms_weights_double_dashes_arcs_diagonals() {
         assert_eq!(arms(cp), want, "box arms U+{cp:04X}");
     }
 
-    assert!(inked(0x2500, m, 0.5, 0.5) && !inked(0x2500, m, 0.5, 0.5 + m.light) && !inked(0x2500, m, 0.5, 0.5 - m.light));
+    assert!(
+        inked(0x2500, m, 0.5, 0.5)
+            && !inked(0x2500, m, 0.5, 0.5 + m.light)
+            && !inked(0x2500, m, 0.5, 0.5 - m.light)
+    );
     assert!(inked(0x2501, m, 0.5, 0.5 + m.light * 0.8) && !inked(0x2501, m, 0.5, 0.5 + m.heavy));
     assert!((area(0x2500, m, 200) - m.light).abs() < 0.004);
     assert!((area(0x2502, m, 200) - m.light / m.aspect).abs() < 0.006);
@@ -282,8 +304,16 @@ fn sprites_box_drawing_arms_weights_double_dashes_arcs_diagonals() {
     // Double lines.
     let t = m.light;
     let tx = m.light / m.aspect;
-    assert!(inked(0x2550, m, 0.1, 0.5 + t) && inked(0x2550, m, 0.1, 0.5 - t) && !inked(0x2550, m, 0.1, 0.5));
-    assert!(inked(0x2551, m, 0.5 + tx, 0.1) && inked(0x2551, m, 0.5 - tx, 0.1) && !inked(0x2551, m, 0.5, 0.1));
+    assert!(
+        inked(0x2550, m, 0.1, 0.5 + t)
+            && inked(0x2550, m, 0.1, 0.5 - t)
+            && !inked(0x2550, m, 0.1, 0.5)
+    );
+    assert!(
+        inked(0x2551, m, 0.5 + tx, 0.1)
+            && inked(0x2551, m, 0.5 - tx, 0.1)
+            && !inked(0x2551, m, 0.5, 0.1)
+    );
     assert!(
         !inked(0x256C, m, 0.5, 0.5)
             && !inked(0x256C, m, 0.1, 0.5)
@@ -297,7 +327,11 @@ fn sprites_box_drawing_arms_weights_double_dashes_arcs_diagonals() {
             && !inked(0x2554, m, 0.5, 0.5)
             && !inked(0x2554, m, 0.5 - tx, 0.99)
     );
-    assert!(inked(0x2560, m, 0.5 - tx, 0.5) && !inked(0x2560, m, 0.5 + tx, 0.5) && inked(0x2560, m, 0.99, 0.5 + t));
+    assert!(
+        inked(0x2560, m, 0.5 - tx, 0.5)
+            && !inked(0x2560, m, 0.5 + tx, 0.5)
+            && inked(0x2560, m, 0.99, 0.5 + t)
+    );
     assert!(
         inked(0x2552, m, 0.5, 0.1)
             && inked(0x2552, m, 0.9, 0.5 + t)
@@ -305,7 +339,9 @@ fn sprites_box_drawing_arms_weights_double_dashes_arcs_diagonals() {
             && !inked(0x2552, m, 0.9, 0.5)
             && !inked(0x2552, m, 0.1, 0.5 + t)
     );
-    assert!(inked(0x256A, m, 0.5, 0.5) && inked(0x256A, m, 0.1, 0.5 + t) && !inked(0x256A, m, 0.1, 0.5));
+    assert!(
+        inked(0x256A, m, 0.5, 0.5) && inked(0x256A, m, 0.1, 0.5 + t) && !inked(0x256A, m, 0.1, 0.5)
+    );
 
     // Dashes and diagonals.
     for (cp, n_dash) in [(0x2504, 3), (0x2508, 4), (0x254C, 2)] {
@@ -322,9 +358,21 @@ fn sprites_box_drawing_arms_weights_double_dashes_arcs_diagonals() {
         assert!(!inked(cp, m, 0.001, 0.5) && !inked(cp, m, 0.999, 0.5));
     }
     assert!(inked(0x2506, m, 0.5, 0.5) && !inked(0x2506, m, 0.2, 0.5));
-    assert!(inked(0x2571, m, 0.02, 0.02) && inked(0x2571, m, 0.98, 0.98) && inked(0x2571, m, 0.5, 0.5) && !inked(0x2571, m, 0.1, 0.9));
-    assert!(inked(0x2572, m, 0.02, 0.98) && inked(0x2572, m, 0.98, 0.02) && !inked(0x2572, m, 0.9, 0.9));
-    assert!(inked(0x2573, m, 0.02, 0.02) && inked(0x2573, m, 0.02, 0.98) && inked(0x2573, m, 0.98, 0.02) && inked(0x2573, m, 0.98, 0.98));
+    assert!(
+        inked(0x2571, m, 0.02, 0.02)
+            && inked(0x2571, m, 0.98, 0.98)
+            && inked(0x2571, m, 0.5, 0.5)
+            && !inked(0x2571, m, 0.1, 0.9)
+    );
+    assert!(
+        inked(0x2572, m, 0.02, 0.98) && inked(0x2572, m, 0.98, 0.02) && !inked(0x2572, m, 0.9, 0.9)
+    );
+    assert!(
+        inked(0x2573, m, 0.02, 0.02)
+            && inked(0x2573, m, 0.02, 0.98)
+            && inked(0x2573, m, 0.98, 0.02)
+            && inked(0x2573, m, 0.98, 0.98)
+    );
 }
 
 // ── 4. Braille, legacy computing, powerline ──────────────────────────────────
@@ -377,7 +425,10 @@ fn sprites_braille_legacy_computing_and_powerline() {
     // Wedges and complements sum to 1.0.
     for i in 0u32..22 {
         let sum = area(0x1FB3C + i, m, 40) + area(0x1FB52 + i, m, 40);
-        assert!((sum - 1.0).abs() <= 0.03, "wedge {i} + complement area = {sum}");
+        assert!(
+            (sum - 1.0).abs() <= 0.03,
+            "wedge {i} + complement area = {sum}"
+        );
     }
     assert!(inked(0x1FB3C, m, 0.05, 0.05) && !inked(0x1FB3C, m, 0.9, 0.9));
     assert!((area(0x1FB3C, m, 60) - 1.0 / 12.0).abs() < 0.02);
@@ -407,7 +458,9 @@ fn sprites_braille_legacy_computing_and_powerline() {
             && inked(0xE0B8, m, 0.1, 0.1)
             && !inked(0xE0B8, m, 0.9, 0.9)
     );
-    assert!(area(0xE0B1, m, 60) < 0.25 && inked(0xE0B1, m, 0.98, 0.5) && !inked(0xE0B1, m, 0.2, 0.5));
+    assert!(
+        area(0xE0B1, m, 60) < 0.25 && inked(0xE0B1, m, 0.98, 0.5) && !inked(0xE0B1, m, 0.2, 0.5)
+    );
     assert!(area(0xE0B5, m, 60) < 0.3 && !inked(0xE0B5, m, 0.3, 0.5));
 }
 
@@ -441,7 +494,10 @@ fn sprites_route_before_fonts_per_family_in_mode_3() {
     assert_eq!(atlas.sprite_info(box_n), Some((neon, 0x2500)));
     assert_eq!(
         atlas.slot_kind(box_c),
-        SlotKind::Sprite { family: cousine, codepoint: 0x2500 }
+        SlotKind::Sprite {
+            family: cousine,
+            codepoint: 0x2500
+        }
     );
     assert_eq!(atlas.map_entry(box_c)[1], 8, "─ has two 4-curve arms");
     assert_eq!(atlas.map_entry(box_c)[2], GLYPH_MODE_SPRITE);
@@ -453,7 +509,9 @@ fn sprites_route_before_fonts_per_family_in_mode_3() {
     assert_eq!(atlas.map_entry(shade)[3], 128);
 
     // Family aspects differ, so Cousine and Neon sprite metrics differ.
-    assert!((atlas.sprite_metrics(cousine).aspect - atlas.sprite_metrics(neon).aspect).abs() > 1e-3);
+    assert!(
+        (atlas.sprite_metrics(cousine).aspect - atlas.sprite_metrics(neon).aspect).abs() > 1e-3
+    );
     assert!(m.light > 0.0 && m.heavy >= 2.0 * m.light - 1e-12);
 
     // Non-sprite powerline branch glyph U+E0A0 still routes to Meslo font (mode 0).
@@ -461,17 +519,29 @@ fn sprites_route_before_fonts_per_family_in_mode_3() {
     assert_ne!(branch, BLANK_SLOT);
     assert!(!atlas.is_sprite_slot(branch));
     assert_eq!(atlas.map_entry(branch)[2], GLYPH_MODE_OUTLINE);
-    assert_eq!(atlas.describe_slot(branch).unwrap().font_name, "MesloLGS NF Mono");
+    assert_eq!(
+        atlas.describe_slot(branch).unwrap().font_name,
+        "MesloLGS NF Mono"
+    );
 
     // Cell lattice: snapped cell edges are exact in f32 across 16,000 columns and rows.
-    let cm = compute_cell_metrics(CharSize { width: 29.0, height: 54.375 }, 0.025);
+    let cm = compute_cell_metrics(
+        CharSize {
+            width: 29.0,
+            height: 54.375,
+        },
+        0.025,
+    );
     assert!((cm.char_width / (29.0 * 0.025) - 1.0).abs() < 1e-3);
     assert!((cm.char_height / (54.375 * 0.025) - 1.0).abs() < 1e-3);
     assert_eq!(snap_cell_dimension(cm.char_width), cm.char_width);
     for k in 0u32..16_000 {
         let kf = k as f32;
         let k1f = (k + 1) as f32;
-        assert_eq!((kf * cm.char_width + cm.char_width).to_bits(), (k1f * cm.char_width).to_bits());
+        assert_eq!(
+            (kf * cm.char_width + cm.char_width).to_bits(),
+            (k1f * cm.char_width).to_bits()
+        );
         let row_bottom = (-kf * cm.line_spacing) - (cm.char_height * 0.5);
         let next_top = (-k1f * cm.line_spacing) + (cm.char_height * 0.5);
         assert_eq!(row_bottom.to_bits(), next_top.to_bits());
@@ -479,7 +549,10 @@ fn sprites_route_before_fonts_per_family_in_mode_3() {
     // Teeth: unsnapped width does NOT hold that invariant.
     let unsnapped = 29.0_f32 * 0.025_f32;
     let cracks = (0u32..2000)
-        .filter(|&k| ((k as f32) * unsnapped + unsnapped).to_bits() != (((k + 1) as f32) * unsnapped).to_bits())
+        .filter(|&k| {
+            ((k as f32) * unsnapped + unsnapped).to_bits()
+                != (((k + 1) as f32) * unsnapped).to_bits()
+        })
         .count();
     assert!(cracks > 0, "unsnapped width must have float32 edge cracks");
 }
@@ -520,7 +593,12 @@ fn grid_ink(atlas: &FontAtlas, slot: u32, n: usize) -> GridInk {
             lo = lo.min(x);
             hi = hi.max(x);
         }
-        rows.push(RowBand { y, count: c, lo, hi });
+        rows.push(RowBand {
+            y,
+            count: c,
+            lo,
+            hi,
+        });
         if c > 0 {
             x0 = x0.min(lo);
             x1 = x1.max(hi);
@@ -558,10 +636,18 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
 
         // NFC precomposed: e + U+0301 -> é in Regular and Bold.
         let pre = atlas.cluster(fam, Face::Regular, e_acute);
-        assert_eq!(pre, atlas.glyph(fam, Face::Regular, 'é'), "{fam_name}: NFC é");
+        assert_eq!(
+            pre,
+            atlas.glyph(fam, Face::Regular, 'é'),
+            "{fam_name}: NFC é"
+        );
         assert!(!atlas.is_composite_slot(pre));
         let pre_bold = atlas.cluster(fam, Face::Bold, e_acute);
-        assert_eq!(pre_bold, atlas.glyph(fam, Face::Bold, 'é'), "{fam_name}: NFC bold é");
+        assert_eq!(
+            pre_bold,
+            atlas.glyph(fam, Face::Bold, 'é'),
+            "{fam_name}: NFC bold é"
+        );
 
         // Vietnamese stack that has a precomposed glyph (ế U+1EBF).
         let viet = atlas.cluster(fam, Face::Regular, viet_stack);
@@ -570,14 +656,21 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
 
         // No precomposed form: x + U+0301 -> 2-part composite.
         let comp = atlas.cluster(fam, Face::Regular, x_acute);
-        assert!(atlas.is_composite_slot(comp), "{fam_name}: x́ must be composite");
+        assert!(
+            atlas.is_composite_slot(comp),
+            "{fam_name}: x́ must be composite"
+        );
         assert!(!atlas.is_sprite_slot(comp));
         assert!(atlas.describe_slot(comp).is_none());
         let parts = atlas.composite_parts(comp).expect("composite parts");
         assert_eq!(parts.len(), 2);
         assert_eq!(atlas.font_name(parts[0].font_index), Some(label));
         assert_eq!(atlas.font_name(parts[1].font_index), Some(label));
-        assert_eq!(atlas.cluster(fam, Face::Regular, x_acute), comp, "cached repeat");
+        assert_eq!(
+            atlas.cluster(fam, Face::Regular, x_acute),
+            comp,
+            "cached repeat"
+        );
 
         // Curve count equals base curves + mark curves.
         let x_slot = atlas.glyph(fam, Face::Regular, 'x');
@@ -592,8 +685,14 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
         assert_ne!(comp_bold, comp);
         let bold_parts = atlas.composite_parts(comp_bold).unwrap();
         let bold_label = format!("{label} Bold");
-        assert_eq!(atlas.font_name(bold_parts[0].font_index), Some(bold_label.as_str()));
-        assert_eq!(atlas.font_name(bold_parts[1].font_index), Some(bold_label.as_str()));
+        assert_eq!(
+            atlas.font_name(bold_parts[0].font_index),
+            Some(bold_label.as_str())
+        );
+        assert_eq!(
+            atlas.font_name(bold_parts[1].font_index),
+            Some(bold_label.as_str())
+        );
 
         // Ink verification (matches tools/font-faces.test.mjs §6):
         // Base 'x' is intact, mark sits centred above it, clear of it, inside the cell.
@@ -617,7 +716,10 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
             .collect();
         assert!(!mark_rows.is_empty() && both_ink.area > base_ink.area);
         let mx0 = mark_rows.iter().map(|r| r.lo).fold(f64::INFINITY, f64::min);
-        let mx1 = mark_rows.iter().map(|r| r.hi).fold(f64::NEG_INFINITY, f64::max);
+        let mx1 = mark_rows
+            .iter()
+            .map(|r| r.hi)
+            .fold(f64::NEG_INFINITY, f64::max);
         let my0 = mark_rows.iter().map(|r| r.y).fold(f64::INFINITY, f64::min);
         let center_diff = ((mx0 + mx1) * 0.5 - (base_ink.x0 + base_ink.x1) * 0.5).abs();
         assert!(
@@ -625,8 +727,14 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
             "{fam_name}: mark not centred over base (diff={center_diff:.4})"
         );
         let gap = my0 - base_ink.y1;
-        assert!(gap > 0.01 && gap < 0.2, "{fam_name}: mark gap out of range ({gap:.4})");
-        assert!(mx0 >= 0.0 && mx1 <= 1.0 && both_ink.y1 < 1.0, "{fam_name}: mark outside cell");
+        assert!(
+            gap > 0.01 && gap < 0.2,
+            "{fam_name}: mark gap out of range ({gap:.4})"
+        );
+        assert!(
+            mx0 >= 0.0 && mx1 <= 1.0 && both_ink.y1 < 1.0,
+            "{fam_name}: mark outside cell"
+        );
 
         // Two stacked marks: q + U+0308 + U+0304 -> 3-part composite with a gap between marks.
         let stack = atlas.cluster(fam, Face::Regular, q_stack);
@@ -678,15 +786,21 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
         "sprite draws alone"
     );
     assert_eq!(
-        atlas.cluster(cousine, Face::Regular, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+        atlas.cluster(
+            cousine,
+            Face::Regular,
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        ),
         BLANK_SLOT,
         "uncovered emoji ZWJ sequence returns BLANK_SLOT"
     );
     assert_eq!(atlas.cluster(cousine, Face::Regular, ""), BLANK_SLOT);
 
     // Mixed-font composite: base in Cousine, combining mark only in DejaVu Sans.
-    let c_bytes: Arc<[u8]> = Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap());
-    let d_bytes: Arc<[u8]> = Arc::from(std::fs::read(assets_fonts_dir().join("DejaVuSans.ttf")).unwrap());
+    let c_bytes: Arc<[u8]> =
+        Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap());
+    let d_bytes: Arc<[u8]> =
+        Arc::from(std::fs::read(assets_fonts_dir().join("DejaVuSans.ttf")).unwrap());
     let c_face = ttf_parser::Face::parse(&c_bytes, 0).unwrap();
     let d_face = ttf_parser::Face::parse(&d_bytes, 0).unwrap();
     let dejavu_only_mark = (0x0300u32..=0x036Fu32).find_map(|cp| {

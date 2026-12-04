@@ -28,7 +28,12 @@ pub fn run(
     } else {
         wgpu::TextureFormat::Rgba8UnormSrgb
     };
-    let scene = build_scene_with_options(&crate::SceneLoad::of(ctx), choice, CameraMode::Front { zoom }, cull_opts);
+    let scene = build_scene_with_options(
+        &crate::SceneLoad::of(ctx),
+        choice,
+        CameraMode::Front { zoom },
+        cull_opts,
+    );
     run_scene(ctx, scene, format, path, frames, ops);
 }
 
@@ -83,7 +88,12 @@ pub fn run_scene(
         view_formats: &[],
     });
     let color_view = texture.create_view(&Default::default());
-    let depth_view = scene::create_depth(device, wgpu::TextureFormat::Depth32Float, size.width, size.height);
+    let depth_view = scene::create_depth(
+        device,
+        wgpu::TextureFormat::Depth32Float,
+        size.width,
+        size.height,
+    );
 
     // Stage G: scripted picks + verbs, applied in CLI order before the first
     // frame. Deterministic: the Front camera + fixed viewport make --pick-px
@@ -105,7 +115,9 @@ pub fn run_scene(
     // FRAMES frames (default every frame; a drag that stops, so a verb's
     // ease can be seen to keep it). With GLYPH_DRAG_TIMING=1 each frame's
     // drag prints a DRAGTIME line.
-    let drag = std::env::var("GLYPH_DRAG_SCRIPT").ok().map(|spec| parse_drag_script(&spec));
+    let drag = std::env::var("GLYPH_DRAG_SCRIPT")
+        .ok()
+        .map(|spec| parse_drag_script(&spec));
     if let Some((key, ..)) = drag {
         scene.on_cursor(size.width as f32 * 0.5, size.height as f32 * 0.5);
         scene.on_key(key, true);
@@ -178,13 +190,20 @@ pub fn run_scene(
         // scene without one, which is every golden view).
         if let Some((_, dx, dy, events, _)) = drag.filter(|d| frame < d.4) {
             for _ in 0..events {
-                drag_cursor = (drag_cursor.0 + dx / events as f32, drag_cursor.1 + dy / events as f32);
+                drag_cursor = (
+                    drag_cursor.0 + dx / events as f32,
+                    drag_cursor.1 + dy / events as f32,
+                );
                 scene.on_cursor(drag_cursor.0, drag_cursor.1);
             }
         }
         for (_, step) in frame_script.iter().filter(|(at, _)| *at == frame) {
             match *step {
-                FrameStep::Pose { eye, yaw_deg, pitch_deg } => scene.set_cam_pose(eye, yaw_deg.to_radians(), pitch_deg.to_radians()),
+                FrameStep::Pose {
+                    eye,
+                    yaw_deg,
+                    pitch_deg,
+                } => scene.set_cam_pose(eye, yaw_deg.to_radians(), pitch_deg.to_radians()),
                 FrameStep::ShowGlyphsPx(px) => scene.set_show_glyphs_px(px),
             }
         }
@@ -287,7 +306,12 @@ pub fn run_scene(
     // Block until the copy lands in the readback buffer.
     let map_t0 = std::time::Instant::now();
     let slice = readback.slice(..);
-    glyph_field::map_read(device, &slice, crate::config::settings().gpu.wait_limit(), "the offscreen frame's readback");
+    glyph_field::map_read(
+        device,
+        &slice,
+        crate::config::settings().gpu.wait_limit(),
+        "the offscreen frame's readback",
+    );
     let map_time = map_t0.elapsed();
 
     // Strip row padding and write the PNG.
@@ -353,8 +377,16 @@ pub fn run_scene(
         println!(
             "profile: {} frame(s) measured | GPU: {} | CPU: {}",
             profile_acc.frames_measured,
-            if profile_acc.scopes.is_empty() { "—".to_string() } else { profile_acc.summary() },
-            if cpu.is_empty() { "—".to_string() } else { cpu },
+            if profile_acc.scopes.is_empty() {
+                "—".to_string()
+            } else {
+                profile_acc.summary()
+            },
+            if cpu.is_empty() {
+                "—".to_string()
+            } else {
+                cpu
+            },
         );
     }
     // encode+submit for N frames, plus one map/wait; per-frame render time is
@@ -392,11 +424,23 @@ pub struct DumpSpec {
 /// Parse `GLYPH_G_DUMP`'s value.
 pub fn parse_dump_spec(spec: &str) -> Result<DumpSpec, String> {
     let (head, len) = match spec.split_once(',') {
-        Some((h, l)) => (h.trim(), Some(l.trim().parse::<usize>().map_err(|_| format!("bad length in {spec:?}"))?)),
+        Some((h, l)) => (
+            h.trim(),
+            Some(
+                l.trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("bad length in {spec:?}"))?,
+            ),
+        ),
         None => (spec.trim(), None),
     };
-    let slot = head.parse::<u64>().map_err(|_| format!("bad slot in {spec:?} (want slot[,len])"))?;
-    Ok(DumpSpec { slot, len: len.unwrap_or(96) })
+    let slot = head
+        .parse::<u64>()
+        .map_err(|_| format!("bad slot in {spec:?} (want slot[,len])"))?;
+    Ok(DumpSpec {
+        slot,
+        len: len.unwrap_or(96),
+    })
 }
 
 /// `GLYPH_DRAG_SCRIPT`'s `g|c:DX:DY[:EVENTS[:FRAMES]]`.
@@ -407,16 +451,34 @@ fn parse_drag_script(spec: &str) -> (SceneKey, f32, f32, u32, u32) {
         Some("c") => SceneKey::C,
         other => panic!("GLYPH_DRAG_SCRIPT: {other:?} is not g|c (g|c:DX:DY[:EVENTS[:FRAMES]])"),
     };
-    let num = |i: usize, d: f32| parts.get(i).map_or(d, |v| v.parse().expect("GLYPH_DRAG_SCRIPT: DX, DY, EVENTS and FRAMES are numbers"));
-    let frames = parts.get(4).map_or(u32::MAX, |v| v.parse().expect("GLYPH_DRAG_SCRIPT: FRAMES is a whole number"));
-    (key, num(1, 0.0), num(2, 4.0), num(3, 1.0).max(1.0) as u32, frames)
+    let num = |i: usize, d: f32| {
+        parts.get(i).map_or(d, |v| {
+            v.parse()
+                .expect("GLYPH_DRAG_SCRIPT: DX, DY, EVENTS and FRAMES are numbers")
+        })
+    };
+    let frames = parts.get(4).map_or(u32::MAX, |v| {
+        v.parse()
+            .expect("GLYPH_DRAG_SCRIPT: FRAMES is a whole number")
+    });
+    (
+        key,
+        num(1, 0.0),
+        num(2, 4.0),
+        num(3, 1.0).max(1.0) as u32,
+        frames,
+    )
 }
 
 /// One `GLYPH_FRAME_SCRIPT` step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameStep {
     /// `pose X Y Z YAW PITCH`: the `--cam-pose` form, degrees.
-    Pose { eye: [f32; 3], yaw_deg: f32, pitch_deg: f32 },
+    Pose {
+        eye: [f32; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+    },
     /// `show-glyphs-px PX`: the panel's "Show glyphs" slider.
     ShowGlyphsPx(f32),
 }
@@ -426,11 +488,20 @@ pub enum FrameStep {
 pub fn parse_frame_script(spec: &str) -> Result<Vec<(u32, FrameStep)>, String> {
     let mut steps = Vec::new();
     for entry in spec.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-        let (frame, step) = entry.split_once(':').ok_or_else(|| format!("{entry:?} is not FRAME:STEP"))?;
-        let frame = frame.trim().parse::<u32>().map_err(|_| format!("bad frame in {entry:?}"))?;
+        let (frame, step) = entry
+            .split_once(':')
+            .ok_or_else(|| format!("{entry:?} is not FRAME:STEP"))?;
+        let frame = frame
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("bad frame in {entry:?}"))?;
         let words: Vec<&str> = step.split_whitespace().collect();
         let numbers = |want: usize| -> Result<Vec<f32>, String> {
-            let values: Vec<f32> = words[1..].iter().map(|w| w.parse::<f32>()).collect::<Result<_, _>>().map_err(|_| format!("bad number in {entry:?}"))?;
+            let values: Vec<f32> = words[1..]
+                .iter()
+                .map(|w| w.parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("bad number in {entry:?}"))?;
             if values.len() != want {
                 return Err(format!("{entry:?}: {} takes {want} numbers", words[0]));
             }
@@ -439,10 +510,18 @@ pub fn parse_frame_script(spec: &str) -> Result<Vec<(u32, FrameStep)>, String> {
         let step = match words.first().copied() {
             Some("pose") => {
                 let v = numbers(5)?;
-                FrameStep::Pose { eye: [v[0], v[1], v[2]], yaw_deg: v[3], pitch_deg: v[4] }
+                FrameStep::Pose {
+                    eye: [v[0], v[1], v[2]],
+                    yaw_deg: v[3],
+                    pitch_deg: v[4],
+                }
             }
             Some("show-glyphs-px") => FrameStep::ShowGlyphsPx(numbers(1)?[0]),
-            other => return Err(format!("{other:?} in {entry:?} is not pose | show-glyphs-px")),
+            other => {
+                return Err(format!(
+                    "{other:?} in {entry:?} is not pose | show-glyphs-px"
+                ))
+            }
         };
         steps.push((frame, step));
     }
@@ -451,9 +530,20 @@ pub fn parse_frame_script(spec: &str) -> Result<Vec<(u32, FrameStep)>, String> {
 
 /// One frame's pixels from the readback buffer, row padding stripped (the
 /// GLYPH_REPEAT_CHECK path; it waits for the GPU).
-fn read_frame(device: &wgpu::Device, readback: &wgpu::Buffer, padded_bpr: u32, unpadded_bpr: u32, height: u32) -> Vec<u8> {
+fn read_frame(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    padded_bpr: u32,
+    unpadded_bpr: u32,
+    height: u32,
+) -> Vec<u8> {
     let slice = readback.slice(..);
-    glyph_field::map_read(device, &slice, crate::config::settings().gpu.wait_limit(), "a repeat-check frame's readback");
+    glyph_field::map_read(
+        device,
+        &slice,
+        crate::config::settings().gpu.wait_limit(),
+        "a repeat-check frame's readback",
+    );
     let data = slice.get_mapped_range().expect("readback range not mapped");
     let mut px = Vec::with_capacity((unpadded_bpr * height) as usize);
     for row in 0..height {
@@ -473,7 +563,13 @@ fn frame_diff(a: &[u8], b: &[u8]) -> (usize, u8) {
     for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         if pa != pb {
             n += 1;
-            max = max.max(pa.iter().zip(pb).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0));
+            max = max.max(
+                pa.iter()
+                    .zip(pb)
+                    .map(|(x, y)| x.abs_diff(*y))
+                    .max()
+                    .unwrap_or(0),
+            );
         }
     }
     (n, max)
@@ -486,7 +582,20 @@ mod tests {
     #[test]
     fn frame_script_parses_poses_and_thresholds() {
         let s = parse_frame_script("0:pose 1 2 3 -0.5 -30; 2: show-glyphs-px 2 ;").expect("parses");
-        assert_eq!(s, vec![(0, FrameStep::Pose { eye: [1.0, 2.0, 3.0], yaw_deg: -0.5, pitch_deg: -30.0 }), (2, FrameStep::ShowGlyphsPx(2.0))]);
+        assert_eq!(
+            s,
+            vec![
+                (
+                    0,
+                    FrameStep::Pose {
+                        eye: [1.0, 2.0, 3.0],
+                        yaw_deg: -0.5,
+                        pitch_deg: -30.0
+                    }
+                ),
+                (2, FrameStep::ShowGlyphsPx(2.0))
+            ]
+        );
         assert!(parse_frame_script("pose 1 2 3 4 5").is_err());
         assert!(parse_frame_script("1:pose 1 2 3 4").is_err());
         assert!(parse_frame_script("1:zoom 2").is_err());
@@ -498,7 +607,10 @@ mod tests {
     #[test]
     fn g_dump_spec_parses_slots() {
         assert_eq!(parse_dump_spec("42"), Ok(DumpSpec { slot: 42, len: 96 }));
-        assert_eq!(parse_dump_spec(" 42 , 32"), Ok(DumpSpec { slot: 42, len: 32 }));
+        assert_eq!(
+            parse_dump_spec(" 42 , 32"),
+            Ok(DumpSpec { slot: 42, len: 32 })
+        );
         assert!(parse_dump_spec("").is_err());
         assert!(parse_dump_spec("3:17").is_err());
         assert!(parse_dump_spec("42,x").is_err());

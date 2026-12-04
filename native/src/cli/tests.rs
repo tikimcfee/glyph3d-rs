@@ -1,9 +1,9 @@
-use std::path::PathBuf;
-use clap::CommandFactory;
 use super::*;
 use crate::fold;
 use crate::glyph_scene::{PickCommand, Verb};
 use crate::SceneChoice;
+use clap::CommandFactory;
+use std::path::PathBuf;
 
 fn try_parse(args: &[&str]) -> Result<Cli, clap::Error> {
     let argv = std::iter::once("glyph3d-native").chain(args.iter().copied());
@@ -49,8 +49,14 @@ fn defaults_match_old_parser() {
     assert!(cli.tab_width.is_none());
     assert_eq!(cli.resolved_tab_width(), fold::TabWidth::ONE_CELL);
     assert_eq!(cli.layout_mode, crate::repo::RepoLayoutMode::Shelf);
-    assert_eq!(parse_layout_mode("shelf"), crate::repo::RepoLayoutMode::Shelf);
-    assert_eq!(parse_layout_mode("carrel"), crate::repo::RepoLayoutMode::Carrel);
+    assert_eq!(
+        parse_layout_mode("shelf"),
+        crate::repo::RepoLayoutMode::Shelf
+    );
+    assert_eq!(
+        parse_layout_mode("carrel"),
+        crate::repo::RepoLayoutMode::Carrel
+    );
     assert!(cli.focus_file.is_none());
     assert!(!cli.repo_scan_only);
     assert!(!cli.no_cull);
@@ -82,17 +88,48 @@ fn scalar_flags_parse() {
     let cfg = std::env::temp_dir().join(format!("test_scalar_cfg_{}.toml", std::process::id()));
     std::fs::write(&cfg, "").expect("write temp config");
     let cli = parse(&[
-        "--screenshot", "out.png", "--frames", "2", "--demo", "--copies", "3", "--zoom",
-        "2.5", "--no-cull", "--no-ui", "--launch-config", cfg.to_str().unwrap(),
-        "--file-backgrounds", "--file-bg-color", "0.15,0.15,0.20,0.80",
-        "--show-glyphs-px", "2.0", "--text-detail-px", "12",
-        "--load-repo", "fixtures/g-pick-repo",
-        "--repo-engine", "batch", "--focus-file", "alpha",
-        "--wrap-mode", "back", "--z-wrap-spacing", "0.6", "--cluster-mode", "cluster",
-        "--layout-mode", "carrel",
-        "--render-file", "src/main.rs",
-        "--present-mode", "mailbox", "--gpu-key", "--gpu-profile",
-        "--emoji-sheet", "sheets/other.bin",
+        "--screenshot",
+        "out.png",
+        "--frames",
+        "2",
+        "--demo",
+        "--copies",
+        "3",
+        "--zoom",
+        "2.5",
+        "--no-cull",
+        "--no-ui",
+        "--launch-config",
+        cfg.to_str().unwrap(),
+        "--file-backgrounds",
+        "--file-bg-color",
+        "0.15,0.15,0.20,0.80",
+        "--show-glyphs-px",
+        "2.0",
+        "--text-detail-px",
+        "12",
+        "--load-repo",
+        "fixtures/g-pick-repo",
+        "--repo-engine",
+        "batch",
+        "--focus-file",
+        "alpha",
+        "--wrap-mode",
+        "back",
+        "--z-wrap-spacing",
+        "0.6",
+        "--cluster-mode",
+        "cluster",
+        "--layout-mode",
+        "carrel",
+        "--render-file",
+        "src/main.rs",
+        "--present-mode",
+        "mailbox",
+        "--gpu-key",
+        "--gpu-profile",
+        "--emoji-sheet",
+        "sheets/other.bin",
     ]);
     assert_eq!(cli.emoji_sheet, Some(PathBuf::from("sheets/other.bin")));
     assert_eq!(cli.present_mode, PresentMode::Mailbox);
@@ -132,7 +169,10 @@ fn an_unknown_wrap_mode_is_refused() {
         Ok(_) => panic!("clap must refuse an unknown wrap mode"),
         Err(e) => e.to_string(),
     };
-    assert!(text.contains("sideways"), "the error must name the bad value: {text}");
+    assert!(
+        text.contains("sideways"),
+        "the error must name the bad value: {text}"
+    );
 }
 
 /// Same rule as the wrap mode's: an unknown cluster mode is REFUSED at the
@@ -144,7 +184,10 @@ fn an_unknown_cluster_mode_is_refused() {
         Ok(_) => panic!("clap must refuse an unknown cluster mode"),
         Err(e) => e.to_string(),
     };
-    assert!(text.contains("grapheme"), "the error must name the bad value: {text}");
+    assert!(
+        text.contains("grapheme"),
+        "the error must name the bad value: {text}"
+    );
 }
 
 /// `--tab-width N` (2026-10-11): parsed into the layout's type, carried
@@ -156,32 +199,70 @@ fn tab_width_parses_rides_along_and_refuses_what_cannot_lay_out() {
     let cli = parse(&["--load-repo", "fixtures/g-pick-repo", "--tab-width", "4"]);
     assert_eq!(cli.tab_width.map(fold::TabWidth::cells), Some(4));
     assert_eq!(cli.resolved_tab_width().cells(), 4);
-    let CliCommand::Render(plan) = cli.action() else { panic!("a repo load renders") };
-    let SceneChoice::Repo { tab_width, .. } = plan.choice else { panic!("--load-repo is a repo scene") };
-    assert_eq!(tab_width.cells(), 4, "the flag reaches the repo scene's recipe");
-    let cli = parse(&["--load-repo", "fixtures/g-pick-repo", "--repo-scan-only", "--tab-width", "8"]);
-    let CliCommand::RepoScanOnly { params, .. } = cli.action() else { panic!("--repo-scan-only") };
+    let CliCommand::Render(plan) = cli.action() else {
+        panic!("a repo load renders")
+    };
+    let SceneChoice::Repo { tab_width, .. } = plan.choice else {
+        panic!("--load-repo is a repo scene")
+    };
+    assert_eq!(
+        tab_width.cells(),
+        4,
+        "the flag reaches the repo scene's recipe"
+    );
+    let cli = parse(&[
+        "--load-repo",
+        "fixtures/g-pick-repo",
+        "--repo-scan-only",
+        "--tab-width",
+        "8",
+    ]);
+    let CliCommand::RepoScanOnly { params, .. } = cli.action() else {
+        panic!("--repo-scan-only")
+    };
     assert_eq!(params.tab_width.cells(), 8);
     // `--render-file` (a one-item repo load since 2026-10-11): its own
     // default, 4 cells (`[layout] render_file_tab_width_cells`), and the
     // flag overrides it as on a repo load.
     let cli = parse(&["--render-file", "fixtures/baseline-view.txt"]);
-    let CliCommand::Render(plan) = cli.action() else { panic!("a file render renders") };
-    let SceneChoice::Text { tab_width, .. } = plan.choice else { panic!("--render-file is a text scene") };
-    assert_eq!(tab_width.cells(), 4, "--render-file defaults to the stager's 4-cell stops");
-    let cli = parse(&["--render-file", "fixtures/baseline-view.txt", "--tab-width", "2"]);
-    let CliCommand::Render(plan) = cli.action() else { panic!("a file render renders") };
-    let SceneChoice::Text { tab_width, .. } = plan.choice else { panic!("--render-file is a text scene") };
+    let CliCommand::Render(plan) = cli.action() else {
+        panic!("a file render renders")
+    };
+    let SceneChoice::Text { tab_width, .. } = plan.choice else {
+        panic!("--render-file is a text scene")
+    };
+    assert_eq!(
+        tab_width.cells(),
+        4,
+        "--render-file defaults to the stager's 4-cell stops"
+    );
+    let cli = parse(&[
+        "--render-file",
+        "fixtures/baseline-view.txt",
+        "--tab-width",
+        "2",
+    ]);
+    let CliCommand::Render(plan) = cli.action() else {
+        panic!("a file render renders")
+    };
+    let SceneChoice::Text { tab_width, .. } = plan.choice else {
+        panic!("--render-file is a text scene")
+    };
     assert_eq!(tab_width.cells(), 2, "the flag reaches the file's recipe");
     let cli = parse(&["--hyper-oracle-check", "some/dir", "--tab-width", "3"]);
-    let CliCommand::Fixture(FixtureTask::HyperOracle(_, _, tab_width)) = cli.action() else { panic!("--hyper-oracle-check") };
+    let CliCommand::Fixture(FixtureTask::HyperOracle(_, _, tab_width)) = cli.action() else {
+        panic!("--hyper-oracle-check")
+    };
     assert_eq!(tab_width.cells(), 3);
     for bad in ["0", "65", "four"] {
         let text = match try_parse(&["--tab-width", bad]) {
             Ok(_) => panic!("clap must refuse --tab-width {bad}"),
             Err(e) => e.to_string(),
         };
-        assert!(text.contains("tab-width") || text.contains("tab width"), "the error must name the flag: {text}");
+        assert!(
+            text.contains("tab-width") || text.contains("tab width"),
+            "the error must name the flag: {text}"
+        );
     }
 }
 
@@ -192,7 +273,10 @@ fn an_unknown_layout_mode_is_refused() {
         Ok(_) => panic!("clap must refuse an unknown layout mode"),
         Err(e) => e.to_string(),
     };
-    assert!(text.contains("grid"), "the error must name the bad value: {text}");
+    assert!(
+        text.contains("grid"),
+        "the error must name the bad value: {text}"
+    );
 }
 
 /// `--color-mode` is RETIRED (2026-10-11, with the syntax heuristic: colour
@@ -207,7 +291,10 @@ fn the_retired_color_mode_flag_is_refused() {
             Ok(_) => panic!("clap must refuse the retired --color-mode {mode}"),
             Err(e) => e.to_string(),
         };
-        assert!(text.contains("--color-mode"), "the error must name the flag: {text}");
+        assert!(
+            text.contains("--color-mode"),
+            "the error must name the flag: {text}"
+        );
     }
 }
 
@@ -215,22 +302,45 @@ fn the_retired_color_mode_flag_is_refused() {
 /// is REFUSED with the value named.
 #[test]
 fn field_mode_parses_and_refuses_unknown() {
-    assert_eq!(parse(&["--field-mode", "derived"]).field_mode, glyph_field::GlyphFieldMode::Derived);
-    assert!(try_parse(&["--field-mode", "instanced"]).is_err(), "the Instanced field was retired on 2026-10-31");
-    assert!(try_parse(&["--field-mode", "visible"]).is_err(), "the Visible field was deleted on 2026-10-26");
-    assert_eq!(parse(&[]).field_mode, glyph_field::GlyphFieldMode::Derived, "the default is derived (2026-10-11)");
-    assert_eq!(parse(&[]).field_mode, glyph_field::GlyphFieldMode::default(), "clap's default is the enum's");
+    assert_eq!(
+        parse(&["--field-mode", "derived"]).field_mode,
+        glyph_field::GlyphFieldMode::Derived
+    );
+    assert!(
+        try_parse(&["--field-mode", "instanced"]).is_err(),
+        "the Instanced field was retired on 2026-10-31"
+    );
+    assert!(
+        try_parse(&["--field-mode", "visible"]).is_err(),
+        "the Visible field was deleted on 2026-10-26"
+    );
+    assert_eq!(
+        parse(&[]).field_mode,
+        glyph_field::GlyphFieldMode::Derived,
+        "the default is derived (2026-10-11)"
+    );
+    assert_eq!(
+        parse(&[]).field_mode,
+        glyph_field::GlyphFieldMode::default(),
+        "clap's default is the enum's"
+    );
     let text = match try_parse(&["--field-mode", "vertexy"]) {
         Ok(_) => panic!("clap must refuse an unknown field mode"),
         Err(e) => e.to_string(),
     };
-    assert!(text.contains("vertexy"), "the error must name the bad value: {text}");
+    assert!(
+        text.contains("vertexy"),
+        "the error must name the bad value: {text}"
+    );
     // The mode reaches the scene options as itself.
     let plan = match parse(&["--load-repo", ".", "--field-mode", "derived"]).action() {
         CliCommand::Render(plan) => plan,
         _ => panic!("a repo load renders"),
     };
-    assert_eq!(plan.cull_opts.field_mode, glyph_field::GlyphFieldMode::Derived);
+    assert_eq!(
+        plan.cull_opts.field_mode,
+        glyph_field::GlyphFieldMode::Derived
+    );
 }
 
 /// Out-of-domain spacing is REFUSED at the boundary with the flag and the
@@ -246,7 +356,10 @@ fn an_out_of_domain_z_wrap_spacing_is_refused() {
             Ok(_) => panic!("clap must refuse --z-wrap-spacing {bad}"),
             Err(e) => e.to_string(),
         };
-        assert!(text.contains("--z-wrap-spacing"), "error must name the flag: {text}");
+        assert!(
+            text.contains("--z-wrap-spacing"),
+            "error must name the flag: {text}"
+        );
     }
     // The boundary itself is in domain: 0 is the documented flat layout.
     let cli = parse(&["--z-wrap-spacing", "0"]);
@@ -263,14 +376,32 @@ fn repeated_scalar_flag_is_last_wins() {
 #[test]
 fn op_stream_preserves_cli_order() {
     let cli = parse(&[
-        "--pick-file", "alpha", "--pick-row", "4", "--pick-col", "4",
-        "--verb", "recolor-line ff0000",
-        "--cam-pose", "1", "2", "3", "30", "-10",
-        "--pick-px", "100", "200",
-        "--verb", "tint-cycle",
-        "--pick-px", "300", "400",
-        "--pick-file", "beta",
-        "--verb", "hide-group",
+        "--pick-file",
+        "alpha",
+        "--pick-row",
+        "4",
+        "--pick-col",
+        "4",
+        "--verb",
+        "recolor-line ff0000",
+        "--cam-pose",
+        "1",
+        "2",
+        "3",
+        "30",
+        "-10",
+        "--pick-px",
+        "100",
+        "200",
+        "--verb",
+        "tint-cycle",
+        "--pick-px",
+        "300",
+        "400",
+        "--pick-file",
+        "beta",
+        "--verb",
+        "hide-group",
     ]);
     assert_eq!(cli.ops.len(), 8);
     match &cli.ops[0] {
@@ -281,7 +412,10 @@ fn op_stream_preserves_cli_order() {
         }
         _ => panic!("op[0] should be the upgraded RowCol pick"),
     }
-    assert!(matches!(cli.ops[1], Op::Verb(Verb::RecolorLine(Some([255, 0, 0])))));
+    assert!(matches!(
+        cli.ops[1],
+        Op::Verb(Verb::RecolorLine(Some([255, 0, 0])))
+    ));
     match &cli.ops[2] {
         Op::CamPose(p, yaw, pitch) => {
             assert_eq!(*p, [1.0, 2.0, 3.0]);
@@ -305,7 +439,15 @@ fn op_stream_preserves_cli_order() {
 
 #[test]
 fn pick_file_beta_is_in_stream() {
-    let cli = parse(&["--pick-px", "1", "2", "--pick-file", "beta", "--pick-row", "7"]);
+    let cli = parse(&[
+        "--pick-px",
+        "1",
+        "2",
+        "--pick-file",
+        "beta",
+        "--pick-row",
+        "7",
+    ]);
     assert_eq!(cli.ops.len(), 2);
     assert!(matches!(
         cli.ops[0],
@@ -356,7 +498,14 @@ fn pick_row_without_pick_file_panics() {
 #[test]
 #[should_panic(expected = "--pick-row/--pick-col must follow --pick-file")]
 fn pick_row_after_verb_panics() {
-    parse(&["--pick-file", "a", "--verb", "tint-cycle", "--pick-row", "1"]);
+    parse(&[
+        "--pick-file",
+        "a",
+        "--verb",
+        "tint-cycle",
+        "--pick-row",
+        "1",
+    ]);
 }
 
 #[test]
@@ -365,18 +514,38 @@ fn carrel_window_flags_reach_the_session_choice() {
     // file-stack cap was the one without, hardcoded 20 at launch), so any
     // value a slider sets can be launched with.
     let options = |args: &[&str]| {
-        let CliCommand::Render(plan) = parse(args).action() else { panic!("an --agent-session run renders") };
-        let SceneChoice::AgentSession { layout_options, .. } = plan.choice else { panic!("an agent-session scene") };
+        let CliCommand::Render(plan) = parse(args).action() else {
+            panic!("an --agent-session run renders")
+        };
+        let SceneChoice::AgentSession { layout_options, .. } = plan.choice else {
+            panic!("an agent-session scene")
+        };
         layout_options
     };
     let defaults = options(&["--agent-session", "/s.jsonl"]);
-    assert_eq!(defaults, crate::spatial_scene::CarrelLayoutOptions::default());
+    assert_eq!(
+        defaults,
+        crate::spatial_scene::CarrelLayoutOptions::default()
+    );
     let set = options(&[
-        "--agent-session", "/s.jsonl", "--deck-window-limit", "7", "--deck-scroll-offset", "2",
-        "--desk-revision-limit", "9", "--max-file-stacks", "11",
+        "--agent-session",
+        "/s.jsonl",
+        "--deck-window-limit",
+        "7",
+        "--deck-scroll-offset",
+        "2",
+        "--desk-revision-limit",
+        "9",
+        "--max-file-stacks",
+        "11",
     ]);
     assert_eq!(
-        (set.deck_window_limit, set.deck_scroll_offset, set.desk_revision_limit, set.max_file_stacks),
+        (
+            set.deck_window_limit,
+            set.deck_scroll_offset,
+            set.desk_revision_limit,
+            set.max_file_stacks
+        ),
         (7, 2, 9, 11)
     );
 }
@@ -423,8 +592,13 @@ fn verb_error_messages_survive() {
     assert!(err.contains("bad/missing float at position 2"), "{err}");
     let err = parse_verb("tint-group zzzz").expect_err("bad verb must fail");
     assert!(err.contains("bad hex color"), "{err}");
-    let err = try_parse(&["--verb", "frobnicate"]).err().expect("bad verb must fail");
-    assert!(err.to_string().contains("unknown/malformed --verb"), "{err}");
+    let err = try_parse(&["--verb", "frobnicate"])
+        .err()
+        .expect("bad verb must fail");
+    assert!(
+        err.to_string().contains("unknown/malformed --verb"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -471,8 +645,14 @@ fn verb_defaults_and_forms() {
         parse_verb("recolor-line 0a141e").unwrap(),
         Verb::RecolorLine(Some([0x0A, 0x14, 0x1E]))
     ));
-    assert!(matches!(parse_verb("show-group").unwrap(), Verb::SetHidden(false)));
-    assert!(matches!(parse_verb("toggle-hidden").unwrap(), Verb::ToggleHidden));
+    assert!(matches!(
+        parse_verb("show-group").unwrap(),
+        Verb::SetHidden(false)
+    ));
+    assert!(matches!(
+        parse_verb("toggle-hidden").unwrap(),
+        Verb::ToggleHidden
+    ));
     assert!(matches!(
         parse_verb("scale-glyph 2.5").unwrap(),
         Verb::ScaleGlyph(s) if s == 2.5
@@ -500,8 +680,14 @@ fn glyph_group_verb_forms() {
         panic!("rrggbbaa form did not parse");
     };
     assert!((c[3] - 120.0 / 255.0).abs() < 1e-6, "alpha: {c:?}");
-    assert!(parse_verb("set-glyph-background 1234").is_err(), "4 hex digits is neither form");
-    assert!(parse_verb("set-glyph-background").is_err(), "the colour is required");
+    assert!(
+        parse_verb("set-glyph-background 1234").is_err(),
+        "4 hex digits is neither form"
+    );
+    assert!(
+        parse_verb("set-glyph-background").is_err(),
+        "the colour is required"
+    );
 
     let Verb::SetGlyphTransform(t, q, s) = parse_verb("set-glyph-transform 1 2 3").unwrap() else {
         panic!("set-glyph-transform did not parse");
@@ -509,18 +695,30 @@ fn glyph_group_verb_forms() {
     assert_eq!(t, [1.0, 2.0, 3.0]);
     assert_eq!(q, [0.0, 0.0, 0.0, 1.0], "identity rotation");
     assert_eq!(s, [1.0, 1.0, 1.0], "scale defaults to 1");
-    let Verb::SetGlyphTransform(_, _, s) = parse_verb("set-glyph-transform 1 2 3 2.5").unwrap() else {
+    let Verb::SetGlyphTransform(_, _, s) = parse_verb("set-glyph-transform 1 2 3 2.5").unwrap()
+    else {
         panic!("set-glyph-transform with scale did not parse");
     };
     assert_eq!(s, [2.5, 2.5, 2.5]);
-    assert!(parse_verb("set-glyph-transform 1 2").is_err(), "three translation floats are required");
-    assert!(matches!(parse_verb("reset-glyph-group").unwrap(), Verb::ResetGlyphGroup));
+    assert!(
+        parse_verb("set-glyph-transform 1 2").is_err(),
+        "three translation floats are required"
+    );
+    assert!(matches!(
+        parse_verb("reset-glyph-group").unwrap(),
+        Verb::ResetGlyphGroup
+    ));
 }
 
 #[test]
 fn screenshot_frame_flags_parse() {
     // Stage K (K6): the windowed capture pair parses together.
-    let cli = parse(&["--screenshot-frame", "90", "--screenshot-out", "/tmp/shot.png"]);
+    let cli = parse(&[
+        "--screenshot-frame",
+        "90",
+        "--screenshot-out",
+        "/tmp/shot.png",
+    ]);
     assert_eq!(cli.screenshot_frame, Some(90));
     assert_eq!(cli.screenshot_out, Some(PathBuf::from("/tmp/shot.png")));
     // They require each other.
@@ -528,7 +726,12 @@ fn screenshot_frame_flags_parse() {
     assert!(try_parse(&["--screenshot-out", "/tmp/shot.png"]).is_err());
     // Windowed-only: clap rejects combining them with offscreen --screenshot.
     assert!(try_parse(&[
-        "--screenshot", "out.png", "--screenshot-frame", "90", "--screenshot-out", "/tmp/s.png",
+        "--screenshot",
+        "out.png",
+        "--screenshot-frame",
+        "90",
+        "--screenshot-out",
+        "/tmp/s.png",
     ])
     .is_err());
 }
@@ -557,12 +760,21 @@ fn negative_numbers_in_cam_pose_and_pick_px() {
 
 #[test]
 fn missing_explicit_launch_config_is_an_error() {
-    let argv = ["glyph3d-native", "--launch-config", "/nonexistent/launch_config.toml"];
-    let matches = Cli::command().try_get_matches_from(argv).expect("clap parse");
+    let argv = [
+        "glyph3d-native",
+        "--launch-config",
+        "/nonexistent/launch_config.toml",
+    ];
+    let matches = Cli::command()
+        .try_get_matches_from(argv)
+        .expect("clap parse");
     let Err(err) = parse_cli_from(matches) else {
         panic!("a missing --launch-config must not load");
     };
-    assert!(err.contains("/nonexistent/launch_config.toml"), "error should name the path: {err}");
+    assert!(
+        err.contains("/nonexistent/launch_config.toml"),
+        "error should name the path: {err}"
+    );
 }
 
 #[test]
@@ -597,7 +809,8 @@ fn launch_config_file_merging() {
 
 #[test]
 fn launch_config_greek_pure_merging() {
-    let tmp = std::env::temp_dir().join(format!("test_launch_cfg_pure_{}.toml", std::process::id()));
+    let tmp =
+        std::env::temp_dir().join(format!("test_launch_cfg_pure_{}.toml", std::process::id()));
     std::fs::write(
         &tmp,
         r#"
@@ -608,10 +821,7 @@ fn launch_config_greek_pure_merging() {
     )
     .expect("write temp config");
 
-    let cli = parse(&[
-        "--launch-config",
-        tmp.to_str().unwrap(),
-    ]);
+    let cli = parse(&["--launch-config", tmp.to_str().unwrap()]);
     let _ = std::fs::remove_file(&tmp);
 
     assert!(!cli.no_greeking);
@@ -629,36 +839,72 @@ fn old_lod_flags_and_keys_are_aliases() {
     assert_eq!(cli.show_glyphs_px, Some(2.0));
     assert_eq!(cli.text_detail_px, Some(12.0));
 
-    let tmp = std::env::temp_dir().join(format!("test_launch_cfg_lod_alias_{}.toml", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "test_launch_cfg_lod_alias_{}.toml",
+        std::process::id()
+    ));
     std::fs::write(&tmp, "lod_min_px = 3.5\ngreek_onset_px = 15.0\n").expect("write temp config");
     let cli = parse(&["--launch-config", tmp.to_str().unwrap()]);
-    assert_eq!((cli.show_glyphs_px, cli.text_detail_px), (Some(3.5), Some(15.0)));
-    let cli = parse(&["--launch-config", tmp.to_str().unwrap(), "--show-glyphs-px", "0.5"]);
+    assert_eq!(
+        (cli.show_glyphs_px, cli.text_detail_px),
+        (Some(3.5), Some(15.0))
+    );
+    let cli = parse(&[
+        "--launch-config",
+        tmp.to_str().unwrap(),
+        "--show-glyphs-px",
+        "0.5",
+    ]);
     let _ = std::fs::remove_file(&tmp);
-    assert_eq!((cli.show_glyphs_px, cli.text_detail_px), (Some(0.5), Some(15.0)));
+    assert_eq!(
+        (cli.show_glyphs_px, cli.text_detail_px),
+        (Some(0.5), Some(15.0))
+    );
 }
 
 #[test]
 fn cli_action_dispatch_variants() {
     // 1. Completion
     let cli = parse(&["--generate", "bash"]);
-    assert!(matches!(cli.action(), CliCommand::GenerateCompletion { shell: clap_complete::Shell::Bash }));
+    assert!(matches!(
+        cli.action(),
+        CliCommand::GenerateCompletion {
+            shell: clap_complete::Shell::Bash
+        }
+    ));
 
     // 2. GpuInfo
     let cli = parse(&["--gpu-key"]);
-    assert!(matches!(cli.action(), CliCommand::GpuInfo(GpuInfoMode::Key)));
+    assert!(matches!(
+        cli.action(),
+        CliCommand::GpuInfo(GpuInfoMode::Key)
+    ));
     let cli = parse(&["--gpu-profile"]);
-    assert!(matches!(cli.action(), CliCommand::GpuInfo(GpuInfoMode::Profile)));
+    assert!(matches!(
+        cli.action(),
+        CliCommand::GpuInfo(GpuInfoMode::Profile)
+    ));
 
     // 3. Fixture
     let cli = parse(&["--fixture-fold", "a.bin"]);
-    assert!(matches!(cli.action(), CliCommand::Fixture(FixtureTask::Fold(_))));
+    assert!(matches!(
+        cli.action(),
+        CliCommand::Fixture(FixtureTask::Fold(_))
+    ));
     let cli = parse(&["--hyper-oracle-check", "a.pipe.bin", "some/dir"]);
     match cli.action() {
         CliCommand::Fixture(FixtureTask::HyperOracle(paths, mode, tab_width)) => {
             assert_eq!(paths.len(), 2);
-            assert_eq!(mode, crate::fold::ClusterMode::Cluster, "the CLI default mode rides along");
-            assert_eq!(tab_width, crate::fold::TabWidth::ONE_CELL, "the default tab width rides along");
+            assert_eq!(
+                mode,
+                crate::fold::ClusterMode::Cluster,
+                "the CLI default mode rides along"
+            );
+            assert_eq!(
+                tab_width,
+                crate::fold::TabWidth::ONE_CELL,
+                "the default tab width rides along"
+            );
         }
         other => panic!("--hyper-oracle-check dispatched to {other:?}"),
     }
@@ -708,7 +954,12 @@ fn cli_action_dispatch_variants() {
     // 8. Default (no scene flag) with --frames: opens the wall in `rs-wall` and exits after N frames
     let cli = parse(&["--frames", "60"]);
     match cli.action() {
-        CliCommand::Wall { pattern, namespace, frames, .. } => {
+        CliCommand::Wall {
+            pattern,
+            namespace,
+            frames,
+            ..
+        } => {
             assert!(!pattern);
             assert_eq!(namespace, "rs-wall");
             assert_eq!(frames, Some(60));
@@ -750,9 +1001,21 @@ fn cli_action_dispatch_variants() {
     }
 
     // 9b. --wall-extra-ns accepts comma-separated and repeated names (off by default)
-    let with_extra = parse(&["--wall", "--wall-ns", "probe", "--wall-extra-ns", "probe2,probe3", "--wall-extra-ns", "agents"]);
+    let with_extra = parse(&[
+        "--wall",
+        "--wall-ns",
+        "probe",
+        "--wall-extra-ns",
+        "probe2,probe3",
+        "--wall-extra-ns",
+        "agents",
+    ]);
     match with_extra.action() {
-        CliCommand::Wall { namespace, extra_namespaces, .. } => {
+        CliCommand::Wall {
+            namespace,
+            extra_namespaces,
+            ..
+        } => {
             assert_eq!(namespace, "probe");
             assert_eq!(extra_namespaces, vec!["probe2", "probe3", "agents"]);
         }
@@ -785,7 +1048,10 @@ fn macos_process_name_sets_nsprocessinfo_for_winit_menu() {
 
 #[test]
 fn launch_config_frames_merging() {
-    let tmp = std::env::temp_dir().join(format!("test_launch_cfg_frames_{}.toml", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "test_launch_cfg_frames_{}.toml",
+        std::process::id()
+    ));
     std::fs::write(
         &tmp,
         r#"
@@ -794,18 +1060,10 @@ fn launch_config_frames_merging() {
     )
     .expect("write temp config");
 
-    let cli = parse(&[
-        "--launch-config",
-        tmp.to_str().unwrap(),
-    ]);
+    let cli = parse(&["--launch-config", tmp.to_str().unwrap()]);
     assert_eq!(cli.frames, Some(1));
 
-    let cli_override = parse(&[
-        "--launch-config",
-        tmp.to_str().unwrap(),
-        "--frames",
-        "5",
-    ]);
+    let cli_override = parse(&["--launch-config", tmp.to_str().unwrap(), "--frames", "5"]);
     assert_eq!(cli_override.frames, Some(5));
 
     let _ = std::fs::remove_file(&tmp);
@@ -813,7 +1071,11 @@ fn launch_config_frames_merging() {
 
 #[test]
 fn screenshot_runs_never_discover_launch_config() {
-    assert!(!discovers_launch_config(&parse(&["--screenshot", "out.png", "--demo"])));
+    assert!(!discovers_launch_config(&parse(&[
+        "--screenshot",
+        "out.png",
+        "--demo"
+    ])));
     assert!(discovers_launch_config(&parse(&["--demo"])));
 }
 
@@ -823,7 +1085,13 @@ fn screenshot_runs_never_discover_launch_config() {
 #[test]
 fn check_runs_never_discover_launch_config() {
     for args in [
-        &["--load-repo", "r", "--repo-engine", "direct", "--repo-scan-only"][..],
+        &[
+            "--load-repo",
+            "r",
+            "--repo-engine",
+            "direct",
+            "--repo-scan-only",
+        ][..],
         &["--load-repo", "r", "--repo-scan-only"],
         &["--fixture-trie", "f"],
         &["--fixture-fold", "f"],
@@ -832,9 +1100,15 @@ fn check_runs_never_discover_launch_config() {
         &["--gpu-key"],
         &["--gpu-profile"],
     ] {
-        assert!(!discovers_launch_config(&parse(args)), "{args:?} must not read a personal launch config");
+        assert!(
+            !discovers_launch_config(&parse(args)),
+            "{args:?} must not read a personal launch config"
+        );
     }
-    assert!(discovers_launch_config(&parse(&["--load-repo", "r"])), "an interactive repo load does");
+    assert!(
+        discovers_launch_config(&parse(&["--load-repo", "r"])),
+        "an interactive repo load does"
+    );
 }
 
 /// C27 (2026-10-10): a scene typed on the command line is the scene. The
@@ -842,9 +1116,13 @@ fn check_runs_never_discover_launch_config() {
 /// a typed `--render-file` (repo beats file in `Cli::action`).
 #[test]
 fn launch_config_scene_yields_to_a_typed_scene() {
-    let tmp = std::env::temp_dir().join(format!("test_launch_cfg_scene_{}.toml", std::process::id()));
-    std::fs::write(&tmp, "load_repo = \"/cfg/repo\"\nfocus_file = \"alpha\"\npresent_mode = \"mailbox\"\n")
-        .expect("write temp config");
+    let tmp =
+        std::env::temp_dir().join(format!("test_launch_cfg_scene_{}.toml", std::process::id()));
+    std::fs::write(
+        &tmp,
+        "load_repo = \"/cfg/repo\"\nfocus_file = \"alpha\"\npresent_mode = \"mailbox\"\n",
+    )
+    .expect("write temp config");
     let cfg = tmp.to_str().unwrap();
 
     let from_file = parse(&["--launch-config", cfg]);
@@ -853,7 +1131,10 @@ fn launch_config_scene_yields_to_a_typed_scene() {
 
     let typed = parse(&["--launch-config", cfg, "--render-file", "x.rs"]);
     let _ = std::fs::remove_file(&tmp);
-    assert_eq!(typed.load_repo, None, "the file's repo must not outrank a typed --render-file");
+    assert_eq!(
+        typed.load_repo, None,
+        "the file's repo must not outrank a typed --render-file"
+    );
     assert_eq!(typed.render_file, Some(PathBuf::from("x.rs")));
     // Non-scene keys still apply.
     assert_eq!(typed.present_mode, PresentMode::Mailbox);
@@ -861,9 +1142,20 @@ fn launch_config_scene_yields_to_a_typed_scene() {
 
 #[test]
 fn wall_test_pattern_and_replay_flags_parse_and_validate() {
-    let cli = parse(&["--wall-test-pattern", "--screenshot", "wall.png", "--zoom", "2"]);
+    let cli = parse(&[
+        "--wall-test-pattern",
+        "--screenshot",
+        "wall.png",
+        "--zoom",
+        "2",
+    ]);
     match cli.action() {
-        CliCommand::WallTestPattern { screenshot, frames, zoom, .. } => {
+        CliCommand::WallTestPattern {
+            screenshot,
+            frames,
+            zoom,
+            ..
+        } => {
             assert_eq!(screenshot, Some(PathBuf::from("wall.png")));
             assert_eq!(frames, 1);
             assert_eq!(zoom, 2.0);
@@ -871,9 +1163,20 @@ fn wall_test_pattern_and_replay_flags_parse_and_validate() {
         other => panic!("expected WallTestPattern, got {other:?}"),
     }
 
-    let cli = parse(&["--wall-chrome-pattern", "--screenshot", "chrome.png", "--zoom", "0.14"]);
+    let cli = parse(&[
+        "--wall-chrome-pattern",
+        "--screenshot",
+        "chrome.png",
+        "--zoom",
+        "0.14",
+    ]);
     match cli.action() {
-        CliCommand::WallChromePattern { screenshot, frames, zoom, .. } => {
+        CliCommand::WallChromePattern {
+            screenshot,
+            frames,
+            zoom,
+            ..
+        } => {
             assert_eq!(screenshot, Some(PathBuf::from("chrome.png")));
             assert_eq!(frames, 1);
             assert!((zoom - 0.14).abs() < 1e-5);
@@ -883,7 +1186,12 @@ fn wall_test_pattern_and_replay_flags_parse_and_validate() {
 
     let cli = parse(&["--wall-golden", "split", "--screenshot", "split.png"]);
     match cli.action() {
-        CliCommand::WallGolden { scene, screenshot, frames, .. } => {
+        CliCommand::WallGolden {
+            scene,
+            screenshot,
+            frames,
+            ..
+        } => {
             assert_eq!(scene, "split");
             assert_eq!(screenshot, Some(PathBuf::from("split.png")));
             assert_eq!(frames, 2);
@@ -893,16 +1201,31 @@ fn wall_test_pattern_and_replay_flags_parse_and_validate() {
 
     let cli = parse(&["--wall-replay", "session.vt"]);
     match cli.action() {
-        CliCommand::WallReplay { file, cols, rows, .. } => {
+        CliCommand::WallReplay {
+            file, cols, rows, ..
+        } => {
             assert_eq!(file, PathBuf::from("session.vt"));
             assert_eq!((cols, rows), (80, 24));
         }
         other => panic!("expected WallReplay, got {other:?}"),
     }
 
-    let cli = parse(&["--wall-replay", "session.vt", "--wall-size", "132x43", "--screenshot", "out.png"]);
+    let cli = parse(&[
+        "--wall-replay",
+        "session.vt",
+        "--wall-size",
+        "132x43",
+        "--screenshot",
+        "out.png",
+    ]);
     match cli.action() {
-        CliCommand::WallReplay { file, cols, rows, screenshot, .. } => {
+        CliCommand::WallReplay {
+            file,
+            cols,
+            rows,
+            screenshot,
+            ..
+        } => {
             assert_eq!(file, PathBuf::from("session.vt"));
             assert_eq!((cols, rows), (132, 43));
             assert_eq!(screenshot, Some(PathBuf::from("out.png")));
@@ -915,7 +1238,10 @@ fn wall_test_pattern_and_replay_flags_parse_and_validate() {
             Ok(_) => panic!("clap must refuse --wall-size {bad}"),
             Err(e) => e.to_string(),
         };
-        assert!(text.contains("--wall-size"), "error must name the flag: {text}");
+        assert!(
+            text.contains("--wall-size"),
+            "error must name the flag: {text}"
+        );
     }
 }
 
@@ -1013,4 +1339,3 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
-

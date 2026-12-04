@@ -95,7 +95,13 @@ pub trait GlyphFieldGpu {
     /// its overrides table at `overrides_version` — re-uploading every block
     /// and the table whose version moved since the last sync. Call before
     /// recording any draw of the frame (a frame carries all three).
-    fn sync(&self, queue: &wgpu::Queue, slots: &HostSlots, overrides: &[u32], overrides_version: u64);
+    fn sync(
+        &self,
+        queue: &wgpu::Queue,
+        slots: &HostSlots,
+        overrides: &[u32],
+        overrides_version: u64,
+    );
 
     /// The main glyph pipeline (the pooled color target, depth-tested and
     /// depth-writing).
@@ -120,7 +126,14 @@ pub trait GlyphFieldGpu {
     /// Read back `out.len()` raw 32-bit words of the DEVICE copy starting at
     /// `slot`'s first byte, in the mode's own format (GLYPH_G_DUMP: what the
     /// sync actually put there), waiting at most `wait_limit` for the device.
-    fn read_slot_words(&self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, out: &mut [u32], wait_limit: std::time::Duration);
+    fn read_slot_words(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        out: &mut [u32],
+        wait_limit: std::time::Duration,
+    );
 }
 
 /// Split the global slot run `first_slot .. first_slot + count` into
@@ -141,7 +154,11 @@ pub fn split_at_chunks(
         let chunk = cursor / chunk_capacity;
         let chunk_start = chunk * chunk_capacity;
         let piece_end = end.min(chunk_start + chunk_capacity);
-        let piece = (chunk, (cursor - chunk_start)..(piece_end - chunk_start), cursor - first_slot);
+        let piece = (
+            chunk,
+            (cursor - chunk_start)..(piece_end - chunk_start),
+            cursor - first_slot,
+        );
         cursor = piece_end;
         Some(piece)
     })

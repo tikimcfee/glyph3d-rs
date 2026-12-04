@@ -8,11 +8,14 @@
 
 use rayon::prelude::*;
 
+use super::pass2_device::{
+    emit_windows, emoji_tint_pairs, layout_pass2_device, plan_windows, SlotEmit, SlotWindow,
+    WindowSink,
+};
+use super::types::{ItemPrepass, Pass2DeviceOutput};
 use crate::atlas::TrieTable;
 use crate::layout::LayoutItem;
-use super::pass2_device::{emit_windows, emoji_tint_pairs, layout_pass2_device, plan_windows, SlotEmit, SlotWindow, WindowSink};
 use glyph_field::HostSlots;
-use super::types::{ItemPrepass, Pass2DeviceOutput};
 
 /// The per-run inputs every emission shares.
 pub(crate) struct EmitInputs<'a, 'b> {
@@ -66,8 +69,17 @@ pub(crate) fn emit_host_blocks<E: SlotEmit>(
         "host blocks are u32 words: the slot must be whole words, aligned to at most 4"
     );
     let mut slots = HostSlots::zeroed(total_survivors, block_slots, slot_bytes / 4);
-    let windows = plan_windows(inputs.chunk_slot_bases, total_survivors, (WINDOW_BYTES / slot_bytes).max(1));
-    let mut sink = BlockSink { blocks: slots.block_words_mut(), block_slots, slot_words: slot_bytes / 4, scratch: Vec::new() };
+    let windows = plan_windows(
+        inputs.chunk_slot_bases,
+        total_survivors,
+        (WINDOW_BYTES / slot_bytes).max(1),
+    );
+    let mut sink = BlockSink {
+        blocks: slots.block_words_mut(),
+        block_slots,
+        slot_words: slot_bytes / 4,
+        scratch: Vec::new(),
+    };
     let sp = tracing::info_span!("hyper.pass2.blocks", windows = windows.len()).entered();
     let (pass2, pairs) = emit_windows::<E>(inputs, &windows, total_survivors, &mut sink);
     drop(sp);
@@ -102,13 +114,17 @@ impl WindowSink for BlockSink<'_> {
         let first_block = window.slots.start / block_slots;
         let last_block = (window.slots.end - 1) / block_slots;
         let scratch = &self.scratch;
-        self.blocks[first_block..=last_block].par_iter_mut().enumerate().for_each(|(i, block)| {
-            let block_start = (first_block + i) * block_slots;
-            let lo = window.slots.start.max(block_start);
-            let hi = window.slots.end.min(block_start + block_slots);
-            let from = (lo - window.slots.start) * slot_words..(hi - window.slots.start) * slot_words;
-            let to = (lo - block_start) * slot_words..(hi - block_start) * slot_words;
-            block[to].copy_from_slice(&scratch[from]);
-        });
+        self.blocks[first_block..=last_block]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, block)| {
+                let block_start = (first_block + i) * block_slots;
+                let lo = window.slots.start.max(block_start);
+                let hi = window.slots.end.min(block_start + block_slots);
+                let from =
+                    (lo - window.slots.start) * slot_words..(hi - window.slots.start) * slot_words;
+                let to = (lo - block_start) * slot_words..(hi - block_start) * slot_words;
+                block[to].copy_from_slice(&scratch[from]);
+            });
     }
 }

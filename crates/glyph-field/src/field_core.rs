@@ -71,9 +71,19 @@ impl<S: SlotRecord> FieldCore<S> {
             },
         );
         let bgl = build_glyph_bgl(device, shape);
-        let bind_groups = build_chunk_bind_groups::<S>(device, &bgl, storage.chunks(), resources, shape);
-        let (shader, pipeline_layout, pipeline) = build_glyph_pipeline(device, &bgl, targets, shape);
-        Self { pipeline, shader, pipeline_layout, quad_index_buffer, bind_groups, label_prefix: p, storage }
+        let bind_groups =
+            build_chunk_bind_groups::<S>(device, &bgl, storage.chunks(), resources, shape);
+        let (shader, pipeline_layout, pipeline) =
+            build_glyph_pipeline(device, &bgl, targets, shape);
+        Self {
+            pipeline,
+            shader,
+            pipeline_layout,
+            quad_index_buffer,
+            bind_groups,
+            label_prefix: p,
+            storage,
+        }
     }
 
     pub fn storage(&self) -> &SlotStorage<S> {
@@ -144,7 +154,14 @@ impl<S: SlotRecord> FieldCore<S> {
     /// Copy `out.len()` words starting at `slot` back from the device
     /// (blocking for at most `wait_limit`; a verification readback, not a
     /// frame path).
-    pub fn read_slot_words(&self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, out: &mut [u32], wait_limit: std::time::Duration) {
+    pub fn read_slot_words(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        out: &mut [u32],
+        wait_limit: std::time::Duration,
+    ) {
         let p = self.label_prefix;
         let size = (out.len() * 4) as u64;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -223,7 +240,9 @@ fn build_chunk_bind_groups<S: SlotRecord>(
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &chunk.buffer,
                     offset: chunk.offset,
-                    size: std::num::NonZeroU64::new(chunk.slots as u64 * SlotStorage::<S>::SLOT_BYTES),
+                    size: std::num::NonZeroU64::new(
+                        chunk.slots as u64 * SlotStorage::<S>::SLOT_BYTES,
+                    ),
                 }),
             };
             let mut entries = Vec::with_capacity(8 + shape.extra_entries.len());
@@ -246,14 +265,20 @@ fn build_glyph_pipeline(
     bgl: &wgpu::BindGroupLayout,
     targets: FieldTargets,
     shape: &FieldShape<'_>,
-) -> (wgpu::ShaderModule, wgpu::PipelineLayout, wgpu::RenderPipeline) {
+) -> (
+    wgpu::ShaderModule,
+    wgpu::PipelineLayout,
+    wgpu::RenderPipeline,
+) {
     let p = shape.label_prefix;
     // The hardware footprint compiles the source exactly as written; the
     // analytic one is derived from it (footprint.rs). The mask pipeline is
     // built over this same module, so selection and glyphs agree.
     let source: std::borrow::Cow<'static, str> = match targets.footprint {
         crate::Footprint::Hardware => shape.shader_source.into(),
-        crate::Footprint::Analytic => crate::analytic_source(shape.shader_source, shape.quad_height).into(),
+        crate::Footprint::Analytic => {
+            crate::analytic_source(shape.shader_source, shape.quad_height).into()
+        }
     };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(shape.shader_label),

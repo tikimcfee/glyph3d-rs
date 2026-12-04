@@ -868,7 +868,17 @@ mod tests {
         );
 
         // Refused naming the knob, and the size stays what it was.
-        for bad in ["", "80", "80x", "x24", "0x24", "80x0", "80x24 120x36", "wide", "70000x24"] {
+        for bad in [
+            "",
+            "80",
+            "80x",
+            "x24",
+            "0x24",
+            "80x0",
+            "80x24 120x36",
+            "wide",
+            "70000x24",
+        ] {
             let err = cfg.set("newTerminalSize", bad).unwrap_err();
             assert!(err.starts_with("newTerminalSize: "), "{bad:?} -> {err}");
         }
@@ -889,7 +899,8 @@ mod tests {
         assert_eq!(cfg.new_terminal_cells(), (100, 30));
 
         assert_eq!(
-            cfg.reset_from("newTerminalSize", &WallConfig::default()).unwrap(),
+            cfg.reset_from("newTerminalSize", &WallConfig::default())
+                .unwrap(),
             KnobValue::Text("100x30".to_string())
         );
     }

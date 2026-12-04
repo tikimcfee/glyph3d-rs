@@ -94,7 +94,10 @@ pub struct WireError {
 
 impl WireError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_owned(), message: message.into() }
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
     }
 }
 
@@ -373,7 +376,9 @@ impl std::str::FromStr for OptionAsAlt {
             "auto" => Ok(OptionAsAlt::Auto),
             "true" => Ok(OptionAsAlt::True),
             "false" => Ok(OptionAsAlt::False),
-            _ => Err(format!("option_as_alt must be auto, true or false, not {input:?}")),
+            _ => Err(format!(
+                "option_as_alt must be auto, true or false, not {input:?}"
+            )),
         }
     }
 }
@@ -399,7 +404,11 @@ impl<'de> Deserialize<'de> for OptionAsAlt {
             }
 
             fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<OptionAsAlt, E> {
-                Ok(if value { OptionAsAlt::True } else { OptionAsAlt::False })
+                Ok(if value {
+                    OptionAsAlt::True
+                } else {
+                    OptionAsAlt::False
+                })
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<OptionAsAlt, E> {
@@ -470,7 +479,10 @@ impl MouseButton {
     fn extra(number: u64) -> Result<Self, String> {
         match number {
             8..=11 => Ok(MouseButton::Extra(number as u8)),
-            1..=7 => Err(format!("button {number} goes by its name ({})", Self::NAMES)),
+            1..=7 => Err(format!(
+                "button {number} goes by its name ({})",
+                Self::NAMES
+            )),
             _ => Err(format!("button is {}, not {number}", Self::NAMES)),
         }
     }
@@ -542,9 +554,10 @@ impl<'de> Deserialize<'de> for MouseButton {
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<MouseButton, E> {
                 match value.parse::<MouseButton>() {
-                    Ok(MouseButton::Extra(_)) | Err(_) => {
-                        Err(E::custom(format!("button is {}, not {value:?}", MouseButton::NAMES)))
-                    }
+                    Ok(MouseButton::Extra(_)) | Err(_) => Err(E::custom(format!(
+                        "button is {}, not {value:?}",
+                        MouseButton::NAMES
+                    ))),
                     Ok(button) => Ok(button),
                 }
             }
@@ -568,7 +581,9 @@ pub(crate) enum WireOp<'a> {
     List,
     Create(&'a Create),
     Subscribe(&'a Subscribe),
-    Unsubscribe { handle: u32 },
+    Unsubscribe {
+        handle: u32,
+    },
     Take {
         handle: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -576,7 +591,11 @@ pub(crate) enum WireOp<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         rows: Option<u16>,
     },
-    Resize { handle: u32, cols: u16, rows: u16 },
+    Resize {
+        handle: u32,
+        cols: u16,
+        rows: u16,
+    },
     Repaint {
         handle: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -706,10 +725,17 @@ mod tests {
         let auto_key = Key::default();
         assert_eq!(serde_json::to_string(&auto_key).unwrap(), "{}");
 
-        let forced_true = Key { option_as_alt: OptionAsAlt::True, ..Key::default() };
-        assert_eq!(serde_json::to_string(&forced_true).unwrap(), r#"{"option_as_alt":true}"#);
+        let forced_true = Key {
+            option_as_alt: OptionAsAlt::True,
+            ..Key::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&forced_true).unwrap(),
+            r#"{"option_as_alt":true}"#
+        );
 
-        let parsed: Key = serde_json::from_str(r#"{"option_as_alt":false,"future_field":1}"#).unwrap();
+        let parsed: Key =
+            serde_json::from_str(r#"{"option_as_alt":false,"future_field":1}"#).unwrap();
         assert_eq!(parsed.option_as_alt, OptionAsAlt::False);
 
         let parsed_auto: Key = serde_json::from_str(r#"{"option_as_alt":"auto"}"#).unwrap();
@@ -720,20 +746,42 @@ mod tests {
 
     #[test]
     fn mouse_button_serializes_names_and_extra_numbers() {
-        assert_eq!(serde_json::to_string(&MouseButton::Left).unwrap(), r#""left""#);
-        assert_eq!(serde_json::to_string(&MouseButton::WheelUp).unwrap(), r#""wheel-up""#);
+        assert_eq!(
+            serde_json::to_string(&MouseButton::Left).unwrap(),
+            r#""left""#
+        );
+        assert_eq!(
+            serde_json::to_string(&MouseButton::WheelUp).unwrap(),
+            r#""wheel-up""#
+        );
         assert_eq!(serde_json::to_string(&MouseButton::Extra(9)).unwrap(), "9");
 
-        assert_eq!(serde_json::from_str::<MouseButton>(r#""right""#).unwrap(), MouseButton::Right);
-        assert_eq!(serde_json::from_str::<MouseButton>("8").unwrap(), MouseButton::Extra(8));
+        assert_eq!(
+            serde_json::from_str::<MouseButton>(r#""right""#).unwrap(),
+            MouseButton::Right
+        );
+        assert_eq!(
+            serde_json::from_str::<MouseButton>("8").unwrap(),
+            MouseButton::Extra(8)
+        );
         assert!(serde_json::from_str::<MouseButton>("4").is_err());
         assert!(serde_json::from_str::<MouseButton>(r#""8""#).is_err());
     }
 
     #[test]
     fn wire_request_flattens_handle_with_key_and_mouse() {
-        let key = Key { code: "Enter".into(), key: "Enter".into(), ..Key::default() };
-        let req = WireRequest { req: 17, op: WireOp::Key { handle: 7, key: &key } };
+        let key = Key {
+            code: "Enter".into(),
+            key: "Enter".into(),
+            ..Key::default()
+        };
+        let req = WireRequest {
+            req: 17,
+            op: WireOp::Key {
+                handle: 7,
+                key: &key,
+            },
+        };
         let val = serde_json::to_value(&req).unwrap();
         assert_eq!(
             val,

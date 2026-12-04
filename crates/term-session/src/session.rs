@@ -109,7 +109,10 @@ impl PendingFillDelta {
         self.delta.rewritten_cols.clear();
         if !d.resized {
             let rw = d.rewritten_cols();
-            let rw_len = rw.iter().rposition(|&(lo, hi)| lo < hi).map_or(0, |i| i + 1);
+            let rw_len = rw
+                .iter()
+                .rposition(|&(lo, hi)| lo < hi)
+                .map_or(0, |i| i + 1);
             if rw_len > 0 {
                 self.delta.rewritten_cols.extend_from_slice(&rw[..rw_len]);
             }
@@ -183,7 +186,10 @@ impl PendingFillDelta {
 }
 
 fn union_rewritten_cols(dst: &mut Vec<(u16, u16)>, src: &[(u16, u16)]) {
-    let src_len = src.iter().rposition(|&(lo, hi)| lo < hi).map_or(0, |i| i + 1);
+    let src_len = src
+        .iter()
+        .rposition(|&(lo, hi)| lo < hi)
+        .map_or(0, |i| i + 1);
     if src_len == 0 {
         return;
     }
@@ -241,8 +247,16 @@ pub(crate) struct SessionShared {
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
 /// never waits on socket round-trips or slow PTY readers.
 pub(crate) enum AsyncCmd {
-    Key { handle: u32, id: String, key: Key },
-    Mouse { handle: u32, id: String, mouse: Mouse },
+    Key {
+        handle: u32,
+        id: String,
+        key: Key,
+    },
+    Mouse {
+        handle: u32,
+        id: String,
+        mouse: Mouse,
+    },
     Resize {
         handle: u32,
         id: String,
@@ -250,11 +264,22 @@ pub(crate) enum AsyncCmd {
         rows: u16,
         shared: Arc<SessionShared>,
     },
-    Input { handle: u32, id: String, bytes: Vec<u8> },
-    Paste { handle: u32, id: String, text: String },
+    Input {
+        handle: u32,
+        id: String,
+        bytes: Vec<u8>,
+    },
+    Paste {
+        handle: u32,
+        id: String,
+        text: String,
+    },
     /// Posted by a per-paste worker thread when `termd.paste` finishes for `handle` so the IO
     /// worker can release any held input commands queued behind that paste for the same terminal.
-    PasteDone { handle: u32, gen: u64 },
+    PasteDone {
+        handle: u32,
+        gen: u64,
+    },
     View {
         handle: u32,
         id: String,
@@ -267,8 +292,12 @@ pub(crate) enum AsyncCmd {
         id: String,
         shared: Arc<SessionShared>,
     },
-    Kill { id: String },
-    Unsubscribe { handle: u32 },
+    Kill {
+        id: String,
+    },
+    Unsubscribe {
+        handle: u32,
+    },
 }
 
 struct AsyncQueueState {
@@ -302,7 +331,9 @@ impl AsyncCmdQueue {
             return;
         }
         match &cmd {
-            AsyncCmd::Resize { handle, cols, rows, .. } => {
+            AsyncCmd::Resize {
+                handle, cols, rows, ..
+            } => {
                 for existing in &mut guard.cmds {
                     if let AsyncCmd::Resize {
                         handle: h,
@@ -377,7 +408,9 @@ impl Drop for TerminalSession {
             let _ = join.join();
         }
         if !self.meta.closed && self.meta.exit.is_none() && !self.hub.is_closing() {
-            self.hub.send_async(AsyncCmd::Unsubscribe { handle: self.handle });
+            self.hub.send_async(AsyncCmd::Unsubscribe {
+                handle: self.handle,
+            });
         }
     }
 }
@@ -540,7 +573,11 @@ impl TerminalSession {
     /// fast-forwarding `seen_meta_gen` (which would swallow pending worker metadata updates such
     /// as `Role`, `Title`, `Modes`, or `Closed`).
     pub(crate) fn note_status_scrollback(&mut self, scrollback_rows: u64) {
-        let mut guard = self.shared.published.lock().expect("published mutex poisoned");
+        let mut guard = self
+            .shared
+            .published
+            .lock()
+            .expect("published mutex poisoned");
         apply_status_scrollback(&mut guard.meta, &mut self.meta, scrollback_rows);
     }
 
@@ -583,7 +620,10 @@ impl TerminalSession {
 
     /// Most recent asynchronous terminal error (`code`, `message`), if any.
     pub fn last_error(&self) -> Option<(&str, &str)> {
-        self.meta.last_error.as_ref().map(|(c, m)| (c.as_str(), m.as_str()))
+        self.meta
+            .last_error
+            .as_ref()
+            .map(|(c, m)| (c.as_str(), m.as_str()))
     }
 
     /// Live byte-parse, screen-publish, and outbound resize/repaint RPC counters.
@@ -602,8 +642,13 @@ impl TerminalSession {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
         }
-        let mut guard = self.shared.published.lock().expect("published mutex poisoned");
-        let screen_changed = sync_screen_into(&guard.screen, &guard.screen.title, &mut self.front_screen);
+        let mut guard = self
+            .shared
+            .published
+            .lock()
+            .expect("published mutex poisoned");
+        let screen_changed =
+            sync_screen_into(&guard.screen, &guard.screen.title, &mut self.front_screen);
         let fill_delta = guard.pending_delta.take();
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         if meta_changed {
@@ -646,12 +691,18 @@ impl TerminalSession {
     /// Because the worker thread unlocks `Vt` at least every 16 KiB, this returns in microseconds
     /// even during a heavy output flood.
     pub fn text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
-        self.vt.lock().expect("vt mutex poisoned").text(col0, row0, col1, row1)
+        self.vt
+            .lock()
+            .expect("vt mutex poisoned")
+            .text(col0, row0, col1, row1)
     }
 
     /// Extracts rectangular column-block selection text directly through `Vt`.
     pub fn block_text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
-        self.vt.lock().expect("vt mutex poisoned").block_text(col0, row0, col1, row1)
+        self.vt
+            .lock()
+            .expect("vt mutex poisoned")
+            .block_text(col0, row0, col1, row1)
     }
 
     /// Extracts a single visual row (`0..cols`) with trailing whitespace trimmed through `Vt`.
@@ -691,7 +742,9 @@ impl TerminalSession {
 
     /// Pastes `text` synchronously with explicit `allow_unsafe`.
     pub fn paste_checked(&self, text: &str, allow_unsafe: bool) -> Result<(), Error> {
-        self.hub.termd_handle().paste_checked(self.handle, text, allow_unsafe)
+        self.hub
+            .termd_handle()
+            .paste_checked(self.handle, text, allow_unsafe)
     }
 
     /// Sends one pointer event synchronously.
@@ -709,7 +762,11 @@ impl TerminalSession {
     pub fn view(&mut self, view: View) -> Result<ViewReply, Error> {
         let reply = self.hub.termd_handle().view(self.handle, view)?;
         {
-            let mut guard = self.shared.published.lock().expect("published mutex poisoned");
+            let mut guard = self
+                .shared
+                .published
+                .lock()
+                .expect("published mutex poisoned");
             guard.meta.scrollback.offset = reply.offset;
             guard.meta.scrollback.max = reply.max;
             if reply.offset == 0 {
@@ -920,8 +977,10 @@ fn session_worker_loop(
                         crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
                         // Whether this payload starts inside a frame (one can span payloads).
-                        let in_frame_before =
-                            vt_mutex.lock().expect("vt mutex poisoned").synchronized_output();
+                        let in_frame_before = vt_mutex
+                            .lock()
+                            .expect("vt mutex poisoned")
+                            .synchronized_output();
                         for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             vt.feed(slice);
@@ -935,8 +994,16 @@ fn session_worker_loop(
                             &mut clear_awaits_frame,
                         );
                     }
-                    Event::Repaint { cols, rows, view, bytes, .. } => {
-                        crate::trace::note(&session_id, || format!("repaint {cols}x{rows} view={view} {}B", bytes.len()));
+                    Event::Repaint {
+                        cols,
+                        rows,
+                        view,
+                        bytes,
+                        ..
+                    } => {
+                        crate::trace::note(&session_id, || {
+                            format!("repaint {cols}x{rows} view={view} {}B", bytes.len())
+                        });
                         parsed_this_batch += bytes.len() as u64;
                         {
                             // Rebuild a clean `Vt` on every `REPAINT` so no truncated escape
@@ -1014,7 +1081,8 @@ fn session_worker_loop(
                                     });
                                 }
                             } else {
-                                grow_repaint_due = Some(Instant::now() + policy.grow_repaint_settle);
+                                grow_repaint_due =
+                                    Some(Instant::now() + policy.grow_repaint_settle);
                             }
                         }
                     }
@@ -1054,7 +1122,9 @@ fn session_worker_loop(
                         // `termd-client` already triggers a repaint and `termd` pushes resync
                         // state; wait for the incoming `Repaint` to replace the screen cleanly.
                     }
-                    Event::Exit { code, signal, seq, .. } => {
+                    Event::Exit {
+                        code, signal, seq, ..
+                    } => {
                         exit_info = Some(ExitInfo { code, signal, seq });
                         meta_dirty = true;
                         coalescer.mark_immediate();
@@ -1073,7 +1143,9 @@ fn session_worker_loop(
                 }
             }
             if parsed_this_batch > 0 {
-                shared.bytes_parsed.fetch_add(parsed_this_batch, Ordering::Relaxed);
+                shared
+                    .bytes_parsed
+                    .fetch_add(parsed_this_batch, Ordering::Relaxed);
             }
         }
 
@@ -1266,7 +1338,10 @@ fn vt_text_weight(vt: &Vt) -> usize {
     if cols == 0 || rows == 0 {
         return 0;
     }
-    vt.text(0, 0, cols - 1, rows - 1).chars().filter(|c| !c.is_whitespace()).count()
+    vt.text(0, 0, cols - 1, rows - 1)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
 }
 
 #[expect(
@@ -1319,8 +1394,11 @@ fn publish_snapshot(
     let mut slot = shared.published.lock().expect("published mutex poisoned");
     let copied = sync_screen_into(working_screen, osc_title, &mut slot.screen);
     if fill_scratch.has_fill {
-        slot.pending_delta
-            .merge(&fill_scratch.delta, working_screen.cols, working_screen.rows);
+        slot.pending_delta.merge(
+            &fill_scratch.delta,
+            working_screen.cols,
+            working_screen.rows,
+        );
     }
 
     let mut metadata_updated = *meta_dirty;
@@ -1441,7 +1519,8 @@ fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bo
     if dst.clusters.len() > src.clusters.len() || !src.clusters.starts_with(&dst.clusters) {
         dst.clusters.clone_from(&src.clusters);
     } else if dst.clusters.len() < src.clusters.len() {
-        dst.clusters.extend(src.clusters[dst.clusters.len()..].iter().cloned());
+        dst.clusters
+            .extend(src.clusters[dst.clusters.len()..].iter().cloned());
     }
     if links_changed {
         dst.hyperlinks.clone_from(&src.hyperlinks);
@@ -1506,12 +1585,14 @@ fn start_paste(
     let termd_bg = termd.clone();
     let queue_bg = Arc::clone(queue);
     let id_for_log = id.clone();
-    match thread::Builder::new().name("term-paste".into()).spawn(move || {
-        if let Err(e) = termd_bg.paste(handle, &text) {
-            log::warn!("terminal {id}: paste was not sent: {e}");
-        }
-        queue_bg.push(AsyncCmd::PasteDone { handle, gen });
-    }) {
+    match thread::Builder::new()
+        .name("term-paste".into())
+        .spawn(move || {
+            if let Err(e) = termd_bg.paste(handle, &text) {
+                log::warn!("terminal {id}: paste was not sent: {e}");
+            }
+            queue_bg.push(AsyncCmd::PasteDone { handle, gen });
+        }) {
         Ok(_) => {
             active_pastes.insert(handle, ActivePaste { gen, held });
         }
@@ -1519,7 +1600,11 @@ fn start_paste(
             log::warn!("terminal {id_for_log}: could not spawn paste worker: {e}");
             for pending in held {
                 match pending {
-                    AsyncCmd::Paste { id: dropped_id, text: dropped_text, .. } => {
+                    AsyncCmd::Paste {
+                        id: dropped_id,
+                        text: dropped_text,
+                        ..
+                    } => {
                         log::warn!(
                             "terminal {dropped_id}: dropping queued paste ({} bytes) after paste worker spawn failure",
                             dropped_text.len()
@@ -1598,7 +1683,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
                 }
             }
-            AsyncCmd::View { handle, id, view, shared, wake } => match termd.view(handle, view) {
+            AsyncCmd::View {
+                handle,
+                id,
+                view,
+                shared,
+                wake,
+            } => match termd.view(handle, view) {
                 Ok(reply) => {
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
                     guard.meta.scrollback.offset = reply.offset;
@@ -1677,7 +1768,12 @@ mod tests {
         clear_opens_frame(b"\x1b[2Jrepaint", true, &mut uses, &mut awaiting);
         assert!(!awaiting);
         // A clear and its whole frame in one payload: nothing left to hold.
-        clear_opens_frame(b"\x1b[2J\x1b[?2026hall\x1b[?2026l", false, &mut uses, &mut awaiting);
+        clear_opens_frame(
+            b"\x1b[2J\x1b[?2026hall\x1b[?2026l",
+            false,
+            &mut uses,
+            &mut awaiting,
+        );
         assert!(!awaiting);
         // A program that never began a frame: its clear is just a clear.
         let (mut plain_uses, mut plain_awaiting) = (false, false);
@@ -1699,7 +1795,10 @@ mod tests {
         let (mut uses, mut awaiting) = (true, true);
         release_clear_hold_on_safety_timeout(true, &mut uses, &mut awaiting);
         assert!(!awaiting);
-        assert!(uses, "an open DEC 2026 frame hitting safety timeout must keep uses_sync_frames");
+        assert!(
+            uses,
+            "an open DEC 2026 frame hitting safety timeout must keep uses_sync_frames"
+        );
     }
 
     use super::*;
@@ -1745,7 +1844,11 @@ mod tests {
             ([2, 0], true),
             ([0, 9], false),
         ] {
-            assert_eq!(daemon_repaints_after_grow(proto), repaints, "protocol {proto:?}");
+            assert_eq!(
+                daemon_repaints_after_grow(proto),
+                repaints,
+                "protocol {proto:?}"
+            );
         }
     }
 
@@ -1782,15 +1885,29 @@ mod tests {
         while let Some(cmd) = q.pop() {
             popped.push(cmd);
         }
-        assert_eq!(popped.len(), 3, "14 resizes + 14 repaints on h1 + 1 resize on h2 -> 3 cmds");
+        assert_eq!(
+            popped.len(),
+            3,
+            "14 resizes + 14 repaints on h1 + 1 resize on h2 -> 3 cmds"
+        );
         assert!(matches!(
             popped[0],
-            AsyncCmd::Resize { handle: 1, cols: 94, rows: 38, .. }
+            AsyncCmd::Resize {
+                handle: 1,
+                cols: 94,
+                rows: 38,
+                ..
+            }
         ));
         assert!(matches!(popped[1], AsyncCmd::Repaint { handle: 1, .. }));
         assert!(matches!(
             popped[2],
-            AsyncCmd::Resize { handle: 2, cols: 100, rows: 30, .. }
+            AsyncCmd::Resize {
+                handle: 2,
+                cols: 100,
+                rows: 30,
+                ..
+            }
         ));
     }
 
@@ -1814,11 +1931,25 @@ mod tests {
         assert_eq!(acc.take(), None);
 
         // First fill: in-place rewrite on row 4 cols 2..6.
-        acc.merge(&delta(false, 0, false, vec![(0, 0), (0, 0), (0, 0), (0, 0), (2, 6)]), 20, 6);
+        acc.merge(
+            &delta(
+                false,
+                0,
+                false,
+                vec![(0, 0), (0, 0), (0, 0), (0, 0), (2, 6)],
+            ),
+            20,
+            6,
+        );
         // Second fill: whole-screen scroll up by 2 rows, plus rewrite on new row 2 cols 8..12
         // (same original row 4!) and new row 5 cols 0..4.
         acc.merge(
-            &delta(false, 2, false, vec![(0, 0), (0, 0), (8, 12), (0, 0), (0, 0), (0, 4)]),
+            &delta(
+                false,
+                2,
+                false,
+                vec![(0, 0), (0, 0), (8, 12), (0, 0), (0, 0), (0, 4)],
+            ),
             20,
             6,
         );

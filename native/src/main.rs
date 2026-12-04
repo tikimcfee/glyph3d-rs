@@ -71,7 +71,11 @@ fn main() {
     let matches = Cli::command().get_matches();
     #[cfg(feature = "launcher")]
     if launcher::wanted(&matches) {
-        std::process::exit(launcher::run(matches.get_one::<std::path::PathBuf>("launch_config").cloned()));
+        std::process::exit(launcher::run(
+            matches
+                .get_one::<std::path::PathBuf>("launch_config")
+                .cloned(),
+        ));
     }
     #[cfg(not(feature = "launcher"))]
     if matches.get_flag("launcher") {
@@ -111,7 +115,9 @@ fn main() {
             FixtureTask::Reference(paths) => fixture::run_fixture_reference(&paths),
             FixtureTask::Trie(paths) => fixture::run_fixture_trie(&paths),
             FixtureTask::Fold(paths) => fixture::run_fixture_fold(&paths),
-            FixtureTask::HyperOracle(paths, mode, tab_width) => hyper_oracle::run_hyper_oracle_check(&paths, mode, tab_width),
+            FixtureTask::HyperOracle(paths, mode, tab_width) => {
+                hyper_oracle::run_hyper_oracle_check(&paths, mode, tab_width)
+            }
         },
         CliCommand::RepoScanOnly {
             dir,
@@ -122,7 +128,13 @@ fn main() {
             load.print_stats();
         }
         #[cfg(feature = "windowed")]
-        CliCommand::Wall { emoji_sheet, pattern, namespace, extra_namespaces, frames } => {
+        CliCommand::Wall {
+            emoji_sheet,
+            pattern,
+            namespace,
+            extra_namespaces,
+            frames,
+        } => {
             #[cfg(target_os = "macos")]
             set_macos_process_name(WALL_MACOS_APP_NAME);
             let ctx = {
@@ -233,7 +245,8 @@ fn main() {
                 tab_width,
                 layout_mode,
                 ..
-            } = &plan.choice {
+            } = &plan.choice
+            {
                 let dir = dir.clone();
                 let strategy = *strategy;
                 // The SAME recipe the scene's load builds (lib.rs): the
@@ -247,7 +260,9 @@ fn main() {
                     field_mode: plan.cull_opts.field_mode,
                     ..Default::default()
                 };
-                Some(std::thread::spawn(move || repo::prefetch_repo(&dir, params, strategy)))
+                Some(std::thread::spawn(move || {
+                    repo::prefetch_repo(&dir, params, strategy)
+                }))
             } else {
                 None
             };

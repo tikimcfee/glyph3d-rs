@@ -44,17 +44,28 @@ pub fn device_memory(adapter: &wgpu::Adapter) -> Option<DeviceMemory> {
     let instance = hal.shared_instance().raw_instance();
     // SAFETY: the physical device is the hal adapter's, enumerated from
     // `instance`, which outlives the call.
-    let supported = unsafe { instance.enumerate_device_extension_properties(hal.raw_physical_device()) }.ok()?;
-    if !supported.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)) {
+    let supported =
+        unsafe { instance.enumerate_device_extension_properties(hal.raw_physical_device()) }
+            .ok()?;
+    if !supported
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME))
+    {
         return None;
     }
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
     // SAFETY: the physical device is the hal adapter's, the extension is
     // supported (above), and both structs live through the call.
-    unsafe { instance.get_physical_device_memory_properties2(hal.raw_physical_device(), &mut props) };
+    unsafe {
+        instance.get_physical_device_memory_properties2(hal.raw_physical_device(), &mut props)
+    };
     let heaps = props.memory_properties.memory_heaps_as_slice();
-    let mut memory = DeviceMemory { heap_bytes: 0, budget_bytes: 0, usage_bytes: 0 };
+    let mut memory = DeviceMemory {
+        heap_bytes: 0,
+        budget_bytes: 0,
+        usage_bytes: 0,
+    };
     for (i, heap) in heaps.iter().enumerate() {
         if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
             memory.heap_bytes += heap.size;
@@ -124,7 +135,12 @@ impl SlotHome {
     /// The host alone: no device to check, none to copy to.
     pub fn host() -> Self {
         Self {
-            machine: Machine { host_available: host_available_bytes(), device_name: "none".into(), device: None, unified: false },
+            machine: Machine {
+                host_available: host_available_bytes(),
+                device_name: "none".into(),
+                device: None,
+                unified: false,
+            },
             device_copy: false,
         }
     }
@@ -134,7 +150,10 @@ impl SlotHome {
     /// field draw uploads.
     pub fn of(ctx: &crate::gpu::GpuContext) -> Self {
         let unified = ctx.profile.memory_architecture() == crate::gpu::MemoryArchitecture::Unified;
-        Self { machine: Machine::of(&ctx.adapter, unified), device_copy: true }
+        Self {
+            machine: Machine::of(&ctx.adapter, unified),
+            device_copy: true,
+        }
     }
 }
 
@@ -177,7 +196,11 @@ pub fn check(demand: &SlotDemand, machine: &Machine) -> Result<String, String> {
             Some(avail) => {
                 line += &format!("; host: {} available", gib(avail));
                 if total > avail {
-                    past.push(format!("the host blocks need {}, {} more than the host has available", gib(total), gib(total - avail)));
+                    past.push(format!(
+                        "the host blocks need {}, {} more than the host has available",
+                        gib(total),
+                        gib(total - avail)
+                    ));
                 }
             }
             None => line += "; host: available memory unknown, not checked",
@@ -204,16 +227,31 @@ pub fn check(demand: &SlotDemand, machine: &Machine) -> Result<String, String> {
                     ));
                 }
             }
-            None => line += &format!("; device ({}): no budget reported, not checked", machine.device_name),
+            None => {
+                line += &format!(
+                    "; device ({}): no budget reported, not checked",
+                    machine.device_name
+                )
+            }
         }
     }
     if machine.unified && demand.host_blocks && demand.device {
         // One memory: the separate checks above each see half the demand.
         let need = total + total + demand.staging;
-        let pool = [machine.host_available, machine.device.map(|d| d.free_bytes())].into_iter().flatten().min();
+        let pool = [
+            machine.host_available,
+            machine.device.map(|d| d.free_bytes()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match pool {
             Some(pool) => {
-                line += &format!("; unified memory: host blocks and device copy {} of one pool, {} free", gib(need), gib(pool));
+                line += &format!(
+                    "; unified memory: host blocks and device copy {} of one pool, {} free",
+                    gib(need),
+                    gib(pool)
+                );
                 if need > pool {
                     past.push(format!(
                         "on unified memory the host blocks and the device copy need {} together, {} more than the pool has free",
@@ -239,14 +277,25 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     fn linux_tree() -> SlotDemand {
-        SlotDemand { slots: 1_275_000_000, slot_bytes: 20, block_slots: 262_144, host_blocks: true, device: true, staging: GIB / 2 }
+        SlotDemand {
+            slots: 1_275_000_000,
+            slot_bytes: 20,
+            block_slots: 262_144,
+            host_blocks: true,
+            device: true,
+            staging: GIB / 2,
+        }
     }
 
     fn machine(host: u64, budget: u64, usage: u64) -> Machine {
         Machine {
             host_available: Some(host),
             device_name: "a 32 GB card".into(),
-            device: Some(DeviceMemory { heap_bytes: 32 * GIB, budget_bytes: budget, usage_bytes: usage }),
+            device: Some(DeviceMemory {
+                heap_bytes: 32 * GIB,
+                budget_bytes: budget,
+                usage_bytes: usage,
+            }),
             unified: false,
         }
     }
@@ -256,8 +305,16 @@ mod tests {
         let err = check(&linux_tree(), &machine(48 * GIB, 28 * GIB, 6 * GIB)).unwrap_err();
         assert!(err.contains("1275000000 slots x 20 B = 23.75 GiB"), "{err}");
         assert!(err.contains("in 4864 host blocks of 5.0 MiB"), "{err}");
-        assert!(err.contains("budget 28.00 GiB, 6.00 GiB in use, 22.00 GiB free"), "{err}");
-        assert!(err.contains("Refused: the device needs 24.25 GiB, 2.25 GiB more than its budget leaves free"), "{err}");
+        assert!(
+            err.contains("budget 28.00 GiB, 6.00 GiB in use, 22.00 GiB free"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "Refused: the device needs 24.25 GiB, 2.25 GiB more than its budget leaves free"
+            ),
+            "{err}"
+        );
         assert!(!err.contains("host blocks need"), "the host fits: {err}");
     }
 
@@ -266,11 +323,26 @@ mod tests {
         assert!(check(&linux_tree(), &machine(48 * GIB, 28 * GIB, 0)).is_ok());
         let err = check(&linux_tree(), &machine(20 * GIB, 28 * GIB, 0)).unwrap_err();
         assert!(err.contains("Refused: the host blocks need 23.75 GiB, 3.75 GiB more than the host has available"), "{err}");
-        let host_only = SlotDemand { device: false, ..linux_tree() };
-        assert!(check(&host_only, &machine(48 * GIB, GIB, 0)).is_ok(), "a host-drawn field asks nothing of the device");
-        let unknown = Machine { host_available: None, device_name: "a card".into(), device: None, unified: false };
+        let host_only = SlotDemand {
+            device: false,
+            ..linux_tree()
+        };
+        assert!(
+            check(&host_only, &machine(48 * GIB, GIB, 0)).is_ok(),
+            "a host-drawn field asks nothing of the device"
+        );
+        let unknown = Machine {
+            host_available: None,
+            device_name: "a card".into(),
+            device: None,
+            unified: false,
+        };
         let line = check(&linux_tree(), &unknown).unwrap();
-        assert!(line.contains("host: available memory unknown, not checked") && line.contains("no budget reported, not checked"), "{line}");
+        assert!(
+            line.contains("host: available memory unknown, not checked")
+                && line.contains("no budget reported, not checked"),
+            "{line}"
+        );
     }
 
     /// The review's case (2026-10-26): a 32 GB APU with 24 GiB available
@@ -278,16 +350,35 @@ mod tests {
     /// alone fits; together, from the one memory, they do not.
     #[test]
     fn on_unified_memory_the_host_blocks_and_device_copy_are_one_demand() {
-        let load = SlotDemand { slots: 15 * GIB / 20, slot_bytes: 20, block_slots: 262_144, host_blocks: true, device: true, staging: GIB / 2 };
+        let load = SlotDemand {
+            slots: 15 * GIB / 20,
+            slot_bytes: 20,
+            block_slots: 262_144,
+            host_blocks: true,
+            device: true,
+            staging: GIB / 2,
+        };
         let discrete = machine(24 * GIB, 20 * GIB, 0);
-        assert!(check(&load, &discrete).is_ok(), "on a discrete card the two pools are separate");
-        let apu = Machine { unified: true, ..discrete };
+        assert!(
+            check(&load, &discrete).is_ok(),
+            "on a discrete card the two pools are separate"
+        );
+        let apu = Machine {
+            unified: true,
+            ..discrete
+        };
         let err = check(&load, &apu).unwrap_err();
         assert!(
             err.contains("Refused: on unified memory the host blocks and the device copy need 30.50 GiB together, 10.50 GiB more than the pool has free"),
             "{err}"
         );
-        let host_drawn = SlotDemand { device: false, ..load };
-        assert!(check(&host_drawn, &apu).is_ok(), "a host-drawn field has no device copy to add");
+        let host_drawn = SlotDemand {
+            device: false,
+            ..load
+        };
+        assert!(
+            check(&host_drawn, &apu).is_ok(),
+            "a host-drawn field has no device copy to add"
+        );
     }
 }

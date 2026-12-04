@@ -45,7 +45,10 @@ pub(crate) fn draw_ui(f: &mut Frame, l: &Launcher) {
 fn draw_header(f: &mut Frame, area: Rect) {
     let text = vec![
         Line::from(vec![
-            Span::styled(" GLYPH3D ", Style::default().bg(Color::Cyan).fg(Color::Black).bold()),
+            Span::styled(
+                " GLYPH3D ",
+                Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+            ),
             Span::styled(" Launcher", Style::default().fg(Color::White).bold()),
         ]),
         Line::from(vec![
@@ -57,7 +60,9 @@ fn draw_header(f: &mut Frame, area: Rect) {
             Span::styled("Enter", Style::default().fg(Color::Green).bold()),
         ]),
     ];
-    let block = Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::Cyan));
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(Color::Cyan));
     f.render_widget(Paragraph::new(text).block(block), area);
 }
 
@@ -80,7 +85,13 @@ fn line_prefix(focused: bool) -> Span<'static> {
 /// One control's row.
 fn control_line(l: &Launcher, c: Control) -> Line<'static> {
     let focused = l.focus == c;
-    let mut spans = vec![line_prefix(focused), Span::styled(format!("{:<14}", format!("{}:", c.label())), label_style(focused))];
+    let mut spans = vec![
+        line_prefix(focused),
+        Span::styled(
+            format!("{:<14}", format!("{}:", c.label())),
+            label_style(focused),
+        ),
+    ];
     match l.view(c) {
         View::Choice(opts) => {
             for (i, o) in opts.iter().enumerate() {
@@ -95,15 +106,27 @@ fn control_line(l: &Launcher, c: Control) -> Line<'static> {
             }
         }
         View::Toggle(on) => spans.push(format_toggle(on, focused)),
-        View::Dial { value, default, unit } => {
+        View::Dial {
+            value,
+            default,
+            unit,
+        } => {
             spans.push(format_dial(value.unwrap_or(default), focused));
             spans.push(Span::styled(
-                if value.is_some() { format!(" {unit}") } else { format!(" {unit} (default)") },
+                if value.is_some() {
+                    format!(" {unit}")
+                } else {
+                    format!(" {unit} (default)")
+                },
                 Style::default().fg(Color::DarkGray),
             ));
         }
         View::Text { value, placeholder } => {
-            let shown = if value.is_empty() { placeholder.to_string() } else { value };
+            let shown = if value.is_empty() {
+                placeholder.to_string()
+            } else {
+                value
+            };
             spans.push(Span::styled(
                 format!("{shown:<24}"),
                 if focused {
@@ -113,7 +136,10 @@ fn control_line(l: &Launcher, c: Control) -> Line<'static> {
                 },
             ));
             if c == Control::RepoPath {
-                spans.push(Span::styled(" (◄/► presets)", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(
+                    " (◄/► presets)",
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
         }
     }
@@ -141,13 +167,19 @@ fn draw_section(f: &mut Frame, area: Rect, l: &Launcher, section: Section, title
     if section == Section::Target && l.target == Target::Wall {
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled("The infinite canvas of live terminals", Style::default().fg(Color::Green)),
+            Span::styled(
+                "The infinite canvas of live terminals",
+                Style::default().fg(Color::Green),
+            ),
         ]));
     }
     if section == Section::Target && l.target == Target::Demo {
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled("The quad-field stress demo", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                "The quad-field stress demo",
+                Style::default().fg(Color::Magenta),
+            ),
         ]));
     }
     if lines.is_empty() {
@@ -161,9 +193,14 @@ fn draw_section(f: &mut Frame, area: Rect, l: &Launcher, section: Section, title
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(if focused { Style::default().fg(Color::Cyan) } else { Style::default().fg(Color::DarkGray) });
+        .border_style(if focused {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        });
     if focused {
-        if let Some(sub) = focused_help(l).and_then(|h| format_subtitle_description(&h, area.width)) {
+        if let Some(sub) = focused_help(l).and_then(|h| format_subtitle_description(&h, area.width))
+        {
             block = block.title_bottom(sub);
         }
     }
@@ -183,7 +220,10 @@ fn draw_sidebar(f: &mut Frame, area: Rect, l: &Launcher) {
         ),
     ])];
     if let Some(e) = &l.config_error {
-        lines.push(Line::from(Span::styled(e.clone(), Style::default().fg(Color::Red).bold())));
+        lines.push(Line::from(Span::styled(
+            e.clone(),
+            Style::default().fg(Color::Red).bold(),
+        )));
     }
     lines.push(Line::from(vec![
         Span::styled("Status:       ", dim),
@@ -191,7 +231,10 @@ fn draw_sidebar(f: &mut Frame, area: Rect, l: &Launcher) {
     ]));
     lines.push(Line::from(vec![
         Span::styled("Sessions:     ", dim),
-        Span::styled(l.session_dirs_report().to_string(), Style::default().fg(Color::White)),
+        Span::styled(
+            l.session_dirs_report().to_string(),
+            Style::default().fg(Color::White),
+        ),
     ]));
     if let Some(p) = &l.last_launch {
         lines.push(Line::from(vec![
@@ -204,7 +247,12 @@ fn draw_sidebar(f: &mut Frame, area: Rect, l: &Launcher) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(dim);
-    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).block(block), area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(block),
+        area,
+    );
 }
 
 /// What Enter launches: the renderer with the config it will write, its
@@ -221,9 +269,15 @@ fn draw_preview(f: &mut Frame, area: Rect, l: &Launcher) {
     let p = Paragraph::new(vec![
         Line::from(vec![
             Span::styled("$ ", Style::default().fg(Color::Green).bold()),
-            Span::styled("glyph3d-native --launch-config <this>", Style::default().fg(Color::White).bold()),
+            Span::styled(
+                "glyph3d-native --launch-config <this>",
+                Style::default().fg(Color::White).bold(),
+            ),
         ]),
-        Line::from(Span::styled(keys.join("  "), Style::default().fg(Color::Gray))),
+        Line::from(Span::styled(
+            keys.join("  "),
+            Style::default().fg(Color::Gray),
+        )),
     ])
     .block(
         Block::default()
@@ -237,15 +291,30 @@ fn draw_preview(f: &mut Frame, area: Rect, l: &Launcher) {
 
 fn draw_footer(f: &mut Frame, area: Rect) {
     let keys = Line::from(vec![
-        Span::styled(" [Enter] ", Style::default().bg(Color::Green).fg(Color::Black).bold()),
+        Span::styled(
+            " [Enter] ",
+            Style::default().bg(Color::Green).fg(Color::Black).bold(),
+        ),
         Span::styled("Launch  ", Style::default().fg(Color::White)),
-        Span::styled(" [R] ", Style::default().bg(Color::Yellow).fg(Color::Black).bold()),
+        Span::styled(
+            " [R] ",
+            Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+        ),
         Span::styled("Reload Config  ", Style::default().fg(Color::White)),
-        Span::styled(" [Space] ", Style::default().bg(Color::DarkGray).fg(Color::White).bold()),
+        Span::styled(
+            " [Space] ",
+            Style::default().bg(Color::DarkGray).fg(Color::White).bold(),
+        ),
         Span::styled("Toggle  ", Style::default().fg(Color::White)),
-        Span::styled(" [◄/►] ", Style::default().bg(Color::Cyan).fg(Color::Black).bold()),
+        Span::styled(
+            " [◄/►] ",
+            Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+        ),
         Span::styled("Adjust/Preset  ", Style::default().fg(Color::White)),
-        Span::styled(" [Q / Esc] ", Style::default().bg(Color::Red).fg(Color::White).bold()),
+        Span::styled(
+            " [Q / Esc] ",
+            Style::default().bg(Color::Red).fg(Color::White).bold(),
+        ),
         Span::styled("Quit", Style::default().fg(Color::White)),
     ]);
     f.render_widget(Paragraph::new(keys).alignment(Alignment::Center), area);
@@ -254,7 +323,14 @@ fn draw_footer(f: &mut Frame, area: Rect) {
 fn format_radio(label: &str, selected: bool, focused: bool) -> Span<'static> {
     if selected {
         let s = Style::default().fg(Color::Cyan).bold();
-        Span::styled(format!("[●{label}]"), if focused { s.bg(Color::Cyan).fg(Color::Black) } else { s })
+        Span::styled(
+            format!("[●{label}]"),
+            if focused {
+                s.bg(Color::Cyan).fg(Color::Black)
+            } else {
+                s
+            },
+        )
     } else {
         Span::styled(format!("[○{label}]"), Style::default().fg(Color::DarkGray))
     }
@@ -263,7 +339,14 @@ fn format_radio(label: &str, selected: bool, focused: bool) -> Span<'static> {
 fn format_choice(label: &str, selected: bool, focused: bool) -> Span<'static> {
     if selected {
         let s = Style::default().fg(Color::Cyan).bold();
-        Span::styled(format!("[{label}]"), if focused { s.bg(Color::Cyan).fg(Color::Black) } else { s })
+        Span::styled(
+            format!("[{label}]"),
+            if focused {
+                s.bg(Color::Cyan).fg(Color::Black)
+            } else {
+                s
+            },
+        )
     } else {
         Span::styled(format!(" {label} "), Style::default().fg(Color::DarkGray))
     }
@@ -272,7 +355,10 @@ fn format_choice(label: &str, selected: bool, focused: bool) -> Span<'static> {
 fn format_dial(val: f64, focused: bool) -> Span<'static> {
     let text = format!("[◄ {val:.2} ►]");
     if focused {
-        Span::styled(text, Style::default().bg(Color::Cyan).fg(Color::Black).bold())
+        Span::styled(
+            text,
+            Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+        )
     } else {
         Span::styled(text, Style::default().fg(Color::Yellow).bold())
     }
@@ -280,9 +366,15 @@ fn format_dial(val: f64, focused: bool) -> Span<'static> {
 
 fn format_toggle(enabled: bool, focused: bool) -> Span<'static> {
     match (enabled, focused) {
-        (true, true) => Span::styled("[● ENABLED]", Style::default().bg(Color::Green).fg(Color::Black).bold()),
+        (true, true) => Span::styled(
+            "[● ENABLED]",
+            Style::default().bg(Color::Green).fg(Color::Black).bold(),
+        ),
         (true, false) => Span::styled("[● ENABLED]", Style::default().fg(Color::Green).bold()),
-        (false, true) => Span::styled("[○ DISABLED]", Style::default().bg(Color::Red).fg(Color::White).bold()),
+        (false, true) => Span::styled(
+            "[○ DISABLED]",
+            Style::default().bg(Color::Red).fg(Color::White).bold(),
+        ),
         (false, false) => Span::styled("[○ DISABLED]", Style::default().fg(Color::Red)),
     }
 }
@@ -318,8 +410,14 @@ mod tests {
 
     fn render(l: &Launcher, section: Section, w: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, 14)).unwrap();
-        t.draw(|f| draw_section(f, Rect::new(0, 0, w, 14), l, section, " t ")).unwrap();
-        t.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+        t.draw(|f| draw_section(f, Rect::new(0, 0, w, 14), l, section, " t "))
+            .unwrap();
+        t.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
     }
 
     #[test]
@@ -346,7 +444,10 @@ mod tests {
 
         l.focus = Control::Greeking;
         let out = render(&l, Section::Graphics, 60);
-        assert!(!out.contains("Compact 20 B record"), "an unfocused row shows no help: {out}");
+        assert!(
+            !out.contains("Compact 20 B record"),
+            "an unfocused row shows no help: {out}"
+        );
     }
 
     /// Every choice row fits the launcher's half-width column (60 of a
@@ -358,10 +459,16 @@ mod tests {
             l.target = target;
             for section in [Section::Target, Section::Layout, Section::Graphics] {
                 let out = render(&l, section, 60);
-                for c in Control::ALL.iter().filter(|c| c.section() == section && l.is_applicable(**c)) {
+                for c in Control::ALL
+                    .iter()
+                    .filter(|c| c.section() == section && l.is_applicable(**c))
+                {
                     if let View::Choice(opts) = l.view(*c) {
                         let last = &opts.last().unwrap().name;
-                        assert!(out.contains(last.as_str()), "{c:?}: '{last}' cut off at 60 columns:\n{out}");
+                        assert!(
+                            out.contains(last.as_str()),
+                            "{c:?}: '{last}' cut off at 60 columns:\n{out}"
+                        );
                     }
                 }
             }

@@ -15,7 +15,9 @@ use wall_core::menu::MenuTarget;
 use wall_core::router::CommandRouter;
 use wall_core::wall::WallFrame;
 use winit::event::{MouseButton, TouchPhase};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey, SmolStr};
+use winit::keyboard::{
+    Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey, SmolStr,
+};
 
 /// Default interpolation step count for `app.drag` when omitted.
 pub const DEFAULT_DRAG_STEPS: usize = 12;
@@ -226,8 +228,16 @@ pub fn parse_script_line(line: &str) -> Option<Result<ScriptCommand, String>> {
         "app.type" => Some(parse_type_verb(args)),
         "app.ime" => Some(parse_ime_verb(args)),
         "app.focus" => Some(parse_focus_verb(args)),
-        "app.clipboard" => Some(parse_clipboard_verb("app.clipboard", args, ScriptCommand::Clipboard)),
-        "app.primary" => Some(parse_clipboard_verb("app.primary", args, ScriptCommand::Primary)),
+        "app.clipboard" => Some(parse_clipboard_verb(
+            "app.clipboard",
+            args,
+            ScriptCommand::Clipboard,
+        )),
+        "app.primary" => Some(parse_clipboard_verb(
+            "app.primary",
+            args,
+            ScriptCommand::Primary,
+        )),
         "app.latency" => match args {
             [] => Some(Ok(ScriptCommand::Latency { reset: false })),
             [a] if a == "reset" => Some(Ok(ScriptCommand::Latency { reset: true })),
@@ -439,9 +449,7 @@ fn parse_drag(args: &[String]) -> Result<ScriptCommand, String> {
                 continue;
             }
         }
-        return Err(format!(
-            "unexpected drag argument '{tok}' (usage: {USAGE})"
-        ));
+        return Err(format!("unexpected drag argument '{tok}' (usage: {USAGE})"));
     }
 
     Ok(ScriptCommand::Drag {
@@ -970,15 +978,14 @@ fn resolve_key_token(
     }
 
     let sym = |code: KeyCode, unshifted: &str, shifted: &str, force_shift: bool| {
-        let use_s = if shift || force_shift { shifted } else { unshifted };
+        let use_s = if shift || force_shift {
+            shifted
+        } else {
+            unshifted
+        };
         let text = (!has_chord_mod || (!mods.super_key() && !mods.control_key()))
             .then(|| use_s.to_string());
-        Ok((
-            code,
-            Key::Character(SmolStr::new(use_s)),
-            text,
-            force_shift,
-        ))
+        Ok((code, Key::Character(SmolStr::new(use_s)), text, force_shift))
     };
 
     match tok.to_ascii_lowercase().as_str() {
@@ -1151,7 +1158,12 @@ fn resolve_key_token(
             false,
         )),
         "shift" | "shiftleft" => Ok((KeyCode::ShiftLeft, Key::Named(NamedKey::Shift), None, false)),
-        "shiftright" => Ok((KeyCode::ShiftRight, Key::Named(NamedKey::Shift), None, false)),
+        "shiftright" => Ok((
+            KeyCode::ShiftRight,
+            Key::Named(NamedKey::Shift),
+            None,
+            false,
+        )),
         "ctrl" | "control" | "controlleft" => Ok((
             KeyCode::ControlLeft,
             Key::Named(NamedKey::Control),
@@ -1476,7 +1488,10 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
     // The wall's own notice (amber, transient), to the end of the line.
     lines.push(format!(
         "notice {}",
-        described.notice.as_deref().map_or_else(|| "none".to_string(), |n| n.replace('\n', " "))
+        described
+            .notice
+            .as_deref()
+            .map_or_else(|| "none".to_string(), |n| n.replace('\n', " "))
     ));
     // The termd banner (`wall_core::status::notice_for`): its kind, and its text to the
     // end of the line.
@@ -1626,7 +1641,9 @@ mod tests {
             ScriptCommand::DblClick { x: 512.0, y: 164.0 }
         );
         assert_eq!(
-            parse_script_line("app.drag 10 20 300 400").unwrap().unwrap(),
+            parse_script_line("app.drag 10 20 300 400")
+                .unwrap()
+                .unwrap(),
             ScriptCommand::Drag {
                 x0: 10.0,
                 y0: 20.0,
@@ -1730,7 +1747,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_script_line("app.pinch 640 420 1.25").unwrap().unwrap(),
+            parse_script_line("app.pinch 640 420 1.25")
+                .unwrap()
+                .unwrap(),
             ScriptCommand::Pinch {
                 x: 640.0,
                 y: 420.0,
@@ -1767,13 +1786,18 @@ mod tests {
             parse_script_line("app.where").unwrap().unwrap(),
             ScriptCommand::Where
         );
-        assert_eq!(parse_script_line("app.latency reset").unwrap().unwrap(), ScriptCommand::Latency { reset: true });
+        assert_eq!(
+            parse_script_line("app.latency reset").unwrap().unwrap(),
+            ScriptCommand::Latency { reset: true }
+        );
         assert!(parse_script_line("app.latency now").unwrap().is_err());
 
         assert!(parse_script_line("app.pinch 10 10 0").unwrap().is_err());
         assert!(parse_script_line("app.drag 0 0 10 10 0").unwrap().is_err());
         assert!(parse_script_line("app.down side").unwrap().is_err());
-        assert!(parse_script_line("app.wheel 0 0 0 10 hyper").unwrap().is_err());
+        assert!(parse_script_line("app.wheel 0 0 0 10 hyper")
+            .unwrap()
+            .is_err());
     }
 
     #[test]
@@ -1786,7 +1810,10 @@ mod tests {
         let cmd_shift_d = parse_key_chord("cmd+shift+d").unwrap();
         assert_eq!(cmd_shift_d.physical, PhysicalKey::Code(KeyCode::KeyD));
         assert_eq!(cmd_shift_d.logical, Key::Character(SmolStr::new("D")));
-        assert_eq!(cmd_shift_d.mods, ModifiersState::SUPER | ModifiersState::SHIFT);
+        assert_eq!(
+            cmd_shift_d.mods,
+            ModifiersState::SUPER | ModifiersState::SHIFT
+        );
 
         let cmd_bs = parse_key_chord("cmd+backslash").unwrap();
         assert_eq!(cmd_bs.physical, PhysicalKey::Code(KeyCode::Backslash));
@@ -1830,9 +1857,12 @@ mod tests {
         }
         let report = format_where(&wall.frame(), Point::new(800.0, 500.0), Platform::Mac);
         assert!(report.contains("viewport w=1600.00 h=1000.00 scale=2.00"));
-        assert!(report.contains("platform mac chord=cmd copy=cmd+c paste=cmd+v ctrl_click_menu=true"));
+        assert!(
+            report.contains("platform mac chord=cmd copy=cmd+c paste=cmd+v ctrl_click_menu=true")
+        );
         assert!(report.contains("focused t1"));
-        assert!(report.contains("panels sidebar=false status=false settings=false help=false palette=false"));
+        assert!(report
+            .contains("panels sidebar=false status=false settings=false help=false palette=false"));
         assert!(report.contains("\ntermd_notice none\n"));
         assert!(report.contains("fullscreen none"));
         assert!(report.contains("terminal t1 cols=100 rows=30 focused=true"));
@@ -1908,11 +1938,15 @@ mod tests {
             ScriptCommand::Clipboard(ScriptClipboard::Clear)
         );
         assert_eq!(
-            parse_script_line("app.clipboard set hello world").unwrap().unwrap(),
+            parse_script_line("app.clipboard set hello world")
+                .unwrap()
+                .unwrap(),
             ScriptCommand::Clipboard(ScriptClipboard::Set("hello world".to_string()))
         );
         assert_eq!(
-            parse_script_line("app.primary set linux primary").unwrap().unwrap(),
+            parse_script_line("app.primary set linux primary")
+                .unwrap()
+                .unwrap(),
             ScriptCommand::Primary(ScriptClipboard::Set("linux primary".to_string()))
         );
         assert_eq!(

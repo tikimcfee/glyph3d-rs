@@ -13,7 +13,10 @@ use std::path::Path;
 use crate::launch_config::LaunchConfig;
 
 /// Keys renamed by C26, with the old name the file may still use.
-const ALIASES: &[(&str, &str)] = &[("show_glyphs_px", "lod_min_px"), ("text_detail_px", "greek_onset_px")];
+const ALIASES: &[(&str, &str)] = &[
+    ("show_glyphs_px", "lod_min_px"),
+    ("text_detail_px", "greek_onset_px"),
+];
 
 /// A new file's first lines.
 const HEADER: &str = "# Glyph3D launch configuration, saved by the launcher (launch_config.example.toml\n\
@@ -24,19 +27,32 @@ const HEADER: &str = "# Glyph3D launch configuration, saved by the launcher (lau
 fn delta(baseline: &LaunchConfig, changed: &LaunchConfig) -> (toml::Table, Vec<String>) {
     let old = toml::Table::try_from(baseline).expect("a launch config serializes");
     let new = toml::Table::try_from(changed).expect("a launch config serializes");
-    let removed = old.keys().filter(|k| !new.contains_key(*k)).cloned().collect();
-    let set = new.into_iter().filter(|(k, v)| old.get(k) != Some(v)).collect();
+    let removed = old
+        .keys()
+        .filter(|k| !new.contains_key(*k))
+        .cloned()
+        .collect();
+    let set = new
+        .into_iter()
+        .filter(|(k, v)| old.get(k) != Some(v))
+        .collect();
     (set, removed)
 }
 
 /// `text` (a launch config file, or empty) with `changed`'s differences
 /// from `baseline` applied.
-pub fn apply(text: &str, baseline: &LaunchConfig, changed: &LaunchConfig) -> Result<String, String> {
+pub fn apply(
+    text: &str,
+    baseline: &LaunchConfig,
+    changed: &LaunchConfig,
+) -> Result<String, String> {
     let (set, removed) = delta(baseline, changed);
     if set.is_empty() && removed.is_empty() {
         return Ok(text.to_string());
     }
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
     if text.trim().is_empty() {
         doc.decor_mut().set_prefix(HEADER);
     }
@@ -54,13 +70,19 @@ pub fn apply(text: &str, baseline: &LaunchConfig, changed: &LaunchConfig) -> Res
     for (key, value) in set {
         unalias(&mut doc, &key);
         // The value as toml writes it, re-read as an editable item.
-        let one = toml::to_string(&toml::Table::from_iter([(key.clone(), value)])).map_err(|e| e.to_string())?;
-        let parsed: toml_edit::DocumentMut = one.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+        let one = toml::to_string(&toml::Table::from_iter([(key.clone(), value)]))
+            .map_err(|e| e.to_string())?;
+        let parsed: toml_edit::DocumentMut = one
+            .parse()
+            .map_err(|e: toml_edit::TomlError| e.to_string())?;
         match doc.get_mut(&key).and_then(toml_edit::Item::as_value_mut) {
             // An existing key keeps its place and the comments around it.
             Some(v) => {
                 let decor = v.decor().clone();
-                *v = parsed[&key].as_value().expect("a top-level launch option is a value").clone();
+                *v = parsed[&key]
+                    .as_value()
+                    .expect("a top-level launch option is a value")
+                    .clone();
                 *v.decor_mut() = decor;
             }
             None => doc[&key] = parsed[&key].clone(),
@@ -69,7 +91,8 @@ pub fn apply(text: &str, baseline: &LaunchConfig, changed: &LaunchConfig) -> Res
     let out = doc.to_string();
     // What is written must load: never leave the user a file the renderer
     // refuses at startup.
-    LaunchConfig::from_toml_str(&out).map_err(|e| format!("the saved config would not load: {e}"))?;
+    LaunchConfig::from_toml_str(&out)
+        .map_err(|e| format!("the saved config would not load: {e}"))?;
     Ok(out)
 }
 
@@ -123,13 +146,28 @@ clear_color = [1.0, 0.0, 0.0, 1.0]
         changed.demo = Some(true);
         let out = apply(FILE, &base, &changed).unwrap();
 
-        assert!(out.contains("# My launch config\nfile_backgrounds = true\n"), "{out}");
-        assert!(out.contains("# Wrap layout mode\nwrap_mode = \"down\"  # the staircase\n"), "in place, comments kept: {out}");
+        assert!(
+            out.contains("# My launch config\nfile_backgrounds = true\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("# Wrap layout mode\nwrap_mode = \"down\"  # the staircase\n"),
+            "in place, comments kept: {out}"
+        );
         assert!(out.contains("present_mode = \"mailbox\""), "{out}");
-        assert!(!out.contains("lod_min_px"), "the alias goes when its key is written: {out}");
+        assert!(
+            !out.contains("lod_min_px"),
+            "the alias goes when its key is written: {out}"
+        );
         assert!(out.contains("show_glyphs_px = 2.0"), "{out}");
-        assert!(!out.contains("load_repo"), "a scene key the launch dropped is removed: {out}");
-        assert!(out.contains("[glyph_scene]\nclear_color = [1.0, 0.0, 0.0, 1.0]"), "sections untouched: {out}");
+        assert!(
+            !out.contains("load_repo"),
+            "a scene key the launch dropped is removed: {out}"
+        );
+        assert!(
+            out.contains("[glyph_scene]\nclear_color = [1.0, 0.0, 0.0, 1.0]"),
+            "sections untouched: {out}"
+        );
         let back = LaunchConfig::from_toml_str(&out).unwrap();
         assert_eq!(back, changed);
     }
@@ -145,7 +183,11 @@ clear_color = [1.0, 0.0, 0.0, 1.0]
         let out = apply(&edited, &base, &changed).unwrap();
         assert!(out.contains("wrap_mode = \"down\""), "{out}");
         assert!(out.contains("present_mode = \"mailbox\""), "{out}");
-        assert_eq!(apply(FILE, &base, &base).unwrap(), FILE, "no change, no rewrite");
+        assert_eq!(
+            apply(FILE, &base, &base).unwrap(),
+            FILE,
+            "no change, no rewrite"
+        );
     }
 
     #[test]

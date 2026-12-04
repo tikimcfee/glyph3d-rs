@@ -4,10 +4,15 @@
 use std::cell::Cell;
 use std::ops::Range;
 
-use glyph_field::{FieldCore, FieldResources, FieldShape, FieldTargets, GlyphField, GlyphFieldGpu, HostSlots, SlotStorage};
+use glyph_field::{
+    FieldCore, FieldResources, FieldShape, FieldTargets, GlyphField, GlyphFieldGpu, HostSlots,
+    SlotStorage,
+};
 use wgpu::util::DeviceExt;
 
-use crate::pipeline::{BINDING_GLYPH_ADVANCES, BINDING_GROUP_OVERRIDES, BINDING_ITEM_TABLE, EXTRA_LAYOUT};
+use crate::pipeline::{
+    BINDING_GLYPH_ADVANCES, BINDING_GROUP_OVERRIDES, BINDING_ITEM_TABLE, EXTRA_LAYOUT,
+};
 use crate::slot::DerivedSlot;
 use crate::upload::LABELS;
 
@@ -36,7 +41,8 @@ impl DerivedFieldGpu {
         targets: FieldTargets,
         wait_limit: std::time::Duration,
     ) -> Self {
-        let storage = SlotStorage::from_host_slots(device, queue, &field.host_slots(), &LABELS, wait_limit);
+        let storage =
+            SlotStorage::from_host_slots(device, queue, &field.host_slots(), &LABELS, wait_limit);
         let item_table_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("derived item table"),
             contents: bytemuck::cast_slice(field.item_table()),
@@ -48,9 +54,18 @@ impl DerivedFieldGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let extra_entries = [
-            wgpu::BindGroupEntry { binding: BINDING_ITEM_TABLE, resource: item_table_buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: BINDING_GLYPH_ADVANCES, resource: resources.glyph_advances.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: BINDING_GROUP_OVERRIDES, resource: group_overrides.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: BINDING_ITEM_TABLE,
+                resource: item_table_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: BINDING_GLYPH_ADVANCES,
+                resource: resources.glyph_advances.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: BINDING_GROUP_OVERRIDES,
+                resource: group_overrides.as_entire_binding(),
+            },
         ];
         let shape = FieldShape {
             label_prefix: "derived ",
@@ -71,7 +86,13 @@ impl DerivedFieldGpu {
 }
 
 impl GlyphFieldGpu for DerivedFieldGpu {
-    fn sync(&self, queue: &wgpu::Queue, slots: &HostSlots, overrides: &[u32], overrides_version: u64) {
+    fn sync(
+        &self,
+        queue: &wgpu::Queue,
+        slots: &HostSlots,
+        overrides: &[u32],
+        overrides_version: u64,
+    ) {
         self.core.storage().sync(queue, slots);
         if overrides_version != self.overrides_uploaded.get() {
             queue.write_buffer(&self.group_overrides, 0, bytemuck::cast_slice(overrides));
@@ -83,15 +104,29 @@ impl GlyphFieldGpu for DerivedFieldGpu {
         self.core.glyph_pipeline()
     }
 
-    fn create_mask_pipeline(&self, device: &wgpu::Device, mask_format: wgpu::TextureFormat, sample_count: u32) -> wgpu::RenderPipeline {
-        self.core.create_mask_pipeline(device, mask_format, sample_count)
+    fn create_mask_pipeline(
+        &self,
+        device: &wgpu::Device,
+        mask_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> wgpu::RenderPipeline {
+        self.core
+            .create_mask_pipeline(device, mask_format, sample_count)
     }
 
     fn record_draws(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]) {
         self.core.record_draws(pass, draws);
     }
 
-    fn read_slot_words(&self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, out: &mut [u32], wait_limit: std::time::Duration) {
-        self.core.read_slot_words(device, queue, slot, out, wait_limit);
+    fn read_slot_words(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        out: &mut [u32],
+        wait_limit: std::time::Duration,
+    ) {
+        self.core
+            .read_slot_words(device, queue, slot, out, wait_limit);
     }
 }

@@ -11,7 +11,10 @@ fn make_test_views() -> Vec<FileView> {
             byte_len: 100,
             record_count: 10,
             slot_base: 0,
-            ink: crate::layout::InkExtent { min: [0.0; 3], max: [0.0; 3] },
+            ink: crate::layout::InkExtent {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
             slot_count: 10,
             width: 50.0,
             height: 40.0,
@@ -28,7 +31,10 @@ fn make_test_views() -> Vec<FileView> {
             byte_len: 100,
             record_count: 10,
             slot_base: 10,
-            ink: crate::layout::InkExtent { min: [0.0; 3], max: [0.0; 3] },
+            ink: crate::layout::InkExtent {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
             slot_count: 10,
             width: 60.0,
             height: 80.0,
@@ -45,7 +51,10 @@ fn make_test_views() -> Vec<FileView> {
             byte_len: 100,
             record_count: 5,
             slot_base: 20,
-            ink: crate::layout::InkExtent { min: [0.0; 3], max: [0.0; 3] },
+            ink: crate::layout::InkExtent {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
             slot_count: 5,
             width: 30.0,
             height: 20.0,
@@ -86,7 +95,10 @@ fn dynamic_assignment_moves_file_to_desk() {
 
     // User/Agent pulls main.rs into an active desk
     controller.assign_file("src/main.rs", "desk:active");
-    assert_eq!(controller.zone_for_file("src/main.rs", "src"), "desk:active");
+    assert_eq!(
+        controller.zone_for_file("src/main.rs", "src"),
+        "desk:active"
+    );
 
     let (groups, bounds_min, bounds_max) = controller.apply(&mut views);
     assert_eq!(groups.len(), 3);
@@ -180,9 +192,15 @@ fn test_zone_world_bounds_covers_children() {
 
     let _ = controller.apply(&mut views);
 
-    let zone_bounds = controller.zone_world_bounds("desk:combo").expect("zone bounds exist");
-    let file0_bounds = controller.file_world_bounds(0).expect("file 0 bounds exist");
-    let file1_bounds = controller.file_world_bounds(1).expect("file 1 bounds exist");
+    let zone_bounds = controller
+        .zone_world_bounds("desk:combo")
+        .expect("zone bounds exist");
+    let file0_bounds = controller
+        .file_world_bounds(0)
+        .expect("file 0 bounds exist");
+    let file1_bounds = controller
+        .file_world_bounds(1)
+        .expect("file 1 bounds exist");
 
     // Zone bounds must envelope both child file bounds
     assert!(zone_bounds.0[0] <= file0_bounds.0[0] && zone_bounds.0[0] <= file1_bounds.0[0]);

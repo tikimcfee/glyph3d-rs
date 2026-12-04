@@ -9,48 +9,48 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     // ANSI (SM/RM)
-    DisableKeyboard,       // 2   KAM
-    Insert,                // 4   IRM
-    SendReceive,           // 12  SRM, default true
-    Linefeed,              // 20  LNM
+    DisableKeyboard, // 2   KAM
+    Insert,          // 4   IRM
+    SendReceive,     // 12  SRM, default true
+    Linefeed,        // 20  LNM
     // DEC private (DECSET/DECRST)
-    CursorKeys,            // ?1   DECCKM
-    Column132,             // ?3
-    SlowScroll,            // ?4
-    ReverseColors,         // ?5   DECSCNM
-    Origin,                // ?6   DECOM
-    Wraparound,            // ?7   DECAWM, default true
-    Autorepeat,            // ?8
-    MouseEventX10,         // ?9
-    CursorBlinking,        // ?12
-    CursorVisible,         // ?25, default true
-    EnableMode3,           // ?40
-    ReverseWrap,           // ?45
-    AltScreenLegacy,       // ?47
-    KeypadKeys,            // ?66  DECNKM
-    BackarrowKey,          // ?67  DECBKM
-    EnableLeftAndRightMargin, // ?69 DECLRMM
-    MouseEventNormal,      // ?1000
-    MouseEventButton,      // ?1002
-    MouseEventAny,         // ?1003
-    FocusEvent,            // ?1004
-    MouseFormatUtf8,       // ?1005
-    MouseFormatSgr,        // ?1006
-    MouseAlternateScroll,  // ?1007, default true
-    MouseFormatUrxvt,      // ?1015
-    MouseFormatSgrPixels,  // ?1016
-    IgnoreKeypadWithNumlock, // ?1035, default true
-    AltEscPrefix,          // ?1036, default true
-    AltSendsEscape,        // ?1039
-    ReverseWrapExtended,   // ?1045
-    AltScreen,             // ?1047
-    SaveCursor,            // ?1048
+    CursorKeys,                    // ?1   DECCKM
+    Column132,                     // ?3
+    SlowScroll,                    // ?4
+    ReverseColors,                 // ?5   DECSCNM
+    Origin,                        // ?6   DECOM
+    Wraparound,                    // ?7   DECAWM, default true
+    Autorepeat,                    // ?8
+    MouseEventX10,                 // ?9
+    CursorBlinking,                // ?12
+    CursorVisible,                 // ?25, default true
+    EnableMode3,                   // ?40
+    ReverseWrap,                   // ?45
+    AltScreenLegacy,               // ?47
+    KeypadKeys,                    // ?66  DECNKM
+    BackarrowKey,                  // ?67  DECBKM
+    EnableLeftAndRightMargin,      // ?69 DECLRMM
+    MouseEventNormal,              // ?1000
+    MouseEventButton,              // ?1002
+    MouseEventAny,                 // ?1003
+    FocusEvent,                    // ?1004
+    MouseFormatUtf8,               // ?1005
+    MouseFormatSgr,                // ?1006
+    MouseAlternateScroll,          // ?1007, default true
+    MouseFormatUrxvt,              // ?1015
+    MouseFormatSgrPixels,          // ?1016
+    IgnoreKeypadWithNumlock,       // ?1035, default true
+    AltEscPrefix,                  // ?1036, default true
+    AltSendsEscape,                // ?1039
+    ReverseWrapExtended,           // ?1045
+    AltScreen,                     // ?1047
+    SaveCursor,                    // ?1048
     AltScreenSaveCursorClearEnter, // ?1049
-    BracketedPaste,        // ?2004
-    SynchronizedOutput,    // ?2026
-    GraphemeCluster,       // ?2027
-    ReportColorScheme,     // ?2031
-    InBandSizeReports,     // ?2048
+    BracketedPaste,                // ?2004
+    SynchronizedOutput,            // ?2026
+    GraphemeCluster,               // ?2027
+    ReportColorScheme,             // ?2031
+    InBandSizeReports,             // ?2048
 }
 
 /// (numeric value, is_ansi, default)
@@ -200,12 +200,12 @@ pub fn mode_from_int(value: u16, ansi: bool) -> Option<Mode> {
 /// DECRPM report states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeReport {
-    NotRecognized,     // 0
-    Set,               // 1
-    Reset,             // 2
+    NotRecognized, // 0
+    Set,           // 1
+    Reset,         // 2
     #[cfg(test)]
-    PermanentlySet,    // 3
-    PermanentlyReset,  // 4
+    PermanentlySet, // 3
+    PermanentlyReset, // 4
 }
 
 impl ModeReport {
@@ -246,7 +246,11 @@ impl Default for ModeState {
 impl ModeState {
     pub fn new() -> Self {
         let default = default_bits();
-        Self { values: default, saved: default, default }
+        Self {
+            values: default,
+            saved: default,
+            default,
+        }
     }
 
     pub fn get(&self, mode: Mode) -> bool {

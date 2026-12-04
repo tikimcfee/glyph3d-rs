@@ -18,7 +18,10 @@ use termd_client::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonState {
     /// Connected to a live brain (`restarted` becomes `true` once at least one restart was ridden).
-    Connected { generation: Option<u64>, restarted: bool },
+    Connected {
+        generation: Option<u64>,
+        restarted: bool,
+    },
     /// Daemon connection ended permanently (namespace stopped, instance replaced, or timed out).
     Gone { restart: bool, message: String },
 }
@@ -28,7 +31,10 @@ pub enum DaemonState {
 pub enum DaemonEvent {
     /// Client rode a daemon brain restart (`ERROR restart` when `restart` is true, or crash),
     /// re-subscribed active terminals, and requested repaints.
-    Reconnected { restart: bool, generation: Option<u64> },
+    Reconnected {
+        restart: bool,
+        generation: Option<u64>,
+    },
     /// Daemon connection ended permanently without recovery.
     Gone { restart: bool, message: String },
     /// Pushed status document when `status_follow` is active.
@@ -432,7 +438,10 @@ impl SessionHub {
             .name("term-session-router".into())
             .spawn(move || router_loop(router_inner, weak_inner))
             .map_err(Error::Io)?;
-        *inner.router_thread.lock().expect("router_thread mutex poisoned") = Some(router);
+        *inner
+            .router_thread
+            .lock()
+            .expect("router_thread mutex poisoned") = Some(router);
 
         Ok(Self { inner })
     }
@@ -459,7 +468,12 @@ impl SessionHub {
 
     /// Current daemon connection state (`Connected` or `Gone`).
     pub fn daemon_state(&self) -> DaemonState {
-        self.inner.daemon.lock().expect("daemon mutex poisoned").state.clone()
+        self.inner
+            .daemon
+            .lock()
+            .expect("daemon mutex poisoned")
+            .state
+            .clone()
     }
 
     /// Drains daemon-level events (`Reconnected`, `Gone`, `Status`, `UpgradeFailed`) in order.
@@ -516,7 +530,9 @@ impl SessionHub {
         sub: Subscription,
         pending: PendingSubscribeGuard<'_>,
     ) -> Result<TerminalSession, Error> {
-        let inbox = Arc::new(SessionInbox::new(self.inner.options.coalesce.inbox_max_bytes));
+        let inbox = Arc::new(SessionInbox::new(
+            self.inner.options.coalesce.inbox_max_bytes,
+        ));
         pending.finish(sub.handle, Arc::clone(&inbox));
         match TerminalSession::spawn_worker(
             Arc::clone(&self.inner),
@@ -581,10 +597,13 @@ impl SessionHub {
         default_cols: u16,
         default_rows: u16,
     ) -> Result<Vec<TerminalSession>, Error> {
-        let mut ids: Vec<String> =
-            self.list()?.into_iter().map(|info| info.id).collect();
+        let mut ids: Vec<String> = self.list()?.into_iter().map(|info| info.id).collect();
         if ids.is_empty() {
-            return Ok(vec![self.spawn(&SpawnOptions::shell("t1", default_cols, default_rows))?]);
+            return Ok(vec![self.spawn(&SpawnOptions::shell(
+                "t1",
+                default_cols,
+                default_rows,
+            ))?]);
         }
         ids.sort();
         let mut sessions = Vec::with_capacity(ids.len());
@@ -614,7 +633,9 @@ impl SessionHub {
     /// panel is open showing `out_bps` and RSS), or only structural status changes (terminal
     /// list, exit, scrollback, title/pwd/cwd, errors, exiting).
     pub fn set_status_wake_all(&self, wake_all: bool) {
-        self.inner.status_wake_all.store(wake_all, Ordering::Release);
+        self.inner
+            .status_wake_all
+            .store(wake_all, Ordering::Release);
     }
 
     /// Enables pushed [`DaemonEvent::Status`] updates at `interval_ms`.
@@ -637,7 +658,12 @@ fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
     // Take `Termd` out of `boot_inner` onto the router stack, then drop our strong `Arc<HubInner>`
     // BEFORE entering the loop! Why? If `router_loop` held a strong `Arc<HubInner>`, `HubInner`'s
     // refcount would never reach 0 when the user drops `SessionHub` and all `TerminalSession`s!
-    let Some(termd) = boot_inner.termd_owner.lock().expect("termd_owner poisoned").take() else {
+    let Some(termd) = boot_inner
+        .termd_owner
+        .lock()
+        .expect("termd_owner poisoned")
+        .take()
+    else {
         return;
     };
     drop(boot_inner);
@@ -646,7 +672,10 @@ fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
         // Poll with a short timeout so dropping the last external `SessionHub` / `TerminalSession`
         // (`weak.upgrade() == None`) terminates `router_loop` and drops `termd` cleanly even when
         // the daemon is completely idle!
-        match termd.events().recv_timeout(std::time::Duration::from_millis(50)) {
+        match termd
+            .events()
+            .recv_timeout(std::time::Duration::from_millis(50))
+        {
             Ok(ev) => {
                 let Some(inner) = weak.upgrade() else {
                     break;
@@ -712,7 +741,10 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         | Event::Exit { handle, .. }
         | Event::Closed { handle }
         | Event::TermError { handle, .. } => *handle,
-        Event::Reconnected { restart, generation } => {
+        Event::Reconnected {
+            restart,
+            generation,
+        } => {
             {
                 let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
                 guard.state = DaemonState::Connected {

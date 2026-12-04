@@ -779,7 +779,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut s = Screen::new(3, 2, 10);
         let sink_seen = seen.clone();
-        s.scrollback_sink = Some(Arc::new(move |row: &Row| sink_seen.lock().unwrap().push(row.text())));
+        s.scrollback_sink = Some(Arc::new(move |row: &Row| {
+            sink_seen.lock().unwrap().push(row.text())
+        }));
         let style = Style::default();
         put(&mut s, 0, "a");
         put(&mut s, 1, "b");

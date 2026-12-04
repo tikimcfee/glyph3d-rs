@@ -62,8 +62,16 @@ impl Pager {
             rows,
             cols,
             scroll,
-            pages_wide: if p.pages_wide > 1 { p.pages_wide as i64 } else { 1 },
-            stride_x: if !p.has_page || p.page_rows <= 0 { 0.0 } else { max_row_extent + p.page_gap_x },
+            pages_wide: if p.pages_wide > 1 {
+                p.pages_wide as i64
+            } else {
+                1
+            },
+            stride_x: if !p.has_page || p.page_rows <= 0 {
+                0.0
+            } else {
+                max_row_extent + p.page_gap_x
+            },
             origin_y: p.origin_y,
             origin_z: p.origin_z,
             line_height: p.line_height,
@@ -164,8 +172,15 @@ mod tests {
     /// pages_wide 1 and 3, wrap segments into depth.
     #[test]
     fn pager_is_fold_paginate_bit_for_bit() {
-        let shapes: [(i32, i32, i32, i32); 7] =
-            [(0, 0, 3, 1), (4, 0, 0, 1), (4, 0, 2, 3), (0, 5, 0, 1), (3, 5, 1, 2), (4, 0, 9, 3), (2, 2, 2, 2)];
+        let shapes: [(i32, i32, i32, i32); 7] = [
+            (0, 0, 3, 1),
+            (4, 0, 0, 1),
+            (4, 0, 2, 3),
+            (0, 5, 0, 1),
+            (3, 5, 1, 2),
+            (4, 0, 9, 3),
+            (2, 2, 2, 2),
+        ];
         for (rows, cols, scroll, wide) in shapes {
             let p = ItemParams {
                 origin_x: 0.25,

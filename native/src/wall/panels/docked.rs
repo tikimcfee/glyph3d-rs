@@ -111,11 +111,7 @@ pub(crate) fn resolve_panel_box(
     match side {
         PanelSide::Left | PanelSide::Right => {
             if let Some(rect) = dock_rect {
-                return (
-                    rect.min,
-                    rect.width().max(120.0),
-                    rect.height().max(80.0),
-                );
+                return (rect.min, rect.width().max(120.0), rect.height().max(80.0));
             }
             let width = default_width.min(viewport.width().max(120.0));
             let x = match side {
@@ -123,7 +119,11 @@ pub(crate) fn resolve_panel_box(
                 PanelSide::Right => (viewport.right() - width).max(viewport.left()),
                 PanelSide::Float => unreachable!(),
             };
-            (egui::pos2(x, viewport.top()), width, viewport.height().max(80.0))
+            (
+                egui::pos2(x, viewport.top()),
+                width,
+                viewport.height().max(80.0),
+            )
         }
         PanelSide::Float => {
             let max_w = (viewport.width() - 32.0).max(140.0);
@@ -221,14 +221,21 @@ pub(crate) fn icon_btn(
         } else if resp.hovered() {
             painter.rect_filled(rect, egui::CornerRadius::same(4), HOVER_ROW_BG);
         }
-        let fg = if on || resp.hovered() { BRIGHT } else { DESC_TEXT };
+        let fg = if on || resp.hovered() {
+            BRIGHT
+        } else {
+            DESC_TEXT
+        };
         let stroke = egui::Stroke::new(1.25, fg);
         let c = rect.center();
         match icon {
             ChromeIcon::DockLeft => {
                 // `⇤`: vertical edge bar on the left + left-pointing arrow.
                 painter.line_segment(
-                    [egui::pos2(c.x - 5.0, c.y - 4.5), egui::pos2(c.x - 5.0, c.y + 4.5)],
+                    [
+                        egui::pos2(c.x - 5.0, c.y - 4.5),
+                        egui::pos2(c.x - 5.0, c.y + 4.5),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
@@ -264,7 +271,10 @@ pub(crate) fn icon_btn(
             ChromeIcon::DockRight => {
                 // `⇥`: right-pointing arrow + vertical edge bar on the right.
                 painter.line_segment(
-                    [egui::pos2(c.x + 5.0, c.y - 4.5), egui::pos2(c.x + 5.0, c.y + 4.5)],
+                    [
+                        egui::pos2(c.x + 5.0, c.y - 4.5),
+                        egui::pos2(c.x + 5.0, c.y + 4.5),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
@@ -283,11 +293,17 @@ pub(crate) fn icon_btn(
             ChromeIcon::Close => {
                 // `×`
                 painter.line_segment(
-                    [egui::pos2(c.x - 3.8, c.y - 3.8), egui::pos2(c.x + 3.8, c.y + 3.8)],
+                    [
+                        egui::pos2(c.x - 3.8, c.y - 3.8),
+                        egui::pos2(c.x + 3.8, c.y + 3.8),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
-                    [egui::pos2(c.x + 3.8, c.y - 3.8), egui::pos2(c.x - 3.8, c.y + 3.8)],
+                    [
+                        egui::pos2(c.x + 3.8, c.y - 3.8),
+                        egui::pos2(c.x - 3.8, c.y + 3.8),
+                    ],
                     stroke,
                 );
             }
@@ -739,6 +755,10 @@ mod tests {
         });
 
         let meta = std::fs::metadata(&out_path).expect("rendered proof PNG must exist");
-        assert!(meta.len() > 4_096, "rendered PNG unexpectedly small: {} B", meta.len());
+        assert!(
+            meta.len() > 4_096,
+            "rendered PNG unexpectedly small: {} B",
+            meta.len()
+        );
     }
 }

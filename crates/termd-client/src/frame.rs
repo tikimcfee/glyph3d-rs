@@ -106,7 +106,11 @@ impl Default for FrameDecoder {
 
 impl FrameDecoder {
     pub fn new(max_frame: usize) -> Self {
-        Self { buf: Vec::new(), start: 0, max_frame }
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            max_frame,
+        }
     }
 
     pub fn set_max_frame(&mut self, max_frame: usize) {
@@ -131,19 +135,26 @@ impl FrameDecoder {
         if avail.len() < 4 {
             return Ok(None);
         }
-        let len_bytes: [u8; 4] = avail[..4].try_into().expect("slice checked to have 4 bytes");
+        let len_bytes: [u8; 4] = avail[..4]
+            .try_into()
+            .expect("slice checked to have 4 bytes");
         let len = u32::from_le_bytes(len_bytes);
         if (len as usize) < HEADER_AFTER_LEN {
             return Err(FrameError::BadLen(len));
         }
         let payload_len = len as usize - HEADER_AFTER_LEN;
         if payload_len > self.max_frame {
-            return Err(FrameError::TooLarge { len: payload_len, max: self.max_frame });
+            return Err(FrameError::TooLarge {
+                len: payload_len,
+                max: self.max_frame,
+            });
         }
         if avail.len() < 4 + len as usize {
             return Ok(None);
         }
-        let stream_bytes: [u8; 4] = avail[8..12].try_into().expect("slice checked to hold header");
+        let stream_bytes: [u8; 4] = avail[8..12]
+            .try_into()
+            .expect("slice checked to hold header");
         let frame = Frame {
             ty: avail[4],
             flags: avail[5],
@@ -253,12 +264,20 @@ mod tests {
 
         let mut capped = FrameDecoder::new(12);
         capped.feed(&encode(ty::INPUT, 1, &[0u8; 13]));
-        assert_eq!(capped.next_frame(), Err(FrameError::TooLarge { len: 13, max: 12 }));
+        assert_eq!(
+            capped.next_frame(),
+            Err(FrameError::TooLarge { len: 13, max: 12 })
+        );
     }
 
     #[test]
     fn repaint_prefix_round_trips_view_flag() {
-        let head = RepaintHead { seq: 99, cols: 120, rows: 40, flags: REPAINT_FLAG_VIEW };
+        let head = RepaintHead {
+            seq: 99,
+            cols: 120,
+            rows: 40,
+            flags: REPAINT_FLAG_VIEW,
+        };
         let encoded = encode_repaint(7, head, b"\x1b[!phello");
         let mut decoder = FrameDecoder::default();
         decoder.feed(&encoded);

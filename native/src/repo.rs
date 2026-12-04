@@ -237,7 +237,9 @@ pub fn file_item_params(p: &RepoParams, byte_len: usize, newline_count: usize) -
     let page_h = p.page_rows as f64 * p.line_height;
     // ≈ a full 100-col page width + inner gap; only guides the wide choice.
     let page_w = p.wrap_cols as f64 * 0.53 + p.page_gap_x;
-    let rows_est = newline_count.max(byte_len / p.wrap_cols.max(1) as usize).max(1);
+    let rows_est = newline_count
+        .max(byte_len / p.wrap_cols.max(1) as usize)
+        .max(1);
     let pages = rows_est.div_ceil(p.page_rows as usize);
     let wide = ((pages as f64 * page_h * p.grid_aspect as f64 / page_w)
         .sqrt()
@@ -351,18 +353,14 @@ pub struct RepoLoad {
 }
 
 mod shelf;
-pub use shelf::{dir_tints, extension_tint};
 pub(crate) use shelf::{dir_tint, layout_shelf};
+pub use shelf::{dir_tints, extension_tint};
 
 /// Whole-repo load: walk → paint → the layout seam → grid layout.
 ///
 /// `strategy` selects how `HyperLayout` runs (`Hyper` alone gets the
 /// background prefetch).
-pub fn load_repo(
-    root: &Path,
-    params: &RepoParams,
-    strategy: Strategy,
-) -> RepoLoad {
+pub fn load_repo(root: &Path, params: &RepoParams, strategy: Strategy) -> RepoLoad {
     load_repo_from_walk(
         root,
         walk_repo(root),
@@ -387,15 +385,7 @@ pub fn load_items(
     strategy: Strategy,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
 ) -> RepoLoad {
-    load_repo_from_walk(
-        root,
-        walk,
-        params,
-        strategy,
-        None,
-        GlyphArena::new(),
-        folds,
-    )
+    load_repo_from_walk(root, walk, params, strategy, None, GlyphArena::new(), folds)
 }
 
 /// Precomputed repository walk and optional GPU chain tables.
@@ -407,11 +397,7 @@ pub struct PrefetchedRepo {
 
 /// Run repository filesystem walking, file_params calculation and (for
 /// `hyper`) the Pass 1 prefetch on a background thread.
-pub fn prefetch_repo(
-    dir: &Path,
-    params: RepoParams,
-    strategy: Strategy,
-) -> PrefetchedRepo {
+pub fn prefetch_repo(dir: &Path, params: RepoParams, strategy: Strategy) -> PrefetchedRepo {
     let walk = walk_repo(dir);
     let file_params: Vec<ItemParams> = walk
         .files
@@ -420,7 +406,10 @@ pub fn prefetch_repo(
         .collect();
 
     let hyper_data = if strategy == Strategy::Hyper {
-        Some(crate::layout_hyper::prefetch_hyper(&walk.files, &file_params))
+        Some(crate::layout_hyper::prefetch_hyper(
+            &walk.files,
+            &file_params,
+        ))
     } else {
         None
     };
@@ -461,15 +450,7 @@ pub fn load_repo_from_walk(
         hyper_data: None,
     };
 
-    load_repo_from_prefetched(
-        root,
-        prefetched,
-        params,
-        strategy,
-        home,
-        arena,
-        folds,
-    )
+    load_repo_from_prefetched(root, prefetched, params, strategy, home, arena, folds)
 }
 
 pub fn load_repo_from_prefetched(
@@ -499,10 +480,20 @@ pub fn load_repo_from_prefetched(
 /// The bytes are refused where a walk would skip them: not UTF-8 (the
 /// decode assumes well-formed leads) or past [`MAX_FILE_BYTES`] (the
 /// per-item ordinal guard).
-pub fn load_file(path: &Path, copies: u32, params: &RepoParams, home: Option<&crate::budget::SlotHome>) -> RepoLoad {
+pub fn load_file(
+    path: &Path,
+    copies: u32,
+    params: &RepoParams,
+    home: Option<&crate::budget::SlotHome>,
+) -> RepoLoad {
     let started = Instant::now();
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("failed to read text file {}: {e}", path.display()));
-    assert!(std::str::from_utf8(&bytes).is_ok(), "{} is not valid UTF-8; the layout decodes well-formed UTF-8 only", path.display());
+    let bytes = std::fs::read(path)
+        .unwrap_or_else(|e| panic!("failed to read text file {}: {e}", path.display()));
+    assert!(
+        std::str::from_utf8(&bytes).is_ok(),
+        "{} is not valid UTF-8; the layout decodes well-formed UTF-8 only",
+        path.display()
+    );
     assert!(
         bytes.len() as u64 <= MAX_FILE_BYTES,
         "{} is {} B, past the {} B per-item cap (the ordinal guard; a repo walk skips such a file)",
@@ -510,17 +501,34 @@ pub fn load_file(path: &Path, copies: u32, params: &RepoParams, home: Option<&cr
         bytes.len(),
         MAX_FILE_BYTES
     );
-    let file_name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let file_name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     // The pick path re-reads `root/rel_path` from disk, so the root is the
     // file's own directory and the file its one walked entry.
-    let root = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut walk = WalkResult::from_files(vec![RepoFile::in_memory(file_name, bytes)]);
     walk.walk_dur = started.elapsed();
-    let file_params = walk.files.iter().map(|f| file_item_params(params, f.bytes.len(), f.newline_count)).collect();
-    let plan = ViewPlan { buffer_of_view: vec![0; copies.max(1) as usize], placement: Placement::Tiled };
+    let file_params = walk
+        .files
+        .iter()
+        .map(|f| file_item_params(params, f.bytes.len(), f.newline_count))
+        .collect();
+    let plan = ViewPlan {
+        buffer_of_view: vec![0; copies.max(1) as usize],
+        placement: Placement::Tiled,
+    };
     load_views(
         root,
-        PrefetchedRepo { walk, file_params, hyper_data: None },
+        PrefetchedRepo {
+            walk,
+            file_params,
+            hyper_data: None,
+        },
         plan,
         params,
         Strategy::default(),
@@ -548,7 +556,11 @@ pub fn load_texts(
 ) -> Result<RepoLoad, String> {
     let started = Instant::now();
     if texts.len() != offsets.len() {
-        return Err(format!("{} texts and {} offsets: one offset per text", texts.len(), offsets.len()));
+        return Err(format!(
+            "{} texts and {} offsets: one offset per text",
+            texts.len(),
+            offsets.len()
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     for (rel_path, bytes) in &texts {
@@ -556,19 +568,40 @@ pub fn load_texts(
             return Err(format!("two texts are named {rel_path}"));
         }
         if std::str::from_utf8(bytes).is_err() {
-            return Err(format!("{rel_path} is not valid UTF-8; the layout decodes well-formed UTF-8 only"));
+            return Err(format!(
+                "{rel_path} is not valid UTF-8; the layout decodes well-formed UTF-8 only"
+            ));
         }
         if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(format!("{rel_path} is {} B, past the {MAX_FILE_BYTES} B per-item cap", bytes.len()));
+            return Err(format!(
+                "{rel_path} is {} B, past the {MAX_FILE_BYTES} B per-item cap",
+                bytes.len()
+            ));
         }
     }
-    let mut walk = WalkResult::from_files(texts.into_iter().map(|(rel_path, bytes)| RepoFile::in_memory(rel_path, bytes)).collect());
+    let mut walk = WalkResult::from_files(
+        texts
+            .into_iter()
+            .map(|(rel_path, bytes)| RepoFile::in_memory(rel_path, bytes))
+            .collect(),
+    );
     walk.walk_dur = started.elapsed();
-    let file_params = walk.files.iter().map(|f| file_item_params(params, f.bytes.len(), f.newline_count)).collect();
-    let plan = ViewPlan { buffer_of_view: (0..walk.files.len() as u32).collect(), placement: Placement::Given(offsets) };
+    let file_params = walk
+        .files
+        .iter()
+        .map(|f| file_item_params(params, f.bytes.len(), f.newline_count))
+        .collect();
+    let plan = ViewPlan {
+        buffer_of_view: (0..walk.files.len() as u32).collect(),
+        placement: Placement::Given(offsets),
+    };
     Ok(load_views(
         Path::new("."),
-        PrefetchedRepo { walk, file_params, hyper_data: None },
+        PrefetchedRepo {
+            walk,
+            file_params,
+            hyper_data: None,
+        },
         plan,
         params,
         Strategy::default(),
@@ -600,7 +633,10 @@ enum Placement {
 }
 
 /// The loader proper, over a [`ViewPlan`].
-#[expect(clippy::too_many_arguments, reason = "the loader behind the repo-load entry points: the walk, the plan and each input its callers choose (device, arena, folds), passed apart")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loader behind the repo-load entry points: the walk, the plan and each input its callers choose (device, arena, folds), passed apart"
+)]
 fn load_views(
     root: &Path,
     prefetched: PrefetchedRepo,
@@ -662,7 +698,10 @@ fn load_views(
         // The prefetch ran Pass 1 over the walked FILES; it stands for the
         // items only when each file is one view.
         assert!(
-            plan.buffer_of_view.iter().enumerate().all(|(view, &buffer)| buffer as usize == view)
+            plan.buffer_of_view
+                .iter()
+                .enumerate()
+                .all(|(view, &buffer)| buffer as usize == view)
                 && view_count == walk.files.len(),
             "a Pass 1 prefetch over the files serves one view per file only"
         );
@@ -732,8 +771,7 @@ fn load_views(
                 }
                 Some(fold_lines) => {
                     let item = &file_params[buffer];
-                    let records =
-                        rederive_cached(&f.bytes, item).expect("fold: re-derive failed");
+                    let records = rederive_cached(&f.bytes, item).expect("fold: re-derive failed");
                     let (leaders, _, _, _) =
                         crate::text::fold_leaders(&f.bytes, item.wrap_width, item.wrap_mode);
                     let starts = line_starts_of(&f.bytes);
@@ -803,7 +841,10 @@ fn load_views(
         total_blanks += (placed.record_count - placed.slot_count) as usize;
         let mut ink = placed.ink;
         if placed.slot_count == 0 || ink.min[0] > ink.max[0] {
-            ink = crate::layout::InkExtent { min: [0.0; 3], max: [0.0; 3] };
+            ink = crate::layout::InkExtent {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            };
         }
         let width = (ink.max[0] - ink.min[0]).max(0.0);
         let height = (ink.max[1] - ink.min[1]).max(0.0);
@@ -833,22 +874,35 @@ fn load_views(
     // What the walk still has to say (counts, times, a tiled block's last
     // row), read once.
     let files_len = walk.files.len();
-    let (walk_total_bytes, walk_skipped_large, walk_skipped_non_utf8, walk_dirs_visited) =
-        (walk.total_bytes, walk.skipped_large, walk.skipped_non_utf8, walk.dirs_visited);
-    let ends_in_newline: Vec<bool> =
-        plan.buffer_of_view.iter().map(|&buffer| walk.files[buffer as usize].bytes.last() == Some(&b'\n')).collect();
+    let (walk_total_bytes, walk_skipped_large, walk_skipped_non_utf8, walk_dirs_visited) = (
+        walk.total_bytes,
+        walk.skipped_large,
+        walk.skipped_non_utf8,
+        walk.dirs_visited,
+    );
+    let ends_in_newline: Vec<bool> = plan
+        .buffer_of_view
+        .iter()
+        .map(|&buffer| walk.files[buffer as usize].bytes.last() == Some(&b'\n'))
+        .collect();
 
     let t = Instant::now();
     let sp_grid = tracing::info_span!("repo.layout").entered();
     let (controller, rows_in_view_order, bounds_min, bounds_max) = match plan.placement {
         Placement::Controller => {
-            let mut controller = crate::layout_stack::LayoutController::from_mode(params.layout_mode, *params);
+            let mut controller =
+                crate::layout_stack::LayoutController::from_mode(params.layout_mode, *params);
             let (rows, bounds_min, bounds_max) = controller.apply(&mut file_views);
             (Some(controller), rows, bounds_min, bounds_max)
         }
         Placement::Tiled => {
             let pages: Vec<crate::layout::PageExtent> = placements.iter().map(|p| p.page).collect();
-            let (rows, bounds_min, bounds_max) = tile_views(&mut file_views, &pages, &ends_in_newline, params.line_height as f32);
+            let (rows, bounds_min, bounds_max) = tile_views(
+                &mut file_views,
+                &pages,
+                &ends_in_newline,
+                params.line_height as f32,
+            );
             (None, rows, bounds_min, bounds_max)
         }
         Placement::Given(offsets) => {
@@ -893,8 +947,8 @@ mod rederive;
 pub use rederive::{compact_folds, rederive_cached, Folded};
 
 mod cull_blocks;
-pub use cull_blocks::{line_of_byte, line_starts_of};
 use cull_blocks::build_file_blocks;
+pub use cull_blocks::{line_of_byte, line_starts_of};
 
 impl RepoLoad {
     /// Convert into the renderer's staged form. `focus` selects one file
@@ -946,7 +1000,9 @@ impl RepoLoad {
             let s = scale_of(v);
             let tint = if is_flat {
                 let area = (v.width as f64 * v.height as f64).max(1e-3);
-                let ink_frac = (v.slot_count as f64 * crate::glyph_scene::GLYPH_CELL_AREA as f64 / area).min(1.0);
+                let ink_frac = (v.slot_count as f64 * crate::glyph_scene::GLYPH_CELL_AREA as f64
+                    / area)
+                    .min(1.0);
                 let e = (ink_frac * crate::config::settings().lod.backdrop_gain as f64).min(1.0);
                 let rgb = extension_tint(&v.rel_path);
                 [rgb[0], rgb[1], rgb[2], e as f32]
@@ -954,7 +1010,9 @@ impl RepoLoad {
                 let fast_tint = file_tints.and_then(|t| t.get(view));
                 match fast_tint {
                     Some(acc) if !acc.has_emoji => {
-                        let accum = crate::glyph_scene::SegTintAccum::from_parts(acc.sum, acc.cells, slot_ink);
+                        let accum = crate::glyph_scene::SegTintAccum::from_parts(
+                            acc.sum, acc.cells, slot_ink,
+                        );
                         accum.finish(v.slot_count, v.width, v.height)
                     }
                     _ => {
@@ -994,14 +1052,23 @@ impl RepoLoad {
                 fbs.iter()
                     .map(|lb| crate::glyph_scene::BlockCull {
                         min: [
-                            v.offset[0] + lb.min[0] * s[0] - crate::glyph_scene::BLOCK_CULL_PAD_MIN[0] * s[0],
-                            v.offset[1] + lb.min[1] * s[1] - crate::glyph_scene::BLOCK_CULL_PAD_MIN[1] * s[1],
-                            v.offset[2] + lb.min[2] * s[2] - crate::glyph_scene::BLOCK_CULL_PAD_MIN[2] * s[2],
+                            v.offset[0] + lb.min[0] * s[0]
+                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[0] * s[0],
+                            v.offset[1] + lb.min[1] * s[1]
+                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[1] * s[1],
+                            v.offset[2] + lb.min[2] * s[2]
+                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[2] * s[2],
                         ],
                         max: [
-                            v.offset[0] + lb.max[0] * s[0] + crate::glyph_scene::BLOCK_CULL_PAD_MAX[0] * s[0],
-                            v.offset[1] + lb.max[1] * s[1] + crate::glyph_scene::BLOCK_CULL_PAD_MAX[1] * s[1],
-                            v.offset[2] + lb.max[2] * s[2] + crate::glyph_scene::BLOCK_CULL_PAD_MAX[2] * s[2],
+                            v.offset[0]
+                                + lb.max[0] * s[0]
+                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[0] * s[0],
+                            v.offset[1]
+                                + lb.max[1] * s[1]
+                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[1] * s[1],
+                            v.offset[2]
+                                + lb.max[2] * s[2]
+                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[2] * s[2],
                         ],
                         slot_base: (v.slot_base as u32) + lb.slot_base,
                         slot_count: lb.slot_count,
@@ -1012,13 +1079,19 @@ impl RepoLoad {
             };
             crate::glyph_scene::SegCull {
                 min: [
-                    v.offset[0] + v.ink.min[0] * s[0] - crate::glyph_scene::SEG_CULL_PAD_MIN[0] * s[0],
-                    v.offset[1] + v.ink.min[1] * s[1] - crate::glyph_scene::SEG_CULL_PAD_MIN[1] * s[1],
+                    v.offset[0] + v.ink.min[0] * s[0]
+                        - crate::glyph_scene::SEG_CULL_PAD_MIN[0] * s[0],
+                    v.offset[1] + v.ink.min[1] * s[1]
+                        - crate::glyph_scene::SEG_CULL_PAD_MIN[1] * s[1],
                     v.offset[2] + v.ink.min[2] * s[2],
                 ],
                 max: [
-                    v.offset[0] + v.ink.max[0] * s[0] + crate::glyph_scene::SEG_CULL_PAD_MAX[0] * s[0],
-                    v.offset[1] + v.ink.max[1] * s[1] + crate::glyph_scene::SEG_CULL_PAD_MAX[1] * s[1],
+                    v.offset[0]
+                        + v.ink.max[0] * s[0]
+                        + crate::glyph_scene::SEG_CULL_PAD_MAX[0] * s[0],
+                    v.offset[1]
+                        + v.ink.max[1] * s[1]
+                        + crate::glyph_scene::SEG_CULL_PAD_MAX[1] * s[1],
                     v.offset[2] + v.ink.max[2] * s[2],
                 ],
                 slot_base: v.slot_base as u32,
@@ -1035,7 +1108,11 @@ impl RepoLoad {
         let sp_segments = tracing::info_span!("repo.segments").entered();
         let segments: Vec<crate::glyph_scene::SegCull> = {
             use rayon::prelude::*;
-            self.files.par_iter().enumerate().map(|(view, v)| seg_of(view, v)).collect()
+            self.files
+                .par_iter()
+                .enumerate()
+                .map(|(view, v)| seg_of(view, v))
+                .collect()
         };
         drop(sp_segments);
         let pick_files: Vec<crate::glyph_scene::PickFileInfo> = self
@@ -1064,10 +1141,7 @@ impl RepoLoad {
                 let cy = v.offset[1] + (v.ink.min[1] + v.ink.max[1]) * 0.5 * s[1];
                 let hw = ((v.ink.max[0] - v.ink.min[0]) * s[0]).max(1.0) * 0.5;
                 let hh = ((v.ink.max[1] - v.ink.min[1]) * s[1]).max(1.0) * 0.5;
-                focus_bounds = Some((
-                    [cx, cy],
-                    [hw, hh],
-                ));
+                focus_bounds = Some(([cx, cy], [hw, hh]));
                 log::info!(
                     "focus: {} ({}x{} records, page {:.3}x{:.3} world units)",
                     v.rel_path,
@@ -1183,7 +1257,11 @@ impl RepoLoad {
         let attributed = p.fold + p.readback() + p.compact;
         let absent = !s.strategy.materializes_records();
         let secs = |d: Duration| {
-            if absent { "n/a".to_string() } else { format!("{:.3}s", d.as_secs_f64()) }
+            if absent {
+                "n/a".to_string()
+            } else {
+                format!("{:.3}s", d.as_secs_f64())
+            }
         };
         println!(
             "  backend: fold {:.3}s | readback {} (alloc {} + copy {}, {}) \
@@ -1238,9 +1316,15 @@ struct GroupRows {
 fn group_rows_of_views(view_count: usize) -> GroupRows {
     if std::env::var_os("GLYPH_PERMUTE_GROUP_ROWS").is_some_and(|v| v == "1") {
         log::warn!("GLYPH_PERMUTE_GROUP_ROWS=1: {view_count} views filed under group rows in reverse, row 0 spare");
-        GroupRows { of_view: (0..view_count).map(|i| (view_count - i) as u32).collect(), count: view_count + 1 }
+        GroupRows {
+            of_view: (0..view_count).map(|i| (view_count - i) as u32).collect(),
+            count: view_count + 1,
+        }
     } else {
-        GroupRows { of_view: (0..view_count as u32).collect(), count: view_count }
+        GroupRows {
+            of_view: (0..view_count as u32).collect(),
+            count: view_count,
+        }
     }
 }
 
@@ -1270,12 +1354,14 @@ fn tile_views(
     let (mut depth_min, mut depth_max) = (0.0f32, 0.0f32);
     for ((view, page), &newline_ended) in views.iter().zip(pages).zip(ends_in_newline) {
         block_width = block_width.max(view.ink.max[0]);
-        block_height = block_height.max(line_height - page.bottom + if newline_ended { line_height } else { 0.0 });
+        block_height = block_height
+            .max(line_height - page.bottom + if newline_ended { line_height } else { 0.0 });
         depth_min = depth_min.min(page.z_min);
         depth_max = depth_max.max(page.z_max);
     }
     let trie = crate::default_trie();
-    let gap = 4.0 * crate::text::fu_to_world(trie.metrics.advance_fu as i32, trie.metrics.em_height_fu);
+    let gap =
+        4.0 * crate::text::fu_to_world(trie.metrics.advance_fu as i32, trie.metrics.em_height_fu);
     let copies = views.len().max(1) as u32;
     let grid_columns = (copies as f32).sqrt().ceil() as u32;
     let grid_rows = copies.div_ceil(grid_columns);
@@ -1283,19 +1369,30 @@ fn tile_views(
     for (copy, view) in views.iter_mut().enumerate() {
         let column = copy as u32 % grid_columns;
         let row = copy as u32 / grid_columns;
-        view.offset = [column as f32 * (block_width + gap), -(row as f32 * (block_height + gap)), 0.0];
+        view.offset = [
+            column as f32 * (block_width + gap),
+            -(row as f32 * (block_height + gap)),
+            0.0,
+        ];
         rows.push(GroupRow::identity(view.offset));
     }
     let total_width = grid_columns as f32 * (block_width + gap) - gap;
     let total_height = grid_rows as f32 * (block_height + gap) - gap;
     log::info!("layout [tile]: {copies} views, block {block_width:?} x {block_height:?}, field {total_width:?} x {total_height:?}");
-    (rows, [0.0, -total_height, depth_min], [total_width, line_height, depth_max])
+    (
+        rows,
+        [0.0, -total_height, depth_min],
+        [total_width, line_height, depth_max],
+    )
 }
 
 /// Each view at its given offset, unrotated and unscaled; the bounds are
 /// the union of the views' ink at their offsets (an empty view's ink is
 /// its pen origin).
-fn place_views(views: &mut [FileView], offsets: &[[f32; 3]]) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
+fn place_views(
+    views: &mut [FileView],
+    offsets: &[[f32; 3]],
+) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
     assert_eq!(views.len(), offsets.len(), "one offset per view");
     let (mut bounds_min, mut bounds_max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let mut rows = Vec::with_capacity(views.len());
@@ -1319,7 +1416,11 @@ impl GroupRows {
     /// `of_view[i]` takes view `i`'s; a row no view draws with stays the
     /// identity.
     fn table(&self, rows_in_view_order: Vec<GroupRow>) -> Vec<GroupRow> {
-        assert_eq!(rows_in_view_order.len(), self.of_view.len(), "the layout returns one group row per view");
+        assert_eq!(
+            rows_in_view_order.len(),
+            self.of_view.len(),
+            "the layout returns one group row per view"
+        );
         let mut table = vec![GroupRow::identity([0.0; 3]); self.count];
         for (row, &group_row) in rows_in_view_order.into_iter().zip(&self.of_view) {
             table[group_row as usize] = row;
@@ -1334,8 +1435,16 @@ impl GroupRows {
 fn segment_local_box(v: &FileView) -> ([f32; 3], [f32; 3]) {
     use crate::glyph_scene::{SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN};
     (
-        [v.ink.min[0] - SEG_CULL_PAD_MIN[0], v.ink.min[1] - SEG_CULL_PAD_MIN[1], v.ink.min[2]],
-        [v.ink.max[0] + SEG_CULL_PAD_MAX[0], v.ink.max[1] + SEG_CULL_PAD_MAX[1], v.ink.max[2]],
+        [
+            v.ink.min[0] - SEG_CULL_PAD_MIN[0],
+            v.ink.min[1] - SEG_CULL_PAD_MIN[1],
+            v.ink.min[2],
+        ],
+        [
+            v.ink.max[0] + SEG_CULL_PAD_MAX[0],
+            v.ink.max[1] + SEG_CULL_PAD_MAX[1],
+            v.ink.max[2],
+        ],
     )
 }
 
@@ -1377,12 +1486,15 @@ mod tests {
         assert_eq!(folded.records[1].y(), -2.0);
         assert_eq!(folded.records[2].y(), -4.0);
         // Rows renumber: 0,3,4 → 0,1,2.
-        assert_eq!(folded.records.iter().map(|r| r.row()).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            folded.records.iter().map(|r| r.row()).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         // Extents recomputed from the KEPT stream: bottom = −4 (was −8).
         assert_eq!(folded.page.bottom, -4.0);
         assert_eq!(folded.page.right, 1.0); // x + advance = 0 + 1
-        // kept_ix: the join key back to parallel per-record data — the
-        // compacted stream's originals, in order.
+                                            // kept_ix: the join key back to parallel per-record data — the
+                                            // compacted stream's originals, in order.
         assert_eq!(folded.kept_ix, vec![0, 3, 4]);
         // Glyph identity survives untouched — folds move, never rewrite.
         assert_eq!(folded.records[1].glyph_id(), 103);
@@ -1412,7 +1524,14 @@ mod tests {
     #[test]
     fn multi_record_lines_fold_and_shift_as_one_span() {
         // Lines 0 (2 records), 1 (3 records), 2 (1 record).
-        let records = vec![rec(0, 0), rec(0, 1), rec(1, 0), rec(1, 1), rec(1, 2), rec(2, 0)];
+        let records = vec![
+            rec(0, 0),
+            rec(0, 1),
+            rec(1, 0),
+            rec(1, 1),
+            rec(1, 2),
+            rec(2, 0),
+        ];
         let lines = lines_of(&[0, 0, 1, 1, 1, 2]);
         let folded = compact_folds(&records, &[1..2], &lines);
         assert_eq!(folded.dropped, 3);
@@ -1450,7 +1569,10 @@ mod tests {
             record_count: 30,
             slot_base: 27 * copy as usize,
             slot_count: 27,
-            ink: crate::layout::InkExtent { min: [0.0, -3.0, 0.0], max: [10.0, 0.5, 0.0] },
+            ink: crate::layout::InkExtent {
+                min: [0.0, -3.0, 0.0],
+                max: [10.0, 0.5, 0.0],
+            },
             width: 10.0,
             height: 3.5,
             z_min: 0.0,
@@ -1460,9 +1582,15 @@ mod tests {
         };
         // Rows 0..2, so the last record's y is -2.5; right counts the
         // newline's advance, which the block must not.
-        let page = crate::layout::PageExtent { right: 10.5, bottom: -2.5, z_min: -0.25, z_max: 0.0 };
+        let page = crate::layout::PageExtent {
+            right: 10.5,
+            bottom: -2.5,
+            z_min: -0.25,
+            z_max: 0.0,
+        };
         let mut views: Vec<FileView> = (0..4).map(view).collect();
-        let (rows, bounds_min, bounds_max) = tile_views(&mut views, &[page; 4], &[true; 4], line_height);
+        let (rows, bounds_min, bounds_max) =
+            tile_views(&mut views, &[page; 4], &[true; 4], line_height);
         let gap = 4.0 * text::fu_to_world(1229, 2320);
         let (block_width, block_height) = (10.0, 1.25 + 2.5 + 1.25);
         let want = [
@@ -1473,12 +1601,20 @@ mod tests {
         ];
         for (copy, (v, row)) in views.iter().zip(&rows).enumerate() {
             assert_eq!(v.offset, want[copy], "copy {copy}'s offset");
-            assert_eq!(row.cols, GroupRow::identity(want[copy]).cols, "copy {copy}'s group row is the identity at its offset");
+            assert_eq!(
+                row.cols,
+                GroupRow::identity(want[copy]).cols,
+                "copy {copy}'s group row is the identity at its offset"
+            );
         }
         assert_eq!(bounds_min, [0.0, -(2.0 * block_height + gap), -0.25]);
         assert_eq!(bounds_max, [2.0 * block_width + gap, line_height, 0.0]);
         let (_, one_min, one_max) = tile_views(&mut views[..1], &[page], &[false], line_height);
-        assert_eq!((one_min, one_max), ([0.0, -(1.25 + 2.5), -0.25], [block_width, line_height, 0.0]), "no final newline, no pen row");
+        assert_eq!(
+            (one_min, one_max),
+            ([0.0, -(1.25 + 2.5), -0.25], [block_width, line_height, 0.0]),
+            "no final newline, no pen row"
+        );
     }
 
     /// The seam the whole z_wrap_spacing chain hangs on: the CLI flag sets
@@ -1488,11 +1624,17 @@ mod tests {
     /// the web's semantics all have to move together.
     #[test]
     fn z_wrap_spacing_becomes_z_step_times_cell_height() {
-        let p = RepoParams { z_wrap_spacing: 0.6, ..Default::default() };
+        let p = RepoParams {
+            z_wrap_spacing: 0.6,
+            ..Default::default()
+        };
         let item = file_item_params(&p, 10_000, 100);
         assert_eq!(item.z_step, text::CELL_HEIGHT_WORLD as f64 * 0.6);
         // 0 is the documented flat layout, in domain — not clamped away.
-        let p = RepoParams { z_wrap_spacing: 0.0, ..Default::default() };
+        let p = RepoParams {
+            z_wrap_spacing: 0.0,
+            ..Default::default()
+        };
         assert_eq!(file_item_params(&p, 10_000, 100).z_step, 0.0);
         // The default pins the web's zWrapSpacing (the baselines render it).
         assert_eq!(RepoParams::default().z_wrap_spacing, 0.15);

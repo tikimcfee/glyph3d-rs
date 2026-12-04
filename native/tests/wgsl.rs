@@ -42,7 +42,18 @@ fn all_wgsl_shaders_parse_and_validate() {
         // (glyph_scene/regions.rs). library_faces.wgsl (2026-10-10, the page
         // faces' compute pass) and library_regions.wgsl's compute half were
         // retired 2026-10-26: the host composes both now.
-        ["composite.wgsl", "cull.wgsl", "environment.wgsl", "library_regions.wgsl", "mesh.wgsl", "quad_field.wgsl", "wall_cells.wgsl", "wall_paper.wgsl", "wall_shapes.wgsl", "wall_ui_composite.wgsl"],
+        [
+            "composite.wgsl",
+            "cull.wgsl",
+            "environment.wgsl",
+            "library_regions.wgsl",
+            "mesh.wgsl",
+            "quad_field.wgsl",
+            "wall_cells.wgsl",
+            "wall_paper.wgsl",
+            "wall_shapes.wgsl",
+            "wall_ui_composite.wgsl"
+        ],
         "shader file set changed — update the test's expected list"
     );
 
@@ -62,10 +73,16 @@ fn all_wgsl_shaders_parse_and_validate() {
             if let naga::TypeInner::Struct { span, .. } = ty.inner {
                 if let Some(ref name) = ty.name {
                     if name == "Env" {
-                        assert_eq!(span, 304, "Env WGSL struct size must match environment.rs EnvUniform (304 B)");
+                        assert_eq!(
+                            span, 304,
+                            "Env WGSL struct size must match environment.rs EnvUniform (304 B)"
+                        );
                     }
                     if name == "BackdropInst" {
-                        assert_eq!(span, 48, "BackdropInst WGSL struct size must match Rust 48-byte layout");
+                        assert_eq!(
+                            span, 48,
+                            "BackdropInst WGSL struct size must match Rust 48-byte layout"
+                        );
                     }
                     if name == "RegionParams" {
                         assert_eq!(span, 32, "RegionParams WGSL struct size must match regions.rs RegionParamsGpu (32 B)");
@@ -77,7 +94,10 @@ fn all_wgsl_shaders_parse_and_validate() {
                         assert_eq!(span, 80, "TerminalUniform WGSL struct size must match wall::renderer TerminalUniform (80 B)");
                     }
                     if name == "CellGpu" {
-                        assert_eq!(span, 16, "CellGpu WGSL struct size must match wall::cell CellGpu (16 B)");
+                        assert_eq!(
+                            span, 16,
+                            "CellGpu WGSL struct size must match wall::cell CellGpu (16 B)"
+                        );
                     }
                     if name == "LabelGlyphGpu" {
                         assert_eq!(span, 48, "LabelGlyphGpu WGSL struct size must match wall::labels LabelGlyphGpu (48 B)");
@@ -89,7 +109,10 @@ fn all_wgsl_shaders_parse_and_validate() {
                         assert_eq!(span, 80, "ShapeFrameUniform WGSL struct size must match wall::shapes ShapeFrameUniform (80 B)");
                     }
                     if name == "ShapeGpu" {
-                        assert_eq!(span, 80, "ShapeGpu WGSL struct size must match wall::shapes ShapeGpu (80 B)");
+                        assert_eq!(
+                            span, 80,
+                            "ShapeGpu WGSL struct size must match wall::shapes ShapeGpu (80 B)"
+                        );
                     }
                 }
             }

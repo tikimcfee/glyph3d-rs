@@ -511,9 +511,7 @@ impl WallNames {
         if self.room.get(id) == Some(&0.0) {
             return 0.0;
         }
-        self.bars
-            .get(id)
-            .map_or(0.0, |bar| bar.world_height(zoom))
+        self.bars.get(id).map_or(0.0, |bar| bar.world_height(zoom))
     }
 
     /// Whether `id` is currently displaying its name as a map label rather than in its bar.
@@ -598,7 +596,9 @@ impl WallNames {
                 max_y: term.body_rect.max_y + bar_h,
                 ..term.body_rect
             };
-            let screen_box = frame.camera.to_screen_box(win_rect, frame.view_w, frame.view_h);
+            let screen_box = frame
+                .camera
+                .to_screen_box(win_rect, frame.view_w, frame.view_h);
             if screen_box.right < 0.0
                 || screen_box.left > frame.view_w
                 || screen_box.bottom < 0.0
@@ -610,10 +610,7 @@ impl WallNames {
             obstacles.push(screen_box);
 
             let width_px = screen_box.right - screen_box.left;
-            let fits = self
-                .bars
-                .get(&term.id)
-                .is_none_or(TitleBarModel::name_fits);
+            let fits = self.bars.get(&term.id).is_none_or(TitleBarModel::name_fits);
             if width_px < MAP_LABEL_ON_PX || !fits {
                 self.map_mode.insert(term.id.clone());
             } else if width_px > MAP_LABEL_OFF_PX {
@@ -673,7 +670,11 @@ impl WallNames {
             .iter()
             .filter_map(|&rect| {
                 let sb = frame.camera.to_screen_box(rect, frame.view_w, frame.view_h);
-                if sb.right < 0.0 || sb.left > frame.view_w || sb.bottom < 0.0 || sb.top > frame.view_h {
+                if sb.right < 0.0
+                    || sb.left > frame.view_w
+                    || sb.bottom < 0.0
+                    || sb.top > frame.view_h
+                {
                     None
                 } else {
                     Some(sb)
@@ -721,19 +722,35 @@ mod tests {
 
     #[test]
     fn short_title_and_terminal_name_follow_precedence_and_strip_prompt_prefix() {
-        assert_eq!(short_title("user@laptop-2: ~/src/glyph3d-rs"), "~/src/glyph3d-rs");
+        assert_eq!(
+            short_title("user@laptop-2: ~/src/glyph3d-rs"),
+            "~/src/glyph3d-rs"
+        );
         assert_eq!(short_title("root@workstation:/var/log"), "/var/log");
-        assert_eq!(short_title("  user@host:~/keep-prefix "), "user@host:~/keep-prefix");
+        assert_eq!(
+            short_title("  user@host:~/keep-prefix "),
+            "user@host:~/keep-prefix"
+        );
         assert_eq!(short_title("vim Cargo.toml"), "vim Cargo.toml");
         assert_eq!(short_title(""), "");
 
         // Custom name > attached target > shortened shell title > terminal id.
         assert_eq!(
-            terminal_name("term-1", Some(" build "), Some("helper"), Some("user@far-host:~/x")),
+            terminal_name(
+                "term-1",
+                Some(" build "),
+                Some("helper"),
+                Some("user@far-host:~/x")
+            ),
             "build"
         );
         assert_eq!(
-            terminal_name("term-1", Some("   "), Some("helper@far-host"), Some("user@far-host:~/x")),
+            terminal_name(
+                "term-1",
+                Some("   "),
+                Some("helper@far-host"),
+                Some("user@far-host:~/x")
+            ),
             "helper@far-host"
         );
         assert_eq!(
@@ -781,7 +798,10 @@ mod tests {
     #[test]
     fn wall_names_switches_narrow_or_shrunk_bars_to_map_labels_with_width_hysteresis() {
         let mut names = WallNames::new(Some(8.0));
-        let make_frame = |zoom: f64, width_world: f64, focused: Option<&str>, hovered: Option<&str>| NamesFrame {
+        let make_frame = |zoom: f64,
+                          width_world: f64,
+                          focused: Option<&str>,
+                          hovered: Option<&str>| NamesFrame {
             camera: CameraPose::new(0.0, 0.0, zoom),
             view_w: 1200.0,
             view_h: 800.0,

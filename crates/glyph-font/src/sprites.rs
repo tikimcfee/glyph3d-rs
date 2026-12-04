@@ -359,8 +359,18 @@ fn box_double(
 ) {
     let tx = m.light / m.aspect;
     let ty = m.light;
-    let xs = [0.5 - 1.5 * tx, 0.5 - 0.5 * tx, 0.5 + 0.5 * tx, 0.5 + 1.5 * tx];
-    let ys = [0.5 - 1.5 * ty, 0.5 - 0.5 * ty, 0.5 + 0.5 * ty, 0.5 + 1.5 * ty];
+    let xs = [
+        0.5 - 1.5 * tx,
+        0.5 - 0.5 * tx,
+        0.5 + 0.5 * tx,
+        0.5 + 1.5 * tx,
+    ];
+    let ys = [
+        0.5 - 1.5 * ty,
+        0.5 - 0.5 * ty,
+        0.5 + 0.5 * ty,
+        0.5 + 1.5 * ty,
+    ];
     let lanes = |w: u8| -> &'static [usize] {
         match w {
             3 => &[0, 2],
@@ -465,7 +475,13 @@ fn box_drawing(path: &mut Path, m: SpriteMetrics, cp: u32) {
     }
     if (0x2504..=0x250B).contains(&cp) {
         let k = cp - 0x2504;
-        box_dashes(path, m, if k < 4 { 3 } else { 4 }, (k & 1) == 1, (k & 2) == 2);
+        box_dashes(
+            path,
+            m,
+            if k < 4 { 3 } else { 4 },
+            (k & 1) == 1,
+            (k & 2) == 2,
+        );
         return;
     }
     if (0x254C..=0x254F).contains(&cp) {
@@ -591,7 +607,12 @@ fn legacy_computing(path: &mut Path, cp: u32) {
             }
             let col = (b & 1) as f64;
             let row = (b >> 1) as f64;
-            path.rect(col / 2.0, 1.0 - (row + 1.0) / 3.0, (col + 1.0) / 2.0, 1.0 - row / 3.0);
+            path.rect(
+                col / 2.0,
+                1.0 - (row + 1.0) / 3.0,
+                (col + 1.0) / 2.0,
+                1.0 - row / 3.0,
+            );
         }
         return;
     }

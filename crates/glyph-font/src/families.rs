@@ -228,13 +228,16 @@ pub fn monaspace_family_spec(
 
 /// Build the Cousine family spec (four static TrueType files in `fonts_dir`).
 pub fn cousine_family_spec(fonts_dir: &Path) -> FontSpec {
-    FontSpec::new("Cousine", FontSource::path(fonts_dir.join("Cousine-Regular.ttf")))
-        .with_family(DEFAULT_FONT_FAMILY)
-        .with_faces(
-            Some(FaceSpec::file(fonts_dir.join("Cousine-Bold.ttf"))),
-            Some(FaceSpec::file(fonts_dir.join("Cousine-Italic.ttf"))),
-            Some(FaceSpec::file(fonts_dir.join("Cousine-BoldItalic.ttf"))),
-        )
+    FontSpec::new(
+        "Cousine",
+        FontSource::path(fonts_dir.join("Cousine-Regular.ttf")),
+    )
+    .with_family(DEFAULT_FONT_FAMILY)
+    .with_faces(
+        Some(FaceSpec::file(fonts_dir.join("Cousine-Bold.ttf"))),
+        Some(FaceSpec::file(fonts_dir.join("Cousine-Italic.ttf"))),
+        Some(FaceSpec::file(fonts_dir.join("Cousine-BoldItalic.ttf"))),
+    )
 }
 
 /// Shared fallback fonts routed after every primary family (`MesloLGS NF Mono`, `DejaVu Sans`).

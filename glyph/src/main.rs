@@ -32,21 +32,21 @@ mod golden;
 mod manifest;
 mod paths;
 mod products;
+mod relax;
 mod schedule;
 mod test_build;
-mod relax;
 
 use clap::{Parser, Subcommand};
 use std::process::{Command, ExitCode};
 
 use crate::artifacts::verify_committed;
 use crate::gates::run_gate;
-use crate::schedule::{run_gates, time_line};
 use crate::golden::cmd_drift;
-use crate::manifest::{Gate, load, Manifest, Scope, Tier, validate};
+use crate::manifest::{load, validate, Gate, Manifest, Scope, Tier};
+use crate::paths::self_exe;
 use crate::paths::{resolve_gpu, root, step};
 use crate::products::ensure_products;
-use crate::paths::self_exe;
+use crate::schedule::{run_gates, time_line};
 
 // ── CLI ──────────────────────────────────────────────────────────────────
 
@@ -157,7 +157,11 @@ fn enter_relax(jobs: usize) -> bool {
         Ok(wrapper) => {
             std::env::set_var("GLYPH_RENDERER", &wrapper);
             std::env::set_var(paths::UNDER_RELAX, jobs.max(1).to_string());
-            println!("PASS  relax runs; the renderer is {} (relax run), the suite {} at once", wrapper.display(), jobs.max(1));
+            println!(
+                "PASS  relax runs; the renderer is {} (relax run), the suite {} at once",
+                wrapper.display(),
+                jobs.max(1)
+            );
             true
         }
         Err(e) => {
@@ -167,7 +171,13 @@ fn enter_relax(jobs: usize) -> bool {
     }
 }
 
-fn cmd_test(m: &Manifest, scope: Option<Scope>, frozen: bool, inner: bool, relax: Option<usize>) -> bool {
+fn cmd_test(
+    m: &Manifest,
+    scope: Option<Scope>,
+    frozen: bool,
+    inner: bool,
+    relax: Option<usize>,
+) -> bool {
     let t_run = std::time::Instant::now();
     // --relax is the inner tier: the merge tier is the compiler's
     // diagnostics (rustc, clippy, rustdoc), which relax is not.
@@ -179,7 +189,11 @@ fn cmd_test(m: &Manifest, scope: Option<Scope>, frozen: bool, inner: bool, relax
         }
         true
     } else {
-        step(if frozen { "products: asserting currency (--frozen)" } else { "products" });
+        step(if frozen {
+            "products: asserting currency (--frozen)"
+        } else {
+            "products"
+        });
         ensure_products(m, frozen)
     };
     let products = t_run.elapsed().as_secs_f64();
@@ -188,13 +202,21 @@ fn cmd_test(m: &Manifest, scope: Option<Scope>, frozen: bool, inner: bool, relax
         println!("\nCHECK: FAILURES — see above");
         return false;
     }
-    let in_scope: Vec<&Gate> = m.gate.iter().filter(|g| scope.is_none_or(|s| g.scope == s)).collect();
-    let (selected, skipped): (Vec<&Gate>, Vec<&Gate>) =
-        in_scope.into_iter().partition(|g| !inner || g.tier == Tier::Inner);
+    let in_scope: Vec<&Gate> = m
+        .gate
+        .iter()
+        .filter(|g| scope.is_none_or(|s| g.scope == s))
+        .collect();
+    let (selected, skipped): (Vec<&Gate>, Vec<&Gate>) = in_scope
+        .into_iter()
+        .partition(|g| !inner || g.tier == Tier::Inner);
     if !skipped.is_empty() {
         step("skipped: the merge tier (--inner)");
         for g in &skipped {
-            println!("SKIP  {} — tier merge: runs in a full `glyph test`, not after each change", g.name);
+            println!(
+                "SKIP  {} — tier merge: runs in a full `glyph test`, not after each change",
+                g.name
+            );
         }
     }
     if selected.is_empty() {
@@ -203,15 +225,38 @@ fn cmd_test(m: &Manifest, scope: Option<Scope>, frozen: bool, inner: bool, relax
         step("nothing to run");
         println!("      gates by scope:");
         for s in [Scope::Rust, Scope::Render, Scope::Corpus] {
-            let names: Vec<&str> = m.gate.iter().filter(|g| g.scope == s).map(|g| g.name.as_str()).collect();
-            println!("        {:<7} {}", scope_name(s), if names.is_empty() { "(none)".to_string() } else { names.join(", ") });
+            let names: Vec<&str> = m
+                .gate
+                .iter()
+                .filter(|g| g.scope == s)
+                .map(|g| g.name.as_str())
+                .collect();
+            println!(
+                "        {:<7} {}",
+                scope_name(s),
+                if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                }
+            );
         }
     }
     let ran = run_gates(m, &selected, inner);
     ok &= ran.iter().all(|r| r.ok);
-    let (ok, verdict) = test_verdict(selected.len(), m.gate.len(), scope, inner, relax.is_some(), ok);
+    let (ok, verdict) = test_verdict(
+        selected.len(),
+        m.gate.len(),
+        scope,
+        inner,
+        relax.is_some(),
+        ok,
+    );
     println!();
-    println!("{}", time_line(&selected, &ran, products, t_run.elapsed().as_secs_f64()));
+    println!(
+        "{}",
+        time_line(&selected, &ran, products, t_run.elapsed().as_secs_f64())
+    );
     println!("{verdict}");
     ok
 }
@@ -227,7 +272,14 @@ fn scope_name(s: Scope) -> String {
 /// fail shape AGENTS.md warns about. Every verdict also says how many gates
 /// ran, so a reader (or an agent) can see an unexpected count even when the
 /// run is green.
-fn test_verdict(selected: usize, total: usize, scope: Option<Scope>, inner: bool, relax: bool, ok: bool) -> (bool, String) {
+fn test_verdict(
+    selected: usize,
+    total: usize,
+    scope: Option<Scope>,
+    inner: bool,
+    relax: bool,
+    ok: bool,
+) -> (bool, String) {
     let mut which = format!("{selected} of {total} gates ran");
     if let Some(s) = scope {
         which.push_str(&format!(", scope {}", scope_name(s)));
@@ -238,7 +290,10 @@ fn test_verdict(selected: usize, total: usize, scope: Option<Scope>, inner: bool
         which.push_str(", tier inner — not a landing run");
     }
     if selected == 0 {
-        return (false, format!("CHECK-ALL: NOTHING RAN — {which}; a run that checks nothing is not a pass"));
+        return (
+            false,
+            format!("CHECK-ALL: NOTHING RAN — {which}; a run that checks nothing is not a pass"),
+        );
     }
     if ok {
         (true, format!("CHECK-ALL: ALL GATES GREEN — {which}"))
@@ -286,7 +341,13 @@ fn main() -> ExitCode {
             ok &= verify_committed(&m);
             ok
         }
-        Cmd::Test { scope, frozen, inner, relax, jobs } => cmd_test(&m, scope, frozen, inner, relax.then_some(jobs)),
+        Cmd::Test {
+            scope,
+            frozen,
+            inner,
+            relax,
+            jobs,
+        } => cmd_test(&m, scope, frozen, inner, relax.then_some(jobs)),
         Cmd::Run { args } => cmd_run(&m, &args),
         Cmd::Drift => cmd_drift(&m),
         Cmd::Tui => cmd_run(&m, &["--launcher".to_string()]),
@@ -332,14 +393,23 @@ fn main() -> ExitCode {
                 // is priced like the rest.
                 if g.kind == manifest::Kind::GoldenVerify {
                     if !m.settings.golden_equivalents.is_empty() {
-                        println!("    equivalents : {}", m.settings.golden_equivalents.join("; "));
+                        println!(
+                            "    equivalents : {}",
+                            m.settings.golden_equivalents.join("; ")
+                        );
                     }
                     if !m.settings.golden_equivalents_merge.is_empty() {
-                        println!("    merge tier  : {}", m.settings.golden_equivalents_merge.join("; "));
+                        println!(
+                            "    merge tier  : {}",
+                            m.settings.golden_equivalents_merge.join("; ")
+                        );
                     }
                     for v in &m.golden_view {
                         for e in &v.exempt {
-                            println!("    exempt   : {} under {} — {}", v.name, e.equivalent, e.why);
+                            println!(
+                                "    exempt   : {} under {} — {}",
+                                v.name, e.equivalent, e.why
+                            );
                         }
                     }
                 }
@@ -395,15 +465,25 @@ mod tests {
     fn verdict_reports_how_many_gates_ran() {
         assert_eq!(
             test_verdict(4, 9, Some(Scope::Rust), false, false, true),
-            (true, "CHECK-ALL: ALL GATES GREEN — 4 of 9 gates ran, scope rust".to_string())
+            (
+                true,
+                "CHECK-ALL: ALL GATES GREEN — 4 of 9 gates ran, scope rust".to_string()
+            )
         );
         assert_eq!(
             test_verdict(12, 17, None, true, false, true),
-            (true, "CHECK-ALL: ALL GATES GREEN — 12 of 17 gates ran, tier inner — not a landing run".to_string())
+            (
+                true,
+                "CHECK-ALL: ALL GATES GREEN — 12 of 17 gates ran, tier inner — not a landing run"
+                    .to_string()
+            )
         );
         assert_eq!(
             test_verdict(9, 9, None, false, false, false),
-            (false, "CHECK-ALL: FAILURES — see above (9 of 9 gates ran)".to_string())
+            (
+                false,
+                "CHECK-ALL: FAILURES — see above (9 of 9 gates ran)".to_string()
+            )
         );
     }
 
@@ -417,7 +497,10 @@ mod tests {
         );
         let (ok, line) = test_verdict(6, 15, None, true, true, false);
         assert!(!ok);
-        assert!(line.ends_with("(6 of 15 gates ran, tier inner under relax — not a landing run)"), "{line}");
+        assert!(
+            line.ends_with("(6 of 15 gates ran, tier inner under relax — not a landing run)"),
+            "{line}"
+        );
     }
 
     /// --relax builds nothing, so it cannot be --frozen's currency check, and
@@ -426,8 +509,12 @@ mod tests {
     fn relax_flags_parse_as_declared() {
         assert!(Cli::try_parse_from(["glyph", "test", "--relax", "--frozen"]).is_err());
         assert!(Cli::try_parse_from(["glyph", "test", "--jobs", "2"]).is_err());
-        match Cli::try_parse_from(["glyph", "test", "rust", "--relax", "--jobs", "2"]).map(|c| c.cmd) {
-            Ok(Cmd::Test { scope, relax, jobs, .. }) => assert_eq!((scope, relax, jobs), (Some(Scope::Rust), true, 2)),
+        match Cli::try_parse_from(["glyph", "test", "rust", "--relax", "--jobs", "2"])
+            .map(|c| c.cmd)
+        {
+            Ok(Cmd::Test {
+                scope, relax, jobs, ..
+            }) => assert_eq!((scope, relax, jobs), (Some(Scope::Rust), true, 2)),
             _ => panic!("glyph test rust --relax --jobs 2 parses"),
         }
     }
@@ -442,9 +529,15 @@ mod tests {
         nested.extend(ALIAS_EXPANSION);
         nested.push("test");
         assert_eq!(strip_doubled_alias(os(&nested)), os(&["glyph", "test"]));
-        assert_eq!(strip_doubled_alias(os(&["glyph", "test", "rust"])), os(&["glyph", "test", "rust"]));
+        assert_eq!(
+            strip_doubled_alias(os(&["glyph", "test", "rust"])),
+            os(&["glyph", "test", "rust"])
+        );
         // `glyph run` passes its arguments to the renderer: left alone.
-        assert_eq!(strip_doubled_alias(os(&["glyph", "run", "--demo"])), os(&["glyph", "run", "--demo"]));
+        assert_eq!(
+            strip_doubled_alias(os(&["glyph", "run", "--demo"])),
+            os(&["glyph", "run", "--demo"])
+        );
     }
 
     /// The constant is the alias cargo actually expands.
@@ -454,7 +547,9 @@ mod tests {
             .expect(".cargo/config.toml reads")
             .parse()
             .expect(".cargo/config.toml parses");
-        let alias = cfg["alias"]["glyph"].as_array().expect("alias.glyph is an array");
+        let alias = cfg["alias"]["glyph"]
+            .as_array()
+            .expect("alias.glyph is an array");
         let alias: Vec<&str> = alias.iter().map(|v| v.as_str().expect("string")).collect();
         assert_eq!(alias, ALIAS_EXPANSION);
     }

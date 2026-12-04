@@ -2,10 +2,10 @@
 //!
 //! Tracks the complete lifecycle of files across agent turns ($R_0, R_1, \dots, R_N$).
 
-use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use crate::agent_transcript::DiffHunkRecord;
 use crate::spatial_scene::workdesk::FileActionKind;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Added/removed line counts for a revision relative to its predecessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -108,7 +108,10 @@ impl FileRevisionHistory {
 
     /// Find the revision created or viewed during a specific agent turn index (latest in that turn).
     pub fn revision_for_turn(&self, turn_index: usize) -> Option<&FileRevision> {
-        self.revisions.iter().rev().find(|r| r.turn_index == turn_index)
+        self.revisions
+            .iter()
+            .rev()
+            .find(|r| r.turn_index == turn_index)
     }
 
     /// Push a new revision onto the history, returning its index.

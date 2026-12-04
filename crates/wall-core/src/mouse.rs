@@ -395,7 +395,10 @@ impl WallMouseState {
         if gesture.held == 0 {
             return reports;
         }
-        if !matches!(terminal_tracking, MouseTracking::Button | MouseTracking::Any) {
+        if !matches!(
+            terminal_tracking,
+            MouseTracking::Button | MouseTracking::Any
+        ) {
             return reports;
         }
         let key = (cell.col, cell.row);
@@ -634,7 +637,8 @@ mod tests {
         ));
         assert!(!program_gets(press(5, false, false), on));
 
-        let mapped: Vec<Option<ProgramButton>> = [0, 1, 2, 3, 4, 5].into_iter().map(button_of).collect();
+        let mapped: Vec<Option<ProgramButton>> =
+            [0, 1, 2, 3, 4, 5].into_iter().map(button_of).collect();
         assert_eq!(
             mapped,
             vec![
@@ -966,11 +970,9 @@ mod tests {
         );
         // Once focused, hover is heard.
         let (hx, hy) = client_at(9, 9, 0.5, 0.5);
-        assert!(
-            mouse
-                .hover(Mods::default(), body_hit, Some("t"), cell_at_80x24(hx, hy))
-                .is_some()
-        );
+        assert!(mouse
+            .hover(Mods::default(), body_hit, Some("t"), cell_at_80x24(hx, hy))
+            .is_some());
 
         // Shift, left+Alt, and title bar all stay the wall's.
         assert_eq!(

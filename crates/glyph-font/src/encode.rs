@@ -59,7 +59,9 @@ impl PackedCurve {
     /// The two RGBA32Uint texels (`8` `u32` words) written to the curve texture.
     #[inline]
     pub const fn to_texels(self) -> [u32; U32S_PER_CURVE as usize] {
-        [self.p0x, self.p0y, self.p1x, self.p1y, self.p2x, self.p2y, 0, 0]
+        [
+            self.p0x, self.p0y, self.p1x, self.p1y, self.p2x, self.p2y, 0, 0,
+        ]
     }
 
     /// Reconstruct a `PackedCurve` from its two RGBA32Uint texels.
@@ -139,7 +141,14 @@ impl OutlineCollector {
         (self.curves, self.had_cubics)
     }
 
-    fn push_cubic(&mut self, p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p3: (f64, f64), depth: u32) {
+    fn push_cubic(
+        &mut self,
+        p0: (f64, f64),
+        c1: (f64, f64),
+        c2: (f64, f64),
+        p3: (f64, f64),
+        depth: u32,
+    ) {
         // Exact error vector D = P3 - 3*C2 + 3*C1 - P0.
         // For the G1-continuous 2-quadratic midpoint split, max ||C(t) - Q(t)|| = ||D|| / 54.
         let dx = p3.0 - 3.0 * c2.0 + 3.0 * c1.0 - p0.0;

@@ -71,15 +71,27 @@ fn decode_codepoint(bytes: &[u8], pos: usize, len: usize) -> u32 {
     if len == 1 {
         return b0;
     }
-    let b1 = if pos + 1 < bytes.len() { bytes[pos + 1] as u32 } else { 0 };
+    let b1 = if pos + 1 < bytes.len() {
+        bytes[pos + 1] as u32
+    } else {
+        0
+    };
     if len == 2 {
         return ((b0 & 0x1F) << 6) | (b1 & 0x3F);
     }
-    let b2 = if pos + 2 < bytes.len() { bytes[pos + 2] as u32 } else { 0 };
+    let b2 = if pos + 2 < bytes.len() {
+        bytes[pos + 2] as u32
+    } else {
+        0
+    };
     if len == 3 {
         return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
     }
-    let b3 = if pos + 3 < bytes.len() { bytes[pos + 3] as u32 } else { 0 };
+    let b3 = if pos + 3 < bytes.len() {
+        bytes[pos + 3] as u32
+    } else {
+        0
+    };
     ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
 }
 
@@ -90,7 +102,13 @@ fn is_static_zero_cp(cp: u32) -> bool {
 
 #[inline(always)]
 fn resolved(glyph_id: u32, advance: f32, height: f32, is_newline: bool) -> ResolvedChar {
-    ResolvedChar { glyph_id, advance, height, is_newline, seq_lead: false }
+    ResolvedChar {
+        glyph_id,
+        advance,
+        height,
+        is_newline,
+        seq_lead: false,
+    }
 }
 
 /// What resolving a byte reads besides the bytes: the atlas trie and the
@@ -118,7 +136,12 @@ fn resolve_leader(
     trailer_until: &mut usize,
     has_cluster: &mut bool,
 ) -> ResolvedChar {
-    let ResolveCtx { trie, bitmap_adv, em_height_fu, cluster } = ctx;
+    let ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    } = ctx;
     let cp = decode_codepoint(bytes, pos, seq_len);
     let entry = trie.lookup(cp);
     let height = fu_to_world(entry.height_fu, em_height_fu);
@@ -235,6 +258,13 @@ pub(crate) fn resolve_byte_char_cluster(
     if seq_len == 0 {
         None
     } else {
-        Some(resolve_leader(bytes, pos, seq_len, ctx, trailer_until, has_cluster))
+        Some(resolve_leader(
+            bytes,
+            pos,
+            seq_len,
+            ctx,
+            trailer_until,
+            has_cluster,
+        ))
     }
 }

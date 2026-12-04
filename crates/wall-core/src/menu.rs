@@ -40,12 +40,21 @@ pub enum TerminalPart {
 /// What sits under the pointer as the menu reads it (`MenuTarget` in `wall/contextMenu.js`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuTarget {
-    Terminal { id: String, part: TerminalPart },
-    Group { id: String },
-    Canvas { world: Option<Point> },
+    Terminal {
+        id: String,
+        part: TerminalPart,
+    },
+    Group {
+        id: String,
+    },
+    Canvas {
+        world: Option<Point>,
+    },
     /// An agent's row in the sidebar's list, by its `name` or `name@host`
     /// (2026-11-27): an agent no terminal's row shows.
-    Agent { target: String },
+    Agent {
+        target: String,
+    },
 }
 
 /// Event facts inspected by [`context_policy`].
@@ -154,8 +163,7 @@ pub fn context_policy(event: &ContextEvent) -> ContextDecision {
 /// A secondary press does not dismiss an already-open wall menu on `pointerdown`
 /// so the `contextmenu` event that follows can act as "right-click again".
 pub fn is_secondary_press(button: Button, mods: Mods, platform: Platform) -> bool {
-    button == Button::Right
-        || (platform == Platform::Mac && button == Button::Left && mods.ctrl)
+    button == Button::Right || (platform == Platform::Mac && button == Button::Left && mods.ctrl)
 }
 
 /// Maximum columns or rows a terminal can have (`termd` carries dimensions as `u16`).
@@ -219,23 +227,21 @@ pub fn parse_size(input: &str) -> Result<CellSize, String> {
 pub fn parse_sizes(input: &str) -> Result<Vec<CellSize>, String> {
     let mut out = Vec::new();
     for tok in input.split_whitespace() {
-        let parsed = tok
-            .split_once(['x', '×'])
-            .and_then(|(c_str, r_str)| {
-                if c_str.is_empty()
-                    || r_str.is_empty()
-                    || !c_str.bytes().all(|b| b.is_ascii_digit())
-                    || !r_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return None;
-                }
-                let cols = c_str.parse::<u32>().ok()?;
-                let rows = r_str.parse::<u32>().ok()?;
-                if cols < 1 || rows < 1 {
-                    return None;
-                }
-                Some(CellSize { cols, rows })
-            });
+        let parsed = tok.split_once(['x', '×']).and_then(|(c_str, r_str)| {
+            if c_str.is_empty()
+                || r_str.is_empty()
+                || !c_str.bytes().all(|b| b.is_ascii_digit())
+                || !r_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let cols = c_str.parse::<u32>().ok()?;
+            let rows = r_str.parse::<u32>().ok()?;
+            if cols < 1 || rows < 1 {
+                return None;
+            }
+            Some(CellSize { cols, rows })
+        });
         match parsed {
             Some(size) => out.push(size),
             None => {
@@ -436,7 +442,12 @@ fn verb<const N: usize>(parts: [&str; N]) -> Vec<String> {
     parts.into_iter().map(str::to_owned).collect()
 }
 
-fn action(id: &str, label: impl Into<String>, cmd: Vec<String>, detail: Option<String>) -> MenuItem {
+fn action(
+    id: &str,
+    label: impl Into<String>,
+    cmd: Vec<String>,
+    detail: Option<String>,
+) -> MenuItem {
     MenuItem::Action {
         id: id.to_owned(),
         label: label.into(),
@@ -525,7 +536,10 @@ fn agent_items(target: &str, state: &MenuState) -> Vec<MenuItem> {
 
 /// The agent shown by terminal `id`, if the list knows one.
 fn agent_on<'a>(id: &str, state: &'a MenuState) -> Option<&'a MenuAgent> {
-    state.agents.iter().find(|a| a.on_wall.as_deref() == Some(id))
+    state
+        .agents
+        .iter()
+        .find(|a| a.on_wall.as_deref() == Some(id))
 }
 
 /// What managing an agent offers, by its status, each run through `agent`
@@ -574,7 +588,12 @@ pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
 fn agent_view_items(target: &str, agent: &MenuAgent) -> Vec<MenuItem> {
     match &agent.on_wall {
         Some(id) => vec![
-            action("frame", "frame its terminal", verb(["wall.reveal", id]), None),
+            action(
+                "frame",
+                "frame its terminal",
+                verb(["wall.reveal", id]),
+                None,
+            ),
             action(
                 "agent-view",
                 "agent view",
@@ -660,10 +679,7 @@ fn terminal_items(
         .map(String::as_str)
         .filter(|&sel| sel != id)
         .collect();
-    let active_agent_side = term
-        .agent_view
-        .filter(|av| av.open)
-        .map(|av| av.side);
+    let active_agent_side = term.agent_view.filter(|av| av.open).map(|av| av.side);
 
     let is_solo_fs = state.fullscreen.as_deref() == Some(id);
     let is_group_fs = group.is_some_and(|g| state.fullscreen.as_deref() == Some(g.id.as_str()));
@@ -804,7 +820,8 @@ fn terminal_items(
         Some(chord_label(platform, &["D"], true)),
     ));
 
-    let size_owned_elsewhere = group.is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
+    let size_owned_elsewhere = group
+        .is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
         || is_solo_fs
         || (is_group_fs && group.is_some_and(|g| g.layout != GroupLayout::Freeform));
     if size_owned_elsewhere {
@@ -905,12 +922,7 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
     let shown: Vec<String> = group
         .members
         .iter()
-        .filter(|mid| {
-            state
-                .terminals
-                .iter()
-                .any(|t| t.id == **mid && !t.hidden)
-        })
+        .filter(|mid| state.terminals.iter().any(|t| t.id == **mid && !t.hidden))
         .cloned()
         .collect();
     let is_tile = group.layout == GroupLayout::Tile;
@@ -1411,7 +1423,16 @@ mod tests {
         let ids: Vec<&str> = hidden.iter().map(MenuItem::id).collect();
         assert_eq!(
             ids,
-            ["show", "rename", "leave", "s-agent", "agent-manage", "agent-cleanup", "s3", "close"]
+            [
+                "show",
+                "rename",
+                "leave",
+                "s-agent",
+                "agent-manage",
+                "agent-cleanup",
+                "s3",
+                "close"
+            ]
         );
         assert_eq!(verb_of(&hidden, "show"), ["wall.show", "t4"]);
         assert_eq!(verb_of(&hidden, "rename"), ["wall.rename", "t4"]);
@@ -1441,7 +1462,15 @@ mod tests {
         .collect();
         assert_eq!(
             ids,
-            ["show", "rename", "s-agent", "agent-manage", "agent-cleanup", "s3", "close"]
+            [
+                "show",
+                "rename",
+                "s-agent",
+                "agent-manage",
+                "agent-cleanup",
+                "s3",
+                "close"
+            ]
         );
 
         // A terminal that is not there has no rows.
@@ -1476,7 +1505,16 @@ mod tests {
         // terminal, and its Agent View.
         let lead = agent("lead@laptop-2");
         let ids: Vec<&str> = lead.iter().map(MenuItem::id).collect();
-        assert_eq!(ids, ["frame", "agent-view", "s-agent", "agent-manage", "agent-cleanup"]);
+        assert_eq!(
+            ids,
+            [
+                "frame",
+                "agent-view",
+                "s-agent",
+                "agent-manage",
+                "agent-cleanup"
+            ]
+        );
         assert_eq!(verb_of(&lead, "frame"), ["wall.reveal", "t4"]);
         assert_eq!(verb_of(&lead, "agent-view"), ["wall.agent", "t4", "toggle"]);
 
@@ -1497,15 +1535,22 @@ mod tests {
         let state = snap_fixture();
         let chips = |items: &[MenuItem]| -> Vec<Vec<String>> {
             match items.iter().find(|it| it.id() == "agent-manage") {
-                Some(MenuItem::Choice { options, .. }) => {
-                    options.iter().map(|o| o.verb.clone().expect("a chip runs a verb")).collect()
-                }
+                Some(MenuItem::Choice { options, .. }) => options
+                    .iter()
+                    .map(|o| o.verb.clone().expect("a chip runs a verb"))
+                    .collect(),
                 None => Vec::new(),
                 other => panic!("not a choice row: {other:?}"),
             }
         };
         let of = |target: &str| {
-            agent_manage_items(state.agents.iter().find(|a| a.target == target).expect("listed"))
+            agent_manage_items(
+                state
+                    .agents
+                    .iter()
+                    .find(|a| a.target == target)
+                    .expect("listed"),
+            )
         };
         let lead = of("lead@laptop-2");
         assert_eq!(
@@ -1523,7 +1568,10 @@ mod tests {
                 strs(["wall.agent.manage", "resume", "reviewer@laptop-2"]),
             ]
         );
-        assert!(chips(&of("probe@laptop-2")).is_empty(), "an idle agent has nothing to answer or bring back");
+        assert!(
+            chips(&of("probe@laptop-2")).is_empty(),
+            "an idle agent has nothing to answer or bring back"
+        );
         for items in [&lead, &reviewer] {
             assert!(matches!(
                 items.last(),
@@ -1535,21 +1583,32 @@ mod tests {
         let mut shown = snap_fixture();
         shown.agents[1].on_wall = Some("t1".to_owned());
         let t1 = menu_items(
-            &MenuTarget::Terminal { id: "t1".to_owned(), part: TerminalPart::Body },
+            &MenuTarget::Terminal {
+                id: "t1".to_owned(),
+                part: TerminalPart::Body,
+            },
             &shown,
             &shown.config,
             Platform::Mac,
         );
-        assert_eq!(verb_of(&t1, "agent-cleanup"), ["wall.agent.manage", "cleanup", "lead@laptop-2"]);
+        assert_eq!(
+            verb_of(&t1, "agent-cleanup"),
+            ["wall.agent.manage", "cleanup", "lead@laptop-2"]
+        );
         assert_eq!(chips(&t1).len(), 2);
         // One that shows no agent offers none.
         let t2 = menu_items(
-            &MenuTarget::Terminal { id: "t2".to_owned(), part: TerminalPart::Body },
+            &MenuTarget::Terminal {
+                id: "t2".to_owned(),
+                part: TerminalPart::Body,
+            },
             &state,
             &state.config,
             Platform::Mac,
         );
-        assert!(t2.iter().all(|it| !matches!(it.id(), "agent-manage" | "agent-cleanup" | "s-agent")));
+        assert!(t2
+            .iter()
+            .all(|it| !matches!(it.id(), "agent-manage" | "agent-cleanup" | "s-agent")));
     }
 
     fn non_sep_ids(items: &[MenuItem]) -> Vec<&str> {
@@ -2039,30 +2098,26 @@ mod tests {
         assert!(!grouped.contains_key("group"));
         assert!(!grouped.contains_key("add-to"));
 
-        assert!(
-            menu_items(
-                &MenuTarget::Terminal {
-                    id: "t4".to_owned(),
-                    part: TerminalPart::Body,
-                },
-                &snap,
-                &cfg,
-                Platform::Mac,
-            )
-            .is_empty()
-        );
-        assert!(
-            menu_items(
-                &MenuTarget::Terminal {
-                    id: "nope".to_owned(),
-                    part: TerminalPart::Body,
-                },
-                &snap,
-                &cfg,
-                Platform::Mac,
-            )
-            .is_empty()
-        );
+        assert!(menu_items(
+            &MenuTarget::Terminal {
+                id: "t4".to_owned(),
+                part: TerminalPart::Body,
+            },
+            &snap,
+            &cfg,
+            Platform::Mac,
+        )
+        .is_empty());
+        assert!(menu_items(
+            &MenuTarget::Terminal {
+                id: "nope".to_owned(),
+                part: TerminalPart::Body,
+            },
+            &snap,
+            &cfg,
+            Platform::Mac,
+        )
+        .is_empty());
 
         let empty_sizes_cfg = MenuConfig {
             menu_sizes: String::new(),
@@ -2104,9 +2159,7 @@ mod tests {
         );
         assert_eq!(
             non_sep_ids(&raw),
-            vec![
-                "frame", "rename", "layout", "columns", "select", "hide-all", "ungroup"
-            ]
+            vec!["frame", "rename", "layout", "columns", "select", "hide-all", "ungroup"]
         );
         let items = by_id(&raw);
 
@@ -2136,7 +2189,8 @@ mod tests {
         else {
             panic!("columns must be Choice");
         };
-        let col_verbs: Vec<Vec<String>> = col_opts.iter().map(|o| o.verb.clone().unwrap()).collect();
+        let col_verbs: Vec<Vec<String>> =
+            col_opts.iter().map(|o| o.verb.clone().unwrap()).collect();
         assert_eq!(
             col_verbs,
             vec![
@@ -2174,17 +2228,15 @@ mod tests {
         );
         assert!(!by_id(&free_raw).contains_key("columns"));
 
-        assert!(
-            menu_items(
-                &MenuTarget::Group {
-                    id: "g-9".to_owned(),
-                },
-                &snap,
-                &cfg,
-                Platform::Mac,
-            )
-            .is_empty()
-        );
+        assert!(menu_items(
+            &MenuTarget::Group {
+                id: "g-9".to_owned(),
+            },
+            &snap,
+            &cfg,
+            Platform::Mac,
+        )
+        .is_empty());
     }
 
     #[test]
@@ -2323,15 +2375,10 @@ mod tests {
             check_size("1", &MAX_CELLS.to_string()),
             Ok(CellSize::new(1, MAX_CELLS))
         );
-        assert_eq!(
-            check_size("0", "24"),
-            Err("cols: at least 1".to_owned())
-        );
-        assert!(
-            check_size("80", "")
-                .unwrap_err()
-                .starts_with("rows: a whole number")
-        );
+        assert_eq!(check_size("0", "24"), Err("cols: at least 1".to_owned()));
+        assert!(check_size("80", "")
+            .unwrap_err()
+            .starts_with("rows: a whole number"));
         assert_eq!(
             check_size("8x", "24"),
             Err("cols: '8x' isn't a whole number".to_owned())
@@ -2340,16 +2387,12 @@ mod tests {
             check_size("80", "2.5"),
             Err("rows: '2.5' isn't a whole number".to_owned())
         );
-        assert!(
-            check_size("-3", "24")
-                .unwrap_err()
-                .contains("isn't a whole number")
-        );
-        assert!(
-            check_size("80", &(MAX_CELLS + 1).to_string())
-                .unwrap_err()
-                .starts_with("rows: at most 65535")
-        );
+        assert!(check_size("-3", "24")
+            .unwrap_err()
+            .contains("isn't a whole number"));
+        assert!(check_size("80", &(MAX_CELLS + 1).to_string())
+            .unwrap_err()
+            .starts_with("rows: at most 65535"));
     }
 
     #[test]
@@ -2484,8 +2527,7 @@ mod tests {
         else {
             panic!("bars must be Choice");
         };
-        let bar_pairs: Vec<(&str, bool)> =
-            bar_opts.iter().map(|o| (o.id.as_str(), o.on)).collect();
+        let bar_pairs: Vec<(&str, bool)> = bar_opts.iter().map(|o| (o.id.as_str(), o.on)).collect();
         assert_eq!(bar_pairs, vec![("on", true), ("off", false)]);
     }
 
@@ -2494,7 +2536,10 @@ mod tests {
         let state = snap_fixture();
         let cfg = MenuConfig::default();
         let menu = |id: &str| {
-            let target = MenuTarget::Terminal { id: id.to_owned(), part: TerminalPart::Body };
+            let target = MenuTarget::Terminal {
+                id: id.to_owned(),
+                part: TerminalPart::Body,
+            };
             by_id(&menu_items(&target, &state, &cfg, Platform::Mac)).contains_key("size")
         };
         assert!(!menu("t3"), "t3 fills its tile's cell");

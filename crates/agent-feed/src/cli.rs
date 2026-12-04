@@ -171,7 +171,11 @@ impl AgentCli {
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("`{line}` failed ({}): {}", out.status, stderr.trim()));
+            return Err(format!(
+                "`{line}` failed ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
         }
         Ok(out.stdout)
     }
@@ -302,10 +306,7 @@ pub fn find_agent_binary() -> PathBuf {
     resolve_agent_binary_with(std::env::var_os("PATH").as_deref(), home_dir().as_deref())
 }
 
-pub(crate) fn resolve_agent_binary_with(
-    path_var: Option<&OsStr>,
-    home: Option<&Path>,
-) -> PathBuf {
+pub(crate) fn resolve_agent_binary_with(path_var: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
     if let Some(paths) = path_var {
         for dir in std::env::split_paths(paths) {
             if dir.as_os_str().is_empty() {
@@ -421,10 +422,8 @@ mod tests {
     impl Scratch {
         fn new(label: &str) -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "agent-feed-cli-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("agent-feed-cli-{label}-{}-{n}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -503,7 +502,10 @@ mod tests {
         };
         let cli = AgentCli::from_config(&cfg).unwrap();
         assert_eq!(cli.program, PathBuf::from("/opt/rmuxai/agent"));
-        let cfg_path = cli.app_config.as_ref().expect("backend config path written");
+        let cfg_path = cli
+            .app_config
+            .as_ref()
+            .expect("backend config path written");
         let written: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(cfg_path).unwrap()).unwrap();
         assert_eq!(

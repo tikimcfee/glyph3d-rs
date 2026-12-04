@@ -46,9 +46,16 @@ pub struct ParseGlyphFieldModeError(pub String);
 impl fmt::Display for ParseGlyphFieldModeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0 == "instanced" {
-            write!(f, "glyph field mode 'instanced' was retired on 2026-10-31 (expected derived)")
+            write!(
+                f,
+                "glyph field mode 'instanced' was retired on 2026-10-31 (expected derived)"
+            )
         } else {
-            write!(f, "unknown glyph field mode '{}' (expected derived)", self.0)
+            write!(
+                f,
+                "unknown glyph field mode '{}' (expected derived)",
+                self.0
+            )
         }
     }
 }
@@ -76,8 +83,13 @@ mod tests {
             assert_eq!(mode.as_str().parse::<GlyphFieldMode>(), Ok(mode));
             assert_eq!(mode.to_string(), mode.as_str());
         }
-        assert!("Derived".parse::<GlyphFieldMode>().is_err(), "names are lowercase only");
-        let retired = "instanced".parse::<GlyphFieldMode>().expect_err("instanced is retired");
+        assert!(
+            "Derived".parse::<GlyphFieldMode>().is_err(),
+            "names are lowercase only"
+        );
+        let retired = "instanced"
+            .parse::<GlyphFieldMode>()
+            .expect_err("instanced is retired");
         assert!(retired.to_string().contains("retired"), "{retired}");
         assert_eq!(GlyphFieldMode::default(), GlyphFieldMode::Derived);
     }

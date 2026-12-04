@@ -112,7 +112,11 @@ pub fn analytic_source(src: &str, quad_height: &str) -> String {
     let mut out = src.to_string();
     for e in &edits {
         let n = out.matches(e.from).count();
-        assert_eq!(n, 1, "analytic footprint: anchor for {} matched {n} times, not once:\n{}", e.what, e.from);
+        assert_eq!(
+            n, 1,
+            "analytic footprint: anchor for {} matched {n} times, not once:\n{}",
+            e.what, e.from
+        );
         out = out.replacen(e.from, &e.to, 1);
     }
     out.push_str(FUNCTIONS);
@@ -169,17 +173,29 @@ mod tests {
     #[test]
     fn every_anchor_is_replaced_and_the_helpers_appended() {
         let out = analytic_source(SRC, "inst.height");
-        assert!(!out.contains("= fwidth("), "the hardware derivative is gone");
-        assert!(!out.contains("textureSample(emoji_tex"), "the implicit-gradient sample is gone");
+        assert!(
+            !out.contains("= fwidth("),
+            "the hardware derivative is gone"
+        );
+        assert!(
+            !out.contains("textureSample(emoji_tex"),
+            "the implicit-gradient sample is gone"
+        );
         assert!(out.contains("viewport: vec2<f32>"));
-        assert!(out.contains("vec3<f32>(0.0, inst.height, 0.0)"), "the per-mode quad height is spliced in");
+        assert!(
+            out.contains("vec3<f32>(0.0, inst.height, 0.0)"),
+            "the per-mode quad height is spliced in"
+        );
         assert!(out.contains("fn foot_jacobian("));
     }
 
     #[test]
     #[should_panic(expected = "matched 0 times")]
     fn a_missing_anchor_refuses() {
-        analytic_source(&SRC.replace("let fw = fwidth", "let fw = fwidthFine"), "1.0");
+        analytic_source(
+            &SRC.replace("let fw = fwidth", "let fw = fwidthFine"),
+            "1.0",
+        );
     }
 
     #[test]

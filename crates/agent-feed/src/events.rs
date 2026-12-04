@@ -327,7 +327,9 @@ pub const ACTION_NOISE: &str = "noise";
 
 impl ToolEvent {
     pub fn status(&self) -> ToolStatus {
-        self.result.as_ref().map_or(ToolStatus::Pending, |r| r.status)
+        self.result
+            .as_ref()
+            .map_or(ToolStatus::Pending, |r| r.status)
     }
 
     pub fn is_noise(&self) -> bool {
@@ -448,7 +450,11 @@ impl AgentEvent {
     /// When `at_override` is `Some(at)` (for instance, the preserved `add` byte offset after an
     /// in-place `update`), `rec.at` uses that offset, matching `WallAgentViews.js:1032`.
     /// When `show_noise` is `false`, `tool` events with `action == "noise"` return `None`.
-    pub fn to_event_record(&self, at_override: Option<i64>, show_noise: bool) -> Option<EventRecord> {
+    pub fn to_event_record(
+        &self,
+        at_override: Option<i64>,
+        show_noise: bool,
+    ) -> Option<EventRecord> {
         let mut rec = EventRecord {
             id: self.id.clone(),
             event_kind: self.body.kind_name().to_string(),
@@ -645,10 +651,7 @@ enum RawStreamLine {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamFrame {
     Session(Box<SessionInfo>),
-    Event {
-        op: EventOp,
-        event: Box<AgentEvent>,
-    },
+    Event { op: EventOp, event: Box<AgentEvent> },
 }
 
 /// Parse a single non-empty JSON line from `agent transcript`.
@@ -823,7 +826,10 @@ mod tests {
         assert_eq!(trec.at, 250, "preserved add offset overrides update offset");
         assert_eq!(trec.action, "read");
         assert_eq!(trec.target, "src/lib.rs");
-        assert_eq!(trec.result, "", "non-error targeted tool hides output in result");
+        assert_eq!(
+            trec.result, "",
+            "non-error targeted tool hides output in result"
+        );
         assert_eq!(trec.status.as_deref(), Some("ok"));
         assert_eq!(trec.file.as_ref().unwrap().total, Some(1));
 

@@ -24,7 +24,12 @@ fn digest_with(a: &Artifact, env: &str) -> String {
     h.update([0]);
     for pat in &a.inputs {
         for f in expand(pat) {
-            h.update(f.strip_prefix(root()).unwrap_or(&f).to_string_lossy().as_bytes());
+            h.update(
+                f.strip_prefix(root())
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
             h.update([0]);
             h.update(std::fs::read(&f).unwrap_or_default());
             h.update([0]);
@@ -39,8 +44,18 @@ fn input_hashes(a: &Artifact) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for pat in &a.inputs {
         for f in expand(pat) {
-            let rel = f.strip_prefix(root()).unwrap_or(&f).to_string_lossy().into_owned();
-            out.insert(rel, format!("{:x}", Sha256::digest(std::fs::read(&f).unwrap_or_default())));
+            let rel = f
+                .strip_prefix(root())
+                .unwrap_or(&f)
+                .to_string_lossy()
+                .into_owned();
+            out.insert(
+                rel,
+                format!(
+                    "{:x}",
+                    Sha256::digest(std::fs::read(&f).unwrap_or_default())
+                ),
+            );
         }
     }
     out
@@ -52,7 +67,10 @@ fn record_path(name: &str) -> std::path::PathBuf {
 
 /// The record as text, one `<hash>  <path>` line per input.
 fn record_text(hashes: &BTreeMap<String, String>) -> String {
-    hashes.iter().map(|(path, hash)| format!("{hash}  {path}\n")).collect()
+    hashes
+        .iter()
+        .map(|(path, hash)| format!("{hash}  {path}\n"))
+        .collect()
 }
 
 fn parse_record(text: &str) -> BTreeMap<String, String> {
@@ -63,13 +81,18 @@ fn parse_record(text: &str) -> BTreeMap<String, String> {
 }
 
 fn record_of(name: &str) -> Option<BTreeMap<String, String>> {
-    std::fs::read_to_string(record_path(name)).ok().map(|t| parse_record(&t))
+    std::fs::read_to_string(record_path(name))
+        .ok()
+        .map(|t| parse_record(&t))
 }
 
 /// The inputs that are not what the product was last built from: their
 /// content differs from the record, or the record does not name them, or
 /// there is no record (every input, then: nothing says which moved).
-fn changed_inputs(record: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+fn changed_inputs(
+    record: Option<&BTreeMap<String, String>>,
+    now: &BTreeMap<String, String>,
+) -> Vec<String> {
     now.iter()
         .filter(|(path, hash)| record.and_then(|r| r.get(*path)) != Some(*hash))
         .map(|(path, _)| path.clone())
@@ -94,7 +117,10 @@ fn touch(base: &Path, files: &[String]) -> Vec<String> {
     files
         .iter()
         .filter_map(|f| {
-            let moved = std::fs::File::options().write(true).open(base.join(f)).and_then(|h| h.set_modified(now));
+            let moved = std::fs::File::options()
+                .write(true)
+                .open(base.join(f))
+                .and_then(|h| h.set_modified(now));
             moved.err().map(|e| format!("{f}: {e}"))
         })
         .collect()
@@ -103,7 +129,11 @@ fn touch(base: &Path, files: &[String]) -> Vec<String> {
 /// Before a build: the inputs under `base` that are not what the record
 /// says was last built, each touched (`touch`). Returns them, and the ones
 /// that could not be touched.
-fn bring_forward(base: &Path, record: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
+fn bring_forward(
+    base: &Path,
+    record: Option<&BTreeMap<String, String>>,
+    now: &BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
     let changed = changed_inputs(record, now);
     let unmoved = touch(base, &changed);
     (changed, unmoved)
@@ -127,10 +157,18 @@ fn write_stamp(name: &str, digest: &str, hashes: &BTreeMap<String, String>) {
 /// (`-`) and lines new (`+`), or nothing when it did not move (or the stamp
 /// predates the record).
 fn env_moved(name: &str) -> Vec<String> {
-    let Ok(was) = std::fs::read_to_string(stamps().join(format!("{name}.env"))) else { return Vec::new() };
+    let Ok(was) = std::fs::read_to_string(stamps().join(format!("{name}.env"))) else {
+        return Vec::new();
+    };
     let now = build_env::current();
-    let gone = was.lines().filter(|l| !now.lines().any(|n| n == *l)).map(|l| format!("- {l}"));
-    let new = now.lines().filter(|l| !was.lines().any(|w| w == *l)).map(|l| format!("+ {l}"));
+    let gone = was
+        .lines()
+        .filter(|l| !now.lines().any(|n| n == *l))
+        .map(|l| format!("- {l}"));
+    let new = now
+        .lines()
+        .filter(|l| !was.lines().any(|w| w == *l))
+        .map(|l| format!("+ {l}"));
     gone.chain(new).collect()
 }
 
@@ -197,7 +235,9 @@ pub(crate) fn ensure_products(m: &Manifest, frozen: bool) -> bool {
         }
         let (good, out) = sh(build, &root());
         if !good {
-            println!("FAIL  {name} build errored — every check below would test the wrong artifact");
+            println!(
+                "FAIL  {name} build errored — every check below would test the wrong artifact"
+            );
             for l in out.lines().rev().take(6).collect::<Vec<_>>().iter().rev() {
                 println!("      {l}");
             }
@@ -223,7 +263,11 @@ mod tests {
         let m = load().expect("build.toml loads");
         let a = &m.artifact["renderer"];
         assert_eq!(digest_with(a, "env A"), digest_with(a, "env A"));
-        assert_ne!(digest_with(a, "env A"), digest_with(a, "env B"), "the build environment does not reach the stamp");
+        assert_ne!(
+            digest_with(a, "env A"),
+            digest_with(a, "env B"),
+            "the build environment does not reach the stamp"
+        );
     }
 
     /// A changed input goes back to cargo NEWER than any build, whatever
@@ -244,28 +288,61 @@ mod tests {
         std::fs::write(t.join("src/same.rs"), "fn same() {}\n").unwrap();
         let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for f in ["src/changed.rs", "src/same.rs"] {
-            std::fs::File::options().write(true).open(t.join(f)).unwrap().set_modified(hour_ago).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(t.join(f))
+                .unwrap()
+                .set_modified(hour_ago)
+                .unwrap();
         }
         let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
-        let now: BTreeMap<String, String> =
-            [("src/changed.rs", "fn restored() {}\n"), ("src/same.rs", "fn same() {}\n")].iter().map(|(p, c)| (p.to_string(), hash(c))).collect();
+        let now: BTreeMap<String, String> = [
+            ("src/changed.rs", "fn restored() {}\n"),
+            ("src/same.rs", "fn same() {}\n"),
+        ]
+        .iter()
+        .map(|(p, c)| (p.to_string(), hash(c)))
+        .collect();
         let record = parse_record(&record_text(
-            &[("src/changed.rs", "fn edited() {}\n"), ("src/same.rs", "fn same() {}\n")].iter().map(|(p, c)| (p.to_string(), hash(c))).collect(),
+            &[
+                ("src/changed.rs", "fn edited() {}\n"),
+                ("src/same.rs", "fn same() {}\n"),
+            ]
+            .iter()
+            .map(|(p, c)| (p.to_string(), hash(c)))
+            .collect(),
         ));
 
         let before = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
         let (changed, unmoved) = bring_forward(&t, Some(&record), &now);
         assert_eq!(changed, ["src/changed.rs"]);
-        assert!(unmoved.is_empty(), "the changed input could not be touched: {unmoved:?}");
+        assert!(
+            unmoved.is_empty(),
+            "the changed input could not be touched: {unmoved:?}"
+        );
         let mtime = |f: &str| std::fs::metadata(t.join(f)).unwrap().modified().unwrap();
         let (moved, kept) = (mtime("src/changed.rs"), mtime("src/same.rs"));
         let _ = std::fs::remove_dir_all(&t);
-        assert!(moved >= before, "the changed input kept its older mtime, so cargo would call it fresh");
-        assert!(kept < before, "an unchanged input was touched: cargo would rebuild for nothing");
+        assert!(
+            moved >= before,
+            "the changed input kept its older mtime, so cargo would call it fresh"
+        );
+        assert!(
+            kept < before,
+            "an unchanged input was touched: cargo would rebuild for nothing"
+        );
 
         let mut unnamed = record.clone();
         unnamed.remove("src/same.rs");
-        assert_eq!(changed_inputs(Some(&unnamed), &now), ["src/changed.rs", "src/same.rs"], "a path the record does not name");
-        assert_eq!(changed_inputs(None, &now).len(), 2, "with no record, every input");
+        assert_eq!(
+            changed_inputs(Some(&unnamed), &now),
+            ["src/changed.rs", "src/same.rs"],
+            "a path the record does not name"
+        );
+        assert_eq!(
+            changed_inputs(None, &now).len(),
+            2,
+            "with no record, every input"
+        );
     }
 }

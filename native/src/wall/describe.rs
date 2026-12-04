@@ -12,12 +12,11 @@ use wall_core::wall::{TerminalFrame, WallFrame as DescribedFrame};
 
 use super::camera::WallCamera;
 use super::chrome::{
+    push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame, push_lasso,
+    push_map_label, push_notice, push_scrollback_indicator, push_selection_outline, push_title_bar,
     ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc,
-    GraphEdgeStyle, GroupFrameDesc,
-    LassoDesc, MapLabelDesc, MapLabelGeometry, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc,
-    SelectionOutlineDesc, TitleBarDesc, push_drop_preview, push_fullscreen_veil, push_group_frame,
-    push_graph_edge, push_lasso, push_map_label, push_notice, push_scrollback_indicator, push_selection_outline,
-    push_title_bar,
+    GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, NoticeDesc,
+    NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -320,14 +319,10 @@ pub fn describe_frame_chrome_with_options(
                         hovered: hovered_pill == Some(term.id.as_str()),
                     },
                 ) {
-                    let tl = camera.world_to_screen(
-                        Vec2::new(world_rect.min.x, world_rect.max.y),
-                        viewport,
-                    );
-                    let br = camera.world_to_screen(
-                        Vec2::new(world_rect.max.x, world_rect.min.y),
-                        viewport,
-                    );
+                    let tl = camera
+                        .world_to_screen(Vec2::new(world_rect.min.x, world_rect.max.y), viewport);
+                    let br = camera
+                        .world_to_screen(Vec2::new(world_rect.max.x, world_rect.min.y), viewport);
                     pill_hits.push(ScrollbackPillHit {
                         terminal_id: term.id.clone(),
                         world_rect,
@@ -479,7 +474,8 @@ pub fn describe_frame_chrome_with_options(
             Some(style.notice_top_px + style.notice_font_px + 2.0 * style.notice_pad_y_px + 6.0);
     }
     if let Some(text) = described.notice.as_deref().filter(|s| !s.is_empty()) {
-        let mut notice = NoticeDesc::new(text, NoticeKind::Amber, *camera, viewport, Z_OVERLAY + 10.5);
+        let mut notice =
+            NoticeDesc::new(text, NoticeKind::Amber, *camera, viewport, Z_OVERLAY + 10.5);
         notice.left_inset_css_px = described.panels.dock.inset.left as f32;
         notice.right_inset_css_px = described.panels.dock.inset.right as f32;
         notice.top_css_px = next_notice_top;
@@ -560,7 +556,15 @@ mod tests {
         let mut labels = Vec::new();
         let paper = {
             let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
-            describe_frame_chrome(&described, &cam, vp, sf, &mut fonts, &mut shapes, &mut labels)
+            describe_frame_chrome(
+                &described,
+                &cam,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes,
+                &mut labels,
+            )
         };
         assert!(paper.show);
         // 1 group (2 rects) + 2 title bars (2 rects) + 1 selection outline (1 rect) = 5 shapes.
@@ -576,7 +580,10 @@ mod tests {
         let _ = wall.run("wall.attach");
         let _ = wall.run("wall.sidebar left");
         let far = wall.frame();
-        assert!(!far.map_labels.is_empty(), "far zoom should emit map labels");
+        assert!(
+            !far.map_labels.is_empty(),
+            "far zoom should emit map labels"
+        );
         let far_cam = WallCamera::new(
             Vec2::new(far.camera.x as f32, far.camera.y as f32),
             far.camera.zoom as f32 * sf,
@@ -602,14 +609,23 @@ mod tests {
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_title("pane-left"));
         wall.terminal_appeared(TerminalAppeared::new("t2", 80, 24).with_title("pane-right"));
         let _ = wall.run("wall.group t1 t2");
-        let gid = wall.groups().ids().into_iter().next().expect("created group");
+        let gid = wall
+            .groups()
+            .ids()
+            .into_iter()
+            .next()
+            .expect("created group");
         let _ = wall.run(format!("wall.group.layout {gid} split"));
 
         // Enter group fullscreen on the 2-pane split, applying ResizeTerminal effects
         // and stepping camera easing just as `app.rs` does!
         let _ = wall.run("wall.sidebar left");
         let reply = wall.run(format!("wall.fullscreen on {gid}"));
-        assert!(reply.text.starts_with("OK:"), "fullscreen failed: {}", reply.text);
+        assert!(
+            reply.text.starts_with("OK:"),
+            "fullscreen failed: {}",
+            reply.text
+        );
         for effect in wall.drain_effects() {
             if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows } = effect {
                 wall.terminal_resized(&id, cols, rows);
@@ -631,7 +647,15 @@ mod tests {
         let mut labels = Vec::new();
         {
             let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
-            describe_frame_chrome(&fs_frame, &cam, vp, sf, &mut fonts, &mut shapes, &mut labels);
+            describe_frame_chrome(
+                &fs_frame,
+                &cam,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes,
+                &mut labels,
+            );
         }
 
         let veil_z = fs_frame.fullscreen_backdrop.as_ref().unwrap().z as f32;
@@ -703,8 +727,15 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].terminal_id, "t1");
         let [x0, y0, x1, y1] = hits[0].screen_rect;
-        assert!(x0 < x1 && y0 < y1, "screen_rect must be ordered: {:?}", hits[0].screen_rect);
-        assert!(x1 <= 1200.0 && y1 <= 800.0, "screen_rect must sit inside logical viewport");
+        assert!(
+            x0 < x1 && y0 < y1,
+            "screen_rect must be ordered: {:?}",
+            hits[0].screen_rect
+        );
+        assert!(
+            x1 <= 1200.0 && y1 <= 800.0,
+            "screen_rect must sit inside logical viewport"
+        );
         assert!(hits[0].contains_screen(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
         assert!(!hits[0].contains_screen(x0 - 5.0, y0));
         assert!(labels.iter().any(|l| l.text == "↑25 · live"));
@@ -785,7 +816,9 @@ mod tests {
         assert!(labels.iter().any(|l| l.text == " · "));
         assert!(labels.iter().any(|l| l.text == "waiting"));
         // Red status notice emits a label with the daemon outage text and red notice fill shape.
-        assert!(labels.iter().any(|l| l.text.contains("termd's engine is down")));
+        assert!(labels
+            .iter()
+            .any(|l| l.text.contains("termd's engine is down")));
         let style = ChromeStyle::default();
         assert!(shapes.iter().any(|s| matches!(
             s,
@@ -847,7 +880,11 @@ mod tests {
 
         // Only t1's title bar, scrollback pill, and selection outline survive;
         // t2's group, title bar, scrollback pill, and selection outline are culled.
-        assert_eq!(hits.len(), 1, "only visible terminal's scrollback pill emits");
+        assert_eq!(
+            hits.len(),
+            1,
+            "only visible terminal's scrollback pill emits"
+        );
         assert_eq!(hits[0].terminal_id, "t1");
         assert!(labels.iter().any(|l| l.text == "near-term"));
         assert!(!labels.iter().any(|l| l.text == "far-term"));
@@ -856,6 +893,9 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, Shape::Rect(r) if (r.z - Z_SELECTION).abs() < 1.0))
             .count();
-        assert_eq!(sel_shapes, 1, "offscreen terminal's selection outline must be culled");
+        assert_eq!(
+            sel_shapes, 1,
+            "offscreen terminal's selection outline must be culled"
+        );
     }
 }
