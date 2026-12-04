@@ -977,7 +977,13 @@ and per-chunk syntax colouring (`8b28f1f`, C17). A red gate stops seeing the
 NEXT change too).
 
 **Re-adopted on vulkan-nvidia 2026-10-11 (step 2 and C33), and on
-metal-apple 2026-10-24 (the same two, with C35).** Two changes moved frames, and one adoption took both. The syntax
+metal-apple 2026-10-24 (the same two, with C35); vulkan-nvidia again
+2026-12-03 for the NVIDIA 620.73.04 driver, no pixel from code** (23 px
+across eight frames, lone edge pixels a level or two off, every one the
+driver's: the Oct 11 tree renders them on the new driver, and its commit
+says how that was shown). Pixel-ab had been red on vulkan-nvidia from the
+driver update until then, so no change in that stretch was pixel-checked
+there. For the Oct 11 adoption: two changes moved frames, and one adoption took both. The syntax
 heuristic's retirement (C33) took the token colour out of eight frames, each
 new frame byte-equal to the old code's flat render, so nothing but colour
 moved (the table is § 10 of
@@ -1260,15 +1266,19 @@ and the union is not:
   is shared by every engine and every witness but that twin. No golden view
   lays a stop wider than one cell, so their pixels are `tests/tab_stops.rs`'s
   three-field agreement and nothing more.
-- **The terminal wall (`native/src/wall/`) has no golden view in `pixel-ab` and
-  no windowed gate in `build.toml`** (2026-11-26). Its crate unit tests
+- **The terminal wall (`native/src/wall/`) has five golden views and no
+  windowed gate** (golden views since 2026-12-03: `wall-split`, `wall-tile`,
+  `wall-fullscreen`, `wall-mixed`, `wall-labels`, rendered offscreen by
+  `--wall-golden` from fixed `native/fixtures/wall-replay/*.vt` through the
+  real `wall.*` verbs, adopted on metal-apple and vulkan-nvidia). They see the
+  wall's chrome, layout and cells in those five layouts only: nothing live
+  (termd, input, resize timing, the window, egui panels) reaches them. Its crate unit tests
   (`term-cells`, `termd-client`, `glyph-vt`, `glyph-font`, `wall-core`,
   `wall-control`, `agent-feed`, `term-session`) and `native::wall::*` unit/GPU
   tests (including offscreen `WallRenderer` cell/shape/chrome renders and
   headless egui panel passes) run inside `cargo-test`, and `cargo-build`,
   `cargo-clippy`, `cargo-doc`, `cargo-check-no-ui` (every feature rung), and
-  `orphans` check its code; nothing in `pixel-ab` pixel-compares a wall frame
-  against a committed baseline, and `tools/wall-smoke.sh`,
+  `orphans` check its code; `tools/wall-smoke.sh`,
   `tools/wall-smoke-text.sh`, `tools/vt-diff.sh`, `tools/wall-perf.sh`, and
   `tools/wall-bundle.sh` and `tools/wall-install.sh` run outside `build.toml`.
 - **PROVENANCE.md's prose is generated but only partially validated.** The
