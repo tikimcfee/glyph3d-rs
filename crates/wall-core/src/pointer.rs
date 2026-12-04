@@ -743,6 +743,13 @@ pub trait PointerHost {
     /// Commit an active group drag (`WallGroups.dragEnd`).
     fn group_drag_end(&mut self, _group_id: &str) {}
 
+    /// Commit a group drag cut short (the window lost focus mid-drag): a
+    /// nested group goes back to its cell; an outermost one stays where it
+    /// was moved.
+    fn group_drag_cancel(&mut self, group_id: &str) {
+        self.group_drag_end(group_id);
+    }
+
     /// Drop tiled member `id` into its nearest tile and re-tile (`WallGroups.dropMember`).
     fn drop_tiled_member(&mut self, _id: &str) {}
     /// The frontmost group whose frame holds `world`, unless that is `except`
@@ -2194,7 +2201,7 @@ impl WallPointer {
                 host.relayout_member_group(&id);
             }
             DragPayload::Group { group, .. } if drag.moved => {
-                host.group_drag_end(&group);
+                host.group_drag_cancel(&group);
             }
             _ => {}
         }
@@ -2241,7 +2248,7 @@ impl WallPointer {
             self.drag.as_ref().map(|d| d.payload.kind()),
             Some(GestureKind::Group)
         );
-        if event.key == "Control" || (event.key == "Alt" && group_drag) {
+        if event.key == "Control" || (matches!(event.key.as_str(), "Alt" | "Meta") && group_drag) {
             let re_snap = matches!(
                 self.drag.as_ref().map(|d| d.payload.kind()),
                 Some(GestureKind::Press | GestureKind::Resize | GestureKind::Group)
@@ -2256,11 +2263,13 @@ impl WallPointer {
                         y: last.y,
                         button: None,
                         buttons: Buttons::LEFT,
-                        // A group drag keeps ⌥ too: with ⌃ it is the nest
-                        // combo, which lights the header under the pointer.
+                        // A group drag keeps ⌥ and ⌘ too: they decide
+                        // whether the nest combo is held, which lights the
+                        // header under the pointer.
                         mods: Mods {
                             ctrl: event.mods.ctrl,
                             alt: group_drag && event.mods.alt,
+                            meta: group_drag && event.mods.meta,
                             ..Mods::default()
                         },
                         time_ms: 0.0,

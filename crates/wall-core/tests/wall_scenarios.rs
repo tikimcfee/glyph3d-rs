@@ -1433,6 +1433,11 @@ fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
     h.key_press("Control", "ControlLeft", MODS_CTRL);
     h.key_press("Alt", "AltLeft", MODS_NEST);
     assert!(frame_of(&mut h, &g1).hovered, "lit once the combo is pressed");
+    // ⌘ as well is not the combo (a drop would not nest): unlit.
+    h.key_press("Meta", "MetaLeft", Mods { meta: true, ..MODS_NEST });
+    assert!(!frame_of(&mut h, &g1).hovered, "⌘⌃⌥ is not the combo");
+    h.key_release("Meta", "MetaLeft", MODS_NEST);
+    assert!(frame_of(&mut h, &g1).hovered, "lit again without ⌘");
     h.key_release("Alt", "AltLeft", MODS_CTRL);
     assert!(!frame_of(&mut h, &g1).hovered, "unlit once it is let go of");
     h.key_release("Control", "ControlLeft", MODS_NONE);
@@ -1447,6 +1452,34 @@ fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
     h.drag_world_with_move_mods(grab, onto, MODS_NONE, MODS_NEST);
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "a combo drop nests");
     assert!(!h.frame().groups.iter().any(|g| g.hovered), "unlit after the drop");
+}
+
+/// A nested group's header drag cut short (the window loses focus) puts it
+/// back in its cell, still nested.
+#[test]
+fn a_nested_groups_drag_cut_short_goes_back_to_its_cell() {
+    let mut h = Harness::new();
+    let (_ids, g1, g2) = two_groups(&mut h, "tile", None);
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
+    h.pump();
+    let frame_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().clone();
+    let before = frame_of(&mut h, &g2).frame_rect;
+    let outer = frame_of(&mut h, &g1).frame_rect;
+    let r = frame_of(&mut h, &g2).header_rect;
+    let grab = Point::new(r.min_x + 2.0, (r.min_y + r.max_y) * 0.5);
+    let away = Point::new(outer.max_x + 150.0, grab.y);
+    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(away));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let out = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&out, &h.screens);
+    assert!(frame_of(&mut h, &g2).frame_rect.min_x > outer.max_x, "dragged out");
+    h.wall.blur();
+    h.pump();
+    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
+    let after = frame_of(&mut h, &g2).frame_rect;
+    assert!((after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6, "{before:?} -> {after:?}");
 }
 
 /// Closing a nested group's last terminals gives its cell back to the group

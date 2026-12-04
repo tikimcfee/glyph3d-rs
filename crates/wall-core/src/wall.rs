@@ -5354,6 +5354,17 @@ impl PointerHost for PointerBridge<'_, '_> {
         }
     }
 
+    fn group_drag_cancel(&mut self, group_id: &str) {
+        self.group_drag_end(group_id);
+        let gid = group_id.to_owned();
+        let core = &mut self.router.context;
+        core.ended_group_drag = None;
+        if core.groups.parent_of(&gid).is_some() {
+            let _ = core.with_groups(|g, host| g.relayout(host, &gid));
+            core.apply_z_order();
+        }
+    }
+
     fn drop_tiled_member(&mut self, id: &str) {
         let owned = id.to_owned();
         let _ = self
