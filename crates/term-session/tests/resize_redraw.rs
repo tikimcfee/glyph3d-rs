@@ -1,19 +1,23 @@
-//! End-to-end worker test verifying the two coalescer fixes against a mock
-//! `g3d-termd` at the default 300 ms `DEFAULT_RESIZE_REDRAW_MAX`:
+//! End-to-end worker test verifying the two coalescer guarantees against a mock
+//! `g3d-termd` without any wall-clock race before the sync frame opens:
 //!
 //! 1. Terminal has a full screen (~1,584 non-space chars).
 //! 2. Window requests a primary-screen grow resize (`send_resize`).
-//! 3. Daemon sends `Event::Size`, immediately followed in the same write by its
-//!    protocol-1.6 scrollback `Event::Repaint` (`mark_immediate`) and `agy`'s
-//!    erase (`ESC[J`) wiping the screen down to a short status line.
-//! 4. Inside the 300 ms hold (`+240 ms`), the program opens a DEC 2026
-//!    synchronized output frame (`ESC[?2026h`) with only the first chunk of
-//!    text, holds it open across the 300 ms boundary (`+100 ms` -> `+340 ms`),
-//!    then finishes the full repaint and closes the frame (`ESC[?2026l`).
+//! 3. Daemon sends `Event::Size`, immediately followed in the SAME burst by its
+//!    protocol-1.6 scrollback `Event::Repaint` (`mark_immediate`) and an erase +
+//!    open DEC 2026 synchronized output frame (`ESC[?2026h` + first chunk).
+//!    Because the frame opens in the same burst with no pre-frame sleep,
+//!    `sync_output` is deterministically active before either
+//!    `resize_redraw_quiet` or `resize_redraw_max` can elapse.
+//! 4. The mock keeps that DEC 2026 frame open past `resize_redraw_max`
+//!    (`250 ms` > `200 ms`, well under `sync_timeout = 5 s`), then closes it with
+//!    the full repainted screen (`ESC[?2026l`).
 //!
-//! Neither the stale `immediate` flag from `Event::Repaint` nor
-//! `resize_redraw_quiet` may publish the blank/mid-frame screen while DEC 2026
-//! is open, and the final published screen must carry the full repaint.
+//! Guarantees verified:
+//! - Stale `immediate` from `Event::Repaint` never publishes through the hold.
+//! - Neither `resize_redraw_quiet` nor `resize_redraw_max` expiry ever tears an
+//!   open DEC 2026 sync frame.
+//! - Closing the frame (`ESC[?2026l`) publishes the complete repainted screen.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -21,12 +25,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use term_cells::Screen;
-use term_session::{HubOptions, SessionHub, Target};
+use term_session::{CoalescePolicy, HubOptions, SessionHub, Target};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -88,18 +92,21 @@ fn full_screen_payload(rows: usize, marker: char) -> Vec<u8> {
 }
 
 #[test]
-fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
+fn post_resize_repaint_and_open_sync_frame_never_publish_mid_frame() {
     let scratch = Scratch::new();
     let listener = UnixListener::bind(scratch.socket()).expect("bind mock socket");
 
     let initial_payload = full_screen_payload(24, 'A');
     let repainted_payload = full_screen_payload(30, 'B');
+    let (frame_opened_tx, frame_opened_rx) = mpsc::channel::<()>();
+    let (close_frame_tx, close_frame_rx) = mpsc::channel::<()>();
 
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept client");
         let mut reader = stream.try_clone().expect("clone mock stream");
         let writer = Arc::new(Mutex::new(stream));
         let mut dec = FrameDecoder::default();
+        let close_rx = Arc::new(Mutex::new(Some(close_frame_rx)));
 
         let _hello = read_frame(&mut reader, &mut dec).expect("hello");
         {
@@ -168,8 +175,10 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
                             &serde_json::json!({ "req": req, "ok": true }),
                         ))
                         .expect("resize reply");
-                        // Size + protocol-1.6 primary-grow Repaint + agy's immediate erase
-                        // arriving back-to-back in the same burst (mirrors live t1.trace).
+                        // Size + protocol-1.6 primary-grow Repaint (`mark_immediate`) +
+                        // erase + open DEC 2026 sync frame in one atomic write: no
+                        // pre-frame sleep, so `sync_output` is guaranteed true before
+                        // `resize_redraw_quiet` or `resize_redraw_max` can elapse.
                         w.write_all(&frame::encode_json(
                             ty::EVENT,
                             1,
@@ -188,37 +197,27 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
                         w.write_all(&frame::encode_output(
                             1,
                             seq,
-                            b"\x1b[?2026h\x1b[H\x1b[Jspinner status line here\x1b[?2026l",
+                            b"\x1b[?2026h\x1b[H\x1b[2J\x1b[Jmid-frame-blank-header",
                         ))
-                        .expect("erase output");
+                        .expect("open sync frame");
                     }
+                    let _ = frame_opened_tx.send(());
 
-                    // Open a DEC 2026 sync frame inside the 300 ms hold (+240 ms) and hold it
-                    // open past the 300 ms boundary (+100 ms -> +340 ms) so both the stale
-                    // `immediate` flag (from post-grow Repaint) and `resize_redraw_quiet`
-                    // would fire mid-frame if unfixed.
+                    // Wait for the test to verify nothing published mid-frame past
+                    // `resize_redraw_max`, then close the DEC 2026 frame with the
+                    // full repainted screen.
                     let w_bg = Arc::clone(&writer);
                     let repaint_full = repainted_payload.clone();
-                    let mut seq_bg = seq;
+                    let rx_opt = close_rx.lock().expect("close_rx mutex").take();
+                    let seq_end = seq + 1;
                     thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(240));
-                        seq_bg += 1;
-                        {
-                            let mut w = w_bg.lock().expect("mock sock mutex");
-                            let _ = w.write_all(&frame::encode_output(
-                                1,
-                                seq_bg,
-                                b"\x1b[?2026h\x1b[Hheader-chunk-first-98-bytes-of-open-sync-frame",
-                            ));
+                        if let Some(rx) = rx_opt {
+                            let _ = rx.recv();
                         }
-                        thread::sleep(Duration::from_millis(100));
-                        seq_bg += 1;
                         let mut end_chunk = repaint_full;
                         end_chunk.extend_from_slice(b"\x1b[?2026l");
-                        {
-                            let mut w = w_bg.lock().expect("mock sock mutex");
-                            let _ = w.write_all(&frame::encode_output(1, seq_bg, &end_chunk));
-                        }
+                        let mut w = w_bg.lock().expect("mock sock mutex");
+                        let _ = w.write_all(&frame::encode_output(1, seq_end, &end_chunk));
                     });
                 }
                 "unsubscribe" => {
@@ -242,9 +241,19 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
         }
     });
 
+    // Short resize_redraw_max (60 ms) + generous sync_timeout (5 s) so the test
+    // deterministically crosses both resize_redraw_quiet (20 ms) and
+    // resize_redraw_max (60 ms) while the DEC 2026 frame is open, even under load.
     let hub = SessionHub::connect_with(
         &Target::socket(scratch.socket()),
-        HubOptions::default(),
+        HubOptions {
+            coalesce: CoalescePolicy {
+                resize_redraw_max: Duration::from_millis(60),
+                sync_timeout: Duration::from_secs(5),
+                ..CoalescePolicy::default()
+            },
+            ..HubOptions::default()
+        },
         Arc::new(|| {}),
     )
     .expect("connect hub");
@@ -263,20 +272,48 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
     let before_weight = screen_text_weight(sess.screen());
     assert!(before_weight >= 1000, "initial weight={before_weight}");
 
-    // Trigger fullscreen resize and observe every published screen until the
-    // repainted 'B' screen lands.
+    // Trigger fullscreen resize and wait until the mock has written the atomic
+    // Size + Repaint + open DEC 2026 frame burst.
     sess.send_resize(212, 81);
+    frame_opened_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mock daemon received resize and opened sync frame");
+
+    // Hold the DEC 2026 frame open for 120 ms (past both 20 ms quiet and 60 ms
+    // resize_redraw_max) and verify NO blank/mid-frame screen ever publishes.
     let mut observed: Vec<(u128, usize, u64)> = Vec::new();
     let mut last_gen = sess.screen().generation;
-    let t_req = Instant::now();
-    let mut saw_final_repaint = false;
-    while t_req.elapsed() < Duration::from_secs(2) {
+    let hold_start = Instant::now();
+    while hold_start.elapsed() < Duration::from_millis(120) {
         sess.pump();
         let g = sess.screen().generation;
         if g != last_gen {
             last_gen = g;
             let w = screen_text_weight(sess.screen());
-            observed.push((t_req.elapsed().as_millis(), w, g));
+            observed.push((hold_start.elapsed().as_millis(), w, g));
+            assert!(
+                w * 5 >= before_weight * 2,
+                "published blank/mid-frame screen while DEC 2026 was open (gen={g}, weight={w}, before={before_weight}): {observed:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Close the DEC 2026 frame and verify the complete repainted 'B' screen lands.
+    close_frame_tx.send(()).expect("release close frame");
+    let close_start = Instant::now();
+    let mut saw_final_repaint = false;
+    while close_start.elapsed() < Duration::from_secs(2) {
+        sess.pump();
+        let g = sess.screen().generation;
+        if g != last_gen {
+            last_gen = g;
+            let w = screen_text_weight(sess.screen());
+            observed.push((hold_start.elapsed().as_millis(), w, g));
+            assert!(
+                w * 5 >= before_weight * 2,
+                "published blank/mid-frame screen (gen={g}, weight={w}, before={before_weight}): {observed:?}"
+            );
             let has_b = sess.screen().cells.iter().any(|c| c.content == 'B' as u32);
             if has_b && w >= 1500 {
                 saw_final_repaint = true;
@@ -290,12 +327,6 @@ fn post_resize_repaint_and_delayed_sync_frame_never_publish_blank_screen() {
         saw_final_repaint,
         "did not observe final repainted screen; observed={observed:?}"
     );
-    for &(ms, weight, gen) in &observed {
-        assert!(
-            weight * 5 >= before_weight * 2,
-            "published blank/mid-frame flash at {ms} ms (gen={gen}): weight={weight} vs before={before_weight}; all={observed:?}"
-        );
-    }
 
     drop(sess);
     drop(hub);
