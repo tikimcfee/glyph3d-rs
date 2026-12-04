@@ -5334,8 +5334,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let Some(mut drag) = core.active_group_drag.take() else {
             return;
         };
-        // A nested group's header drags the outermost group holding it.
-        if drag.gid == core.groups.root_of(group_id) {
+        if drag.gid == group_id {
             core.with_groups(|g, host| g.drag_to(host, &mut drag, dx, dy));
         }
         core.active_group_drag = Some(drag);
@@ -5344,7 +5343,7 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn group_drag_end(&mut self, group_id: &str) {
         let core = &mut self.router.context;
         if let Some(drag) = core.active_group_drag.take() {
-            if drag.gid == core.groups.root_of(group_id) {
+            if drag.gid == group_id {
                 core.with_groups(|g, host| g.drag_end(host, &drag));
             }
         }
@@ -5426,6 +5425,25 @@ impl PointerHost for PointerBridge<'_, '_> {
             .filter(|gid| core.groups.frame_rect(&view, gid, zoom, None).ok().flatten().is_some_and(|r| r.contains(world)))
             .max_by(|a, b| core.groups.depth_of(a).total_cmp(&core.groups.depth_of(b)))
             .filter(|gid| Some(gid.as_str()) != except)
+    }
+
+    fn group_drop_target(&self, group_id: &str, world: Point) -> Option<String> {
+        let core = &self.router.context;
+        if core.fullscreen.active() {
+            return None;
+        }
+        let zoom = core.model.camera().zoom().max(1e-9);
+        let view = core.read_groups_view();
+        core.groups.group_drop_target(&view, group_id, world, zoom)
+    }
+
+    fn drop_group(&mut self, group_id: &str, into: Option<&str>) {
+        let (gid, into) = (group_id.to_owned(), into.map(str::to_owned));
+        let core = &mut self.router.context;
+        if let Err(err) = core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref())) {
+            core.notify(&format!("couldn't nest {gid}: {}", err.message()));
+        }
+        core.apply_z_order();
     }
 
     fn move_into_group(&mut self, id: &str, group_id: &str) -> bool {

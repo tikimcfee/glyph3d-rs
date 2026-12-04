@@ -1266,9 +1266,10 @@ fn two_groups(h: &mut Harness, g2_layout: &str, g2_sizes: Option<(u32, u32)>) ->
 }
 
 /// A group nests in another by verb: it takes the cell after the outer
-/// group's terminals, its frame a level in and stacked above the outer one;
-/// its header drags the whole; the outer frame's corner resizes both; it
-/// comes back out beside the outer group, and `wall.group.add` nests it again.
+/// group's terminals, its frame a level in and stacked above the outer one.
+/// The outer header drags the whole; the nested header drags it out, and
+/// onto the outer frame (lit) back in. The outer frame's corner resizes
+/// both; `wall.group.unnest` sets it beside, and `wall.group.add` nests it.
 #[test]
 fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     let mut h = Harness::new();
@@ -1301,13 +1302,42 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
         .clone();
     assert_eq!(parent, g1.as_str());
 
-    // The nested header drags the outermost group, all it holds with it.
-    let t1_at = h.wall.terminal_rect(&ids[0]).unwrap();
-    let grab = rect_center(inner.header_rect);
+    // The outer header drags all it holds.
+    let (t1_at, t3_at) = (h.wall.terminal_rect(&ids[0]).unwrap(), h.wall.terminal_rect(&ids[2]).unwrap());
+    let grab = Point::new(outer.header_rect.min_x + 2.0, (outer.header_rect.min_y + outer.header_rect.max_y) * 0.5);
     h.drag_world(grab, Point::new(grab.x + 40.0, grab.y), MODS_NONE);
-    let moved = h.wall.terminal_rect(&ids[0]).unwrap();
-    assert!((moved.min_x - t1_at.min_x - 40.0).abs() < 1e-6, "{t1_at:?} -> {moved:?}");
+    for (id, was) in [(&ids[0], t1_at), (&ids[2], t3_at)] {
+        let now = h.wall.terminal_rect(id).unwrap();
+        assert!((now.min_x - was.min_x - 40.0).abs() < 1e-6, "{id}: {was:?} -> {now:?}");
+    }
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
+
+    // The nested header drags its group out: dropped on no group it is out
+    // where it lands...
+    let header_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().header_rect;
+    let outer_frame = |h: &mut Harness| h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let grab = rect_center(header_of(&mut h, &g2));
+    let away = Point::new(outer_frame(&mut h).max_x + 150.0, grab.y);
+    h.drag_world(grab, away, MODS_NONE);
+    assert_eq!(h.wall.groups().parent_of(&g2), None, "dragged out");
+    assert!(!rects_overlap(outer_frame(&mut h), h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect));
+    // ...and dropped on the outer frame, that frame's header lit on the way,
+    // it nests again.
+    let grab = rect_center(header_of(&mut h, &g2));
+    let onto = rect_center(outer_frame(&mut h));
+    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mid = h.ptr(Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mid, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert!(h.frame().groups.iter().find(|g| g.id == g1).unwrap().hovered, "the target's header is lit");
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "dropped in");
+    assert!(!h.frame().groups.iter().any(|g| g.hovered), "unlit after the drop");
 
     // The outer corner resizes both.
     let frames = h.frame().groups;

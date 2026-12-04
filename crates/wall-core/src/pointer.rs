@@ -750,6 +750,14 @@ pub trait PointerHost {
     fn group_frame_at(&self, _world: Point, _except: Option<&str>) -> Option<String> {
         None
     }
+    /// The group group `group_id`, dragged by its header, would nest in if
+    /// dropped at `world` (none of its own).
+    fn group_drop_target(&self, _group_id: &str, _world: Point) -> Option<String> {
+        None
+    }
+    /// Finish a header drag of group `group_id`: nest it in `into`, or, on
+    /// no group, take a nested group out where it was dropped.
+    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>) {}
     /// Move terminal `id` into group `group_id`, out of any group it was in;
     /// whether it moved.
     fn move_into_group(&mut self, _id: &str, _group_id: &str) -> bool {
@@ -1863,6 +1871,13 @@ impl WallPointer {
                         }
                         let delta = self.snap_group_delta(host, &group, dx, dy, event.mods);
                         host.group_drag_to(&group, delta.x, delta.y);
+                        // Over another group's frame its header is lit: the
+                        // drop nests the dragged group there.
+                        let into = host.group_drop_target(&group, world);
+                        host.set_hovered_group(into.as_deref());
+                        if let Some(drag) = self.drag.as_mut() {
+                            drag.into_group = into;
+                        }
                     }
                     return;
                 }
@@ -2060,6 +2075,10 @@ impl WallPointer {
                 }
                 if drag.moved {
                     host.group_drag_end(&group);
+                    if drag.into_group.is_some() {
+                        host.set_hovered_group(None);
+                    }
+                    host.drop_group(&group, drag.into_group.as_deref());
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
                 } else {

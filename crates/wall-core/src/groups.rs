@@ -24,7 +24,10 @@
 //! out its outermost one, cells first, then each nested group in its cell, so
 //! nesting goes as deep as `groupNestDepth` allows with no other limit. A
 //! nested group is still a flat entry in the store, linked by
-//! [`Group::parent`]; deleting one lifts what it held one level up.
+//! [`Group::parent`]; deleting one lifts what it held one level up. A
+//! group's header dragged onto another group's frame nests it there, and a
+//! nested group's header drags it out of its cell (dropped on no group it
+//! is unnested where it lands; [`Groups::drop_group`]).
 //!
 //! Host queries and side effects (terminal bounds, cell counts, cell stride,
 //! visibility, resizing, placing a body, remembering positions, title-bar room)
@@ -923,6 +926,66 @@ impl Groups {
         Ok(())
     }
 
+    /// The group group `gid`, dragged by its header, would nest in if dropped
+    /// at `world`: the frontmost frame holding `world` that is not `gid`'s or
+    /// one nested in it.
+    pub fn group_drop_target<W: WallHost>(
+        &self,
+        wall: &W,
+        gid: &str,
+        world: Point,
+        zoom: f64,
+    ) -> Option<String> {
+        let dragged = self.subtree(gid);
+        self.ids()
+            .into_iter()
+            .filter(|g| !dragged.contains(g))
+            .filter(|g| {
+                self.frame_rect(wall, g, zoom, None)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.contains(world))
+            })
+            .max_by(|a, b| self.depth_of(a).total_cmp(&self.depth_of(b)))
+    }
+
+    /// Finish dragging group `gid` by its header (after
+    /// [`Groups::drag_end`]): dropped on group `into`'s frame it nests there
+    /// (back in its cell when `into` already holds it); dropped on no group,
+    /// a nested group comes out to the top level where it was dropped. A
+    /// refused nest puts it back where it was laid out.
+    pub fn drop_group<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+        into: Option<&str>,
+    ) -> Result<(), GroupError> {
+        let parent = self.get(gid)?.parent.clone();
+        match into {
+            Some(target) if parent.as_deref() == Some(target) => self.relayout(wall, gid)?,
+            Some(target) => {
+                if let Err(err) = self.nest(wall, gid, target) {
+                    self.relayout(wall, gid)?;
+                    return Err(err);
+                }
+            }
+            None => {
+                let Some(parent) = parent else {
+                    return Ok(());
+                };
+                if let Some(group) = self.groups.get_mut(gid) {
+                    group.parent = None;
+                }
+                self.relayout(wall, &parent)?;
+                self.prune_empty(&parent);
+                self.relayout(wall, gid)?;
+                self.relayout_stale(wall)?;
+                self.sync_bars(wall);
+            }
+        }
+        Ok(())
+    }
+
     /// Take group `child` out of the group it is nested in, one level up
     /// (`wall.group.unnest`). Out of its outermost group, it is set beside
     /// that group's frame, its top level with it.
@@ -1518,12 +1581,13 @@ impl Groups {
         wall: &W,
         gid: &str,
     ) -> Result<GroupDrag, GroupError> {
-        // A nested group moves with the group holding it: the whole of it.
-        let root = self.root_of(self.get(gid).map(|_| gid)?);
-        let group = self.get(&root)?;
+        // The groups nested in it move with it; a nested group dragged by its
+        // header comes out of its cell (where it lands is
+        // [`Groups::drop_group`]'s).
+        let group = self.get(gid)?;
         let mut members = Vec::with_capacity(group.members.len());
         let mut nested = Vec::new();
-        for (i, g) in self.subtree(&root).iter().enumerate() {
+        for (i, g) in self.subtree(gid).iter().enumerate() {
             let Some(held) = self.groups.get(g) else {
                 continue;
             };
@@ -1537,7 +1601,7 @@ impl Groups {
             }
         }
         Ok(GroupDrag {
-            gid: root.clone(),
+            gid: gid.to_string(),
             members,
             origin: group.origin,
             delta: None,
@@ -3795,17 +3859,18 @@ mod tests {
     }
 
     #[test]
-    fn dragging_either_header_moves_the_outer_group_and_all_it_holds() {
+    fn the_outer_header_drags_all_it_holds_and_a_nested_header_drags_its_group_out() {
         let (mut wall, mut groups) = two_tiles();
         groups.nest(&mut wall, "g-2", "g-1").unwrap();
         let at = |wall: &FakeSplitWall, id: &str| wall.terminals[id].position;
+        let near = |p: Point, q: Point| (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9;
         let before: Vec<Point> = ["a", "c"].iter().map(|id| at(&wall, id)).collect();
         let origins = |g: &Groups| (g.get("g-1").unwrap().origin.unwrap(), g.get("g-2").unwrap().origin.unwrap());
         let (o1, o2) = origins(&groups);
-        let mut drag = groups.drag_start(&wall, "g-2").unwrap();
-        assert_eq!(drag.gid, "g-1");
+        let mut drag = groups.drag_start(&wall, "g-1").unwrap();
         groups.drag_to(&mut wall, &mut drag, 10.0, -5.0);
         groups.drag_end(&mut wall, &drag);
+        groups.drop_group(&mut wall, "g-1", None).unwrap();
         for (id, was) in ["a", "c"].iter().zip(&before) {
             assert_eq!(at(&wall, id), Point::new(was.x + 10.0, was.y - 5.0), "{id}");
         }
@@ -3813,8 +3878,57 @@ mod tests {
         assert_eq!((n1, n2), (Point::new(o1.x + 10.0, o1.y - 5.0), Point::new(o2.x + 10.0, o2.y - 5.0)));
         groups.relayout(&mut wall, "g-1").unwrap();
         let (r1, r2) = origins(&groups);
-        let near = |p: Point, q: Point| (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9;
         assert!(near(r1, n1) && near(r2, n2), "a relayout keeps the moved cells");
+        assert_nested_in_cell(&wall, &groups, "g-2");
+
+        // The nested header moves only its own group, which drops back into
+        // its cell on its own parent...
+        let a_at = at(&wall, "a");
+        let mut drag = groups.drag_start(&wall, "g-2").unwrap();
+        assert_eq!(drag.gid, "g-2");
+        groups.drag_to(&mut wall, &mut drag, 3.0, -2.0);
+        assert_eq!(at(&wall, "a"), a_at, "the outer group stays");
+        groups.drag_end(&mut wall, &drag);
+        groups.drop_group(&mut wall, "g-2", Some("g-1")).unwrap();
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        // ...and on no group comes out where it was dropped.
+        let mut drag = groups.drag_start(&wall, "g-2").unwrap();
+        groups.drag_to(&mut wall, &mut drag, 400.0, 0.0);
+        groups.drag_end(&mut wall, &drag);
+        let dropped = groups.get("g-2").unwrap().origin.unwrap();
+        groups.drop_group(&mut wall, "g-2", None).unwrap();
+        assert_eq!(groups.parent_of("g-2"), None);
+        assert!(near(groups.get("g-2").unwrap().origin.unwrap(), dropped), "stays where dropped");
+        assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
+        assert_filled(&wall, &groups, "g-1");
+        assert_filled(&wall, &groups, "g-2");
+    }
+
+    #[test]
+    fn a_header_dropped_on_another_groups_frame_nests_there_unless_refused() {
+        let (mut wall, mut groups) = two_tiles();
+        wall.add("e", 40, 10);
+        let g3 = groups.create(&mut wall, &["e"], CreateGroupOptions::default()).unwrap();
+        // The target is the frontmost frame under the point, never the
+        // dragged group's own or one it holds.
+        groups.nest(&mut wall, &g3, "g-2").unwrap();
+        let inner = groups.frame_rect(&wall, &g3, 1.0, None).unwrap().unwrap();
+        let outer = groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap();
+        assert_eq!(groups.group_drop_target(&wall, "g-1", inner.centre(), 1.0), Some(g3.clone()));
+        assert_eq!(groups.group_drop_target(&wall, "g-2", inner.centre(), 1.0), None, "its own");
+        assert_eq!(groups.group_drop_target(&wall, "g-2", outer.centre(), 1.0), Some("g-1".to_string()));
+        // Dropped on g-1's frame, g-2 nests there, holding g-3 still.
+        groups.drop_group(&mut wall, "g-2", Some("g-1")).unwrap();
+        assert_eq!(groups.parent_of("g-2"), Some("g-1"));
+        assert_eq!(groups.parent_of(&g3), Some("g-2"));
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        assert_nested_in_cell(&wall, &groups, &g3);
+        // A refused drop (a split) says why and lays the group out again.
+        wall.add("f", 40, 10);
+        let g4 = groups.create(&mut wall, &["f"], CreateGroupOptions { layout: Some(GroupLayout::Split), ..CreateGroupOptions::default() }).unwrap();
+        let err = groups.drop_group(&mut wall, "g-2", Some(&g4)).unwrap_err();
+        assert!(err.message().contains("split"), "{err}");
+        assert_eq!(groups.parent_of("g-2"), Some("g-1"));
         assert_nested_in_cell(&wall, &groups, "g-2");
     }
 
