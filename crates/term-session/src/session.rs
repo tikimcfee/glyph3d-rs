@@ -1148,13 +1148,12 @@ fn session_worker_loop(
                     &mut meta_dirty,
                     wake.as_ref(),
                 );
-                if clear_awaits_frame && coalescer.sync_timed_out(now) {
-                    // Safety timeout elapsed after an outside-frame clear with no `?2026l`
-                    // (e.g. a sync-frame program exited to a plain shell and the user ran
-                    // `clear`): release the hold and stop assuming future clears open frames
-                    // until another DEC 2026 frame is observed.
-                    clear_awaits_frame = false;
-                    uses_sync_frames = false;
+                if coalescer.sync_timed_out(now) {
+                    release_clear_hold_on_safety_timeout(
+                        sync_active,
+                        &mut uses_sync_frames,
+                        &mut clear_awaits_frame,
+                    );
                 }
                 coalescer.record_published(Instant::now());
             }
@@ -1194,6 +1193,23 @@ fn session_worker_loop(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Releases an awaited outside-frame clear hold when the coalescer's `sync_timeout` safety
+/// ceiling fires. Only resets `uses_sync_frames` when no DEC 2026 frame is currently open
+/// (`!sync_active`), so a slow open `?2026h` repaint frame does not forget that the program
+/// uses synchronized output.
+fn release_clear_hold_on_safety_timeout(
+    sync_active: bool,
+    uses_sync_frames: &mut bool,
+    clear_awaits_frame: &mut bool,
+) {
+    if *clear_awaits_frame {
+        *clear_awaits_frame = false;
+        if !sync_active {
+            *uses_sync_frames = false;
         }
     }
 }
@@ -1667,6 +1683,23 @@ mod tests {
         let (mut plain_uses, mut plain_awaiting) = (false, false);
         clear_opens_frame(b"\x1b[2J", false, &mut plain_uses, &mut plain_awaiting);
         assert!(!plain_uses && !plain_awaiting);
+    }
+
+    #[test]
+    fn safety_timeout_drops_uses_sync_only_when_no_frame_is_open() {
+        // Plain shell `clear` after a sync program exited (`sync_active = false`):
+        // drops both `clear_awaits_frame` and `uses_sync_frames`.
+        let (mut uses, mut awaiting) = (true, true);
+        release_clear_hold_on_safety_timeout(false, &mut uses, &mut awaiting);
+        assert!(!awaiting);
+        assert!(!uses);
+
+        // Slow repaint frame already opened `?2026h` (`sync_active = true`):
+        // releases `clear_awaits_frame` but preserves `uses_sync_frames`.
+        let (mut uses, mut awaiting) = (true, true);
+        release_clear_hold_on_safety_timeout(true, &mut uses, &mut awaiting);
+        assert!(!awaiting);
+        assert!(uses, "an open DEC 2026 frame hitting safety timeout must keep uses_sync_frames");
     }
 
     use super::*;
