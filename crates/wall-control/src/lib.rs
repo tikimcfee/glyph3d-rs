@@ -12,11 +12,13 @@
 //! 3. **Same-UID peer check**: Both [`Server`] (on `accept`) and [`Client`] (on `connect`)
 //!    query kernel peer credentials (`getpeereid` on macOS/BSD, `SO_PEERCRED` on Linux)
 //!    and immediately drop/refuse peers whose effective UID differs from [`paths::current_uid`].
-//! 4. **Stale takeover vs live refusal**: When `wall-<namespace>.sock` already exists on
-//!    disk, [`Server::bind`] probes it with `connect()`. If a live server answers, binding
-//!    fails with [`Error::AlreadyRunning`] without unlinking the socket; if the kernel
-//!    reports `ECONNREFUSED` (leftover file from a dead process), the stale socket is
-//!    removed and replaced cleanly.
+//! 4. **Stale takeover vs live refusal**: A [`Server`] holds an exclusive `flock` on
+//!    `wall-<namespace>.sock.lock` for as long as it lives. [`Server::bind`] takes it
+//!    without waiting: held by another process, binding fails with
+//!    [`Error::AlreadyRunning`] whether or not that wall answers; free, no live wall holds
+//!    the namespace, and a socket file left there is stale and replaced. A socket that
+//!    still answers a `connect()` under a free lock (a wall from a build before the lock)
+//!    is left alone too. A lock that cannot be taken is [`Error::Lock`].
 //!
 //! ## Wire protocol
 //! Plain UTF-8 text over a persistent `AF_UNIX` `SOCK_STREAM` connection, usable directly

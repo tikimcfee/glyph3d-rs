@@ -661,7 +661,7 @@ fn a_live_wall_whose_socket_refuses_still_holds_its_namespace() {
     let _next = Server::bind_without_wake(&target).unwrap();
 }
 
-/// A namespace lock that cannot be taken (here a directory in its place) is an
+/// A namespace lock that cannot be taken (here a symlink to itself in its place) is an
 /// error of its own, which the wall refuses to open on, never a free namespace.
 #[test]
 fn a_namespace_lock_that_cannot_be_taken_is_its_own_error() {
@@ -669,7 +669,7 @@ fn a_namespace_lock_that_cannot_be_taken_is_its_own_error() {
     let target = dir.target("unlockable");
     let mut lock = target.resolve_socket().unwrap().into_os_string();
     lock.push(".lock");
-    std::fs::create_dir(&lock).unwrap();
+    std::os::unix::fs::symlink(&lock, &lock).unwrap();
     let bound = Server::bind_without_wake(&target);
     assert!(
         matches!(bound, Err(Error::Lock { .. })),
@@ -677,4 +677,22 @@ fn a_namespace_lock_that_cannot_be_taken_is_its_own_error() {
         bound.as_ref().err()
     );
     assert!(bound.err().unwrap().to_string().contains(".lock"));
+}
+
+/// A lock file this user cannot write (a `sudo` run's, say; here mode `0400`)
+/// still locks: flock needs no write access, so it is opened read-only.
+#[test]
+fn a_lock_file_that_cannot_be_written_still_locks() {
+    let dir = ScratchDir::new();
+    let target = dir.target("readonly");
+    let mut lock = target.resolve_socket().unwrap().into_os_string();
+    lock.push(".lock");
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let first = Server::bind_without_wake(&target).unwrap();
+    assert!(matches!(
+        Server::bind_without_wake(&target),
+        Err(Error::AlreadyRunning { .. })
+    ));
+    drop(first);
 }

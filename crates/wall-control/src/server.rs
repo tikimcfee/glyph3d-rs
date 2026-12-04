@@ -132,12 +132,19 @@ fn lock_namespace(socket_path: &Path, namespace: Option<&str>) -> Result<File, E
     let mut lock_path = socket_path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(&lock_path)
+    // flock needs no write access, so an existing lock file is opened read-only: one a
+    // `sudo` run left, owned by root, still locks. A new one is made readable for that
+    // reason; it holds nothing, and its directory is `0700`.
+    let file = std::fs::File::open(&lock_path)
+        .or_else(|err| match err.kind() {
+            io::ErrorKind::NotFound => std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o644)
+                .open(&lock_path),
+            _ => Err(err),
+        })
         .map_err(|source| Error::Lock {
             path: lock_path.clone(),
             source,
@@ -181,15 +188,23 @@ enum Probe {
 
 /// Connects to `socket_path` on a thread of its own, waiting at most `wait`: a full
 /// listen backlog blocks a connect on Linux, and the namespace lock is held meanwhile.
+/// One probe at a time per process: one still blocked (a stopped wall from before the
+/// lock) answers every later bind as unanswered rather than leave a thread per retry.
 fn probe(socket_path: &Path, wait: Duration) -> Probe {
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return Probe::Unanswered;
+    }
     let (tx, rx) = mpsc::channel();
     let path = socket_path.to_path_buf();
     let spawned = thread::Builder::new()
         .name("wall-control-probe".into())
         .spawn(move || {
             let _ = tx.send(UnixStream::connect(path));
+            IN_FLIGHT.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
         return Probe::Unanswered;
     }
     match rx.recv_timeout(wait) {
