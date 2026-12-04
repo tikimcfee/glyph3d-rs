@@ -117,6 +117,9 @@ pub struct Cli {
     /// Render the terminal wall chrome showcase pattern (with --screenshot PATH)
     #[arg(long)]
     pub wall_chrome_pattern: bool,
+    /// Render a deterministic terminal wall golden layout scene (`split`, `tile`, `fullscreen`, `mixed`; with --screenshot PATH)
+    #[arg(long, value_name = "SCENE")]
+    pub wall_golden: Option<String>,
     /// Replay a recorded terminal byte stream through crates/glyph-vt (with --screenshot PATH)
     #[arg(long, value_name = "PATH")]
     pub wall_replay: Option<PathBuf>,

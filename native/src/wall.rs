@@ -16,6 +16,7 @@ pub mod cell;
 pub mod chrome;
 pub mod describe;
 pub mod glyphs;
+pub mod golden;
 #[cfg(feature = "windowed")]
 pub mod keys;
 pub mod labels;
@@ -67,6 +68,9 @@ pub use renderer::{
     render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
     render_wall_to_png_with_overlay,
 };
+#[cfg(feature = "wgpu")]
+pub use golden::render_wall_golden_offscreen;
+pub use golden::WallGoldenScene;
 #[cfg(feature = "wgpu")]
 pub use replay::render_replay_offscreen;
 pub use shapes::{DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape};

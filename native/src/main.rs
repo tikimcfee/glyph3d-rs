@@ -94,6 +94,7 @@ fn main() {
         | CliCommand::Wall { .. }
         | CliCommand::WallTestPattern { .. }
         | CliCommand::WallChromePattern { .. }
+        | CliCommand::WallGolden { .. }
         | CliCommand::WallReplay { .. } => {
             eprintln!("error: this build has no renderer (the `wgpu` feature is off); it lays out and checks, it does not draw");
             std::process::exit(1);
@@ -172,6 +173,24 @@ fn main() {
             };
             let ctx = pollster::block_on(gpu::init(None));
             wall::render_chrome_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
+        }
+        #[cfg(feature = "wgpu")]
+        CliCommand::WallGolden {
+            scene,
+            emoji_sheet,
+            screenshot,
+            frames,
+        } => {
+            let Some(path) = screenshot else {
+                eprintln!("error: --wall-golden requires --screenshot PATH");
+                std::process::exit(1);
+            };
+            let scene = wall::WallGoldenScene::parse(&scene).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let ctx = pollster::block_on(gpu::init(None));
+            wall::render_wall_golden_offscreen(&ctx, scene, &emoji_sheet, &path, frames);
         }
         #[cfg(feature = "wgpu")]
         CliCommand::WallReplay {
