@@ -755,9 +755,12 @@ pub trait PointerHost {
     fn group_drop_target(&self, _group_id: &str, _world: Point) -> Option<String> {
         None
     }
-    /// Finish a header drag of group `group_id`: nest it in `into`, or, on
-    /// no group, take a nested group out where it was dropped.
-    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>) {}
+    /// Finish a header drag of group `group_id` let go over `into` (the
+    /// frame under the pointer, none of its own): with `nest` (the combo,
+    /// [`crate::chord::nests_group`], held at release) nest it there;
+    /// without, a top-level group stays where it was moved and a nested one
+    /// goes back to its cell over its own parent, or out of it elsewhere.
+    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>, _nest: bool) {}
     /// Move terminal `id` into group `group_id`, out of any group it was in;
     /// whether it moved.
     fn move_into_group(&mut self, _id: &str, _group_id: &str) -> bool {
@@ -1871,10 +1874,12 @@ impl WallPointer {
                         }
                         let delta = self.snap_group_delta(host, &group, dx, dy, event.mods);
                         host.group_drag_to(&group, delta.x, delta.y);
-                        // Over another group's frame its header is lit: the
-                        // drop nests the dragged group there.
+                        // Over another group's frame, with the nest combo
+                        // held, its header is lit: a drop with the combo
+                        // still held nests the dragged group there.
                         let into = host.group_drop_target(&group, world);
-                        host.set_hovered_group(into.as_deref());
+                        let lit = into.as_deref().filter(|_| crate::chord::nests_group(event.mods));
+                        host.set_hovered_group(lit);
                         if let Some(drag) = self.drag.as_mut() {
                             drag.into_group = into;
                         }
@@ -2078,7 +2083,9 @@ impl WallPointer {
                     if drag.into_group.is_some() {
                         host.set_hovered_group(None);
                     }
-                    host.drop_group(&group, drag.into_group.as_deref());
+                    // The combo is read here, at release, whatever started the drag.
+                    let nest = crate::chord::nests_group(event.mods);
+                    host.drop_group(&group, drag.into_group.as_deref(), nest);
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
                 } else {
@@ -2230,7 +2237,11 @@ impl WallPointer {
                 self.update_hover(host, last.x, last.y, event.mods);
             }
         }
-        if event.key == "Control" {
+        let group_drag = matches!(
+            self.drag.as_ref().map(|d| d.payload.kind()),
+            Some(GestureKind::Group)
+        );
+        if event.key == "Control" || (event.key == "Alt" && group_drag) {
             let re_snap = matches!(
                 self.drag.as_ref().map(|d| d.payload.kind()),
                 Some(GestureKind::Press | GestureKind::Resize | GestureKind::Group)
@@ -2245,8 +2256,11 @@ impl WallPointer {
                         y: last.y,
                         button: None,
                         buttons: Buttons::LEFT,
+                        // A group drag keeps ⌥ too: with ⌃ it is the nest
+                        // combo, which lights the header under the pointer.
                         mods: Mods {
                             ctrl: event.mods.ctrl,
+                            alt: group_drag && event.mods.alt,
                             ..Mods::default()
                         },
                         time_ms: 0.0,

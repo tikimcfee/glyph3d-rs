@@ -50,6 +50,12 @@ const MODS_CTRL: Mods = Mods {
     ctrl: true,
     ..MODS_NONE
 };
+/// The combo that, held as a group's header is let go, nests it (`⌃⌥`).
+const MODS_NEST: Mods = Mods {
+    ctrl: true,
+    alt: true,
+    ..MODS_NONE
+};
 const MODS_META: Mods = Mods {
     meta: true,
     ..MODS_NONE
@@ -1268,7 +1274,7 @@ fn two_groups(h: &mut Harness, g2_layout: &str, g2_sizes: Option<(u32, u32)>) ->
 /// A group nests in another by verb: it takes the cell after the outer
 /// group's terminals, its frame a level in and stacked above the outer one.
 /// The outer header drags the whole; the nested header drags it out, and
-/// onto the outer frame (lit) back in. The outer frame's corner resizes
+/// onto the outer frame with the nest combo held (lit) back in. The outer frame's corner resizes
 /// both; `wall.group.unnest` sets it beside, and `wall.group.add` nests it.
 #[test]
 fn a_group_nests_in_another_by_verb_and_comes_back_out() {
@@ -1321,19 +1327,19 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     h.drag_world(grab, away, MODS_NONE);
     assert_eq!(h.wall.groups().parent_of(&g2), None, "dragged out");
     assert!(!rects_overlap(outer_frame(&mut h), h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect));
-    // ...and dropped on the outer frame, that frame's header lit on the way,
-    // it nests again.
+    // ...and dropped on the outer frame with the combo held, that frame's
+    // header lit on the way, it nests again.
     let grab = rect_center(header_of(&mut h, &g2));
     let onto = rect_center(outer_frame(&mut h));
     let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
     let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
     h.wall.pointer_down(&down, &h.screens);
-    let mid = h.ptr(Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5), None, Buttons::LEFT, MODS_NONE);
+    let mid = h.ptr(Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5), None, Buttons::LEFT, MODS_NEST);
     h.wall.pointer_move(&mid, &h.screens);
-    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
     h.wall.pointer_move(&over, &h.screens);
     assert!(h.frame().groups.iter().find(|g| g.id == g1).unwrap().hovered, "the target's header is lit");
-    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "dropped in");
@@ -1377,11 +1383,70 @@ fn a_header_drop_a_split_refuses_puts_the_group_back() {
     let target = frames.iter().find(|g| g.id == g2).unwrap().frame_rect;
     let before = h.wall.terminal_rect(&ids[0]).unwrap();
     let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
-    h.drag_world(grab, rect_center(target), MODS_NONE);
+    h.drag_world_with_move_mods(grab, rect_center(target), MODS_NONE, MODS_NEST);
     assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't nest")), "{:?}", h.wall.notice());
     assert_eq!(h.wall.groups().parent_of(&g1), None);
     let after = h.wall.terminal_rect(&ids[0]).unwrap();
     assert!((after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+/// Only the nest combo held at release nests a dropped group (Ivan,
+/// 2026-12-04): a plain drop over another group's frame moves the group there
+/// with no header lit; the combo held over the frame lights its header and,
+/// still held at release, nests; let go of before the release, it does not.
+#[test]
+fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
+    let mut h = Harness::new();
+    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
+    h.run_ok("wall.snap off");
+    let frame_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().clone();
+    let header_grab = |h: &mut Harness| {
+        let r = frame_of(h, &g2).header_rect;
+        Point::new(r.min_x + 2.0, (r.min_y + r.max_y) * 0.5)
+    };
+    // Plain: moved over g1, nothing lit, not nested.
+    let before = h.wall.terminal_rect(&ids[2]).unwrap();
+    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert!(!frame_of(&mut h, &g1).hovered, "no header lit without the combo");
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(h.wall.groups().parent_of(&g2), None, "a plain drop does not nest");
+    let after = h.wall.terminal_rect(&ids[2]).unwrap();
+    assert!((after.min_x - before.min_x - (onto.x - grab.x)).abs() < 1e-6, "moved: {before:?} -> {after:?}");
+    h.run_ok(&format!("wall.group.move {g2} 300 0"));
+
+    // The combo pressed over g1 with the pointer still, then let go of
+    // before the release: lit while held, not nested.
+    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert!(!frame_of(&mut h, &g1).hovered);
+    h.key_press("Control", "ControlLeft", MODS_CTRL);
+    h.key_press("Alt", "AltLeft", MODS_NEST);
+    assert!(frame_of(&mut h, &g1).hovered, "lit once the combo is pressed");
+    h.key_release("Alt", "AltLeft", MODS_CTRL);
+    assert!(!frame_of(&mut h, &g1).hovered, "unlit once it is let go of");
+    h.key_release("Control", "ControlLeft", MODS_NONE);
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(h.wall.groups().parent_of(&g2), None, "the combo let go of before the drop");
+    h.run_ok(&format!("wall.group.move {g2} 300 0"));
+
+    // Held at release: nests.
+    let (grab, onto) = (header_grab(&mut h), rect_center(frame_of(&mut h, &g1).frame_rect));
+    h.drag_world_with_move_mods(grab, onto, MODS_NONE, MODS_NEST);
+    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "a combo drop nests");
+    assert!(!h.frame().groups.iter().any(|g| g.hovered), "unlit after the drop");
 }
 
 /// Closing a nested group's last terminals gives its cell back to the group

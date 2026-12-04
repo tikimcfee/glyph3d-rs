@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::chord::{
     alt_label, block_select_label, chord_label, copy_label, focus_history_dir,
     focus_history_label, group_cycle_dir, group_cycle_label, is_chord, is_copy_chord,
-    is_paste_chord, snap_invert_label, zoom_wheel_label, zoom_wheel_label_keys, CycleDir,
+    is_paste_chord, nest_group_label, snap_invert_label, zoom_wheel_label, zoom_wheel_label_keys, CycleDir,
     ZoomKey,
 };
 use crate::input::{KeyEvent, Platform};
@@ -605,6 +605,7 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
     let alt = alt_label(platform);
     let block = block_select_label(platform);
     let snap = snap_invert_label(platform);
+    let nest = nest_group_label(platform);
     let g = |section: SectionId, how: String, does: String| Gesture { section, how, does };
     vec![
         g(SectionId::Terminals, "click".into(), "give a terminal the keys".into()),
@@ -646,6 +647,11 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "lasso terminals into the selection (⇧-click toggles one)".into(),
         ),
         g(SectionId::Groups, "drag a group header".into(), "move every member".into()),
+        g(
+            SectionId::Groups,
+            format!("drop a group header with {nest} held"),
+            "nest the group in the one under it (its header lights while held); dropped plainly, a nested group leaves its parent".into(),
+        ),
         g(
             SectionId::Splits,
             "drag the gap between panes".into(),
@@ -1395,6 +1401,21 @@ mod tests {
     use crate::input::Mods;
 
     const DEFAULT_ZOOM_KEYS: &str = "ctrl alt meta";
+
+    #[test]
+    fn the_help_lists_the_nest_combo_for_each_platform() {
+        for (platform, combo) in [(Platform::Mac, "⌃⌥"), (Platform::Other, "Ctrl+Alt")] {
+            let listed = gestures(platform, DEFAULT_ZOOM_KEYS).unwrap();
+            let nest = listed
+                .iter()
+                .find(|g| g.section == SectionId::Groups && g.does.starts_with("nest the group"))
+                .expect("the nest gesture is listed");
+            assert!(nest.how.contains(combo), "{platform:?}: {}", nest.how);
+        }
+        let held = |ctrl, alt, meta| crate::chord::nests_group(Mods { shift: false, ctrl, alt, meta });
+        assert!(held(true, true, false));
+        assert!(!held(false, true, false) && !held(true, false, false) && !held(true, true, true));
+    }
 
     fn chord_key(platform: Platform, code: &str, shift: bool) -> KeyEvent {
         let mut mods = chord_mods(platform);

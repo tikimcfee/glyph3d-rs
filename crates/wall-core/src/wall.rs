@@ -5442,11 +5442,13 @@ impl PointerHost for PointerBridge<'_, '_> {
         core.groups.group_drop_target(&view, group_id, world, zoom)
     }
 
-    fn drop_group(&mut self, group_id: &str, into: Option<&str>) {
+    fn drop_group(&mut self, group_id: &str, into: Option<&str>, nest: bool) {
         let (gid, into) = (group_id.to_owned(), into.map(str::to_owned));
         let core = &mut self.router.context;
         let moved_by = core.ended_group_drag.take();
-        if let Err(err) = core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref(), moved_by)) {
+        if let Err(err) =
+            core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref(), nest, moved_by))
+        {
             core.notify(&format!("couldn't nest {gid}: {}", err.message()));
         }
         core.apply_z_order();
