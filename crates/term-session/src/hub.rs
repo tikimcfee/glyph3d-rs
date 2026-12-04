@@ -112,6 +112,19 @@ struct RoutingTable {
 }
 
 impl RoutingTable {
+    /// Registers `inbox` for `handle`, first handing it the frames stashed for that handle, in
+    /// order. The replay never waits for room: it runs under the routing lock before the
+    /// session thread exists, so nothing could make room ([`SessionInbox::push_unbounded`]).
+    fn install(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
+        self.closed_handles.retain(|&h| h != handle);
+        if let Some(stashed) = self.early.remove(&handle) {
+            for ev in stashed {
+                let _ = inbox.push_unbounded(ev);
+            }
+        }
+        self.inboxes.insert(handle, inbox);
+    }
+
     fn prune_closed_early(&mut self) {
         if self.pending_subscribes == 0 {
             let closed = &self.closed_handles;
@@ -129,13 +142,7 @@ impl PendingSubscribeGuard<'_> {
     fn finish(mut self, handle: u32, inbox: Arc<SessionInbox>) {
         self.armed = false;
         let mut table = self.inner.routing.lock().expect("routing mutex poisoned");
-        table.closed_handles.retain(|&h| h != handle);
-        if let Some(stashed) = table.early.remove(&handle) {
-            for ev in stashed {
-                let _ = inbox.push(ev);
-            }
-        }
-        table.inboxes.insert(handle, inbox);
+        table.install(handle, inbox);
         table.pending_subscribes = table.pending_subscribes.saturating_sub(1);
         table.prune_closed_early();
     }
@@ -838,6 +845,49 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_stash_past_the_inbox_bound_installs_without_a_reader() {
+        // A flooding terminal's frames stashed between subscribe's reply and registration, more
+        // than its inbox holds: installing must hand them all over at once, in order, with no
+        // session thread draining (it starts after), instead of waiting under the routing lock.
+        let mut table = RoutingTable {
+            inboxes: HashMap::new(),
+            early: HashMap::new(),
+            closed_handles: VecDeque::new(),
+            pending_subscribes: 1,
+        };
+        let frames: Vec<Event> = (0..16u64)
+            .map(|seq| Event::Output {
+                handle: 7,
+                seq,
+                bytes: vec![b'y'; 1024],
+            })
+            .collect();
+        table.early.insert(7, frames);
+        let inbox = Arc::new(SessionInbox::new(4096));
+        let (done, installed) = mpsc::channel();
+        let into = Arc::clone(&inbox);
+        thread::spawn(move || {
+            table.install(7, into);
+            let _ = done.send(table);
+        });
+        let table = installed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("installing a stash past the inbox bound waited for a reader");
+        assert!(table.inboxes.contains_key(&7) && table.early.is_empty());
+        let mut out = Vec::new();
+        inbox.drain_batch(&mut out, usize::MAX);
+        let seqs: Vec<u64> = out
+            .iter()
+            .map(|ev| match ev {
+                Event::Output { seq, .. } => *seq,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(seqs, (0..16).collect::<Vec<_>>());
+    }
 
     #[test]
     fn status_wake_sig_ignores_volatile_telemetry_and_detects_structural_changes() {

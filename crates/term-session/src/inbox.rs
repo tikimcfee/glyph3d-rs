@@ -61,6 +61,24 @@ impl SessionInbox {
         true
     }
 
+    /// Pushes `event` without waiting for room, past `max_bytes` if need be. Returns `false` if
+    /// the session was closed. For the hub's replay of frames stashed before the inbox was
+    /// installed: that runs under the routing lock and before the session thread reads, so a
+    /// blocking push there waits for a reader that cannot start and holds up every terminal's
+    /// routing (a flooding terminal's stash once hung the hub this way). The stash only grows
+    /// between a subscribe's reply and its registration, so admitting it whole is bounded.
+    pub(crate) fn push_unbounded(&self, event: Event) -> bool {
+        let weight = event_byte_weight(&event);
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        if guard.closed {
+            return false;
+        }
+        guard.queued_bytes += weight;
+        guard.items.push_back(event);
+        self.not_empty.notify_one();
+        true
+    }
+
     /// Pops up to `budget_bytes` of events without waiting, so the worker can feed `Vt` in
     /// bounded quanta and re-check the coalescing clock between batches.
     pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> bool {
