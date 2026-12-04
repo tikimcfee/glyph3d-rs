@@ -1318,14 +1318,35 @@ fn a_group_nests_in_another_by_verb_and_comes_back_out() {
     }
     assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
 
-    // The nested header drags its group out: dropped on no group it is out
-    // where it lands...
+    // The nested header drags its group: dropped plainly anywhere it goes
+    // back to its cell (beside the outer frame, or over the outer frame
+    // outside its cell); with the grouping key let go of before the drop
+    // too; held at release, out where it lands...
     let header_of = |h: &mut Harness, gid: &str| h.frame().groups.iter().find(|g| g.id == gid).unwrap().header_rect;
     let outer_frame = |h: &mut Harness| h.frame().groups.iter().find(|g| g.id == g1).unwrap().frame_rect;
+    let cell = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
     let grab = rect_center(header_of(&mut h, &g2));
     let away = Point::new(outer_frame(&mut h).max_x + 150.0, grab.y);
-    h.drag_world(grab, away, MODS_NONE);
-    assert_eq!(h.wall.groups().parent_of(&g2), None, "dragged out");
+    let corner = Point::new(outer_frame(&mut h).min_x + 1.0, outer_frame(&mut h).min_y + 1.0);
+    for (to, down, held, up) in [
+        (away, MODS_NONE, MODS_NONE, MODS_NONE),
+        (corner, MODS_NONE, MODS_NONE, MODS_NONE),
+        (away, MODS_NONE, MODS_NEST, MODS_NONE),
+    ] {
+        let (s0, s1) = (h.screen_pt(grab), h.screen_pt(to));
+        let d = h.ptr(s0, Some(Button::Left), Buttons::LEFT, down);
+        h.wall.pointer_down(&d, &h.screens);
+        let m = h.ptr(s1, None, Buttons::LEFT, held);
+        h.wall.pointer_move(&m, &h.screens);
+        let u = h.ptr(s1, Some(Button::Left), Buttons::NONE, up);
+        h.wall.pointer_up(&u, &h.screens);
+        h.pump();
+        assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()), "to {to:?} held {held:?}: snaps back");
+        let now = h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect;
+        assert!((now.min_x - cell.min_x).abs() < 1e-6 && (now.max_y - cell.max_y).abs() < 1e-6, "{cell:?} -> {now:?}");
+    }
+    h.drag_world_with_move_mods(grab, away, MODS_NONE, MODS_NEST);
+    assert_eq!(h.wall.groups().parent_of(&g2), None, "dragged out with the grouping key");
     assert!(!rects_overlap(outer_frame(&mut h), h.frame().groups.iter().find(|g| g.id == g2).unwrap().frame_rect));
     // ...and dropped on the outer frame with the combo held, that frame's
     // header lit on the way, it nests again.

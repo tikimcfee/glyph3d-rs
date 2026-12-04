@@ -647,10 +647,28 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "lasso terminals into the selection (⇧-click toggles one)".into(),
         ),
         g(SectionId::Groups, "drag a group header".into(), "move every member".into()),
+        // The grouping key (Ivan, 2026-12-04): held at release, the only
+        // drop that changes what holds what; a plain drag moves or
+        // rearranges.
         g(
             SectionId::Groups,
-            format!("drop a group header with {nest} held"),
-            "nest the group in the one under it (its header lights while held); dropped plainly, a nested group leaves its parent".into(),
+            format!("{nest} held as a drop lands"),
+            "the grouping key: a plain drag only moves or rearranges".into(),
+        ),
+        g(
+            SectionId::Groups,
+            format!("{nest}+drop a group header on a group"),
+            "nest the group there (its header lights while the key is held)".into(),
+        ),
+        g(
+            SectionId::Groups,
+            format!("{nest}+drop a nested group's header outside"),
+            "unnest it, out where it lands (dropped plainly it goes back to its cell)".into(),
+        ),
+        g(
+            SectionId::Groups,
+            format!("{nest}+drop a terminal outside its group"),
+            "take it out of its group (tile, split or freeform)".into(),
         ),
         g(
             SectionId::Splits,
@@ -1406,11 +1424,13 @@ mod tests {
     fn the_help_lists_the_nest_combo_for_each_platform() {
         for (platform, combo) in [(Platform::Mac, "⌃⌥"), (Platform::Other, "Ctrl+Alt")] {
             let listed = gestures(platform, DEFAULT_ZOOM_KEYS).unwrap();
-            let nest = listed
-                .iter()
-                .find(|g| g.section == SectionId::Groups && g.does.starts_with("nest the group"))
-                .expect("the nest gesture is listed");
-            assert!(nest.how.contains(combo), "{platform:?}: {}", nest.how);
+            for does in ["the grouping key", "nest the group", "unnest it", "take it out of its group"] {
+                let line = listed
+                    .iter()
+                    .find(|g| g.section == SectionId::Groups && g.does.starts_with(does))
+                    .unwrap_or_else(|| panic!("{does}: listed"));
+                assert!(line.how.contains(combo), "{platform:?}: {}", line.how);
+            }
         }
         let held = |ctrl, alt, meta| crate::chord::nests_group(Mods { shift: false, ctrl, alt, meta });
         assert!(held(true, true, false));

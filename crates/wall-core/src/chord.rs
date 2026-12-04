@@ -309,10 +309,11 @@ pub const fn block_select_label(platform: Platform) -> &'static str {
     }
 }
 
-/// Whether `mods`, held as a dragged group's header is let go, nest the group
-/// in the group under the pointer (2026-12-04): `⌃⌥` on macOS, `Ctrl+Alt`
-/// elsewhere, read at release only, so a drag started at the header or by
-/// `⌥` drops the same way. A plain drop moves the group and never nests it.
+/// Whether `mods` are the grouping key (Ivan, 2026-12-04): `⌃⌥` on macOS,
+/// `Ctrl+Alt` elsewhere. Held as a drop lands (read at release only, so a
+/// drag started at a header or by `⌥` drops the same way), it is the only
+/// drop that changes what holds what: nest a group, unnest one, take a
+/// terminal out of its group. A plain drag only moves or rearranges.
 ///
 /// `⇧` alone is the lasso and `⌥` alone drags a split's whole group, so both
 /// are taken. Pressed mid-drag, `⌃` trips no secondary click (that is read

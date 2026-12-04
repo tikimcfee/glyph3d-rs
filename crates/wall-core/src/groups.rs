@@ -989,12 +989,16 @@ impl Groups {
 
     /// Finish dragging group `gid` by its header (after
     /// [`Groups::drag_end`]), let go over group `into`'s frame or none.
-    /// Over its own parent it goes back to its cell. With `nest` (the combo
-    /// held at release, 2026-12-04: a plain drop never nests) it nests in
-    /// `into`; a refused nest puts it back where it was, a nested group in
-    /// its cell and an outermost one moved back by `moved_by`, how far the
-    /// drag took it. Otherwise an outermost group stays where it was moved,
-    /// and a nested one comes out to the top level where it was dropped.
+    ///
+    /// `nest` is the grouping key held at release (`⌃⌥`, Ivan, 2026-12-04):
+    /// the only drop that changes what holds a group. With it, over another
+    /// group it nests there, and over no group a nested one comes out to the
+    /// top level where it was dropped; a refused nest puts it back where it
+    /// was, a nested group in its cell and an outermost one moved back by
+    /// `moved_by`, how far the drag took it. Without it nothing changes
+    /// hands: a nested group goes back to its cell wherever it was dropped,
+    /// and an outermost one stays where it was moved. Over its own parent it
+    /// goes back to its cell either way.
     pub fn drop_group<W: WallHost>(
         &mut self,
         wall: &mut W,
@@ -1015,7 +1019,7 @@ impl Groups {
                     return Err(err);
                 }
             }
-            _ => {
+            None if nest => {
                 let Some(parent) = parent else {
                     return Ok(());
                 };
@@ -1028,6 +1032,9 @@ impl Groups {
                 self.relayout_stale(wall)?;
                 self.sync_bars(wall);
             }
+            // A plain drop: a nested group back in its cell.
+            _ if parent.is_some() => self.relayout(wall, gid)?,
+            _ => {}
         }
         Ok(())
     }
@@ -3956,12 +3963,19 @@ mod tests {
         groups.drag_end(&mut wall, &drag);
         groups.drop_group(&mut wall, "g-2", Some("g-1"), true, None).unwrap();
         assert_nested_in_cell(&wall, &groups, "g-2");
-        // ...and on no group comes out where it was dropped.
+        // ...dropped plainly on no group, back into its cell too...
+        let mut drag = groups.drag_start(&wall, "g-2").unwrap();
+        groups.drag_to(&mut wall, &mut drag, 400.0, 0.0);
+        groups.drag_end(&mut wall, &drag);
+        groups.drop_group(&mut wall, "g-2", None, false, None).unwrap();
+        assert_eq!(groups.parent_of("g-2"), Some("g-1"), "a plain drop never unnests");
+        assert_nested_in_cell(&wall, &groups, "g-2");
+        // ...and with the grouping key held, out where it was dropped.
         let mut drag = groups.drag_start(&wall, "g-2").unwrap();
         groups.drag_to(&mut wall, &mut drag, 400.0, 0.0);
         groups.drag_end(&mut wall, &drag);
         let dropped = groups.get("g-2").unwrap().origin.unwrap();
-        groups.drop_group(&mut wall, "g-2", None, false, None).unwrap();
+        groups.drop_group(&mut wall, "g-2", None, true, None).unwrap();
         assert_eq!(groups.parent_of("g-2"), None);
         assert!(near(groups.get("g-2").unwrap().origin.unwrap(), dropped), "stays where dropped");
         assert_eq!(cells_of(&groups, "g-1"), ["a", "b"]);
