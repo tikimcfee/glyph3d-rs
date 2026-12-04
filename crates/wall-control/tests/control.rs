@@ -548,3 +548,88 @@ fn wallctl_binary_runs_single_verbs_refusals_and_stdin_batches() {
     assert!(err_stdout.contains("ERR: unknown command 'wall.bad'. Try 'help'.\n"));
     assert!(err_stdout.contains("OK: ok-after\n"));
 }
+
+/// Two walls finding the same dead socket at once (its wall killed, or between
+/// a dropping wall's close and unlink): exactly one binds, the other is refused
+/// as `AlreadyRunning`, and the path is the winner's. Without a lock around
+/// the probe, remove and bind, both could remove and bind, and two walls held
+/// one namespace.
+#[test]
+fn two_binds_racing_over_a_dead_socket_leave_exactly_one_wall() {
+    let dir = ScratchDir::new();
+    let target = dir.target("race");
+    let sock_path = target.resolve_socket().unwrap();
+    for round in 0..200 {
+        create_dead_stream_socket(&sock_path).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (barrier, target) = (Arc::clone(&barrier), target.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    Server::bind_without_wake(&target)
+                })
+            })
+            .collect();
+        let results: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
+        let bound: Vec<&Server> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let refused = results
+            .iter()
+            .filter(|r| matches!(r, Err(Error::AlreadyRunning { .. })))
+            .count();
+        assert_eq!(
+            (bound.len(), refused),
+            (1, 1),
+            "round {round}: {:?}",
+            results
+                .iter()
+                .map(|r| r.as_ref().err().map(|e| e.to_string()))
+                .collect::<Vec<_>>()
+        );
+        // The path reaches the wall that bound.
+        let mut client = Client::connect(&target).unwrap();
+        client.request("ping").unwrap();
+        assert_eq!(
+            bound[0]
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .line(),
+            "ping"
+        );
+        drop(client);
+        drop(results);
+        assert!(
+            std::fs::symlink_metadata(&sock_path).is_err(),
+            "round {round}"
+        );
+    }
+}
+
+/// A wall whose socket path another wall has since taken (moved over it)
+/// drops promptly and leaves the other wall's socket alone. It used to wake
+/// its accept thread by connecting to the path, which reached the other wall,
+/// and then wait on its own accept thread for good.
+#[test]
+fn a_wall_dropped_after_its_path_was_taken_returns_and_leaves_the_new_socket() {
+    let dir = ScratchDir::new();
+    let target = dir.target("moved");
+    let sock_path = target.resolve_socket().unwrap();
+    let old = Server::bind_without_wake(&target).unwrap();
+    let aside = Target::socket(dir.path.join("wall-aside.sock"));
+    let new = Server::bind_without_wake(&aside).unwrap();
+    std::fs::rename(aside.resolve_socket().unwrap(), &sock_path).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        drop(old);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dropping a wall whose path was taken waited on its accept thread");
+    let mut client = Client::connect(&target).unwrap();
+    client.request("still-there").unwrap();
+    assert_eq!(
+        new.recv_timeout(Duration::from_secs(5)).unwrap().line(),
+        "still-there"
+    );
+}

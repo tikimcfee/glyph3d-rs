@@ -1,14 +1,15 @@
 //! Control socket server owned by the native wall window.
 
+use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::paths::{current_uid, ensure_socket_parent, verify_peer_uid, Target};
 use crate::wire::{read_request_line, write_reply_frame, Error, InboundLine, MAX_REQUEST_BYTES};
@@ -93,9 +94,12 @@ impl ServerBuilder {
         let owner_uid = current_uid();
         ensure_socket_parent(&socket_path, owner_uid)?;
 
-        let listener = bind_or_replace_stale(&socket_path, self.target.namespace_name())?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        let bound_ino = std::fs::symlink_metadata(&socket_path)?.ino();
+        let (listener, bound_ino) = {
+            let _lock = lock_socket_path(&socket_path)?;
+            let listener = bind_or_replace_stale(&socket_path, self.target.namespace_name())?;
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+            (listener, std::fs::symlink_metadata(&socket_path)?.ino())
+        };
 
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -116,6 +120,24 @@ impl ServerBuilder {
             accept_thread: Some(accept_thread),
         })
     }
+}
+
+/// Takes the exclusive lock beside `socket_path` (`<socket>.lock`, `0600`, never
+/// removed) that every bind and every drop of a socket at that path holds while it
+/// probes, removes or binds. Without it two walls finding one dead socket could both
+/// remove and bind it, and a dropping wall's close-then-unlink left a gap in which
+/// another wall's fresh socket could be taken for its stale one.
+fn lock_socket_path(socket_path: &Path) -> io::Result<File> {
+    let mut lock_path = socket_path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn bind_or_replace_stale(
@@ -254,8 +276,10 @@ fn handle_client(
 
 /// Local Unix-socket control server owned by the wall application.
 ///
-/// Dropping [`Server`] signals its accept loop to stop, wakes `accept()`, joins the
-/// accept thread, and unlinks its socket file (verified by inode).
+/// Dropping [`Server`] signals its accept loop to stop and, under the path's lock,
+/// while the path is still its own socket (by inode), wakes `accept()` through it
+/// and unlinks it, then joins the accept thread. A path another wall has taken is
+/// left alone, and the accept thread is detached rather than waited on.
 pub struct Server {
     socket_path: PathBuf,
     bound_ino: u64,
@@ -310,17 +334,27 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // Unblock the accept thread's blocking `listener.accept()` call immediately.
-        // If the socket path was removed externally or connect is blocked, detach
-        // rather than hanging teardown.
-        if UnixStream::connect(&self.socket_path).is_ok() {
-            if let Some(handle) = self.accept_thread.take() {
-                let _ = handle.join();
+        let mut wake = None;
+        {
+            let _lock = lock_socket_path(&self.socket_path).ok();
+            let ours = std::fs::symlink_metadata(&self.socket_path)
+                .is_ok_and(|meta| meta.ino() == self.bound_ino);
+            if ours {
+                // Our own listener is still open, so this lands in its backlog and
+                // unblocks its `accept()`. Unlinking before the listener closes leaves
+                // no moment in which the path refuses as a stale socket would.
+                wake = UnixStream::connect(&self.socket_path).ok();
+                let _ = std::fs::remove_file(&self.socket_path);
             }
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path) {
-            if meta.ino() == self.bound_ino {
-                let _ = std::fs::remove_file(&self.socket_path);
+        // Wait for the accept thread only when it was woken, and not for good.
+        if let (Some(handle), Some(_wake)) = (self.accept_thread.take(), wake) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
             }
         }
     }
