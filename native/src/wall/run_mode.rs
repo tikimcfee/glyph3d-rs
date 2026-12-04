@@ -173,7 +173,13 @@ pub fn takeover_requested() -> bool {
 /// and this waits up to [`QUIT_WAIT`] for it to go, its reply or not
 /// (2026-12-04: at load ~12 the old wall did not answer within the 5 s read
 /// timeout, `Resource temporarily unavailable`, was taken for refusing, and
-/// then left after the successor had given up).
+/// then left after the successor had given up). The socket asked is
+/// remembered by its inode: if another wall binds the path first (two
+/// switches at once), the one asked has gone and another has taken the
+/// namespace over, and this gives up rather than wait out [`QUIT_WAIT`] on a
+/// wall that is not leaving. Whichever successor binds first stays: neither
+/// knows which switch was asked for last, and asking the winner to quit in
+/// turn made the loser of the race the one that stayed.
 pub fn take_over(
     target: &wall_control::Target,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -181,20 +187,33 @@ pub fn take_over(
     take_over_within(target, wake, TAKEOVER_WAIT, QUIT_WAIT)
 }
 
+/// A socket file's `(dev, inode)`: which wall's socket a path names.
+type SocketId = (u64, u64);
+
 fn take_over_within(
     target: &wall_control::Target,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     ask_wait: Duration,
     quit_wait: Duration,
 ) -> Result<wall_control::Server, String> {
+    use std::os::unix::fs::MetadataExt;
+    // The socket file's identity, to tell the wall asked from one bound after it.
+    let socket_id = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
     let started = Instant::now();
     // Held open until the old wall has gone: its reply, if it comes, lands here.
-    let mut asked: Option<(wall_control::Client, Instant)> = None;
+    let mut asked: Option<(wall_control::Client, Instant, Option<SocketId>)> = None;
     let mut last_try: Option<Instant> = None;
     let mut last_note = started;
     loop {
         if asked.is_none() && last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             last_try = Some(Instant::now());
+            // Read before connecting and again once asked: a socket that changed
+            // in between is not known to be the one asked.
+            let before = target.resolve_socket().ok().and_then(|p| socket_id(&p));
             match wall_control::Client::connect(target) {
                 Ok(mut client) => {
                     let _ = client.set_timeout(Some(Duration::from_secs(5)));
@@ -203,7 +222,10 @@ fn take_over_within(
                             log::warn!(
                                 "asked the wall being replaced to quit; waiting for it to leave"
                             );
-                            asked = Some((client, Instant::now()));
+                            let after = socket_id(client.socket_path());
+                            let id = before.filter(|_| after == before);
+                            asked = Some((client, Instant::now(), id));
+                            last_note = Instant::now();
                         }
                         Err(e) => log::warn!(
                             "could not ask the wall being replaced to quit (trying again): {e}"
@@ -216,6 +238,15 @@ fn take_over_within(
         match wall_control::Server::bind(target, wake.clone()) {
             Ok(server) => return Ok(server),
             Err(wall_control::Error::AlreadyRunning { path, .. }) => {
+                if let Some((_, _, id)) = &asked {
+                    let now_id = socket_id(&path);
+                    if id.is_some() && now_id.is_some() && now_id != *id {
+                        return Err(format!(
+                            "the wall asked to quit has gone, and another wall took {} over first; it stays",
+                            path.display()
+                        ));
+                    }
+                }
                 match &asked {
                     None if started.elapsed() >= ask_wait => {
                         return Err(format!(
@@ -224,14 +255,14 @@ fn take_over_within(
                             ask_wait.as_secs()
                         ));
                     }
-                    Some((_, at)) if at.elapsed() >= quit_wait => {
+                    Some((_, at, _)) if at.elapsed() >= quit_wait => {
                         return Err(format!(
                             "the wall holding {} was asked to quit and did not leave within {} s",
                             path.display(),
                             quit_wait.as_secs()
                         ));
                     }
-                    Some((_, at)) if last_note.elapsed() >= Duration::from_secs(10) => {
+                    Some((_, at, _)) if last_note.elapsed() >= Duration::from_secs(10) => {
                         last_note = Instant::now();
                         log::warn!(
                             "the wall being replaced has app.quit and is still leaving ({} s)",
@@ -285,6 +316,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(asked.as_deref(), Ok("app.quit"));
         assert!(took.is_ok(), "{:?}", took.err());
+    }
+
+    /// Two switches at once: the wall asked quits and another successor binds
+    /// before this one can. This one gives up at once, leaving the other wall
+    /// be, instead of waiting out the quit allowance for a wall already gone.
+    #[test]
+    fn a_takeover_gives_up_when_another_wall_binds_after_the_one_it_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/g3d-tkb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("wall-tkb.sock");
+        let target = wall_control::Target::socket(&path);
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        let other_wake = wake.clone();
+        let (path2, dir2) = (path.clone(), dir.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let racer = std::thread::spawn(move || {
+            let first = old
+                .recv_timeout(Duration::from_secs(5))
+                .map(|r| r.line().to_string());
+            // The other successor: bound aside, then moved over the path in one
+            // step, so this one never sees the path free in between.
+            let aside = dir2.join("wall-tkb-aside.sock");
+            let other =
+                wall_control::Server::bind(&wall_control::Target::socket(&aside), other_wake)
+                    .unwrap();
+            std::fs::rename(&aside, &path2).unwrap();
+            drop(old);
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            let second = other.try_recv().map(|r| r.line().to_string());
+            (first, second)
+        });
+        let took = take_over_within(
+            &target,
+            wake,
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        );
+        let _ = done_tx.send(());
+        let (first, second) = racer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first.as_deref(), Ok("app.quit"));
+        assert_eq!(second, None, "the wall that bound first was asked to quit");
+        let err = took
+            .err()
+            .expect("took the namespace from the wall that bound first");
+        assert!(err.contains("took") && err.contains("over first"), "{err}");
     }
 
     #[test]
