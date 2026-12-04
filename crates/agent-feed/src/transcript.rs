@@ -1200,7 +1200,6 @@ fn run_line_follow(
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1233,7 +1232,6 @@ mod tests {
 
     fn write_stub(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -1351,7 +1349,7 @@ mod tests {
         let scratch = Scratch::new("unwritten");
         let stub = scratch.0.join("agent");
         write_stub(&stub, "#!/bin/sh\necho 'should not run' >&2; exit 1\n");
-        let cli = AgentCli::new(&stub);
+        let cli = AgentCli::shell_script(&stub);
 
         let missing = scratch.0.join("not-yet.jsonl");
         let mut live_sess = SessionInfo {
@@ -1417,7 +1415,7 @@ mod tests {
             pid = pid_file.display(),
         );
         write_stub(&stub, &script);
-        (AgentCli::new(&stub), pid_file, args_log)
+        (AgentCli::shell_script(&stub), pid_file, args_log)
     }
 
     fn append_event_line(path: &Path, make_json_with_at: impl FnOnce(u64) -> String) -> u64 {
@@ -1636,7 +1634,7 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
         let follower = TranscriptFollower::open(
-            AgentCli::new(&stub),
+            AgentCli::shell_script(&stub),
             SessionInfo {
                 session_id: "s-err".to_string(),
                 harness: "claude".to_string(),
@@ -1679,7 +1677,7 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
         let follower = LineFollower::start(
-            AgentCli::new(&stub),
+            AgentCli::shell_script(&stub),
             "/tmp/fake.jsonl",
             Some(4),
             move || {

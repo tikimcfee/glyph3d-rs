@@ -1199,7 +1199,6 @@ fn run_fleet_loop(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -1231,7 +1230,6 @@ mod tests {
 
     fn write_stub(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -1674,7 +1672,7 @@ mod tests {
             &format!("#!/bin/sh\ncat '{}'\nexec sleep 60\n", stream.display()),
         );
 
-        let follower = FleetFollower::start(AgentCli::new(&stub), FleetOptions::default(), || {});
+        let follower = FleetFollower::start(AgentCli::shell_script(&stub), FleetOptions::default(), || {});
         wait_until("the removed line folded", || {
             follower
                 .snapshot()
@@ -1732,7 +1730,7 @@ mod tests {
             max_backoff: Duration::from_millis(400),
             ..FleetOptions::default()
         };
-        let follower = FleetFollower::start(AgentCli::new(&stub), opts, move || {
+        let follower = FleetFollower::start(AgentCli::shell_script(&stub), opts, move || {
             wakes_cb.fetch_add(1, AtomicOrdering::SeqCst);
         });
 
@@ -1789,7 +1787,7 @@ mod tests {
             max_backoff: Duration::from_millis(40),
             ..FleetOptions::default()
         };
-        let follower = FleetFollower::start(AgentCli::new(&stub), opts, || {});
+        let follower = FleetFollower::start(AgentCli::shell_script(&stub), opts, || {});
         wait_until("the feed down with its fleet kept", || {
             follower.down_since().is_some() && follower.snapshot().gen == 1
         });
@@ -1843,7 +1841,7 @@ mod tests {
             max_backoff: Duration::from_millis(80),
         };
 
-        let follower = FleetFollower::start(AgentCli::new(&stub), opts, move || {
+        let follower = FleetFollower::start(AgentCli::shell_script(&stub), opts, move || {
             wakes_cb.fetch_add(1, AtomicOrdering::SeqCst);
         });
 
