@@ -15,6 +15,8 @@ pub mod menus;
 pub mod agent_view;
 // The buttons on a terminal's title bar, and the bar across the top of the window.
 pub mod bar_buttons;
+// A framed card (title, key/value rows, bars, actions) and a wrapping grid of them.
+pub mod card;
 pub mod palette;
 // The grips on a panel's edges: drag to resize, double-click for the default.
 pub mod resize;

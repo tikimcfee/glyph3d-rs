@@ -36,6 +36,8 @@ pub(crate) const HOVER_ROW_BG: egui::Color32 = egui::Color32::from_rgb(0x1b, 0x2
 pub(crate) const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x0b, 0x0d, 0x13);
 pub(crate) const BTN_ON_BG: egui::Color32 = egui::Color32::from_rgb(0x1d, 0x23, 0x30);
 pub(crate) const NOTICE_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x18, 0x21);
+/// A bar's unfilled track (the Fleet panel's bars, a card's).
+pub(crate) const BAR_TRACK_BG: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x20, 0x2c);
 
 /// Opaque `#0e1118` (as the help panel's): the JS panel's 97 % let a bright
 /// terminal behind the window ghost through its text on the wall's
