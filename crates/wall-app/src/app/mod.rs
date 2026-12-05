@@ -273,6 +273,12 @@ struct App {
     /// animation throttling) so a transient surface timeout never tears down the Fleet feed and
     /// an idle Wayland/X11 wall can never get stuck hidden waiting for a redraw.
     window_occluded: bool,
+    /// How many times the OS reported the window covered since it opened (`app.where`'s
+    /// `window` line), so a smoke run that was covered is told apart from a real failure.
+    times_covered: u32,
+    /// `GLYPH_WALL_VISIBILITY=always` (smoke scripts): the agents feed runs as if the window
+    /// were visible, even when it is covered or minimised. Off by default.
+    agents_ignore_visibility: bool,
     wakes: Arc<WakeGate>,
     perf: crate::perf::WallPerf,
     /// Active OS dead-key or IME preedit composition string (`WindowEvent::Ime(Ime::Preedit)`).
@@ -545,6 +551,9 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Focused(focused) => self.focused(focused),
             WindowEvent::Occluded(occluded) => {
+                if occluded && !self.window_occluded {
+                    self.times_covered += 1;
+                }
                 self.occluded = occluded;
                 self.window_occluded = occluded;
                 self.sync_agents_visibility();
@@ -868,6 +877,18 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         starting_termd: false,
         occluded: false,
         window_occluded: false,
+        times_covered: 0,
+        agents_ignore_visibility: match pump::agents_ignore_visibility(
+            std::env::var_os("GLYPH_WALL_VISIBILITY")
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+        ) {
+            Ok(ignore) => ignore,
+            Err(warning) => {
+                eprintln!("{warning}");
+                false
+            }
+        },
         wakes: Arc::new(WakeGate::default()),
         perf: crate::perf::WallPerf::from_env(),
         ime_preedit: None,

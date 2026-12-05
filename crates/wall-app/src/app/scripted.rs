@@ -383,6 +383,7 @@ impl App {
             }
             ScriptCommand::Where => {
                 self.draw(false);
+                let window_line = self.window_where_line();
                 match &mut self.wall {
                     Some(wall) => {
                         let described = wall.frame();
@@ -414,6 +415,8 @@ impl App {
                             out.push('\n');
                             out.push_str(&fp.where_line(wall));
                         }
+                        out.push('\n');
+                        out.push_str(&window_line);
                         out.push_str(&format!(
                             "\ntermd state={} left={} says={}",
                             wall.termd().state().as_str(),

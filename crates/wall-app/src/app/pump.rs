@@ -187,7 +187,7 @@ impl App {
         let mut agents_changed = false;
         let mut agents_ui_relevant = false;
         let now_ms = self.now_ms();
-        let visible = self.is_window_visible();
+        let visible = self.agents_see_window();
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
             if agents.has_open_views(wall) {
                 if let Some(Terminals::Live(sessions)) = &self.terms {
@@ -237,11 +237,33 @@ impl App {
         )
     }
 
+    /// Whether the agents feed takes the window as visible: it is, or
+    /// `GLYPH_WALL_VISIBILITY=always` says to act as if it were.
+    fn agents_see_window(&self) -> bool {
+        self.agents_ignore_visibility || self.is_window_visible()
+    }
+
+    /// `app.where`'s `window` line: the window's visibility now, how many times it has been
+    /// covered since it opened, and whether the agents feed follows it.
+    pub(super) fn window_where_line(&self) -> String {
+        format!(
+            "window visible={} occluded={} covered={} agents_feed={}",
+            u8::from(self.is_window_visible()),
+            u8::from(self.window_occluded),
+            self.times_covered,
+            if self.agents_ignore_visibility {
+                "always"
+            } else {
+                "window"
+            }
+        )
+    }
+
     /// Push window visibility transitions to [`WallAgents`] immediately (without waiting for a
     /// redraw) so minimising or occluding an idle wall tears down pixel-only feeds at once and
     /// restoring visibility kicks off its single fresh read right away.
     pub(super) fn sync_agents_visibility(&mut self) {
-        let visible = self.is_window_visible();
+        let visible = self.agents_see_window();
         let now_ms = self.now_ms();
         let mut agents_changed = false;
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
@@ -258,6 +280,23 @@ impl App {
             self.apply_effects();
             self.ui_epoch += 1;
         }
+    }
+}
+
+/// `GLYPH_WALL_VISIBILITY`'s value: `always` keeps the agents feed running while the window is
+/// covered or minimised, for smoke scripts on a person's desktop, where any window may cover
+/// theirs; unset, empty or `window` leaves the feed following the window. Any other value is
+/// an `Err` with the warning to print: the caller falls back to following the window, so a
+/// typo is said out loud rather than bringing back a covered smoke's failures in silence.
+pub(super) fn agents_ignore_visibility(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("window") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("always") => Ok(true),
+        Some(v) => Err(format!(
+            "wall: GLYPH_WALL_VISIBILITY={v:?} is not `always` or `window`; \
+             the agents feed follows the window (it stops while the window is covered)"
+        )),
     }
 }
 
@@ -278,5 +317,24 @@ mod tests {
         assert!(!window_is_visible(false, true, false));
         assert!(!window_is_visible(false, false, true));
         assert!(!window_is_visible(true, true, true));
+    }
+
+    #[test]
+    fn only_glyph_wall_visibility_always_keeps_the_agents_feed_on_a_hidden_window() {
+        assert_eq!(agents_ignore_visibility(Some("always")), Ok(true));
+        assert_eq!(agents_ignore_visibility(Some("ALWAYS")), Ok(true));
+        assert_eq!(agents_ignore_visibility(Some(" always ")), Ok(true));
+        assert_eq!(agents_ignore_visibility(None), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some("")), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some("window")), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some(" Window ")), Ok(false));
+        // Anything else is said out loud, naming the value and what the wall does instead.
+        for typo in ["alwyas", "yes", "1", "true", "always,"] {
+            let warning = agents_ignore_visibility(Some(typo)).expect_err(typo);
+            assert!(
+                warning.contains(&format!("{typo:?}")) && warning.contains("follows the window"),
+                "{typo}: {warning}"
+            );
+        }
     }
 }

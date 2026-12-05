@@ -19,6 +19,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 # shellcheck source=lib/fresh-exec.sh
 source "$REPO_ROOT/tools/lib/fresh-exec.sh"
+# shellcheck source=lib/window-note.sh
+source "$REPO_ROOT/tools/lib/window-note.sh"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
@@ -34,6 +36,9 @@ fi
 D="/tmp/g3d-graph-$$"
 mkdir -m 700 -p "$D/bin" "$D/data"
 export G3D_TERMD_DIR="$D"
+# Covered or minimised, the window keeps its agents feed: anything on a person's desktop
+# may cover it mid-run, and the checks read the feed (`window_note` says when it was).
+export GLYPH_WALL_VISIBILITY="always"
 VIEW="$D/data/view.json"
 EVENTS="$D/data/events.jsonl"
 
@@ -226,6 +231,7 @@ fi
 
 echo ""
 fresh_exec_report
+window_note "$WALLCTL" "$NS"
 echo "=== GRAPH SMOKE SUMMARY: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 echo "PNGs saved under: $SHOT_DIR"
 [[ "$FAIL_COUNT" -eq 0 ]]
