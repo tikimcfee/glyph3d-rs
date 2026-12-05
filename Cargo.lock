@@ -1886,6 +1886,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-library"
+version = "0.1.0"
+dependencies = [
+ "glyph-config",
+ "glyph-scene-data",
+ "glyph-scene-graph",
+]
+
+[[package]]
 name = "glyph-scene-data"
 version = "0.1.0"
 dependencies = [
@@ -1950,6 +1959,7 @@ dependencies = [
  "glyph-field-derived",
  "glyph-font",
  "glyph-gpu",
+ "glyph-library",
  "glyph-scene-data",
  "glyph-scene-graph",
  "glyph-text",

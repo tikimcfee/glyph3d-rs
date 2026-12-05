@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use super::book::{contain_fit, deck_slot, splay_grid, splay_slot, Fit, SplayDims};
 
-pub use crate::config::{Form, Sort, Stack};
+pub use glyph_config::{Form, Sort, Stack};
 
 /// Every dial the scheme reads (`[library]` in config/defaults.toml).
 #[derive(Clone, Copy, Debug, PartialEq)]

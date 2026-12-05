@@ -7,9 +7,6 @@ use std::collections::HashMap;
 
 use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
-use crate::scene_data::{GroupRow, MeshInstance};
-use crate::spatial_scene::SpatialScene;
-
 use super::book::{contain_fit, deck_slot, ease_k, ease_step, splay_grid, splay_slot, SplayDims};
 use super::plan::{
     build_tree, flow_boxes, ordered_pack, plan, slot_for, sort_books, stack_extent, Form, LibFile,
@@ -358,7 +355,7 @@ fn library_verbs_parse_and_refuse() {
     assert!(LibraryVerb::parse("form", &["open"]).is_err());
     assert!(LibraryVerb::parse("library-sort", &["size", "up"]).is_err());
     assert!(
-        crate::scene_data::parse_verb("page-next").is_ok(),
+        glyph_scene_data::parse_verb("page-next").is_ok(),
         "--verb reaches the library parser"
     );
 }
@@ -368,7 +365,7 @@ fn library_verbs_parse_and_refuse() {
 /// files under their mounts.
 fn attached(
     files: &[LibFile],
-    s: &crate::config::LibrarySettings,
+    s: &glyph_config::LibrarySettings,
 ) -> (Library, NodeTables, NodeHandle) {
     let mut lib = Library::new(files.to_vec(), s);
     let mut t = NodeTables::default();
@@ -393,187 +390,13 @@ fn attached(
     (lib, t, root)
 }
 
-/// The old binding, rebuilt in bevy for the comparison: the hierarchy as
-/// `Library::build` spawned it until 2026-10-10 (root → dir → volume →
-/// sheet → face plate / mount → file card), every node's Transform taken
-/// from the tree's LOCAL row, then bevy's propagation, `sync_all_to_group_
-/// rows` and its mesh extraction — what the renderer drew from.
-fn bevy_reference(
-    lib: &Library,
-    t: &NodeTables,
-    tints: &[[f32; 3]],
-) -> (Vec<GroupRow>, Vec<MeshInstance>) {
-    use bevy_transform::components::Transform;
-    use glam::{Quat, Vec3};
-    let n = lib.nodes.as_ref().unwrap();
-    let tf = |h: NodeHandle| {
-        let l = t.local(h).unwrap();
-        let q = l.rotation;
-        Transform {
-            translation: Vec3::from(l.translation),
-            rotation: Quat::from_xyzw(q[0], q[1], q[2], q[3]),
-            scale: Vec3::splat(l.scale),
-        }
-    };
-    let mut scene = SpatialScene::new();
-    let root = scene.spawn_root("library_root");
-    let mut dir_e = Vec::new();
-    let mut vol_e = Vec::new();
-    for (d, dp) in lib.plan.dirs.iter().enumerate() {
-        let parent = dp.parent.map_or(root, |i| dir_e[i]);
-        let e = scene.spawn_child(parent, tf(n.dir[d]), "dir");
-        dir_e.push(e);
-        vol_e.push(n.volume[d].map(|v| scene.spawn_child(e, tf(v), "volume")));
-    }
-    for (i, fp) in lib.plan.files.iter().enumerate() {
-        let sheet = scene.spawn_child(vol_e[fp.dir].unwrap(), tf(n.sheet[i]), "sheet");
-        if let Some(face) = &lib.face {
-            let (pw, ph) = (face.size[0], face.size[1]);
-            scene.spawn_plate(
-                sheet,
-                "lib:face",
-                Transform::from_xyz(0.0, 0.0, -face.gap),
-                [pw, ph],
-                [-pw / 2.0, -ph / 2.0],
-                face.color,
-            );
-        }
-        let mount = scene.spawn_child(sheet, tf(n.mount[i]), "mount");
-        scene.spawn_file_card(
-            mount,
-            format!("f{i}"),
-            "",
-            i as u32,
-            tf(n.file[i]),
-            ([0.0; 3], [1.0; 3]),
-            tints[i],
-        );
-    }
-    scene.update_transforms();
-    let mut rows: Vec<GroupRow> = tints
-        .iter()
-        .map(|t| GroupRow::tinted([0.0; 3], *t))
-        .collect();
-    scene.sync_all_to_group_rows(&mut rows);
-    (rows, scene.mesh_draws().quads.clone())
-}
-
-/// The rows and faces the tree resolves, against bevy's, bit for bit.
-fn assert_tree_matches_bevy(lib: &Library, t: &NodeTables, tints: &[[f32; 3]], what: &str) {
-    let n = lib.nodes.as_ref().unwrap();
-    let (want_rows, want_faces) = bevy_reference(lib, t, tints);
-    let got_rows = crate::library::seated_rows(t, n, tints);
-    for (i, (g, w)) in got_rows.iter().zip(&want_rows).enumerate() {
-        let (gb, wb): (&[u32; 24], &[u32; 24]) =
-            (bytemuck::cast_ref(&g.cols), bytemuck::cast_ref(&w.cols));
-        assert_eq!(
-            gb[..16],
-            wb[..16],
-            "{what}: file {i}'s group row (cols 0-3): tree {:?} bevy {:?}",
-            &g.cols[..4],
-            &w.cols[..4]
-        );
-    }
-    let spec = lib.face.as_ref().expect("the default settings draw faces");
-    let got_faces: Vec<MeshInstance> = n
-        .sheet
-        .iter()
-        .map(|&s| crate::scene_data::face_instance(&t.world(s).unwrap().0, spec))
-        .collect();
-    assert_eq!(
-        got_faces.len(),
-        want_faces.len(),
-        "{what}: one face per sheet, in file order"
-    );
-    for (i, (g, w)) in got_faces.iter().zip(&want_faces).enumerate() {
-        assert_eq!(
-            bytemuck::bytes_of(g),
-            bytemuck::bytes_of(w),
-            "{what}: face {i}: tree {g:?} bevy {w:?}"
-        );
-    }
-}
-
-/// The library on the transform tree (2026-10-10) draws what the bevy
-/// hierarchy drew: every file's group row and every page face, bit for
-/// bit, seated, mid-ease, settled after a page turn and a form change, and
-/// after a directory drag and a file drag. Both sum each translation root
-/// first; every other step is a product with 1 or a sum with 0 — so this
-/// holds exactly, and the frame resolve (the same bits as the chain walk,
-/// glyph-scene-graph's `tests/resolve.rs`) uploads the same rows and faces
-/// (`glyph_scene::faces::tests`, read back from the device).
-#[test]
-fn the_tree_resolves_the_rows_bevy_composed() {
-    let s = &crate::config::settings().library;
-    let files = vec![
-        file("a.rs", 41.3, 17.9),
-        file("src/b.rs", 512.7, 1033.1),
-        file("src/c.rs", 3.1, 1.25),
-        file("src/deep/x/y.py", 97.0, 211.6),
-        file("src/deep/z.md", 13.37, 900.0),
-        file("docs/readme.md", 77.7, 66.6),
-        file("docs/n.txt", 0.0, 0.0),
-    ];
-    let tints: Vec<[f32; 3]> = (0..files.len())
-        .map(|i| [0.1 * i as f32, 0.5, 0.9])
-        .collect();
-    let (mut lib, mut t, _root) = attached(&files, s);
-    assert_tree_matches_bevy(&lib, &t, &tints, "seated");
-    // A whole-library form change: every dir and sheet eases.
-    lib.form(&t, None, FormCmd::Set(Form::Splay));
-    for frame in 0..9 {
-        let tick = lib.tick(&mut t, 1.0 / 60.0).expect("animating");
-        assert!(tick.nodes_moved > 0);
-        if frame % 4 == 0 {
-            assert_tree_matches_bevy(&lib, &t, &tints, &format!("splay frame {frame}"));
-        }
-    }
-    while lib
-        .tick(&mut t, 1.0 / 60.0)
-        .is_some_and(|k| k.still_animating)
-    {}
-    assert_tree_matches_bevy(&lib, &t, &tints, "splay settled");
-    // A directory drag: one local row, the world delta in its parent's frame.
-    let zone = lib.zone_node("dir:src/deep").expect("a zone per directory");
-    let d = t
-        .parent_world(zone)
-        .unwrap()
-        .world_delta_to_local([13.25, -7.5, 0.125]);
-    let l = t.local(zone).unwrap();
-    t.set_local(
-        zone,
-        Similarity {
-            translation: [
-                l.translation[0] + d[0],
-                l.translation[1] + d[1],
-                l.translation[2] + d[2],
-            ],
-            ..l
-        },
-    )
-    .unwrap();
-    // A file drag under its scaled mount (E10, through the tree).
-    let f = lib.nodes.as_ref().unwrap().file[1];
-    let d = t
-        .parent_world(f)
-        .unwrap()
-        .world_delta_to_local([2.5, 1.0, 0.0]);
-    t.set_local(f, Similarity::from_translation(d)).unwrap();
-    assert_tree_matches_bevy(&lib, &t, &tints, "after the drags");
-    lib.page(&t, None, Page::Next);
-    for _ in 0..5 {
-        lib.tick(&mut t, 1.0 / 60.0);
-    }
-    assert_tree_matches_bevy(&lib, &t, &tints, "mid page turn, dragged");
-}
-
 /// The scene binding, without a GPU: a file's world is the composition of
 /// the plan (dir → volume → sheet slot → mount fit), a page turn writes only
 /// its own volume's sheets (the local rows the resolve starts from), and the ease
 /// lands every sheet on its new slot.
 #[test]
 fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
-    let s = &crate::config::settings().library;
+    let s = &glyph_config::settings().library;
     let files = vec![
         file("d/a.rs", 50.0, 70.0),
         file("d/b.rs", 10.0, 10.0),
@@ -663,7 +486,7 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
 /// its twin does.
 #[test]
 fn a_dragged_directory_keeps_its_place_through_every_replan() {
-    let s = &crate::config::settings().library;
+    let s = &glyph_config::settings().library;
     let files = vec![
         file("a.rs", 41.3, 17.9),
         file("src/b.rs", 512.7, 1033.1),
@@ -688,7 +511,7 @@ fn a_dragged_directory_keeps_its_place_through_every_replan() {
             match *cmd {
                 "page" => drop(l.page(t, None, Page::Next)),
                 "form" => drop(l.form(t, None, FormCmd::Toggle)),
-                _ => drop(l.set_stack(t, crate::library::plan::Stack::Y)),
+                _ => drop(l.set_stack(t, super::plan::Stack::Y)),
             }
             for _ in 0..4 {
                 l.tick(t, 1.0 / 60.0);

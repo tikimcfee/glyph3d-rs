@@ -1,0 +1,13 @@
+[package]
+name = "glyph-library"
+version = "0.1.0"
+edition = "2021"
+description = "3D library layout scheme (books, shelves, rolodex volumes, animated easing) over glyph-scene-graph."
+
+[dependencies]
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-scene-data = { path = "../glyph-scene-data" }
+glyph-scene-graph = { path = "../glyph-scene-graph" }
+
+[lints]
+workspace = true

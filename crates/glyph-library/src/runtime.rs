@@ -31,7 +31,7 @@ use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
 use super::book::{ease_k, ease_step};
 use super::plan::{build_tree, plan, DirNode, Form, LibFile, Opts, Plan, Sort, Stack, VolumeState};
-pub use crate::scene_data::{FaceSpec, FormCmd, Page};
+pub use glyph_scene_data::{FaceSpec, FormCmd, Page};
 
 /// What one animation step did and cost.
 #[derive(Clone, Debug, Default)]
@@ -100,7 +100,7 @@ impl Library {
     /// Plan the library, seated (no easing: a library is laid down settled,
     /// as the JS `seatAll` did). Nothing exists in any node table until
     /// [`Library::attach`] or [`Library::insert_nodes`].
-    pub fn new(files: Vec<LibFile>, settings: &crate::config::LibrarySettings) -> Self {
+    pub fn new(files: Vec<LibFile>, settings: &glyph_config::LibrarySettings) -> Self {
         let opts = Opts::from_settings(settings);
         let tree = build_tree(&files);
         let volumes = HashMap::new();
@@ -539,7 +539,7 @@ impl Library {
 }
 
 impl Opts {
-    pub fn from_settings(s: &crate::config::LibrarySettings) -> Self {
+    pub fn from_settings(s: &glyph_config::LibrarySettings) -> Self {
         Opts {
             page_w: f64::from(s.page_w),
             page_h: f64::from(s.page_h),
