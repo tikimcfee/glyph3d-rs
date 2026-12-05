@@ -104,10 +104,6 @@ pub const MUTATION_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// on the 10-minute safety ceiling (`A1`).
 const MUTATION_TERM_GRACE: Duration = Duration::from_secs(5);
 
-/// Post-exit pipe drain window for a completed mutation before reporting that a leaked child held
-/// stdout/stderr open and output was dropped.
-const MUTATION_PIPE_DRAIN_WAIT: Duration = Duration::from_secs(2);
-
 /// Grace period for a healthy in-flight `agent manage view` read to finish cleanly on
 /// `stop_follow` before the worker cancels and kills it (`500ms`).
 const STOP_READ_JOIN_GRACE: Duration = Duration::from_millis(500);
@@ -137,9 +133,6 @@ pub struct WallAgentsOptions {
     /// SIGTERM-before-SIGKILL grace period for interrupted mutations (defaults to [`MUTATION_TERM_GRACE`]).
     #[cfg(test)]
     pub mutation_term_grace: Duration,
-    /// Post-exit pipe drain window for mutations (defaults to [`MUTATION_PIPE_DRAIN_WAIT`]).
-    #[cfg(test)]
-    pub mutation_pipe_drain: Duration,
     /// Test-only delay injected after a read thread pushes its `*Done` message and calls
     /// `cvar.notify_one()`, right before returning from the thread closure, so regression tests
     /// can deterministically force the worker to wake while `handle.is_finished()` is still false.
@@ -159,8 +152,6 @@ impl Default for WallAgentsOptions {
             mutation_timeout: MUTATION_ACTION_TIMEOUT,
             #[cfg(test)]
             mutation_term_grace: MUTATION_TERM_GRACE,
-            #[cfg(test)]
-            mutation_pipe_drain: MUTATION_PIPE_DRAIN_WAIT,
             #[cfg(test)]
             post_read_notify_delay: Duration::ZERO,
         }
@@ -2890,50 +2881,112 @@ enum ActionExecMode {
     /// Read-only dry-run: bounded by `view_read_timeout` (15 s) with immediate kill on timeout.
     BoundedRead { timeout: Duration },
     /// Mutating action (prune, backup, approve/deny, task/decision/friction, remote SSH, etc.):
-    /// never SIGKILLed at 15 s and NEVER signalled on wall shutdown (the child sits in its own
-    /// process group and finishes cleanly after the wall closes). Only the long 10-minute safety
-    /// ceiling sends `SIGTERM` first with a grace period before escalating to `SIGKILL` on the
-    /// whole process group, reaping the leader, and reporting `"interrupted, state unknown"` (`A1`).
+    /// stdout/stderr go to private unlinked temp files (no pipes, so closing the wall never
+    /// triggers SIGPIPE/EPIPE and a daemonized `ssh ControlPersist` master holding stderr open
+    /// never blocks EOF or hides real error text), never SIGKILLed at 15 s, and never signalled
+    /// on wall shutdown. Only the long 10-minute safety ceiling sends `SIGTERM` first with a
+    /// grace period before escalating to `SIGKILL` on the whole process group, reaping the
+    /// leader, and reporting `"interrupted, state unknown"` (`A1`).
     Mutation {
         timeout: Duration,
         term_grace: Duration,
-        pipe_drain: Duration,
     },
 }
 
-/// Read a child pipe to EOF while capping the bytes retained in memory at `max_bytes` (continuing
-/// to drain any remainder so the child never receives `SIGPIPE`).
-fn read_pipe_capped(mut pipe: impl std::io::Read, max_bytes: usize) -> (String, bool) {
-    let mut kept = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 4096];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(kept.len());
-                if remaining > 0 {
-                    let take = remaining.min(n);
-                    kept.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
+fn format_timeout_duration(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{}ms", d.as_millis())
+    } else {
+        format!("{}s", d.as_secs())
+    }
+}
+
+/// Private (`0o600`, `O_CLOEXEC`) temp file used to capture a mutating child's stdout or stderr.
+///
+/// On Unix the path is unlinked immediately after `O_CREAT | O_EXCL` creation:
+/// - If the wall exits while the mutation is still running, the child's inherited fd continues
+///   writing to the unlinked inode with zero `SIGPIPE`/`EPIPE`, and the kernel reclaims the inode
+///   automatically when the child finishes (zero orphan temp files).
+/// - If a daemonized grandchild (such as an `ssh ControlPersist` master) keeps stderr open after
+///   the leader exits, reading from the regular file returns all written bytes immediately with
+///   zero blocking and zero leaked reader threads.
+struct MutationCaptureFile {
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl MutationCaptureFile {
+    fn create(tag: &str) -> std::io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for retry in 0..16u32 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("g3d-wall-mut-{pid}-{seq}-{retry}-{tag}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            match opts.open(&path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        return Ok(Self { file });
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Ok(Self { file, path });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for mutation output",
+        ))
     }
-    let mut text = String::from_utf8_lossy(&kept).into_owned();
-    if truncated {
-        if !text.ends_with('\n') && !text.is_empty() {
-            text.push('\n');
+
+    fn stdio_for_child(&self) -> std::io::Result<Stdio> {
+        self.file.try_clone().map(Stdio::from)
+    }
+
+    /// Seek to byte 0 and read at most `max_bytes` from the capture file, appending a truncation
+    /// marker if more bytes were written.
+    fn read_capped(&mut self, max_bytes: usize) -> String {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if self.file.seek(SeekFrom::Start(0)).is_err() {
+            return String::new();
         }
-        text.push_str("… (output truncated)");
+        let mut buf = Vec::new();
+        let limit = (max_bytes as u64).saturating_add(1);
+        let _ = self.file.by_ref().take(limit).read_to_end(&mut buf);
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        let mut text = String::from_utf8_lossy(&buf).into_owned();
+        if truncated {
+            if !text.ends_with('\n') && !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("… (output truncated)");
+        }
+        text
     }
-    (text, truncated)
+}
+
+#[cfg(not(unix))]
+impl Drop for MutationCaptureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn format_action_control_reply(label: &str, result: &Result<String, String>) -> CommandReply {
@@ -2964,12 +3017,13 @@ fn format_action_control_reply(label: &str, result: &Result<String, String>) -> 
 
 /// Run an `agent` action command according to its [`ActionExecMode`]:
 /// - `BoundedRead` (dry-run prune) uses the bounded 15 s `run_view_process` path (`V3`).
-/// - `Mutation` (real prune, backup, approve/deny, task/decision/friction, remote SSH) never gets
-///   SIGKILLed at 15 s and is never signalled on wall shutdown (closing the wall leaves a running
-///   action in its own process group to finish). Only on the 10-minute safety ceiling does it send
-///   `SIGTERM` first with a grace period, then `SIGKILL` the whole process group (even if the
-///   leader exited early leaving children behind), reap the leader, and report
-///   `"interrupted, state unknown"` (`A1`).
+/// - `Mutation` (real prune, backup, approve/deny, task/decision/friction, remote SSH) redirects
+///   stdout/stderr to private unlinked temp files (zero `SIGPIPE`/`EPIPE` on wall exit, zero
+///   blocking on a daemonized `ssh ControlPersist` grandchild holding stderr open, zero reader
+///   threads), never gets SIGKILLed at 15 s, and is never signalled on wall shutdown. Only on the
+///   10-minute safety ceiling does it send `SIGTERM` first with a grace period, then `SIGKILL` the
+///   whole process group (even if the leader exited early leaving children behind), reap the
+///   leader, and report `"interrupted, state unknown"` (`A1`).
 fn run_action_process(
     cli: &ManagerAgentCli,
     args: &[String],
@@ -2998,18 +3052,28 @@ fn run_action_process(
         ActionExecMode::Mutation {
             timeout,
             term_grace,
-            pipe_drain,
         } => {
             let Some(agent) = cli.agent.as_deref() else {
                 return Err("no agent binary configured".to_string());
             };
+            let mut out_cap = MutationCaptureFile::create("out")
+                .map_err(|e| format!("{label}: could not create stdout temp file: {e}"))?;
+            let mut err_cap = MutationCaptureFile::create("err")
+                .map_err(|e| format!("{label}: could not create stderr temp file: {e}"))?;
+            let child_stdout = out_cap
+                .stdio_for_child()
+                .map_err(|e| format!("{label}: could not clone stdout temp file: {e}"))?;
+            let child_stderr = err_cap
+                .stdio_for_child()
+                .map_err(|e| format!("{label}: could not clone stderr temp file: {e}"))?;
+
             let mut cmd = Process::new(agent);
             cmd.args(&cli.prefix_args)
                 .args(args)
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stdout(child_stdout)
+                .stderr(child_stderr);
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt as _;
@@ -3020,63 +3084,68 @@ fn run_action_process(
                 .map_err(|e| format!("couldn't run {}: {e}", agent.display()))?;
             let child_pid = child.id();
 
-            let (out_tx, out_rx) = std::sync::mpsc::channel();
-            let (err_tx, err_rx) = std::sync::mpsc::channel();
-            let stdout_pipe = child.stdout.take().expect("piped stdout");
-            let stderr_pipe = child.stderr.take().expect("piped stderr");
-            let _out_reader = thread::spawn(move || {
-                let _ = out_tx.send(read_pipe_capped(stdout_pipe, MAX_PRUNE_PREVIEW_BYTES));
-            });
-            let _err_reader = thread::spawn(move || {
-                let _ = err_tx.send(read_pipe_capped(stderr_pipe, MAX_PRUNE_PREVIEW_BYTES));
-            });
-
             let start = Instant::now();
             loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let out_res = out_rx.recv_timeout(pipe_drain);
-                        let err_res = err_rx.recv_timeout(pipe_drain);
-                        if status.success() {
-                            return match out_res {
-                                Ok((stdout, _)) => Ok(stdout),
-                                Err(_) => {
-                                    Ok("(output dropped: stdout pipe stayed open)".to_string())
-                                }
-                            };
-                        }
-                        let stderr = match err_res {
-                            Ok((s, _)) => s,
-                            Err(_) => "(stderr dropped: pipe stayed open)".to_string(),
-                        };
-                        let stdout = match out_res {
-                            Ok((s, _)) => s,
-                            Err(_) => "(stdout dropped: pipe stayed open)".to_string(),
-                        };
-                        let why = if !stderr.trim().is_empty() {
-                            stderr.trim()
-                        } else if !stdout.trim().is_empty() {
-                            stdout.trim()
-                        } else {
-                            "agent command failed"
-                        };
-                        return Err(why.to_string());
-                    }
-                    Ok(None) => {}
+                #[cfg(unix)]
+                let exited = match child_exited_without_reaping(child_pid) {
+                    Ok(done) => done,
                     Err(e) => {
-                        terminate_and_reap_mutation_child(
-                            &mut child, child_pid, term_grace, &out_rx, &err_rx,
-                        );
+                        if e.raw_os_error() == Some(libc::ECHILD) {
+                            return Err(format!("{label} wait failed: {e}"));
+                        }
+                        let _ =
+                            terminate_and_reap_mutation_child(&mut child, child_pid, term_grace);
                         return Err(format!("{label} wait failed: {e}"));
                     }
+                };
+                #[cfg(not(unix))]
+                let mut reaped_status: Option<std::process::ExitStatus> = None;
+                #[cfg(not(unix))]
+                let exited = match child.try_wait() {
+                    Ok(Some(status)) => {
+                        reaped_status = Some(status);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(e) => {
+                        let _ =
+                            terminate_and_reap_mutation_child(&mut child, child_pid, term_grace);
+                        return Err(format!("{label} wait failed: {e}"));
+                    }
+                };
+                if exited {
+                    #[cfg(unix)]
+                    let status = child
+                        .wait()
+                        .map_err(|e| format!("{label} reap failed: {e}"))?;
+                    #[cfg(not(unix))]
+                    let status = reaped_status.expect("exited non-unix child has status");
+                    let stdout = out_cap.read_capped(MAX_PRUNE_PREVIEW_BYTES);
+                    let stderr = err_cap.read_capped(MAX_PRUNE_PREVIEW_BYTES);
+                    if status.success() {
+                        return Ok(stdout);
+                    }
+                    let why = if !stderr.trim().is_empty() {
+                        stderr.trim()
+                    } else if !stdout.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        "agent command failed"
+                    };
+                    return Err(why.to_string());
                 }
                 if start.elapsed() >= timeout {
-                    terminate_and_reap_mutation_child(
-                        &mut child, child_pid, term_grace, &out_rx, &err_rx,
-                    );
+                    if let Err(e) =
+                        terminate_and_reap_mutation_child(&mut child, child_pid, term_grace)
+                    {
+                        return Err(format!(
+                            "{label}: timed out after {} (terminate failed: {e}; state unknown)",
+                            format_timeout_duration(timeout)
+                        ));
+                    }
                     return Err(format!(
-                        "{label}: timed out after {}s (interrupted, state unknown)",
-                        timeout.as_secs()
+                        "{label}: timed out after {} (interrupted, state unknown)",
+                        format_timeout_duration(timeout)
                     ));
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -4171,54 +4240,48 @@ fn kill_process_group(pid: u32) {
 fn kill_process_group(_pid: u32) {}
 
 /// Gracefully interrupt an in-flight mutating action that exceeded its safety ceiling (`A1`):
-/// send `SIGTERM` to the entire process group first, wait up to `grace` (polling leader exit
-/// without reaping via `WNOWAIT` so `pgid` remains kernel-reserved and checking stdout/stderr
-/// pipe closure so lingering children such as `ssh` still get the grace window even if the
-/// leader exited), then `SIGKILL` the process group and reap the leader.
+/// verify the leader is still an un-reaped child via `WNOWAIT` (if `ECHILD`, fail without
+/// signalling `-pgid`), send `SIGTERM` to the entire process group first, wait out `grace` so
+/// the leader and any descendants (such as `ssh` children) can exit cleanly, then `SIGKILL`
+/// `-pgid` while `child` is still un-reaped (`pgid` reserved) and reap the leader.
 fn terminate_and_reap_mutation_child(
     child: &mut std::process::Child,
     pid: u32,
     grace: Duration,
-    out_rx: &std::sync::mpsc::Receiver<(String, bool)>,
-    err_rx: &std::sync::mpsc::Receiver<(String, bool)>,
-) {
+) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
+        // Confirm `pid` is still our un-reaped child before signalling `-pgid`. On `ECHILD`,
+        // `pgid` is no longer reserved by this child and MUST NOT be signalled.
+        if let Err(e) = child_exited_without_reaping(pid) {
+            if e.raw_os_error() == Some(libc::ECHILD) {
+                return Err(e);
+            }
+        }
         signal_process_group(pid, libc::SIGTERM);
         let deadline = Instant::now() + grace;
-        let mut out_closed = false;
-        let mut err_closed = false;
         while Instant::now() < deadline {
-            if !out_closed {
-                match out_rx.try_recv() {
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        out_closed = true;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            if let Err(e) = child_exited_without_reaping(pid) {
+                if e.raw_os_error() == Some(libc::ECHILD) {
+                    return Err(e);
                 }
-            }
-            if !err_closed {
-                match err_rx.try_recv() {
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        err_closed = true;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            let leader_exited = child_exited_without_reaping(pid).unwrap_or(true);
-            if leader_exited && out_closed && err_closed {
-                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         // Always SIGKILL the whole process group while `child` is still un-reaped (`WNOWAIT`),
         // so lingering descendants (e.g. `ssh` children whose leader exited) cannot survive.
+        if let Err(e) = child_exited_without_reaping(pid) {
+            if e.raw_os_error() == Some(libc::ECHILD) {
+                return Err(e);
+            }
+        }
         kill_process_group(pid);
     }
     #[cfg(not(unix))]
-    let _ = (pid, grace, out_rx, err_rx);
+    let _ = (pid, grace);
     let _ = child.kill();
     let _ = child.wait();
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -4686,17 +4749,6 @@ impl WorkerState {
         #[cfg(not(test))]
         {
             MUTATION_TERM_GRACE
-        }
-    }
-
-    fn mutation_pipe_drain(&self) -> Duration {
-        #[cfg(test)]
-        {
-            self.opts.mutation_pipe_drain
-        }
-        #[cfg(not(test))]
-        {
-            MUTATION_PIPE_DRAIN_WAIT
         }
     }
 
@@ -6291,7 +6343,6 @@ impl WorkerState {
                     ActionExecMode::Mutation {
                         timeout: self.mutation_timeout(),
                         term_grace: self.mutation_term_grace(),
-                        pipe_drain: self.mutation_pipe_drain(),
                     }
                 } else {
                     ActionExecMode::BoundedRead {
@@ -6370,7 +6421,6 @@ impl WorkerState {
                 let read_timeout = self.view_read_timeout();
                 let mutation_timeout = self.mutation_timeout();
                 let mutation_term_grace = self.mutation_term_grace();
-                let mutation_pipe_drain = self.mutation_pipe_drain();
                 let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
                 let inbox = Arc::clone(&self.inbox);
                 let control = Arc::clone(&self.control);
@@ -6462,7 +6512,6 @@ impl WorkerState {
                             ActionExecMode::Mutation {
                                 timeout: mutation_timeout,
                                 term_grace: mutation_term_grace,
-                                pipe_drain: mutation_pipe_drain,
                             }
                         } else {
                             ActionExecMode::BoundedRead {
@@ -11499,16 +11548,18 @@ mod tests {
         agents.shutdown();
     }
 
-    /// Round-4 + Round-5 regression suite:
+    /// Round-4 + Round-5 + Round-6 regression suite:
     /// - Read-only `--dry-run` keeps the 15 s `view_read_timeout` bound.
     /// - Mutating actions outlive `view_read_timeout` and cap large stdout (`output truncated`).
-    /// - A completed mutation whose child kept stdout open reports `(output dropped: ...)` instead
-    ///   of plain `ok`.
-    /// - A mutation exceeding the safety ceiling receives `SIGTERM` first, AND even when its
-    ///   leader exits on `SIGTERM`, any lingering child in its process group (e.g. an `ssh` child
-    ///   ignoring `SIGTERM`) is still `SIGKILL`ed after `term_grace` and the leader is reaped.
-    /// - Closing the wall (`agents.shutdown()`) does NOT signal a running mutation — it finishes
-    ///   cleanly in its own process group.
+    /// - An `ssh ControlPersist`-style grandchild holding stderr open still yields the real stderr
+    ///   text immediately (no pipe EOF stall, no dropped error, no leaked reader thread).
+    /// - A mutation exceeding the safety ceiling prints sub-second ms (not `0s`), sends `SIGTERM`
+    ///   first, and still `SIGKILL`s lingering children in `-pgid` after `term_grace` even when
+    ///   the leader exited on `SIGTERM`.
+    /// - Closing all wall-side handles while a mutation keeps writing to stdout/stderr never
+    ///   triggers `SIGPIPE`/`EPIPE`, and `agents.shutdown()` leaves a running mutation to finish.
+    /// - `terminate_and_reap_mutation_child` on an already-reaped child (`ECHILD`) fails cleanly
+    ///   without signalling `-pgid`.
     /// - `ControlReplyGuard::drop` distinguishes a panicked action thread from wall shutdown.
     #[test]
     fn mutations_outlive_view_read_timeout_and_interrupt_with_sigterm_first() {
@@ -11545,8 +11596,9 @@ mod tests {
                      case \" $* \" in\n\
                        *' --dry-run '*) sleep 0.45; echo 'dry-run too slow' ;;\n\
                        *' 8d '*)\n\
+                         echo 'real ssh error: permission denied' >&2\n\
                          (sleep 0.45) &\n\
-                         exit 0\n\
+                         exit 1\n\
                          ;;\n\
                        *' 7d '*)\n\
                          trap 'echo got_sigterm > \"{term}\"; exit 0' TERM\n\
@@ -11559,6 +11611,7 @@ mod tests {
                          trap 'echo got_sigterm > \"{sterm}\"; exit 1' TERM\n\
                          echo $$ > '{spid}'\n\
                          sleep 0.25\n\
+                         echo 'progress after shutdown'\n\
                          echo finished_after_shutdown > '{sdone}'\n\
                          exit 0\n\
                          ;;\n\
@@ -11581,7 +11634,6 @@ mod tests {
         opts.view_read_timeout = Duration::from_millis(120);
         opts.mutation_timeout = Duration::from_millis(450);
         opts.mutation_term_grace = Duration::from_millis(180);
-        opts.mutation_pipe_drain = Duration::from_millis(100);
         let mut wall = Wall::in_memory(RulesOptions::default());
         let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
 
@@ -11602,19 +11654,25 @@ mod tests {
         );
         assert!(backup_reply.text.len() <= MAX_PRUNE_PREVIEW_BYTES + 256);
 
-        // 3. Mutation whose grandchild keeps stdout open past `mutation_pipe_drain` reports
-        //    dropped output explicitly rather than plain `ok`.
-        let leaked_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 8");
+        // 3. `ssh ControlPersist`-style grandchild holding stderr open after leader exits:
+        //    temp-file capture returns the REAL stderr immediately without blocking on EOF.
+        let ssh_start = Instant::now();
+        let ssh_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 8");
         assert!(
-            !leaked_reply.is_err() && leaked_reply.text.contains("output dropped"),
-            "open stdout pipe on completed mutation must say output was dropped, got: {leaked_reply:?}"
+            ssh_reply.is_err() && ssh_reply.text.contains("real ssh error: permission denied"),
+            "held-open grandchild stderr must still yield the real error text, got: {ssh_reply:?}"
+        );
+        assert!(
+            ssh_start.elapsed() < Duration::from_millis(350),
+            "held-open grandchild stderr must not block waiting for pipe EOF (took {:?})",
+            ssh_start.elapsed()
         );
 
-        // 4. Mutation exceeding `mutation_timeout` (safety ceiling):
+        // 4. Mutation exceeding `mutation_timeout` (450 ms safety ceiling):
         //    - Worker stays unblocked for concurrent control verbs while it runs.
-        //    - On ceiling, SIGTERM hits leader first (`got_sigterm`), AND even though leader
-        //      exits immediately on SIGTERM, the lingering child ignoring SIGTERM is STILL
-        //      SIGKILLed after `term_grace` and leader is reaped.
+        //    - Sub-second ceiling prints `450ms` (not `0s`).
+        //    - SIGTERM hits leader first (`got_sigterm`), AND even though leader exits on SIGTERM,
+        //      the lingering child ignoring SIGTERM is STILL SIGKILLed after `term_grace`.
         let (prune_tx, prune_rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
         let lookup = wall_core::wall::screen_lookup(|_| None);
         agents.run_control_verb_with_screens(&mut wall, "wall.fleet.prune 7", &lookup, move |r| {
@@ -11648,9 +11706,9 @@ mod tests {
             .expect("ceiling-timed-out mutation must answer control reply");
         assert!(
             prune_reply.is_err()
-                && prune_reply.text.contains("timed out")
+                && prune_reply.text.contains("timed out after 450ms")
                 && prune_reply.text.contains("interrupted, state unknown"),
-            "expected ceiling timeout + unknown state, got: {prune_reply:?}"
+            "expected sub-second ms timeout + unknown state, got: {prune_reply:?}"
         );
         assert_eq!(
             fs::read_to_string(&term_file).unwrap_or_default().trim(),
@@ -11663,8 +11721,48 @@ mod tests {
             "both leader ({leader_pid}) and lingering child ({child_pid}) must be terminated and reaped"
         );
 
-        // 5. Closing the wall (`agents.shutdown()`) does NOT signal an in-flight mutation — it
-        //    finishes cleanly in its own process group.
+        // 5a. Simulate wall exit closing EVERY fd the wall holds while the child keeps writing
+        //     progress to both stdout and stderr: with unlinked temp files (not pipes), the child
+        //     never receives SIGPIPE/EPIPE and completes with status 0.
+        let gate_file = scratch.0.join("wall-closed.gate");
+        let write_done_file = scratch.0.join("write-after-close.done");
+        let out_cap = MutationCaptureFile::create("test-out").unwrap();
+        let err_cap = MutationCaptureFile::create("test-err").unwrap();
+        let mut writer_cmd = Process::new("/bin/sh");
+        writer_cmd
+            .arg("-c")
+            .arg(format!(
+                "while [ ! -f '{gate}' ]; do sleep 0.01; done\n\
+                 i=0\n\
+                 while [ $i -lt 100 ]; do\n\
+                   echo \"stdout-progress-$i\" || exit 41\n\
+                   echo \"stderr-progress-$i\" >&2 || exit 42\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 echo survived_wall_exit > '{done}'\n",
+                gate = gate_file.display(),
+                done = write_done_file.display(),
+            ))
+            .stdin(Stdio::null())
+            .stdout(out_cap.stdio_for_child().unwrap())
+            .stderr(err_cap.stdio_for_child().unwrap());
+        let mut writer_child = writer_cmd.spawn().unwrap();
+        // Drop both wall-side handles before letting the child write (simulating wall exit).
+        drop(out_cap);
+        drop(err_cap);
+        fs::write(&gate_file, "closed").unwrap();
+        let writer_status = writer_child.wait().unwrap();
+        assert!(
+            writer_status.success(),
+            "child writing to stdout/stderr after wall drops its fds must not hit SIGPIPE/EPIPE: {writer_status:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&write_done_file).unwrap().trim(),
+            "survived_wall_exit"
+        );
+
+        // 5b. Closing the wall (`agents.shutdown()`) does NOT signal an in-flight mutation — it
+        //     finishes cleanly in its own process group.
         let (sd_tx, sd_rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
         agents.run_control_verb_with_screens(&mut wall, "wall.fleet.prune 9", &lookup, move |r| {
             let _ = sd_tx.send(r);
@@ -11688,7 +11786,29 @@ mod tests {
         );
         let _ = sd_rx.recv_timeout(Duration::from_secs(2));
 
-        // 6. ControlReplyGuard::drop distinguishes a panicked thread from wall shutdown.
+        // 6. ECHILD safety: once a child has been reaped, `terminate_and_reap_mutation_child`
+        //    returns `Err(ECHILD)` without signalling `-pgid`.
+        #[cfg(unix)]
+        {
+            let mut short_child = Process::new("/bin/sh")
+                .arg("-c")
+                .arg("exit 0")
+                .spawn()
+                .unwrap();
+            let reaped_pid = short_child.id();
+            let _ = short_child.wait().unwrap();
+            let res = terminate_and_reap_mutation_child(
+                &mut short_child,
+                reaped_pid,
+                Duration::from_millis(50),
+            );
+            assert!(
+                res.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(libc::ECHILD),
+                "reaped child must return ECHILD without signalling -pgid, got: {res:?}"
+            );
+        }
+
+        // 7. ControlReplyGuard::drop distinguishes a panicked thread from wall shutdown.
         let (panic_tx, panic_rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
         let guard = ControlReplyGuard::new(move |r| {
             let _ = panic_tx.send(r);
