@@ -14,6 +14,7 @@ use wall_core::keymap::{search_help, HelpGroup};
 
 use crate::panels::resize::{self, ResizeSpec, ResizeState};
 use crate::panels::theme::{BORDER_COLOR, BTN_ON_BG, FIELD_BG};
+use crate::panels::{clamp_float_pos, handle_head_drag, HeadDragSpec, HeadDragState};
 
 // Opaque #0e1118 on linear-blended sRGB targets so bright terminal borders behind
 // the panel do not ghost through (`config/defaults.toml` [wall] panel_opacity note).
@@ -102,12 +103,6 @@ const fn current_platform() -> Platform {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HeadDrag {
-    grab_offset: egui::Vec2,
-    current_pos: egui::Pos2,
-}
-
 /// Persistent view state for the help panel between frames.
 #[derive(Clone, Debug, Default)]
 pub struct HelpPanelState {
@@ -118,7 +113,7 @@ pub struct HelpPanelState {
     last_search_rect: Option<egui::Rect>,
     /// Current search box text (`query` in `wall/HelpPanel.jsx`).
     pub query: String,
-    drag: Option<HeadDrag>,
+    head_drag: HeadDragState,
     /// The edge grips, and a resize drag in progress.
     pub resize: ResizeState,
     last_rect: Option<egui::Rect>,
@@ -138,11 +133,6 @@ impl HelpPanelState {
     pub fn blur(&mut self) {
         self.search_focused = false;
     }
-}
-
-/// JavaScript `Math.round` semantics (ties toward `+∞`) as an integer coordinate.
-fn js_round_i64(value: f32) -> i64 {
-    ((f64::from(value)) + 0.5).floor() as i64
 }
 
 fn is_toggle_help_chord(platform: Platform, modifiers: egui::Modifiers) -> bool {
@@ -169,7 +159,7 @@ pub fn show(
         state.last_key_frame = None;
         state.handled_key_frame = None;
         state.last_search_rect = None;
-        state.drag = None;
+        state.head_drag = HeadDragState::default();
         state.last_rect = None;
         state.header_drag_rect = None;
         state.shown_row_count = 0;
@@ -185,7 +175,7 @@ pub fn show(
         state.search_focused = true;
     }
     if input.side != DockSide::Float {
-        state.drag = None;
+        state.head_drag = HeadDragState::default();
     }
 
     // Read raw frame events once per `cumulative_frame_nr`: egui's `Focus::begin_pass`
@@ -263,41 +253,10 @@ pub fn show(
     }
 
     let viewport = ctx.content_rect();
-    let (panel_pos, panel_width, fixed_height, max_height) = compute_box_geometry(
-        input,
-        state.drag.map(|d| d.current_pos),
-        &state.resize,
-        viewport,
-    );
-
-    // Advance or finish an active floating-header drag before drawing.
-    if let Some(mut drag) = state.drag {
-        let (pointer_pos, primary_down) = ctx.input(|i| {
-            (
-                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-                i.pointer.primary_down(),
-            )
-        });
-        if let Some(pos) = pointer_pos {
-            drag.current_pos = egui::pos2(
-                (pos.x - drag.grab_offset.x).max(0.0),
-                (pos.y - drag.grab_offset.y).max(0.0),
-            );
-        }
-        if primary_down {
-            state.drag = Some(drag);
-        } else {
-            let final_pos = drag.current_pos;
-            state.drag = None;
-            out.push(format!(
-                "wall.help float {} {}",
-                js_round_i64(final_pos.x),
-                js_round_i64(final_pos.y)
-            ));
-        }
-    }
-
-    let live_pos = state.drag.map_or(panel_pos, |d| d.current_pos);
+    let (panel_pos, panel_width, fixed_height, max_height) =
+        compute_box_geometry(input, state.head_drag.drag_at, &state.resize, viewport);
+    let live_pos = panel_pos;
+    let outer_panel_w = panel_width + 2.0 * resize::FLOAT_RIM_PX;
     let shown = search_help(&input.sections, &state.query);
     state.shown_row_count = shown.iter().map(|s| s.rows.len()).sum();
     let is_floating = input.side == DockSide::Float;
@@ -337,7 +296,7 @@ pub fn show(
                     ui.set_max_height(max_height);
                 }
 
-                draw_header(ui, state, input, live_pos, out);
+                draw_header(ui, state, input, live_pos, outer_panel_w, viewport, out);
                 let search_rect = draw_search_bar(ui, search_id, &mut state.query);
                 state.last_search_rect = Some(search_rect);
                 draw_sections_body(
@@ -420,7 +379,7 @@ fn compute_box_geometry(
             let max_h = held.unwrap_or((viewport.height() - 120.0).max(120.0));
             // A drag on an edge pins the panel where the drag has it.
             let pos = resize::float_origin(resizing)
-                .or(drag_pos)
+                .or_else(|| drag_pos.map(|p| clamp_float_pos(p, width, viewport)))
                 .or_else(|| input.float_pos.map(|p| egui::pos2(p.x as f32, p.y as f32)))
                 .unwrap_or_else(|| {
                     egui::pos2(
@@ -443,6 +402,8 @@ fn draw_header(
     state: &mut HelpPanelState,
     input: &HelpPanelInput,
     panel_top_left: egui::Pos2,
+    outer_panel_w: f32,
+    viewport: egui::Rect,
     out: &mut Vec<String>,
 ) {
     let mut buttons_left_x = f32::INFINITY;
@@ -535,25 +496,19 @@ fn draw_header(
             egui::Id::new("wall_help_head_drag"),
             egui::Sense::drag(),
         );
-        if head_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        if state.drag.is_none() {
-            let started = ui.ctx().input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| drag_rect.contains(pos))
-            });
-            if started {
-                if let Some(press_pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                    state.drag = Some(HeadDrag {
-                        grab_offset: press_pos - panel_top_left,
-                        current_pos: panel_top_left,
-                    });
-                }
-            }
-        }
+        let _ = handle_head_drag(
+            ui,
+            &head_resp,
+            &HeadDragSpec {
+                is_float: true,
+                origin: panel_top_left,
+                panel_w: outer_panel_w,
+                viewport,
+                verb: "wall.help",
+            },
+            &mut state.head_drag,
+            out,
+        );
     }
 }
 
@@ -1131,5 +1086,166 @@ mod tests {
         assert!(wants);
         assert!(out.is_empty());
         assert!(!full.shapes.is_empty());
+    }
+
+    #[test]
+    fn floating_header_drag_ignores_secondary_and_clamps_every_edge() {
+        let input = HelpPanelInput {
+            open: true,
+            side: DockSide::Float,
+            float_pos: Some(Point::new(100.0, 60.0)),
+            dock_rect: None,
+            platform: Platform::Mac,
+            sections: sample_sections(),
+            size: Default::default(),
+        };
+        let ctx = egui::Context::default();
+        let mut state = HelpPanelState::default();
+        let vp = (1024.0, 768.0);
+        let _ = run_frame(&ctx, &mut state, &input, make_raw_input_at(vp, 0.0, vec![]));
+        let rect = state.last_rect().expect("panel rect");
+        let grab = state.header_drag_rect.expect("header drag rect").center();
+
+        // Secondary-button drag does nothing.
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.1,
+                vec![
+                    egui::Event::PointerMoved(grab),
+                    egui::Event::PointerButton {
+                        pos: grab,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+        );
+        let sec_drop = grab + egui::vec2(80.0, 60.0);
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(vp, 0.2, vec![egui::Event::PointerMoved(sec_drop)]),
+        );
+        let (_, out_sec, _) = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.3,
+                vec![egui::Event::PointerButton {
+                    pos: sec_drop,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        );
+        assert!(
+            out_sec.is_empty(),
+            "secondary-button drag must emit nothing, got {out_sec:?}"
+        );
+
+        // Primary drag past left + top clamps to (0, 0).
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.4,
+                vec![
+                    egui::Event::PointerMoved(grab),
+                    egui::Event::PointerButton {
+                        pos: grab,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+        );
+        let past_lt = egui::pos2(-300.0, -200.0);
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(vp, 0.5, vec![egui::Event::PointerMoved(past_lt)]),
+        );
+        let (_, out_lt, _) = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.6,
+                vec![egui::Event::PointerButton {
+                    pos: past_lt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        );
+        assert_eq!(out_lt, vec!["wall.help float 0 0"]);
+
+        // Let panel settle back at input.float_pos before the second drag.
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(vp, 0.65, vec![]),
+        );
+
+        // Primary drag past right + bottom clamps to (vp.0 - rect.width(), vp.1 - 48).
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.7,
+                vec![
+                    egui::Event::PointerMoved(grab),
+                    egui::Event::PointerButton {
+                        pos: grab,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+        );
+        let past_rb = egui::pos2(1600.0, 1400.0);
+        let _ = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(vp, 0.8, vec![egui::Event::PointerMoved(past_rb)]),
+        );
+        let (_, out_rb, _) = run_frame(
+            &ctx,
+            &mut state,
+            &input,
+            make_raw_input_at(
+                vp,
+                0.9,
+                vec![egui::Event::PointerButton {
+                    pos: past_rb,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        );
+        let want_x = (vp.0 - rect.width()).round() as i64;
+        let want_y = (vp.1 - 48.0).round() as i64;
+        assert_eq!(out_rb, vec![format!("wall.help float {want_x} {want_y}")]);
     }
 }

@@ -26,11 +26,12 @@ use wall_core::dock::{PanelKind, DOCK_WIDTHS};
 use wall_core::fleet::{FleetTab, PRUNE_PREVIEW_TTL_MS};
 use wall_core::store::PanelSide;
 
+use crate::panels::{handle_head_drag, HeadDragSpec};
+
 use super::super::resize::{self, ResizeSpec, ResizeState};
 use super::{
-    dock_buttons_rtl, handle_head_drag, panel_viewport_rect, resolve_panel_box, HeadDragState,
-    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER,
-    MUTED, OK_GREEN,
+    dock_buttons_rtl, panel_viewport_rect, resolve_panel_box, HeadDragState, ACTIVE_ROW_BG, AMBER,
+    BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER, MUTED, OK_GREEN,
 };
 use data::show_data_tab;
 use decisions::show_decisions_tab;
@@ -131,6 +132,7 @@ pub fn show(
         0.0
     };
     let width = (width - 2.0 * rim).max(200.0);
+    let outer_width = width + 2.0 * rim;
     let max_height = (max_height - 2.0 * rim).max(160.0);
 
     let rounding = match side {
@@ -275,13 +277,17 @@ pub fn show(
                                     title_col,
                                 );
                                 state.header_drag_rect = Some(title_rect);
-                                handle_head_drag(
+                                let _ = handle_head_drag(
                                     ui,
                                     &title_resp,
-                                    side,
-                                    origin,
+                                    &HeadDragSpec {
+                                        is_float: side == PanelSide::Float,
+                                        origin,
+                                        panel_w: outer_width,
+                                        viewport,
+                                        verb: "wall.fleet",
+                                    },
                                     &mut state.head_drag,
-                                    "wall.fleet",
                                     out,
                                 );
                             },

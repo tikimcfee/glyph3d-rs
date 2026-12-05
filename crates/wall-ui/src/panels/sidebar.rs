@@ -43,7 +43,10 @@ use wall_core::dock::{DockSide, PanelKind};
 use wall_core::sidebar::SidebarRow;
 
 use super::resize::{self, ResizeSpec};
-use super::{dock_buttons, safe_viewport_rect};
+use super::{
+    clamp_float_pos, dock_buttons, handle_head_drag, safe_viewport_rect, HeadDragSpec,
+    HeadDragState,
+};
 use logic::{report_token, ROW_H, SECTION_GAP, SIDEBAR_AREA_ID};
 use rows::{draw_entry_row, draw_group_row, draw_section_row};
 use state::{fallback_dock_rect, FG_DIM, FG_STALE};
@@ -67,7 +70,7 @@ pub fn show(
     state.stale_rows_dimmed = 0;
     state.mode_btn_rects = [None; 2];
     if !state.open {
-        state.drag_offset = None;
+        state.head_drag = HeadDragState::default();
         state.hold_close = None;
         state.hold_close_latched = false;
         state.last_rect = None;
@@ -81,8 +84,8 @@ pub fn show(
     let limits = PanelKind::Sidebar.limits();
     let is_float = state.side == DockSide::Float;
 
-    let (pos, panel_w, fixed_h, max_h) = if is_float {
-        let panel_w = resize::float_width(
+    let (pos, panel_w, outer_panel_w, fixed_h, max_h) = if is_float {
+        let outer_w = resize::float_width(
             &state.resize,
             &state.size,
             limits.float_default_width as f32,
@@ -91,18 +94,11 @@ pub fn show(
         // A drag on an edge pins the panel where the drag has it.
         if let Some(origin) = resize::float_origin(&state.resize) {
             state.float_pos = origin;
+        } else if let Some(at) = state.head_drag.drag_at {
+            state.float_pos = at;
         }
         let held_h = resize::float_height(&state.resize, &state.size, viewport);
-        let clamped = egui::pos2(
-            state.float_pos.x.clamp(
-                viewport.left(),
-                (viewport.right() - panel_w).max(viewport.left()),
-            ),
-            state.float_pos.y.clamp(
-                viewport.top(),
-                (viewport.bottom() - 48.0).max(viewport.top()),
-            ),
-        );
+        let clamped = clamp_float_pos(state.float_pos, outer_w, viewport);
         state.float_pos = clamped;
         // The floating panel's 1 px border is outside what it holds: the
         // size is the box with it.
@@ -112,7 +108,8 @@ pub fn show(
         let held_h = held_h.map(|h| h.min(room));
         (
             clamped,
-            panel_w - rim,
+            outer_w - rim,
+            outer_w,
             held_h.map(|h| h - rim),
             held_h.map_or(((viewport.height() - 120.0).max(96.0)).min(room), |h| {
                 h - rim
@@ -122,9 +119,11 @@ pub fn show(
         let r = input
             .dock_rect
             .unwrap_or_else(|| fallback_dock_rect(viewport, state.side));
+        let w = r.width().max(120.0_f32.min(viewport.width()));
         (
             r.min,
-            r.width().max(120.0_f32.min(viewport.width())),
+            w,
+            w,
             Some(r.height().max(48.0)),
             r.height().max(48.0),
         )
@@ -197,33 +196,22 @@ pub fn show(
                             egui::Sense::hover()
                         },
                     );
-                    if is_float {
-                        if drag_resp.hovered() || drag_resp.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                        }
-                        if drag_resp.drag_started() {
-                            if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                                state.drag_offset = Some(ptr - state.float_pos);
-                            }
-                        }
-                        if drag_resp.dragged() {
-                            if let (Some(ptr), Some(off)) =
-                                (ui.ctx().input(|i| i.pointer.interact_pos()), state.drag_offset)
-                            {
-                                let next = ptr - off;
-                                state.float_pos = egui::pos2(next.x.max(0.0), next.y.max(0.0));
-                            }
-                        }
-                        if drag_resp.drag_stopped() {
-                            state.drag_offset = None;
-                            out.push(format!(
-                                "wall.sidebar float {} {}",
-                                state.float_pos.x.round() as i64,
-                                state.float_pos.y.round() as i64
-                            ));
-                        }
-                    } else {
-                        state.drag_offset = None;
+                    if let Some(final_pos) = handle_head_drag(
+                        ui,
+                        &drag_resp,
+                        &HeadDragSpec {
+                            is_float,
+                            origin: pos,
+                            panel_w: outer_panel_w,
+                            viewport,
+                            verb: "wall.sidebar",
+                        },
+                        &mut state.head_drag,
+                        out,
+                    ) {
+                        state.float_pos = final_pos;
+                    } else if let Some(at) = state.head_drag.drag_at {
+                        state.float_pos = at;
                     }
 
                     // Right to left: the dock buttons, the mode switch, and
@@ -1102,5 +1090,160 @@ mod tests {
         );
         let _ = pass(3.45, vec![], &mut state, &mut out);
         assert_eq!(out, vec!["wall.close t2"]);
+    }
+
+    #[test]
+    fn floating_header_drag_ignores_secondary_button_and_clamps_every_edge() {
+        let ctx = egui::Context::default();
+        let vp_size = egui::vec2(1000.0, 600.0);
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, vp_size);
+        let mut state = SidebarState::new(true, DockSide::Float);
+        state.float_pos = egui::pos2(200.0, 120.0);
+        let input = sample_sidebar_input(vp, SidebarMode::Group);
+        let mut out = Vec::new();
+
+        let pass =
+            |t: f64, events: Vec<egui::Event>, state: &mut SidebarState, out: &mut Vec<String>| {
+                crate::ui::headless_pass(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        time: Some(t),
+                        events,
+                        ..egui::RawInput::default()
+                    },
+                    |ui| show(ui.ctx(), state, &input, out),
+                )
+            };
+
+        let _ = pass(0.0, vec![], &mut state, &mut out);
+        let drag_rect = state.header_drag_rect.expect("header drag rect");
+        let panel_w = state.last_rect.expect("panel rect").width();
+        let grab = drag_rect.center();
+
+        // Hover sets Grab cursor.
+        let hovered = pass(
+            0.1,
+            vec![egui::Event::PointerMoved(grab)],
+            &mut state,
+            &mut out,
+        );
+        assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::Grab);
+
+        // Secondary-button drag must do nothing.
+        let _ = pass(
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: grab,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        let target_sec = grab + egui::vec2(80.0, 60.0);
+        let _ = pass(
+            0.3,
+            vec![egui::Event::PointerMoved(target_sec)],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(
+            0.4,
+            vec![egui::Event::PointerButton {
+                pos: target_sec,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "secondary-button drag must emit nothing, got {out:?}"
+        );
+        assert_eq!(
+            state.float_pos,
+            egui::pos2(200.0, 120.0),
+            "secondary-button drag must not move sidebar"
+        );
+
+        // Primary drag past left + top clamps to (0, 0).
+        let _ = pass(
+            0.5,
+            vec![
+                egui::Event::PointerMoved(grab),
+                egui::Event::PointerButton {
+                    pos: grab,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut out,
+        );
+        let past_lt = egui::pos2(-300.0, -200.0);
+        let _ = pass(
+            0.6,
+            vec![egui::Event::PointerMoved(past_lt)],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(
+            0.7,
+            vec![egui::Event::PointerButton {
+                pos: past_lt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        assert_eq!(out, vec!["wall.sidebar float 0 0"]);
+        assert_eq!(state.float_pos, egui::pos2(0.0, 0.0));
+
+        // Primary drag past right + bottom clamps to (vp.right() - panel_w, vp.bottom() - 48).
+        out.clear();
+        let _ = pass(0.8, vec![], &mut state, &mut out);
+        let grab2 = state.header_drag_rect.expect("header drag rect").center();
+        let _ = pass(
+            0.9,
+            vec![
+                egui::Event::PointerMoved(grab2),
+                egui::Event::PointerButton {
+                    pos: grab2,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut out,
+        );
+        let past_rb = egui::pos2(1500.0, 1200.0);
+        let _ = pass(
+            1.0,
+            vec![egui::Event::PointerMoved(past_rb)],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(
+            1.1,
+            vec![egui::Event::PointerButton {
+                pos: past_rb,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        let want_x = (vp.right() - panel_w).round() as i64;
+        let want_y = (vp.bottom() - 48.0).round() as i64;
+        assert_eq!(out, vec![format!("wall.sidebar float {want_x} {want_y}")]);
     }
 }

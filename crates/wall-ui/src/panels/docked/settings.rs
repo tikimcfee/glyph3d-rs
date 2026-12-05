@@ -148,6 +148,7 @@ pub fn show(
     } else {
         0.0
     };
+    let outer_width = width;
     let width = width - 2.0 * rim;
     let max_height = max_height - 2.0 * rim;
 
@@ -186,7 +187,21 @@ pub fn show(
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let panel_top = ui.cursor().top();
 
-                draw_header(ui, state, side, origin, width, &close_title, out);
+                draw_header(
+                    ui,
+                    state,
+                    side,
+                    width,
+                    &crate::panels::HeadDragSpec {
+                        is_float: side == PanelSide::Float,
+                        origin,
+                        panel_w: outer_width,
+                        viewport,
+                        verb: "wall.settings",
+                    },
+                    &close_title,
+                    out,
+                );
 
                 // ── Search, above everything, and the keys it leaves the list ──
                 let search_id = search_input_id();

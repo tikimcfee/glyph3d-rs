@@ -491,6 +491,97 @@ pub(crate) fn paint_hold_ring(
     ));
 }
 
+/// Drag state for a floating panel's header bar (`useHeadDrag` in `wall/Panel.jsx`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HeadDragState {
+    /// Current top-left of the floating panel while a drag is in progress, or `None` when idle.
+    pub drag_at: Option<egui::Pos2>,
+    drag_offset: egui::Vec2,
+}
+
+/// Geometry and verb target for [`handle_head_drag`].
+pub(crate) struct HeadDragSpec<'a> {
+    pub is_float: bool,
+    pub origin: egui::Pos2,
+    pub panel_w: f32,
+    pub viewport: egui::Rect,
+    pub verb: &'a str,
+}
+
+/// Minimum visible vertical band (in points) kept inside the viewport bottom
+/// when clamping a floating panel's top-left origin so its header stays reachable.
+const FLOAT_BOTTOM_KEEP_PX: f32 = 48.0;
+
+/// Clamp a floating panel's top-left `pos` inside `viewport` on every side:
+/// `x` in `[left, right - panel_w]` and `y` in `[top, bottom - 48]`.
+pub(crate) fn clamp_float_pos(pos: egui::Pos2, panel_w: f32, viewport: egui::Rect) -> egui::Pos2 {
+    egui::pos2(
+        pos.x.clamp(
+            viewport.left(),
+            (viewport.right() - panel_w).max(viewport.left()),
+        ),
+        pos.y.clamp(
+            viewport.top(),
+            (viewport.bottom() - FLOAT_BOTTOM_KEEP_PX).max(viewport.top()),
+        ),
+    )
+}
+
+/// JavaScript `Math.round` (`+0.5` towards `+∞`) for `float <x> <y>` verbs.
+fn js_round(x: f32) -> i64 {
+    (f64::from(x) + 0.5).floor() as i64
+}
+
+/// Update `drag` from a floating header drag response and push `<verb> float <x> <y>`
+/// on primary-button release. Uses `CursorIcon::Grab`, responds to the primary button
+/// only, and clamps the origin inside `spec.viewport` on every side. Returns the final
+/// clamped position on release.
+pub(crate) fn handle_head_drag(
+    ui: &egui::Ui,
+    head_resp: &egui::Response,
+    spec: &HeadDragSpec<'_>,
+    drag: &mut HeadDragState,
+    out: &mut Vec<String>,
+) -> Option<egui::Pos2> {
+    if !spec.is_float {
+        drag.drag_at = None;
+        return None;
+    }
+    if head_resp.hovered() || head_resp.dragged_by(egui::PointerButton::Primary) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if head_resp.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+            drag.drag_offset = ptr - spec.origin;
+            drag.drag_at = Some(clamp_float_pos(spec.origin, spec.panel_w, spec.viewport));
+        }
+    }
+    if head_resp.dragged_by(egui::PointerButton::Primary) {
+        if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+            drag.drag_at = Some(clamp_float_pos(
+                ptr - drag.drag_offset,
+                spec.panel_w,
+                spec.viewport,
+            ));
+        }
+    }
+    if head_resp.drag_stopped_by(egui::PointerButton::Primary) {
+        if let Some(mut last) = drag.drag_at.take() {
+            if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                last = clamp_float_pos(ptr - drag.drag_offset, spec.panel_w, spec.viewport);
+            }
+            out.push(format!(
+                "{} float {} {}",
+                spec.verb,
+                js_round(last.x),
+                js_round(last.y)
+            ));
+            return Some(last);
+        }
+    }
+    None
+}
+
 /// Offscreen helper: run `draw` in a fresh [`egui::Context`] over a solid
 /// `clear` background and write the rendered RGBA8 image to `path` using
 /// `egui_wgpu::Renderer`.
@@ -730,6 +821,25 @@ mod tests {
             )
         });
         assert!(has_arc, "expected 1.6px 32-segment (33-point) arc");
+    }
+
+    #[test]
+    fn clamp_float_pos_clamps_all_four_edges_and_small_viewports() {
+        let vp = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(1010.0, 620.0));
+        assert_eq!(
+            clamp_float_pos(egui::pos2(-50.0, -30.0), 260.0, vp),
+            egui::pos2(10.0, 20.0)
+        );
+        assert_eq!(
+            clamp_float_pos(egui::pos2(950.0, 600.0), 260.0, vp),
+            egui::pos2(750.0, 572.0)
+        );
+        // Oversized panel or tiny viewport never panics and pins to viewport top-left.
+        let tiny = egui::Rect::from_min_max(egui::pos2(5.0, 5.0), egui::pos2(100.0, 30.0));
+        assert_eq!(
+            clamp_float_pos(egui::pos2(50.0, 20.0), 300.0, tiny),
+            egui::pos2(5.0, 5.0)
+        );
     }
 
     #[test]

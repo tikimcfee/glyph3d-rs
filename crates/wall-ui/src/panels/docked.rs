@@ -78,23 +78,12 @@ pub const fn panel_side_to_dock_side(side: PanelSide) -> DockSide {
     }
 }
 
-/// JavaScript `Math.round` (`+0.5` towards `+∞`) so `float <x> <y>` coordinates match `Panel.jsx`.
-pub(crate) fn js_round(x: f32) -> i64 {
-    (f64::from(x) + 0.5).floor() as i64
-}
-
 /// Read the logical viewport rectangle in both windowed (`egui-winit`) and headless (`RawInput`) runs.
 pub(crate) fn panel_viewport_rect(ctx: &egui::Context) -> egui::Rect {
     ctx.input(|i| i.raw.screen_rect.unwrap_or_else(|| i.viewport_rect()))
 }
 
-/// Drag state for a floating panel's header bar (`useHeadDrag` in `wall/Panel.jsx`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HeadDragState {
-    /// Current top-left of the floating panel while a drag is in progress, or `None` when idle.
-    pub drag_at: Option<egui::Pos2>,
-    drag_offset: egui::Vec2,
-}
+pub use super::HeadDragState;
 
 /// Compute the target bounding rectangle for a panel (`SettingsPanel.jsx` / `StatusWindow.jsx`).
 ///
@@ -132,7 +121,7 @@ pub(crate) fn resolve_panel_box(
             let width = default_width.min(max_w);
             let max_h = (viewport.height() - 120.0).max(96.0);
             let origin = if let Some(at) = drag.drag_at {
-                at
+                super::clamp_float_pos(at, width, viewport)
             } else if let Some(pt) = stored_float {
                 egui::pos2(pt.x as f32, pt.y as f32)
             } else {
@@ -142,49 +131,6 @@ pub(crate) fn resolve_panel_box(
                 )
             };
             (origin, width, max_h)
-        }
-    }
-}
-
-/// Update `drag` from a floating header drag response and push `<verb> float <x> <y>` on release.
-pub(crate) fn handle_head_drag(
-    ui: &egui::Ui,
-    head_resp: &egui::Response,
-    side: PanelSide,
-    panel_origin: egui::Pos2,
-    drag: &mut HeadDragState,
-    verb: &str,
-    out: &mut Vec<String>,
-) {
-    if side != PanelSide::Float {
-        drag.drag_at = None;
-        return;
-    }
-    if head_resp.hovered() || head_resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-    }
-    if head_resp.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-            drag.drag_offset = ptr - panel_origin;
-            drag.drag_at = Some(panel_origin);
-        }
-    }
-    if head_resp.dragged_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-            let next = egui::pos2(
-                (ptr.x - drag.drag_offset.x).max(0.0),
-                (ptr.y - drag.drag_offset.y).max(0.0),
-            );
-            drag.drag_at = Some(next);
-        }
-    }
-    if head_resp.drag_stopped_by(egui::PointerButton::Primary) {
-        if let Some(last) = drag.drag_at.take() {
-            out.push(format!(
-                "{verb} float {} {}",
-                js_round(last.x),
-                js_round(last.y)
-            ));
         }
     }
 }

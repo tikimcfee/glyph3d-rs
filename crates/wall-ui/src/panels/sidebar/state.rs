@@ -7,6 +7,7 @@ use wall_core::input::Platform;
 use wall_core::sidebar::{build_sidebar, SidebarInput as CoreSidebarInput, SidebarModel};
 
 use super::super::resize::ResizeState;
+use super::super::HeadDragState;
 use super::logic::DEFAULT_CLOSE_HOLD_MS;
 
 pub(super) const FG_TEXT: egui::Color32 = egui::Color32::from_rgb(0xd4, 0xd9, 0xe2);
@@ -126,8 +127,8 @@ pub struct SidebarState {
     /// folding works immediately on click AND stays synchronized when the
     /// caller updates `SidebarModel` via `wall.sidebar.collapse`.
     fold_state: HashMap<String, (bool, bool)>,
-    /// Active floating header drag offset (`pointer_pos - float_pos`).
-    pub(super) drag_offset: Option<egui::Vec2>,
+    /// Active floating header drag state.
+    pub(super) head_drag: HeadDragState,
     /// Active hold-to-close press `(terminal_id, start_time_secs)`.
     pub(super) hold_close: Option<(String, f64)>,
     /// Latched when a hold-to-close completes so keeping primary down past
@@ -179,7 +180,7 @@ impl SidebarState {
             resize: ResizeState::default(),
             wants_keyboard: false,
             fold_state: HashMap::new(),
-            drag_offset: None,
+            head_drag: HeadDragState::default(),
             hold_close: None,
             hold_close_latched: false,
             last_rect: None,
