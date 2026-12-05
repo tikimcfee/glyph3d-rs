@@ -1924,6 +1924,11 @@ impl WallPointer {
                                 }
                                 return;
                             }
+                            // Back near the centre mid-turn: hold the angle
+                            // (the direction there is noise, and would spin it).
+                            if off(w) < min {
+                                return;
+                            }
                             // By how far the pointer has gone round the clip
                             // since the turn began.
                             let swept = (w.y - at0.y).atan2(w.x - at0.x)
@@ -2294,9 +2299,12 @@ impl WallPointer {
                 if drag.moved {
                     // Dropped somewhere else than it was: it gathers the wires
                     // under it (a pure turn, or a move back, does not).
+                    // Within a drag's slop of where it was is where it was:
+                    // a hand brings a clip back a pixel off.
+                    let slop = DRAG_SLOP_PX / host.camera_zoom().max(1e-9);
                     let moved_off = host
                         .clip_pose(&id)
-                        .is_some_and(|(at, _)| (at.x - start.x).hypot(at.y - start.y) > 1e-9);
+                        .is_some_and(|(at, _)| (at.x - start.x).hypot(at.y - start.y) > slop);
                     host.end_clip_drag(&id, moved_off);
                 } else {
                     // A click on a clip is a click on the empty canvas.

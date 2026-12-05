@@ -1068,3 +1068,56 @@ fn a_clip_drag_is_one_undo_step() {
     ok(&mut wall, "wall.undo");
     assert_eq!(wall.store().clips()["c-1"], start, "one undo puts it back");
 }
+
+#[test]
+fn a_clip_drag_cancelled_after_a_mid_drag_step_is_recorded_put_back() {
+    use wall_core::input::{Button, Mods};
+    use wall_core::pointer::{Buttons, PointerEvent};
+    use wall_core::wall::NoScreens;
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "terminal.move t2 300 0");
+    ok(&mut wall, "wall.graph.link t1 t2");
+    let mid = {
+        let f = wall.frame();
+        let e = &f.graph_edges[0];
+        e.points[e.points.len() / 2]
+    };
+    ok(
+        &mut wall,
+        &format!("wall.clip.add {} {} 90 t1 t2", mid.x, mid.y),
+    );
+    let _ = wall.frame();
+    let start = wall.store().clips()["c-1"].clone();
+    let ev = |x: f64, y: f64, button: Option<Button>, buttons: Buttons, t: f64| PointerEvent {
+        x,
+        y,
+        button,
+        buttons,
+        mods: Mods::default(),
+        pointer_id: 1,
+        time_ms: t,
+    };
+    let s0 = wall.camera().to_screen(mid);
+    wall.pointer_down(
+        &ev(s0.x, s0.y, Some(Button::Left), Buttons::LEFT, 10.0),
+        &NoScreens,
+    );
+    wall.pointer_move(
+        &ev(s0.x + 40.0, s0.y, None, Buttons::LEFT, 20.0),
+        &NoScreens,
+    );
+    // Something records the layout mid-drag (a verb from the CLI), the clip
+    // where the drag has it.
+    ok(&mut wall, "terminal.move t1 -10 0");
+    // The drag is cancelled: the clip goes back, and that is recorded.
+    wall.blur();
+    assert_eq!(wall.store().clips()["c-1"], start);
+    // A later step undone leaves the clip where the cancel put it.
+    ok(&mut wall, "terminal.move t2 320 0");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(
+        wall.store().clips()["c-1"],
+        start,
+        "the put-back was recorded"
+    );
+}

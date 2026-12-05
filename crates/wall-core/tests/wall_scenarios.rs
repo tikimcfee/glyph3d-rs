@@ -6679,6 +6679,33 @@ fn a_clip_turned_from_its_centre_or_shift_pressed_mid_drag_never_jumps() {
     let out = Point::new(mb.x + 40.0 / zoom, mb.y + 40.0 / zoom);
     h.drag_world(mb, out, MODS_SHIFT);
     assert_eq!(pose(&h), (mb, 90.0), "no jump from the centre");
+    // Turned from out along its bar, then brought back near the centre
+    // mid-turn: the angle holds there, no spin.
+    let r0 = 20.0 / zoom;
+    let (t0, t1, t2) = (
+        h.screen_pt(Point::new(mb.x - 10.0 / zoom, mb.y)),
+        h.screen_pt(Point::new(mb.x - r0 * 0.966, mb.y - r0 * 0.259)),
+        h.screen_pt(Point::new(mb.x + 2.0 / zoom, mb.y + 1.0 / zoom)),
+    );
+    let down = h.ptr(t0, Some(Button::Left), Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_down(&down, &h.screens);
+    let out1 = h.ptr(
+        h.screen_pt(Point::new(mb.x - r0, mb.y)),
+        None,
+        Buttons::LEFT,
+        MODS_SHIFT,
+    );
+    h.wall.pointer_move(&out1, &h.screens);
+    let round = h.ptr(t1, None, Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_move(&round, &h.screens);
+    let (_, turned) = pose(&h);
+    let near = h.ptr(t2, None, Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_move(&near, &h.screens);
+    assert_eq!(pose(&h).1, turned, "held near the centre");
+    let up = h.ptr(t2, Some(Button::Left), Buttons::NONE, MODS_SHIFT);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    h.run_ok("wall.clip.rotate c-1 90");
     // Moved, then Shift pressed with the pointer still: no turn, no jump.
     // Out along its bar, within its reach (the bar is 6 px each side, and
     // hits a slot and a half beyond).
@@ -6742,9 +6769,11 @@ fn a_clip_moved_away_and_back_gathers_nothing() {
     h.wall.pointer_down(&down, &h.screens);
     let away = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&away, &h.screens);
-    let back = h.ptr(s0, None, Buttons::LEFT, MODS_NONE);
+    // Back, a pixel off, as a hand brings it.
+    let s0b = Point::new(s0.x + 1.0, s0.y);
+    let back = h.ptr(s0b, None, Buttons::LEFT, MODS_NONE);
     h.wall.pointer_move(&back, &h.screens);
-    let up = h.ptr(s0, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    let up = h.ptr(s0b, Some(Button::Left), Buttons::NONE, MODS_NONE);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     assert_eq!(
