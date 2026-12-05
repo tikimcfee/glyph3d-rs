@@ -1164,21 +1164,7 @@ mod tests {
                 },
             );
         }
-        let mut texts = Vec::new();
-        fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
-            match shape {
-                egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
-                egui::epaint::Shape::Vec(v) => {
-                    for s in v {
-                        walk(s, texts);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for cs in &full.shapes {
-            walk(&cs.shape, &mut texts);
-        }
+        let texts = crate::test_support::collect_shape_texts(&full.shapes);
         (out, texts)
     }
 

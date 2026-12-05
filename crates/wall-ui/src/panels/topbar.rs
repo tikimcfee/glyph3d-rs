@@ -624,25 +624,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::ui::configure_wall_context;
-
-    fn make_ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &glyph_config::settings().wall);
-        ctx
-    }
-
-    fn run_headless(
-        ctx: &egui::Context,
-        raw: egui::RawInput,
-        mut build: impl FnMut(&egui::Context),
-    ) -> egui::FullOutput {
-        let mut full = ctx.run_ui(raw, |ui| build(ui.ctx()));
-        // Headless unit tests do not upload font textures to a GPU backend;
-        // clear epaint's debug-assertion delta tracker before returning.
-        full.textures_delta.clear();
-        full
-    }
+    use crate::test_support::{make_ctx, run_headless};
 
     fn raw_with_viewport(w: f32, h: f32) -> egui::RawInput {
         egui::RawInput {

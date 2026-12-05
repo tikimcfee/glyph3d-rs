@@ -181,13 +181,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::configure_wall_context;
-
-    fn make_ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &glyph_config::settings().wall);
-        ctx
-    }
+    use crate::test_support::make_ctx;
 
     fn click_point(
         ctx: &egui::Context,

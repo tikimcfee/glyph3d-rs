@@ -429,6 +429,8 @@ pub fn show(
 
 #[cfg(test)]
 mod test_support {
+    use crate::test_support::collect_shape_texts;
+
     use super::logic::NATIVE_HIDDEN_KNOBS;
     use super::{show, SettingsInput, SettingsState};
 
@@ -477,25 +479,6 @@ mod test_support {
         }
         let texts = collect_shape_texts(&full.shapes);
         (out, texts)
-    }
-
-    fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
-        let mut out = Vec::new();
-        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
-                egui::epaint::Shape::Vec(v) => {
-                    for s in v {
-                        walk(s, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for cs in shapes {
-            walk(&cs.shape, &mut out);
-        }
-        out
     }
 
     pub(super) fn key_press(key: egui::Key) -> egui::Event {

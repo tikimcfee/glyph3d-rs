@@ -800,6 +800,8 @@ pub(crate) mod test_fixtures {
 
 #[cfg(test)]
 mod test_support {
+    pub(super) use crate::test_support::run_headless;
+
     use super::{show, FleetPanelInput, FleetPanelState};
 
     pub(super) fn make_ctx() -> egui::Context {
@@ -816,16 +818,6 @@ mod test_support {
             )),
             ..egui::RawInput::default()
         }
-    }
-
-    pub(super) fn run_headless(
-        ctx: &egui::Context,
-        raw: egui::RawInput,
-        mut f: impl FnMut(&egui::Context),
-    ) -> egui::FullOutput {
-        let mut out = ctx.run_ui(raw, |ui| f(ui.ctx()));
-        out.textures_delta.clear();
-        out
     }
 
     pub(super) fn click_point(

@@ -6,4 +6,6 @@
 
 pub mod mount;
 pub mod panels;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod ui;
