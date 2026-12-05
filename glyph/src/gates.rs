@@ -4,8 +4,9 @@ use crate::artifacts::verify_committed;
 use crate::bounded::{run_within, sh_within};
 use crate::golden::verify_golden;
 use crate::manifest::{Class, Gate, Kind, Manifest};
-use crate::paths::{expand, keep, resolve_gpu, root, sh, under_relax};
-use crate::test_build::test_build;
+use crate::paths::{expand, keep, native, resolve_gpu, root, sh, under_relax};
+use crate::test_build::{test_build, Unit};
+use std::path::Path;
 use std::process::Command;
 
 fn warn_count(out: &str) -> usize {
@@ -88,6 +89,128 @@ fn gate_cargo(g: &Gate) -> bool {
     }
 }
 
+/// Nextest test group capping `glyph3d-native`'s GPU-spawning integration tests.
+/// Read from `.config/nextest.toml` so `cargo nextest` and `glyph`'s
+/// `cargo-test` gate share one source of truth and cannot drift.
+const NEXTEST_GPU_GROUP: &str = "gpu-child-processes";
+
+/// Parse `[test-groups].gpu-child-processes.max-threads` from `.config/nextest.toml`.
+fn parse_gpu_child_limit(toml_text: &str) -> Result<usize, String> {
+    let table: toml::Table = toml::from_str(toml_text)
+        .map_err(|e| format!(".config/nextest.toml failed to parse: {e}"))?;
+    let groups = table
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            format!(
+                ".config/nextest.toml is missing [test-groups] (expected [test-groups].{NEXTEST_GPU_GROUP}.max-threads)"
+            )
+        })?;
+    let group = groups
+        .get(NEXTEST_GPU_GROUP)
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            format!(
+                ".config/nextest.toml is missing test group '{NEXTEST_GPU_GROUP}' under [test-groups]"
+            )
+        })?;
+    let raw = group.get("max-threads").ok_or_else(|| {
+        format!(".config/nextest.toml [test-groups].{NEXTEST_GPU_GROUP} is missing 'max-threads'")
+    })?;
+    let n = raw.as_integer().ok_or_else(|| {
+        format!(
+            ".config/nextest.toml [test-groups].{NEXTEST_GPU_GROUP}.max-threads must be a positive integer, got {raw}"
+        )
+    })?;
+    usize::try_from(n).ok().filter(|&v| v > 0).ok_or_else(|| {
+        format!(
+            ".config/nextest.toml [test-groups].{NEXTEST_GPU_GROUP}.max-threads must be >= 1, got {n}"
+        )
+    })
+}
+
+fn gpu_child_limit_from(root_dir: &Path) -> Result<usize, String> {
+    let path = root_dir.join(".config/nextest.toml");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    parse_gpu_child_limit(&text)
+}
+
+/// Whether `u` is one of `glyph3d-native`'s integration-test binaries
+/// (`native/tests/*.rs`, matching nextest's `package(glyph3d-native) & kind(test)`).
+fn is_native_integration_test(u: &Unit, native_dir: &Path) -> bool {
+    if u.kind != "test" {
+        return false;
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(&u.package_dir) == canon(native_dir)
+}
+
+/// Counting semaphore for capping GPU-spawning integration test binaries while
+/// keeping every other binary at full parallelism.
+struct Semaphore {
+    avail: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+impl Semaphore {
+    fn new(permits: usize) -> Self {
+        assert!(permits > 0, "semaphore permits must be >= 1");
+        Self {
+            avail: std::sync::Mutex::new(permits),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut avail = self.avail.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.ready.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        Permit(self)
+    }
+}
+
+struct Permit<'a>(&'a Semaphore);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.avail.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+/// Run `items` concurrently, capping those flagged `gpu_limited = true` at most
+/// `gpu_max` at a time while leaving all other items uncapped. Results return
+/// in input order.
+fn run_with_gpu_cap<T, R, F>(items: Vec<(bool, T)>, gpu_max: usize, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    let gpu_sem = Semaphore::new(gpu_max);
+    let f_ref = &f;
+    let sem_ref = &gpu_sem;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .map(|(gpu_limited, item)| {
+                s.spawn(move || {
+                    let _permit = gpu_limited.then(|| sem_ref.acquire());
+                    f_ref(item)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a test job thread panicked"))
+            .collect()
+    })
+}
+
 /// One test job: a harness binary the test build made, or the doctests.
 struct TestJob {
     label: String,
@@ -95,6 +218,9 @@ struct TestJob {
     /// The harness binary, asked for its test list when it times out (the
     /// doctests have none).
     list: Option<Command>,
+    /// True for `glyph3d-native` integration test binaries (`native/tests/*.rs`),
+    /// capped at `.config/nextest.toml`'s `gpu-child-processes.max-threads`.
+    gpu_limited: bool,
 }
 
 /// One job's end: its label, success, output, seconds, and on a timeout
@@ -108,41 +234,35 @@ struct JobRun {
     list: Option<Command>,
 }
 
-/// Every job at once, each in its own thread, each bounded by `limit`
-/// (2026-11-01: a test binary that stopped making progress held the
-/// battery until killed by hand); outputs back in job order. cargo test
-/// runs its binaries one after another, so the eight GPU integration
-/// binaries (1-4 s each) queued behind the renderer's unit tests: 29 s run
-/// serially, 22 s at once (measured 2026-10-26, under sibling load).
-/// `stacks`: on a timeout, record the stuck binary's threads and stacks
-/// first (`bounded::run_within`).
-fn run_test_jobs(jobs: Vec<TestJob>, limit: std::time::Duration, stacks: bool) -> Vec<JobRun> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
-            .into_iter()
-            .map(|mut j| {
-                s.spawn(move || {
-                    // A panic's stack in its report: a bounded GPU wait that
-                    // times out panics where it waited.
-                    if std::env::var_os("RUST_BACKTRACE").is_none() {
-                        j.cmd.env("RUST_BACKTRACE", "1");
-                    }
-                    let o = run_within(&mut j.cmd, limit, stacks);
-                    JobRun {
-                        label: j.label,
-                        ok: o.ok,
-                        out: o.out,
-                        secs: o.secs,
-                        timed_out: o.timed_out,
-                        list: j.list,
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("a test job thread panicked"))
-            .collect()
+/// Every job concurrently, each in its own thread, with `gpu_limited` jobs
+/// (`glyph3d-native` integration tests) capped at `gpu_max` at once so
+/// child-process GPU allocations do not OOM a shared GPU; every other binary
+/// keeps full parallelism. Each job's `limit` starts once it is running
+/// (2026-11-01: a test binary that stopped making progress held the battery
+/// until killed by hand); outputs return in job order. `stacks`: on a timeout,
+/// record the stuck binary's threads and stacks first (`bounded::run_within`).
+fn run_test_jobs(
+    jobs: Vec<TestJob>,
+    limit: std::time::Duration,
+    stacks: bool,
+    gpu_max: usize,
+) -> Vec<JobRun> {
+    let tagged = jobs.into_iter().map(|j| (j.gpu_limited, j)).collect();
+    run_with_gpu_cap(tagged, gpu_max, |mut j| {
+        // A panic's stack in its report: a bounded GPU wait that
+        // times out panics where it waited.
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            j.cmd.env("RUST_BACKTRACE", "1");
+        }
+        let o = run_within(&mut j.cmd, limit, stacks);
+        JobRun {
+            label: j.label,
+            ok: o.ok,
+            out: o.out,
+            secs: o.secs,
+            timed_out: o.timed_out,
+            list: j.list,
+        }
     })
 }
 
@@ -191,6 +311,13 @@ fn gate_cargo_test(m: &Manifest) -> bool {
     if let Some(jobs) = under_relax() {
         return gate_cargo_test_under_relax(m, jobs);
     }
+    let gpu_max = match gpu_child_limit_from(&root()) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("FAIL  cargo test — {e}");
+            return false;
+        }
+    };
     let units = match test_build() {
         Ok(u) => u,
         Err(rendered) => {
@@ -205,6 +332,7 @@ fn gate_cargo_test(m: &Manifest) -> bool {
             return false;
         }
     };
+    let native_dir = native();
     let mut jobs: Vec<TestJob> = units
         .iter()
         .filter(|u| u.harness)
@@ -221,6 +349,7 @@ fn gate_cargo_test(m: &Manifest) -> bool {
                 label: u.label(),
                 cmd,
                 list: Some(list),
+                gpu_limited: is_native_integration_test(u, &native_dir),
             })
         })
         .collect();
@@ -230,8 +359,9 @@ fn gate_cargo_test(m: &Manifest) -> bool {
         label: "doctests".into(),
         cmd: doc,
         list: None,
+        gpu_limited: false,
     });
-    let (passed, report) = judge_jobs(m, jobs, true);
+    let (passed, report) = judge_jobs(m, jobs, true, gpu_max);
     print!("{report}");
     passed
 }
@@ -240,9 +370,9 @@ fn gate_cargo_test(m: &Manifest) -> bool {
 /// judge them as the gate does: every binary green and reporting, a timed
 /// out one red by name with its evidence kept, then the floor. Returns the
 /// verdict and the report to print.
-fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool) -> (bool, String) {
+fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool, gpu_max: usize) -> (bool, String) {
     let limit = m.settings.process_timeout();
-    let results = run_test_jobs(jobs, limit, stacks);
+    let results = run_test_jobs(jobs, limit, stacks, gpu_max);
     let mut r = String::new();
     let mut good = true;
     let mut binaries = 0;
@@ -789,14 +919,16 @@ mod tests {
                 "echo 'test fast ... ok'; echo 'test refused - should panic ... ok'; sleep 30",
             ),
             list: Some(bash("printf 'fast: test\\nrefused: test\\nslow: test\\n'")),
+            gpu_limited: false,
         };
         let done = TestJob {
             label: "done binary".into(),
             cmd: bash("echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'"),
             list: None,
+            gpu_limited: false,
         };
         let t = std::time::Instant::now();
-        let (passed, report) = judge_jobs(&m, vec![hung, done], false);
+        let (passed, report) = judge_jobs(&m, vec![hung, done], false, 2);
         assert!(!passed, "{report}");
         assert!(
             t.elapsed().as_secs() < 15,
@@ -860,5 +992,111 @@ mod tests {
             .map(|p| root().join(p))
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn nextest_gpu_child_limit_reads_repo_config_and_rejects_missing_or_invalid() {
+        // The live repo config parses cleanly and declares a positive limit.
+        let live = gpu_child_limit_from(&root()).expect(".config/nextest.toml must parse");
+        assert!(live >= 1, "expected positive max-threads, got {live}");
+
+        // Valid custom config.
+        assert_eq!(
+            parse_gpu_child_limit("[test-groups]\ngpu-child-processes = { max-threads = 3 }\n"),
+            Ok(3)
+        );
+
+        // Missing [test-groups].
+        let err = parse_gpu_child_limit("[profile.default]\n").unwrap_err();
+        assert!(err.contains("test-groups"), "{err}");
+
+        // Missing gpu-child-processes group.
+        let err =
+            parse_gpu_child_limit("[test-groups]\nother = { max-threads = 2 }\n").unwrap_err();
+        assert!(err.contains("gpu-child-processes"), "{err}");
+
+        // Missing max-threads, zero, negative, or non-integer values.
+        for bad in [
+            "[test-groups]\ngpu-child-processes = {}\n",
+            "[test-groups]\ngpu-child-processes = { max-threads = 0 }\n",
+            "[test-groups]\ngpu-child-processes = { max-threads = -2 }\n",
+            "[test-groups]\ngpu-child-processes = { max-threads = 'unlimited' }\n",
+        ] {
+            let err = parse_gpu_child_limit(bad).unwrap_err();
+            assert!(err.contains("max-threads"), "{bad} -> {err}");
+        }
+
+        // Missing file reports .config/nextest.toml clearly.
+        let missing =
+            std::env::temp_dir().join(format!("glyph-n1-missing-nextest-{}", std::process::id()));
+        let err = gpu_child_limit_from(&missing).unwrap_err();
+        assert!(err.contains("nextest.toml"), "{err}");
+    }
+
+    #[test]
+    fn gpu_cap_limits_only_native_integration_tests_and_keeps_others_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let native_dir = native();
+        let make_unit = |dir: std::path::PathBuf, kind: &str, name: &str| Unit {
+            package_dir: dir,
+            kind: kind.into(),
+            name: name.into(),
+            harness: true,
+            executable: None,
+            filenames: Vec::new(),
+        };
+        assert!(is_native_integration_test(
+            &make_unit(native_dir.clone(), "test", "view_registry"),
+            &native_dir
+        ));
+        assert!(!is_native_integration_test(
+            &make_unit(native_dir.clone(), "lib", "glyph3d_native"),
+            &native_dir
+        ));
+        assert!(!is_native_integration_test(
+            &make_unit(native_dir.clone(), "bin", "glyph3d-native"),
+            &native_dir
+        ));
+        assert!(!is_native_integration_test(
+            &make_unit(root().join("crates/glyph-vt"), "test", "seam"),
+            &native_dir
+        ));
+
+        // 6 GPU-limited jobs capped at 2, alongside 4 uncapped jobs synchronized
+        // on a barrier of 4 so the uncapped jobs PROVE they run concurrently
+        // without blocking on the GPU semaphore.
+        let active_gpu = AtomicUsize::new(0);
+        let peak_gpu = AtomicUsize::new(0);
+        let uncapped_barrier = Barrier::new(4);
+        let items: Vec<(bool, usize)> = (0..6)
+            .map(|i| (true, i))
+            .chain((6..10).map(|i| (false, i)))
+            .collect();
+
+        let out = run_with_gpu_cap(items, 2, |id| {
+            if id < 6 {
+                let now = active_gpu.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_gpu.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                active_gpu.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                uncapped_barrier.wait();
+            }
+            id
+        });
+
+        assert_eq!(
+            out,
+            (0..10).collect::<Vec<_>>(),
+            "output preserves job order"
+        );
+        assert_eq!(
+            peak_gpu.load(Ordering::SeqCst),
+            2,
+            "GPU-limited jobs must run at most 2 at a time (and actually reach 2)"
+        );
     }
 }
