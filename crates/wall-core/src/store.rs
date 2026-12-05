@@ -677,7 +677,11 @@ impl WallStore {
         // ([`Self::rejected_clips`]), never the whole map with it.
         let mut clips: BTreeMap<String, crate::clips::Clip> = BTreeMap::new();
         let mut rejected_clips = Vec::new();
-        if let Some(map) = field("clips").and_then(|v| v.as_object()) {
+        let raw_clips = field("clips");
+        if raw_clips.is_some_and(|v| !v.is_object() && !v.is_null()) {
+            rejected_clips.push(("clips".to_string(), "not a map of clips".to_string()));
+        }
+        if let Some(map) = raw_clips.and_then(|v| v.as_object()) {
             for (id, raw) in map {
                 match serde_json::from_value::<crate::clips::Clip>(raw.clone()) {
                     Ok(c) if c.is_sound() => {

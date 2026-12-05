@@ -6382,6 +6382,9 @@ fn stored_clips_that_cannot_be_read_are_left_out_one_by_one_and_said() {
         "the readable one stays"
     );
     assert_eq!(clips["c-1"].angle, 90.0);
+    // Said at the first tick, on the host's clock.
+    h.now_ms += 16.0;
+    h.wall.tick(0.016, h.now_ms);
     let notice = h.frame().notice.unwrap_or_default();
     assert!(notice.contains("c-2") && notice.contains("c-3"), "{notice}");
     // A non-finite angle is refused by every clip verb.
@@ -6398,6 +6401,18 @@ fn stored_clips_that_cannot_be_read_are_left_out_one_by_one_and_said() {
         "{}",
         bare.text
     );
+}
+
+#[test]
+fn a_clips_field_that_is_no_map_is_said_too() {
+    let storage = SharedStorage::default();
+    storage.save("odd-clips", br#"{"clips": 5}"#).unwrap();
+    let mut h = Harness::with_storage(storage, "odd-clips", WallOptions::default());
+    assert!(h.wall.store().clips().is_empty());
+    h.now_ms += 16.0;
+    h.wall.tick(0.016, h.now_ms);
+    let notice = h.frame().notice.unwrap_or_default();
+    assert!(notice.contains("not a map of clips"), "{notice}");
 }
 
 #[test]

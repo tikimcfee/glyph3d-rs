@@ -773,10 +773,12 @@ struct WallCore {
     /// member of the group and where it started: the clips settle by how far
     /// that member really went (a refused drop moves the group back).
     drag_clips: Vec<(String, Point)>,
-    drag_anchor: Option<(String, Point)>,
+    drag_anchor: Vec<(String, Point)>,
     /// Pairs whose last edge was removed on purpose (an unlink, a clear): an
     /// undo never puts their strands back while they still have no edge.
     forgotten_pairs: BTreeSet<crate::clips::Pair>,
+    /// A notice for the first tick (stored clips left out at load).
+    start_notice: Option<String>,
     /// How far the last finished header drag moved its group: a refused
     /// nest moves it back ([`Groups::drop_group`]).
     ended_group_drag: Option<Point>,
@@ -1531,7 +1533,7 @@ impl WallCore {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let camera = WallCamera::new(opts.initial_camera, opts.viewport.w, opts.viewport.h);
-        let mut model = WallModel::new(store, camera, opts.born_config, opts.geometry);
+        let model = WallModel::new(store, camera, opts.born_config, opts.geometry);
         // A stored clip the store could not read was left out: say so.
         let dropped: Vec<String> = model
             .store()
@@ -1539,15 +1541,14 @@ impl WallCore {
             .iter()
             .map(|(id, why)| format!("{id} ({why})"))
             .collect();
-        if !dropped.is_empty() {
-            model.notify(
-                format!(
-                    "left out stored clips it could not read: {}",
-                    dropped.join(", ")
-                ),
-                0.0,
-            );
-        }
+        // Said at the first tick, on the host's clock (a notice stamped now
+        // could expire before the first frame).
+        let start_notice = (!dropped.is_empty()).then(|| {
+            format!(
+                "left out stored clips it could not read: {}",
+                dropped.join(", ")
+            )
+        });
         let groups = Groups::from_map(initial_groups);
         Self {
             model,
@@ -1593,8 +1594,9 @@ impl WallCore {
             lasso_screen: None,
             active_group_drag: None,
             drag_clips: Vec::new(),
-            drag_anchor: None,
+            drag_anchor: Vec::new(),
             forgotten_pairs: BTreeSet::new(),
+            start_notice,
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
@@ -3807,6 +3809,14 @@ impl WallCore {
         let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
         if self.cached_graph_edges.as_ref().map(|c| c.key) != Some(cache_key) {
             let view = self.graph_view();
+            // A pair with an edge again (the fleet read, a spawn back) is no
+            // longer one removed on purpose.
+            if !self.forgotten_pairs.is_empty() {
+                for e in &view.edges {
+                    self.forgotten_pairs
+                        .remove(&crate::clips::Pair::new(&e.from, &e.to));
+                }
+            }
             let on_wall =
                 |f: Option<&str>, t: Option<&str>| matches!((f, t), (Some(f), Some(t)) if f != t);
             let edges = view
@@ -4057,11 +4067,16 @@ impl WallCore {
     /// A group drag is over (ended, dropped, refused or cancelled): put its
     /// riding clips where its anchor member really went, and persist.
     fn settle_drag_clips(&mut self) {
-        let Some((anchor, start)) = self.drag_anchor.clone() else {
+        // Any member still there says how far the group went (one may have
+        // closed mid-drag).
+        let Some((start, now)) = self
+            .drag_anchor
+            .iter()
+            .find_map(|(id, start)| self.model.terminal(id).map(|t| (*start, t.position)))
+        else {
             return;
         };
         let riding = self.drag_clips.clone();
-        let now = self.model.terminal(&anchor).map_or(start, |t| t.position);
         self.place_clips(&riding, now.x - start.x, now.y - start.y);
     }
 
@@ -5028,6 +5043,9 @@ impl WallApi for WallCore {
     ) -> Result<(String, String, bool), String> {
         let (f, t) = self.graph_ends(from, to)?;
         let new = self.graph.link(&f, &t, label);
+        // An edge again: its pair is no longer one removed on purpose.
+        self.forgotten_pairs
+            .remove(&crate::clips::Pair::new(&f, &t));
         self.graph_gen += 1;
         self.model.notify_changed();
         Ok((f, t, new))
@@ -5061,6 +5079,18 @@ impl WallApi for WallCore {
     }
 
     fn clip_op(&mut self, op: crate::clips::ClipOp) -> Result<String, String> {
+        // A wire tied on purpose is no longer one whose edge was removed on purpose.
+        match &op {
+            crate::clips::ClipOp::Add { wires, .. } => {
+                for w in wires {
+                    self.forgotten_pairs.remove(w);
+                }
+            }
+            crate::clips::ClipOp::Tie { wire, .. } => {
+                self.forgotten_pairs.remove(wire);
+            }
+            _ => {}
+        }
         let mut clips = self.model.store().clips().clone();
         let cx = self.clip_context();
         let said = crate::clips::apply(&mut clips, op, &cx)?;
@@ -5073,8 +5103,23 @@ impl WallApi for WallCore {
         let (f, t) = self.graph_ends(a, b)?;
         // An agent named without its host before the bus is read stays a bare
         // name, which would never match the `name@host` its edges come with.
+        // Once the bus is read, a bare name is what the bus calls it (an
+        // agent with no host); and a node the graph already has (a link drawn
+        // with bare names) is taken as it is.
+        let known: BTreeSet<String> = if self.bus.is_none() {
+            self.graph_pairs()
+                .into_iter()
+                .flat_map(|p| [p.a, p.b])
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         for (said, node) in [(a, &f), (b, &t)] {
-            if !node.contains('@') && self.model.terminal(node).is_none() {
+            if self.bus.is_none()
+                && !node.contains('@')
+                && self.model.terminal(node).is_none()
+                && !known.contains(node.as_str())
+            {
                 return Err(format!(
                     "'{said}' is no terminal, and the agent bus is not read yet to name its host: name it as name@host"
                 ));
@@ -5959,7 +6004,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         };
         let core = &mut self.router.context;
         core.drag_clips = core.clips_riding(group_id);
-        core.drag_anchor = drag.as_ref().and_then(|d| d.members.first().cloned());
+        core.drag_anchor = drag.as_ref().map(|d| d.members.clone()).unwrap_or_default();
         core.active_group_drag = drag;
     }
 
@@ -6371,8 +6416,9 @@ impl WallCore {
         // strands of pairs whose last edge was removed on purpose since and
         // has not come back.
         let mut clips = to.clips.clone();
+        let live = self.graph_pairs();
+        self.forgotten_pairs.retain(|p| !live.contains(p));
         if !self.forgotten_pairs.is_empty() {
-            let live = self.graph_pairs();
             for c in clips.values_mut() {
                 c.strands
                     .retain(|p| !self.forgotten_pairs.contains(p) || live.contains(p));
@@ -6819,6 +6865,9 @@ impl Wall {
         // Assigned, not raised as `set_now_ms` does: the host's clock is monotonic,
         // and a test may start a fresh timeline (settling a camera from 0).
         self.router.context.now_ms = now_ms;
+        if let Some(text) = self.router.context.start_notice.take() {
+            self.router.context.model.notify(text, now_ms);
+        }
         self.router.context.advance_termd_clock(dt_secs, now_ms);
         let cam_moving = self
             .router
@@ -6955,7 +7004,7 @@ impl Wall {
         self.router.context.model.notify_changed();
         // A group drag's clips are settled by now.
         self.router.context.drag_clips.clear();
-        self.router.context.drag_anchor = None;
+        self.router.context.drag_anchor.clear();
         // A gesture that moved, resized or regrouped is one step.
         self.router
             .context

@@ -868,3 +868,76 @@ fn undo_after_an_unlink_does_not_bring_back_the_strand_that_left_with_it() {
     ok(&mut wall, "wall.clip.tie c-1 t1 t2");
     assert_eq!(held(&wall).map(|s| s.len()), Some(2));
 }
+
+fn fleet(wall: &mut Wall, gen: u64, ui_parent: &str) {
+    use wall_core::bus::{AgentRecord, AgentsSnapshot};
+    let agent = |name: &str, parent: &str| AgentRecord {
+        name: name.to_owned(),
+        host: Some("m2".to_owned()),
+        parent: parent.to_owned(),
+        live: true,
+        ..Default::default()
+    };
+    wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen,
+            host: Some("m2".to_owned()),
+            agents: vec![agent("lead", ""), agent("ui", ui_parent)],
+            ..Default::default()
+        }),
+        "",
+    );
+}
+
+#[test]
+fn a_pair_removed_on_purpose_then_back_keeps_its_strand_through_a_feed_gap_and_an_undo() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    fleet(&mut wall, 1, "");
+    ok(&mut wall, "wall.graph.link t1 t2");
+    ok(&mut wall, "wall.graph.link lead@m2 ui@m2");
+    ok(&mut wall, "wall.clip.add 100 0 0 t1 t2 lead@m2 ui@m2");
+    // Removed on purpose: its strand leaves.
+    ok(&mut wall, "wall.graph.unlink lead@m2 ui@m2");
+    let pair = wall_core::clips::Pair::new("lead@m2", "ui@m2");
+    let holds = |wall: &Wall| wall.store().clips()["c-1"].holds(&pair);
+    assert!(!holds(&wall));
+    // Back as a spawn from the fleet, and tied in again on purpose.
+    fleet(&mut wall, 2, "lead");
+    let _ = wall.frame();
+    ok(&mut wall, "wall.clip.tie c-1 lead ui");
+    assert!(holds(&wall));
+    // The fleet's feed drops it a moment (a gap, a respawn): no edge, and an
+    // unrelated undo must not take the strand.
+    fleet(&mut wall, 3, "");
+    ok(&mut wall, "terminal.move t1 -20 0");
+    ok(&mut wall, "wall.undo");
+    assert!(holds(&wall), "absence alone never takes a strand");
+}
+
+#[test]
+fn bare_agent_names_tie_once_the_bus_is_read_or_when_the_graph_has_them() {
+    use wall_core::bus::{AgentRecord, AgentsSnapshot};
+    // Read, with agents the bus names without a host.
+    let mut wall = wall_with(&["t1"]);
+    let agent = |name: &str| AgentRecord {
+        name: name.to_owned(),
+        live: true,
+        ..Default::default()
+    };
+    wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            agents: vec![agent("solo"), agent("duo")],
+            ..Default::default()
+        }),
+        "",
+    );
+    ok(&mut wall, "wall.graph.link solo duo");
+    ok(&mut wall, "wall.clip.add 0 0 0 solo duo");
+    // Not read (no agent CLI at all): a link drawn with bare names can be tied.
+    let mut bare = wall_with(&["t1"]);
+    ok(&mut bare, "wall.graph.link lead ui");
+    ok(&mut bare, "wall.clip.add 0 0 0 lead ui");
+    // Not read, and a name the graph has not got: refused.
+    assert!(bare.run("wall.clip.add 0 0 0 lead stranger").is_err());
+}
