@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/wall-smoke-focus.sh — end-to-end smoke of publishing the wall's focus to the agent
-# bus for a voice bot (`wall.focus.publish`; tinybot's docs/research/wall-focus-voice-contract.md).
+# bus for a voice bot (`wall.focus.publish`; voicebot's docs/research/wall-focus-voice-contract.md).
 #
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `focus` under
 # /tmp/g3d-focus-$$, with a stub `agent` that records the argv of every `agent focus` it is
@@ -147,10 +147,10 @@ else
 fi
 
 # ── 2. A raw terminal, for a bot ─────────────────────────────────────────────
-SAID="$(ctl wall.focus.publish tinybot)"
+SAID="$(ctl wall.focus.publish voicebot)"
 wait_lines 1
 LAST="$(tail -1 "$FOCUS_LOG")"
-if [[ "$LAST" == "--client wall --terminal t1 --ns focus --for-bot tinybot" ]] && grep -q "focus publishing on · for tinybot" <<<"$SAID"; then
+if [[ "$LAST" == "--client wall --terminal t1 --ns focus --for-bot voicebot" ]] && grep -q "focus publishing on · for voicebot" <<<"$SAID"; then
     record_pass "raw terminal, --for-bot" "$LAST"
 else
     record_fail "raw terminal, --for-bot" "log: $LAST / said: $SAID"
@@ -163,7 +163,7 @@ ctl wall.focus t1 >/dev/null
 ctl wall.focus t2 >/dev/null
 wait_lines $((BEFORE + 1))
 sleep 0.6
-if [[ "$(lines)" -eq $((BEFORE + 1)) && "$(tail -1 "$FOCUS_LOG")" == "--client wall --terminal t2 --ns focus --for-bot tinybot" ]]; then
+if [[ "$(lines)" -eq $((BEFORE + 1)) && "$(tail -1 "$FOCUS_LOG")" == "--client wall --terminal t2 --ns focus --for-bot voicebot" ]]; then
     record_pass "a burst is coalesced" "3 changes -> 1 run: $(tail -1 "$FOCUS_LOG")"
 else
     record_fail "a burst is coalesced" "$(( $(lines) - BEFORE )) runs: $(tail -3 "$FOCUS_LOG" | tr '\n' '|')"

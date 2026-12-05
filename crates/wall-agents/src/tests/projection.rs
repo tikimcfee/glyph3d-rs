@@ -26,7 +26,7 @@ fn local_clock_is_an_hh_mm_of_this_machines_zone() {
     }
 }
 
-/// Replay parity test (monolith1-t7 / Phase 4a):
+/// Replay parity test (hub-t7 / Phase 4a):
 /// Derives `manage view --departed` views and `agent events` JSONL directly from the same
 /// `crates/agent-feed/tests/fixtures/parity_de85497e/export_*.jsonl` stream that produced the
 /// `de85497e` `FleetState` oracle JSONs, and diffs both the projected `AgentsSnapshot` and the
@@ -286,7 +286,7 @@ fn replay_parity_against_de85497e_export_fold_oracle() {
         let mut actual_snap = wall_new.bus_snapshot().cloned().expect("bus snapshot");
         actual_snap.gen = expected_snap.gen;
         // `offers` is projected from `agent-manager-core::commands::agent_offers` (added in
-        // monolith1-t8, absent in the historical `de85497e` export-fold oracle).
+        // hub-t8, absent in the historical `de85497e` export-fold oracle).
         for a in &mut actual_snap.agents {
             a.offers = None;
         }
@@ -373,27 +373,27 @@ fn replay_parity_against_de85497e_export_fold_oracle() {
 fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
     let view = View {
         at: "2026-12-05T09:00:00Z".to_string(),
-        host: "IL-Air-M2".to_string(),
-        tasks_host: "monolith1".to_string(),
+        host: "host-a".to_string(),
+        tasks_host: "hub".to_string(),
         tasks: vec![
             TaskRow {
-                id: "monolith1-t31".to_string(),
+                id: "hub-t31".to_string(),
                 title: "Shared fleet base".to_string(),
                 state: "in_progress".to_string(),
                 priority: 2,
-                owner: "m2-lead@IL-Air-M2".to_string(),
+                owner: "lead@host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
                 updated_at: "2026-12-05T08:50:00Z".to_string(),
                 ..TaskRow::default()
             },
             TaskRow {
-                id: "monolith1-t9".to_string(),
+                id: "hub-t9".to_string(),
                 title: "GPU team chips".to_string(),
                 state: "review".to_string(),
                 priority: 1,
                 owner: String::new(),
                 claim_agent: "wall-ui".to_string(),
-                claim_host: "IL-Air-M2".to_string(),
+                claim_host: "host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
                 blocked_reason: "needs t31".to_string(),
                 blocked_by_decision: true,
@@ -401,16 +401,16 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
                 ..TaskRow::default()
             },
             TaskRow {
-                id: "monolith1-t7".to_string(),
+                id: "hub-t7".to_string(),
                 title: "Feed swap".to_string(),
                 state: "landed".to_string(),
                 priority: 2,
-                owner: "m2-lead@IL-Air-M2".to_string(),
+                owner: "lead@host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
                 ..TaskRow::default()
             },
             TaskRow {
-                id: "monolith1-t99".to_string(),
+                id: "hub-t99".to_string(),
                 title: "Unclaimed open task".to_string(),
                 state: "open".to_string(),
                 priority: 3,
@@ -421,8 +421,8 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
         ],
         decisions: vec![
             DecisionRow {
-                id: "monolith1-d17".to_string(),
-                item_id: "monolith1-t8".to_string(),
+                id: "hub-d17".to_string(),
+                item_id: "hub-t8".to_string(),
                 kind: "design".to_string(),
                 blocking: true,
                 question: "Topbar badge stale rule?".to_string(),
@@ -430,7 +430,7 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
                 ..DecisionRow::default()
             },
             DecisionRow {
-                id: "monolith1-d10".to_string(),
+                id: "hub-d10".to_string(),
                 item_id: String::new(),
                 kind: "install".to_string(),
                 blocking: false,
@@ -443,11 +443,11 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
     };
 
     let work = view_to_fleet_work(&view, true, false);
-    assert_eq!(work.tasks_host, "monolith1");
+    assert_eq!(work.tasks_host, "hub");
     assert!(work.known);
     assert!(!work.stale);
     assert_eq!(work.tasks.len(), 4);
-    assert_eq!(work.tasks[1].owner, "wall-ui@IL-Air-M2");
+    assert_eq!(work.tasks[1].owner, "wall-ui@host-a");
     assert!(work.tasks[1].blocked_by_decision);
     assert_eq!(work.tasks[1].blocked_reason, "needs t31");
     assert_eq!(
@@ -460,31 +460,28 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
         .into_iter()
         .map(|t| t.id.as_str())
         .collect();
-    assert_eq!(
-        open_ids,
-        vec!["monolith1-t31", "monolith1-t9", "monolith1-t99"]
-    );
+    assert_eq!(open_ids, vec!["hub-t31", "hub-t9", "hub-t99"]);
 
     let by_owner = work.open_tasks_by_owner();
     assert_eq!(by_owner.len(), 2);
     assert_eq!(
-        by_owner["m2-lead@IL-Air-M2"]
+        by_owner["lead@host-a"]
             .iter()
             .map(|t| t.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["monolith1-t31"]
+        vec!["hub-t31"]
     );
     assert_eq!(
-        by_owner["wall-ui@IL-Air-M2"]
+        by_owner["wall-ui@host-a"]
             .iter()
             .map(|t| t.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["monolith1-t9"]
+        vec!["hub-t9"]
     );
 
     let open_dec = work.open_decisions();
     assert_eq!(open_dec.len(), 1);
-    assert_eq!(open_dec[0].id, "monolith1-d17");
-    assert_eq!(open_dec[0].item_id, "monolith1-t8");
+    assert_eq!(open_dec[0].id, "hub-d17");
+    assert_eq!(open_dec[0].item_id, "hub-t8");
     assert!(open_dec[0].blocking);
 }

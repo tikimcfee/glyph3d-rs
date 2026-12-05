@@ -155,7 +155,7 @@ pub(super) fn rich_action_test_view() -> View {
     serde_json::from_value(serde_json::json!({
         "at": "2026-12-05T09:00:00Z",
         "host": "laptop-2",
-        "tasks_host": "monolith1",
+        "tasks_host": "hub",
         "stage_display": true,
         "hosts": [
             {
@@ -217,7 +217,7 @@ pub(super) fn rich_action_test_view() -> View {
                 ]
             },
             {
-                "host": "monolith1",
+                "host": "hub",
                 "local": false,
                 "reachable": true,
                 "agents": [
@@ -242,14 +242,14 @@ pub(super) fn rich_action_test_view() -> View {
         ],
         "tasks": [
             {
-                "id": "monolith1-t-open",
+                "id": "hub-t-open",
                 "title": "Open task",
                 "state": "open",
                 "priority": 1,
                 "source": "glyph3d-rs"
             },
             {
-                "id": "monolith1-t8",
+                "id": "hub-t8",
                 "title": "Docked Fleet panel",
                 "state": "in_progress",
                 "priority": 1,
@@ -257,7 +257,7 @@ pub(super) fn rich_action_test_view() -> View {
                 "source": "glyph3d-rs"
             },
             {
-                "id": "monolith1-t-blocked",
+                "id": "hub-t-blocked",
                 "title": "Blocked by open decision",
                 "state": "blocked",
                 "prev_state": "in_progress",
@@ -268,8 +268,8 @@ pub(super) fn rich_action_test_view() -> View {
         ],
         "decisions": [
             {
-                "id": "monolith1-d17",
-                "item_id": "monolith1-t-blocked",
+                "id": "hub-d17",
+                "item_id": "hub-t-blocked",
                 "kind": "design",
                 "blocking": true,
                 "question": "Topbar badge stale rule?",
@@ -280,8 +280,8 @@ pub(super) fn rich_action_test_view() -> View {
                 ]
             },
             {
-                "id": "monolith1-d10",
-                "item_id": "monolith1-t8",
+                "id": "hub-d10",
+                "item_id": "hub-t8",
                 "kind": "design",
                 "blocking": false,
                 "question": "Already answered?",

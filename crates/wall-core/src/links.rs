@@ -557,14 +557,14 @@ mod tests {
         assert!(is_allowed_url_scheme("https://example.com"));
         assert!(is_allowed_url_scheme("http://localhost:8080/path?q=1#frag"));
         assert!(is_allowed_url_scheme("HTTPS://EXAMPLE.COM/A"));
-        assert!(is_allowed_url_scheme("mailto:ivan@example.com"));
+        assert!(is_allowed_url_scheme("mailto:noreply@example.com"));
         assert!(is_allowed_url_scheme(
             "MAILTO:user+tag@sub.example.org?subject=hi"
         ));
 
         // Rejected schemes & malformed URLs.
         assert!(!is_allowed_url_scheme("file:///etc/passwd"));
-        assert!(!is_allowed_url_scheme("FILE:///Users/user/secret"));
+        assert!(!is_allowed_url_scheme("FILE:///home/user/secret"));
         assert!(!is_allowed_url_scheme("javascript:alert(1)"));
         assert!(!is_allowed_url_scheme("data:text/html,hi"));
         assert!(!is_allowed_url_scheme("ftp://example.com/file"));

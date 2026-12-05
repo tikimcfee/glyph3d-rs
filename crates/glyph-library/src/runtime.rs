@@ -9,7 +9,7 @@
 //! is recomputed, every node's easing starts from where its local row
 //! actually is (mid-ease, or wherever a drag left it), and `tick` eases dirs
 //! and sheets toward their new slots with the Book's frame-rate-independent
-//! `1 − e^(−rate·dt)`. A directory drag STICKS (Ivan, 2026-10-10: a
+//! `1 − e^(−rate·dt)`. A directory drag STICKS (2026-10-10: a
 //! user-set transform stays, as an agent turn stays in its history): its
 //! delta joins the directory's user offset, and every later target is the
 //! planned slot plus that offset — a re-plan moves around the user's

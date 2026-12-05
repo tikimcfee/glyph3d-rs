@@ -457,11 +457,11 @@ mod tests {
 
     #[test]
     fn expand_home_resolves_tilde_and_preserves_other_paths() {
-        let home = Path::new("/Users/tester");
+        let home = Path::new("/home/user");
         assert_eq!(expand_home_with(Path::new("~"), Some(home)), home);
         assert_eq!(
             expand_home_with(Path::new("~/.local/bin/agent"), Some(home)),
-            PathBuf::from("/Users/tester/.local/bin/agent")
+            PathBuf::from("/home/user/.local/bin/agent")
         );
         assert_eq!(
             expand_home_with(Path::new("relative/bin/agent"), Some(home)),

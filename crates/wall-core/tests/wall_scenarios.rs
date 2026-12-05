@@ -1727,8 +1727,8 @@ fn a_header_drop_a_split_refuses_puts_the_group_back() {
     );
 }
 
-/// Only the nest combo held at release nests a dropped group (Ivan,
-/// 2026-12-04): a plain drop over another group's frame moves the group there
+/// Only the nest combo held at release nests a dropped group (2026-12-04):
+/// a plain drop over another group's frame moves the group there
 /// with no header lit; the combo held over the frame lights its header and,
 /// still held at release, nests; let go of before the release, it does not.
 #[test]
@@ -3451,7 +3451,7 @@ fn accessors_expose_bus_snapshot_and_platform() {
             status: Some("processing".to_owned()),
             attached: Some(true),
             detail: Some("integrating".to_owned()),
-            cwd: Some("/Users/user/localdev/glyph3d-rs".to_owned()),
+            cwd: Some("/home/user/localdev/glyph3d-rs".to_owned()),
             ..AgentRecord::default()
         }],
         ..AgentsSnapshot::default()
@@ -6915,27 +6915,28 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         FocusTarget::Agent("helper@laptop-2".into())
     );
     assert_eq!(
-        focus_argv(&h.wall.focus_target(), "rs-wall", "tinybot"),
+        focus_argv(&h.wall.focus_target(), "rs-wall", "voicebot"),
         [
             "focus",
             "--client",
             "wall",
             "helper@laptop-2",
             "--for-bot",
-            "tinybot"
+            "voicebot"
         ]
     );
 
     // A bot's name turns it on for that bot; `any` keeps it on for every bot;
     // each set, from the verb or wall.config, bumps the epoch the host retries on.
     let e0 = h.wall.focus_epoch();
-    let on = h.wall.run("wall.focus.publish tinybot");
+    let on = h.wall.run("wall.focus.publish voicebot");
     assert!(
-        on.text.starts_with("OK: focus publishing on · for tinybot"),
+        on.text
+            .starts_with("OK: focus publishing on · for voicebot"),
         "{}",
         on.text
     );
-    assert!(h.wall.config().focus_publish && h.wall.config().focus_for_bot == "tinybot");
+    assert!(h.wall.config().focus_publish && h.wall.config().focus_for_bot == "voicebot");
     h.run_ok("wall.focus.publish any");
     assert_eq!(h.wall.config().focus_for_bot, "");
     h.run_ok("wall.config focusPublish false");
@@ -7508,7 +7509,7 @@ fn fleet_task(id: &str, title: &str, state: &str, owner: &str) -> wall_core::fle
     }
 }
 
-/// A team's header shows its members' open tasks as chips (monolith1-t9):
+/// A team's header shows its members' open tasks as chips (hub-t9):
 /// the lead's first, a closed task or a non-member's left out; a click opens
 /// the task in the docked Tasks tab; the team on screen keeps the tasks
 /// wanted, off screen it does not; an agent leaving the team takes its
@@ -7875,7 +7876,7 @@ fn a_team_chips_hover_lets_go_and_stays_with_its_task() {
     assert_eq!(hovered(&mut h), None, "the wall moved, the hover went");
 }
 
-/// Agent teams (Ivan, 2026-12-04): turned on, the agents already running are
+/// Agent teams (2026-12-04): turned on, the agents already running are
 /// grouped by who spawned whom, the lead's terminal first and a sub-team one
 /// nested cell, each placing the lead's step. A newly spawned agent joins its
 /// team; a person's move out of a team sticks; a team whose lead ended keeps
@@ -8052,19 +8053,19 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
             }
         );
     }
-    let with_id = h.wall.run("wall.fleet.open decisions monolith1-d17");
+    let with_id = h.wall.run("wall.fleet.open decisions hub-d17");
     assert!(!with_id.is_err(), "{}", with_id.text);
     assert_eq!(
         h.wall.fleet_panel(),
         &FleetPanelState {
             open: true,
             tab: FleetTab::Decisions,
-            selected: Some("monolith1-d17".to_string()),
+            selected: Some("hub-d17".to_string()),
         }
     );
     assert_eq!(
         with_id.data.as_ref().and_then(|d| d["selected"].as_str()),
-        Some("monolith1-d17")
+        Some("hub-d17")
     );
 
     // Invalid tabs / missing args / extra args are refused cleanly without mutating panel state.
@@ -8072,32 +8073,29 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     assert!(h.wall.run("wall.fleet.open agents").is_err());
     assert!(h.wall.run("wall.fleet.open tasks a b").is_err());
     assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
-    assert_eq!(
-        h.wall.fleet_panel().selected.as_deref(),
-        Some("monolith1-d17")
-    );
+    assert_eq!(h.wall.fleet_panel().selected.as_deref(), Some("hub-d17"));
 
     // Populate `AgentsSnapshot.work` and verify `wall.fleet.tasks` + `wall.fleet.decisions` output.
     h.wall.set_bus_snapshot(
         Some(AgentsSnapshot {
             gen: 1,
-            host: Some("IL-Air-M2".to_string()),
+            host: Some("host-a".to_string()),
             work: FleetWork {
-                tasks_host: "monolith1".to_string(),
+                tasks_host: "hub".to_string(),
                 tasks: vec![
                     FleetTask {
-                        id: "monolith1-t31".to_string(),
+                        id: "hub-t31".to_string(),
                         title: "Shared fleet work base".to_string(),
                         state: "in_progress".to_string(),
                         priority: 2,
-                        owner: "m2-lead@IL-Air-M2".to_string(),
+                        owner: "lead@host-a".to_string(),
                         source: "glyph3d-rs".to_string(),
                         blocked_reason: String::new(),
                         blocked_by_decision: false,
                         updated_at: "2026-12-05T08:47:56Z".to_string(),
                     },
                     FleetTask {
-                        id: "monolith1-t8".to_string(),
+                        id: "hub-t8".to_string(),
                         title: "Docked Fleet panel".to_string(),
                         state: "blocked".to_string(),
                         priority: 1,
@@ -8109,8 +8107,8 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
                     },
                 ],
                 decisions: vec![FleetDecision {
-                    id: "monolith1-d17".to_string(),
-                    item_id: "monolith1-t8".to_string(),
+                    id: "hub-d17".to_string(),
+                    item_id: "hub-t8".to_string(),
                     kind: "design".to_string(),
                     blocking: true,
                     question: "Topbar badge stale behaviour?".to_string(),
@@ -8130,7 +8128,7 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     assert!(
         tasks_out
             .text
-            .contains("monolith1-t31  [in_progress]  p2  m2-lead@IL-Air-M2"),
+            .contains("hub-t31  [in_progress]  p2  lead@host-a"),
         "{}",
         tasks_out.text
     );
@@ -8146,7 +8144,7 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     assert!(
         dec_out
             .text
-            .contains("monolith1-d17  [open]  design  blocking  monolith1-t8"),
+            .contains("hub-d17  [open]  design  blocking  hub-t8"),
         "{}",
         dec_out.text
     );

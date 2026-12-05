@@ -453,7 +453,7 @@ fit an ulp wider from it acting together, neither moving a pixel alone;
 `emoji` 3,372 px of edge flips from the same two causes; `emoji-cluster`
 2,217 px (1,121 the shared colouriser's `#` comment painting `bare:` after a
 keycap, the rest the same summation). No tab-stop pixel remains. The camera fit stays measured by ink, not rounded to whole
-cells: the ink is the width (Ivan, at adoption). All nine pixel-ab mutations
+cells: the ink is the width (confirmed at adoption). All nine pixel-ab mutations
 were re-proven against the new frames. **metal-apple was re-adopted on
 2026-10-24**, once C35 (below) had made its oblique frame byte-stable: one
 adoption took step 2, C33 and C35 together, and its commit carries the
@@ -544,7 +544,7 @@ footprint is per rasterizer since (C35, 2026-10-24).**
   footprint on the M2 (mutation `footprint-selection-dropped`,
   `gpu = "metal-apple"`), and runs the unchanged shader everywhere else.
 - **Adoption (2026-10-24).** The metal-apple set, pending since 2026-10-11
-  (C33, step 2), was re-adopted with this change after Ivan looked at the
+  (C33, step 2), was re-adopted with this change after visual review of the
   frames. Against the pre-fix renders, every moved pixel is this one cause,
   by construction: the only change is the footprint source.
 - **For `drift`.** metal-apple and vulkan-nvidia now differ by a footprint

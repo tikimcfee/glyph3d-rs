@@ -113,7 +113,7 @@ impl FleetTask {
 #[serde(rename_all = "camelCase")]
 pub struct FleetDecision {
     pub id: String,
-    /// Linked task id (e.g. `"monolith1-t8"`), or `""`.
+    /// Linked task id (e.g. `"hub-t8"`), or `""`.
     #[serde(default)]
     pub item_id: String,
     #[serde(default)]
@@ -723,17 +723,17 @@ mod tests {
     #[test]
     fn open_tasks_and_open_tasks_by_owner_filter_exact_open_states_and_group_by_owner() {
         let work = FleetWork {
-            tasks_host: "monolith1".to_string(),
+            tasks_host: "hub".to_string(),
             tasks: vec![
-                task("t1", "open", "m2-lead@IL-Air-M2"),
-                task("t2", "in_progress", "m2-lead@IL-Air-M2"),
-                task("t3", "review", "wall-ui@IL-Air-M2"),
-                task("t4", "green", "wall-ui@IL-Air-M2"),
+                task("t1", "open", "lead@host-a"),
+                task("t2", "in_progress", "lead@host-a"),
+                task("t3", "review", "wall-ui@host-a"),
+                task("t4", "green", "wall-ui@host-a"),
                 task("t5", "blocked", ""),
-                task("t6", "landed", "m2-lead@IL-Air-M2"),
-                task("t7", "installed", "m2-lead@IL-Air-M2"),
-                task("t8", "done", "wall-ui@IL-Air-M2"),
-                task("t9", "cancelled", "wall-ui@IL-Air-M2"),
+                task("t6", "landed", "lead@host-a"),
+                task("t7", "installed", "lead@host-a"),
+                task("t8", "done", "wall-ui@host-a"),
+                task("t9", "cancelled", "wall-ui@host-a"),
             ],
             decisions: vec![
                 decision("d1", "t5", "open", true),
@@ -759,8 +759,8 @@ mod tests {
         assert_eq!(
             owner_ids,
             BTreeMap::from([
-                ("m2-lead@IL-Air-M2", vec!["t1", "t2"]),
-                ("wall-ui@IL-Air-M2", vec!["t3", "t4"]),
+                ("lead@host-a", vec!["t1", "t2"]),
+                ("wall-ui@host-a", vec!["t3", "t4"]),
             ])
         );
 

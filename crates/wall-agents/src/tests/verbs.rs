@@ -148,9 +148,9 @@ fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
         "wall.agent.approve",
         "wall.agent.deny --all",
         "wall.task.claim",
-        "wall.task.update monolith1-t8",
-        "wall.decision.answer monolith1-d17",
-        "wall.decision.answer monolith1-d17 --option A missing-double-dash",
+        "wall.task.update hub-t8",
+        "wall.decision.answer hub-d17",
+        "wall.decision.answer hub-d17 --option A missing-double-dash",
         "wall.friction.resolve 14",
         "wall.friction.resolve 0 zero-id",
         "wall.friction.resolve -5 negative-id",
@@ -170,30 +170,24 @@ fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
             "approve\tcoder\t--expect\tBash",
         ),
         (
-            "wall.agent.deny remote-coder@monolith1 --expect Edit",
-            "deny\tremote-coder@monolith1\t--expect\tEdit",
+            "wall.agent.deny remote-coder@hub --expect Edit",
+            "deny\tremote-coder@hub\t--expect\tEdit",
         ),
-        (
-            "wall.agent.resume remote-old@monolith1",
-            "resume\tremote-old@monolith1",
-        ),
+        ("wall.agent.resume remote-old@hub", "resume\tremote-old@hub"),
         ("wall.agent.revive old-coder@laptop-2", "revive\told-coder"),
         ("wall.agent.cleanup coder@laptop-2", "cleanup\tcoder"),
+        ("wall.task.claim hub-t-open", "task\tclaim\t--\thub-t-open"),
         (
-            "wall.task.claim monolith1-t-open",
-            "task\tclaim\t--\tmonolith1-t-open",
+            "wall.task.update hub-t8 --state review --note \"ready\"",
+            "task\tupdate\t--state=review\t--note=ready\t--\thub-t8",
         ),
         (
-            "wall.task.update monolith1-t8 --state review --note \"ready\"",
-            "task\tupdate\t--state=review\t--note=ready\t--\tmonolith1-t8",
+            "wall.task.done hub-t8 --note \"landed\"",
+            "task\tdone\t--note=landed\t--\thub-t8",
         ),
         (
-            "wall.task.done monolith1-t8 --note \"landed\"",
-            "task\tdone\t--note=landed\t--\tmonolith1-t8",
-        ),
-        (
-            "wall.decision.answer monolith1-d17 --option A -- Option A stands",
-            "stage\t--\tagent decide answer --option=A -- monolith1-d17 'Option A stands'",
+            "wall.decision.answer hub-d17 --option A -- Option A stands",
+            "stage\t--\tagent decide answer --option=A -- hub-d17 'Option A stands'",
         ),
         (
             "wall.friction.resolve 14 \"-leading dash note\"",
@@ -308,25 +302,19 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
             "wall.agent.approve coder@laptop-2 --expect Edit",
             "waiting on 'Bash', not 'Edit'",
         ),
+        ("wall.agent.cleanup remote-coder@hub", "this host only"),
+        ("wall.agent.revive remote-old@hub", "this host only"),
+        ("wall.task.claim hub-t8", "only open tasks can be claimed"),
         (
-            "wall.agent.cleanup remote-coder@monolith1",
-            "this host only",
-        ),
-        ("wall.agent.revive remote-old@monolith1", "this host only"),
-        (
-            "wall.task.claim monolith1-t8",
-            "only open tasks can be claimed",
-        ),
-        (
-            "wall.task.update monolith1-t-blocked --unblock",
+            "wall.task.update hub-t-blocked --unblock",
             "blocked by open decision",
         ),
         (
-            "wall.decision.answer monolith1-d10 -- too late",
+            "wall.decision.answer hub-d10 -- too late",
             "already answered",
         ),
         (
-            "wall.decision.answer monolith1-d17 --option Z -- unknown opt",
+            "wall.decision.answer hub-d17 --option Z -- unknown opt",
             "unknown option",
         ),
         ("wall.fleet.untrack agy:sess-running", "requires --force"),
@@ -361,7 +349,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     let mut headless_view = rich_action_test_view();
     headless_view.stage_display = Some(false);
     seed_test_view(&agents, headless_view, true, false, &Slice::ALL);
-    let no_disp = agents.run_verb(&mut wall, "wall.decision.answer monolith1-d17 -- yes");
+    let no_disp = agents.run_verb(&mut wall, "wall.decision.answer hub-d17 -- yes");
     assert!(no_disp.is_err());
     assert!(no_disp.text.contains("no_display"), "got: {}", no_disp.text);
 
@@ -369,7 +357,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
     let inner_call = wall_core::router::encode_call_invocation(&[
         "wall.task.claim".to_string(),
-        "monolith1-t-open".to_string(),
+        "hub-t-open".to_string(),
     ]);
     let inner_parts: Vec<String> = inner_call
         .split_whitespace()
@@ -388,7 +376,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     // friction.resolve instead of being silently dropped or rejoined.
     let bad_dec_call = wall_core::router::encode_call_invocation(&[
         "wall.decision.answer".to_string(),
-        "monolith1-d17".to_string(),
+        "hub-d17".to_string(),
         "--".to_string(),
         "first".to_string(),
         "second".to_string(),
@@ -415,8 +403,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     // 2. Restore healthy view with display: test F5 verbatim raw line (`--option` after `--`,
     //    quotes, backslashes, leading `-`).
     seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
-    let verbatim_line =
-        r#"wall.decision.answer monolith1-d17 --option A -- -say "hi" \path --option B"#;
+    let verbatim_line = r#"wall.decision.answer hub-d17 --option A -- -say "hi" \path --option B"#;
     let r1 = agents.run_verb(&mut wall, verbatim_line);
     assert!(!r1.is_err(), "raw verbatim answer failed: {r1:?}");
     assert!(wait_until(STUB_WAIT, || {
@@ -427,13 +414,13 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     let line1 = logged1[0].as_str();
     assert_eq!(
         line1,
-        "stage\t--\tagent decide answer --option=A -- monolith1-d17 '-say \"hi\" \\path --option B'"
+        "stage\t--\tagent decide answer --option=A -- hub-d17 '-say \"hi\" \\path --option B'"
     );
 
     // 3. F4: Send a spaced/quoted decision answer through a `call <b64>` bundle!
     let call_line = wall_core::router::encode_call_invocation(&[
         "wall.decision.answer".to_string(),
-        "monolith1-d17".to_string(),
+        "hub-d17".to_string(),
         "--option".to_string(),
         "B".to_string(),
         "--".to_string(),
@@ -449,7 +436,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     let line2 = logged2[1].as_str();
     assert_eq!(
         line2,
-        "stage\t--\tagent decide answer --option=B -- monolith1-d17 '-keep \"spaces\" and \\slash'"
+        "stage\t--\tagent decide answer --option=B -- hub-d17 '-keep \"spaces\" and \\slash'"
     );
 
     // 4. LOW: Friction notes preserve verbatim spacing/quotes via `--` AND single-arg `call`.
@@ -593,14 +580,14 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
     //    `wallctl` (control reply path) receives real `OK` after read + validation + action.
     for (verb, expected_slice, expected_action_line) in [
         (
-            "wall.task.claim monolith1-t-open",
+            "wall.task.claim hub-t-open",
             "tasks,decisions",
-            "task\tclaim\t--\tmonolith1-t-open",
+            "task\tclaim\t--\thub-t-open",
         ),
         (
-            "wall.decision.answer monolith1-d17 --option A -- Option A stands",
+            "wall.decision.answer hub-d17 --option A -- Option A stands",
             "decisions",
-            "stage\t--\tagent decide answer --option=A -- monolith1-d17 'Option A stands'",
+            "stage\t--\tagent decide answer --option=A -- hub-d17 'Option A stands'",
         ),
         (
             "wall.agent.approve coder@laptop-2 --expect Bash",
@@ -656,9 +643,9 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
         "refused approve must run only the on-demand view read: {nonwait_lines:?}"
     );
 
-    // 3. A2: Disallowed `wall.task.claim monolith1-t8` returns `ERR` directly to `wallctl`.
+    // 3. A2: Disallowed `wall.task.claim hub-t8` returns `ERR` directly to `wallctl`.
     let before_bad = logged_calls(&calls_file).len();
-    let bad_reply = agents.run_control_verb_blocking(&mut wall, "wall.task.claim monolith1-t8");
+    let bad_reply = agents.run_control_verb_blocking(&mut wall, "wall.task.claim hub-t8");
     assert!(
         bad_reply.is_err(),
         "disallowed idle task claim must return ERR, got: {bad_reply:?}"

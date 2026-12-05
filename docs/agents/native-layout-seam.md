@@ -61,7 +61,7 @@ caller; the short version:
   and `Paint::ByteSpans` remain the layout's per-glyph forms. The lexical
   syntax heuristic — `Paint::SyntaxHeuristic`, `text::colorize_leaders`
   and the per-line device colouring with C17's whole-line colours at chunk
-  cuts, `--color-mode` — was retired that day (Ivan: "it should be gone in
+  cuts, `--color-mode` — was retired that day (decision: "it should be gone in
   general"); `--color-mode` is refused like any unknown flag, and a launch
   config's `color_mode = "flat"` still parses into nothing (`"syntax"` is
   refused, naming the retirement). The agent cards' comment-line guess in
@@ -95,7 +95,7 @@ caller; the short version:
     lane is laid out EMPTY with a warning naming it and its limit; every other item
     lands exactly where it would have (`an_item_past_a_lane_is_laid_out_empty_and_the_rest_is_untouched`).
     A limit costs its own file, never the load: torvalds/linux must always load
-    (Ivan, 2026-10-31). Until that day the whole load fell back to Instanced. The
+    (2026-10-31). Until that day the whole load fell back to Instanced. The
     emptied file keeps its bytes, so the pick cache refuses it (its bytes re-derive
     slots the layout never placed) rather than map a verb onto the next file's slots.
 - **Tab stops are a recipe parameter** (`ItemParams::tab_width`, the

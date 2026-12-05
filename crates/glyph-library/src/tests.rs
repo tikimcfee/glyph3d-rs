@@ -478,7 +478,7 @@ fn a_page_turn_moves_one_volume_and_settles_on_the_slot_law() {
     assert!(lib.is_animating());
 }
 
-/// A directory drag sticks (Ivan, 2026-10-10: a user-set transform stays,
+/// A directory drag sticks (2026-10-10: a user-set transform stays,
 /// as an agent turn stays in its history). Two libraries take the same
 /// commands — a page turn, a form change, a stack change — and one of them
 /// also has a directory dragged, once at rest and once mid-ease: settled,

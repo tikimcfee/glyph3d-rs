@@ -326,7 +326,7 @@ fn push_adversarial_fragment(rng: &mut Rng, out: &mut Vec<u8>) {
                 3 => out.extend_from_slice(b"8;;"),
                 4 => out.extend_from_slice(b"52;c;SGVsbG8="),
                 5 => out.extend_from_slice(b"52;p;?"),
-                6 => out.extend_from_slice(b"7;file://localhost/Users/test"),
+                6 => out.extend_from_slice(b"7;file://localhost/home/user"),
                 _ => {
                     out.extend_from_slice(b"0;");
                     let len = if rng.gen_range(6) == 0 { 4200 } else { 12 };

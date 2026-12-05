@@ -2051,7 +2051,7 @@ mod tests {
                     },
                     BusAgentInput {
                         name: "helper".to_string(),
-                        host: "tinybot".to_string(),
+                        host: "voicebot".to_string(),
                         live: true,
                         status: "idle".to_string(),
                         backend: "agy".to_string(),

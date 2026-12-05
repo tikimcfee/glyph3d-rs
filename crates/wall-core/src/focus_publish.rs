@@ -1,5 +1,5 @@
 //! Publishing the wall's focus to the agent bus, for a voice bot that follows
-//! it (`wall.focus.publish`, 2026-11-28; the contract is tinybot's
+//! it (`wall.focus.publish`, 2026-11-28; the contract is voicebot's
 //! `docs/research/wall-focus-voice-contract.md`).
 //!
 //! When it is on (the `focusPublish` knob, off by default), the host publishes
@@ -61,14 +61,14 @@ mod tests {
     fn the_command_line_says_what_is_focused_and_for_which_bot() {
         let agent = FocusTarget::Agent("helper@laptop-2".into());
         assert_eq!(
-            focus_argv(&agent, "rs-wall", "tinybot"),
+            focus_argv(&agent, "rs-wall", "voicebot"),
             [
                 "focus",
                 "--client",
                 "wall",
                 "helper@laptop-2",
                 "--for-bot",
-                "tinybot"
+                "voicebot"
             ]
         );
         assert_eq!(
@@ -85,7 +85,7 @@ mod tests {
         );
         // A clear names no bot: it clears the wall's focus for every one.
         assert_eq!(
-            focus_argv(&FocusTarget::Nothing, "rs-wall", "tinybot"),
+            focus_argv(&FocusTarget::Nothing, "rs-wall", "voicebot"),
             ["focus", "--client", "wall", "--clear"]
         );
     }

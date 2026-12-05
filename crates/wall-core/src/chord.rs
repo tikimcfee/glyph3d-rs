@@ -326,7 +326,7 @@ pub const fn block_select_label(platform: Platform) -> &'static str {
     }
 }
 
-/// Whether `mods` are the grouping key (Ivan, 2026-12-04): `⌃⌥` on macOS,
+/// Whether `mods` are the grouping key (2026-12-04): `⌃⌥` on macOS,
 /// `Ctrl+Alt` elsewhere. Held as a drop lands (read at release only, so a
 /// drag started at a header or by `⌥` drops the same way), it is the only
 /// drop that changes what holds what: nest a group, unnest one, move a

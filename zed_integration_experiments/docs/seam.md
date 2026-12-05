@@ -38,7 +38,7 @@ data with no window: S1 pulled 17,003 styled runs from Zed's own `language.rs`
 through `BufferSnapshot::chunks(range, LanguageAwareStyling)`; S3 pushed those
 runs through to 76,129 GPU instance colors via `--highlight`.
 
-## Decisions (settled 2026-09-25, Ivan + ZCode)
+## Decisions (settled 2026-09-25, design review + ZCode)
 
 1. **Link, not IPC.** The Zed crates compile into our process (proven: the
    whole graph builds as path deps on our toolchain — see the patch/lock notes

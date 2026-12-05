@@ -662,7 +662,7 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
             "drag a group header".into(),
             "move every member".into(),
         ),
-        // The grouping key (Ivan, 2026-12-04): held at release, the only
+        // The grouping key (2026-12-04): held at release, the only
         // drop that changes what holds what; a plain drag moves or
         // rearranges.
         g(

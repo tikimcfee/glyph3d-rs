@@ -167,7 +167,7 @@ walk consumes the same compacted truth.
 
 ## The collaboration model
 
-Ivan flies the window and is the visual oracle; the agent reads the
+The user flies the window and is the visual oracle; the agent reads the
 stdout stream (picks, `live:` phases, `seam:` audits, `fold:` lines) —
 launch the window as a BACKGROUND task and read its log. Ask for eyeballs
 at moments of truth (folds, reflow, anything geometric); screenshots

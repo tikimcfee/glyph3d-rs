@@ -253,7 +253,7 @@ impl CullAcc {
                 // that writes depth: a backdrop at the far z of a file with a
                 // wrap staircase sat behind its own face, and the page read
                 // BLANK until a pick drew its glyphs into the selection mask
-                // (2026-10-10, Ivan on the kernel tree).
+                // (2026-10-10, observed on the kernel tree).
                 let z = if backdrop_at_front {
                     seg_max[2]
                 } else {

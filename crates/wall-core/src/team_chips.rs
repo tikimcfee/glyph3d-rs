@@ -1,4 +1,4 @@
-//! Team chips (monolith1-t9, phase 4b-2, 2026-12-05): a team group's header
+//! Team chips (hub-t9, phase 4b-2, 2026-12-05): a team group's header
 //! shows its members' open tasks as chips beside its name, the lead's first,
 //! each owner's run of chips apart from the next. A chip is world-space chrome
 //! sized in screen px like the header's title: it shrinks and drops its text

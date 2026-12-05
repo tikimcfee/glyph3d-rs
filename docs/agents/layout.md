@@ -353,7 +353,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     a team header on screen keeps the tasks wanted, 2026-12-05), `focus_publish` (the focused agent or
     terminal as `agent focus --client wall ...` for a voice bot, off by
     default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
-    tinybot's `docs/research/wall-focus-voice-contract.md`),
+    the voice bot's `docs/research/wall-focus-voice-contract.md`),
     `WallStore`, and `import` for browser `localStorage` exports). Depends on
     `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
     GPU, or socket.
@@ -423,7 +423,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     live wall and its namespaces (`wallctl`, `g3d --ns rs-wall capture …`) is
     allowed. Until 2026-11-27 this said never to touch the live namespaces
     `wall`, `agents`, `default` or `rs-wall`: a caution agents wrote for
-    themselves, which Ivan lifted that day.
+    themselves, which was lifted that day.
 - `engine/` — `fixtures/`, the conformance corpus recorded from the JS oracle
   (26 `.pipe.bin`, their generator and vendored inputs), and
   `glyph_schema.mjs`, generated from the schema.

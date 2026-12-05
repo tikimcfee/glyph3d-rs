@@ -5,7 +5,7 @@ use super::*;
 /// `tasks` and `decisions` slices are requested ONLY while the agent feed runs AND something
 /// shows work (docked Tasks/Decisions tab, topbar badge, or team chip), and zero child
 /// processes run while idle (preserving the last known work counts with `stale = true` per
-/// `monolith1-d17` option A).
+/// `hub-d17` option A).
 #[test]
 fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spawns_zero() {
     let scratch = Scratch::new("work-slice-demand");
@@ -21,7 +21,7 @@ fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spaw
         serde_json::json!({
             "at": "2026-12-05T09:00:00Z",
             "host": "laptop-2",
-            "tasks_host": "monolith1",
+            "tasks_host": "hub",
             "hosts": [{
                 "host": "laptop-2",
                 "local": true,
@@ -39,7 +39,7 @@ fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spaw
                 }]
             }],
             "tasks": [{
-                "id": "monolith1-t31",
+                "id": "hub-t31",
                 "title": "Shared fleet work base",
                 "state": "in_progress",
                 "priority": 2,
@@ -48,8 +48,8 @@ fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spaw
                 "updated_at": "2026-12-05T08:50:00Z"
             }],
             "decisions": [{
-                "id": "monolith1-d17",
-                "item_id": "monolith1-t8",
+                "id": "hub-d17",
+                "item_id": "hub-t8",
                 "kind": "design",
                 "blocking": true,
                 "question": "Topbar badge stale rule?",
@@ -120,9 +120,9 @@ fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spaw
         "work.known must be false before tasks/decisions slice is read"
     );
 
-    // 3. Open docked Tasks tab (`wall.fleet.open tasks monolith1-t31`): `tasks` and
+    // 3. Open docked Tasks tab (`wall.fleet.open tasks hub-t31`): `tasks` and
     //    `decisions` slices are requested and projected onto `wall.fleet_work()`.
-    assert!(!wall.run("wall.fleet.open tasks monolith1-t31").is_err());
+    assert!(!wall.run("wall.fleet.open tasks hub-t31").is_err());
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
         wall.fleet_work().is_some_and(|w| {
@@ -192,7 +192,7 @@ fn rewanting_work_keeps_stale_until_fresh_work_read_lands() {
         serde_json::json!({
             "at": "2026-12-05T09:00:00Z",
             "host": "laptop-2",
-            "tasks_host": "monolith1",
+            "tasks_host": "hub",
             "hosts": [{
                 "host": "laptop-2",
                 "local": true,
@@ -210,7 +210,7 @@ fn rewanting_work_keeps_stale_until_fresh_work_read_lands() {
                 }]
             }],
             "tasks": [{
-                "id": "monolith1-t31",
+                "id": "hub-t31",
                 "title": "Shared base",
                 "state": state,
                 "priority": 2,
@@ -260,7 +260,7 @@ fn rewanting_work_keeps_stale_until_fresh_work_read_lands() {
                 && !w.stale
                 && w.tasks
                     .iter()
-                    .any(|t| t.id == "monolith1-t31" && t.state == "in_progress")
+                    .any(|t| t.id == "hub-t31" && t.state == "in_progress")
         }) && agents.feed_state.lock().unwrap().in_flight_reads == 0
     }));
 
@@ -316,7 +316,7 @@ fn rewanting_work_keeps_stale_until_fresh_work_read_lands() {
                 && !w.stale
                 && w.tasks
                     .iter()
-                    .any(|t| t.id == "monolith1-t31" && t.state == "review")
+                    .any(|t| t.id == "hub-t31" && t.state == "review")
         })
     }));
 
@@ -346,7 +346,7 @@ fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
         serde_json::json!({
             "at": "2026-12-05T09:00:00Z",
             "host": "laptop-2",
-            "tasks_host": "monolith1",
+            "tasks_host": "hub",
             "hosts": [{
                 "host": "laptop-2",
                 "local": true,
@@ -397,7 +397,7 @@ fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
                 }
             }],
             "tasks": [{
-                "id": "monolith1-t8",
+                "id": "hub-t8",
                 "title": "Docked Fleet panel",
                 "state": "in_progress",
                 "priority": 1,
@@ -406,8 +406,8 @@ fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
                 "updated_at": "2026-12-05T08:55:00Z"
             }],
             "decisions": [{
-                "id": "monolith1-d17",
-                "item_id": "monolith1-t8",
+                "id": "hub-d17",
+                "item_id": "hub-t8",
                 "kind": "design",
                 "blocking": true,
                 "question": "Badge rule?",
@@ -551,7 +551,7 @@ fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
     }
 
     // Close Fleet panel while topbar badge stays visible: zero child processes, last known
-    // decision count preserved with `stale = true` (monolith1-d17 option A).
+    // decision count preserved with `stale = true` (hub-d17 option A).
     assert!(!wall.run("wall.fleet.close").is_err());
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
