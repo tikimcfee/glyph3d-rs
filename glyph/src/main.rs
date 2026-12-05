@@ -37,6 +37,8 @@ mod schedule;
 mod test_build;
 
 use clap::{Parser, Subcommand};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::artifacts::verify_committed;
@@ -324,10 +326,101 @@ fn strip_doubled_alias(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
     args
 }
 
+/// Canonicalize `path` when it exists; when a trailing component does not
+/// exist yet (e.g. a fresh checkout without `target/` or a non-existent
+/// `CARGO_TARGET_DIR`), canonicalize the deepest existing ancestor and append
+/// the remaining normalized components.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for comp in tail.into_iter().rev() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::Normal(seg) => out.push(seg),
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        let mut comps = cur.components();
+        let Some(last) = comps.next_back() else {
+            break;
+        };
+        match last {
+            Component::Normal(_) | Component::CurDir | Component::ParentDir => {
+                tail.push(last);
+                cur = comps.as_path();
+            }
+            _ => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Refuse to run when `CARGO_TARGET_DIR` is set and does not resolve to
+/// `<root>/target`. `glyph` reads `<root>/target` directly (renderer, stamps,
+/// scratch), so a redirected `CARGO_TARGET_DIR` makes cargo build in one place
+/// while the gates test a stale or missing binary in another.
+fn check_cargo_target_dir_at(
+    target_dir: Option<&OsStr>,
+    root_dir: &Path,
+    cwd: &Path,
+) -> Result<(), String> {
+    let Some(raw) = target_dir else {
+        return Ok(());
+    };
+    let expected = root_dir.join("target");
+    let expected_canon = canonicalize_best_effort(&expected);
+    if raw.is_empty() {
+        return Err(format!(
+            "CARGO_TARGET_DIR is set to an empty string, but glyph reads {} and ignores CARGO_TARGET_DIR; unset CARGO_TARGET_DIR before running glyph",
+            expected_canon.display(),
+        ));
+    }
+    let raw_path = Path::new(raw);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    let candidate_canon = canonicalize_best_effort(&candidate);
+    if candidate_canon == expected_canon {
+        return Ok(());
+    }
+    Err(format!(
+        "CARGO_TARGET_DIR={} resolves to {}, but glyph reads {} and ignores CARGO_TARGET_DIR (gates would test a stale or missing binary); unset CARGO_TARGET_DIR before running glyph",
+        raw_path.display(),
+        candidate_canon.display(),
+        expected_canon.display(),
+    ))
+}
+
+fn check_cargo_target_dir() -> Result<(), String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| root());
+    check_cargo_target_dir_at(
+        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+        &root(),
+        &cwd,
+    )
+}
+
 fn main() -> ExitCode {
     // Before anything can rebuild us out from under ourselves; see self_exe.
     let _ = self_exe();
     let cli = Cli::parse_from(strip_doubled_alias(std::env::args_os().collect()));
+    if let Err(msg) = check_cargo_target_dir() {
+        eprintln!("FAIL  {msg}");
+        return ExitCode::from(1);
+    }
 
     let m = match load() {
         Ok(m) => m,
@@ -554,5 +647,101 @@ mod tests {
             .expect("alias.glyph is an array");
         let alias: Vec<&str> = alias.iter().map(|v| v.as_str().expect("string")).collect();
         assert_eq!(alias, ALIAS_EXPANSION);
+    }
+
+    #[test]
+    fn cargo_target_dir_guard_accepts_unset_or_root_target_and_refuses_other() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = TempDir(std::env::temp_dir().join(format!(
+            "glyph-cargo-target-dir-test-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&base.0);
+        let repo = base.0.join("repo");
+        let target = repo.join("target");
+        let other = base.0.join("other-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        // Unset is allowed.
+        assert_eq!(check_cargo_target_dir_at(None, &repo, &repo), Ok(()));
+
+        // Equal absolute path is allowed.
+        assert_eq!(
+            check_cargo_target_dir_at(Some(target.as_os_str()), &repo, &repo),
+            Ok(())
+        );
+
+        // Trailing slash resolves to the same directory.
+        let with_slash = format!("{}/", target.display());
+        assert_eq!(
+            check_cargo_target_dir_at(Some(OsStr::new(&with_slash)), &repo, &repo),
+            Ok(())
+        );
+
+        // Relative path resolving to <root>/target is allowed.
+        assert_eq!(
+            check_cargo_target_dir_at(Some(OsStr::new("target/")), &repo, &repo),
+            Ok(())
+        );
+
+        // Symlink pointing to <root>/target resolves equal and is allowed.
+        #[cfg(unix)]
+        {
+            let target_link = base.0.join("target-link");
+            std::os::unix::fs::symlink(&target, &target_link).unwrap();
+            assert_eq!(
+                check_cargo_target_dir_at(Some(target_link.as_os_str()), &repo, &repo),
+                Ok(())
+            );
+
+            // Even before target/ exists, a symlink to <root> with /target/ resolves equal.
+            let fresh_repo = base.0.join("fresh-repo");
+            std::fs::create_dir_all(&fresh_repo).unwrap();
+            let repo_link = base.0.join("fresh-repo-link");
+            std::os::unix::fs::symlink(&fresh_repo, &repo_link).unwrap();
+            let linked_target = format!("{}/target/", repo_link.display());
+            assert_eq!(
+                check_cargo_target_dir_at(
+                    Some(OsStr::new(&linked_target)),
+                    &fresh_repo,
+                    &fresh_repo
+                ),
+                Ok(())
+            );
+        }
+
+        // Different existing directory is refused, naming both paths and advising unset.
+        let err = check_cargo_target_dir_at(Some(other.as_os_str()), &repo, &repo)
+            .expect_err("different CARGO_TARGET_DIR must be refused");
+        assert!(
+            err.contains(&other.canonicalize().unwrap().display().to_string()),
+            "error should name resolved CARGO_TARGET_DIR: {err}"
+        );
+        assert!(
+            err.contains(&target.canonicalize().unwrap().display().to_string()),
+            "error should name expected <root>/target: {err}"
+        );
+        assert!(
+            err.contains("unset CARGO_TARGET_DIR"),
+            "error should tell caller to unset CARGO_TARGET_DIR: {err}"
+        );
+
+        // Different non-existent directory is also refused.
+        let missing = base.0.join("does-not-exist");
+        let err = check_cargo_target_dir_at(Some(missing.as_os_str()), &repo, &repo)
+            .expect_err("non-existent different CARGO_TARGET_DIR must be refused");
+        assert!(err.contains("does-not-exist"), "{err}");
+        assert!(err.contains("unset CARGO_TARGET_DIR"), "{err}");
+
+        // Empty string is refused (cargo rejects it too).
+        let err = check_cargo_target_dir_at(Some(OsStr::new("")), &repo, &repo)
+            .expect_err("empty CARGO_TARGET_DIR must be refused");
+        assert!(err.contains("unset CARGO_TARGET_DIR"), "{err}");
     }
 }
