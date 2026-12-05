@@ -459,19 +459,23 @@ fn flood_single_terminal_and_key_during_flood() {
         .position(|l| l.contains("KEY_HALTED_FLOOD_OK"))
         .expect("the marker is on screen");
     let above: Vec<&String> = lines[..at].iter().filter(|l| !l.is_empty()).collect();
-    if let Some((last, whole)) = above.split_last() {
-        for l in whole {
-            assert_eq!(
-                l.as_str(),
-                ROW,
-                "a flood row was cut or spliced: {lines:#?}"
-            );
-        }
-        assert!(
-            ROW.starts_with(last.as_str()),
-            "the cut row is not a prefix: {lines:#?}"
+    // At least one whole row and the cut one, or there is nothing to compare.
+    assert!(
+        above.len() >= 2,
+        "no flood rows above the marker to check: {lines:#?}"
+    );
+    let (last, whole) = above.split_last().expect("two rows or more");
+    for l in whole {
+        assert_eq!(
+            l.as_str(),
+            ROW,
+            "a flood row was cut or spliced: {lines:#?}"
         );
     }
+    assert!(
+        ROW.starts_with(last.as_str()),
+        "the cut row is not a prefix: {lines:#?}"
+    );
 }
 
 #[test]
