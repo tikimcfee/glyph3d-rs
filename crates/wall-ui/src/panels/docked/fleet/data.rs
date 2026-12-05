@@ -2,6 +2,8 @@
 
 use wall_core::fleet::{FleetDataLine, FleetTab};
 
+use crate::panels::card::draw_bar;
+
 use super::super::{
     AMBER, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, LABEL, MUTED, OK_GREEN, TEXT,
 };
@@ -9,7 +11,7 @@ use super::logic::{clean_single_line, clean_text};
 use super::state::{
     prune_days_input_id, FleetPanelInput, FleetPanelState, BLUE_ACCENT, GREEN_BG, RED_BG,
 };
-use super::widgets::{draw_pill, draw_progress_bar, small_button};
+use super::widgets::{draw_pill, small_button};
 
 pub(super) fn show_data_tab(
     ui: &mut egui::Ui,
@@ -191,7 +193,7 @@ pub(super) fn show_data_tab(
                             }
                         });
                         if let Some(frac) = share {
-                            draw_progress_bar(ui, (inner_w - 36.0).max(60.0), *frac, BLUE_ACCENT);
+                            draw_bar(ui, (inner_w - 36.0).max(60.0), *frac, BLUE_ACCENT);
                         }
                     });
                 });
@@ -340,6 +342,79 @@ mod tests {
         assert!(
             expired_text.contains("preview expired, run again"),
             "expected expiry notice in Data tab, got:\n{expired_text}"
+        );
+    }
+
+    #[test]
+    fn data_tab_share_bar_paints_exact_proportional_width_without_two_px_floor() {
+        use wall_core::fleet::FleetDataLine;
+
+        let ctx = make_ctx();
+        let (work, mut data) = sample_work_and_data();
+        data.data = vec![FleetDataLine::Item {
+            name: "tiny".to_string(),
+            value: "1%".to_string(),
+            detail: String::new(),
+            share: Some(0.01),
+            top: false,
+        }];
+        let mut state = FleetPanelState::default();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Data,
+            ..FleetPanelPlacement::default()
+        };
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 1_000.0,
+            selected: None,
+            dock_rect: None,
+            platform: Platform::Mac,
+        };
+        let mut verbs = Vec::new();
+        let mut rendered_input_ids = Vec::new();
+
+        // inner_w = 136.0 -> bar width = (136.0 - 36.0).max(60.0) = 100.0 px.
+        let full = crate::ui::headless_pass(&ctx, raw_viewport(400.0, 400.0), |ui| {
+            let _ = super::show_data_tab(
+                ui,
+                &mut state,
+                &input,
+                136.0,
+                &mut rendered_input_ids,
+                &mut verbs,
+            );
+        });
+
+        let mut bar_fills = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == super::BLUE_ACCENT && (r.rect.height() - 5.0).abs() < 1e-4 =>
+                {
+                    out.push(r.rect);
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &full.shapes {
+            collect(&cs.shape, &mut bar_fills);
+        }
+        assert_eq!(bar_fills.len(), 1, "expected 1 progress fill rect");
+        assert!(
+            (bar_fills[0].width() - 1.0).abs() < 1e-4,
+            "1% of 100 px bar must paint a 1.0 px fill, got {} px",
+            bar_fills[0].width()
         );
     }
 }

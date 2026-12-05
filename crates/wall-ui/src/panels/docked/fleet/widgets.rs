@@ -1,10 +1,8 @@
-//! Reusable Fleet panel widgets: pills, buttons, offer buttons, banners, confirm box, and bars.
+//! Reusable Fleet panel widgets: pills, buttons, offer buttons, banners, and confirm box.
 
 use wall_core::fleet::OfferState;
 
-use super::super::{
-    AMBER, BAR_TRACK_BG, BORDER, BRIGHT, BTN_ON_BG, ERR_RED, MUTED, NOTICE_BG, TEXT,
-};
+use super::super::{AMBER, BORDER, BRIGHT, BTN_ON_BG, ERR_RED, MUTED, NOTICE_BG, TEXT};
 use super::logic::{clean_single_line, clean_text, PendingConfirm};
 use super::state::{AMBER_BG, RED_BG};
 
@@ -137,25 +135,4 @@ pub(super) fn draw_confirm_box(
                 }
             });
         });
-}
-
-pub(super) fn draw_progress_bar(
-    ui: &mut egui::Ui,
-    width: f32,
-    fraction: f32,
-    color: egui::Color32,
-) {
-    let clamped = fraction.clamp(0.0, 1.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 5.0), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        p.rect_filled(rect, egui::CornerRadius::same(2), BAR_TRACK_BG);
-        if clamped > 0.0 {
-            let fill = egui::Rect::from_min_size(
-                rect.min,
-                egui::vec2((rect.width() * clamped).max(2.0), rect.height()),
-            );
-            p.rect_filled(fill, egui::CornerRadius::same(2), color);
-        }
-    }
 }

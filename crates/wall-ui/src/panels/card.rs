@@ -296,7 +296,9 @@ fn show_row(ui: &mut egui::Ui, row: &CardRow, inner_w: f32) {
     }
 }
 
-fn draw_bar(ui: &mut egui::Ui, width: f32, fraction: f32, color: egui::Color32) {
+/// Paint a `5 px` horizontal progress bar (`width * fraction.clamp(0.0, 1.0)` exact fill,
+/// no minimum floor) over [`BAR_TRACK_BG`].
+pub(crate) fn draw_bar(ui: &mut egui::Ui, width: f32, fraction: f32, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, BAR_H), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -503,5 +505,44 @@ mod tests {
         assert!(rects[2].min.y > rects[0].max.y);
         assert!((rects[2].min.x - rects[0].min.x).abs() < 0.5);
         assert!((rects[1].max.x - rects[0].min.x - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn draw_bar_paints_exact_proportional_fill_without_minimum_floor() {
+        let ctx = egui::Context::default();
+        let fill_col = egui::Color32::from_rgb(0x6e, 0xc6, 0xff);
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            draw_bar(ui, 100.0, 0.01, fill_col);
+            draw_bar(ui, 100.0, 0.0, fill_col);
+        });
+        let mut tracks = Vec::new();
+        let mut fills = Vec::new();
+        fn walk(
+            shape: &egui::epaint::Shape,
+            fill_col: egui::Color32,
+            tracks: &mut Vec<egui::Rect>,
+            fills: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.fill == BAR_TRACK_BG => tracks.push(r.rect),
+                egui::epaint::Shape::Rect(r) if r.fill == fill_col => fills.push(r.rect),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, fill_col, tracks, fills);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, fill_col, &mut tracks, &mut fills);
+        }
+        assert_eq!(tracks.len(), 2, "expected 2 bar tracks");
+        assert_eq!(fills.len(), 1, "0% bar must paint track only, no fill");
+        assert!(
+            (fills[0].width() - 1.0).abs() < 1e-4,
+            "1% of 100 px bar must paint 1.0 px fill, got {} px",
+            fills[0].width()
+        );
     }
 }
