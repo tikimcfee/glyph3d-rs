@@ -386,8 +386,11 @@ impl App {
                 match &mut self.wall {
                     Some(wall) => {
                         let described = wall.frame();
-                        let mut out =
-                            crate::script::format_where(&described, self.cursor, wall.platform());
+                        let mut out = wall_render::locate::format_where(
+                            &described,
+                            self.cursor,
+                            wall.platform(),
+                        );
                         out.push_str(&format!(
                             "\npaper grid_show={} grid_minor={}",
                             described.paper.grid_show, described.paper.grid.grid_minor

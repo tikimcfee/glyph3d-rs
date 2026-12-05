@@ -11,9 +11,7 @@
 pub mod agents;
 
 #[cfg(feature = "windowed")]
-pub use wall_app::{
-    app, focus_publish, keys, latency, perf, run_mode, script, session, wake, window,
-};
+pub use wall_app::{app, focus_publish, keys, latency, perf, run_mode, script, wake, window};
 #[cfg(feature = "wgpu")]
 pub use wall_render::renderer;
 pub use wall_render::{

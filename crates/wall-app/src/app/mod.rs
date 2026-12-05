@@ -42,7 +42,7 @@ use winit::window::{Window, WindowId};
 
 use glyph_gpu::gpu::GpuContext;
 
-use crate::session::Sessions;
+use term_session::Sessions;
 use wall_render::renderer::WallRenderer;
 #[cfg(feature = "egui-ui")]
 use wall_ui::ui::{UiEventOutcome, WallUi};
@@ -89,7 +89,7 @@ fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
     }))
 }
 
-pub use crate::wake::Wake;
+use crate::wake::Wake;
 
 /// How the window is opened.
 pub struct WallOptions {

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared};
 
-use crate::session::News;
+use term_session::News;
 
 use super::{epoch_now_ms, lifecycle::adopt_returned_termd, App, Terminals};
 

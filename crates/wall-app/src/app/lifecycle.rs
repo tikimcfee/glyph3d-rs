@@ -14,7 +14,7 @@ use wall_core::wall::{
 };
 use winit::event_loop::ActiveEventLoop;
 
-use crate::session::Sessions;
+use term_session::Sessions;
 use wall_render::renderer::{WallRenderer, WALL_DEPTH_FORMAT};
 use wall_render::style::WallStyle;
 
