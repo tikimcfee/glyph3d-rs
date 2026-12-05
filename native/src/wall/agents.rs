@@ -3079,7 +3079,9 @@ fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
 }
 
 /// Drop leading UTF-8 continuation bytes (`10xxxxxx`, at most 3 bytes) created by slicing into the
-/// middle of a multi-byte character when reading a file tail.
+/// middle of a multi-byte character when reading a file tail. Note that without scanning from byte
+/// 0 this can unavoidably also drop up to 3 genuine stray continuation bytes if invalid UTF-8
+/// happens to sit right at the tail cut boundary.
 fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
     let mut skip = 0;
     while skip < bytes.len().min(3) && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
@@ -4361,19 +4363,21 @@ fn other_live_in_process_group(pgid: u32) -> Option<bool> {
     let mut pids = [0 as libc::pid_t; 16];
     let buf_bytes = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
     // SAFETY: `pids` is a valid aligned writable buffer of `buf_bytes` bytes;
-    // `proc_listpgrppids` writes at most `buf_bytes` bytes and returns the byte count. On macOS,
-    // `libproc` returns `0` BOTH when no live processes remain in `pg` (zombies are omitted) AND
-    // when `__proc_info` fails (`errno != 0`). Clear `errno` first so `nbytes == 0 && err != 0`
-    // is treated as unknown (`None`) while `nbytes == 0 && err == 0` reports no live members.
-    let (nbytes, err) = unsafe {
+    // `proc_listpgrppids` writes at most `buf_bytes` bytes and returns a COUNT of `pid_t`s (it
+    // already divides `proc_listpids`'s byte count by `sizeof(int)`), listing the unreaped
+    // zombie leader as well as any live descendants. On failure `libproc` returns `0` with
+    // `errno != 0` (never `-1`), and a valid query on an unreaped `WNOWAIT` leader returns
+    // `n >= 1`, so `n <= 0` (including `n == 0` with `errno != 0`) is treated as unknown (`None`).
+    let (n, err) = unsafe {
         *libc::__error() = 0;
         let n = proc_listpgrppids(pg, pids.as_mut_ptr().cast(), buf_bytes);
         (n, *libc::__error())
     };
-    if nbytes < 0 || (nbytes == 0 && err != 0) {
+    if n <= 0 {
+        let _ = err;
         return None;
     }
-    let count = (nbytes as usize) / std::mem::size_of::<libc::pid_t>();
+    let count = n as usize;
     let has_other = pids[..count.min(pids.len())]
         .iter()
         .any(|&p| p > 0 && p != pg);
@@ -11956,12 +11960,66 @@ mod tests {
             assert_eq!(trim_trailing_incomplete_utf8(b"abc\xff"), b"abc\xff");
         }
 
-        // 3d. macOS `proc_listpgrppids`: invalid pgid returns `None`; a nonexistent pgid with
-        //     `errno == 0` returns `Some(false)` (no live members).
-        #[cfg(target_os = "macos")]
+        // 3d. Real process-group membership check (`other_live_in_process_group`):
+        //     a group with an unreaped zombie leader + one live child MUST report `Some(true)`
+        //     (would have falsely returned `Some(false)` under the old `/ sizeof(pid_t)` bug),
+        //     and MUST report `Some(false)` once that child exits while the leader is still an
+        //     unreaped zombie.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            assert_eq!(other_live_in_process_group(0), None);
-            assert_eq!(other_live_in_process_group(u32::MAX), None);
+            use std::os::unix::process::CommandExt as _;
+            let grp_child_pid_file = scratch.0.join("grp-child.pid");
+            let grp_child_exit_gate = scratch.0.join("grp-child.exit");
+            let mut grp_cmd = Process::new("/bin/sh");
+            grp_cmd
+                .arg("-c")
+                .arg(format!(
+                    "sh -c 'trap \"\" TERM; echo $$ > \"{cpid}\"; while [ ! -f \"{gate}\" ]; do sleep 0.01; done' &\n\
+                     exit 0\n",
+                    cpid = grp_child_pid_file.display(),
+                    gate = grp_child_exit_gate.display(),
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut grp_leader = grp_cmd.spawn().unwrap();
+            let grp_pgid = grp_leader.id();
+            assert!(
+                wait_until(STUB_WAIT, || {
+                    grp_child_pid_file.exists()
+                        && child_exited_without_reaping(grp_pgid).unwrap_or(false)
+                }),
+                "group leader must become an unreaped zombie while child runs"
+            );
+            let grp_child_pid = fs::read_to_string(&grp_child_pid_file)
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(
+                other_live_in_process_group(grp_pgid),
+                Some(true),
+                "zombie leader + 1 live descendant must report Some(true)"
+            );
+            fs::write(&grp_child_exit_gate, "go").unwrap();
+            assert!(
+                wait_until(STUB_WAIT, || !pid_is_alive(&grp_child_pid)),
+                "group child must exit after gate"
+            );
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    other_live_in_process_group(grp_pgid) == Some(false)
+                }),
+                "once live child exits with only unreaped zombie leader remaining, must report Some(false), got: {:?}",
+                other_live_in_process_group(grp_pgid)
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                other_live_in_process_group(u32::MAX / 2),
+                None,
+                "proc_listpgrppids returning 0 must map to None (unknown)"
+            );
+            let _ = grp_leader.wait();
         }
 
         // 4. Mutation exceeding `mutation_timeout` (450 ms safety ceiling):
