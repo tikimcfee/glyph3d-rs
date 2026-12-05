@@ -83,9 +83,9 @@ pub struct LaunchConfig {
     /// rmuxai's `agent`, which lists and reads agent sessions
     /// (`agent_transcript::agent_cli`); unset is `agent` on PATH.
     pub agent_binary: Option<PathBuf>,
-    /// The hosts whose agents the wall lists, passed to `agent export` as `--hosts`:
-    /// `"all"` (every host on the bus), `"h1,h2"`, or `""` for this machine only. Unset is
-    /// `"all"` (`agent export --hosts all` in rmuxai's `crates/agent/src/cli/export.rs`).
+    /// The hosts whose agents the wall lists (passed via `--hosts` to `agent manage view` and
+    /// `agent events`, always including this host): `"all"` (every host on the bus), `"h1,h2"`,
+    /// or `""` for this machine only. Unset is `"all"`.
     pub agent_hosts: Option<String>,
     /// Where rmuxai looks for each harness's sessions: a path is the only
     /// place it looks, `""` turns the harness off, unset is the app's own

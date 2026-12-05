@@ -43,10 +43,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
-    agent_row_to_fleet_agent, is_all_slices, local_host_of, local_sessions_from_view,
-    message_matches_filter, read_host_view_for, read_transcript_window, read_view_for,
-    read_view_slices, resolve_session_in_list, session_shape, view_args, view_to_fleet_snapshot,
-    AgentCli, AgentCliConfig, BusFollower, BusLine, Ended, FleetAgent, FleetMessage, FleetModel,
+    is_all_slices, local_host_of, local_sessions_from_view, message_matches_filter,
+    read_host_view_for, read_transcript_window, read_view_for, read_view_slices,
+    resolve_session_in_list, session_shape, view_args_with, view_to_fleet_snapshot, AgentCli,
+    AgentCliConfig, BusFollower, BusLine, Ended, FleetAgent, FleetMessage, FleetModel,
     FleetSnapshot, Follow, HostFilter, HostRead, LineFollower, ManagerAgentCli, ModelEffect,
     SessionInfo, Slice, TranscriptWindow, Utc, View, ViewRead, WindowParams,
 };
@@ -87,10 +87,6 @@ const STOP_READ_JOIN_GRACE: Duration = Duration::from_millis(500);
 /// Upper bound on [`WallAgents::shutdown`] waiting for the worker thread on the window thread
 /// (`1s`) before detaching, so `Drop` never hangs the window.
 const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_secs(1);
-
-/// Maximum number of departed agent records kept in the temporary side map (until rmuxai
-/// `manage view --departed` lands in monolith1-t27).
-const MAX_DEPARTED: usize = 256;
 
 /// Options controlling how [`WallAgents`] locates `agent` and filters its background feed.
 #[derive(Clone, Debug)]
@@ -178,6 +174,9 @@ enum WorkerCmd {
         action: String,
         target: String,
     },
+    /// Update the active host filter (`agent_hosts` change), calling `Model::set_hosts`,
+    /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view`.
+    SetHostFilter(HostFilter),
 }
 
 /// What `wall.agent.manage` runs: the `agent` subcommands the menu offers.
@@ -210,6 +209,12 @@ enum WorkerEvent {
 enum WorkerMsg {
     BusLine(u64, BusLine),
     BusEnded(u64, Ended),
+    /// Initial `manage view --local` probe used only when a non-`All` [`HostFilter`] needs to
+    /// learn this machine's local host name before contacting remote peers.
+    LocalProbeDone {
+        session_gen: u64,
+        result: Result<View, String>,
+    },
     FullReadDone {
         session_gen: u64,
         read: ViewRead,
@@ -685,6 +690,16 @@ impl WallAgents {
     /// or `wall.attach` when the Sidebar and Palette are closed).
     pub fn request_bus(&mut self) {
         self.bus_requested = true;
+    }
+
+    /// Update the wall's `agent_hosts` filter at runtime (forwarding to `Model::set_hosts`,
+    /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view` when
+    /// active; zero subprocesses are started while idle).
+    pub fn set_host_filter(&mut self, filter: HostFilter) {
+        let (lock, cvar) = &*self.control;
+        let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+        ctrl.commands.push_back(WorkerCmd::SetHostFilter(filter));
+        cvar.notify_one();
     }
 
     /// Accumulate primary-screen rows scrolled off the top of `id` (`term_session::News::Filled`),
@@ -1815,42 +1830,76 @@ fn run_view_process(
     }
 }
 
+struct ViewReadSpec<'a> {
+    slices: &'a [Slice],
+    host: Option<&'a str>,
+    fresh: bool,
+    departed: bool,
+    local_only: bool,
+}
+
+fn build_view_args(cli: &ManagerAgentCli, spec: &ViewReadSpec<'_>) -> Vec<String> {
+    if spec.local_only && spec.host.is_none() {
+        let mut args = view_args_with(spec.slices, None, &[], spec.fresh, spec.departed);
+        args.push("--local".to_string());
+        args
+    } else {
+        view_args_with(
+            spec.slices,
+            spec.host,
+            &cli.hosts,
+            spec.fresh,
+            spec.departed,
+        )
+    }
+}
+
 fn run_view_bounded(
     cli: &ManagerAgentCli,
-    slices: &[Slice],
-    host: Option<&str>,
-    fresh: bool,
+    spec: &ViewReadSpec<'_>,
     timeout: Duration,
     cancel: &AtomicBool,
     shutdown_cancel: &AtomicBool,
 ) -> Result<View, String> {
     if cli.fixture.is_some() {
-        return match host {
+        let mut fixture_cli = cli.clone();
+        fixture_cli.departed = spec.departed;
+        return match spec.host {
             Some(h) => read_host_view_for(
-                cli,
+                &fixture_cli,
                 &HostRead {
                     host: h.to_string(),
                     seq: 0,
-                    slices: slices.to_vec(),
-                    fresh,
+                    slices: spec.slices.to_vec(),
+                    fresh: spec.fresh,
+                    departed: spec.departed,
                 },
             ),
             None => read_view_for(
-                cli,
+                &fixture_cli,
                 &ViewRead {
                     seq: 0,
-                    slices: slices.to_vec(),
-                    fresh,
+                    slices: spec.slices.to_vec(),
+                    fresh: spec.fresh,
                 },
             ),
         };
     }
-    let args = view_args(slices, host, fresh);
+    let args = build_view_args(cli, spec);
     let (mut ok, mut stdout, mut stderr) =
         run_view_process(cli, &args, timeout, cancel, shutdown_cancel)?;
-    let unknown_flag = stderr.contains("unknown flag") || stdout.contains("unknown flag");
-    if !ok && unknown_flag && (!is_all_slices(slices) || fresh) {
-        let fallback = view_args(&[], host, false);
+    let unknown_flag = (stderr.contains("unknown flag") || stdout.contains("unknown flag"))
+        && !stderr.contains("--hosts")
+        && !stdout.contains("--hosts");
+    if !ok && unknown_flag && (!is_all_slices(spec.slices) || spec.fresh || spec.departed) {
+        let fallback_spec = ViewReadSpec {
+            slices: &[],
+            host: spec.host,
+            fresh: false,
+            departed: false,
+            local_only: spec.local_only,
+        };
+        let fallback = build_view_args(cli, &fallback_spec);
         (ok, stdout, stderr) = run_view_process(cli, &fallback, timeout, cancel, shutdown_cancel)?;
     }
     if !ok {
@@ -1878,13 +1927,17 @@ struct WorkerState {
     model: FleetModel,
     follower: BusFollower,
     in_flight_reads: Vec<InFlightRead>,
-    /// Bounded temporary side map for agents removed mid-session (until rmuxai
-    /// `manage view --departed` lands in monolith1-t27).
-    departed: HashMap<(String, String), FleetAgent>,
-    departed_order: VecDeque<(String, String)>,
     /// Cached `(host, name) -> model` so unloading `Slice::Sessions` when an Agent View closes
     /// never flips an agent's model back to `None` or triggers spurious `rebind_open_views`.
     last_known_model: HashMap<(String, String), String>,
+    /// Learned local host name (from `View::host` / `HostView::local`), used to build explicit
+    /// `--hosts` lists that preserve `agent_hosts` semantics (this host + named peers).
+    local_host: Option<String>,
+    /// True while a one-shot `manage view --local` probe is running to discover `local_host`
+    /// before contacting remote peers under a non-`All` [`HostFilter`].
+    probing_local_host: bool,
+    /// Fallback `--local` mode if a `LocalOnly` probe succeeded without reporting a host name.
+    local_only_view: bool,
     active_want_fleet: bool,
     active_want_sessions: bool,
     session_gen: u64,
@@ -1915,7 +1968,7 @@ impl WorkerState {
         shutdown_cancel: Arc<AtomicBool>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let manager_cli = opts.cli.to_manager_cli();
+        let manager_cli = opts.cli.to_manager_cli().with_departed(true);
         let initial_backoff = opts.initial_backoff.max(Duration::from_millis(10));
         Self {
             opts,
@@ -1929,9 +1982,10 @@ impl WorkerState {
             model: FleetModel::new(),
             follower: BusFollower::new(),
             in_flight_reads: Vec::new(),
-            departed: HashMap::new(),
-            departed_order: VecDeque::new(),
             last_known_model: HashMap::new(),
+            local_host: None,
+            probing_local_host: false,
+            local_only_view: false,
             active_want_fleet: false,
             active_want_sessions: false,
             session_gen: 0,
@@ -2030,10 +2084,16 @@ impl WorkerState {
     }
 
     fn start_bus_stream(&mut self) -> Result<(), String> {
+        let hosts = self.model.follow_hosts();
+        self.start_bus_stream_hosts(&hosts)
+    }
+
+    fn start_bus_stream_hosts(&mut self, hosts: &[String]) -> Result<(), String> {
         let ctrl_line = Arc::clone(&self.control);
         let ctrl_end = Arc::clone(&self.control);
-        let res = self.follower.start_follow(
+        let res = self.follower.start_follow_hosts(
             &self.manager_cli,
+            hosts,
             move |gen, line| {
                 let (lock, cvar) = &*ctrl_line;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
@@ -2055,8 +2115,60 @@ impl WorkerState {
         res.map(|_| ())
     }
 
+    fn spawn_local_probe(&mut self) {
+        let cli = self.manager_cli.clone();
+        let control = Arc::clone(&self.control);
+        let session_gen = self.session_gen;
+        let timeout = self.view_read_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let shutdown_bg = Arc::clone(&self.shutdown_cancel);
+        let mut slices = vec![Slice::Agents];
+        if self.active_want_sessions {
+            slices.push(Slice::Sessions);
+        }
+        let spawned = thread::Builder::new()
+            .name("wall-agents-local-probe".to_string())
+            .spawn(move || {
+                let spec = ViewReadSpec {
+                    slices: &slices,
+                    host: None,
+                    fresh: true,
+                    departed: cli.departed,
+                    local_only: true,
+                };
+                let result = run_view_bounded(&cli, &spec, timeout, &cancel_bg, &shutdown_bg);
+                let (lock, cvar) = &*control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
+                    session_gen,
+                    result,
+                });
+                cvar.notify_one();
+            });
+        match spawned {
+            Ok(handle) => {
+                self.in_flight_reads.push(InFlightRead { handle, cancel });
+                self.feed_state
+                    .lock()
+                    .expect("feed state mutex poisoned")
+                    .in_flight_reads = self.in_flight_reads.len();
+            }
+            Err(err) => {
+                let (lock, cvar) = &*self.control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
+                    session_gen,
+                    result: Err(format!("could not spawn local probe thread: {err}")),
+                });
+                cvar.notify_one();
+            }
+        }
+    }
+
     fn spawn_view_read(&mut self, read: ViewRead) {
         let cli = self.manager_cli.clone();
+        let local_only = self.local_only_view;
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
         let timeout = self.view_read_timeout();
@@ -2067,15 +2179,14 @@ impl WorkerState {
         let spawned = thread::Builder::new()
             .name("wall-agents-view-read".to_string())
             .spawn(move || {
-                let result = run_view_bounded(
-                    &cli,
-                    &read_for_thread.slices,
-                    None,
-                    read_for_thread.fresh,
-                    timeout,
-                    &cancel_bg,
-                    &shutdown_bg,
-                );
+                let spec = ViewReadSpec {
+                    slices: &read_for_thread.slices,
+                    host: None,
+                    fresh: read_for_thread.fresh,
+                    departed: cli.departed,
+                    local_only,
+                };
+                let result = run_view_bounded(&cli, &spec, timeout, &cancel_bg, &shutdown_bg);
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
@@ -2118,15 +2229,14 @@ impl WorkerState {
         let spawned = thread::Builder::new()
             .name("wall-agents-host-read".to_string())
             .spawn(move || {
-                let result = run_view_bounded(
-                    &cli,
-                    &read_for_thread.slices,
-                    Some(read_for_thread.host.as_str()),
-                    read_for_thread.fresh,
-                    timeout,
-                    &cancel_bg,
-                    &shutdown_bg,
-                );
+                let spec = ViewReadSpec {
+                    slices: &read_for_thread.slices,
+                    host: Some(read_for_thread.host.as_str()),
+                    fresh: read_for_thread.fresh,
+                    departed: cli.departed && read_for_thread.departed,
+                    local_only: false,
+                };
+                let result = run_view_bounded(&cli, &spec, timeout, &cancel_bg, &shutdown_bg);
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::HostReadDone {
@@ -2171,6 +2281,14 @@ impl WorkerState {
             ModelEffect::ReadHosts(reads) => {
                 for read in reads {
                     self.spawn_host_read(read);
+                }
+            }
+            ModelEffect::RestartFollow { hosts } => {
+                if let Err(why) = self.start_bus_stream_hosts(&hosts) {
+                    self.model.following = Follow::Ended(why.clone());
+                    self.awaiting_bus_connected = true;
+                    self.record_bus_outage(why);
+                    self.schedule_reconnect();
                 }
             }
             ModelEffect::Batch(effects) => {
@@ -2233,34 +2351,17 @@ impl WorkerState {
 
     fn project_snapshot(&mut self) -> (FleetSnapshot, bool) {
         let mut snap = view_to_fleet_snapshot(&self.model.view, &self.opts.host_filter, 0);
+        let mut existing: HashSet<(String, String)> = HashSet::with_capacity(snap.agents.len());
         for a in &mut snap.agents {
             let key = (a.host.clone().unwrap_or_default(), a.name.clone());
-            if a.live && self.departed.remove(&key).is_some() {
-                self.departed_order.retain(|k| k != &key);
-            }
             // Keep the last known model per agent so closing an Agent View (which unloads
             // `Slice::Sessions`) never flips `model` back to `None` or triggers `rebind_open_views`.
             if let Some(m) = a.model.as_deref().filter(|m| !m.is_empty()) {
-                self.last_known_model.insert(key, m.to_string());
+                self.last_known_model.insert(key.clone(), m.to_string());
             } else if let Some(cached) = self.last_known_model.get(&key) {
                 a.model = Some(cached.clone());
             }
-        }
-        let local_host = snap.host.as_deref().unwrap_or("").to_string();
-        let mut existing: HashSet<(String, String)> = snap
-            .agents
-            .iter()
-            .map(|a| (a.host.clone().unwrap_or_default(), a.name.clone()))
-            .collect();
-        for key in &self.departed_order {
-            if !self.opts.host_filter.includes(&key.0, &local_host) {
-                continue;
-            }
-            if existing.insert(key.clone()) {
-                if let Some(agent) = self.departed.get(key) {
-                    snap.agents.push(agent.clone());
-                }
-            }
+            existing.insert(key);
         }
         self.last_known_model.retain(|k, _| existing.contains(k));
         let body = (snap.host.clone(), snap.dirs.clone(), snap.agents.clone());
@@ -2335,40 +2436,11 @@ impl WorkerState {
         }
     }
 
-    fn record_departed_agent(&mut self, host: &str, agent: &str, reason: &str) {
-        let snap_host = local_host_of(&self.model.view).to_string();
-        let Some(hv) = self.model.view.hosts.iter().find(|h| h.host == host) else {
-            return;
-        };
-        let Some(row) = hv.agents.iter().find(|a| a.name == agent) else {
-            return;
-        };
-        let mut departed = agent_row_to_fleet_agent(row, host, &snap_host, &hv.data.dir, None);
-        departed.live = false;
-        departed.attached = Some(false);
-        departed.status = Some("ended".to_string());
-        if departed.end_reason.as_deref().unwrap_or("").is_empty() {
-            let end_reason = if !reason.is_empty() {
-                reason.to_string()
-            } else {
-                "closed".to_string()
-            };
-            departed.end_reason = Some(end_reason);
-        }
-        let key = (host.to_string(), agent.to_string());
-        if self.departed.insert(key.clone(), departed).is_none() {
-            self.departed_order.push_back(key);
-            while self.departed_order.len() > MAX_DEPARTED {
-                if let Some(oldest) = self.departed_order.pop_front() {
-                    self.departed.remove(&oldest);
-                }
-            }
-        }
-    }
-
     fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
+        self.probing_local_host = false;
+        self.local_only_view = false;
         self.initial_read_in_flight = false;
         self.awaiting_bus_connected = false;
         self.reconnect_at = None;
@@ -2399,7 +2471,9 @@ impl WorkerState {
                 WorkerMsg::HostReadDone { read, result, .. } => {
                     let _ = self.model.host_read_done(&read, result, Utc::now());
                 }
-                WorkerMsg::BusLine(_, _) | WorkerMsg::BusEnded(_, _) => {}
+                WorkerMsg::LocalProbeDone { .. }
+                | WorkerMsg::BusLine(_, _)
+                | WorkerMsg::BusEnded(_, _) => {}
             }
         }
         self.model.load_error = None;
@@ -2432,6 +2506,8 @@ impl WorkerState {
             self.session_gen = self.session_gen.wrapping_add(1);
             self.snap_gen = 0;
             self.last_published_body = None;
+            self.probing_local_host = false;
+            self.local_only_view = false;
             self.initial_read_in_flight = true;
             self.awaiting_bus_connected = false;
             self.reconnect_at = None;
@@ -2447,7 +2523,6 @@ impl WorkerState {
                 slices.push(Slice::Sessions);
             }
             let _ = self.model.set_wanted_slices(slices);
-            let eff = self.model.start_follow();
 
             {
                 let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -2459,13 +2534,29 @@ impl WorkerState {
                 state.change_seq = state.change_seq.wrapping_add(1);
             }
 
-            if let Err(why) = self.start_bus_stream() {
-                self.model.following = Follow::Ended(why.clone());
-                self.awaiting_bus_connected = true;
-                self.record_bus_outage(why);
-                self.schedule_reconnect();
+            if let Some(cli_hosts) = self
+                .opts
+                .host_filter
+                .resolve_cli_hosts(self.local_host.as_deref())
+            {
+                self.manager_cli.hosts.clone_from(&cli_hosts);
+                let _ = self.model.set_hosts(cli_hosts);
+                let eff = self.model.start_follow();
+                if let Err(why) = self.start_bus_stream() {
+                    self.model.following = Follow::Ended(why.clone());
+                    self.awaiting_bus_connected = true;
+                    self.record_bus_outage(why);
+                    self.schedule_reconnect();
+                }
+                self.dispatch_effect(eff);
+            } else {
+                // Non-`All` host filter before `local_host` is known: run a fast local-only
+                // `manage view --local` probe first so we include this host in `--hosts` and
+                // never contact unrequested remote peers.
+                self.probing_local_host = true;
+                self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
+                self.spawn_local_probe();
             }
-            self.dispatch_effect(eff);
             return;
         }
 
@@ -2476,7 +2567,9 @@ impl WorkerState {
                 self.ever_delivered_sessions = false;
                 self.last_sessions_shape = None;
                 let eff = self.model.want_slice(Slice::Sessions);
-                self.dispatch_effect(eff);
+                if !self.probing_local_host {
+                    self.dispatch_effect(eff);
+                }
             } else {
                 self.model.unwant_slice(Slice::Sessions);
                 self.sessions_loaded = false;
@@ -2518,6 +2611,11 @@ impl WorkerState {
                         }
                     }
                 }
+                let eff = self.model.on_bus(&line);
+                // When an agent is removed mid-stream, `Model::on_bus` immediately flips
+                // `live = false` and starts a `HostRead { departed: true }`. Populate `status`
+                // and `end_reason` on that row right away so `wall.attach` sees the reason even
+                // before the departed host read returns.
                 if let BusLine::Agent {
                     host,
                     agent,
@@ -2527,10 +2625,23 @@ impl WorkerState {
                 } = &line
                 {
                     if change == "removed" {
-                        self.record_departed_agent(host, agent, reason);
+                        if let Some(h) = self.model.view.hosts.iter_mut().find(|h| h.host == *host)
+                        {
+                            if let Some(a) =
+                                h.agents.iter_mut().find(|a| !a.live && a.name == *agent)
+                            {
+                                a.status = "ended".to_string();
+                                if a.end_reason.is_empty() {
+                                    a.end_reason = if !reason.is_empty() {
+                                        reason.clone()
+                                    } else {
+                                        "closed".to_string()
+                                    };
+                                }
+                            }
+                        }
                     }
                 }
-                let eff = self.model.on_bus(&line);
                 let mut should_wake = self.drain_model_messages();
                 match &line {
                     BusLine::Waiting => {
@@ -2592,6 +2703,85 @@ impl WorkerState {
                     self.schedule_reconnect();
                 }
             }
+            WorkerMsg::LocalProbeDone {
+                session_gen,
+                result,
+            } => {
+                if !self.active_want_fleet || session_gen != self.session_gen {
+                    return;
+                }
+                self.probing_local_host = false;
+                match result {
+                    Ok(view) => {
+                        self.retry_read_at = None;
+                        self.retry_read_delay = self.initial_backoff();
+                        let lh = local_host_of(&view);
+                        if !lh.is_empty() {
+                            self.local_host = Some(lh.to_string());
+                        }
+                        let cli_hosts = self
+                            .opts
+                            .host_filter
+                            .resolve_cli_hosts(self.local_host.as_deref())
+                            .unwrap_or_else(|| self.opts.host_filter.fallback_cli_hosts());
+                        self.local_only_view =
+                            matches!(self.opts.host_filter, HostFilter::LocalOnly)
+                                && cli_hosts.is_empty();
+                        self.manager_cli.hosts.clone_from(&cli_hosts);
+                        let _ = self.model.set_hosts(cli_hosts);
+                        let eff = self.model.start_follow();
+                        if matches!(self.opts.host_filter, HostFilter::LocalOnly) {
+                            // The local-only probe already fetched the complete local view.
+                            let follow_eff = if let ModelEffect::Refresh { slices, fresh } = eff {
+                                if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
+                                    self.initial_read_in_flight = false;
+                                    self.model.full_read_done(&read, Ok(view), Utc::now())
+                                } else {
+                                    ModelEffect::None
+                                }
+                            } else {
+                                eff
+                            };
+                            let mut should_wake = self.drain_model_messages();
+                            should_wake |= self.publish_snapshot(true);
+                            if self.active_want_sessions {
+                                self.sessions_loaded = true;
+                                should_wake |= self.maybe_emit_sessions(false);
+                            }
+                            if should_wake {
+                                (self.wake)();
+                            }
+                            if let Err(why) = self.start_bus_stream() {
+                                self.model.following = Follow::Ended(why.clone());
+                                self.awaiting_bus_connected = true;
+                                self.record_bus_outage(why);
+                                self.schedule_reconnect();
+                            }
+                            self.dispatch_effect(follow_eff);
+                        } else {
+                            self.initial_read_in_flight = true;
+                            if let Err(why) = self.start_bus_stream() {
+                                self.model.following = Follow::Ended(why.clone());
+                                self.awaiting_bus_connected = true;
+                                self.record_bus_outage(why);
+                                self.schedule_reconnect();
+                            }
+                            self.dispatch_effect(eff);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_want_sessions && !self.ever_delivered_sessions {
+                            self.inbox
+                                .lock()
+                                .expect("agents inbox mutex poisoned")
+                                .events
+                                .push_back(WorkerEvent::SessionsError(err.clone()));
+                        }
+                        self.record_bus_outage(err);
+                        self.schedule_read_retry();
+                    }
+                }
+            }
             WorkerMsg::FullReadDone {
                 session_gen,
                 read,
@@ -2602,6 +2792,12 @@ impl WorkerState {
                 }
                 self.initial_read_in_flight = false;
                 let ok = result.is_ok();
+                if let Ok(view) = &result {
+                    let lh = local_host_of(view);
+                    if !lh.is_empty() {
+                        self.local_host = Some(lh.to_string());
+                    }
+                }
                 let had_sessions = read.slices.is_empty() || read.slices.contains(&Slice::Sessions);
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
@@ -2682,8 +2878,17 @@ impl WorkerState {
     }
 
     fn handle_retry_read(&mut self) {
-        if !self.active_want_fleet
-            || !matches!(self.model.following, Follow::On)
+        if !self.active_want_fleet {
+            return;
+        }
+        if self.local_host.is_none() && self.opts.host_filter != HostFilter::All {
+            if !self.probing_local_host {
+                self.probing_local_host = true;
+                self.spawn_local_probe();
+            }
+            return;
+        }
+        if !matches!(self.model.following, Follow::On)
             || self.awaiting_bus_connected
             || self.model.reads.busy()
         {
@@ -2861,6 +3066,44 @@ impl WorkerState {
                     });
                 if let Err(err) = spawned {
                     log::warn!("wall.agent.manage: no thread to run agent on: {err}");
+                }
+            }
+            WorkerCmd::SetHostFilter(filter) => {
+                if self.opts.host_filter == filter {
+                    return;
+                }
+                self.opts.host_filter = filter;
+                if !self.active_want_fleet {
+                    if let Some(cli_hosts) = self
+                        .opts
+                        .host_filter
+                        .resolve_cli_hosts(self.local_host.as_deref())
+                    {
+                        self.local_only_view = false;
+                        self.manager_cli.hosts.clone_from(&cli_hosts);
+                        let _ = self.model.set_hosts(cli_hosts);
+                    }
+                    return;
+                }
+                if let Some(cli_hosts) = self
+                    .opts
+                    .host_filter
+                    .resolve_cli_hosts(self.local_host.as_deref())
+                {
+                    self.probing_local_host = false;
+                    self.local_only_view = false;
+                    self.manager_cli.hosts.clone_from(&cli_hosts);
+                    let eff = self.model.set_hosts(cli_hosts);
+                    if self.model.has_view && self.publish_snapshot(false) {
+                        (self.wake)();
+                    }
+                    self.dispatch_effect(eff);
+                } else {
+                    self.follower.stop_follow();
+                    self.model.stop_follow();
+                    self.probing_local_host = true;
+                    self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
+                    self.spawn_local_probe();
                 }
             }
         }
@@ -4655,7 +4898,10 @@ mod tests {
                     wall_new.bus_snapshot(),
                     "ephemeral@laptop-2",
                 )
-                .is_some();
+                .is_some_and(|e| {
+                    e.status.as_deref() == Some("ended")
+                        && e.end_reason.as_deref() == Some("cleanup")
+                });
                 let msg_ok = wall_new
                     .run("wall.graph")
                     .text
@@ -5557,5 +5803,431 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Verify `--departed` and `--hosts` CLI flags passed to `agent manage view` and
+    /// `agent events` (rmuxai monolith1-t27):
+    /// - Full reads always pass `--departed`; routine `waiting` per-host reads omit `--departed`;
+    ///   `agent removed` per-host reads pass `--departed`.
+    /// - `HostFilter::All` uses `--all-hosts` / no `--hosts`; `HostFilter::Only(["workstation"])`
+    ///   probes `--local --departed` first and then passes `--hosts laptop-2,workstation` to both
+    ///   `manage view` and `events`; `HostFilter::LocalOnly` uses `--local --departed` and
+    ///   `events --hosts laptop-2` (never `--all-hosts`).
+    #[test]
+    fn departed_and_hosts_flags_passed_to_manage_view_and_events() {
+        let multi_host_view = serde_json::json!({
+            "at": "2026-12-04T10:00:00Z",
+            "host": "laptop-2",
+            "hosts": [
+                {
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [
+                        {
+                            "name": "worker",
+                            "backend": "claude",
+                            "session": "agent-worker",
+                            "namespace": "agents",
+                            "created_at": "2026-12-04T09:00:00Z",
+                            "live": true,
+                            "attached": true,
+                            "status": "idle"
+                        },
+                        {
+                            "name": "old-gone",
+                            "backend": "claude",
+                            "session": "agent-old",
+                            "namespace": "agents",
+                            "created_at": "2026-12-04T08:00:00Z",
+                            "live": false,
+                            "attached": false,
+                            "status": "ended",
+                            "end_reason": "quit"
+                        }
+                    ]
+                },
+                {
+                    "host": "workstation",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [
+                        {
+                            "name": "remote",
+                            "backend": "claude",
+                            "session": "agent-remote",
+                            "created_at": "2026-12-04T09:05:00Z",
+                            "live": true,
+                            "status": "idle"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        // 1. `HostFilter::All`: verify `--departed` on full read & `removed` host read,
+        //    omitted on routine `waiting` host read, and `--all-hosts` on `events`.
+        {
+            let scratch = Scratch::new("t27-flags-all");
+            let stub = scratch.0.join("agent");
+            let view = scratch.0.join("view.json");
+            let events = scratch.0.join("events.jsonl");
+            let argv_log = scratch.0.join("argv.log");
+
+            fs::write(&view, multi_host_view.to_string()).unwrap();
+            fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+            fs::write(&argv_log, "").unwrap();
+            write_stub(
+                &stub,
+                &format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$*\" >> '{log}'\n\
+                     while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                     case \"${{1:-}}\" in\n\
+                       manage) cat '{view}' ;;\n\
+                       events) exec tail -n +1 -f '{events}' ;;\n\
+                     esac\n",
+                    log = argv_log.display(),
+                    view = view.display(),
+                    events = events.display(),
+                ),
+            );
+
+            let mut wall = Wall::in_memory(RulesOptions::default());
+            let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+            assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall_core::bus::find_departed_bus_agent(wall.bus_snapshot(), "old-gone@laptop-2")
+                    .is_some()
+            }));
+
+            // Trigger a routine `waiting` host read (should NOT pass `--departed`), then an
+            // `agent removed` host read (SHOULD pass `--departed`).
+            {
+                use std::io::Write as _;
+                let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({
+                        "kind": "status",
+                        "host": "laptop-2",
+                        "agent": "worker",
+                        "status": "waiting",
+                        "event": "PermissionRequest",
+                        "tool": "Bash",
+                        "detail": "Bash: ls",
+                        "at": "2026-12-04T10:01:00Z"
+                    })
+                )
+                .unwrap();
+            }
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                fs::read_to_string(&argv_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l.contains("--host laptop-2") && !l.contains("--departed"))
+            }));
+
+            {
+                use std::io::Write as _;
+                let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({
+                        "kind": "agent",
+                        "host": "laptop-2",
+                        "agent": "worker",
+                        "change": "removed",
+                        "reason": "cleanup",
+                        "at": "2026-12-04T10:02:00Z"
+                    })
+                )
+                .unwrap();
+            }
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                fs::read_to_string(&argv_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l.contains("--host laptop-2") && l.contains("--departed"))
+            }));
+            agents.shutdown();
+
+            let log = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                log.lines().any(|l| l.contains("manage view")
+                    && l.contains("--departed")
+                    && !l.contains("--hosts")),
+                "expected full manage view with --departed and no --hosts, got:\n{log}"
+            );
+            assert!(
+                log.lines()
+                    .any(|l| l.contains("events") && l.contains("--all-hosts")),
+                "expected events --all-hosts, got:\n{log}"
+            );
+        }
+
+        // 2. `HostFilter::Only(["workstation"])`: probes `--local --departed`, then passes
+        //    `--hosts laptop-2,workstation` to both `manage view` and `events`, never `--all-hosts`.
+        {
+            let scratch = Scratch::new("t27-flags-only");
+            let stub = scratch.0.join("agent");
+            let view = scratch.0.join("view.json");
+            let events = scratch.0.join("events.jsonl");
+            let argv_log = scratch.0.join("argv.log");
+
+            fs::write(&view, multi_host_view.to_string()).unwrap();
+            fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+            fs::write(&argv_log, "").unwrap();
+            write_stub(
+                &stub,
+                &format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$*\" >> '{log}'\n\
+                     while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                     case \"${{1:-}}\" in\n\
+                       manage) cat '{view}' ;;\n\
+                       events) exec tail -n +1 -f '{events}' ;;\n\
+                     esac\n",
+                    log = argv_log.display(),
+                    view = view.display(),
+                    events = events.display(),
+                ),
+            );
+
+            let mut wall = Wall::in_memory(RulesOptions::default());
+            let mut opts = fast_fleet_options(&stub);
+            opts.host_filter = HostFilter::Only(vec!["workstation".to_string()]);
+            let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+            assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall_core::bus::find_bus_agent(wall.bus_snapshot(), "remote@workstation").is_some()
+                    && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "worker@laptop-2")
+                        .is_some()
+            }));
+            agents.shutdown();
+
+            let log = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                !log.contains("--all-hosts"),
+                "HostFilter::Only must never run events --all-hosts, got:\n{log}"
+            );
+            assert!(
+                log.lines().any(|l| l.contains("manage view")
+                    && l.contains("--local")
+                    && l.contains("--departed")),
+                "expected local discovery probe with --local --departed, got:\n{log}"
+            );
+            assert!(
+                log.lines().any(|l| l.contains("manage view")
+                    && l.contains("--departed")
+                    && l.contains("--hosts laptop-2,workstation")),
+                "expected manage view --departed --hosts laptop-2,workstation, got:\n{log}"
+            );
+            assert!(
+                log.lines()
+                    .any(|l| l.contains("events") && l.contains("--hosts laptop-2,workstation")),
+                "expected events --hosts laptop-2,workstation, got:\n{log}"
+            );
+        }
+
+        // 3. `HostFilter::LocalOnly`: uses `--local --departed` and `events --hosts laptop-2`,
+        //    never `--all-hosts`.
+        {
+            let scratch = Scratch::new("t27-flags-local");
+            let stub = scratch.0.join("agent");
+            let view = scratch.0.join("view.json");
+            let events = scratch.0.join("events.jsonl");
+            let argv_log = scratch.0.join("argv.log");
+
+            fs::write(&view, multi_host_view.to_string()).unwrap();
+            fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+            fs::write(&argv_log, "").unwrap();
+            write_stub(
+                &stub,
+                &format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$*\" >> '{log}'\n\
+                     while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                     case \"${{1:-}}\" in\n\
+                       manage) cat '{view}' ;;\n\
+                       events) exec tail -n +1 -f '{events}' ;;\n\
+                     esac\n",
+                    log = argv_log.display(),
+                    view = view.display(),
+                    events = events.display(),
+                ),
+            );
+
+            let mut wall = Wall::in_memory(RulesOptions::default());
+            let mut opts = fast_fleet_options(&stub);
+            opts.host_filter = HostFilter::LocalOnly;
+            let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+            assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall_core::bus::find_bus_agent(wall.bus_snapshot(), "worker@laptop-2").is_some()
+                    && fs::read_to_string(&argv_log)
+                        .unwrap_or_default()
+                        .lines()
+                        .any(|l| l.contains("events") && l.contains("--hosts laptop-2"))
+            }));
+            assert!(
+                wall_core::bus::find_bus_agent(wall.bus_snapshot(), "remote@workstation").is_none(),
+                "HostFilter::LocalOnly must exclude remote hosts"
+            );
+            agents.shutdown();
+
+            let log = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                !log.contains("--all-hosts"),
+                "HostFilter::LocalOnly must never run events --all-hosts, got:\n{log}"
+            );
+            assert!(
+                log.lines().any(|l| l.contains("manage view")
+                    && l.contains("--local")
+                    && l.contains("--departed")),
+                "expected manage view --local --departed, got:\n{log}"
+            );
+        }
+    }
+
+    /// Runtime `WallAgents::set_host_filter` calls `Model::set_hosts`, pruning dropped hosts from
+    /// the wall's bus snapshot, restarting `agent events` with the new `--hosts`, and refreshing
+    /// `manage view` with the new `--hosts`.
+    #[test]
+    fn set_host_filter_prunes_hosts_and_restarts_follow() {
+        let scratch = Scratch::new("set-host-filter");
+        let stub = scratch.0.join("agent");
+        let view = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+
+        let full_view = serde_json::json!({
+            "at": "2026-12-04T10:00:00Z",
+            "host": "laptop-2",
+            "hosts": [
+                {
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "local-a",
+                        "backend": "claude",
+                        "session": "agent-local-a",
+                        "namespace": "agents",
+                        "created_at": "2026-12-04T09:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle"
+                    }]
+                },
+                {
+                    "host": "workstation",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "ws-a",
+                        "backend": "claude",
+                        "session": "agent-ws-a",
+                        "created_at": "2026-12-04T09:01:00Z",
+                        "live": true,
+                        "status": "idle"
+                    }]
+                },
+                {
+                    "host": "far-host",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "far-a",
+                        "backend": "claude",
+                        "session": "agent-far-a",
+                        "created_at": "2026-12-04T09:02:00Z",
+                        "live": true,
+                        "status": "idle"
+                    }]
+                }
+            ]
+        });
+
+        fs::write(&view, full_view.to_string()).unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{view}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                view = view.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "local-a@laptop-2").is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "ws-a@workstation").is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "far-a@far-host").is_some()
+        }));
+
+        // Restrict to workstation (+ local): `far-host` pruned, events & view switch to `--hosts laptop-2,workstation`.
+        agents.set_host_filter(HostFilter::Only(vec!["workstation".to_string()]));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            let snap_ok = wall_core::bus::find_bus_agent(wall.bus_snapshot(), "local-a@laptop-2")
+                .is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "ws-a@workstation")
+                    .is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "far-a@far-host").is_none();
+            let log = fs::read_to_string(&argv_log).unwrap_or_default();
+            snap_ok
+                && log
+                    .lines()
+                    .any(|l| l.contains("events") && l.contains("--hosts laptop-2,workstation"))
+                && log.lines().any(|l| {
+                    l.contains("manage view") && l.contains("--hosts laptop-2,workstation")
+                })
+        }));
+
+        // Restrict to local only: `workstation` pruned, events switches to `--hosts laptop-2`.
+        agents.set_host_filter(HostFilter::LocalOnly);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            let snap_ok = wall_core::bus::find_bus_agent(wall.bus_snapshot(), "local-a@laptop-2")
+                .is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "ws-a@workstation")
+                    .is_none();
+            let log = fs::read_to_string(&argv_log).unwrap_or_default();
+            snap_ok
+                && log
+                    .lines()
+                    .any(|l| l.contains("events") && l.contains("--hosts laptop-2 "))
+        }));
+
+        // Widen back to all hosts: `far-host` and `workstation` return.
+        agents.set_host_filter(HostFilter::All);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "far-a@far-host").is_some()
+                && wall_core::bus::find_bus_agent(wall.bus_snapshot(), "ws-a@workstation").is_some()
+        }));
+        agents.shutdown();
     }
 }

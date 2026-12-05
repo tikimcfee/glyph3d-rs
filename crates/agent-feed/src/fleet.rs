@@ -69,6 +69,45 @@ impl HostFilter {
             }
         }
     }
+
+    /// Resolve the explicit host list for `agent manage view --hosts`, `agent events --hosts`,
+    /// and `agent_manager_core::Model::set_hosts`.
+    ///
+    /// - [`Self::All`] returns `Some(vec![])` (unfiltered: omit `--hosts`, follow `--all-hosts`).
+    /// - [`Self::LocalOnly`] returns `Some(vec![local_host])` once `local_host` is known, or
+    ///   `None` beforehand so the caller can discover `local_host` via `manage view --local`
+    ///   without contacting any remote peer.
+    /// - [`Self::Only`] prepends `local_host` (deduplicated) to match `agent_hosts` semantics
+    ///   (this host plus the listed peers), returning `None` until `local_host` is known so local
+    ///   agents are never excluded.
+    pub fn resolve_cli_hosts(&self, local_host: Option<&str>) -> Option<Vec<String>> {
+        match self {
+            Self::All => Some(Vec::new()),
+            Self::LocalOnly => local_host
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(|h| vec![h.to_string()]),
+            Self::Only(hosts) => {
+                let lh = local_host.map(str::trim).filter(|h| !h.is_empty())?;
+                let mut out = vec![lh.to_string()];
+                for h in hosts {
+                    if !out.iter().any(|existing| existing == h) {
+                        out.push(h.clone());
+                    }
+                }
+                Some(out)
+            }
+        }
+    }
+
+    /// Fallback host list used only if a local-host probe succeeded without reporting a non-empty
+    /// local host name.
+    pub fn fallback_cli_hosts(&self) -> Vec<String> {
+        match self {
+            Self::All | Self::LocalOnly => Vec::new(),
+            Self::Only(hosts) => hosts.clone(),
+        }
+    }
 }
 
 /// One agent entry in a [`FleetSnapshot`], matching `wall_core::bus::AgentRecord` field-for-field
@@ -846,5 +885,32 @@ mod tests {
         assert_eq!(snap.agents[0].name, "coder");
         assert_eq!(snap.agents[0].session_id.as_deref(), Some("derived-42"));
         assert_eq!(snap.agents[0].model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn host_filter_resolve_cli_hosts_prepends_local_and_deduplicates() {
+        assert_eq!(HostFilter::All.resolve_cli_hosts(None), Some(Vec::new()));
+        assert_eq!(
+            HostFilter::All.resolve_cli_hosts(Some("laptop-2")),
+            Some(Vec::new())
+        );
+
+        assert_eq!(HostFilter::LocalOnly.resolve_cli_hosts(None), None);
+        assert_eq!(HostFilter::LocalOnly.resolve_cli_hosts(Some("")), None);
+        assert_eq!(
+            HostFilter::LocalOnly.resolve_cli_hosts(Some("laptop-2")),
+            Some(vec!["laptop-2".to_string()])
+        );
+
+        let only = HostFilter::Only(vec!["workstation".into(), "laptop-2".into(), "hub".into()]);
+        assert_eq!(only.resolve_cli_hosts(None), None);
+        assert_eq!(
+            only.resolve_cli_hosts(Some("laptop-2")),
+            Some(vec![
+                "laptop-2".to_string(),
+                "workstation".to_string(),
+                "hub".to_string(),
+            ])
+        );
     }
 }

@@ -1405,7 +1405,12 @@ with open(view_path, "r", encoding="utf-8") as fh:
     doc = json.load(fh)
 for h in doc["hosts"]:
     if h["host"] == "laptop-2":
-        h["agents"] = [a for a in h["agents"] if a["name"] != "perf-probe"]
+        for a in h["agents"]:
+            if a["name"] == "perf-probe":
+                a["live"] = False
+                a["attached"] = False
+                a["status"] = "ended"
+                a["end_reason"] = "quit"
 with open(view_path, "w", encoding="utf-8") as fh:
     json.dump(doc, fh)
 line = {
