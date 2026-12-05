@@ -87,7 +87,7 @@ pub(super) struct WindowState {
     pub(super) ui_fps: f32,
     /// Stage K (K4) dev-only verification hook state (GLYPH_K4_SELFTEST=1):
     /// 0 = off/done, 1 = armed (fires at t>3 s), 2 = fired (print the
-    /// after-counters next frame). See AGENTS.md debug env vars.
+    /// after-counters next frame). See docs/agents/native-env-vars.md.
     #[cfg(feature = "egui-ui")]
     pub(super) k4_selftest: u8,
     /// The relayout signal (repo and text scenes): the panel sets Some(...) on

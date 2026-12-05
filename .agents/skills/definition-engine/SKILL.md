@@ -5,7 +5,7 @@ description: Answer and drive definition-runs through the `defn` CLI — wait fo
 
 # The definition engine, from the agent's side
 
-`crates/definition-engine` is the core; root `AGENTS.md` § Layout says what
+`crates/definition-engine` is the core; `docs/agents/layout.md` says what
 it is. A **run** is a passage and its history. A reader **selects** a word
 (a request, `q1`, `q2`, ...), an agent **answers** it with an expansion, and
 the reader **takes** one answer, which makes a **step** (`d1`, ...): one
@@ -22,7 +22,7 @@ DEFN=<repo>/target/release/defn                # absolute: `run` cds elsewhere
 
 Do not add a cargo alias for it. In a worktree, cargo concatenates alias
 arrays from every ancestor `.cargo/config.toml`, and only `cargo glyph`
-strips the doubled prefix (root `AGENTS.md` § The tool).
+strips the doubled prefix (`docs/agents/build-and-tools.md` § The tool).
 
 `--store DIR` and `--json` are global: they go anywhere on the line,
 before or after the verb. A request is named by its run AND its id: every

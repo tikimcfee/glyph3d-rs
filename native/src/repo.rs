@@ -147,7 +147,7 @@ pub struct RepoParams {
     /// Measured on `native/fixtures/visual-check/one-long-line.txt`: 440 rows in
     /// WrapDown, 1 in WrapBack. `repo-wide` renders the default mode and
     /// `repo-down` keeps the other covered, so a default here is pinned by a
-    /// golden frame either way (root AGENTS.md, "Which view covers what").
+    /// golden frame either way (docs/agents/checks.md, "Which view covers what").
     pub wrap_mode: crate::fold::WrapMode,
     /// THE SEQUENCE PASS, per item: whether a codepoint sequence the font draws
     /// as ONE glyph (ZWJ families, RI flags, skin tones, keycaps) resolves to

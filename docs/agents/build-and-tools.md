@@ -1,0 +1,285 @@
+# Build, the tool, and tools
+
+Moved out of root `AGENTS.md` on 2026-12-05 (t37). § Build, § The tool and § Tools, unchanged.
+
+## Build
+
+```sh
+cargo build --release -p glyph3d-native   # the renderer
+cargo test --workspace                    # every test binary + WGSL validation
+cargo run -p glyph -- validate            # build.toml against its schema
+```
+
+The layout engine is `HyperLayout` (`native/src/layout_hyper.rs`): a parallel,
+cache-blocked CPU layout written with Rayon, writing the Derived field's
+slots into host blocks that are the field's chunks (device-direct emission,
+the Instanced field's, was retired with it on 2026-10-31).
+
+**Performance characteristics:**
+- Flagship corpus: the retired JS repo, glyph3d-js (1,306 files, 97.0 MB source,
+  95.2 million glyph instances) loaded and laid out in **~168 ms** backend (576.9 MB/s) /
+  **~177 ms** total visual init in `--color-mode flat`, and **~215 ms** backend (450.9 MB/s) /
+  **~226 ms** total visual init in `--color-mode syntax` on Apple Silicon Metal.
+  These figures are from late 2026-09, before C22's windowed staging; they have not been
+  re-measured since. `--color-mode` itself is RETIRED (2026-10-11, with the
+  syntax heuristic): every load now paints flat, so the flat figure is the
+  one that describes today's load path, and the syntax figure is history.
+  `tools/bench_hyper.py` reproduces the flat one; re-measure before quoting.
+  Benchmark tools read its location from `GLYPH_FLAGSHIP_REPO`; nothing in the
+  tree hardcodes where a checkout lives.
+- CubeCL, the GPU compute-layout engine (`--repo-engine cubecl`), was RETIRED on
+  2026-10-09. Its kernels ran at memory speed, but its upload, shader compile and
+  launch overhead never beat HyperLayout, and HyperLayout's host staging recovers
+  its one discrete-GPU advantage. The measurements and the case are in
+  `out/GPU-DIRECTION-2026-10-09.md`; the GPU's next role (laying out only the
+  visible lines from resident bytes) shipped as the visible field mode on
+  2026-10-10 and was deleted on 2026-10-26 (the makepad port has no compute).
+- Colour is byte spans, never guessed: `ByteSpan` and `Paint::ByteSpans` carry
+  byte-range colour from AST/LSP analyses (the `--highlight` sidecar, the
+  seam's style runs). Every load
+  paints flat; the lexical syntax heuristic that guessed keywords, strings
+  and comments at load (`Paint::SyntaxHeuristic`, `--color-mode syntax`) was
+  retired on 2026-10-11 (Ivan: "it should be gone in general"), and with it
+  the agent cards' comment-line guess in shown source.
+- Modularized renderer: `glyph_scene.rs` is factored into `setup.rs`, `pipelines.rs`
+  (composite) and `render.rs`; a frame is two halves (2026-10-26): `frame.rs`'s
+  `GlyphScene::prepare_frame` computes it on the CPU into a `FrameData` with
+  no wgpu type (`SceneLike::prepare_frame` for a host holding a boxed scene),
+  and `render.rs` uploads and draws that; a host with its own renderer (the
+  makepad port) draws the same `FrameData`. The glyph field itself — slot storage, upload, glyph
+  pipeline, WGSL — lives behind the `GlyphField` trait in `crates/` (one crate per
+  render mode, chosen with `--field-mode`; the scene never touches slot bytes).
+
+**Build profiles** (2026-11-01). `Cargo.toml`'s `[profile.release]` is
+incremental, with line tables and no LTO: measured separately on workstation and
+the M2, both landed on those three, every golden byte-equal, and a one-line
+edit's build went from 18 s to 2 s (workstation) and 62-96 s to 3-4 s (M2).
+Full debug info for a debugger: `CARGO_PROFILE_RELEASE_DEBUG=true`, which
+marks the products stale. A machine that ever needs different settings gets
+`.cargo/hosts/<host>.toml` (`hostname -s`), selected per checkout by an
+untracked symlink, `ln -s hosts/<host>.toml .cargo/host.toml`, which
+`.cargo/config.toml` includes (optional). A worktree nested in a checkout
+inherits the checkout's selection through cargo's ancestor configs; a sibling
+worktree needs its own link, and `cargo glyph` prints a NOTE when this host
+has a profile its checkout does not select. None exists today. A host file
+may change how the build is made, never what it computes: it lands with a
+full `cargo glyph test` green on that host, every golden byte-equal, and says
+what it measured.
+
+**The dependency graph is declared in `build.toml`** (artifact, input globs,
+build command, class) and executed by `glyph` (`glyph/src/`: `manifest.rs` the
+types, `gates.rs`, `golden.rs`, `relax.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,
+never built — the runner refuses. Red on any compiler warning, test failure or gate mismatch.
+
+## The tool
+
+```sh
+cargo glyph build          bring the renderer up to date
+cargo glyph test           run everything; nonzero if anything is wrong
+cargo glyph test --inner   after each change: every gate but the merge tier
+cargo glyph test rust      only what you changed: rust | render | corpus
+cargo glyph test --frozen  assert currency instead of building it
+cargo glyph test --relax   the inner tier under makepad's relax JIT, nothing
+                           built natively; never a landing run
+cargo glyph run --demo     build if stale, then launch the renderer; arguments
+                           pass through, and none opens the wall (--launcher
+                           opens its terminal launcher)
+```
+
+`run` executes in YOUR directory, so a file argument means what it says relative
+to where you typed it. The checks `cd` to `native/` because they pass
+native-relative fixture paths deliberately — that is their business, not yours.
+The `cargo glyph` alias is repo-scoped (it lives in `.cargo/config.toml`), so
+from outside the workspace call the binary directly:
+`<repo>/target/release/glyph3d-native --load-repo .`
+
+**The alias works in nested worktrees too** (`.claude/worktrees/<name>`,
+since 2026-10-09). Cargo merges `.cargo/config.toml` from every ancestor
+directory and concatenates alias ARRAYS, so there the tool receives
+`run --quiet --release -p glyph --` before its verb; it strips every leading
+copy (`strip_doubled_alias`, pinned to the config by a test). Keep the alias
+an array: a string is not merged, but a checkout on one form and a worktree on
+the other make cargo refuse to load its config at all (measured).
+
+**Use it rather than the pieces.** Do not hand-run `cargo build`, the `tools/`
+scripts, or the binary's own check flags in place of a gate: the ordering
+between them is exactly what the tool exists to hold for you, and getting it
+wrong is how a stale binary once made a check test the previous build for a
+day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`.
+
+- **Scope is an argument, not a verb.** The scopes answer "I changed X, what
+  should I run": `rust` (native/, crates/, glyph/), `render` (layout, shaders,
+  anything that moves a pixel), `corpus` (fixtures, generators, vendored
+  inputs). Every verdict line says how many gates ran ("5 of 15 gates ran,
+  scope rust"), and a selection of ZERO gates is refused as `CHECK-ALL:
+  NOTHING RAN`, never green: a scope once outlived its last gate and printed
+  ALL GATES GREEN over nothing until it was removed (2026-10-09).
+- **The gates run at once** (2026-10-26, `glyph/src/schedule.rs`), each a
+  child `glyph gate`, their output printed in `build.toml` order as each
+  finishes. A gate waits only for an earlier gate that provides an artifact
+  it `needs`, and never beside a gate either one declares `apart_from`:
+  pixel-ab and pick-oracle are apart from cargo-test, whose GPU
+  integration binaries were measured to slow a pixel-ab beside them from
+  7 s to 21 s, so overlapping them saved nothing; the two run beside each
+  other, and hyper-oracle, CPU-only since its Visible tier went, beside
+  everything (measured: no cost either way);
+  cargo's lock orders the cargo gates sharing `target/`. The run ends with a
+  TIME line: wall, products, gate seconds summed, the slowest. Measured on
+  the 32-core Linux host under sibling load, at the end of the branch that
+  brought it (`out/GATETIME-2026-10-26.md`): a full run after a one-line
+  edit in `native/src` 53 s (111 s serially), with nothing changed 27-41 s
+  (95 s).
+- **A red gate keeps its evidence** (2026-10-26) under
+  `target/glyph-scratch/kept/`, named by time, process and what, and
+  prints the path: the child gate's whole output, the whole output of the
+  command that failed under it (each failing test binary's, not just its
+  FAILED lines), and a diverging pixel-ab frame. A flake seen once can be
+  read afterwards; one was lost before this existed.
+- **Every process a gate runs is bounded** (2026-11-01,
+  `glyph/src/bounded.rs`): each test binary, each golden render, each
+  `kind = "cmd"` gate's command (pick-oracle, reference-port, hyper-oracle,
+  the corpus scripts) and each test target `test --relax` runs, by
+  `build.toml [settings] process_timeout_secs` (600). Past it the process
+  is killed with every process under it, the gate goes red naming it
+  (`FAIL  <binary> timed out after N s`, then each test it never finished
+  as `still running: <test>`), and its output is kept. On Linux, before the
+  kill, the kept file gets each process's threads (name, state, CPU
+  seconds, the kernel function a sleeping one waits in) and the stacks of
+  every thread of the processes at the bottom of the tree: they are sent
+  SIGABRT and systemd-coredump records the stacks `coredumpctl info`
+  prints. That is how a stack is had where gdb cannot attach (workstation's
+  `kernel.yama.ptrace_scope` is 1). Until then nothing was bounded: on
+  workstation on 2026-11-01 the renderer's unit-test binary stopped making
+  progress four times in half an hour (one GPU test at 100% CPU, four
+  more waiting on it), and a run held the battery 353 s until killed by
+  hand. The device's own waits fail first, at `[gpu] wait_timeout_secs`
+  (60, config/defaults.toml), panicking with the wait's name
+  (`glyph_field::wait_for`). Not bounded: the compiles (products, the
+  cargo gates, the test build) and committed-artifacts' generators; and
+  inside wgpu, a queue's
+  wait for idle on drop and device creation, which only the process limit
+  reaches. That is where the 2026-11-01 hang was: caught again by this
+  limit the same day, its core showed the renderer lib's GPU tests in
+  TEARDOWN (one in `vkDestroyDevice`, a driver thread of its device
+  spinning at 100% CPU in libnvidia-eglcore under the test's inherited
+  thread name, the rest blocked on the Vulkan loader's mutex in
+  `vkDestroyInstance`): concurrent device teardown in one process, NVIDIA
+  615.78.08, at load 2.
+- **Two tiers, declared per gate.** `tier = "inner"` gates are what
+  `--inner` runs after each change; `tier = "merge"` gates run only in a
+  full `glyph test`, and `--inner` names each one it skipped. The merge
+  tier is the compiler's diagnostics — warnings, clippy, rustdoc, the
+  no-default-features builds, orphan modules: they judge the code's form,
+  not what it computes — and the corpus checks (committed artifacts, the
+  atlas, vendored hashes), whose inputs a renderer change does not touch.
+  Inside pixel-ab, `[settings] golden_equivalents_merge` can put a golden
+  equivalent in the merge tier too (test diet step 6, 2026-10-26: the
+  `--field-mode instanced` one, until that field's retirement on
+  2026-10-31; none today). An `--inner` verdict says "not a landing run";
+  land on a full one.
+- **`test` builds; `--frozen` refuses to.** Building is the iterating intent.
+  `--frozen` is the validating intent: if something is stale, that IS the
+  finding, and a check that silently rebuilds could never report it.
+- **`test --relax` runs the tree under relax instead of building it**
+  (2026-11-01). **It expects a relax built in a makepad checkout**
+  (`cargo build --release -p relax-runner --bin relax`, then
+  `target/release/relax`), named by `GLYPH_RELAX`, else the makepad checkout
+  beside this repository's main checkout (`../makepad/target/release/relax`),
+  never `relax` on PATH (2026-12-04). Stock upstream relax does: this runs no overlay and sets no
+  variable, so no patch to makepad is needed for it. The inner tier only, since the
+  merge tier is rustc's, clippy's and rustdoc's diagnostics: cargo-test is
+  every test target under `relax test --release` (the cargo-test gate's
+  profile: upstream relax honours cargo's profiles, and without the flag
+  builds tests under `test`, so every `debug_assert!` ran live under relax
+  and compiled out natively; 2026-11-24), `--jobs` (default 4) at once,
+  judged by the same floor, and the renderer gates run `GLYPH_RENDERER` = the
+  renderer under `relax run`. Its verdict says "under relax — not a landing
+  run": land on the native `glyph test`. What it is for is fidelity and a
+  tree with no native build, NOT speed. Measured on the M2 under sibling load
+  (8-40), after a one-line edit in `native/src`: the native `--inner`
+  420 s (401 s of it the release build, 18 s the gates), `--relax` 836 s,
+  green, every metal-apple frame BYTE-EQUAL and every gate volume the
+  native one's. relax pays a process boot and baseline-JIT speed per
+  renderer launch, and pick-oracle and pixel-ab launch many. The fast loop
+  under relax is one target or one test (`relax --allow-c test <pkg> --lib
+  -- <filter>` from the package's directory: 4.5-30 s after an edit), one
+  render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm), and
+  the live wall (`tools/wall-relax.sh`).
+  relax runs a test in the directory it was started in, where cargo starts
+  each test binary in its package's: the runner starts `relax test` there
+  (`relax::package_dir`), or a test's relative path means something
+  else under relax (`tests/oblique_repeat.rs` drew an empty repo and failed
+  as if the JIT rendered nothing).
+- **Mutation testing is retired** (2026-11-24). `cargo glyph prove` applied
+  each `[[mutation]]` declared in `build.toml` (115 at the end), required its
+  gate to redden for the stated reason, restored byte-exact and reported
+  coverage; from 2026-10-26 it proved most of them in parallel under makepad's
+  relax JIT, through a source overlay (`RELAX_OVERLAY`) that only a patched
+  makepad carried. Ivan retired it (2026-11-24) rather than keep a makepad
+  patch for it: the prover, the mutations, the gates' `relax = ` routes and
+  the overlay went together. The record is git history before that date and
+  `out/PROVE-ON-RELAX-2026-10-26.md`. What it taught still holds (§ Earning a
+  green): a check is a claim about a counterfactual, and the way to know it
+  can fail is to break what it watches and watch it go red, now by hand.
+  `GLYPH_RENDERER` (default: the built product) is still the renderer every
+  gate command, script and golden render reads, and `GLYPH_SCRATCH`,
+  `GLYPH_SWEEP` and `GLYPH_GOLDEN_VIEWS` still move or narrow a run's scratch,
+  renders and views.
+- **`cargo glyph gates`** prints what each check compares and cannot see;
+  **`graph`** the artifact graph; **`validate`** the manifest against its schema.
+
+**Run it in a worktree if anyone else is working in this repo.** It reads the
+WORKING TREE, not HEAD, so another thread's uncommitted edits fail your checks
+and tell you nothing about your own change. This has happened. It is a
+property of the runner, so it applies just as much to tooling work —
+`native/AGENTS.md` has the worktree setup commands.
+
+Everything the tool does is declared in `build.toml` and typed in
+`glyph/src/manifest.rs`. A key the code does not know is a parse error; a field the
+code does not read is a `dead_code` warning against a zero-warning gate. That is
+deliberate: this repo shipped a manifest whose `needs` edges were declared and
+read by nothing at all.
+
+## Tools, and how to read and edit code with them
+
+**`pixi.toml` is the one declaration of the tools this repo uses** (since
+2026-10-11, when `mise.toml` and the `justfile` were retired into it; both were
+earlier agents' picks that no gate used). `pixi install` brings up what
+conda-forge carries: fontTools (the emoji-sheet gate runs in this env),
+ast-grep, difftastic, nextest, samply. `pixi run setup` builds the cargo-only
+tools into `.pixi/cargo-tools`: naga-cli pinned to `Cargo.lock`'s naga
+(cargo-modules, the orphans gate's tool until 2026-10-26, went when the gate
+began reading rustc's dep-info). Under `pixi run` both sets are on PATH. **Rust and
+rust-analyzer stay per host**, so rust-analyzer matches the host's rustc
+(`rustup component add rust-analyzer`, or `brew install rust-analyzer` where
+Rust came from Homebrew). `pixi task list` shows the doors: `check [scope]`,
+`test` (nextest), `outline`, `profile`, the generators.
+
+Reading and editing, in order of preference (measured 2026-10-11,
+`out/AGENT-TOOLING-2026-10-11.md`):
+
+- **The LSP first** (rust-analyzer, Claude Code's LSP tool): definitions,
+  references, hover, call hierarchy, `documentSymbol`. Read-only; it does not
+  rename. A cold start indexes for about 30 s, and an empty answer before then
+  means nothing. `documentSymbol` puts a symbol on its doc comment's first line,
+  where a position query finds nothing, so aim at the item's own line. Its
+  check-on-save builds into `target/debug`. Every gate runs `--release` (or its
+  own target dir), so no gate waits on rust-analyzer's lock. A project
+  `rust-analyzer.toml` cannot move that check: rust-analyzer reads its flycheck
+  config with no source root, which skips project files
+  (`out/AGENT-TOOLING-2026-10-11.md`).
+- **`pixi run outline <file.rs>`**: every item with its exact start-end lines
+  (`tools/ast-grep/outline.yml`).
+- **ast-grep** for syntactic sweeps and rewrites: a dry run by default, `-U`
+  applies. Its matching is untyped (every `.records()`, whatever the receiver),
+  and **it does not see inside macro or attribute token trees** (`assert!`,
+  `format!`, `vec![]`, `#[cfg]`). After a rewrite, the witness is the compile
+  and `cargo glyph test rust`, not the diff.
+- **`rust-analyzer ssr`** resolves paths, but writes in place with no dry run.
+  Run it on a clean tree, then read `git diff`.
+- **`rg`** for prose, comments, WGSL and TOML. A grep is worth exactly its match
+  set (§ Earning a green).
+- **`naga <file.wgsl>`** for a fast shader check while editing. The witness is
+  still cargo-test's naga tests, and only pixel-ab sees what a shader draws.
+- **`difft`** to read a diff by syntax rather than by line.
+

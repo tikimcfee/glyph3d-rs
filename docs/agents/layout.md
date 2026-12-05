@@ -1,0 +1,285 @@
+# Repository layout
+
+Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24 KB some agents read; it is the full map, as canonical as the root file. Section names cited across the tree (§ Layout, § Build, § The tool, § Tools, § What the checks actually do, § Earning a green, § Fences, § Vocabulary) live in `docs/agents/`: see root `AGENTS.md` § Reference.
+
+- `native/` — the pure-Rust renderer and layout engine binary (`glyph3d-native`).
+  Features sub-200ms repo loading (`HyperLayout`) and modularized Slug WGSL rendering.
+  The wgpu renderer is the `wgpu` cargo feature (2026-10-31) and the window
+  (`native/src/windowed/`, winit) the `windowed` one (2026-10-26), which
+  implies it, as `egui-ui` and `launcher` imply `windowed`; all four are
+  default. `--no-default-features` is the engine's host side alone, no
+  wgpu, winit or egui in its tree, for a host that brings its own window
+  and renderer (the makepad port): it builds a scene with
+  `SceneLoad::host()`, drives it through `SceneLike` with `scene::SceneKey`
+  for keys, draws its `FrameData` (the field's host blocks, the tables, the
+  atlas), and rebuilds one for a layout change with
+  `relayout::rebuild_for_relayout`. A scene holds no device type; the wgpu
+  drivers build its `SceneRenderer` from it (`SceneLike::make_renderer`).
+  A bare `glyph3d-native` invocation (or `--wall`, 2026-11-26; `--launcher`
+  opens the TUI launcher) opens **the terminal wall** (`native/src/wall/`): an
+  infinite orthographic canvas of live `g3d-termd` terminals with no HTTP/WebSocket
+  relay. Its CPU/host modules (`agents` background `agent-feed` coordinator,
+  `camera`, `cell`, `chrome`, `describe`, `glyphs` sparse emoji archive,
+  `labels`, `metrics`, `paper`, `replay`, `shapes`, `startup`, `test_pattern`)
+  compile under `--no-default-features`; `wgpu` adds `renderer` (`WallRenderer`,
+  `wall_{cells,paper,shapes}.wgsl`, runtime `GlyphSource` atlas textures,
+  offscreen PNG capture); `windowed` adds `app` (winit event loop joining `Wall`,
+  `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
+  (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing and each
+  frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic
+  input/clipboard/screenshot/state verbs), and `session`; `egui-ui` adds `ui`
+  (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
+  `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
+  `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
+  panel's edges, 2026-11-27, and `card`: a framed card of key/value rows,
+  bars and actions in a wrapping grid, the Fleet panel's Usage tab,
+  2026-12-05). Panel text is sans (DejaVu Sans); ids, paths, numbers and
+  code ask for monospace (Cousine) by name.
+- `glyph/` — the build/verify tool: the gate runner. (The launcher
+  TUI moved into the renderer on 2026-10-10, C27: `native/src/launcher/`.)
+- `crates/` — the glyph field, split by render mode (2026-10): `glyph-field` is the
+  mode-neutral contract (`GlyphField` trait, `GlyphFieldMode`, the shared records and
+  binding map); `glyph-field-derived` is the Derived mode
+  (20 B `DerivedSlot`, GPU vertex-stage Y/Z derivation, and `glyph_field_derived.wgsl`;
+  its slots live in host blocks that are its chunks, 2026-10-26, so a makepad
+  renderer draws from the same copy the wgpu field uploads from; for a host
+  that draws them itself, `GpuContext::host_draws_glyphs`, the field uploads
+  nothing).
+  **Derived is the one mode since 2026-10-31** (`--field-mode derived`, the
+  default; `GlyphFieldMode` stays the seam a next mode lands in). Two others
+  were deleted: Visible (`glyph-field-visible`: no slot per glyph, the lines
+  in view laid out per frame by a GPU compute kernel;
+  `out/history/VISIBLE-MODE.md`) on 2026-10-26, because the makepad port has
+  no compute; and Instanced (`glyph-field-instanced`: one full 32 B
+  `RenderSlot` per glyph, read by the vertex stage as-is) on 2026-10-31, in
+  three steps. Step 1 (2026-10-11) made Derived the default: no pixel moved,
+  the plain golden frames rendering Derived byte-equal to the baselines they
+  always had. Step 2 (2026-10-11) made `--render-file` a one-item repo load
+  (`repo::load_file`: HyperLayout, the shared colourisers, with `--copies
+  N` as N views over the one buffer, tiled); it moved the pixels of `text`,
+  `emoji` and `emoji-cluster`, adopted on vulkan-nvidia (pixel-ab, below).
+  Step 3 (2026-10-31) deleted the crate, layout's device-direct slot
+  emission and the `--field-mode instanced` golden equivalent, and turned
+  the whole-load fall-back past the Derived lanes into a per-file drop (a
+  file past a lane is laid out empty and named; torvalds/linux must always
+  load). The agent-session Carrel stages one item per text block
+  (`agent_transcript::staging::block_item`) so Derived lands its glyphs
+  where the absolute positions put them.
+  `crates/glyph-scene-graph` (2026-10-10) is the transform tree: pooled nodes
+  behind generation handles, CPU depth-first topology, dirty marks, and a
+  CPU resolve of world transforms over the dirty depth-first ranges; every
+  group row is a node of it (`native/src/glyph_scene/nodes.rs`), whose
+  flush rebuilds the resolved nodes' group rows and uploads the ones that
+  changed (the library's page faces and regions follow the same way). The
+  default (Derived) frame dispatches no compute since 2026-10-26: the
+  resolve, the face pass and the region compose were GPU passes until then
+  (the makepad port draws with no compute dispatch). `resolve-bench` (in the crate, run by hand) times the resolve;
+  `out/DESIGN-VIEWS-AND-TRANSFORMS-2026-10-10.md` § "Step 1: as built" has
+  the GPU form's figures.
+  Agent sessions come from rmuxai's `agent` CLI, the one reader of agent
+  transcripts: `agent sessions --json` lists them (the F7 browser and the
+  launcher), `agent transcript <session>` prints one session's events, and
+  `native/src/agent_transcript/` reads that stream (rmuxai's `docs/EVENTS.md`).
+  Nothing in this tree parses a harness's transcript or scans its directories;
+  where rmuxai looks is the launch config's `claude_projects_dir`,
+  `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config
+  (`launch_config.example.toml`).
+- `crates/definition-engine` (2026-10-31) — the definition engine's core,
+  UI-free (the note `definition-engine-root`): a definition-run is a passage,
+  the words selected in it (a tap's byte resolves to its word), their
+  expansions (definitions, translations, related topics, substitutes,
+  answered by an agent), and the stack of substitution diffs, each a card;
+  any version can be checked out or forked into a run of its own. Runs live
+  as JSON files in a store directory (`$DEFN_STORE`), the one state its
+  `defn` CLI, an agent and a renderer share: no socket, no provider protocol.
+  It also files a tree by layer (code, binary, directory, extension-named; a
+  path sits in each it belongs to). An agent answers through `defn pending
+  --wait` (blocks until a reader asks), per the `definition-engine` skill.
+  Its `view` module lays a run out as panels (passage, options, the card
+  stack) and says what a tap on each does, for a host to draw through the
+  engine's `build_text_scene` (in-memory texts at given offsets,
+  `repo::load_texts`) and `SceneLike::picked_glyph` (a pick's view and byte);
+  the makepad host that drew them was removed on 2026-12-04 (git history keeps it). No golden view
+  renders it. A store's static dictionaries (`<store>/dictionaries/*.json`,
+  `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
+  vendored) answer a selected word at once, before any agent
+  (`definition_engine::dictionary`).
+- **The terminal-wall crates** (2026-11-26, `out/WALL-PLAN-2026-11-26.md`):
+  - `crates/term-cells` — plain-data `Screen`, `Cell` (final sRGB RGBA8 with
+    inverse, conceal, and `boldIsBright` already resolved), `Cursor`, `Modes`,
+    and SGR `attrs` bits. Zero dependencies: must not depend on an emulator,
+    socket, window, or GPU.
+  - `crates/termd-client` — Unix-socket client for the protocol `msg::PROTO` names (`Termd`,
+    `TermdHandle`, `Target`, `Event`), frame codec, same-UID peer check
+    (`getpeereid` / `SO_PEERCRED`), `connect_or_start`, and brain-restart
+    reconnect. Depends on `std` and `serde`/`serde_json` alone: must not depend
+    on an emulator, window, GPU, or async runtime.
+  - `crates/glyph-vt` — passive terminal viewer (`Vt`, `VtEvent`, scrollback,
+    `fill`, `text`), vendoring Makepad's pure-Rust port of Ghostty's VT core and
+    UAX #29 `cell_width` with attributions and local diff notes in
+    `crates/glyph-vt/NOTICE` (MIT + Unicode-3.0). Depends on `term-cells` alone:
+    must not depend on a socket, window, or GPU.
+  - `crates/glyph-font` — runtime TrueType / variable-TTF / OpenType-CFF font
+    loader, Slug quadratic-curve encoder (`assets/atlas/FORMAT.md`), procedural
+    cell sprites (box drawing, blocks, braille, legacy computing, powerline),
+    combining-mark clusters, `G3ES` sparse emoji index, system monospace lookup,
+    and growable `FontAtlas` with dirty-texel spans. Depends on `term-cells`,
+    `ttf-parser`, and `icu_normalizer`: must not depend on wgpu or a window.
+  - `crates/wall-core` — pure `f64` model and rules ported from JS `wall/`
+    (`Wall`, `WallModel`, `Groups` (a tile group holds other groups, one
+    cell each, `wall.group.nest`/`.unnest`, up to `groupNestDepth` levels,
+    2026-12-03), `teams` (agent teams: each agent and the agents it
+    spawned gathered into a group from the graph's spawn edges, sub-teams
+    nested, off by default: `wall.agents.teams`, the `agentTeams` knob,
+    2026-12-04), `split`, `WallFullscreen`, `WallNames`,
+    `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
+    `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
+    `run_mode` (live or compiled, and the switch, `wall.mode`, restart
+    included), `graph` (who is related to whom: spawn edges from the fleet,
+    message edges from the fleet feed's message lines, every host's, links
+    drawn with `wall.graph.link`;
+    `wall.graph`, 2026-11-28; a live message is an event that travels its
+    edge and goes, its standing line only as faint history, `messageHistory`,
+    2026-12-04), `bundle` (each edge's curve routed through the group frames
+    between its ends, Holten's hierarchical edge bundling as a B-spline, the
+    `edgeBundling` knob its strength, 2026-12-04), `clips` (clips a person
+    places on the wires, `wall.clip.*`: the wires a clip holds run through it
+    as a ribbon with tie marks between clips, routed instead of bundled; kept
+    in the store and the layout history; placed by a ⌥⇧-drag across wires
+    (a tie line), dragged, turned with ⇧, 2026-12-04), `team_chips` (an agent
+    team's header shows its members' open tasks from the fleet's work as chips,
+    the lead's first; a click opens the task, `wall.fleet.open tasks <id>`;
+    a team header on screen keeps the tasks wanted, 2026-12-05), `focus_publish` (the focused agent or
+    terminal as `agent focus --client wall ...` for a voice bot, off by
+    default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
+    tinybot's `docs/research/wall-focus-voice-contract.md`),
+    `WallStore`, and `import` for browser `localStorage` exports). Depends on
+    `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
+    GPU, or socket.
+  - `crates/wall-control` — local `AF_UNIX` control `Server`, `Client`, and
+    `wallctl` CLI (`wall-<ns>.sock` beside `termd-<ns>.sock`, directory `0700`,
+    socket `0600`, same-UID peer check, stale-socket replacement vs live
+    `AlreadyRunning` refusal, line-in / `<byte_len>\n<reply>\n` wire protocol,
+    plus `wallctl [--ns NAME] wall.import <file>` live or offline). Its library
+    modules use `std` alone and `wallctl` adds `wall-core` only for offline
+    store import: must not depend on a window, GPU, emulator, or `termd-client`.
+  - `crates/wall-history` (2026-12-02) — the wall's layout history, kept in
+    memory for one wall (nothing syncs or persists): `wall.undo`, `wall.redo`, `wall.history
+    [n] [by]` and `wall.history.begin agent NAME` / `.end` (an agent's burst is
+    one step). `wall_core::history` is the seam (`LayoutProjection`, the
+    `LayoutHistory` trait), so `wall-core` keeps its dependencies: after each
+    verb, gesture and chord the wall hands the history its layout, and a change
+    is one step labelled with the verb and who ran it. Cols/rows are the
+    durable size (another viewer's take never reaches it), per the multiview
+    spec draft. Terminals coming and going and termd's answers are `sys:`
+    entries, logged but never undone. The log is a bounded list of who changed
+    what; undo is linear and exact (2026-12-03): a
+    step is the whole layout before and after, an agent's burst folds into one
+    step from its begin to its end (a person's steps during it included, and
+    undo says so), no timer or bus closes a burst, and another begin ends it.
+    Snapshots are capped at 8 MB (~32 KB each at 200 terminals). It ran over
+    a Loro document until 2026-12-03, which only mirrored the layout and held
+    the log; sync, when it comes, goes behind `LayoutHistory`. Depends on
+    `wall-core` alone.
+  - `crates/agent-feed` — `rmuxai` integration for the wall: host CLI
+    discovery (`AgentCli::to_manager_cli`), pure projection from
+    `agent-manager-core`'s shared `Model` / `View` (`agent -q events
+    --all-hosts --json --all-kinds` + sliced `agent manage view --json --only
+    ...`) onto `FleetSnapshot`, deduplicated backlog + live message edges, and
+    Agent View `SessionInfo` lists (retiring `agent export --follow` and the
+    10 s `agent sessions` poll), plus `TranscriptFollower` and `LineFollower`
+    over `agent transcript <id> --follow` with tail-window `load_earlier`.
+    Depends on `agent-manager-core` (`default-features = false`,
+    `relaunch-watch` off), `agent-manage`, `chrono`, and `serde`/`serde_json`
+    alone: must not depend on a window, GPU, or async runtime.
+  - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
+    16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
+    resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
+    after a resize a program's redraw is published once quiet, and a screen that
+    has lost most of its text is held until it paints again; and for a program
+    that uses synchronized output, a clear outside a frame is held until its
+    next frame ends: agy's resize redraw), an opt-in per-terminal trace of what
+    each session saw and published (`term_session::trace`, `wallctl app.trace
+    <dir>|off` in a running wall), lock-free window-owned `front_screen` swapped on
+    `Sessions::pump()`, and non-blocking IO writer. Depends on `termd-client`,
+    `glyph-vt`, `term-cells`, `wall-core`, `log`, and `serde_json`: must not
+    depend on winit or wgpu.
+  - **Control socket and scratch daemons:** `wallctl [--ns NAME | --socket
+    PATH] <verb...>` reaches a running wall window on `wall-<ns>.sock` in the
+    same directory as `termd-<ns>.sock` (`$G3D_TERMD_DIR`, else
+    `/run/user/<uid>/g3d`, else `/tmp/g3d-<uid>`; default namespace `rs-wall`).
+    For fleet/agent action verbs (`wall.agent.*`, `wall.task.*`,
+    `wall.decision.answer`, `wall.friction.resolve`, `wall.fleet.*`),
+    `wallctl` waits for the action to finish (no client timeout) and returns
+    its real `OK`/`ERR` reply; closing the wall leaves a running action to
+    finish in its own process group, and `wallctl` sees the connection close.
+    The smoke scripts start a daemon of their own in a short private
+    `G3D_TERMD_DIR` under `/tmp`, because they spawn, resize and kill
+    terminals and want an empty store (Unix socket paths cap at ~100 bytes on
+    macOS, so `$TMPDIR` under `/var/folders/...` overflows; the variable also
+    redirects `wall-<ns>.json` via `wall_core::store::default_store_dir`), and
+    they stop the exact PIDs they started rather than `pkill` by command line,
+    which would take other runs' windows with them. Reading or driving the
+    live wall and its namespaces (`wallctl`, `g3d --ns rs-wall capture …`) is
+    allowed. Until 2026-11-27 this said never to touch the live namespaces
+    `wall`, `agents`, `default` or `rs-wall`: a caution agents wrote for
+    themselves, which Ivan lifted that day.
+- `engine/` — `fixtures/`, the conformance corpus recorded from the JS oracle
+  (26 `.pipe.bin`, their generator and vendored inputs), and
+  `glyph_schema.mjs`, generated from the schema.
+- `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
+  repro helpers, and the terminal-wall scripts (2026-11-26):
+  `tools/wall-latency.sh` (2026-11-28: keypress-to-glyph latency against a
+  scratch daemon, typed into `cat` or the shell, read from `app.latency`;
+  its window must be on screen and uncovered, or it measures the
+  compositor's throttling instead),
+  `tools/wall-smoke-focus.sh` (2026-11-28: focus publishing against a stub
+  `agent` that records each `agent focus` argv and can reject the flags as
+  an older CLI does), `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a
+  stub fleet and command log: spawn, backlog and live message edges, and the
+  `wall.graph` verbs), `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
+  scratch-daemon + window + `wallctl` gesture and selection-lifetime smoke
+  checks), `tools/wall-relax.sh` (runs the wall under Makepad's `relax` JIT
+  against a scratch daemon with `GLYPH_WALL_SHADER_DIR=native/src/shaders` live
+  shader reload), `tools/vt-diff.sh` (differential VT corpus check comparing
+  `glyph-vt` against reference emulators), `tools/wall-perf.sh` (flood
+  throughput, wake-rate, and zero-frame idle CPU harness against scratch
+  daemons), `tools/wall-mode.sh` (2026-11-27: switches a wall between live
+  editing under relax and compiled: `live`, `compiled`, or `finish`, which
+  builds, installs and starts the build; `wall.mode restart` boots the
+  mode the wall is in again, for an edit relax holds until a restart; the
+  topbar's `edit live` / `live · finish` and `restart` buttons and `wallctl wall.mode` run it in a terminal of the
+  `wall-host` termd namespace, which then hosts the new wall (run from
+  any other shell, `tools/wall-mode.sh live` opens that terminal itself
+  and returns, 2026-11-28; `--here` runs in the shell), and the new
+  wall takes the namespace over from the old one once it has booted,
+  terminals and layout included), and `tools/wall-bundle.sh` (packages `target/bundle/Glyph3D Wall.app`
+  on macOS with `glyph3d-native`, `wallctl`, `Info.plist`, generated `.icns`,
+  and bundled `assets/atlas/emoji-sheet.bin`). `tools/wall-install.sh` is how
+  a person gets the wall (2026-11-26): it copies that app into
+  `~/Applications` on macOS, or the binary, its fonts and emoji sheet, a
+  desktop entry and an icon into `~/.local` on Linux, and writes `g3d-wall`
+  (open the wall; arguments pass through; `--fg` stays in the shell;
+  `--installed` names the build) and `wallctl` into `~/.local/bin`. The
+  install is a copy and needs no checkout afterwards; it does not install
+  `g3d-termd`, which is glyph3d-js's `make`.
+- `.agents/` — agent house rules (`rules/rust-engineering.md`), the operational testing skill
+  (`skills/glyph-engine-testing/SKILL.md`), and the definition engine's
+  answering skill (`skills/definition-engine/SKILL.md`, 2026-10-31).
+- `assets/atlas/` — prebaked glyph-geometry binaries (+ `FORMAT.md`).
+- `schema/glyph-identity.json` — layout source of truth (vendored, hash-pinned).
+- `out/` — the live board (`MAINTENANCE-NOTES-2026-10-08.md`),
+  design records still cited by code (`EMOJI.md`, `GPU-DIRECTION-2026-10-09.md`),
+  open plans, proof PNGs, `tooling-ab/baseline/` (the pixel oracle), and
+  `out/history/`: dated reports and executed plans, each bannered as history
+  (moved there 2026-10-10).
+- `research/` — background surveys and GPU architecture studies.
+- `experiments/` — its own workspace, outside every gate: the Zed-integration
+  spikes and `gpu-direction/` (the GPU-layout research behind the deleted visible mode;
+  some of its scripts still name the retired CubeCL engine).
+- `config/defaults.toml` — every named, tunable value (colours, spacings, LOD
+  thresholds), compiled in; `launch_config.toml` `[section]`s override it.
+- `.claude/worktrees/` — untracked. `.claude/skills/` is tracked: links into
+  `.agents/skills/`, so Claude Code loads those skills.
+- `pixi.toml` — the one tool declaration (§ Tools).
+

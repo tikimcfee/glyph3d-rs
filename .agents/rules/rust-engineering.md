@@ -12,7 +12,7 @@ the checks themselves (what each gate runs and cannot see) live in the root
 ## 2. Observability
 - **Logging**: diagnostics go through `log`/`tracing` (`log::info!`, `tracing::info!`, ...; `tracing-log` routes `log` records into `tracing-subscriber`, filtered by `GLYPH_TRACE`, else `RUST_LOG`). Not `dbg!`.
 - **`println!` is for OUTPUT that is a contract**: the `glyph` runner's verdict lines, the renderer's check instruments' reports (`PASS`/`FAIL` lines a gate matches on), stats lines a tool parses (`tools/bench_hyper.py` reads the `phases:` line), and self-test/debug prints opted into by an env var. The tree has many of these; a NEW diagnostic that is not a contract should be a log record.
-- **Spans**: the load path is instrumented with `tracing` spans (`repo.*`, `hyper.*`; `native/AGENTS.md` § Debug env vars). GPU pass timings: `GLYPH_PROFILE=1` (wgpu-profiler). There is no tracy integration.
+- **Spans**: the load path is instrumented with `tracing` spans (`repo.*`, `hyper.*`; `docs/agents/native-env-vars.md`). GPU pass timings: `GLYPH_PROFILE=1` (wgpu-profiler). There is no tracy integration.
 
 ## 3. GPU & Shaders
 - **WGSL**: Use `wgsl-analyzer` for your edits if modifying WGSL.
@@ -24,7 +24,7 @@ the checks themselves (what each gate runs and cannot see) live in the root
 - Green means `cargo glyph test`, never `cargo build`. `cargo glyph test rust` covers the compiler, lints, docs, orphan modules and tests but no pixels; `cargo glyph test render` is the golden check. The testing skill (`.agents/skills/glyph-engine-testing/SKILL.md`) has the procedure.
 
 ## 5. Tooling
-- `pixi.toml` is the one tool declaration (root `AGENTS.md` § Tools); Rust and rust-analyzer are per host. The entry point is `cargo glyph` (`build.toml` declares every gate); pixi tasks are thin doors onto it. Do not add new ad-hoc shell entry points or `wasm-pack` workflows: a new check is a gate in `build.toml` (several existing gates are `tools/*.sh` scripts the runner calls).
+- `pixi.toml` is the one tool declaration (`docs/agents/build-and-tools.md` § Tools); Rust and rust-analyzer are per host. The entry point is `cargo glyph` (`build.toml` declares every gate); pixi tasks are thin doors onto it. Do not add new ad-hoc shell entry points or `wasm-pack` workflows: a new check is a gate in `build.toml` (several existing gates are `tools/*.sh` scripts the runner calls).
 
 ## 6. Style
 - **Format**: Do not mass-reformat existing code with `cargo fmt`. Match the local style of the file you're editing.
