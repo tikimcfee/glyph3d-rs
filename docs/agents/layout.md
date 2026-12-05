@@ -141,6 +141,20 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `glyph_scene`, layout dispatch, `repo`, `library` or `agents`.
     `text_scene::StagedText` stays in `native` because it carries
     `LayoutController`.
+  - `crates/glyph-library` — the 3D library layout scheme (`--layout-mode
+    library`), lifted out of `native/src/library*` and re-exported by
+    `native/src/library.rs`: `book` (deck/splay slot laws, splay grid,
+    contain-fit, frame-rate-independent easing), `plan` (directory tree, sort,
+    stack extents, serpentine child tiers), `runtime` (`Library`, `LibNodes`,
+    `LibraryTick`, `attach`, `insert_nodes`, `tick`, `page`, `form`,
+    `set_stack`, `set_sort`, `move_zone`), and `seated_rows`. Pure host logic —
+    no `wgpu` feature; depends only on `glyph-scene-data`, `glyph-config`
+    (bare), and `glyph-scene-graph`. Must not depend on `wgpu`, `winit`,
+    `egui`, `clap`, `bevy_*`, `glyph_scene`, `spatial_scene`, `layout`, `repo`
+    or `agents`. The cross-subsystem bevy witness test
+    (`the_tree_resolves_the_rows_bevy_composed`) stays in
+    `native/src/library.rs` beside the shim, and the GPU offscreen region
+    integration test stays in `native/tests/library_regions.rs`.
   - `crates/wall-render` — the terminal wall's render set, lifted out of
     `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji

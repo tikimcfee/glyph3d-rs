@@ -144,6 +144,10 @@ The full map, with each crate's history and contracts, is
     `FrameData`, `layout_types`, `views`, `seam`). `glyph-text`, `glyph-config`,
     `glyph-field` and `glyph-scene-graph` only: no wgpu, winit, egui, clap,
     scene, layout engine, repo, library or agents.
+  - `glyph-library`: the 3D library layout scheme (`book`, `plan`, `runtime`,
+    `seated_rows`). `glyph-scene-data`, `glyph-config` (bare) and
+    `glyph-scene-graph` only: no wgpu, winit, egui, clap, bevy, scene, layout
+    engine, repo, spatial_scene or agents.
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
     dependencies: no emulator, socket, window or GPU.
