@@ -3,13 +3,13 @@ use bevy_transform::prelude::Transform;
 use glam::{Quat, Vec3};
 
 use crate::layout_stack::LayoutController;
-use crate::repo::{RepoLayoutMode, RepoParams};
 use crate::text_scene::StagedText;
 use agent_scene::agent_transcript::events::ToolStatus;
 use agent_scene::agent_transcript::{AgentSession, TranscriptEvent, TranscriptEventKind};
 use agent_scene::revision::{FileRevision, RevisionEngine};
 use agent_scene::spatial_scene::GlyphGroupBinding;
 use glyph_layout::layout::GlyphArena;
+use glyph_layout::repo::{RepoLayoutMode, RepoParams};
 use glyph_scene_data::{GlyphInstance, GroupRow};
 use glyph_text::atlas::TrieTable;
 use glyph_text::text::{pack_rgba8, CELL_HEIGHT_WORLD, LINE_HEIGHT_FACTOR};

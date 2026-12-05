@@ -75,20 +75,12 @@ pub use camera::{fit_distance, fov_y_deg, CameraMode, FlyCamera};
 
 mod cull;
 use cull::CullState;
-pub use cull::{
-    BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, GLYPH_CELL_AREA,
-    PICK_AABB_PAD_Z, SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
-};
 
 mod pick;
 use pick::PickCacheEntry;
-pub use pick::{PickCommand, PickContext, PickFileInfo, PickHit, Verb};
 
-pub use glyph_scene_data::{seg_tint, srgb_to_linear_table, SegTintAccum};
-
-pub use glyph_scene_data::{GlyphInstance, GroupRow, Params};
-
-pub use glyph_field::{GlyphField, GlyphFieldMode, GlyphPlacement};
+use glyph_field::{GlyphField, GlyphFieldMode};
+use glyph_scene_data::{FrameData, GroupRow, Params, PickCommand, PickContext, PickHit, Verb};
 
 mod selection;
 #[cfg(feature = "wgpu")]
@@ -107,6 +99,7 @@ pub(crate) mod faces;
 mod frame;
 mod interaction;
 mod library;
+pub mod mesh;
 mod nodes;
 #[cfg(feature = "wgpu")]
 mod pipelines;
@@ -116,11 +109,6 @@ mod render;
 mod setup;
 mod style;
 mod tree_cull;
-pub use environment::EnvUniform;
-pub use frame::{ChunkRanges, FrameCosts, FrameData, FrameSelection};
-pub use nodes::UploadCost;
-pub use regions::{RegionCost, RegionInstance, RegionParams};
-pub mod mesh;
 
 pub struct GlyphScene {
     /// The glyph field: per-glyph slot storage, the pipeline that draws it,
@@ -166,9 +154,9 @@ pub struct GlyphScene {
     /// from the pick context's uniform ItemParams (the two agree there).
     pub(crate) probe_cluster_mode: Option<bool>,
     /// The panel's layout mode seed for repo scenes.
-    pub(crate) probe_layout_mode: Option<crate::repo::RepoLayoutMode>,
+    pub(crate) probe_layout_mode: Option<glyph_layout::repo::RepoLayoutMode>,
     /// The panel's layout engine strategy seed for repo scenes.
-    pub(crate) probe_strategy: Option<crate::repo::Strategy>,
+    pub(crate) probe_strategy: Option<glyph_layout::repo::Strategy>,
     /// The last resolved pick (verbs operate on it).
     pub(crate) picked: Option<PickHit>,
     /// Stage L (L4): the current selection (drives the mask pass). Replaces

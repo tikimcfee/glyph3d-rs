@@ -113,7 +113,7 @@ pub fn run_scene(
         view_formats: &[],
     });
     let color_view = texture.create_view(&Default::default());
-    let depth_view = scene::create_depth(
+    let depth_view = glyph_gpu::create_depth(
         device,
         wgpu::TextureFormat::Depth32Float,
         size.width,

@@ -273,7 +273,7 @@ fn main() {
                 let strategy = *strategy;
                 // The SAME recipe the scene's load builds (lib.rs): the
                 // prefetched Pass 1 is that load's Pass 1.
-                let params = repo::RepoParams {
+                let params = glyph_layout::repo::RepoParams {
                     wrap_mode: *wrap_mode,
                     z_wrap_spacing: *z_wrap_spacing,
                     cluster_mode: *cluster_mode,
@@ -283,7 +283,7 @@ fn main() {
                     ..Default::default()
                 };
                 Some(std::thread::spawn(move || {
-                    repo::prefetch_repo(&dir, params, strategy)
+                    glyph_layout::repo::prefetch_repo(&dir, params, strategy)
                 }))
             } else {
                 None

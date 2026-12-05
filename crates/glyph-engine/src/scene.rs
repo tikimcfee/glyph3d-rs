@@ -527,6 +527,3 @@ impl SceneRenderer for DemoRenderer {
         DemoRenderer::render(self, ctx, encoder, target, t);
     }
 }
-
-#[cfg(feature = "wgpu")]
-pub use glyph_gpu::create_depth;

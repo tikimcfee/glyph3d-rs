@@ -26,21 +26,12 @@ use crate::text_scene::StagedText;
 use glyph_layout::layout::{GlyphArena, ItemParams, LayoutGlyphs, LayoutItem, Paint};
 use glyph_scene_data::{GlyphInstance, GroupRow};
 
-pub use crate::layout_stack::{LayoutController, LayoutStack, LayoutZone, SpatialLayoutStrategy};
-
-use glyph_layout::repo::{build_file_blocks, place_views, tile_views};
-pub use glyph_layout::repo::{
-    compact_folds, cull_blocks, dir_tints, extension_tint, file_item_params, line_of_byte,
-    line_starts_of, params, prefetch_repo, rederive, rederive_cached, walk, walk_repo, FileView,
-    Folded, LoadStats, PrefetchedRepo, RepoLayoutMode, RepoParams, Strategy, WalkResult,
-    MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS,
+use glyph_layout::repo::{
+    build_file_blocks, compact_folds, extension_tint, file_item_params, line_of_byte,
+    line_starts_of, place_views, rederive_cached, tile_views, walk_repo, FileView, LoadStats,
+    PrefetchedRepo, RepoParams, Strategy, WalkResult, MAX_FILE_BYTES,
 };
-#[expect(
-    unused_imports,
-    reason = "re-export shim preserving crate::repo::{dir_tint, layout_shelf} while callers use repo::params"
-)]
-pub(crate) use glyph_layout::repo::{dir_tint, layout_shelf};
-pub use glyph_scene_data::layout_types::{BackendPhases, RepoFile};
+use glyph_scene_data::layout_types::RepoFile;
 
 pub struct RepoLoad {
     pub arena: GlyphArena,

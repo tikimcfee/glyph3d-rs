@@ -149,7 +149,7 @@ pub struct Cli {
     /// arena with its inputs prefetched in the background. `direct`,
     /// `batch` and `naive` run the same HyperLayout without the prefetch.
     #[arg(long, value_name = "MODE", default_value = "hyper")]
-    pub repo_engine: crate::repo::Strategy,
+    pub repo_engine: glyph_layout::repo::Strategy,
     /// How a wrap is spent on a repo load: `back` (the default, and what the
     /// `repo-wide`/`repo-zoom` byte-equal screenshot baselines are taken
     /// under; `repo-down` covers the other) keeps the row and steps the
@@ -189,7 +189,7 @@ pub struct Cli {
     /// `library` (every file a book fitted onto a uniform page, directories
     /// as pageable volumes; dials in `[library]`, see `native/src/library.rs`).
     #[arg(long, value_name = "MODE", default_value = "shelf")]
-    pub layout_mode: crate::repo::RepoLayoutMode,
+    pub layout_mode: glyph_layout::repo::RepoLayoutMode,
     /// Stage E2: frame the first file whose path contains SUBSTR
     #[arg(long, value_name = "SUBSTR")]
     pub focus_file: Option<String>,

@@ -27,7 +27,7 @@ pub struct RelayoutRequest {
         agent_scene::agent_transcript::LoadedSession,
     )>,
     pub carrel_options: Option<agent_scene::spatial_scene::CarrelLayoutOptions>,
-    pub set_strategy: Option<crate::repo::Strategy>,
+    pub set_strategy: Option<glyph_layout::repo::Strategy>,
     pub set_field_mode: Option<glyph_field::GlyphFieldMode>,
 }
 
@@ -140,9 +140,15 @@ pub fn rebuild_for_relayout(
     if req.toggle_layout {
         if let SceneChoice::Repo { layout_mode, .. } = choice {
             *layout_mode = match *layout_mode {
-                crate::repo::RepoLayoutMode::Shelf => crate::repo::RepoLayoutMode::Carrel,
-                crate::repo::RepoLayoutMode::Carrel => crate::repo::RepoLayoutMode::Library,
-                crate::repo::RepoLayoutMode::Library => crate::repo::RepoLayoutMode::Shelf,
+                glyph_layout::repo::RepoLayoutMode::Shelf => {
+                    glyph_layout::repo::RepoLayoutMode::Carrel
+                }
+                glyph_layout::repo::RepoLayoutMode::Carrel => {
+                    glyph_layout::repo::RepoLayoutMode::Library
+                }
+                glyph_layout::repo::RepoLayoutMode::Library => {
+                    glyph_layout::repo::RepoLayoutMode::Shelf
+                }
             };
             changed = true;
             note += &format!("layout_mode -> {:?} ", *layout_mode);

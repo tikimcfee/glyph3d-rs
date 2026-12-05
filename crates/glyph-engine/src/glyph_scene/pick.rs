@@ -7,9 +7,10 @@
 
 use glam::DVec3;
 
-use super::{fov_y_deg, CameraMode, GlyphPlacement, GlyphScene, GroupRow, Selection};
+use super::{fov_y_deg, CameraMode, GlyphScene, GroupRow, Selection};
+use glyph_field::GlyphPlacement;
 use glyph_layout::layout::GlyphRecord;
-pub use glyph_scene_data::{PickCommand, PickContext, PickFileInfo, PickGlyph, PickHit, Verb};
+use glyph_scene_data::{PickCommand, PickGlyph, PickHit, Verb};
 
 /// Per-file pick cache: the re-derived records plus the CPU-side walks over
 /// the file bytes, all indexed by record (== leader) index.
@@ -55,7 +56,7 @@ impl GlyphScene {
                 }
             }
         };
-        let Ok(records) = crate::repo::rederive_cached(&bytes, &info.item) else {
+        let Ok(records) = glyph_layout::repo::rederive_cached(&bytes, &info.item) else {
             log::warn!("pick: failed to re-run {}", info.rel_path);
             return false;
         };
@@ -962,7 +963,7 @@ impl GlyphScene {
                 if i < self.tint_step.len() {
                     self.tint_step[i] = step;
                 }
-                let tints = crate::repo::dir_tints();
+                let tints = glyph_layout::repo::dir_tints();
                 let rgb = tints[(step as usize) % tints.len()];
                 let line = self.apply_verb(&Verb::TintGroup(rgb));
                 format!("{line} [palette step {step}]")

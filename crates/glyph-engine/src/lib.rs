@@ -73,13 +73,13 @@ pub enum SceneChoice {
     /// per file, one shared glyph arena, grid layout.
     Repo {
         dir: PathBuf,
-        strategy: repo::Strategy,
+        strategy: glyph_layout::repo::Strategy,
         focus: Option<String>,
         wrap_mode: fold::WrapMode,
         z_wrap_spacing: f64,
         cluster_mode: fold::ClusterMode,
         tab_width: fold::TabWidth,
-        layout_mode: repo::RepoLayoutMode,
+        layout_mode: glyph_layout::repo::RepoLayoutMode,
         emoji_sheet: PathBuf,
     },
 }
@@ -94,7 +94,7 @@ pub struct SceneCullOptions {
     pub greek_pure: bool,
     pub greek_onset_px: Option<f32>,
     /// Which glyph-field implementation the scene builds (`--field-mode`).
-    pub field_mode: glyph_scene::GlyphFieldMode,
+    pub field_mode: glyph_field::GlyphFieldMode,
     /// The ground/sky environment (`--environment`, `[environment] mode`).
     pub environment: config::EnvironmentMode,
     /// Explicit ground height (`--ground-y`); None = below the scene.
@@ -111,7 +111,7 @@ impl Default for SceneCullOptions {
             greeking: true,
             greek_pure: true,
             greek_onset_px: None,
-            field_mode: glyph_scene::GlyphFieldMode::default(),
+            field_mode: glyph_field::GlyphFieldMode::default(),
             environment: config::settings().environment.mode,
             ground_y: None,
         }
@@ -123,8 +123,9 @@ impl Default for SceneCullOptions {
 /// them again. Default: none started.
 #[derive(Clone, Default)]
 pub struct Prefetch {
-    pub walk:
-        std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<repo::PrefetchedRepo>>>>,
+    pub walk: std::sync::Arc<
+        std::sync::Mutex<Option<std::thread::JoinHandle<glyph_layout::repo::PrefetchedRepo>>>,
+    >,
     pub atlas: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<atlas::Atlas>>>>,
 }
 
@@ -210,7 +211,7 @@ pub fn build_scene_from_staged(
         staged,
         camera_mode,
         cull,
-        glyph_scene::GlyphFieldMode::default(),
+        glyph_field::GlyphFieldMode::default(),
     )
 }
 
@@ -223,7 +224,7 @@ pub fn build_scene_from_staged_mode(
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
     cull: bool,
-    field_mode: glyph_scene::GlyphFieldMode,
+    field_mode: glyph_field::GlyphFieldMode,
 ) -> Box<dyn SceneLike> {
     Box::new(GlyphScene::new(
         atlas,
@@ -243,7 +244,7 @@ pub fn build_scene_from_staged_probed(
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
     cull: bool,
-    field_mode: glyph_scene::GlyphFieldMode,
+    field_mode: glyph_field::GlyphFieldMode,
 ) -> (Box<dyn SceneLike>, Option<glyph_scene::UiProbe>) {
     let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
     let probe = scene.init_ui_probe();
@@ -307,7 +308,7 @@ pub fn build_text_scene(
     load: &SceneLoad,
     atlas: std::sync::Arc<atlas::Atlas>,
     texts: Vec<PlacedText>,
-    params: &repo::RepoParams,
+    params: &glyph_layout::repo::RepoParams,
     camera_mode: CameraMode,
     cull_opts: SceneCullOptions,
     probe: bool,
@@ -318,7 +319,7 @@ pub fn build_text_scene(
         .collect();
     let offsets = texts.iter().map(|t| t.offset).collect();
     let texts = texts.into_iter().map(|t| (t.rel_path, t.bytes)).collect();
-    let params = repo::RepoParams {
+    let params = glyph_layout::repo::RepoParams {
         field_mode: cull_opts.field_mode,
         ..*params
     };
@@ -361,7 +362,7 @@ fn build_scene_impl(
         } => {
             // A one-file repo load (2026-10-11): HyperLayout, flat paint and
             // whichever field was asked for.
-            let params = repo::RepoParams {
+            let params = glyph_layout::repo::RepoParams {
                 wrap_mode: *wrap_mode,
                 z_wrap_spacing: *z_wrap_spacing,
                 cluster_mode: *cluster_mode,
@@ -440,7 +441,7 @@ fn build_scene_impl(
             layout_mode,
             emoji_sheet,
         } => {
-            let params = repo::RepoParams {
+            let params = glyph_layout::repo::RepoParams {
                 wrap_mode: *wrap_mode,
                 z_wrap_spacing: *z_wrap_spacing,
                 cluster_mode: *cluster_mode,
@@ -477,13 +478,13 @@ fn build_scene_impl(
                 });
                 let prefetched = if let Some(h) = prefetched_walk_handle {
                     let t_wait = std::time::Instant::now();
-                    let res = h
-                        .join()
-                        .unwrap_or_else(|_| repo::prefetch_repo(dir, params, *strategy));
+                    let res = h.join().unwrap_or_else(|_| {
+                        glyph_layout::repo::prefetch_repo(dir, params, *strategy)
+                    });
                     log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
                     res
                 } else {
-                    repo::prefetch_repo(dir, params, *strategy)
+                    glyph_layout::repo::prefetch_repo(dir, params, *strategy)
                 };
                 let arena = layout::GlyphArena::new();
                 let load = repo::load_repo_from_prefetched(

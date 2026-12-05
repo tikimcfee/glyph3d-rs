@@ -30,8 +30,9 @@ use super::pick::format_pick;
 use super::selection::Selection;
 use super::ui_probe::UiFileDyn;
 use super::GlyphScene;
-pub use glyph_scene_data::{ChunkRanges, FrameCosts, FrameData, FrameSelection};
-use glyph_scene_data::{FrameUniform, RegionCost, UploadCost};
+use glyph_scene_data::{
+    ChunkRanges, FrameCosts, FrameData, FrameSelection, FrameUniform, RegionCost, UploadCost,
+};
 
 impl GlyphScene {
     /// The CPU half of a frame at `viewport` (physical px) and time `t`:

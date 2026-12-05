@@ -1,7 +1,8 @@
 #[cfg(feature = "wgpu")]
 use wgpu::util::DeviceExt;
 
-pub use glyph_scene_data::{MeshInstance, MeshVertex, UnitMesh};
+#[cfg(feature = "wgpu")]
+use glyph_scene_data::{MeshInstance, MeshVertex, UnitMesh};
 
 #[cfg(feature = "wgpu")]
 const QUAD_VERTS: &[MeshVertex] = &[

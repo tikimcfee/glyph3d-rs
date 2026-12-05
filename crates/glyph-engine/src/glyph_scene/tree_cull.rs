@@ -33,7 +33,8 @@
 
 use glyph_scene_graph::{NodeHandle, NodeTables, Similarity, NONE};
 
-use super::cull::{BlockCull, Blocks, CullAcc, CullState, CullView, PhaseDraws};
+use super::cull::{Blocks, CullAcc, CullState, CullView, PhaseDraws};
+use glyph_scene_data::BlockCull;
 
 pub(super) type Aabb = [[f32; 3]; 2];
 pub(super) const EMPTY: Aabb = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
@@ -727,12 +728,12 @@ mod tests {
 
     use super::{backdrop_tint, TreeCull};
     use crate::glyph_scene::cull::{
-        cull_segments, frustum_planes, BlockCull, CullState, CullView, PhaseDraws, SegCull,
+        cull_segments, frustum_planes, CullState, CullView, PhaseDraws,
     };
     use glyph_config::Form;
     use glyph_library::plan::LibFile;
     use glyph_library::Library;
-    use glyph_scene_data::{FormCmd, Page};
+    use glyph_scene_data::{BlockCull, FormCmd, Page, SegCull};
 
     /// A small deterministic generator (no rand dependency).
     struct Lcg(u64);

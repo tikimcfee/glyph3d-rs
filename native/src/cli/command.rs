@@ -2,9 +2,9 @@
 
 use super::args::{default_text_file, Cli, PresentMode};
 use super::ops::Op;
-use crate::repo::{self, RepoParams, Strategy};
 use crate::resolve_emoji_sheet;
 use crate::{SceneChoice, SceneCullOptions};
+use glyph_layout::repo::{RepoParams, Strategy};
 use std::path::PathBuf;
 
 /// Top-level action requested via the CLI.
@@ -168,7 +168,7 @@ impl Cli {
                 .load_repo
                 .clone()
                 .expect("--repo-scan-only needs --load-repo");
-            let params = repo::RepoParams {
+            let params = RepoParams {
                 wrap_mode: self.wrap_mode,
                 z_wrap_spacing: self.z_wrap_spacing,
                 cluster_mode: self.cluster_mode,

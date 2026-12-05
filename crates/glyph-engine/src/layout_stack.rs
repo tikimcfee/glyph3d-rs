@@ -7,10 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::repo::params::{FileView, RepoLayoutMode, RepoParams};
 use agent_scene::spatial_scene::SpatialScene;
 use bevy_ecs::entity::Entity;
 use bevy_transform::components::Transform;
+use glyph_layout::repo::params::{FileView, RepoLayoutMode, RepoParams};
 use glyph_scene_data::GroupRow;
 
 /// Strategy for laying out a group of files within its local bounds.
@@ -302,7 +302,7 @@ impl LayoutController {
                 v.group_id,
                 Transform::from_xyz(v.offset[0], v.offset[1], v.offset[2]),
                 ([0.0, -v.height, v.z_min], [v.width, 0.0, v.z_max]),
-                crate::repo::params::dir_tint(&v.dir),
+                glyph_layout::repo::params::dir_tint(&v.dir),
             );
             self.file_entities[i] = file_node;
         }

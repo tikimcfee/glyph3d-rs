@@ -10,7 +10,7 @@ use std::time::Instant;
 use winit::window::{CursorGrabMode, Window};
 
 use crate::gpu::GpuContext;
-use crate::scene::{self, SceneLike};
+use crate::scene::SceneLike;
 
 #[cfg(feature = "egui-ui")]
 use super::ui::{EguiUi, PANEL_VERBS};
@@ -182,7 +182,8 @@ impl WindowState {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&ctx.device, &self.config);
-        self.depth = scene::create_depth(&ctx.device, self.renderer.depth_format(), width, height);
+        self.depth =
+            glyph_gpu::create_depth(&ctx.device, self.renderer.depth_format(), width, height);
     }
 
     /// Stage F: grab the pointer for mouse-look (confined to the window —
@@ -495,7 +496,7 @@ impl WindowState {
             const DRAG_STEPS: u8 = 10;
             match step {
                 1 => {
-                    let cmd = crate::glyph_scene::PickCommand::RowCol {
+                    let cmd = glyph_scene_data::PickCommand::RowCol {
                         file,
                         row: 0,
                         col: 0,
@@ -891,40 +892,40 @@ impl WindowState {
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
                                         .selectable_label(
-                                            current_strategy == crate::repo::Strategy::Hyper,
+                                            current_strategy == glyph_layout::repo::Strategy::Hyper,
                                             "Hyper (CPU)",
                                         )
                                         .clicked()
-                                        && current_strategy != crate::repo::Strategy::Hyper
+                                        && current_strategy != glyph_layout::repo::Strategy::Hyper
                                     {
                                         *pending_relayout = Some(RelayoutRequest {
-                                            set_strategy: Some(crate::repo::Strategy::Hyper),
+                                            set_strategy: Some(glyph_layout::repo::Strategy::Hyper),
                                             ..Default::default()
                                         });
                                     }
                                     if ui
                                         .selectable_label(
-                                            current_strategy == crate::repo::Strategy::Direct,
+                                            current_strategy == glyph_layout::repo::Strategy::Direct,
                                             "Direct",
                                         )
                                         .clicked()
-                                        && current_strategy != crate::repo::Strategy::Direct
+                                        && current_strategy != glyph_layout::repo::Strategy::Direct
                                     {
                                         *pending_relayout = Some(RelayoutRequest {
-                                            set_strategy: Some(crate::repo::Strategy::Direct),
+                                            set_strategy: Some(glyph_layout::repo::Strategy::Direct),
                                             ..Default::default()
                                         });
                                     }
                                     if ui
                                         .selectable_label(
-                                            current_strategy == crate::repo::Strategy::Batched,
+                                            current_strategy == glyph_layout::repo::Strategy::Batched,
                                             "Batch",
                                         )
                                         .clicked()
-                                        && current_strategy != crate::repo::Strategy::Batched
+                                        && current_strategy != glyph_layout::repo::Strategy::Batched
                                     {
                                         *pending_relayout = Some(RelayoutRequest {
-                                            set_strategy: Some(crate::repo::Strategy::Batched),
+                                            set_strategy: Some(glyph_layout::repo::Strategy::Batched),
                                             ..Default::default()
                                         });
                                     }
@@ -964,9 +965,9 @@ impl WindowState {
                                      pick/selection state resets:",
                                 );
                                 let label = match mode {
-                                    crate::repo::RepoLayoutMode::Shelf => "layout mode: SHELF (click for carrel)",
-                                    crate::repo::RepoLayoutMode::Carrel => "layout mode: CARREL (click for library)",
-                                    crate::repo::RepoLayoutMode::Library => "layout mode: LIBRARY (click for shelf)",
+                                    glyph_layout::repo::RepoLayoutMode::Shelf => "layout mode: SHELF (click for carrel)",
+                                    glyph_layout::repo::RepoLayoutMode::Carrel => "layout mode: CARREL (click for library)",
+                                    glyph_layout::repo::RepoLayoutMode::Library => "layout mode: LIBRARY (click for shelf)",
                                 };
                                 if ui.button(label).clicked() {
                                     *pending_relayout = Some(RelayoutRequest {
@@ -1059,11 +1060,11 @@ impl WindowState {
                                                 if resp.clicked() {
                                                     if *selected_group == Some(row.group_id) {
                                                         *selected_group = None;
-                                                        self.scene.apply_pick(&crate::glyph_scene::PickCommand::Clear,
+                                                        self.scene.apply_pick(&glyph_scene_data::PickCommand::Clear,
                                                         );
                                                     } else {
                                                         *selected_group = Some(row.group_id);
-                                                        self.scene.apply_pick(&crate::glyph_scene::PickCommand::Group(
+                                                        self.scene.apply_pick(&glyph_scene_data::PickCommand::Group(
                                                                 row.group_id,
                                                             ),
                                                         );

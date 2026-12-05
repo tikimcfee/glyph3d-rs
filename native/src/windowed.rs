@@ -84,7 +84,7 @@ pub enum LiveStep {
 pub struct LiveSource {
     pub rx: std::sync::mpsc::Receiver<crate::seam::SurfaceUpdate>,
     pub content: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
-    pub params: crate::repo::RepoParams,
+    pub params: glyph_layout::repo::RepoParams,
     pub emoji_sheet: std::path::PathBuf,
     pub atlas: std::sync::Arc<crate::atlas::Atlas>,
     pub last_style: std::collections::HashMap<String, crate::seam::SurfaceUpdate>,

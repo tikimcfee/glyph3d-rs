@@ -20,10 +20,8 @@ use std::ops::Range;
 use bytemuck::Zeroable;
 use glyph_scene_graph::{FramePlan, NodeTables, NONE};
 
-use super::mesh::MeshInstance;
-use super::nodes::{run_rows, upload_runs, UploadCost};
-pub(crate) use glyph_scene_data::face_instance;
-use glyph_scene_data::FaceSpec;
+use super::nodes::{run_rows, upload_runs};
+use glyph_scene_data::{face_instance, FaceSpec, MeshInstance, UploadCost};
 
 pub(crate) struct LibraryFaces {
     spec: FaceSpec,

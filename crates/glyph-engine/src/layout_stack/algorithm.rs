@@ -3,7 +3,7 @@ use bevy_transform::components::Transform;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use crate::repo::params::{dir_tint, FileView, RepoLayoutMode, RepoParams};
+use glyph_layout::repo::params::{dir_tint, FileView, RepoLayoutMode, RepoParams};
 use glyph_scene_data::GroupRow;
 
 use super::{LayoutController, LayoutZone, MacroArrangement, SpatialLayoutStrategy};
@@ -16,7 +16,7 @@ impl LayoutController {
             && self.stack.zones.is_empty()
             && self.stack.file_to_zone.is_empty()
         {
-            let res = crate::repo::params::layout_shelf(views, &self.params);
+            let res = glyph_layout::repo::params::layout_shelf(views, &self.params);
             self.build_shelf_hierarchy(views);
             return res;
         }

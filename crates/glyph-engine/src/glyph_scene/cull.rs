@@ -11,11 +11,7 @@ use std::cell::Cell;
 
 #[cfg(feature = "wgpu")]
 use super::target::SCENE_SAMPLE_COUNT;
-use super::GroupRow;
-pub use glyph_scene_data::{
-    BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, GLYPH_CELL_AREA,
-    PICK_AABB_PAD_Z, SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
-};
+use glyph_scene_data::{BackdropInst, BlockCull, GroupRow, SegCull};
 
 // The LOD threshold and backdrop gain are settings: `[lod] min_px` and
 // `[lod] backdrop_gain` in config/defaults.toml, which carries their

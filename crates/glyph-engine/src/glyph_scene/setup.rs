@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
-use super::{camera::fit_distance, cull::SegCull, CameraMode, CullState, FlyCamera, GlyphScene};
+use super::{camera::fit_distance, CameraMode, CullState, FlyCamera, GlyphScene};
 use crate::text_scene::StagedText;
 use glyph_field::{GlyphField, GlyphFieldMode, SlotSource};
 use glyph_field_derived::DerivedField;
 use glyph_layout::layout::EmittedSlots;
-use glyph_scene_data::{seg_tint, GlyphInstance, GroupRow, Params};
+use glyph_scene_data::{seg_tint, GlyphInstance, GroupRow, Params, SegCull};
 use glyph_text::atlas::Atlas;
 
 impl GlyphScene {
@@ -393,10 +393,12 @@ impl GlyphScene {
 mod tests {
     use std::sync::Arc;
 
-    use crate::glyph_scene::{CameraMode, GlyphRenderer, GlyphScene, PickCommand};
-    use crate::repo::{self, RepoParams, Strategy};
+    use crate::glyph_scene::{CameraMode, GlyphRenderer, GlyphScene};
+    use crate::repo;
     use crate::scene::SceneLike;
     use glyph_field::GlyphFieldMode;
+    use glyph_layout::repo::{prefetch_repo, RepoParams, Strategy};
+    use glyph_scene_data::PickCommand;
 
     /// g-pick-repo loaded as a Derived scene with its wgpu renderer on
     /// `ctx` (built before the edits, so the device holds the load), then
@@ -412,7 +414,7 @@ mod tests {
             field_mode: GlyphFieldMode::Derived,
             ..Default::default()
         };
-        let prefetched = repo::prefetch_repo(&dir, params, Strategy::Hyper);
+        let prefetched = prefetch_repo(&dir, params, Strategy::Hyper);
         let home = glyph_gpu::budget::SlotHome::of(ctx);
         let load = repo::load_repo_from_prefetched(
             &dir,

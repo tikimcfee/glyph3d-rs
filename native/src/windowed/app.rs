@@ -16,7 +16,7 @@ use crate::glyph_scene::CameraMode;
 use crate::gpu::GpuContext;
 #[cfg(feature = "egui-ui")]
 use crate::relayout::{rebuild_for_relayout, RelayoutRequest};
-use crate::scene::{self, SceneKey};
+use crate::scene::SceneKey;
 use crate::{Op, SceneChoice};
 
 use super::state::WindowState;
@@ -392,7 +392,7 @@ impl App<'_> {
             self.cull_opts.field_mode = built;
         }
         let renderer = scene.make_renderer(&self.ctx, format);
-        let depth = scene::create_depth(
+        let depth = glyph_gpu::create_depth(
             &self.ctx.device,
             renderer.depth_format(),
             config.width,
@@ -889,25 +889,27 @@ fn poll_live(
             if paginated {
                 continue;
             }
-            let starts = crate::repo::line_starts_of(bytes);
+            let starts = glyph_layout::repo::line_starts_of(bytes);
             let lines = crate::seam::normalized_fold_lines(&update.structure, &starts);
             if !lines.is_empty() {
                 folds.insert(rel.clone(), lines);
             }
         }
     }
-    let mut files: Vec<crate::repo::RepoFile> = src
+    let mut files: Vec<glyph_scene_data::layout_types::RepoFile> = src
         .content
         .iter()
-        .map(|(rel, bytes)| crate::repo::RepoFile::in_memory(rel.clone(), bytes.as_ref().clone()))
+        .map(|(rel, bytes)| {
+            glyph_scene_data::layout_types::RepoFile::in_memory(rel.clone(), bytes.as_ref().clone())
+        })
         .collect();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let load = crate::repo::load_items(
-        crate::repo::WalkResult::from_files(files),
+        glyph_layout::repo::WalkResult::from_files(files),
         std::time::Duration::ZERO,
         std::path::Path::new("."),
         &src.params,
-        crate::repo::Strategy::Hyper,
+        glyph_layout::repo::Strategy::Hyper,
         if folds.is_empty() { None } else { Some(&folds) },
     );
     let t_fold = t_all.elapsed();

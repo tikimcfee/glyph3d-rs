@@ -1,4 +1,5 @@
-use super::{GlyphPlacement, GlyphScene};
+use super::GlyphScene;
+use glyph_field::GlyphPlacement;
 
 pub enum FileStyle {
     Ok { colored: usize, unstyled: usize },
@@ -193,7 +194,7 @@ impl GlyphScene {
         // (`default_trie()`, parsed once and shared). Nothing per-scene is
         // cached, and nothing needs to be: the live loop rebuilds a scene per
         // edit, so any setup cost here would be paid per file per apply.
-        let records = match crate::repo::rederive_cached(&bytes, &info.item) {
+        let records = match glyph_layout::repo::rederive_cached(&bytes, &info.item) {
             Ok(records) => records,
             Err(_) => {
                 log::warn!("seam/style: engine re-run failed on {}", info.rel_path);
@@ -222,12 +223,12 @@ impl GlyphScene {
         let (records, byte_of): (Vec<glyph_layout::layout::GlyphRecord>, Vec<usize>) =
             match fold_set {
                 Some(folds) => {
-                    let starts = crate::repo::line_starts_of(&bytes);
+                    let starts = glyph_layout::repo::line_starts_of(&bytes);
                     let lines: Vec<u32> = leaders
                         .iter()
-                        .map(|l| crate::repo::line_of_byte(l.0, &starts))
+                        .map(|l| glyph_layout::repo::line_of_byte(l.0, &starts))
                         .collect();
-                    let compacted = crate::repo::compact_folds(&records, folds, &lines);
+                    let compacted = glyph_layout::repo::compact_folds(&records, folds, &lines);
                     let bytes_at: Vec<usize> = compacted
                         .kept_ix
                         .iter()

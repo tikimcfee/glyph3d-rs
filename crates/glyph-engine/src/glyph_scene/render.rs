@@ -8,12 +8,11 @@
 //! but the frame, as a host renderer (the makepad port) reads nothing else.
 
 use crate::glyph_scene::cull::Phase;
-use crate::glyph_scene::frame::FrameData;
-use crate::glyph_scene::mesh::MeshInstance;
 use crate::glyph_scene::target::{ViewTarget, POOL_FORMAT};
-use crate::glyph_scene::{GlyphRenderer, GroupRow};
+use crate::glyph_scene::GlyphRenderer;
 use crate::scene::{SceneLike, SceneRenderer};
 use glyph_gpu::gpu::GpuContext;
+use glyph_scene_data::{BackdropInst, FrameData, GroupRow, MeshInstance, UnitMesh};
 
 impl SceneRenderer for GlyphRenderer {
     fn depth_format(&self) -> wgpu::TextureFormat {
@@ -176,9 +175,8 @@ impl GlyphRenderer {
         // The CPU cull's backdrop survivors, up to the buffer's capacity.
         if let Some(bd) = &scene.backdrops {
             if !frame.backdrops.is_empty() {
-                let max_cap = (bd.insts_buf.size()
-                    / std::mem::size_of::<crate::glyph_scene::cull::BackdropInst>() as u64)
-                    as usize;
+                let max_cap =
+                    (bd.insts_buf.size() / std::mem::size_of::<BackdropInst>() as u64) as usize;
                 let n = frame.backdrops.len().min(max_cap);
                 ctx.queue.write_buffer(
                     &bd.insts_buf,
@@ -281,7 +279,7 @@ impl GlyphRenderer {
                     if let (Some(faces), Some(buf)) = (&frame.faces, &scene.face_instances) {
                         mp_ref.render_from(
                             &mut pass,
-                            crate::glyph_scene::mesh::UnitMesh::Quad,
+                            UnitMesh::Quad,
                             0..faces.len() as u32,
                             &scene.mesh_frame_bg,
                             buf,
@@ -298,7 +296,7 @@ impl GlyphRenderer {
                         if q_len > 0 {
                             mp_ref.render(
                                 &mut pass,
-                                crate::glyph_scene::mesh::UnitMesh::Quad,
+                                UnitMesh::Quad,
                                 0..q_len,
                                 &scene.mesh_frame_bg,
                             );
@@ -306,7 +304,7 @@ impl GlyphRenderer {
                         if c_len > 0 {
                             mp_ref.render(
                                 &mut pass,
-                                crate::glyph_scene::mesh::UnitMesh::Cube,
+                                UnitMesh::Cube,
                                 q_len..(q_len + c_len),
                                 &scene.mesh_frame_bg,
                             );

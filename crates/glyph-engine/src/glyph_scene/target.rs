@@ -160,7 +160,7 @@ impl ViewTarget {
             })
         });
         let depth =
-            crate::scene::create_depth(device, wgpu::TextureFormat::Depth32Float, width, height);
+            glyph_gpu::create_depth(device, wgpu::TextureFormat::Depth32Float, width, height);
         // Stage L (L4): the selection mask target + tint bind groups
         // (shader-composite path only — the caller passes the fx only then).
         let mask = selection_fx.map(|fx| {

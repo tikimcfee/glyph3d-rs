@@ -146,9 +146,9 @@ pub struct UiProbeState {
     /// hides the toggle.
     pub cluster_mode: Option<bool>,
     /// Canvas layout arrangement mode (repo scenes): shelf vs carrel. None for non-repo scenes.
-    pub layout_mode: Option<crate::repo::RepoLayoutMode>,
+    pub layout_mode: Option<glyph_layout::repo::RepoLayoutMode>,
     /// Layout engine strategy (repo scenes): Hyper vs Direct vs Batch vs Naive.
-    pub strategy: Option<crate::repo::Strategy>,
+    pub strategy: Option<glyph_layout::repo::Strategy>,
     /// Glyph field render mode (Derived, 20 B, the one mode since 2026-10-31).
     pub field_mode: Option<glyph_field::GlyphFieldMode>,
     /// Currently grabbed group ID (file grab via `KeyG`).
@@ -229,13 +229,13 @@ impl GlyphScene {
 
     /// Seed for the panel's layout mode toggle on repo scenes.
     /// Called by the scene builder between `new` and `init_ui_probe`.
-    pub fn set_probe_layout_mode(&mut self, mode: crate::repo::RepoLayoutMode) {
+    pub fn set_probe_layout_mode(&mut self, mode: glyph_layout::repo::RepoLayoutMode) {
         self.probe_layout_mode = Some(mode);
     }
 
     /// Seed for the panel's layout engine strategy on repo scenes.
     /// Called by the scene builder between `new` and `init_ui_probe`.
-    pub fn set_probe_strategy(&mut self, strategy: crate::repo::Strategy) {
+    pub fn set_probe_strategy(&mut self, strategy: glyph_layout::repo::Strategy) {
         self.probe_strategy = Some(strategy);
     }
 

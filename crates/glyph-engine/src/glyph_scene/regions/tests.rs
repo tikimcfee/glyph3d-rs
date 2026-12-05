@@ -8,14 +8,14 @@ use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 use super::{ray_to_local, region_box, RegionSpec, RegionTable};
 #[cfg(feature = "wgpu")]
 use super::{region_instance, LibraryRegions, RegionInstance, RegionsGpu};
-use crate::glyph_scene::cull::{CullState, SegCull};
+use crate::glyph_scene::cull::CullState;
 #[cfg(feature = "wgpu")]
 use crate::glyph_scene::nodes::read_buffer;
 use crate::glyph_scene::tree_cull::{Aabb, TreeCull};
 use glyph_config::Form;
 use glyph_library::plan::LibFile;
 use glyph_library::Library;
-use glyph_scene_data::{FormCmd, Page};
+use glyph_scene_data::{FormCmd, Page, SegCull};
 
 /// A nested library: chains (`tools/gen`, `a/b/c` compress to one
 /// directory each), a four-deep branch, files of every shape and depth.

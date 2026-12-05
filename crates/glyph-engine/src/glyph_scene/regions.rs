@@ -60,7 +60,7 @@ use super::nodes::{run_rows, upload_runs};
 use super::tree_cull::{is_empty, Aabb, TreeCull};
 use glyph_library::plan::Plan;
 use glyph_library::LibNodes;
-pub use glyph_scene_data::{RegionCost, RegionInstance, RegionParams};
+use glyph_scene_data::{RegionCost, RegionInstance, RegionParams};
 
 /// Every `[library] region_*` dial, colours linear.
 #[derive(Clone, Copy, Debug, PartialEq)]

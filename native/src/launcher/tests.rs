@@ -6,8 +6,8 @@ use super::model::{Control, Launcher, Target, View};
 use crate::cli::{parse_cli_from, Cli, PresentMode};
 use crate::fold::{ClusterMode, WrapMode};
 use crate::launch_config::{value_name, LaunchConfig};
-use crate::repo::{RepoLayoutMode, Strategy};
 use glyph_field::GlyphFieldMode;
+use glyph_layout::repo::{RepoLayoutMode, Strategy};
 
 fn names<T: ValueEnum>() -> Vec<String> {
     T::value_variants().iter().map(value_name).collect()

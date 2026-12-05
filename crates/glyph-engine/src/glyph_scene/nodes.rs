@@ -62,8 +62,7 @@ use std::time::Instant;
 use glyph_scene_graph::upload::{plan_upload, UploadPlan};
 use glyph_scene_graph::{Appearance, FramePlan, NodeHandle, NodeTables, Similarity};
 
-use super::GroupRow;
-pub use glyph_scene_data::UploadCost;
+use glyph_scene_data::{GroupRow, UploadCost};
 
 /// The runs `rows` (ascending, unique) of a `len`-row table go up in, by
 /// `plan_upload`'s choice: a few coalesced runs, or the whole table as one.

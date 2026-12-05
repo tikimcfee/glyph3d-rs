@@ -11,9 +11,10 @@
 
 use std::sync::Arc;
 
-use glyph3d_native::glyph_scene::PickCommand;
-use glyph3d_native::repo::{load_texts, RepoParams};
+use glyph3d_native::repo::load_texts;
 use glyph3d_native::{build_text_scene, CameraMode, PlacedText, SceneCullOptions, SceneLoad};
+use glyph_layout::repo::RepoParams;
+use glyph_scene_data::PickCommand;
 
 fn atlas() -> Arc<glyph3d_native::atlas::Atlas> {
     Arc::new(glyph3d_native::atlas::Atlas::load(

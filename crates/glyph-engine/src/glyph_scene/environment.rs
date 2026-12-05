@@ -24,7 +24,7 @@ use wgpu::util::DeviceExt;
 #[cfg(feature = "wgpu")]
 use super::target::{POOL_FORMAT, SCENE_SAMPLE_COUNT};
 use glyph_config::EnvironmentMode;
-pub use glyph_scene_data::EnvUniform;
+use glyph_scene_data::EnvUniform;
 
 /// What the environment needs from the frame's camera.
 pub(super) struct EnvCamera {

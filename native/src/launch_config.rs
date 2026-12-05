@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::fold::{ClusterMode, WrapMode};
-use crate::repo::{RepoLayoutMode, Strategy};
 use glyph_field::GlyphFieldMode;
+use glyph_layout::repo::{RepoLayoutMode, Strategy};
 
 /// Windowed presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]

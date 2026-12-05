@@ -1,8 +1,6 @@
-use super::{
-    pick::{PickCommand, Verb},
-    CameraMode, GlyphScene,
-};
+use super::{CameraMode, GlyphScene};
 use glam::{DVec3, Vec3};
+use glyph_scene_data::{PickCommand, Verb};
 
 impl GlyphScene {
     pub fn set_cam_pose(&mut self, eye: [f32; 3], yaw: f32, pitch: f32) {

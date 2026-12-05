@@ -1,7 +1,7 @@
 use super::*;
 
 fn make_test_views() -> Vec<FileView> {
-    let dummy_item = crate::repo::params::file_item_params(&RepoParams::default(), 100, 5);
+    let dummy_item = glyph_layout::repo::params::file_item_params(&RepoParams::default(), 100, 5);
     vec![
         FileView {
             rel_path: "src/main.rs".to_string(),
@@ -72,7 +72,7 @@ fn default_shelf_mode_equals_layout_shelf() {
     let mut views2 = make_test_views();
     let params = RepoParams::default();
 
-    let (groups1, bmin1, bmax1) = crate::repo::params::layout_shelf(&mut views1, &params);
+    let (groups1, bmin1, bmax1) = glyph_layout::repo::params::layout_shelf(&mut views1, &params);
     let mut controller = LayoutController::from_mode(RepoLayoutMode::Shelf, params);
     let (groups2, bmin2, bmax2) = controller.apply(&mut views2);
 

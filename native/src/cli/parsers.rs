@@ -32,7 +32,7 @@ pub fn parse_tab_width(s: &str) -> Result<fold::TabWidth, String> {
 }
 
 /// Parse strategy string into `Strategy`.
-pub fn parse_strategy(s: &str) -> crate::repo::Strategy {
+pub fn parse_strategy(s: &str) -> glyph_layout::repo::Strategy {
     s.parse()
         .unwrap_or_else(|e| panic!("--repo-engine: {e} (clap should have refused it)"))
 }
@@ -44,7 +44,7 @@ pub fn parse_cluster_mode(s: &str) -> fold::ClusterMode {
 }
 
 /// `--layout-mode` -> the layout parameter. Delegates to RepoLayoutMode's FromStr.
-pub fn parse_layout_mode(s: &str) -> crate::repo::RepoLayoutMode {
+pub fn parse_layout_mode(s: &str) -> glyph_layout::repo::RepoLayoutMode {
     s.parse()
         .unwrap_or_else(|e| panic!("--layout-mode: {e} (clap should have refused it)"))
 }

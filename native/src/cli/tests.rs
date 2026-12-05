@@ -27,7 +27,7 @@ fn defaults_match_old_parser() {
     assert!(cli.emoji_sheet.is_none());
     assert!(cli.load_repo.is_none());
     // The DEFAULT is `hyper` (pure-Rust parallel direct engine).
-    assert_eq!(cli.repo_engine, crate::repo::Strategy::Hyper);
+    assert_eq!(cli.repo_engine, glyph_layout::repo::Strategy::Hyper);
     // THE DEFAULT THE SCREENSHOT BASELINES DEPEND ON. A change here moves
     // repo-wide.png and repo-zoom.png, so it is pinned in the CLI layer too
     // and not only in RepoParams::default.
@@ -48,14 +48,14 @@ fn defaults_match_old_parser() {
     // layout every golden view is taken under.
     assert!(cli.tab_width.is_none());
     assert_eq!(cli.resolved_tab_width(), fold::TabWidth::ONE_CELL);
-    assert_eq!(cli.layout_mode, crate::repo::RepoLayoutMode::Shelf);
+    assert_eq!(cli.layout_mode, glyph_layout::repo::RepoLayoutMode::Shelf);
     assert_eq!(
         parse_layout_mode("shelf"),
-        crate::repo::RepoLayoutMode::Shelf
+        glyph_layout::repo::RepoLayoutMode::Shelf
     );
     assert_eq!(
         parse_layout_mode("carrel"),
-        crate::repo::RepoLayoutMode::Carrel
+        glyph_layout::repo::RepoLayoutMode::Carrel
     );
     assert!(cli.focus_file.is_none());
     assert!(!cli.repo_scan_only);
@@ -151,11 +151,11 @@ fn scalar_flags_parse() {
     assert_eq!(cli.show_glyphs_px, Some(2.0));
     assert_eq!(cli.text_detail_px, Some(12.0));
     assert_eq!(cli.load_repo, Some(PathBuf::from("fixtures/g-pick-repo")));
-    assert_eq!(cli.repo_engine, crate::repo::Strategy::Batched);
+    assert_eq!(cli.repo_engine, glyph_layout::repo::Strategy::Batched);
     assert_eq!(cli.wrap_mode, fold::WrapMode::Back);
     assert_eq!(cli.z_wrap_spacing, 0.6);
     assert_eq!(cli.cluster_mode, fold::ClusterMode::Cluster);
-    assert_eq!(cli.layout_mode, crate::repo::RepoLayoutMode::Carrel);
+    assert_eq!(cli.layout_mode, glyph_layout::repo::RepoLayoutMode::Carrel);
     assert_eq!(cli.focus_file.as_deref(), Some("alpha"));
     assert_eq!(cli.render_file, Some(PathBuf::from("src/main.rs")));
 }
