@@ -7,7 +7,8 @@ use wall_core::agent_views::{AgentEventRow, AgentViewDescriptor};
 use crate::panels::{parse_hex_color, rgb_hex};
 
 use super::logic::CardMetrics;
-use super::state::{brighten, mini_button, truncate_to_width, with_alpha, BtnColors};
+use super::state::{brighten, mini_button, with_alpha, BtnColors};
+use crate::panels::text::{elide_line, WrapText};
 
 pub(super) fn render_load_earlier_btn(
     ui: &mut egui::Ui,
@@ -315,10 +316,68 @@ pub(super) fn render_event_row(
         }
     }
 
-    // Clickable row body (`tag` + `summary`)
+    // The summary wraps under itself, right of the tag, and the row grows to hold it.
+    let tag_x = line_rect.min.x + bar_w + (4.0 * s).max(2.0);
+    let tag_max_w = (58.0 * s).min((text_right_x - tag_x) * 0.45).max(18.0);
+    let tag_font = egui::FontId::monospace((10.0 * s).max(6.5));
+    // Structural: the tag is a narrow one-line column; the row's hover shows it whole.
+    let tag_str = elide_line(&painter, &sum.tag, &tag_font, tag_max_w);
+    let tag_galley = painter.layout_no_wrap(tag_str, tag_font, hue);
+    let tag_col_w = tag_galley.size().x.max((34.0 * s).min(tag_max_w));
+    let sum_x = tag_x + tag_col_w + (4.0 * s).max(2.0);
+    let sum_avail_w = (text_right_x - sum_x).max(0.0);
+    let sum_col = with_alpha(
+        if sum.status == "error" {
+            rgb_hex(0xf87171)
+        } else if sum.event_kind == "think" {
+            rgb_hex(0x9aa3b8)
+        } else {
+            rgb_hex(0xd4d9e4)
+        },
+        alpha,
+    );
+    let summary = (sum_avail_w > 4.0).then(|| {
+        let mut text = WrapText::new().sans(&sum.summary, m.font_body, sum_col);
+        if sum.abandoned {
+            text = text.strike();
+        }
+        text.layout(&painter, sum_avail_w)
+    });
+    // A first line sits where the one line always did; further lines grow the row below.
+    let first_line_h = summary
+        .as_ref()
+        .and_then(|g| g.rows.first())
+        .map_or(0.0, |r| r.height());
+    let sum_top = line_rect.center().y - first_line_h * 0.5;
+    let extra_h = summary.as_ref().map_or(0.0, |g| {
+        (sum_top + g.size().y + (2.0 * s).max(1.0) - line_rect.max.y).max(0.0)
+    });
+    let row_rect = if extra_h > 0.0 {
+        // The row's lines are one row: no item spacing between its first line and the rest.
+        ui.add_space(-ui.spacing().item_spacing.y);
+        let (more, _) = ui.allocate_exact_size(egui::vec2(width, extra_h), egui::Sense::hover());
+        line_rect.union(more)
+    } else {
+        line_rect
+    };
+    let painter = ui.painter_at(row_rect);
+    if extra_h > 0.0 {
+        let below =
+            egui::Rect::from_min_max(egui::pos2(row_rect.min.x, line_rect.max.y), row_rect.max);
+        if row_bg != egui::Color32::TRANSPARENT {
+            painter.rect_filled(below, 0.0, row_bg);
+        }
+        painter.rect_filled(
+            egui::Rect::from_min_max(below.min, egui::pos2(below.min.x + bar_w, below.max.y)),
+            0.0,
+            hue,
+        );
+    }
+
+    // Clickable row body (`tag` + `summary`), its whole wrapped height
     let body_hit = egui::Rect::from_min_max(
-        egui::pos2(line_rect.min.x, line_rect.min.y),
-        egui::pos2(text_right_x, line_rect.max.y),
+        egui::pos2(row_rect.min.x, row_rect.min.y),
+        egui::pos2(text_right_x, row_rect.max.y),
     );
     let row_resp = ui.interact(
         body_hit,
@@ -335,47 +394,13 @@ pub(super) fn render_event_row(
         );
     }
 
-    let tag_x = line_rect.min.x + bar_w + (4.0 * s).max(2.0);
-    let tag_max_w = (58.0 * s).min((text_right_x - tag_x) * 0.45).max(18.0);
-    let tag_font = egui::FontId::monospace((10.0 * s).max(6.5));
-    let tag_str = truncate_to_width(&painter, &sum.tag, &tag_font, tag_max_w);
-    let tag_galley = painter.layout_no_wrap(tag_str, tag_font, hue);
-    let tag_col_w = tag_galley.size().x.max((34.0 * s).min(tag_max_w));
     painter.galley(
         egui::pos2(tag_x, line_rect.center().y - tag_galley.size().y * 0.5),
         tag_galley,
         hue,
     );
-
-    let sum_x = tag_x + tag_col_w + (4.0 * s).max(2.0);
-    let sum_avail_w = (text_right_x - sum_x).max(0.0);
-    if sum_avail_w > 4.0 {
-        let sum_col = with_alpha(
-            if sum.status == "error" {
-                rgb_hex(0xf87171)
-            } else if sum.event_kind == "think" {
-                rgb_hex(0x9aa3b8)
-            } else {
-                rgb_hex(0xd4d9e4)
-            },
-            alpha,
-        );
-        let sum_font = egui::FontId::monospace(m.font_body);
-        let sum_str = truncate_to_width(&painter, &sum.summary, &sum_font, sum_avail_w);
-        let sg = painter.layout_no_wrap(sum_str, sum_font, sum_col);
-        let sy = line_rect.center().y - sg.size().y * 0.5;
-        let sw = sg.size().x;
-        let sh = sg.size().y;
-        painter.galley(egui::pos2(sum_x, sy), sg, sum_col);
-        if sum.abandoned && sw > 1.0 {
-            painter.line_segment(
-                [
-                    egui::pos2(sum_x, sy + sh * 0.52),
-                    egui::pos2(sum_x + sw, sy + sh * 0.52),
-                ],
-                egui::Stroke::new(1.0, sum_col),
-            );
-        }
+    if let Some(galley) = summary {
+        painter.galley(egui::pos2(sum_x, sum_top), galley, sum_col);
     }
 
     if show_clicked
@@ -578,5 +603,50 @@ mod tests {
             &input,
         );
         assert_eq!(out, vec!["wall.agent.filter t1 reset"]);
+    }
+
+    #[test]
+    fn a_long_summary_wraps_and_its_row_grows_to_hold_it() {
+        let ctx = egui::Context::default();
+        let mut state = AgentViewPanelState::new();
+        let vp = egui::vec2(900.0, 600.0);
+        let mut view = sample_descriptor("t1");
+        let long = "Read the fleet panel's tasks, decisions and sessions lists, then the \
+                    agent view's stream, and wrote down every place a line is cut short";
+        view.rows[0].summary.summary = long.to_string();
+        view.rows[1].summary.summary = "ok".to_string();
+        let short_id = view.rows[1].summary.id.clone();
+        let long_id = view.rows[0].summary.id.clone();
+        let input = AgentViewPanelInput {
+            cards: vec![AgentViewCardInput {
+                view,
+                placement: placement_at(20, 20, 320, 420, 1.0, true),
+                terminal_screen_rect: None,
+            }],
+            fullscreen: false,
+            units: PlacementUnits::Points,
+        };
+        let _ = run_frame(&ctx, vp, Vec::new(), &mut state, &input);
+        let _ = run_frame(&ctx, vp, Vec::new(), &mut state, &input);
+        let row = |id: &str| {
+            state
+                .hit_rect("t1", &format!("row-{id}"))
+                .unwrap_or_else(|| panic!("row {id} drawn"))
+        };
+        let (tall, short) = (row(&long_id), row(&short_id));
+        assert!(
+            tall.height() > short.height() * 1.8,
+            "the long summary wraps: {tall:?} vs {short:?}"
+        );
+        // The hit area follows the wrapped height: a click on its last line opens it.
+        let low = egui::pos2(tall.center().x, tall.max.y - 3.0);
+        let (out, _) = run_frame(
+            &ctx,
+            vp,
+            click_events(low, egui::PointerButton::Primary),
+            &mut state,
+            &input,
+        );
+        assert_eq!(out, vec![format!("wall.agent.show t1 {long_id} toggle")]);
     }
 }

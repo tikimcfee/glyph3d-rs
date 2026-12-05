@@ -34,9 +34,10 @@ use super::{
     dock_buttons_rtl, panel_viewport_rect, resolve_panel_box, HeadDragState, ACTIVE_ROW_BG, AMBER,
     BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, MUTED, OK_GREEN,
 };
+use crate::panels::text::WrapText;
 use data::show_data_tab;
 use decisions::show_decisions_tab;
-use logic::{clean_single_line, clean_text, confirm_still_valid, tab_label, ALL_TABS};
+use logic::{clean_line, clean_text, confirm_still_valid, tab_label, ALL_TABS};
 use ops::{show_friction_tab, show_history_tab, show_sessions_tab};
 use state::{AMBER_BG, BLUE_ACCENT, GREEN_BG, RED_BG};
 use tasks::show_tasks_tab;
@@ -249,17 +250,17 @@ pub fn show(
                                 let mut title = "fleet".to_string();
                                 if !input.work.tasks_host.is_empty() {
                                     title.push_str(" · ");
-                                    title.push_str(&clean_single_line(&input.work.tasks_host, 40));
+                                    title.push_str(&clean_line(&input.work.tasks_host));
                                 }
                                 if input.work.stale {
                                     title.push_str(" · stale");
                                 }
                                 let title_col = if input.work.stale { AMBER } else { BRIGHT };
-                                let galley = ui.painter().layout_no_wrap(
-                                    title,
-                                    egui::FontId::monospace(12.0),
-                                    title_col,
-                                );
+                                // Structural: the panel's header is one fixed-height bar beside
+                                // its buttons; the whole title hovers when it is cut.
+                                let (galley, cut) = WrapText::new()
+                                    .mono(title.clone(), 12.0, title_col)
+                                    .layout_cut(ui.painter(), ui.available_width() - 8.0);
                                 let avail = ui.available_width().max(galley.size().x + 8.0);
                                 let (title_rect, title_resp) = ui.allocate_exact_size(
                                     egui::vec2(avail, 18.0),
@@ -269,6 +270,11 @@ pub fn show(
                                         egui::Sense::hover()
                                     },
                                 );
+                                let title_resp = if cut {
+                                    title_resp.on_hover_text(title)
+                                } else {
+                                    title_resp
+                                };
                                 ui.painter().galley(
                                     egui::pos2(
                                         title_rect.left(),

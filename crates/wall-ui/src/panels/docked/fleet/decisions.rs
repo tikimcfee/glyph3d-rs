@@ -1,4 +1,5 @@
-//! Fleet Decisions tab: virtualized decision list and selected decision provenance/answer card.
+//! Fleet Decisions tab: the decision list (rows wrap; only those in view are laid out) and
+//! the selected decision's provenance/answer card.
 
 use wall_core::fleet::{FleetDecision, FleetDecisionDetail, FleetTab};
 
@@ -9,13 +10,14 @@ use super::super::{
     OK_GREEN, TEXT,
 };
 use super::logic::{
-    clean_single_line, clean_text, mono_char_budget, quote_verb_arg, ConfirmItemKey,
-    PendingConfirm, DECIDE_ANSWER_PERSON_NOTE, LIST_ROW_H,
+    clean_line, clean_text, quote_verb_arg, ConfirmItemKey, PendingConfirm,
+    DECIDE_ANSWER_PERSON_NOTE, LIST_ROW_H,
 };
 use super::state::{
     decision_answer_input_id, FleetPanelInput, FleetPanelState, AMBER_BG, BLUE_ACCENT, RED_BG,
 };
-use super::widgets::{draw_banner, draw_pill, small_button};
+use super::widgets::{draw_banner, draw_list_row, draw_pill, row_height, row_text_w, small_button};
+use crate::panels::text::{show_wrapped_rows, WrapText};
 
 pub(super) fn show_decisions_tab(
     ui: &mut egui::Ui,
@@ -90,78 +92,67 @@ pub(super) fn show_decisions_tab(
 
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let rem_h = (avail_h - used_h).max(120.0);
-    let list_natural = (total as f32 * (LIST_ROW_H + 4.0) + 4.0).min(rem_h * 0.40);
-    let list_h = list_natural.max(LIST_ROW_H + 8.0);
     let row_w = (inner_w - 10.0).max(100.0);
+    let text_w = row_text_w(row_w, false);
+    let n = state.cache.decisions.len();
+    state.cache.decisions_rows.fit(n, row_w);
+    let list_natural = (state.cache.decisions_rows.total(LIST_ROW_H, 4.0) + 4.0).min(rem_h * 0.40);
+    let list_h = list_natural.max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wall_fleet_decisions_list")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show_rows(ui, LIST_ROW_H, total, |ui, range| {
-                for pos in range {
-                    let idx = state.cache.decisions[pos];
-                    let dec = &input.work.decisions[idx];
-                    let is_selected = selected_id == Some(dec.id.as_str());
-                    let row_bg = if is_selected {
-                        ACTIVE_ROW_BG
-                    } else {
-                        NOTICE_BG
-                    };
-                    let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
-                    let status_col = if dec.is_open() { AMBER } else { OK_GREEN };
-                    ui.push_id(("decision_row", dec.id.as_str()), |ui| {
-                        let (row_rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(row_w, LIST_ROW_H),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if ui.is_rect_visible(row_rect) {
-                            ui.painter().rect(
-                                row_rect,
-                                egui::CornerRadius::same(4),
-                                row_bg,
-                                egui::Stroke::new(1.0, stroke_col),
-                                egui::StrokeKind::Inside,
-                            );
-                            let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(content)
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            );
-                            child.set_clip_rect(content);
-                            child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-                            draw_pill(&mut child, &dec.status, status_col, FIELD_BG);
-                            if dec.blocking {
-                                draw_pill(&mut child, "blocking", ERR_RED, RED_BG);
-                            }
-                            if !dec.kind.is_empty() {
-                                draw_pill(&mut child, &dec.kind, DESC_TEXT, FIELD_BG);
-                            }
-                            child.label(
-                                egui::RichText::new(clean_single_line(&dec.id, 32))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .strong()
-                                    .color(BRIGHT),
-                            );
-                            let q_budget = mono_char_budget(child.available_width(), 11.0);
-                            child.label(
-                                egui::RichText::new(clean_single_line(&dec.question, q_budget))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(TEXT),
-                            );
-                        }
-                        if resp.clicked() {
-                            clicked_id = Some(dec.id.clone());
-                        }
-                    });
+    let area = egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_decisions_list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.decisions_rows,
+        cache.decisions.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            row_height(
+                ui,
+                &decision_row_text(&input.work.decisions[cache.decisions[pos]]),
+                text_w,
+            )
+        },
+        |ui, pos| {
+            let dec = &input.work.decisions[cache.decisions[pos]];
+            let text = decision_row_text(dec);
+            let height = row_height(ui, &text, text_w);
+            let is_selected = selected_id == Some(dec.id.as_str());
+            let row_bg = if is_selected {
+                ACTIVE_ROW_BG
+            } else {
+                NOTICE_BG
+            };
+            let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
+            ui.push_id(("decision_row", dec.id.as_str()), |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    false,
+                    egui::Sense::click(),
+                    row_bg,
+                    stroke_col,
+                );
+                if row
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    clicked_id = Some(dec.id.clone());
                 }
             });
-    });
+            height
+        },
+    );
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
         out.push(format!("wall.fleet.open decisions {id}"));
@@ -226,7 +217,7 @@ fn show_decision_detail_card(
             ui.label(
                 egui::RichText::new(format!(
                     "{} · {}",
-                    clean_single_line(&dec.id, 64),
+                    clean_line(&dec.id),
                     clean_text(&dec.question)
                 ))
                 .font(egui::FontId::monospace(12.0))
@@ -324,7 +315,7 @@ fn show_decision_detail_card(
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "option: {}",
-                                        clean_single_line(&d.chosen_option, 48)
+                                        clean_line(&d.chosen_option)
                                     ))
                                     .font(egui::FontId::monospace(10.5))
                                     .color(OK_GREEN),
@@ -342,36 +333,26 @@ fn show_decision_detail_card(
                             }
                             let mut meta_parts = Vec::new();
                             if !d.answered_by.is_empty() {
-                                meta_parts
-                                    .push(format!("by {}", clean_single_line(&d.answered_by, 48)));
+                                meta_parts.push(format!("by {}", clean_line(&d.answered_by)));
                             }
                             if !d.answered_host.is_empty() {
-                                meta_parts.push(format!(
-                                    "on {}",
-                                    clean_single_line(&d.answered_host, 48)
-                                ));
+                                meta_parts.push(format!("on {}", clean_line(&d.answered_host)));
                             }
                             if !d.answered_at.is_empty() {
-                                meta_parts
-                                    .push(format!("at {}", clean_single_line(&d.answered_at, 48)));
+                                meta_parts.push(format!("at {}", clean_line(&d.answered_at)));
                             }
                             if !d.relayed_from_host.is_empty() {
                                 meta_parts.push(format!(
                                     "relayed from {}",
-                                    clean_single_line(&d.relayed_from_host, 48)
+                                    clean_line(&d.relayed_from_host)
                                 ));
                             }
                             if !d.relayed_msg_ref.is_empty() {
-                                meta_parts.push(format!(
-                                    "msg {}",
-                                    clean_single_line(&d.relayed_msg_ref, 48)
-                                ));
+                                meta_parts.push(format!("msg {}", clean_line(&d.relayed_msg_ref)));
                             }
                             if !d.relayed_msg_at.is_empty() {
-                                meta_parts.push(format!(
-                                    "msg_at {}",
-                                    clean_single_line(&d.relayed_msg_at, 48)
-                                ));
+                                meta_parts
+                                    .push(format!("msg_at {}", clean_line(&d.relayed_msg_at)));
                             }
                             if d.recorded_after_fact {
                                 meta_parts.push("recorded_after_fact".to_string());
@@ -397,8 +378,8 @@ fn show_decision_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  [{} {}] {}",
-                                clean_single_line(&n.created_at, 32),
-                                clean_single_line(&n.author, 32),
+                                clean_line(&n.created_at),
+                                clean_line(&n.author),
                                 clean_text(&n.body)
                             ))
                             .font(egui::FontId::monospace(10.5))
@@ -468,7 +449,7 @@ fn show_decision_detail_card(
                     state.pending_confirm = Some(PendingConfirm {
                         tab: FleetTab::Decisions,
                         item_key: ConfirmItemKey::Decision(dec.id.clone()),
-                        title: format!("Stage answer for {}", clean_single_line(&dec.id, 48)),
+                        title: format!("Stage answer for {}", clean_line(&dec.id)),
                         body: format!(
                             "{DECIDE_ANSWER_PERSON_NOTE}\n\n{}",
                             clean_text(&cli_preview)
@@ -482,6 +463,24 @@ fn show_decision_detail_card(
             }
         });
     focused
+}
+
+/// A decision's list row: its status, whether it blocks, its kind, its id and its question,
+/// flowing and wrapping as one paragraph.
+fn decision_row_text(dec: &FleetDecision) -> WrapText {
+    let status_col = if dec.is_open() { AMBER } else { OK_GREEN };
+    let mut t = WrapText::new().pill(clean_line(&dec.status), 10.0, status_col, FIELD_BG);
+    if dec.blocking {
+        t = t.pill("blocking", 10.0, ERR_RED, RED_BG);
+    }
+    if !dec.kind.is_empty() {
+        t = t.pill(clean_line(&dec.kind), 10.0, DESC_TEXT, FIELD_BG);
+    }
+    t.mono(clean_line(&dec.id), 11.0, BRIGHT).space(12.0).sans(
+        clean_line(&dec.question),
+        12.0,
+        TEXT,
+    )
 }
 
 #[cfg(test)]

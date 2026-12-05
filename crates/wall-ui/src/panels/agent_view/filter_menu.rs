@@ -11,7 +11,8 @@ use wall_core::agent_views::AgentViewDescriptor;
 use crate::panels::{parse_hex_color, rgb_hex};
 
 use super::logic::{sum_counts, CardMetrics};
-use super::state::{mini_button, truncate_to_width, AgentViewPanelState, BtnColors};
+use super::state::{mini_button, AgentViewPanelState, BtnColors};
+use crate::panels::text::elide_line;
 
 pub(super) fn render_category_menu_drawer(
     ui: &mut egui::Ui,
@@ -109,7 +110,8 @@ pub(super) fn render_category_menu_drawer(
 
     let title_max_x = (top_ui.min_rect().min.x - 4.0 * s).max(top_inner.min.x);
     let title_font = egui::FontId::monospace(m.font_small);
-    let title_str = truncate_to_width(
+    // Structural: the drawer's title shares one fixed-height line with its buttons.
+    let title_str = elide_line(
         &painter,
         "Action groups & subsets",
         &title_font,
@@ -605,7 +607,8 @@ fn draw_checkbox_and_label(
     }
 
     let label_font = egui::FontId::monospace(m.font_small);
-    let truncated = truncate_to_width(
+    // Structural: a category row is one fixed-height menu line (category names are short).
+    let truncated = elide_line(
         painter,
         label,
         &label_font,

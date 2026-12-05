@@ -9,6 +9,7 @@
 //! Colours come from the docked panels' theme (`super::docked`).
 
 use super::docked::{BAR_TRACK_BG, BORDER, BRIGHT, DESC_TEXT, LABEL, MUTED, NOTICE_BG, TEXT};
+use super::text::WrapText;
 use super::theme::BTN_ON_BG;
 
 /// Title text size (sans).
@@ -236,62 +237,56 @@ impl Card {
 }
 
 fn title_row(ui: &mut egui::Ui, title: &str, color: egui::Color32, subtitle: &str) {
-    let title = egui::RichText::new(title)
-        .font(egui::FontId::proportional(TITLE_PX))
-        .strong()
-        .color(color);
-    let subtitle = (!subtitle.is_empty()).then(|| {
-        egui::RichText::new(subtitle)
-            .font(egui::FontId::proportional(DETAIL_PX))
-            .color(MUTED)
-    });
+    let title = WrapText::new().sans(title, TITLE_PX, color);
+    let subtitle = (!subtitle.is_empty()).then(|| WrapText::new().sans(subtitle, DETAIL_PX, MUTED));
     pair_row(ui, title, subtitle);
 }
 
-/// The most of a row its right side (a value, a subtitle) may take.
-const RIGHT_SHARE: f32 = 0.6;
+/// The least room between a row's left and right sides when they share a line.
+const PAIR_GAP: f32 = 12.0;
 
-/// A line with `left` at its start and `right` at its end. The right side is
-/// laid out first, up to [`RIGHT_SHARE`] of the row, and the left truncates
-/// into the width left over (each shows its whole text on hover when cut):
-/// a long key never pushes its value out of the card, and a long value
-/// never starves its key.
-fn pair_row(ui: &mut egui::Ui, left: egui::RichText, right: Option<egui::RichText>) {
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(right) = right {
-                let cap = ui.available_width() * RIGHT_SHARE;
-                ui.scope(|ui| {
-                    ui.set_max_width(cap);
-                    ui.add(egui::Label::new(right).truncate());
-                });
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(left).truncate());
+/// How far a right side that goes under its left side is set in.
+const UNDER_INDENT: f32 = 10.0;
+
+/// A line with `left` at its start and `right` at its end when both fit on it whole;
+/// otherwise `left` wraps across the row and `right` wraps on the lines under it, set in.
+/// Nothing is cut: a long value goes under its key rather than eliding.
+fn pair_row(ui: &mut egui::Ui, left: WrapText, right: Option<WrapText>) {
+    let width = ui.available_width();
+    let Some(right) = right else {
+        left.show(ui, width);
+        return;
+    };
+    let left_w = left.galley(ui, f32::INFINITY).size().x;
+    let right_w = right.galley(ui, f32::INFINITY).size().x;
+    if left_w + PAIR_GAP + right_w <= width {
+        ui.horizontal(|ui| {
+            left.show(ui, left_w);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right.show(ui, right_w);
             });
         });
-    });
+    } else {
+        left.show(ui, width);
+        ui.horizontal(|ui| {
+            ui.add_space(UNDER_INDENT);
+            right.show(ui, width - UNDER_INDENT);
+        });
+    }
 }
 
 fn show_row(ui: &mut egui::Ui, row: &CardRow, inner_w: f32) {
-    let key = egui::RichText::new(&row.key)
-        .font(egui::FontId::proportional(KEY_PX))
-        .color(DESC_TEXT);
-    let value = (!row.value.is_empty()).then(|| {
-        egui::RichText::new(&row.value)
-            .font(egui::FontId::monospace(VALUE_PX))
-            .color(row.value_color)
-    });
+    let key = WrapText::new().sans(&row.key, KEY_PX, DESC_TEXT);
+    let value = (!row.value.is_empty())
+        .then(|| WrapText::new().mono(&row.value, VALUE_PX, row.value_color));
     pair_row(ui, key, value);
     if let Some((fraction, color)) = row.bar {
         draw_bar(ui, inner_w, fraction, color);
     }
     if !row.detail.is_empty() {
-        ui.label(
-            egui::RichText::new(&row.detail)
-                .font(egui::FontId::proportional(DETAIL_PX))
-                .color(MUTED),
-        );
+        WrapText::new()
+            .sans(&row.detail, DETAIL_PX, MUTED)
+            .show(ui, ui.available_width());
     }
 }
 
@@ -454,29 +449,49 @@ mod tests {
     }
 
     #[test]
-    fn a_long_value_leaves_its_key_room_and_a_long_key_its_value() {
+    fn a_long_value_wraps_under_its_key_and_nothing_is_cut() {
         let ctx = egui::Context::default();
-        let long = "x".repeat(96);
+        let long_value = "resets at 2:13pm on the 5th, in 2 hours and 13 minutes, then weekly";
+        let long_key = "extra usage credits bought this month for the shared team plan";
         let out = run(&ctx, Vec::new(), &mut |ui| {
             Card::new("t")
-                .kv("tokens", long.clone())
-                .kv(long.clone(), "37%")
+                .kv("tokens", "1,204,330")
+                .kv("window", long_value)
+                .kv(long_key, "37%")
                 .show(ui, 300.0);
         });
         let shown = texts(&out);
-        let cut = |t: &str| shown.iter().find(|(s, _, _)| s == t).map(|(_, _, e)| *e);
-        assert_eq!(cut("tokens"), Some(false), "{shown:?}");
-        assert_eq!(cut("37%"), Some(false), "{shown:?}");
-        // Both long texts are cut, the value's to at most its share of the row.
-        let longs: Vec<_> = shown.iter().filter(|(s, _, _)| *s == long).collect();
-        assert_eq!(longs.len(), 2, "{shown:?}");
-        assert!(longs.iter().all(|(_, _, e)| *e), "{shown:?}");
-        let value = longs
-            .iter()
-            .map(|(_, r, _)| *r)
-            .min_by(|a, b| a.min.y.total_cmp(&b.min.y));
-        let value = value.unwrap();
-        assert!(value.width() <= 300.0 * RIGHT_SHARE, "{value:?}");
+        // Every text is drawn whole: nothing elided, nothing past the card.
+        for t in ["tokens", "1,204,330", "window", long_value, long_key, "37%"] {
+            let found = shown.iter().find(|(s, _, _)| s == t);
+            let Some((_, rect, cut)) = found else {
+                panic!("{t:?} not drawn whole: {shown:?}");
+            };
+            assert!(!cut, "{t:?} elided: {shown:?}");
+            assert!(
+                rect.max.x <= 300.0 + 0.5,
+                "{t:?} runs past the card: {rect:?}"
+            );
+        }
+        let rect = |t: &str| {
+            shown
+                .iter()
+                .find(|(s, _, _)| s == t)
+                .map(|(_, r, _)| *r)
+                .unwrap()
+        };
+        // A pair that fits stays on one line; a value too long for the room beside its key
+        // goes under the key, wrapped.
+        assert!((rect("tokens").center().y - rect("1,204,330").center().y).abs() < 3.0);
+        assert!(
+            rect(long_value).min.y >= rect("window").max.y - 1.0,
+            "{shown:?}"
+        );
+        assert!(
+            rect(long_value).height() > rect("window").height() * 1.5,
+            "it wraps"
+        );
+        assert!(rect("37%").min.y >= rect(long_key).max.y - 1.0, "{shown:?}");
     }
 
     #[test]

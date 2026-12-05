@@ -19,6 +19,8 @@ bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
 log = "0.4"
 image = "0.25"
+# Grapheme clusters, so an over-long token never breaks inside one (the version epaint uses).
+unicode-segmentation = "1.13"
 
 [dev-dependencies]
 glyph-text = { path = "../glyph-text" }
@@ -27,6 +29,8 @@ pollster = "0.4"
 serde_json = "1"
 # Validate wall_ui_composite.wgsl with the exact naga version wgpu 30 bundles.
 naga = { version = "30", features = ["wgsl-in"] }
+# Read the wall fonts' charmaps in the keycap test (the version glyph-font uses).
+ttf-parser = "0.25"
 
 [lints]
 workspace = true

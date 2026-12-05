@@ -1,5 +1,6 @@
 //! Fleet panel input, persistent state, list cache, widget IDs, and palette helpers.
 
+use crate::panels::text::RowHeights;
 use std::collections::{BTreeMap, BTreeSet};
 
 use wall_core::fleet::{FleetPanelData, FleetPrunePreview, FleetUsageLevel, FleetWork};
@@ -82,6 +83,12 @@ pub(super) struct FleetListCache {
     pub(super) friction: Vec<FrictionDisplayItem>,
     history_key: Option<(u64, String, usize)>,
     pub(super) history: Vec<usize>,
+    /// Each list's measured row heights, reset with its rows (`RowHeights`).
+    pub(super) tasks_rows: RowHeights,
+    pub(super) decisions_rows: RowHeights,
+    pub(super) sessions_rows: RowHeights,
+    pub(super) friction_rows: RowHeights,
+    pub(super) history_rows: RowHeights,
 }
 
 /// Persistent view-only state for the Fleet panel across frames.
@@ -184,6 +191,7 @@ impl FleetPanelState {
         self.cache.tasks =
             filter_sort_tasks(&input.work.tasks, &self.filter, self.show_closed_tasks);
         self.cache.tasks_key = Some(key);
+        self.cache.tasks_rows.reset();
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -206,6 +214,7 @@ impl FleetPanelState {
             self.show_answered_decisions,
         );
         self.cache.decisions_key = Some(key);
+        self.cache.decisions_rows.reset();
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -223,6 +232,7 @@ impl FleetPanelState {
         }
         self.cache.sessions = filter_sessions(&input.data.sessions, &self.filter);
         self.cache.sessions_key = Some(key);
+        self.cache.sessions_rows.reset();
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -237,6 +247,7 @@ impl FleetPanelState {
         }
         self.cache.friction = filter_sort_friction(&input.data.friction, &self.filter);
         self.cache.friction_key = Some(key);
+        self.cache.friction_rows.reset();
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -254,6 +265,7 @@ impl FleetPanelState {
         }
         self.cache.history = filter_history(&input.data.history, &self.filter);
         self.cache.history_key = Some(key);
+        self.cache.history_rows.reset();
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;

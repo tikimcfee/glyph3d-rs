@@ -1,13 +1,12 @@
 //! Pure logic, text sanitization, filtering/sorting, and usage grouping for the Fleet panel (no `egui`).
 
+use super::super::super::keycaps_for_fonts;
 use wall_core::fleet::{
     FleetDecision, FleetFrictionHost, FleetHistoryRow, FleetPanelData, FleetSessionRow, FleetTab,
     FleetTask, FleetUsageLine, FleetWork,
 };
 
-use super::super::super::sanitize_egui_text;
-
-/// Fixed single-line height for virtualized list rows rendered via `ScrollArea::show_rows`.
+/// The height of a one-line Fleet list row; a row whose text wraps is taller.
 pub(super) const LIST_ROW_H: f32 = 28.0;
 
 /// Upper bound on detail text bodies so an enormous note or task body never stalls layout.
@@ -56,7 +55,7 @@ pub struct PendingConfirm {
     pub expires_at_ms: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FrictionDisplayItem {
     HostHeader(usize),
     HostError(usize),
@@ -75,10 +74,11 @@ fn is_unsafe_display_char(c: char) -> bool {
         )
 }
 
-/// Sanitize untrusted multiline text for display: replaces modifier glyphs missing from
-/// Hack (`sanitize_egui_text`), strips control/bidi characters, and caps total length.
+/// Sanitize untrusted multiline text for display: strips control/bidi characters and caps
+/// total length. Keycaps (`⇧⌥⌃⌘`) stay when the wall's fonts loaded (they draw them; the
+/// `panels::text` tests), and are spelled out when they did not (`keycaps_for_fonts`).
 pub(super) fn clean_text(raw: &str) -> String {
-    let sanitized = sanitize_egui_text(raw);
+    let sanitized = keycaps_for_fonts(raw);
     let mut out = String::with_capacity(sanitized.len().min(MAX_DETAIL_CHARS));
     let mut count = 0usize;
     let mut truncated = false;
@@ -99,37 +99,16 @@ pub(super) fn clean_text(raw: &str) -> String {
     out
 }
 
-/// Sanitize and elide an untrusted single-line string for fixed-height virtualized rows.
-pub(super) fn clean_single_line(raw: &str, max_chars: usize) -> String {
-    let sanitized = sanitize_egui_text(raw);
-    let mut out = String::with_capacity(sanitized.len().min(max_chars.saturating_mul(2)));
-    let mut count = 0usize;
-    let mut truncated = false;
-    for c in sanitized.chars() {
-        if is_unsafe_display_char(c) {
-            continue;
-        }
-        let mapped = match c {
+/// Sanitize an untrusted string for a wrapping row: [`clean_text`] (capped at
+/// [`MAX_DETAIL_CHARS`]) with line breaks and tabs as spaces, so a row reads as one paragraph.
+pub(super) fn clean_line(raw: &str) -> String {
+    clean_text(raw)
+        .chars()
+        .map(|c| match c {
             '\n' | '\r' | '\t' => ' ',
             other => other,
-        };
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(mapped);
-        count += 1;
-    }
-    if truncated {
-        out.push('…');
-    }
-    out
-}
-
-/// Compute an approximate character budget for single-line monospace text inside `avail_px`.
-pub(super) fn mono_char_budget(avail_px: f32, font_px: f32) -> usize {
-    let char_w = (font_px * 0.62).max(4.0);
-    ((avail_px / char_w).floor() as usize).clamp(8, 220)
+        })
+        .collect()
 }
 
 /// Quote a single argument for fleet verb lines (`wall_agents::verbs::split_verb_words`) and

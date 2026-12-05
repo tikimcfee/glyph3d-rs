@@ -1,21 +1,22 @@
 //! Fleet operational list tabs: Sessions, Friction, and Command History.
 
-use wall_core::fleet::FleetTab;
+use wall_core::fleet::{FleetHistoryRow, FleetSessionRow, FleetTab};
 
 use crate::panels::theme::FIELD_BG;
 
 use super::super::{
-    AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, MUTED, NOTICE_BG, OK_GREEN, TEXT,
+    AMBER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, MUTED, NOTICE_BG, OK_GREEN, TEXT,
 };
 use super::logic::{
-    clean_single_line, clean_text, mono_char_budget, quote_verb_arg, ConfirmItemKey,
-    FrictionDisplayItem, PendingConfirm, LIST_ROW_H,
+    clean_line, clean_text, quote_verb_arg, ConfirmItemKey, FrictionDisplayItem, PendingConfirm,
+    LIST_ROW_H,
 };
 use super::state::{
     friction_note_input_id, FleetPanelInput, FleetPanelState, AMBER_BG, BLUE_ACCENT, GREEN_BG,
     RED_BG,
 };
-use super::widgets::{draw_pill, small_button};
+use super::widgets::{draw_list_row, row_button, row_height, row_text_w};
+use crate::panels::text::{show_wrapped_rows, WrapText};
 
 pub(super) fn show_sessions_tab(
     ui: &mut egui::Ui,
@@ -52,125 +53,76 @@ pub(super) fn show_sessions_tab(
     let list_h = (avail_h - footer_h).max(60.0);
     let row_w = (inner_w - 10.0).max(100.0);
     let mut new_confirm: Option<PendingConfirm> = None;
-
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wall_fleet_sessions_list")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show_rows(ui, LIST_ROW_H, total, |ui, range| {
-                for pos in range {
-                    let idx = state.cache.sessions[pos];
-                    let s = &input.data.sessions[idx];
-                    let key = s.key();
-                    ui.push_id(("session_row", s.host.as_str(), s.session_id.as_str()), |ui| {
-                        let (row_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(row_w, LIST_ROW_H),
-                            egui::Sense::hover(),
-                        );
-                        if !ui.is_rect_visible(row_rect) {
-                            return;
-                        }
-                        ui.painter().rect(
-                            row_rect,
-                            egui::CornerRadius::same(4),
-                            NOTICE_BG,
-                            egui::Stroke::new(1.0, HEAD_BORDER),
-                            egui::StrokeKind::Inside,
-                        );
-                        let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(content)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        child.set_clip_rect(content);
-                        child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-
-                        draw_pill(&mut child, &s.harness, BLUE_ACCENT, FIELD_BG);
-                        let state_col = if matches!(s.state.as_str(), "running" | "live") {
-                            OK_GREEN
-                        } else {
-                            MUTED
-                        };
-                        draw_pill(
-                            &mut child,
-                            if s.state.is_empty() { "—" } else { &s.state },
-                            state_col,
-                            FIELD_BG,
-                        );
-                        if !s.host.is_empty() {
-                            draw_pill(&mut child, &s.host, DESC_TEXT, FIELD_BG);
-                        }
-                        if s.local && !s.session_id.is_empty() {
-                            if s.untracked {
-                                if small_button(&mut child, "Track", OK_GREEN, GREEN_BG) {
-                                    out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
-                                }
-                            } else if small_button(&mut child, "Untrack", AMBER, AMBER_BG) {
-                                let running = s.state == "running";
-                                let verb = if running {
-                                    format!("wall.fleet.untrack --force {}", quote_verb_arg(&key))
-                                } else {
-                                    format!("wall.fleet.untrack {}", quote_verb_arg(&key))
-                                };
-                                let body = if running {
-                                    "This session is RUNNING now; untracking requires --force. Transcript files on disk are kept."
-                                        .to_string()
-                                } else {
-                                    "Remove this session from tracked agent records (the transcript file on disk is kept)."
-                                        .to_string()
-                                };
-                                new_confirm = Some(PendingConfirm {
-                                    tab: FleetTab::Sessions,
-                                    item_key: ConfirmItemKey::Session(key.clone()),
-                                    title: format!("Untrack session {}", clean_single_line(&key, 48)),
-                                    body,
-                                    yes_label: "Untrack".to_string(),
-                                    verb,
-                                    danger: running,
-                                    expires_at_ms: None,
-                                });
-                            }
-                        }
-                        if !s.agent.is_empty() {
-                            child.label(
-                                egui::RichText::new(clean_single_line(&s.agent, 28))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .strong()
-                                    .color(BRIGHT),
-                            );
-                        }
-                        if !s.tokens_display.is_empty() {
-                            draw_pill(&mut child, &s.tokens_display, MUTED, FIELD_BG);
-                        }
-                        if !s.age.is_empty() {
-                            draw_pill(&mut child, &s.age, MUTED, FIELD_BG);
-                        }
-                        if s.stale {
-                            draw_pill(&mut child, "stale", AMBER, AMBER_BG);
-                        }
-                        if s.untracked {
-                            draw_pill(&mut child, "untracked", AMBER, AMBER_BG);
-                        }
-                        let summary = if !s.title.is_empty() {
-                            &s.title
-                        } else if !s.project.is_empty() {
-                            &s.project
-                        } else {
-                            &s.session_id
-                        };
-                        let budget = mono_char_budget(child.available_width(), 11.0);
-                        child.label(
-                            egui::RichText::new(clean_single_line(summary, budget))
-                                .font(egui::FontId::monospace(11.0))
-                                .color(TEXT),
-                        );
+    let has_button = |s: &FleetSessionRow| s.local && !s.session_id.is_empty();
+    let area = egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_sessions_list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.sessions_rows,
+        cache.sessions.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let s = &input.data.sessions[cache.sessions[pos]];
+            row_height(ui, &session_row_text(s), row_text_w(row_w, has_button(s)))
+        },
+        |ui, pos| {
+            let s = &input.data.sessions[cache.sessions[pos]];
+            let text = session_row_text(s);
+            let height = row_height(ui, &text, row_text_w(row_w, has_button(s)));
+            let key = s.key();
+            ui.push_id(("session_row", s.host.as_str(), s.session_id.as_str()), |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    has_button(s),
+                    egui::Sense::hover(),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                );
+                let Some(button) = row.button_rect else {
+                    return;
+                };
+                if s.untracked {
+                    if row_button(ui, button, "Track", OK_GREEN, GREEN_BG, true) {
+                        out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
+                    }
+                } else if row_button(ui, button, "Untrack", AMBER, AMBER_BG, true) {
+                    let running = s.state == "running";
+                    let verb = if running {
+                        format!("wall.fleet.untrack --force {}", quote_verb_arg(&key))
+                    } else {
+                        format!("wall.fleet.untrack {}", quote_verb_arg(&key))
+                    };
+                    let body = if running {
+                        "This session is RUNNING now; untracking requires --force. Transcript files on disk are kept."
+                            .to_string()
+                    } else {
+                        "Remove this session from tracked agent records (the transcript file on disk is kept)."
+                            .to_string()
+                    };
+                    new_confirm = Some(PendingConfirm {
+                        tab: FleetTab::Sessions,
+                        item_key: ConfirmItemKey::Session(key.clone()),
+                        title: format!("Untrack session {}", clean_line(&key)),
+                        body,
+                        yes_label: "Untrack".to_string(),
+                        verb,
+                        danger: running,
+                        expires_at_ms: None,
                     });
                 }
             });
-    });
+            height
+        },
+    );
     if let Some(c) = new_confirm {
         state.pending_confirm = Some(c);
     }
@@ -236,186 +188,113 @@ pub(super) fn show_friction_tab(
     }
 
     state.ensure_friction_cache(input);
-    let total = state.cache.friction.len();
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let list_h = (avail_h - used_h - 4.0).max(60.0);
     let row_w = (inner_w - 10.0).max(100.0);
     let mut new_confirm: Option<PendingConfirm> = None;
     let mut clear_note = false;
     let note_trimmed = state.friction_note.trim().to_string();
-
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wall_fleet_friction_list")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show_rows(ui, LIST_ROW_H, total, |ui, range| {
-                for pos in range {
-                    match state.cache.friction[pos] {
-                        FrictionDisplayItem::HostHeader(hi) => {
-                            let host = &input.data.friction[hi];
-                            ui.push_id(("friction_host", host.host.as_str()), |ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(row_w, LIST_ROW_H),
-                                    egui::Sense::hover(),
-                                );
-                                if !ui.is_rect_visible(rect) {
-                                    return;
-                                }
-                                let label = if host.local {
-                                    format!("{} (local)", clean_single_line(&host.host, 40))
-                                } else {
-                                    clean_single_line(&host.host, 40)
-                                };
-                                let mut child = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(rect)
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                );
-                                child.label(
-                                    egui::RichText::new(label)
-                                        .font(egui::FontId::monospace(11.5))
-                                        .strong()
-                                        .color(BRIGHT),
-                                );
-                            });
-                        }
-                        FrictionDisplayItem::HostError(hi) => {
-                            let host = &input.data.friction[hi];
-                            ui.push_id(("friction_err", host.host.as_str()), |ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(row_w, LIST_ROW_H),
-                                    egui::Sense::hover(),
-                                );
-                                if !ui.is_rect_visible(rect) {
-                                    return;
-                                }
-                                ui.painter()
-                                    .rect_filled(rect, egui::CornerRadius::same(3), RED_BG);
-                                let content = rect.shrink2(egui::vec2(6.0, 3.0));
-                                let mut child = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(content)
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                );
-                                let budget = mono_char_budget(content.width(), 10.5);
-                                child.label(
-                                    egui::RichText::new(clean_single_line(&host.error, budget))
-                                        .font(egui::FontId::monospace(10.5))
-                                        .color(ERR_RED),
-                                );
-                            });
-                        }
-                        FrictionDisplayItem::Entry(hi, ei) => {
-                            let host = &input.data.friction[hi];
-                            let r = &host.entries[ei];
-                            let is_local = host.local;
-                            ui.push_id(("friction_row", host.host.as_str(), r.id), |ui| {
-                                let (row_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(row_w, LIST_ROW_H),
-                                    egui::Sense::hover(),
-                                );
-                                if !ui.is_rect_visible(row_rect) {
-                                    return;
-                                }
-                                ui.painter().rect(
-                                    row_rect,
-                                    egui::CornerRadius::same(4),
-                                    NOTICE_BG,
-                                    egui::Stroke::new(1.0, HEAD_BORDER),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
-                                let mut child = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(content)
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                );
-                                child.set_clip_rect(content);
-                                child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-
-                                draw_pill(
-                                    &mut child,
-                                    &format!("#{}", r.id),
-                                    if r.is_open() { AMBER } else { MUTED },
-                                    FIELD_BG,
-                                );
-                                draw_pill(&mut child, &r.kind, DESC_TEXT, FIELD_BG);
-                                draw_pill(
-                                    &mut child,
-                                    &format!("+{}", r.votes),
-                                    BLUE_ACCENT,
-                                    FIELD_BG,
-                                );
-                                if is_local && r.is_open() {
-                                    let can_resolve = !note_trimmed.is_empty();
-                                    let resp = child.add_enabled(
-                                        can_resolve,
-                                        egui::Button::new(
-                                            egui::RichText::new("Resolve")
-                                                .font(egui::FontId::monospace(10.5))
-                                                .color(if can_resolve { OK_GREEN } else { MUTED }),
-                                        )
-                                        .fill(if can_resolve { GREEN_BG } else { FIELD_BG })
-                                        .stroke(egui::Stroke::new(1.0, BORDER)),
-                                    );
-                                    if can_resolve && resp.clicked() {
-                                        // Preserve the note verbatim after `--` (matching decision answers).
-                                        let verb = format!(
-                                            "wall.friction.resolve {} -- {}",
-                                            r.id, note_trimmed
-                                        );
-                                        if !r.links.is_empty() {
-                                            new_confirm = Some(PendingConfirm {
-                                                tab: FleetTab::Friction,
-                                                item_key: ConfirmItemKey::Friction {
-                                                    host: host.host.clone(),
-                                                    id: r.id,
-                                                },
-                                                title: format!(
-                                                    "Resolve #{} (linked across hosts)",
-                                                    r.id
-                                                ),
-                                                body: format!(
-                                                    "Linked records: {}. Resolving locally with note: {}",
-                                                    clean_text(&r.links.join(", ")),
-                                                    clean_text(&note_trimmed)
-                                                ),
-                                                yes_label: "Resolve".to_string(),
-                                                verb,
-                                                danger: false,
-                                                expires_at_ms: None,
-                                            });
-                                        } else {
-                                            out.push(verb);
-                                            clear_note = true;
-                                        }
-                                    }
-                                }
-                                if !r.links.is_empty() {
-                                    draw_pill(
-                                        &mut child,
-                                        &format!("links:{}", r.links.len()),
-                                        MUTED,
-                                        FIELD_BG,
-                                    );
-                                }
-                                if !r.resolution.is_empty() {
-                                    draw_pill(&mut child, &r.resolution, OK_GREEN, GREEN_BG);
-                                }
-                                let budget = mono_char_budget(child.available_width(), 11.0);
-                                child.label(
-                                    egui::RichText::new(clean_single_line(&r.summary, budget))
-                                        .font(egui::FontId::monospace(11.0))
-                                        .color(if r.is_open() { TEXT } else { MUTED }),
-                                );
-                            });
-                        }
+    let has_button = |item: &FrictionDisplayItem| match *item {
+        FrictionDisplayItem::Entry(hi, ei) => {
+            input.data.friction[hi].local && input.data.friction[hi].entries[ei].is_open()
+        }
+        _ => false,
+    };
+    let area = egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_friction_list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.friction_rows,
+        cache.friction.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let item = &cache.friction[pos];
+            row_height(
+                ui,
+                &friction_row_text(input, item),
+                row_text_w(row_w, has_button(item)),
+            )
+        },
+        |ui, pos| {
+            let item = &cache.friction[pos];
+            let text = friction_row_text(input, item);
+            let height = row_height(ui, &text, row_text_w(row_w, has_button(item)));
+            let (id, bg, stroke) = match *item {
+                FrictionDisplayItem::HostHeader(hi) => (
+                    egui::Id::new(("friction_host", input.data.friction[hi].host.as_str())),
+                    egui::Color32::TRANSPARENT,
+                    egui::Color32::TRANSPARENT,
+                ),
+                FrictionDisplayItem::HostError(hi) => (
+                    egui::Id::new(("friction_err", input.data.friction[hi].host.as_str())),
+                    RED_BG,
+                    egui::Color32::TRANSPARENT,
+                ),
+                FrictionDisplayItem::Entry(hi, ei) => (
+                    egui::Id::new((
+                        "friction_row",
+                        input.data.friction[hi].host.as_str(),
+                        input.data.friction[hi].entries[ei].id,
+                    )),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                ),
+            };
+            ui.push_id(id, |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    has_button(item),
+                    egui::Sense::hover(),
+                    bg,
+                    stroke,
+                );
+                let (FrictionDisplayItem::Entry(hi, ei), Some(button)) = (*item, row.button_rect)
+                else {
+                    return;
+                };
+                let host = &input.data.friction[hi];
+                let r = &host.entries[ei];
+                let can_resolve = !note_trimmed.is_empty();
+                let bg = if can_resolve { GREEN_BG } else { FIELD_BG };
+                if row_button(ui, button, "Resolve", OK_GREEN, bg, can_resolve) && can_resolve {
+                    // Preserve the note verbatim after `--` (matching decision answers).
+                    let verb = format!("wall.friction.resolve {} -- {}", r.id, note_trimmed);
+                    if !r.links.is_empty() {
+                        new_confirm = Some(PendingConfirm {
+                            tab: FleetTab::Friction,
+                            item_key: ConfirmItemKey::Friction {
+                                host: host.host.clone(),
+                                id: r.id,
+                            },
+                            title: format!("Resolve #{} (linked across hosts)", r.id),
+                            body: format!(
+                                "Linked records: {}. Resolving locally with note: {}",
+                                clean_text(&r.links.join(", ")),
+                                clean_text(&note_trimmed)
+                            ),
+                            yes_label: "Resolve".to_string(),
+                            verb,
+                            danger: false,
+                            expires_at_ms: None,
+                        });
+                    } else {
+                        out.push(verb);
+                        clear_note = true;
                     }
                 }
             });
-    });
+            height
+        },
+    );
     if clear_note {
         state.friction_note.clear();
     }
@@ -452,72 +331,161 @@ pub(super) fn show_history_tab(
     }
 
     let row_w = (inner_w - 10.0).max(100.0);
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wall_fleet_history_list")
-            .max_height(avail_h.max(60.0))
-            .auto_shrink([false, false])
-            .show_rows(ui, LIST_ROW_H, total, |ui, range| {
-                for pos in range {
-                    let idx = state.cache.history[pos];
-                    let h = &input.data.history[idx];
-                    let code_col = if h.exit_code == 0 { OK_GREEN } else { ERR_RED };
-                    ui.push_id(("history_row", idx, h.at.as_str()), |ui| {
-                        let (row_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(row_w, LIST_ROW_H),
-                            egui::Sense::hover(),
-                        );
-                        if !ui.is_rect_visible(row_rect) {
-                            return;
-                        }
-                        ui.painter().rect(
-                            row_rect,
-                            egui::CornerRadius::same(4),
-                            NOTICE_BG,
-                            egui::Stroke::new(1.0, HEAD_BORDER),
-                            egui::StrokeKind::Inside,
-                        );
-                        let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(content)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        child.set_clip_rect(content);
-                        child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-
-                        if !h.age.is_empty() {
-                            draw_pill(&mut child, &h.age, MUTED, FIELD_BG);
-                        }
-                        if !h.host.is_empty() {
-                            draw_pill(&mut child, &h.host, DESC_TEXT, FIELD_BG);
-                        }
-                        if !h.agent.is_empty() {
-                            draw_pill(&mut child, &h.agent, BLUE_ACCENT, FIELD_BG);
-                        }
-                        draw_pill(
-                            &mut child,
-                            &format!("exit {}", h.exit_code),
-                            code_col,
-                            FIELD_BG,
-                        );
-                        if !h.duration.is_empty() {
-                            draw_pill(&mut child, &h.duration, MUTED, FIELD_BG);
-                        }
-                        let text = if h.error.is_empty() {
-                            h.command_line.as_str()
-                        } else {
-                            h.error.as_str()
-                        };
-                        let budget = mono_char_budget(child.available_width(), 11.0);
-                        child.label(
-                            egui::RichText::new(clean_single_line(text, budget))
-                                .font(egui::FontId::monospace(11.0))
-                                .color(if h.error.is_empty() { TEXT } else { ERR_RED }),
-                        );
-                    });
-                }
+    let text_w = row_text_w(row_w, false);
+    let area = egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_history_list")
+        .max_height(avail_h.max(60.0))
+        .auto_shrink([false, false]);
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.history_rows,
+        cache.history.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            row_height(
+                ui,
+                &history_row_text(&input.data.history[cache.history[pos]]),
+                text_w,
+            )
+        },
+        |ui, pos| {
+            let idx = cache.history[pos];
+            let h = &input.data.history[idx];
+            let text = history_row_text(h);
+            let height = row_height(ui, &text, text_w);
+            ui.push_id(("history_row", idx, h.at.as_str()), |ui| {
+                draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    false,
+                    egui::Sense::hover(),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                );
             });
-    });
+            height
+        },
+    );
+}
+
+/// A session's list row: harness, state and host, its agent, tokens, age and flags, then
+/// its title (or project, or id), flowing and wrapping as one paragraph.
+fn session_row_text(s: &FleetSessionRow) -> WrapText {
+    let state_col = if matches!(s.state.as_str(), "running" | "live") {
+        OK_GREEN
+    } else {
+        MUTED
+    };
+    let mut t = WrapText::new()
+        .pill(clean_line(&s.harness), 10.0, BLUE_ACCENT, FIELD_BG)
+        .pill(
+            if s.state.is_empty() {
+                "—".to_string()
+            } else {
+                clean_line(&s.state)
+            },
+            10.0,
+            state_col,
+            FIELD_BG,
+        );
+    if !s.host.is_empty() {
+        t = t.pill(clean_line(&s.host), 10.0, DESC_TEXT, FIELD_BG);
+    }
+    if !s.agent.is_empty() {
+        t = t.mono(clean_line(&s.agent), 11.0, BRIGHT).space(12.0);
+    }
+    if !s.tokens_display.is_empty() {
+        t = t.pill(clean_line(&s.tokens_display), 10.0, MUTED, FIELD_BG);
+    }
+    if !s.age.is_empty() {
+        t = t.pill(clean_line(&s.age), 10.0, MUTED, FIELD_BG);
+    }
+    if s.stale {
+        t = t.pill("stale", 10.0, AMBER, AMBER_BG);
+    }
+    if s.untracked {
+        t = t.pill("untracked", 10.0, AMBER, AMBER_BG);
+    }
+    let summary = if !s.title.is_empty() {
+        &s.title
+    } else if !s.project.is_empty() {
+        &s.project
+    } else {
+        &s.session_id
+    };
+    t.sans(clean_line(summary), 12.0, TEXT)
+}
+
+/// A Friction list row: a host's header, its error, or one record (number, kind, votes,
+/// links, resolution, summary), flowing and wrapping as one paragraph.
+fn friction_row_text(input: &FleetPanelInput<'_>, item: &FrictionDisplayItem) -> WrapText {
+    match *item {
+        FrictionDisplayItem::HostHeader(hi) => {
+            let host = &input.data.friction[hi];
+            let t = WrapText::new().mono(clean_line(&host.host), 11.5, BRIGHT);
+            if host.local {
+                t.sans(" (local)", 11.5, MUTED)
+            } else {
+                t
+            }
+        }
+        FrictionDisplayItem::HostError(hi) => {
+            WrapText::new().mono(clean_line(&input.data.friction[hi].error), 10.5, ERR_RED)
+        }
+        FrictionDisplayItem::Entry(hi, ei) => {
+            let r = &input.data.friction[hi].entries[ei];
+            let mut t = WrapText::new()
+                .pill(
+                    format!("#{}", r.id),
+                    10.0,
+                    if r.is_open() { AMBER } else { MUTED },
+                    FIELD_BG,
+                )
+                .pill(clean_line(&r.kind), 10.0, DESC_TEXT, FIELD_BG)
+                .pill(format!("+{}", r.votes), 10.0, BLUE_ACCENT, FIELD_BG);
+            if !r.links.is_empty() {
+                t = t.pill(format!("links:{}", r.links.len()), 10.0, MUTED, FIELD_BG);
+            }
+            if !r.resolution.is_empty() {
+                t = t.pill(clean_line(&r.resolution), 10.0, OK_GREEN, GREEN_BG);
+            }
+            t.sans(
+                clean_line(&r.summary),
+                12.0,
+                if r.is_open() { TEXT } else { MUTED },
+            )
+        }
+    }
+}
+
+/// A command history row: age, host, agent, exit code and duration, then the command (or
+/// its error), flowing and wrapping as one paragraph.
+fn history_row_text(h: &FleetHistoryRow) -> WrapText {
+    let code_col = if h.exit_code == 0 { OK_GREEN } else { ERR_RED };
+    let mut t = WrapText::new();
+    if !h.age.is_empty() {
+        t = t.pill(clean_line(&h.age), 10.0, MUTED, FIELD_BG);
+    }
+    if !h.host.is_empty() {
+        t = t.pill(clean_line(&h.host), 10.0, DESC_TEXT, FIELD_BG);
+    }
+    if !h.agent.is_empty() {
+        t = t.pill(clean_line(&h.agent), 10.0, BLUE_ACCENT, FIELD_BG);
+    }
+    t = t.pill(format!("exit {}", h.exit_code), 10.0, code_col, FIELD_BG);
+    if !h.duration.is_empty() {
+        t = t.pill(clean_line(&h.duration), 10.0, MUTED, FIELD_BG);
+    }
+    let (text, col) = if h.error.is_empty() {
+        (h.command_line.as_str(), TEXT)
+    } else {
+        (h.error.as_str(), ERR_RED)
+    };
+    t.mono(clean_line(text), 11.0, col)
 }

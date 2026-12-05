@@ -7,7 +7,7 @@ use crate::panels::theme::BTN_ON_BG;
 
 use super::super::{AMBER, BRIGHT, DESC_TEXT, ERR_RED, MUTED};
 use super::logic::{
-    clean_single_line, clean_text, group_usage, loose_card_title, usage_fold_key, USAGE_CARD_MIN_W,
+    clean_line, clean_text, group_usage, loose_card_title, usage_fold_key, USAGE_CARD_MIN_W,
 };
 use super::state::{usage_level_color, FleetPanelInput, FleetPanelState, BLUE_ACCENT};
 use super::widgets::small_button;
@@ -24,9 +24,9 @@ pub(super) fn usage_card(
     lines: &[&FleetUsageLine],
     needle: &str,
 ) -> Option<Card> {
-    let mut card = Card::new(clean_single_line(title, 96));
+    let mut card = Card::new(clean_line(title));
     if !summary.is_empty() {
-        card = card.subtitle(clean_single_line(summary, 96));
+        card = card.subtitle(clean_line(summary));
     }
     let worst = lines
         .iter()
@@ -59,11 +59,11 @@ pub(super) fn usage_card(
                 let when = [resets.as_str(), resets_in.as_str()]
                     .into_iter()
                     .filter(|s| !s.is_empty())
-                    .map(|s| clean_single_line(s, 40))
+                    .map(clean_line)
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let mut row = CardRow::new(clean_single_line(label, 64))
-                    .value(clean_single_line(value, 96))
+                let mut row = CardRow::new(clean_line(label))
+                    .value(clean_line(value))
                     .value_color(color)
                     .bar(*share, color);
                 if !when.is_empty() {
@@ -84,10 +84,10 @@ pub(super) fn usage_card(
                 }
                 matched = true;
                 card = card.row(
-                    CardRow::new(clean_single_line(name, 64))
-                        .value(clean_single_line(value, 96))
+                    CardRow::new(clean_line(name))
+                        .value(clean_line(value))
                         .value_color(BLUE_ACCENT)
-                        .detail(clean_single_line(detail, 96)),
+                        .detail(clean_line(detail)),
                 );
             }
             FleetUsageLine::Note { text, bad } => {
@@ -147,7 +147,7 @@ pub(super) fn show_usage_tab(
                 ui.horizontal_wrapped(|ui| {
                     if small_button(
                         ui,
-                        &format!("{arrow} {}", clean_single_line(host.name, 40)),
+                        &format!("{arrow} {}", clean_line(host.name)),
                         fg,
                         BTN_ON_BG,
                     ) {
@@ -159,7 +159,7 @@ pub(super) fn show_usage_tab(
                     }
                     if !host.note.is_empty() {
                         ui.label(
-                            egui::RichText::new(clean_single_line(host.note, 80))
+                            egui::RichText::new(clean_line(host.note))
                                 .font(egui::FontId::proportional(11.5))
                                 .color(if host.warn { AMBER } else { DESC_TEXT }),
                         );
@@ -449,8 +449,9 @@ mod tests {
             assert!((a.min.y - b.min.y).abs() < 3.0, "{a:?} {b:?}");
             assert!(b.min.x > a.max.x, "{a:?} {b:?}");
         }
-        // Every value and subtitle is whole, right of its key or title, and
-        // inside its card (left of the next card), even beside a long key.
+        // Every value and subtitle is whole and inside its card (left of the next card):
+        // right of its key or title on that line, or, when the two do not fit side by
+        // side (a long key), on the lines under it.
         for (key, value) in [
             ("claude · max", "peak 94%"),
             ("session", "37%"),
@@ -461,7 +462,9 @@ mod tests {
         ] {
             let (k, v) = (has(key).unwrap(), has(value).unwrap());
             assert!(!elided(value), "{value} elided beside {key}");
-            assert!(v.min.x > k.max.x, "{key} {k:?} {value} {v:?}");
+            let beside = v.min.x > k.max.x && (v.center().y - k.center().y).abs() < 6.0;
+            let under = v.min.y >= k.max.y - 1.0;
+            assert!(beside || under, "{key} {k:?} {value} {v:?}");
             assert!(v.max.x < glm.min.x, "{value} {v:?} past its card");
         }
 

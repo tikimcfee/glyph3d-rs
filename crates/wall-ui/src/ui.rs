@@ -1295,14 +1295,25 @@ pub fn configure_wall_context(ctx: &egui::Context, wall: &WallSettings) {
     apply_wall_style(ctx, wall);
 }
 
+/// Set when no bundled wall font could be read: egui's own fonts then lack the keycaps
+/// `⇧⌥⌃`, and panels spell them as words (`panels::keycaps_for_fonts`).
+static WALL_FONTS_MISSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the wall's fonts failed to load ([`WALL_FONTS_MISSING`]).
+pub(crate) fn wall_fonts_missing() -> bool {
+    WALL_FONTS_MISSING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn install_wall_fonts(ctx: &egui::Context) {
-    if let Some(fonts) = wall_font_definitions() {
-        ctx.set_fonts(fonts);
+    match wall_font_definitions() {
+        Some(fonts) => ctx.set_fonts(fonts),
+        None => WALL_FONTS_MISSING.store(true, std::sync::atomic::Ordering::Relaxed),
     }
 }
 
 /// The wall's egui fonts, or `None` when no bundled face could be read.
-fn wall_font_definitions() -> Option<egui::FontDefinitions> {
+pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
     let dir = wall_fonts_dir();
     // Mirrors `glyph_font::default_font_chain`: Cousine primary for crisp ASCII
     // metrics, backed by MesloLGS NF Mono and DejaVu Sans so keycap/modifier
