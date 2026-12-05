@@ -1,4 +1,5 @@
-//! Fleet Tasks tab: virtualized task list and selected task detail card.
+//! Fleet Tasks tab: the task list (rows wrap; only those in view are laid out) and the
+//! selected task's detail card.
 
 use wall_core::fleet::{FleetDecision, FleetPanelData, FleetTab, FleetTask, FleetTaskDetail};
 
@@ -9,14 +10,14 @@ use super::super::{
     OK_GREEN, TEXT,
 };
 use super::logic::{
-    clean_single_line, clean_text, mono_char_budget, quote_verb_arg, ConfirmItemKey,
-    PendingConfirm, LIST_ROW_H,
+    clean_line, clean_text, quote_verb_arg, ConfirmItemKey, PendingConfirm, LIST_ROW_H,
 };
 use super::state::{
     block_reason_input_id, task_state_color, FleetPanelInput, FleetPanelState, AMBER_BG,
     BLUE_ACCENT, GREEN_BG, RED_BG,
 };
-use super::widgets::{draw_banner, draw_pill, offer_button};
+use super::widgets::{draw_banner, draw_list_row, draw_pill, offer_button, row_height, row_text_w};
+use crate::panels::text::{rows_total_height, show_wrapped_rows, WrapText};
 
 pub(super) fn show_tasks_tab(
     ui: &mut egui::Ui,
@@ -90,90 +91,50 @@ pub(super) fn show_tasks_tab(
 
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let rem_h = (avail_h - used_h).max(120.0);
-    let list_natural = (total as f32 * (LIST_ROW_H + 4.0) + 4.0).min(rem_h * 0.44);
-    let list_h = list_natural.max(LIST_ROW_H + 8.0);
     let row_w = (inner_w - 10.0).max(100.0);
+    let text_w = row_text_w(row_w, false);
+    let rows: Vec<WrapText> = state
+        .cache
+        .tasks
+        .iter()
+        .map(|&idx| task_row_text(&input.work.tasks[idx]))
+        .collect();
+    let heights: Vec<f32> = rows.iter().map(|t| row_height(ui, t, text_w)).collect();
+    let list_natural = (rows_total_height(&heights, 4.0) + 4.0).min(rem_h * 0.44);
+    let list_h = list_natural.max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wall_fleet_tasks_list")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show_rows(ui, LIST_ROW_H, total, |ui, range| {
-                for pos in range {
-                    let idx = state.cache.tasks[pos];
-                    let task = &input.work.tasks[idx];
-                    let is_selected = selected_id == Some(task.id.as_str());
-                    let row_bg = if is_selected {
-                        ACTIVE_ROW_BG
-                    } else {
-                        NOTICE_BG
-                    };
-                    let stroke_col = if is_selected {
-                        BLUE_ACCENT
-                    } else {
-                        HEAD_BORDER
-                    };
-                    ui.push_id(("task_row", task.id.as_str()), |ui| {
-                        let (row_rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(row_w, LIST_ROW_H),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if ui.is_rect_visible(row_rect) {
-                            ui.painter().rect(
-                                row_rect,
-                                egui::CornerRadius::same(4),
-                                row_bg,
-                                egui::Stroke::new(1.0, stroke_col),
-                                egui::StrokeKind::Inside,
-                            );
-                            let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(content)
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            );
-                            child.set_clip_rect(content);
-                            child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-                            draw_pill(
-                                &mut child,
-                                &task.state,
-                                task_state_color(&task.state),
-                                FIELD_BG,
-                            );
-                            child.label(
-                                egui::RichText::new(format!("p{}", task.priority))
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(MUTED),
-                            );
-                            child.label(
-                                egui::RichText::new(clean_single_line(&task.id, 32))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .strong()
-                                    .color(BRIGHT),
-                            );
-                            if task.blocked_by_decision {
-                                draw_pill(&mut child, "dec", AMBER, AMBER_BG);
-                            }
-                            if !task.owner.is_empty() {
-                                draw_pill(&mut child, &task.owner, BLUE_ACCENT, FIELD_BG);
-                            }
-                            let title_budget = mono_char_budget(child.available_width(), 11.0);
-                            child.label(
-                                egui::RichText::new(clean_single_line(&task.title, title_budget))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(TEXT),
-                            );
-                        }
-                        if resp.clicked() {
-                            clicked_id = Some(task.id.clone());
-                        }
-                    });
-                }
-            });
+    let area = egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_tasks_list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
+        let task = &input.work.tasks[state.cache.tasks[pos]];
+        let is_selected = selected_id == Some(task.id.as_str());
+        let (row_bg, stroke_col) = if is_selected {
+            (ACTIVE_ROW_BG, BLUE_ACCENT)
+        } else {
+            (NOTICE_BG, HEAD_BORDER)
+        };
+        ui.push_id(("task_row", task.id.as_str()), |ui| {
+            let row = draw_list_row(
+                ui,
+                row_w,
+                heights[pos],
+                &rows[pos],
+                false,
+                egui::Sense::click(),
+                row_bg,
+                stroke_col,
+            );
+            if row
+                .response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                clicked_id = Some(task.id.clone());
+            }
+        });
     });
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
@@ -236,7 +197,7 @@ fn show_task_detail_card(
             ui.label(
                 egui::RichText::new(format!(
                     "{} · {}",
-                    clean_single_line(&task.id, 64),
+                    clean_line(&task.id),
                     clean_text(&task.title)
                 ))
                 .font(egui::FontId::monospace(12.0))
@@ -290,7 +251,7 @@ fn show_task_detail_card(
                     state.pending_confirm = Some(PendingConfirm {
                         tab: FleetTab::Tasks,
                         item_key: ConfirmItemKey::Task(task.id.clone()),
-                        title: format!("Cancel {}", clean_single_line(&task.id, 48)),
+                        title: format!("Cancel {}", clean_line(&task.id)),
                         body,
                         yes_label: "Cancel task".to_string(),
                         verb: format!("wall.task.update {} --state cancelled", task.id),
@@ -384,8 +345,8 @@ fn show_task_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  [{} {}] {}",
-                                clean_single_line(&n.created_at, 32),
-                                clean_single_line(&n.author, 32),
+                                clean_line(&n.created_at),
+                                clean_line(&n.author),
                                 clean_text(&n.body)
                             ))
                             .font(egui::FontId::monospace(10.5))
@@ -404,9 +365,9 @@ fn show_task_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  {} · {} ({})",
-                                clean_single_line(&a.kind, 24),
-                                clean_single_line(&a.ref_value, 96),
-                                clean_single_line(&a.host, 32)
+                                clean_line(&a.kind),
+                                clean_line(&a.ref_value),
+                                clean_line(&a.host)
                             ))
                             .font(egui::FontId::monospace(10.5))
                             .color(LABEL),
@@ -416,6 +377,28 @@ fn show_task_detail_card(
             }
         });
     focused
+}
+
+/// A task's list row: its state, priority, id, a blocking decision, its owner and its title,
+/// flowing and wrapping as one paragraph.
+fn task_row_text(task: &FleetTask) -> WrapText {
+    let mut t = WrapText::new()
+        .pill(
+            clean_line(&task.state),
+            10.0,
+            task_state_color(&task.state),
+            FIELD_BG,
+        )
+        .mono(format!("p{} ", task.priority), 10.5, MUTED)
+        .mono(clean_line(&task.id), 11.0, BRIGHT)
+        .space(12.0);
+    if task.blocked_by_decision {
+        t = t.pill("dec", 10.0, AMBER, AMBER_BG);
+    }
+    if !task.owner.is_empty() {
+        t = t.pill(clean_line(&task.owner), 10.0, BLUE_ACCENT, FIELD_BG);
+    }
+    t.sans(clean_line(&task.title), 12.0, TEXT)
 }
 
 #[cfg(test)]
@@ -429,6 +412,70 @@ mod tests {
 
     use super::super::test_support::{make_ctx, raw_viewport};
     use super::super::{block_reason_input_id, show, FleetPanelInput, FleetPanelState};
+
+    /// t96: a task row's title wraps whole inside the list, its row grows, and the next
+    /// row starts below it (Ivan, 2026-12-05: readable over compact).
+    #[test]
+    fn a_long_task_title_wraps_whole_and_pushes_the_next_row_down() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let long = "Make every fleet list row readable: wrap the title at word boundaries, \
+                    grow the row, keep the pills, and never cut the text with an ellipsis";
+        work.tasks[0].title = long.to_string();
+        let mut next = work.tasks[0].clone();
+        next.id = "monolith1-t40".to_string();
+        next.title = "Short".to_string();
+        next.priority = 2;
+        work.tasks.push(next);
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        let out = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        let rows: Vec<(String, egui::Rect, usize, bool)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect(),
+                    t.galley.rows.len(),
+                    t.galley.elided,
+                )),
+                _ => None,
+            })
+            .filter(|(text, ..)| text.contains(" p") && text.contains("monolith1-t"))
+            .collect();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|(text, ..)| text.contains(id))
+                .unwrap_or_else(|| panic!("no list row for {id}: {rows:#?}"))
+        };
+        let (text, rect, lines, elided) = row("monolith1-t8");
+        assert!(text.contains(long), "{text:?}");
+        assert!(!elided && *lines > 1, "{lines} lines, elided {elided}");
+        assert!(rect.max.x <= dock.max.x, "{rect:?} past the dock {dock:?}");
+        let (_, next, ..) = row("monolith1-t40");
+        assert!(next.min.y > rect.max.y, "{next:?} overlaps {rect:?}");
+    }
 
     /// P6 + E1: Filtered/sorted row indices are cached across stationary frames and invalidated on
     /// work-only updates through `Wall::set_fleet_work` even when `bus_gen()` and task count stay

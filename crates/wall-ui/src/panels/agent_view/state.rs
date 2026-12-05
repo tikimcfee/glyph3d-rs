@@ -308,39 +308,6 @@ pub(super) fn brighten(c: egui::Color32, delta: u8) -> egui::Color32 {
     )
 }
 
-pub(super) fn truncate_to_width(
-    painter: &egui::Painter,
-    text: &str,
-    font: &egui::FontId,
-    max_w: f32,
-) -> String {
-    if text.is_empty() || max_w <= 4.0 {
-        return String::new();
-    }
-    let full = painter.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE);
-    if full.size().x <= max_w {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        let g = painter.layout_no_wrap(candidate, font.clone(), egui::Color32::WHITE);
-        if g.size().x <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        "…".to_string()
-    } else {
-        chars[..lo].iter().collect::<String>() + "…"
-    }
-}
-
 /// Convert a screen-space pointer position (origin top-left, +Y down) relative to a terminal's
 /// screen-space window rectangle into an [`AgentSide`] via [`wall_core::agent_view::pick_agent_side`]
 /// (which operates in world space where +Y is up).

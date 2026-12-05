@@ -6,7 +6,7 @@ use crate::panels::card::draw_bar;
 use crate::panels::theme::{BTN_ON_BG, FIELD_BG};
 
 use super::super::{AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, LABEL, MUTED, OK_GREEN, TEXT};
-use super::logic::{clean_single_line, clean_text};
+use super::logic::{clean_line, clean_text};
 use super::state::{
     prune_days_input_id, FleetPanelInput, FleetPanelState, BLUE_ACCENT, GREEN_BG, RED_BG,
 };
@@ -118,7 +118,7 @@ pub(super) fn show_data_tab(
                     ui.horizontal_wrapped(|ui| {
                         if small_button(
                             ui,
-                            &format!("{arrow} {}{suffix}", clean_single_line(name, 40)),
+                            &format!("{arrow} {}{suffix}", clean_line(name)),
                             fg,
                             BTN_ON_BG,
                         ) {
@@ -130,7 +130,7 @@ pub(super) fn show_data_tab(
                         }
                         if !note.is_empty() {
                             ui.label(
-                                egui::RichText::new(clean_single_line(note, 80))
+                                egui::RichText::new(clean_line(note))
                                     .font(egui::FontId::monospace(10.5))
                                     .color(DESC_TEXT),
                             );
@@ -145,7 +145,7 @@ pub(super) fn show_data_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new(clean_single_line(title, 64))
+                        egui::RichText::new(clean_line(title))
                             .font(egui::FontId::monospace(11.0))
                             .strong()
                             .color(LABEL),
@@ -176,7 +176,7 @@ pub(super) fn show_data_tab(
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(clean_single_line(name, 64))
+                                egui::RichText::new(clean_line(name))
                                     .font(egui::FontId::monospace(11.0))
                                     .color(if *top { BRIGHT } else { TEXT }),
                             );
@@ -185,7 +185,7 @@ pub(super) fn show_data_tab(
                             }
                             if !detail.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(clean_single_line(detail, 96))
+                                    egui::RichText::new(clean_line(detail))
                                         .font(egui::FontId::monospace(10.0))
                                         .color(DESC_TEXT),
                                 );

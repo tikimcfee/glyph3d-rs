@@ -1302,7 +1302,7 @@ fn install_wall_fonts(ctx: &egui::Context) {
 }
 
 /// The wall's egui fonts, or `None` when no bundled face could be read.
-fn wall_font_definitions() -> Option<egui::FontDefinitions> {
+pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
     let dir = wall_fonts_dir();
     // Mirrors `glyph_font::default_font_chain`: Cousine primary for crisp ASCII
     // metrics, backed by MesloLGS NF Mono and DejaVu Sans so keycap/modifier

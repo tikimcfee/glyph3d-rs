@@ -18,6 +18,7 @@ pub mod bar_buttons;
 // A framed card (title, key/value rows, bars, actions) and a wrapping grid of them.
 pub mod card;
 pub mod palette;
+pub(crate) mod text;
 // The grips on a panel's edges: drag to resize, double-click for the default.
 pub mod resize;
 pub mod selection_bar;

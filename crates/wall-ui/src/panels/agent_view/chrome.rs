@@ -12,9 +12,10 @@ use crate::panels::{parse_hex_color, rgb_hex};
 
 use super::logic::{CardMetrics, EDGE_GRIP_PX};
 use super::state::{
-    brighten, mini_button, scroll_card_to_tail, status_dot, truncate_to_width, with_alpha,
-    AgentViewCardInput, AgentViewPanelState, BtnColors, EdgeResize, HeaderDragState,
+    brighten, mini_button, scroll_card_to_tail, status_dot, with_alpha, AgentViewCardInput,
+    AgentViewPanelState, BtnColors, EdgeResize, HeaderDragState,
 };
+use crate::panels::text::elide_line;
 
 /// The card's resize grip (2026-11-27): a strip along its outer edge, the
 /// one away from its terminal. A card is as wide (beside its terminal) or
@@ -204,7 +205,8 @@ pub(super) fn render_badge(
     } else {
         rgb_hex(0xc4ccd8)
     };
-    let count_trimmed = truncate_to_width(
+    // Structural: the count badge is one line in a fixed-size pill.
+    let count_trimmed = elide_line(
         &painter,
         &count_str,
         &font,
@@ -517,7 +519,10 @@ pub(super) fn render_header(
 
         let text_start_x = title_rect.min.x + dot_galley.size().x + (4.0 * s).max(2.0);
         let avail_w = (title_rect.max.x - text_start_x).max(0.0);
-        let truncated = truncate_to_width(&painter, label_text, &font, avail_w);
+        // Structural: the card's title bar is one fixed-height line; the hover tip below
+        // carries the whole title when it is cut.
+        let truncated = elide_line(&painter, label_text, &font, avail_w);
+        let title_cut = truncated != label_text;
         if !truncated.is_empty() {
             let tg = painter.layout_no_wrap(truncated, font, label_color);
             painter.galley(
@@ -526,7 +531,11 @@ pub(super) fn render_header(
                 label_color,
             );
         }
-        drag_resp.on_hover_text(hover_tip);
+        if title_cut {
+            drag_resp.on_hover_text(format!("{label_text}\n{hover_tip}"));
+        } else {
+            drag_resp.on_hover_text(hover_tip);
+        }
     }
 }
 
@@ -656,7 +665,8 @@ pub(super) fn render_toolbar(
     let raw_trigger = format!("{arrow} {filter_name} {count_text}");
     let trigger_font = egui::FontId::monospace(m.font_small);
     let max_trigger_w = (left_rect.width() - if view.following { 38.0 * s } else { 2.0 }).max(24.0);
-    let trigger_label = truncate_to_width(
+    // Structural: the filter trigger is a one-line button in the toolbar.
+    let trigger_label = elide_line(
         &painter,
         &raw_trigger,
         &trigger_font,
@@ -884,7 +894,8 @@ pub(super) fn render_follow_tail_bar(
         "↓ follow live stream".to_string()
     };
     let font = egui::FontId::monospace(m.font_small);
-    let trimmed = truncate_to_width(&painter, &text, &font, (rect.width() - 8.0 * m.s).max(8.0));
+    // Structural: the follow bar is one fixed-height line under the stream.
+    let trimmed = elide_line(&painter, &text, &font, (rect.width() - 8.0 * m.s).max(8.0));
     let g = painter.layout_no_wrap(trimmed, font, rgb_hex(0x8ef0b8));
     painter.galley(
         egui::pos2(
