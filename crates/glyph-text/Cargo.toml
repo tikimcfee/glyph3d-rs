@@ -1,0 +1,29 @@
+[package]
+name = "glyph-text"
+version = "0.1.0"
+edition = "2021"
+description = "Text metrics, layout fold, codepoint trie, Slug/emoji atlas, and float-texture tables."
+
+[features]
+default = ["wgpu"]
+# Upload atlas and emoji textures onto a wgpu device (`AtlasGpu`, `EmojiTexture`).
+# Off, the crate is the host side alone (no wgpu in its tree).
+wgpu = ["dep:wgpu"]
+# Optional: `WrapMode` and `ClusterMode` as clap `ValueEnum`s.
+clap = ["dep:clap"]
+
+[dependencies]
+glyph-field = { path = "../glyph-field", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+image = "0.25"
+log = "0.4"
+memmap2 = "0.9"
+rayon = "1.10"
+wgpu = { version = "30", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+
+[dev-dependencies]
+glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
+
+[lints]
+workspace = true

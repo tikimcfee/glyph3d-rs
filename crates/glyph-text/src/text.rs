@@ -3,7 +3,8 @@
 //!
 //! - `CELL_HEIGHT_WORLD` / `LINE_HEIGHT_FACTOR`: the primary font's em
 //!   (2320 fu) is one world unit, a line 1.25 of them (`fu_to_world`).
-//! - [`StagedText`]: what a producer (a repo or file load, an agent
+//! - `StagedText` (in `glyph3d-native::text_scene`, re-exported from
+//!   `glyph3d_native::text`): what a producer (a repo or file load, an agent
 //!   session) hands `GlyphScene::new`.
 //! - `reference_layout`: an independent CPU re-implementation of the
 //!   layout fold, held bit-exact to the JS oracle's fixtures.
@@ -17,10 +18,6 @@
 //! (`colorize_leaders`, `colorize_line_into`, the pure-ASCII fast path) that
 //! painted `Paint::SyntaxHeuristic` were retired the same day: colour
 //! arrives as byte spans (`Paint::ByteSpans`, the `--highlight` sidecar).
-
-// Compatibility shim: StagedText lives in text_scene so text.rs's metrics
-// and pure text helpers do not pull in scene-facing modules.
-pub use crate::text_scene::StagedText;
 
 /// World-space height of one em cell (ascender→descender). Everything scales
 /// from this; only the ratio to the font units matters.
@@ -129,7 +126,7 @@ pub struct RefGlyph {
 /// through this; `tests::fu_to_world_is_the_nearest_f32` holds it to exact
 /// arithmetic over the whole u16 domain (the sweep the retired engine-trie
 /// generator ran on its own copy of the conversion, until 2026-10-09).
-pub(crate) fn fu_to_world(fu: i32, em_height_fu: u32) -> f32 {
+pub fn fu_to_world(fu: i32, em_height_fu: u32) -> f32 {
     (fu as f64 * CELL_HEIGHT_WORLD as f64 / em_height_fu as f64) as f32
 }
 

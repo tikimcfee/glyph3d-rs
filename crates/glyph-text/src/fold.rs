@@ -76,8 +76,9 @@ pub const TRIE_FLAG_MISSING: u32 = 1;
 /// (each segment starts at x = 0), and the wrap SEGMENT index still exists in both
 /// modes — under `Back` it feeds z and no longer feeds row. Picking by (row, col)
 /// still resolves uniquely because col differs between segments.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
-#[value(rename_all = "lower")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "clap", value(rename_all = "lower"))]
 pub enum WrapMode {
     /// A wrap advances the visual row. The DERIVE default only because its
     /// wire code is 0 (see `code`) — the production default is `Back`
@@ -139,8 +140,9 @@ impl WrapMode {
 /// the variation selectors, the tags) never occupy a cell. Records stay per
 /// leader either way: ROW/COL, the witness lanes, and the pick cross-check do
 /// not move.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
-#[value(rename_all = "lower")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "clap", value(rename_all = "lower"))]
 pub enum ClusterMode {
     #[default]
     Leader,
@@ -370,7 +372,7 @@ pub struct Slots {
 }
 
 impl Slots {
-    pub(crate) fn new(byte_len: usize) -> Self {
+    pub fn new(byte_len: usize) -> Self {
         Self {
             sm: vec![0.0; byte_len * 2],
             gi: vec![0; byte_len],
@@ -412,9 +414,8 @@ impl Slots {
         self.lm[id * 4 + 3]
     }
     /// A test's way to plant a base x (the fold computes it with the position).
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn set_base_x(&mut self, id: usize, v: f32) {
+    pub fn set_base_x(&mut self, id: usize, v: f32) {
         self.lm[id * 4 + 3] = v;
     }
 
@@ -440,7 +441,7 @@ pub struct FoldResult {
 
 /// Bytes the sequence starting at `i` occupies — 0 for a continuation or invalid
 /// byte, which is exactly the "am I a leader" test.
-pub(crate) fn sequence_length(bytes: &[u8], index: usize) -> usize {
+pub fn sequence_length(bytes: &[u8], index: usize) -> usize {
     if index >= bytes.len() {
         return 0;
     }
@@ -466,7 +467,7 @@ pub(crate) fn sequence_length(bytes: &[u8], index: usize) -> usize {
 /// decoder — `str::from_utf8`, `chars()` and `from_utf8_lossy` all implement the
 /// conformant one and diverge here. See `fixture::fixture_codepoints`, which
 /// wants the conformant decoder for a different job, and do not confuse them.
-pub(crate) fn decode_codepoint_at(bytes: &[u8], slot: usize, sequence_len: usize) -> u32 {
+pub fn decode_codepoint_at(bytes: &[u8], slot: usize, sequence_len: usize) -> u32 {
     let byte_or_zero = |index: usize| -> u32 {
         if index < bytes.len() {
             bytes[index] as u32
@@ -511,7 +512,7 @@ pub(crate) fn decode_codepoint_at(bytes: &[u8], slot: usize, sequence_len: usize
 /// the corpus regenerated from it, then the port — so nothing is outstanding
 /// here. (A `engine/delta/phantom-row.md` was cited for the lane-by-lane
 /// impact; it does not exist. The commit is the record.)
-pub(crate) fn rows_for_line(length: i64, wrap: i64, mode: WrapMode) -> i64 {
+pub fn rows_for_line(length: i64, wrap: i64, mode: WrapMode) -> i64 {
     if mode == WrapMode::Back {
         // A WrapBack line occupies exactly the row it sits on, whatever its
         // length: the folds go into depth, and depth costs no rows.
@@ -538,7 +539,7 @@ pub(crate) fn rows_for_line(length: i64, wrap: i64, mode: WrapMode) -> i64 {
 /// Every consumer of (col, wrap) -> segment goes through here. Deriving the two
 /// cases from one expression is what let the terminator open a phantom row in
 /// the first place, and the special case is worth a name.
-pub(crate) fn wrap_segment_of(col: i64, wrap: i64, terminator: bool) -> i64 {
+pub fn wrap_segment_of(col: i64, wrap: i64, terminator: bool) -> i64 {
     if wrap <= 0 {
         0
     } else if terminator {
@@ -560,7 +561,7 @@ pub(crate) fn wrap_segment_of(col: i64, wrap: i64, terminator: bool) -> i64 {
 /// default's proof: mode A's row IS the segment index, byte for byte, as it was
 /// before modes existed. `Back` contributes ZERO, because a wrap does not
 /// advance the row at all in that mode.
-pub(crate) fn wrap_row_of(col: i64, wrap: i64, terminator: bool, mode: WrapMode) -> i64 {
+pub fn wrap_row_of(col: i64, wrap: i64, terminator: bool, mode: WrapMode) -> i64 {
     match mode {
         WrapMode::Down => wrap_segment_of(col, wrap, terminator),
         WrapMode::Back => 0,
@@ -569,7 +570,7 @@ pub(crate) fn wrap_row_of(col: i64, wrap: i64, terminator: bool, mode: WrapMode)
 
 /// THE stride formula: a row-paged item fans page columns at
 /// (widest item-relative row + page_gap_x); page_rows 0 derives 0.
-pub(crate) fn derive_stride(max_row_extent: f64, item: &Item) -> f64 {
+pub fn derive_stride(max_row_extent: f64, item: &Item) -> f64 {
     if !item.has_page || item.page_rows <= 0 {
         0.0
     } else {
@@ -592,7 +593,7 @@ fn whole_cells(advance: f32, cell_advance: f32) -> u64 {
 
 /// Whether paginate does anything for this item — an all-zero page is an
 /// identity remap the kernel early-returns from, so the driver may skip it.
-pub(crate) fn page_active(item: &Item) -> bool {
+pub fn page_active(item: &Item) -> bool {
     item.has_page && (item.page_rows != 0 || item.page_cols != 0 || item.scroll_rows != 0)
 }
 
@@ -948,7 +949,7 @@ fn layout_item(
 /// oracle's `resolved[i].lineHeight ?? it.page?.lineHeight`, deleted as
 /// unreachable once the item's line height was guaranteed finite before
 /// paginate reads it. A page pitch was never a feature — it was gated on a bug.
-pub(crate) fn paginate(slots: &mut Slots, id: usize, item: &Item, page_stride_x: f64) {
+pub fn paginate(slots: &mut Slots, id: usize, item: &Item, page_stride_x: f64) {
     if slots.flags(id) & F_LEADER == 0 {
         return;
     }
@@ -1468,8 +1469,8 @@ mod tests {
     /// that re-derives its expectation from the code under test asserts nothing.
     #[test]
     fn exact_multiple_lines_do_not_push_later_lines_down() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/g-pick-repo/wide.txt");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo/wide.txt");
         let bytes = std::fs::read(&path).expect("wide.txt");
         let t = trie();
         let item = Item {
