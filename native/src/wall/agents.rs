@@ -2901,19 +2901,43 @@ fn format_timeout_duration(d: Duration) -> String {
     }
 }
 
-/// Private (`0o600`, `O_CLOEXEC`) temp file used to capture a mutating child's stdout or stderr.
+/// Private (`0o600`, `O_CLOEXEC`, `O_APPEND`) temp file used to capture a mutating child's stdout
+/// or stderr.
 ///
 /// On Unix the path is unlinked immediately after `O_CREAT | O_EXCL` creation:
+/// - Opened with `O_APPEND` and read via `FileExt::read_at` (`pread`), so reading from the wall
+///   never moves the shared open-file-description offset and late grandchild writes always append
+///   at EOF instead of overwriting earlier error text.
 /// - If the wall exits while the mutation is still running, the child's inherited fd continues
 ///   writing to the unlinked inode with zero `SIGPIPE`/`EPIPE`, and the kernel reclaims the inode
 ///   automatically when the child finishes (zero orphan temp files).
 /// - If a daemonized grandchild (such as an `ssh ControlPersist` master) keeps stderr open after
-///   the leader exits, reading from the regular file returns all written bytes immediately with
-///   zero blocking and zero leaked reader threads.
+///   the leader exits, reading via `pread` returns all written bytes immediately with zero
+///   blocking and zero leaked reader threads.
 struct MutationCaptureFile {
     file: std::fs::File,
     #[cfg(not(unix))]
     path: PathBuf,
+}
+
+#[cfg(unix)]
+fn read_at_up_to(file: &std::fs::File, mut offset: u64, limit: usize) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while out.len() < limit {
+        let want = chunk.len().min(limit - out.len());
+        match file.read_at(&mut chunk[..want], offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 impl MutationCaptureFile {
@@ -2925,7 +2949,7 @@ impl MutationCaptureFile {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!("g3d-wall-mut-{pid}-{seq}-{retry}-{tag}.tmp"));
             let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
+            opts.read(true).append(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -2957,16 +2981,27 @@ impl MutationCaptureFile {
         self.file.try_clone().map(Stdio::from)
     }
 
-    /// Seek to byte 0 and read at most `max_bytes` from the capture file, appending a truncation
-    /// marker if more bytes were written.
-    fn read_capped(&mut self, max_bytes: usize) -> String {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        if self.file.seek(SeekFrom::Start(0)).is_err() {
-            return String::new();
-        }
-        let mut buf = Vec::new();
-        let limit = (max_bytes as u64).saturating_add(1);
-        let _ = self.file.by_ref().take(limit).read_to_end(&mut buf);
+    /// Read at most the first `max_bytes` from offset 0 without mutating the shared file offset
+    /// (`pread` on Unix), appending a truncation marker if more bytes were written.
+    fn read_head_capped(&self, max_bytes: usize) -> String {
+        #[cfg(unix)]
+        let mut buf = read_at_up_to(&self.file, 0, max_bytes.saturating_add(1));
+        #[cfg(not(unix))]
+        let mut buf = {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut f = match self.file.try_clone() {
+                Ok(f) => f,
+                Err(_) => return String::new(),
+            };
+            if f.seek(SeekFrom::Start(0)).is_err() {
+                return String::new();
+            }
+            let mut b = Vec::new();
+            let _ = f
+                .take((max_bytes as u64).saturating_add(1))
+                .read_to_end(&mut b);
+            b
+        };
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
@@ -2979,6 +3014,39 @@ impl MutationCaptureFile {
             text.push_str("… (output truncated)");
         }
         text
+    }
+
+    /// Read at most the LAST `max_bytes` without mutating the shared file offset (`pread` from
+    /// `len - max_bytes` on Unix), since the final error lines on stderr matter most.
+    fn read_tail_capped(&self, max_bytes: usize) -> String {
+        let len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(max_bytes as u64);
+        let truncated = start > 0;
+        #[cfg(unix)]
+        let buf = read_at_up_to(&self.file, start, max_bytes);
+        #[cfg(not(unix))]
+        let buf = {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut f = match self.file.try_clone() {
+                Ok(f) => f,
+                Err(_) => return String::new(),
+            };
+            if f.seek(SeekFrom::Start(start)).is_err() {
+                return String::new();
+            }
+            let mut b = Vec::new();
+            let _ = f.take(max_bytes as u64).read_to_end(&mut b);
+            b
+        };
+        let text = String::from_utf8_lossy(&buf);
+        if truncated {
+            format!(
+                "… (earlier stderr omitted)\n{}",
+                text.trim_start_matches('\u{FFFD}')
+            )
+        } else {
+            text.into_owned()
+        }
     }
 }
 
@@ -3056,9 +3124,9 @@ fn run_action_process(
             let Some(agent) = cli.agent.as_deref() else {
                 return Err("no agent binary configured".to_string());
             };
-            let mut out_cap = MutationCaptureFile::create("out")
+            let out_cap = MutationCaptureFile::create("out")
                 .map_err(|e| format!("{label}: could not create stdout temp file: {e}"))?;
-            let mut err_cap = MutationCaptureFile::create("err")
+            let err_cap = MutationCaptureFile::create("err")
                 .map_err(|e| format!("{label}: could not create stderr temp file: {e}"))?;
             let child_stdout = out_cap
                 .stdio_for_child()
@@ -3120,8 +3188,8 @@ fn run_action_process(
                         .map_err(|e| format!("{label} reap failed: {e}"))?;
                     #[cfg(not(unix))]
                     let status = reaped_status.expect("exited non-unix child has status");
-                    let stdout = out_cap.read_capped(MAX_PRUNE_PREVIEW_BYTES);
-                    let stderr = err_cap.read_capped(MAX_PRUNE_PREVIEW_BYTES);
+                    let stdout = out_cap.read_head_capped(MAX_PRUNE_PREVIEW_BYTES);
+                    let stderr = err_cap.read_tail_capped(MAX_PRUNE_PREVIEW_BYTES);
                     if status.success() {
                         return Ok(stdout);
                     }
@@ -4239,11 +4307,74 @@ fn kill_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
 
+#[cfg(target_os = "macos")]
+fn other_live_in_process_group(pgid: u32) -> Option<bool> {
+    extern "C" {
+        fn proc_listpgrppids(
+            pgrp: libc::pid_t,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let pg = libc::pid_t::try_from(pgid).ok()?;
+    if pg <= 0 {
+        return None;
+    }
+    let mut pids = [0 as libc::pid_t; 16];
+    let buf_bytes = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
+    // SAFETY: `pids` is a valid aligned writable buffer of `buf_bytes` bytes;
+    // `proc_listpgrppids` writes at most `buf_bytes` bytes and returns the byte count.
+    let nbytes = unsafe { proc_listpgrppids(pg, pids.as_mut_ptr().cast(), buf_bytes) };
+    if nbytes < 0 {
+        return None;
+    }
+    let count = (nbytes as usize) / std::mem::size_of::<libc::pid_t>();
+    let has_other = pids[..count.min(pids.len())]
+        .iter()
+        .any(|&p| p > 0 && p != pg);
+    Some(has_other || count > pids.len())
+}
+
+#[cfg(target_os = "linux")]
+fn other_live_in_process_group(pgid: u32) -> Option<bool> {
+    let pg = i64::from(pgid);
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_num) = name.to_str().and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        if pid_num == pg {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        if let Some(pgrp) = fields.next().and_then(|s| s.parse::<i64>().ok()) {
+            if pgrp == pg {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn other_live_in_process_group(_pgid: u32) -> Option<bool> {
+    None
+}
+
 /// Gracefully interrupt an in-flight mutating action that exceeded its safety ceiling (`A1`):
 /// verify the leader is still an un-reaped child via `WNOWAIT` (if `ECHILD`, fail without
-/// signalling `-pgid`), send `SIGTERM` to the entire process group first, wait out `grace` so
-/// the leader and any descendants (such as `ssh` children) can exit cleanly, then `SIGKILL`
-/// `-pgid` while `child` is still un-reaped (`pgid` reserved) and reap the leader.
+/// signalling `-pgid`), send `SIGTERM` to the entire process group first, wait up to `grace`
+/// (ending early as soon as both the leader and every descendant in `-pgid` have exited), then
+/// `SIGKILL` `-pgid` while `child` is still un-reaped (`pgid` reserved) and reap the leader.
 fn terminate_and_reap_mutation_child(
     child: &mut std::process::Child,
     pid: u32,
@@ -4261,10 +4392,15 @@ fn terminate_and_reap_mutation_child(
         signal_process_group(pid, libc::SIGTERM);
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
-            if let Err(e) = child_exited_without_reaping(pid) {
-                if e.raw_os_error() == Some(libc::ECHILD) {
-                    return Err(e);
+            match child_exited_without_reaping(pid) {
+                Ok(true) => {
+                    if other_live_in_process_group(pid) == Some(false) {
+                        break;
+                    }
                 }
+                Ok(false) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(e),
+                Err(_) => {}
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -11597,7 +11733,7 @@ mod tests {
                        *' --dry-run '*) sleep 0.45; echo 'dry-run too slow' ;;\n\
                        *' 8d '*)\n\
                          echo 'real ssh error: permission denied' >&2\n\
-                         (sleep 0.45) &\n\
+                         (echo 'late grandchild noise' >&2; sleep 0.35; echo 'very late noise' >&2) &\n\
                          exit 1\n\
                          ;;\n\
                        *' 7d '*)\n\
@@ -11654,19 +11790,54 @@ mod tests {
         );
         assert!(backup_reply.text.len() <= MAX_PRUNE_PREVIEW_BYTES + 256);
 
-        // 3. `ssh ControlPersist`-style grandchild holding stderr open after leader exits:
-        //    temp-file capture returns the REAL stderr immediately without blocking on EOF.
+        // 3. `ssh ControlPersist`-style grandchild holding stderr open and writing AFTER leader
+        //    exits: `O_APPEND` + `pread` keeps the real error text intact and never blocks on EOF.
         let ssh_start = Instant::now();
         let ssh_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 8");
         assert!(
             ssh_reply.is_err() && ssh_reply.text.contains("real ssh error: permission denied"),
-            "held-open grandchild stderr must still yield the real error text, got: {ssh_reply:?}"
+            "held-open grandchild writing to stderr must keep real error text intact, got: {ssh_reply:?}"
         );
         assert!(
             ssh_start.elapsed() < Duration::from_millis(350),
             "held-open grandchild stderr must not block waiting for pipe EOF (took {:?})",
             ssh_start.elapsed()
         );
+
+        // 3b. Direct `MutationCaptureFile` invariant: `O_APPEND` + `pread` leaves the shared
+        //     offset untouched so late writes through a cloned child fd never overwrite byte 0,
+        //     and `read_tail_capped` keeps the LAST 8 KiB of stderr.
+        {
+            use std::io::Write as _;
+            let cap = MutationCaptureFile::create("pread-append").unwrap();
+            let mut child_end = cap.file.try_clone().unwrap();
+            writeln!(child_end, "FIRST_ERROR_LINE").unwrap();
+            assert_eq!(
+                cap.read_tail_capped(MAX_PRUNE_PREVIEW_BYTES),
+                "FIRST_ERROR_LINE\n"
+            );
+            // Late write after a read MUST append at EOF, never overwrite byte 0!
+            writeln!(child_end, "LATE_GRANDCHILD_LINE").unwrap();
+            assert_eq!(
+                cap.read_head_capped(MAX_PRUNE_PREVIEW_BYTES),
+                "FIRST_ERROR_LINE\nLATE_GRANDCHILD_LINE\n"
+            );
+
+            let big_err = MutationCaptureFile::create("tail-8k").unwrap();
+            let mut big_writer = big_err.file.try_clone().unwrap();
+            writeln!(big_writer, "EARLY_STDERR_0").unwrap();
+            for i in 0..400 {
+                writeln!(big_writer, "intermediate-noise-line-{i:04}-padding-padding").unwrap();
+            }
+            writeln!(big_writer, "FINAL_FATAL_ERROR").unwrap();
+            let tail = big_err.read_tail_capped(MAX_PRUNE_PREVIEW_BYTES);
+            assert!(tail.contains("earlier stderr omitted"), "tail={tail}");
+            assert!(tail.contains("FINAL_FATAL_ERROR"), "tail={tail}");
+            assert!(
+                !tail.contains("EARLY_STDERR_0"),
+                "tail should drop earliest bytes"
+            );
+        }
 
         // 4. Mutation exceeding `mutation_timeout` (450 ms safety ceiling):
         //    - Worker stays unblocked for concurrent control verbs while it runs.
@@ -11786,10 +11957,14 @@ mod tests {
         );
         let _ = sd_rx.recv_timeout(Duration::from_secs(2));
 
-        // 6. ECHILD safety: once a child has been reaped, `terminate_and_reap_mutation_child`
-        //    returns `Err(ECHILD)` without signalling `-pgid`.
+        // 6. ECHILD safety + early grace exit:
+        //    - Once a child has been reaped, `terminate_and_reap_mutation_child` returns
+        //      `Err(ECHILD)` without signalling `-pgid`.
+        //    - When a leader catches SIGTERM and its process group exits cleanly, the grace wait
+        //      ends early (well under the 3 s grace ceiling).
         #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt as _;
             let mut short_child = Process::new("/bin/sh")
                 .arg("-c")
                 .arg("exit 0")
@@ -11805,6 +11980,27 @@ mod tests {
             assert!(
                 res.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(libc::ECHILD),
                 "reaped child must return ECHILD without signalling -pgid, got: {res:?}"
+            );
+
+            let ready_file = scratch.0.join("early-exit.ready");
+            let mut clean_cmd = Process::new("/bin/sh");
+            clean_cmd
+                .arg("-c")
+                .arg(format!(
+                    "trap 'exit 0' TERM; echo ready > '{}'; sleep 10 & wait $!",
+                    ready_file.display()
+                ))
+                .process_group(0);
+            let mut clean_child = clean_cmd.spawn().unwrap();
+            let clean_pid = clean_child.id();
+            assert!(wait_until(STUB_WAIT, || ready_file.exists()));
+            let t0 = Instant::now();
+            terminate_and_reap_mutation_child(&mut clean_child, clean_pid, Duration::from_secs(3))
+                .unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_millis(800),
+                "grace wait should end early once process group exits (took {:?})",
+                t0.elapsed()
             );
         }
 
