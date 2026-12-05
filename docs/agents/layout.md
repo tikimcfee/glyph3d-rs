@@ -147,6 +147,22 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `glyph_scene`, layout dispatch, `repo`, `library` or `agents`.
     `text_scene::StagedText` stays in `native` because it carries
     `LayoutController`.
+  - `crates/glyph-layout` — the parallel layout engine (`layout_hyper/`:
+    Pass 1 prepass, Pass 2 host & Derived device-slot emission into host
+    blocks, chunking, pagination, tab stops, cluster resolution, rederivation),
+    `layout` (`LayoutEngine` dispatch + `types` re-export), the self-contained
+    `repo` modules (`walk`, `params`, `cull_blocks`, `rederive`, `Strategy`,
+    `LoadStats`, `PrefetchedRepo`, `prefetch_repo`, `tile_views`,
+    `place_views`), `hyper_oracle` and `fixture` (the oracle tooling the
+    `reference-port` and `hyper-oracle` gates invoke through `native`'s CLI).
+    Re-exported by `native` as `crate::layout`, `crate::layout_hyper`,
+    `crate::hyper_oracle`, `crate::fixture`, and through `native/src/repo.rs`
+    (which keeps the `RepoLoad`/`load_repo*`/`into_staged` orchestration
+    alongside `LayoutController` and `StagedText`). Pure host crate — no `wgpu`
+    feature (`glyph-gpu` is bare host-side `budget` only); `clap` `ValueEnum`
+    derives on `Strategy`/`RepoLayoutMode` sit behind its optional `clap`
+    feature. Must not depend on `wgpu`, `winit`, `egui`, `glyph_scene`,
+    `library`, `layout_stack`, `spatial_scene` or `agents`.
   - `crates/glyph-library` — the 3D library layout scheme (`--layout-mode
     library`), lifted out of `native/src/library*` and re-exported by
     `native/src/library.rs`: `book` (deck/splay slot laws, splay grid,

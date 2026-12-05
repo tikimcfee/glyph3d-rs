@@ -144,6 +144,10 @@ The full map, with each crate's history and contracts, is
     `FrameData`, `layout_types`, `views`, `seam`). `glyph-text`, `glyph-config`,
     `glyph-field` and `glyph-scene-graph` only: no wgpu, winit, egui, clap,
     scene, layout engine, repo, library or agents.
+  - `glyph-layout`: `HyperLayout` (`layout_hyper`), `LayoutEngine` dispatch,
+    `repo` walk/params/cull-blocks/rederive/prefetch/tiling, `hyper_oracle`,
+    and `fixture`. No wgpu, winit, egui, scene, library, `layout_stack` or
+    agents; `clap` behind its optional `clap` feature.
   - `glyph-library`: the 3D library layout scheme (`book`, `plan`, `runtime`,
     `seated_rows`). `glyph-scene-data`, `glyph-config` (bare) and
     `glyph-scene-graph` only: no wgpu, winit, egui, clap, bevy, scene, layout
