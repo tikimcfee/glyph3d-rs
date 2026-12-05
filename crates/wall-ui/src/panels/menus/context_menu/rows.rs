@@ -1,6 +1,5 @@
 //! Menu frame, header, separator, plain action, choice-chip, and hold-to-close row widgets.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 use wall_core::menu::{ChoiceOption, MenuItem, SizeEdit};
@@ -461,33 +460,8 @@ pub(super) fn draw_hold_row(
         mark_color,
     );
     if progress > 0.0 {
-        paint_hold_ring(ui.painter(), mark_rect.center(), 7.5, progress);
+        crate::panels::paint_hold_ring(ui.painter(), mark_rect.center(), 7.5, progress);
     }
-}
-
-fn paint_hold_ring(painter: &egui::Painter, center: egui::Pos2, radius: f32, progress: f32) {
-    let track_color = egui::Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, 48);
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.4, track_color));
-
-    let clamped = progress.clamp(0.0, 1.0);
-    if clamped <= 0.0 {
-        return;
-    }
-    let steps = ((clamped * 32.0).ceil() as usize).max(2);
-    let mut points = Vec::with_capacity(steps + 1);
-    for step in 0..=steps {
-        let t = (step as f32 / steps as f32) * clamped;
-        let angle = -FRAC_PI_2 + t * TAU;
-        let (sin_a, cos_a) = angle.sin_cos();
-        points.push(egui::pos2(
-            center.x + radius * cos_a,
-            center.y + radius * sin_a,
-        ));
-    }
-    painter.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(1.6, REFUSED_COLOR),
-    ));
 }
 
 #[cfg(test)]

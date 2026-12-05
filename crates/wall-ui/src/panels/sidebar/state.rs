@@ -130,6 +130,9 @@ pub struct SidebarState {
     pub(super) drag_offset: Option<egui::Vec2>,
     /// Active hold-to-close press `(terminal_id, start_time_secs)`.
     pub(super) hold_close: Option<(String, f64)>,
+    /// Latched when a hold-to-close completes so keeping primary down past
+    /// completion does not restart a second hold until pointer release.
+    pub(super) hold_close_latched: bool,
     /// Last rendered panel bounding box when open.
     pub last_rect: Option<egui::Rect>,
     /// Header drag hit rectangle when open.
@@ -178,6 +181,7 @@ impl SidebarState {
             fold_state: HashMap::new(),
             drag_offset: None,
             hold_close: None,
+            hold_close_latched: false,
             last_rect: None,
             header_drag_rect: None,
             dock_btn_rects: [None; 4],

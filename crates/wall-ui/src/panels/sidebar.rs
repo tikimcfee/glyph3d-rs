@@ -69,6 +69,7 @@ pub fn show(
     if !state.open {
         state.drag_offset = None;
         state.hold_close = None;
+        state.hold_close_latched = false;
         state.last_rect = None;
         state.header_drag_rect = None;
         state.dock_btn_rects = [None; 4];
@@ -450,6 +451,9 @@ pub fn show(
                 out,
             );
         });
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        state.hold_close_latched = false;
+    }
 }
 
 #[cfg(test)]
@@ -952,5 +956,151 @@ mod tests {
         );
         assert_eq!(out, vec!["wall.sidebar close"]);
         assert!(!state.open);
+    }
+
+    #[test]
+    fn hold_close_fires_once_and_latches_until_pointer_release() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let vp_size = egui::vec2(1280.0, 800.0);
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, vp_size);
+        let mut state = SidebarState::new(true, DockSide::Left);
+        let input = sample_sidebar_input(vp, SidebarMode::Group);
+        let mut out = Vec::new();
+
+        // Warm up layout so row rects are populated.
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(0.0),
+                ..egui::RawInput::default()
+            },
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        let t2_y = state.term_row_rects["t2"].center().y;
+        let close_pos = egui::pos2(232.0, t2_y);
+
+        let pass =
+            |t: f64, events: Vec<egui::Event>, state: &mut SidebarState, out: &mut Vec<String>| {
+                crate::ui::headless_pass(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        time: Some(t),
+                        events,
+                        ..egui::RawInput::default()
+                    },
+                    |ui| show(ui.ctx(), state, &input, out),
+                )
+            };
+
+        // Settle layout + hover tooltip animation before pressing so
+        // `repaint_delay` reflects only our hold-close timer.
+        let _ = pass(
+            0.1,
+            vec![egui::Event::PointerMoved(close_pos)],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(0.4, vec![], &mut state, &mut out);
+        let _ = pass(0.8, vec![], &mut state, &mut out);
+
+        // Press at t = 1.0 s (close_hold_ms = 400 ms).
+        let _ = pass(
+            1.0,
+            vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        // Let egui's press-dismiss tooltip fade (~83 ms) settle, then sample mid-hold at t = 1.25 s:
+        // actively repainting (<= 16 ms cadence) and faint track ring drawn.
+        let _ = pass(1.10, vec![], &mut state, &mut out);
+        let mid = pass(1.25, vec![], &mut state, &mut out);
+        assert!(out.is_empty());
+        let mid_delay = mid
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            mid_delay <= Duration::from_millis(16),
+            "expected <= 16ms repaint cadence while holding, got {mid_delay:?}"
+        );
+        let want_track = crate::panels::hold_ring_track_color();
+        let has_track = mid.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Circle(c) => c.stroke.color == want_track,
+            egui::Shape::Vec(v) => v
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Circle(c) if c.stroke.color == want_track)),
+            _ => false,
+        });
+        assert!(
+            has_track,
+            "expected faint #e5534b alpha-48 track ring while holding"
+        );
+
+        // Complete at t = 1.45 s: fires once.
+        let _ = pass(1.45, vec![], &mut state, &mut out);
+        assert_eq!(out, vec!["wall.close t2"]);
+
+        // Keep holding past another full hold_ms (1.6 s, 2.0 s, 2.5 s): must NOT restart,
+        // must NOT fire again, and must stop requesting repaints once settled.
+        out.clear();
+        let mut last_delay = Duration::ZERO;
+        for t in [1.6, 2.0, 2.5] {
+            let held = pass(t, vec![], &mut state, &mut out);
+            assert!(
+                out.is_empty(),
+                "latched hold must not fire again at t={t}, got {out:?}"
+            );
+            assert!(
+                state.hold_close.is_none(),
+                "latched hold must not restart hold_close at t={t}"
+            );
+            last_delay = held
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+        }
+        assert!(
+            last_delay >= Duration::from_secs(3600),
+            "latched hold must stop requesting repaints, got {last_delay:?}"
+        );
+
+        // Release pointer at t = 2.6 s, then press and hold again: fires once more.
+        let _ = pass(
+            2.6,
+            vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(
+            3.0,
+            vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+            &mut out,
+        );
+        let _ = pass(3.45, vec![], &mut state, &mut out);
+        assert_eq!(out, vec!["wall.close t2"]);
     }
 }
