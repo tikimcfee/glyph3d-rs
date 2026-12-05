@@ -177,6 +177,22 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     (`the_tree_resolves_the_rows_bevy_composed`) stays in
     `native/src/library.rs` beside the shim, and the GPU offscreen region
     integration test stays in `native/tests/library_regions.rs`.
+  - `crates/agent-scene` — the Agent Carrel and 3D spatial scene subsystem,
+    lifted out of `native/src/` and re-exported by `native/src/lib.rs`
+    (`revision`, `spatial_scene`) and `native/src/agent_transcript.rs`:
+    `revision` ($R(n)$ multi-edit file revision engine and patch algebra:
+    `engine`, `patch`, `types`), `spatial_scene` (Bevy ECS 3D spatial scene
+    graph: `agent_carrel`, `alignment`, `deck`, `query`, `spawner`, `sync`,
+    `turn_card`, `workdesk`), and `agent_transcript`'s pure event/beat model
+    (`events`, `types`, `LoadedSession`, hidden `test_stream` for tests).
+    Pure host logic — no `wgpu` feature; depends only on `glyph-scene-data`,
+    `glyph-config` (bare), `bevy_ecs`, `bevy_transform`, `glam`, `log`,
+    `serde`, and `serde_json`. Must not depend on `wgpu`, `winit`, `egui`,
+    `clap`, `glyph-layout`, `glyph-library`, `glyph_scene`, `layout_stack`,
+    `cli`, `launch_config`, or wall crates. `agent_transcript/agent_cli.rs`
+    (launch-config adapter) and `agent_transcript/staging.rs` (builds
+    `LayoutController` + `StagedText`, moving to `glyph-engine` in F6), plus
+    their 8 tests, stay in `native/src/agent_transcript/`.
   - `crates/wall-render` — the terminal wall's render set, lifted out of
     `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji
