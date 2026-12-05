@@ -26,6 +26,8 @@ glyph-scene-data = { path = "../crates/glyph-scene-data" }
 glyph-layout = { path = "../crates/glyph-layout", features = ["clap"] }
 # 3D library layout scheme (books, shelves, rolodex volumes, animated easing).
 glyph-library = { path = "../crates/glyph-library" }
+# The glyph engine: scenes, layout stacks, repo loads, relayout, staging, offscreen.
+glyph-engine = { path = "../crates/glyph-engine", default-features = false }
 # Agent Carrel & 3D spatial scene subsystem (transcript events, R(n) revisions, Bevy ECS spatial scene).
 agent-scene = { path = "../crates/agent-scene" }
 # The glyph field, split by render mode (2026-10): the mode-neutral contract
@@ -141,7 +143,7 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # removed on 2026-12-04); the binary then
 # refuses to render. `--no-default-features` is that build, with no wgpu,
 # winit or egui in its tree.
-wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "wall-render/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
+wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "wall-render/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
 windowed = ["wgpu", "dep:winit", "dep:objc2-foundation", "dep:wall-app"]

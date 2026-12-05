@@ -269,13 +269,8 @@ impl LaunchConfig {
     }
 }
 
-/// The user's home directory: `$HOME`, else `%USERPROFILE%` (Windows).
-pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
+/// The user's home directory (`agent-scene`'s, re-exported).
+pub use agent_scene::agent_transcript::agent_cli::home_dir;
 
 /// Expand a leading `~` or `~/` to the home directory.
 pub fn expand_home(path: &Path) -> PathBuf {
@@ -356,7 +351,7 @@ mod tests {
         );
 
         // The dirs reach rmuxai as its app config, key for key, "" included.
-        let agent = crate::agent_transcript::AgentCli::from_launch_config(&cfg)
+        let agent = crate::agent_transcript::agent_cli_from_launch_config(&cfg)
             .expect("the app config writes");
         assert_eq!(agent.program, PathBuf::from("/opt/rmuxai/agent"));
         let written =
@@ -376,7 +371,7 @@ mod tests {
                 .contains("--backend-config"),
             "the app config goes before the subcommand"
         );
-        let bare = crate::agent_transcript::AgentCli::from_launch_config(&LaunchConfig::default())
+        let bare = crate::agent_transcript::agent_cli_from_launch_config(&LaunchConfig::default())
             .unwrap();
         assert_eq!(
             (bare.program, bare.app_config),

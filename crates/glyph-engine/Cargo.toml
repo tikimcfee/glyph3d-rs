@@ -1,0 +1,52 @@
+[package]
+name = "glyph-engine"
+version = "0.1.0"
+edition = "2021"
+description = "The glyph engine: the 3D glyph scene, layout stacks, repository loads, relayout, text and agent-session staging, the op stream, the scene builders and the offscreen driver; no CLI, launch config or window."
+
+[features]
+default = ["wgpu"]
+# The wgpu renderer: the scene's GPU side, the field's draw and the offscreen
+# driver. Off, the crate is the engine's host side alone (scenes, layout,
+# picks and verbs, the frame), with no wgpu in its tree.
+wgpu = [
+    "dep:wgpu",
+    "dep:wgpu-profiler",
+    "dep:pollster",
+    "glyph-text/wgpu",
+    "glyph-config/wgpu",
+    "glyph-gpu/wgpu",
+    "glyph-field/wgpu",
+    "glyph-field-derived/wgpu",
+]
+
+[dependencies]
+agent-scene = { path = "../agent-scene" }
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-field = { path = "../glyph-field", default-features = false }
+glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
+glyph-gpu = { path = "../glyph-gpu", default-features = false }
+glyph-layout = { path = "../glyph-layout" }
+glyph-library = { path = "../glyph-library" }
+glyph-scene-data = { path = "../glyph-scene-data" }
+glyph-scene-graph = { path = "../glyph-scene-graph" }
+glyph-text = { path = "../glyph-text", default-features = false }
+bevy_ecs = { version = "0.20.0-rc.2", default-features = false, features = ["std"] }
+bevy_transform = { version = "0.20.0-rc.2", default-features = false, features = ["std", "bevy-support"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+image = "0.25"
+log = "0.4"
+rayon = "1.10"
+serde_json = "1"
+tracing = "0.1"
+wgpu = { version = "30", optional = true }
+wgpu-profiler = { version = "0.28", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[dev-dependencies]
+# Validate the engine's WGSL with the exact naga version wgpu 30 bundles.
+naga = { version = "30", features = ["wgsl-in"] }
+
+[lints]
+workspace = true

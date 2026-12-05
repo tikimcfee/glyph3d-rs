@@ -378,7 +378,7 @@ pub fn parse_cli_from(matches: clap::ArgMatches) -> Result<Cli, String> {
             crate::config::install(cfg.settings.clone())
                 .map_err(|e| format!("launch config '{}': {e}", path.display()))?;
         }
-        cli.agent = crate::agent_transcript::AgentCli::from_launch_config(&cfg)
+        cli.agent = crate::agent_transcript::agent_cli_from_launch_config(&cfg)
             .map_err(|e| format!("launch config '{}': {e}", path.display()))?;
         merge_launch_config(&mut cli, &matches, cfg);
     }

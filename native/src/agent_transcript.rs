@@ -11,21 +11,58 @@
 //! - [`staging`]: beats and file revisions staged as glyph records.
 //!
 //! The first three are UI-free: the terminal launcher, the F7 session
-//! browser and any other view call the same functions.
+//! browser and any other view call the same functions. They and
+//! [`load_session`] are `agent-scene`'s, [`staging`] is `glyph-engine`'s; this
+//! module re-exports them beside [`agent_cli_from_launch_config`], which reads
+//! the launch config only this crate knows.
 
-pub mod agent_cli;
-pub mod staging;
+use std::path::PathBuf;
 
-#[cfg(test)]
-mod tests;
+use crate::launch_config::LaunchConfig;
 
-pub use agent_cli::AgentCli;
 pub use agent_scene::agent_transcript::*;
-pub use staging::{stage_agent_session, stage_agent_session_with_options};
+pub use glyph_engine::staging;
+pub use glyph_engine::staging::{stage_agent_session, stage_agent_session_with_options};
 
-/// Read one session through `agent transcript` and build its revisions.
-pub fn load_session(agent: &AgentCli, session: &str) -> Result<LoadedSession, String> {
-    let session = agent.transcript(session)?;
-    let engine = crate::revision::RevisionEngine::for_session(&session);
-    Ok(std::sync::Arc::new((session, engine)))
+/// The `agent` a launch config names (else `agent` on PATH), with its
+/// session directories, if it sets any, written into an rmuxai app
+/// config in the temp dir, named by its content's hash so two
+/// renderers with different configs never share one.
+pub fn agent_cli_from_launch_config(cfg: &LaunchConfig) -> Result<AgentCli, String> {
+    let mut cli = AgentCli::new(
+        cfg.agent_binary
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("agent")),
+    );
+    let mut dirs = serde_json::Map::new();
+    for (key, dir) in [
+        ("claude_projects_dir", &cfg.claude_projects_dir),
+        ("agy_brain_dir", &cfg.agy_brain_dir),
+        ("kimi_sessions_dir", &cfg.kimi_sessions_dir),
+    ] {
+        if let Some(dir) = dir {
+            // As written: rmuxai expands a leading `~` itself.
+            dirs.insert(
+                key.to_string(),
+                serde_json::Value::String(dir.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    if dirs.is_empty() {
+        return Ok(cli);
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(dirs))
+        .expect("a JSON map serializes");
+    let hash = json.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    });
+    let path = std::env::temp_dir().join(format!("glyph3d-rmuxai-{hash:016x}.json"));
+    std::fs::write(&path, json).map_err(|e| {
+        format!(
+            "could not write the agent CLI's app config {}: {e}",
+            path.display()
+        )
+    })?;
+    cli.app_config = Some(path);
+    Ok(cli)
 }

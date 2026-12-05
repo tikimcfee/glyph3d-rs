@@ -1854,6 +1854,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-engine"
+version = "0.1.0"
+dependencies = [
+ "agent-scene",
+ "bevy_ecs",
+ "bevy_transform",
+ "bytemuck",
+ "glam",
+ "glyph-config",
+ "glyph-field",
+ "glyph-field-derived",
+ "glyph-gpu",
+ "glyph-layout",
+ "glyph-library",
+ "glyph-scene-data",
+ "glyph-scene-graph",
+ "glyph-text",
+ "image",
+ "log",
+ "naga",
+ "pollster",
+ "rayon",
+ "serde_json",
+ "tracing",
+ "wgpu",
+ "wgpu-profiler",
+]
+
+[[package]]
 name = "glyph-field"
 version = "0.1.0"
 dependencies = [
@@ -1988,6 +2017,7 @@ dependencies = [
  "encase",
  "glam",
  "glyph-config",
+ "glyph-engine",
  "glyph-field",
  "glyph-field-derived",
  "glyph-font",

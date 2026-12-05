@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, ValueEnum};
 
 use crate::agent_transcript::agent_cli::{describe_dirs, nest_subagents};
-use crate::agent_transcript::{AgentCli, SessionInfo};
+use crate::agent_transcript::SessionInfo;
 use crate::cli::Cli;
 use crate::launch_config::{value_name, LaunchConfig};
 
@@ -568,10 +568,12 @@ impl Launcher {
     /// A listing that fails says why in the status line and the sidebar.
     pub fn sessions(&mut self) -> &[SessionInfo] {
         if self.sessions.is_none() {
-            let listed = AgentCli::from_launch_config(&self.cfg).and_then(|agent| {
-                self.session_dirs_report = describe_dirs(&agent.dirs()?);
-                agent.sessions()
-            });
+            let listed = crate::agent_transcript::agent_cli_from_launch_config(&self.cfg).and_then(
+                |agent| {
+                    self.session_dirs_report = describe_dirs(&agent.dirs()?);
+                    agent.sessions()
+                },
+            );
             let found = match listed {
                 Ok(all) => nest_subagents(&all)
                     .into_iter()

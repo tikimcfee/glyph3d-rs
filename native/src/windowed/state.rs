@@ -1237,7 +1237,7 @@ impl WindowState {
                     // Listed by rmuxai (`agent sessions --json`, and where it
                     // looked: `--dirs`), read again on ⟳.
                     let list_sessions = |report: &mut Result<String, String>| -> Result<Vec<crate::agent_transcript::SessionInfo>, String> {
-                        let agent = crate::agent_transcript::AgentCli::from_launch_config(
+                        let agent = crate::agent_transcript::agent_cli_from_launch_config(
                             &crate::launch_config::LaunchConfig::load_or_default(),
                         )?;
                         *report = agent.dirs().map(|d| crate::agent_transcript::agent_cli::describe_dirs(&d));
@@ -1359,7 +1359,7 @@ impl WindowState {
                                                 }
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if ui.button("▶ Load").clicked() {
-                                                        let loaded = crate::agent_transcript::AgentCli::from_launch_config(
+                                                        let loaded = crate::agent_transcript::agent_cli_from_launch_config(
                                                             &crate::launch_config::LaunchConfig::load_or_default(),
                                                         )
                                                         .and_then(|agent| {
