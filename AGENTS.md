@@ -25,10 +25,13 @@ another thread's uncommitted edits fail your checks and tell you nothing about y
 change. Work in `.claude/worktrees/<name>` on a branch of your own
 (`git worktree add .claude/worktrees/<name> -b <branch> main`). Each worktree builds
 into its own `<worktree>/target`; don't set `CARGO_TARGET_DIR`. `cargo glyph`
-ignores it and tests `<checkout>/target` (renderer, stamps, scratch), and one
-shared by concurrent worktrees has produced false failures (E0460 on
-`glyph-font`). Seed a new worktree's `target/` from a warm one with a
-copy-on-write clone (`cp -c -R` on macOS, `cp --reflink` on Linux).
+tests `<checkout>/target` (renderer, stamps, scratch) and refuses to run when
+`CARGO_TARGET_DIR` names anything else, and one shared by concurrent worktrees
+has produced false failures (E0460 on `glyph-font`). Seed a new worktree's
+`target/` from a warm one with a copy-on-write clone (`cp -c -R` on macOS,
+`cp --reflink` on Linux), then `touch` the worktree's tracked files: a unit
+cargo finds fresh keeps the paths it was built with (`env!("CARGO_MANIFEST_DIR")`
+and friends), so a test would read the other checkout's files.
 
 **Iterate narrow, land wide.**
 - Between edits run what you changed: `cargo test -p <crate> <filter>` or
