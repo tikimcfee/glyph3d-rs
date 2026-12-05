@@ -36,37 +36,9 @@ pub fn caption_of(target: &MenuTarget, state: &MenuState) -> String {
 }
 
 /// Format a tokenized wall verb invocation into a single router command line,
-/// quoting arguments that hold whitespace, quotes, or backslashes so
-/// `wall_core::router::CommandRouter` tokenizes them back losslessly.
+/// delegating to [`wall_core::router::format_verb_line`].
 pub fn format_verb(parts: &[String]) -> String {
-    parts
-        .iter()
-        .map(|part| quote_verb_token(part))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn quote_verb_token(token: &str) -> String {
-    let needs_quotes = token.is_empty()
-        || token
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\'));
-    if !needs_quotes {
-        return token.to_owned();
-    }
-    let mut quoted = String::with_capacity(token.len() + 2);
-    quoted.push('"');
-    for ch in token.chars() {
-        match ch {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            '\n' => quoted.push_str("\\n"),
-            '\t' => quoted.push_str("\\t"),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('"');
-    quoted
+    wall_core::router::format_verb_line(parts)
 }
 
 /// Data for an open context menu instance.

@@ -132,7 +132,10 @@ pub(super) fn mono_char_budget(avail_px: f32, font_px: f32) -> usize {
     ((avail_px / char_w).floor() as usize).clamp(8, 220)
 }
 
-/// Quote a single argument for a wall command line (`wall_core::commands::split_args`).
+/// Quote a single argument for fleet verb lines (`wall_agents::verbs::split_verb_words`) and
+/// human-readable CLI previews (`decisions.rs`); keeps its own contract (distinct from
+/// `wall_core::router::quote_verb_token`) because it lossily flattens `\n`/`\r` to spaces and
+/// quotes single quotes for single-line preview display.
 pub(super) fn quote_verb_arg(raw: &str) -> String {
     if !raw.is_empty()
         && !raw
