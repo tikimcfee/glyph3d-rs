@@ -2375,6 +2375,7 @@ impl App {
         let mut agents_changed = false;
         let mut agents_ui_relevant = false;
         let now_ms = self.now_ms();
+        let visible = self.is_window_visible();
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
             if agents.has_open_views(wall) {
                 if let Some(Terminals::Live(sessions)) = &self.terms {
@@ -2382,6 +2383,7 @@ impl App {
                 }
             }
             agents.set_topbar_badge_shown(!wall.fullscreen().active());
+            agents.set_visible(visible);
             agents_changed = agents.pump(wall, now_ms);
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
@@ -2410,6 +2412,41 @@ impl App {
         }
     }
 
+    /// Whether the host window is currently visible on screen (not occluded and not minimised or
+    /// zero-sized). Independent of key-window focus (`WindowEvent::Focused`).
+    fn is_window_visible(&self) -> bool {
+        window_is_visible(
+            self.occluded,
+            self.win.is_minimized_or_zero(),
+            self.gfx
+                .as_ref()
+                .is_some_and(|g| g.window.is_minimized() == Some(true)),
+        )
+    }
+
+    /// Push window visibility transitions to [`WallAgents`] immediately (without waiting for a
+    /// redraw) so minimising or occluding an idle wall tears down pixel-only feeds at once and
+    /// restoring visibility kicks off its single fresh read right away.
+    fn sync_agents_visibility(&mut self) {
+        let visible = self.is_window_visible();
+        let now_ms = self.now_ms();
+        let mut agents_changed = false;
+        if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
+            if agents.is_visible() == visible {
+                return;
+            }
+            agents.set_visible(visible);
+            agents_changed = agents.pump(wall, now_ms);
+            if let Some(msg) = agents.take_notice() {
+                wall.notify(&msg);
+            }
+        }
+        if agents_changed {
+            self.apply_effects();
+            self.ui_epoch += 1;
+        }
+    }
+
     fn resize(&mut self, width: u32, height: u32) {
         let Some(g) = &mut self.gfx else { return };
         let Some(sync) = self.win.on_resize(
@@ -2419,6 +2456,7 @@ impl App {
             g.renderer.style_mut(),
             self.wall.as_mut(),
         ) else {
+            self.sync_agents_visibility();
             return;
         };
         g.config.width = sync.physical_width;
@@ -2430,6 +2468,7 @@ impl App {
             sync.physical_width,
             sync.physical_height,
         );
+        self.sync_agents_visibility();
         self.apply_effects();
         self.redraw();
     }
@@ -4460,6 +4499,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Focused(focused) => self.focused(focused),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
+                self.sync_agents_visibility();
                 if occluded {
                     self.wakes
                         .redraw_armed
@@ -5476,6 +5516,21 @@ mod pointer_fidelity_tests {
         noticed.notice = Some("saved".to_string());
         assert!(!ui_frame_matches(&base, &noticed, false, false));
     }
+
+    #[test]
+    fn window_visibility_tracks_occlusion_and_minimise() {
+        assert!(window_is_visible(false, false, false));
+        assert!(!window_is_visible(true, false, false));
+        assert!(!window_is_visible(false, true, false));
+        assert!(!window_is_visible(false, false, true));
+        assert!(!window_is_visible(true, true, true));
+    }
+}
+
+/// Whether the host window is currently visible on screen (not occluded and not minimised or
+/// zero-sized). Independent of key-window focus (`WindowEvent::Focused`).
+fn window_is_visible(occluded: bool, minimized_or_zero: bool, window_minimized: bool) -> bool {
+    !occluded && !minimized_or_zero && !window_minimized
 }
 
 /// Whether two wall frames show the exact same `egui` panel chrome, ignoring
