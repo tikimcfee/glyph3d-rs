@@ -223,6 +223,8 @@ pub enum PaletteEffect {
     },
     /// Switch the palette into `Token` mode with an empty query.
     EnterToken,
+    /// Reject the current input with a message (keeps the palette open and runs nothing).
+    Error(String),
     /// Nothing to run (e.g. `Enter` on an empty match list).
     Noop,
 }
@@ -288,7 +290,13 @@ impl PaletteItem {
                     status.color()
                 }
             }
-            PaletteItemKind::Action { .. } => "#8ab4f8",
+            PaletteItemKind::Action { .. } => {
+                if self.dim {
+                    "#6b7383"
+                } else {
+                    "#8ab4f8"
+                }
+            }
             PaletteItemKind::Group { .. } => "#aeb7c6",
             PaletteItemKind::Terminal { .. } => {
                 if self.hidden {
@@ -733,8 +741,8 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
         && direct_token_input(trimmed_q).is_none()
         && !is_bare_token_command(trimmed_q)
     {
-        if let Ok(argv) = crate::router::tokenize_whitespace_line(trimmed_q) {
-            if !argv.is_empty() {
+        match crate::router::tokenize_whitespace_line(trimmed_q) {
+            Ok(argv) if !argv.is_empty() => {
                 listed.push(PaletteItem {
                     key: format!("action:run:{trimmed_q}"),
                     kind: PaletteItemKind::Action {
@@ -751,6 +759,25 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
                     dim: false,
                     score: 0,
                 });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                listed.insert(
+                    0,
+                    PaletteItem {
+                        key: format!("action:run-err:{trimmed_q}"),
+                        kind: PaletteItemKind::Action {
+                            id: "run-verb-error".to_string(),
+                            effect: PaletteEffect::Error(err.clone()),
+                        },
+                        label: trimmed_q.to_string(),
+                        detail: err,
+                        depth: 0,
+                        hidden: false,
+                        dim: true,
+                        score: 0,
+                    },
+                );
             }
         }
     }
@@ -911,7 +938,7 @@ impl Palette {
                 self.query.clear();
                 self.selected = 0;
             }
-            PaletteEffect::Run { .. } | PaletteEffect::Noop => {}
+            PaletteEffect::Run { .. } | PaletteEffect::Error(_) | PaletteEffect::Noop => {}
         }
         effect
     }
@@ -1217,5 +1244,52 @@ mod tests {
         assert!(is_bare_token_command("wall.token"));
         assert!(is_bare_token_command("  wall   TOKEN "));
         assert!(!is_bare_token_command("wall.token abc"));
+    }
+
+    #[test]
+    fn unclosed_quote_verb_shows_dim_error_row_and_refuses_on_submit() {
+        let mut snap = sample_snapshot();
+        // Even when a terminal's preview fuzzy-matches the typed verb line, the dim error row
+        // must take row 0 so Enter reports `unclosed quote` instead of running the terminal.
+        snap.terminals[0].preview = "wall.config focusForBot \"bot\"".to_string();
+
+        let mut pal = Palette::new(PaletteMode::Find);
+        pal.set_query("wall.config focusForBot \"");
+
+        let items = pal.items(&snap);
+        assert!(
+            items.len() >= 2,
+            "expected error row plus fuzzy-matched terminal: {items:?}"
+        );
+        assert_eq!(items[0].key, "action:run-err:wall.config focusForBot \"");
+        assert_eq!(items[0].detail, "unclosed quote");
+        assert!(items[0].dim);
+        assert_eq!(items[0].label_color(), "#6b7383");
+
+        assert_eq!(
+            pal.submit(&snap),
+            PaletteEffect::Error("unclosed quote".to_string())
+        );
+        assert_eq!(
+            pal.choose_at(&snap, 0),
+            PaletteEffect::Error("unclosed quote".to_string())
+        );
+
+        // Closing the quote restores the normal runnable verb row with the empty value preserved.
+        pal.set_query("wall.config focusForBot \"\"");
+        let closed_items = pal.items(&snap);
+        let run_row = closed_items
+            .iter()
+            .find(|i| i.key == "action:run:wall.config focusForBot \"\"")
+            .expect("closed quote should produce run-verb row");
+        assert!(!run_row.dim);
+        assert_eq!(run_row.detail, "run command");
+        assert_eq!(
+            choose_item(run_row),
+            PaletteEffect::Run {
+                cmd: vec!["wall.config".into(), "focusForBot".into(), String::new()],
+                close: true,
+            }
+        );
     }
 }

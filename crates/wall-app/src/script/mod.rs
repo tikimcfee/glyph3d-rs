@@ -202,7 +202,11 @@ pub fn parse_script_line(line: &str) -> Option<Result<ScriptCommand, String>> {
     let argv = match CommandRouter::<()>::parse_line(line) {
         Ok(argv) => argv,
         Err(err) => {
-            let first = line.split_whitespace().next().unwrap_or("");
+            let first = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
             if first.starts_with("app.") {
                 return Some(Err(err));
             }

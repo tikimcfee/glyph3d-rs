@@ -56,7 +56,11 @@ impl App {
             let argv = match wall_core::router::CommandRouter::<()>::parse_line(&line) {
                 Ok(argv) => argv,
                 Err(err) => {
-                    let first = line.split_whitespace().next().unwrap_or("");
+                    let first = line
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"');
                     if first.starts_with("app.") || matches!(first, "wall.import" | "wall.hud") {
                         responder.send(format!("ERR: {err}"));
                         continue;

@@ -453,32 +453,147 @@ impl DecodedVerb {
     }
 }
 
+/// Parse a single token from `input` using [`split_verb_words`] quoting/escaping rules,
+/// returning `(word, untouched_remainder)` starting at the separating whitespace (or end of
+/// `input`), `Ok(None)` if `input` is all whitespace, or `Err("unclosed quote")` if that token
+/// has an unclosed `"`.
+fn split_first_verb_word(input: &str) -> Result<Option<(String, &str)>, String> {
+    let mut i = 0usize;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    if i >= input.len() {
+        return Ok(None);
+    }
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut saw_quote = false;
+    let mut escaped = false;
+    while i < input.len() {
+        let c = input[i..].chars().next().unwrap();
+        if escaped {
+            match c {
+                'n' => cur.push('\n'),
+                't' => cur.push('\t'),
+                other => cur.push(other),
+            }
+            escaped = false;
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '"' {
+            in_quote = !in_quote;
+            saw_quote = true;
+            i += c.len_utf8();
+            continue;
+        }
+        if c.is_whitespace() && !in_quote {
+            break;
+        }
+        cur.push(c);
+        i += c.len_utf8();
+    }
+    if in_quote {
+        return Err("unclosed quote".to_string());
+    }
+    if !cur.is_empty() || saw_quote {
+        Ok(Some((cur, &input[i..])))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Parse `<id> [--] <raw tail>` from the raw slice after `wall.friction.resolve`.
+///
+/// Only `<id>` (and an optional `--` delimiter token immediately after it) is parsed with quote
+/// rules; everything after `<id>` (or after `--`) is returned untouched so literal quotes,
+/// backslashes, and spacing in the note survive verbatim.
+fn split_friction_resolve_raw(after_verb: &str) -> Result<Option<(String, bool, &str)>, String> {
+    let Some((id, after_id)) = split_first_verb_word(after_verb)? else {
+        return Ok(None);
+    };
+    let trimmed_rest = after_id.trim_start();
+    if let Some(after_dd) = trimmed_rest.strip_prefix("--") {
+        if after_dd.is_empty() {
+            return Ok(Some((id, true, "")));
+        }
+        if let Some(next_ch) = after_dd.chars().next() {
+            if next_ch.is_whitespace() {
+                return Ok(Some((id, true, &after_dd[next_ch.len_utf8()..])));
+            }
+        }
+    }
+    let rest_after_sep = after_id
+        .chars()
+        .next()
+        .filter(|c| c.is_whitespace())
+        .map_or(after_id, |c| &after_id[c.len_utf8()..]);
+    Ok(Some((id, false, rest_after_sep)))
+}
+
 /// Decode a verb line, unwrapping a single `call <b64>` bundle so fleet and stream verbs work
 /// identically whether sent as a plain line or as a `call` bundle. Matches `CommandRouter`'s
 /// rule: nested `call`-in-`call` is NOT unwrapped (left for `CommandRouter` to refuse with
 /// `"ERR: call cannot wrap call"`).
 ///
 /// Rejects an unclosed `"` with `Err("unclosed quote")`, except inside the raw verbatim prose
-/// tail after `--` on `wall.decision.answer` / `wall.friction.resolve` (whose prefix options
-/// before `--` are still checked for unclosed quotes by [`split_before_double_dash`]).
+/// tail of `wall.decision.answer` (after `--`, with prefix options before `--` still checked by
+/// [`split_before_double_dash`]) and `wall.friction.resolve` (after `<id>` or `<id> --`, with
+/// `<id>` still checked by [`split_first_verb_word`]).
 fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
     let words = match split_verb_words(line) {
         Ok(words) => words,
         Err(err) => {
             let trimmed = line.trim();
-            let head_probe: Vec<String> = trimmed
-                .split_whitespace()
-                .take(3)
-                .map(str::to_owned)
-                .collect();
-            if let Some((canonical, head_len)) = match_fleet_action_verb(&head_probe) {
-                if matches!(canonical, "wall.decision.answer" | "wall.friction.resolve") {
-                    let after_verb = skip_verb_words(trimmed, head_len);
+            // Peel up to 3 leading verb words using real quote rules so an unclosed quote inside
+            // the verb name itself still fails loud, while a quoted verb name like
+            // `"wall.friction.resolve" 14 fixed 5" pipe` is still recognised.
+            let mut head_words = Vec::with_capacity(3);
+            let mut rest = trimmed;
+            let mut after_head = [""; 3];
+            for slot in &mut after_head {
+                match split_first_verb_word(rest) {
+                    Ok(Some((w, next_rest))) => {
+                        head_words.push(w);
+                        *slot = next_rest;
+                        rest = next_rest;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((canonical, head_len)) = match_fleet_action_verb(&head_words) {
+                let after_verb = after_head[head_len - 1];
+                if canonical == "wall.decision.answer" {
                     if let Ok((pre, tail)) = split_before_double_dash(after_verb) {
-                        let mut words = head_probe[..head_len].to_vec();
+                        let mut words = head_words[..head_len].to_vec();
                         words.extend(pre);
                         words.push("--".to_string());
                         words.push(tail.to_string());
+                        return Ok(DecodedVerb::RawLine {
+                            words,
+                            raw: trimmed.to_string(),
+                        });
+                    }
+                } else if canonical == "wall.friction.resolve" {
+                    if let Ok(Some((id, had_dd, tail))) = split_friction_resolve_raw(after_verb) {
+                        let mut words = head_words[..head_len].to_vec();
+                        words.push(id);
+                        if had_dd {
+                            words.push("--".to_string());
+                        }
+                        if !tail.is_empty() {
+                            words.push(tail.to_string());
+                        }
                         return Ok(DecodedVerb::RawLine {
                             words,
                             raw: trimmed.to_string(),
@@ -1245,39 +1360,17 @@ fn parse_fleet_action(
             // leading `-` intact): supports `<id> -- <verbatim>`, `<id> <verbatim raw tail>`,
             // `<id> "<quoted>"`, and `call` bundles with a single verbatim note argument.
             let (id_str, note): (String, String) = if let Some(after_verb) = raw_after_verb {
-                match split_before_double_dash(after_verb) {
-                    Ok((pre, tail)) => {
-                        if pre.len() != 1 {
-                            return Err(
-                                "usage: wall.friction.resolve <id> [--] <note...>".to_string()
-                            );
-                        }
-                        (pre[0].clone(), tail.to_string())
-                    }
-                    Err(SplitDoubleDashError::UnclosedQuote) => {
-                        return Err("unclosed quote".to_string());
-                    }
-                    Err(SplitDoubleDashError::MissingDelimiter) => {
-                        let Some(first) = args.first() else {
-                            return Err(
-                                "usage: wall.friction.resolve <id> [--] <note...>".to_string()
-                            );
-                        };
-                        let raw_rest = skip_verb_words(after_verb, 1);
-                        let rest_after_sep = raw_rest
-                            .chars()
-                            .next()
-                            .filter(|c| c.is_whitespace())
-                            .map_or(raw_rest, |c| &raw_rest[c.len_utf8()..]);
-                        let note_text =
-                            if args.len() == 2 && rest_after_sep.trim_start().starts_with('"') {
-                                args[1].clone()
-                            } else {
-                                rest_after_sep.to_string()
-                            };
-                        (first.clone(), note_text)
-                    }
-                }
+                let Some((id_str, had_dd, raw_tail)) = split_friction_resolve_raw(after_verb)?
+                else {
+                    return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                };
+                let note_text =
+                    if !had_dd && args.len() == 2 && raw_tail.trim_start().starts_with('"') {
+                        args[1].clone()
+                    } else {
+                        raw_tail.to_string()
+                    };
+                (id_str, note_text)
             } else {
                 let Some(first) = args.first() else {
                     return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
@@ -1784,6 +1877,36 @@ mod tests {
         assert_eq!(
             verbatim.words(),
             &["wall.decision.answer", "d1", "--", "use 5\" pipe"]
+        );
+        // `wall.friction.resolve` has an optional `--`: a lone quote in a `--`-less note
+        // (and after `--`, and with space-separated `wall friction resolve` or quoted head)
+        // must preserve the verbatim tail while an unclosed quote in `<id>` or the verb head
+        // still fails loud.
+        let fric_bare = decode_verb_line("wall.friction.resolve 14 fixed the 5\" pipe")
+            .expect("`--`-less friction note may contain a lone quote");
+        assert_eq!(
+            fric_bare.words(),
+            &["wall.friction.resolve", "14", "fixed the 5\" pipe"]
+        );
+        let fric_space = decode_verb_line("wall friction resolve 14 fixed the 5\" pipe")
+            .expect("space-form friction note may contain a lone quote");
+        assert_eq!(
+            fric_space.words(),
+            &["wall", "friction", "resolve", "14", "fixed the 5\" pipe"]
+        );
+        let fric_quoted_head = decode_verb_line("\"wall.friction.resolve\" 14 fixed the 5\" pipe")
+            .expect("quoted verb head with lone quote in `--`-less note");
+        assert_eq!(
+            fric_quoted_head.words(),
+            &["wall.friction.resolve", "14", "fixed the 5\" pipe"]
+        );
+        assert_eq!(
+            decode_verb_line("wall.friction.resolve \"14 fixed").unwrap_err(),
+            "unclosed quote"
+        );
+        assert_eq!(
+            decode_verb_line("\"wall.friction.resolve 14 fixed").unwrap_err(),
+            "unclosed quote"
         );
 
         assert_eq!(

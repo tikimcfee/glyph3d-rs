@@ -78,6 +78,8 @@ pub struct PaletteState {
     pub resize: ResizeState,
     /// Pending confirmation banner for a destructive verb submitted by a person.
     pub pending_confirm: Option<PaletteConfirm>,
+    /// Inline error banner shown when submitting malformed palette input (e.g. an unclosed quote).
+    pub error: Option<String>,
 }
 
 impl PaletteState {
@@ -93,6 +95,7 @@ impl PaletteState {
         self.wants_keyboard = true;
         self.last_pointer_pos = None;
         self.pending_confirm = None;
+        self.error = None;
     }
 
     /// Toggle the palette open (`Find` mode) or closed.
@@ -113,6 +116,7 @@ impl PaletteState {
         self.last_rect = None;
         self.item_count = 0;
         self.pending_confirm = None;
+        self.error = None;
     }
 
     /// Whether the palette wants keyboard events routed to `egui` rather than
@@ -208,6 +212,7 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
 fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Vec<String>) {
     match effect {
         PaletteEffect::Run { cmd, close } => {
+            state.error = None;
             if cmd.is_empty() {
                 if close {
                     state.close();
@@ -236,7 +241,13 @@ fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Ve
                 }
             }
         }
-        PaletteEffect::EnterRename { .. } | PaletteEffect::EnterToken | PaletteEffect::Noop => {}
+        PaletteEffect::Error(msg) => {
+            state.pending_confirm = None;
+            state.error = Some(msg);
+        }
+        PaletteEffect::EnterRename { .. } | PaletteEffect::EnterToken | PaletteEffect::Noop => {
+            state.error = None;
+        }
     }
 }
 
@@ -469,6 +480,7 @@ pub fn show(
                     });
                 if query_buf != state.palette.query {
                     state.pending_confirm = None;
+                    state.error = None;
                     state.palette.set_query(query_buf);
                 }
 
@@ -480,6 +492,26 @@ pub fn show(
                     egui::CornerRadius::ZERO,
                     egui::Color32::from_rgb(0x2a, 0x30, 0x3c),
                 );
+
+                // Inline error banner when submitting malformed input (e.g. unclosed quote).
+                if let Some(err) = state.error.as_deref() {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(0x36, 0x18, 0x1a))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(0xe5, 0x53, 0x4b),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((box_width - 24.0).max(80.0));
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
+                            );
+                        });
+                }
 
                 // Inline confirmation banner for destructive verbs submitted by a person.
                 if let Some(confirm) = state.pending_confirm.clone() {
@@ -707,6 +739,7 @@ pub fn show(
 
     // Handle Escape (`P-panels.md`: Escape cancels pending confirm, or clears the search then closes).
     if esc_pressed {
+        state.error = None;
         if state.pending_confirm.is_some() {
             state.pending_confirm = None;
         } else if state.palette.mode == PaletteMode::Find && !state.palette.query.is_empty() {
@@ -1136,5 +1169,38 @@ mod tests {
             ]
         );
         assert!(!state.open);
+    }
+
+    #[test]
+    fn palette_ui_unclosed_quote_shows_error_and_runs_nothing() {
+        let ctx = egui::Context::default();
+        let input = sample_input();
+        let vp = egui::vec2(1000.0, 700.0);
+
+        let mut state = PaletteState::default();
+        state.open_find();
+        state.palette.set_query("wall.config focusForBot \"");
+        let mut out = Vec::new();
+
+        // Enter on the dim `unclosed quote` row reports the error inline, runs nothing,
+        // and keeps the palette open so the user can fix the typo.
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert!(out.is_empty(), "unclosed quote must run nothing: {out:?}");
+        assert!(state.open, "palette should stay open after unclosed quote");
+        assert_eq!(state.error.as_deref(), Some("unclosed quote"));
+
+        // Escape clears the query and the inline error without closing the palette.
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Escape)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert!(state.open);
+        assert!(state.palette.query.is_empty());
+        assert_eq!(state.error, None);
     }
 }
