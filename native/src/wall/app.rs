@@ -324,6 +324,12 @@ struct App {
     /// True while waiting for initial `g3d-termd` startup (shows `"starting termd..."` notice).
     starting_termd: bool,
     occluded: bool,
+    /// OS window occlusion reported exclusively by `WindowEvent::Occluded` (supported on macOS,
+    /// iOS, and Web in winit 0.30; unsupported on Wayland/X11/Windows). Kept separate from
+    /// [`Self::occluded`] (which also reacts to swapchain `Cst::Timeout`/`Cst::Occluded` for
+    /// animation throttling) so a transient surface timeout never tears down the Fleet feed and
+    /// an idle Wayland/X11 wall can never get stuck hidden waiting for a redraw.
+    window_occluded: bool,
     wakes: Arc<WakeGate>,
     perf: super::perf::WallPerf,
     /// Active OS dead-key or IME preedit composition string (`WindowEvent::Ime(Ime::Preedit)`).
@@ -2412,11 +2418,12 @@ impl App {
         }
     }
 
-    /// Whether the host window is currently visible on screen (not occluded and not minimised or
-    /// zero-sized). Independent of key-window focus (`WindowEvent::Focused`).
+    /// Whether the host window is currently visible on screen (not OS-occluded and not minimised
+    /// or zero-sized). Independent of key-window focus (`WindowEvent::Focused`) and swapchain
+    /// `Cst::Timeout` / `Cst::Occluded` draw throttling.
     fn is_window_visible(&self) -> bool {
         window_is_visible(
-            self.occluded,
+            self.window_occluded,
             self.win.is_minimized_or_zero(),
             self.gfx
                 .as_ref()
@@ -4499,6 +4506,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Focused(focused) => self.focused(focused),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
+                self.window_occluded = occluded;
                 self.sync_agents_visibility();
                 if occluded {
                     self.wakes
@@ -4839,6 +4847,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         pending_termd: None,
         starting_termd: false,
         occluded: false,
+        window_occluded: false,
         wakes: Arc::new(WakeGate::default()),
         perf: super::perf::WallPerf::from_env(),
         ime_preedit: None,

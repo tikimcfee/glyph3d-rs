@@ -1193,6 +1193,11 @@ pub struct WallAgents {
     /// performs one `fresh: true` read for the wanted slices without stacking reads on rapid
     /// visibility flaps or waking on repeated pumps while visible.
     visible_gen: u64,
+    /// `AgentViewsEffect::ReadSession` requests emitted while hidden (e.g. `wall.agent.open`,
+    /// `wall.agent.earlier`, or a queued `WorkerEvent::Sessions` drained on the hiding pump).
+    /// Deferred instead of dropped so `AgentViews` streams never stick in `loading` /
+    /// `loading_earlier`, and flushed once visible again for sessions still bound to open views.
+    deferred_session_reads: Vec<(String, Option<i64>, u64)>,
     last_notice: Option<String>,
     #[cfg(test)]
     delivered_messages: Vec<(FleetMessage, bool)>,
@@ -1268,6 +1273,7 @@ impl WallAgents {
             topbar_badge_shown: false,
             visible: true,
             visible_gen: 0,
+            deferred_session_reads: Vec::new(),
             last_notice: None,
             #[cfg(test)]
             delivered_messages: Vec::new(),
@@ -1358,9 +1364,11 @@ impl WallAgents {
     /// minimised or zero-sized; independent of key-window focus).
     ///
     /// While hidden, pixel-only fleet demand drops so the existing stop path tears down idle
-    /// subprocesses; only non-visual demand (`bus_requested` and on-demand/running actions)
-    /// stays active. Transitions from hidden to visible arm one `fresh: true` read for the
-    /// wanted slices.
+    /// subprocesses; only pending non-visual demand (a hidden `wall.bus`/`wall.attach` awaiting
+    /// its first snapshot/error, and on-demand/running actions) stays active. Any prior
+    /// `bus_requested` flag from while visible is cleared on hide so attaching an agent never
+    /// pins `agent events` alive forever while hidden. Transitions from hidden to visible arm
+    /// one `fresh: true` read for the wanted slices.
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
             return;
@@ -1368,6 +1376,8 @@ impl WallAgents {
         self.visible = visible;
         if visible {
             self.visible_gen = self.visible_gen.wrapping_add(1);
+        } else {
+            self.bus_requested = false;
         }
     }
 
@@ -1588,7 +1598,14 @@ impl WallAgents {
                 error,
                 down_since,
             } = *upd;
+            let has_error = error.is_some();
             let reason = error.unwrap_or_default();
+            if !self.visible && self.bus_requested && (has_fresh_snapshot || has_error) {
+                // One-shot `wall.bus` / `wall.attach` invoked while hidden got its answer
+                // (snapshot or error): let the keep-alive lapse so the feed returns to zero
+                // processes instead of keeping `agent events` running while hidden.
+                self.bus_requested = false;
+            }
             if has_fresh_snapshot {
                 if let Some(snap) = snapshot {
                     if down_since.is_none() {
@@ -1849,7 +1866,10 @@ impl WallAgents {
         }
 
         // 8. Drain outbound AgentViewsEffects, forwarding IO commands to the worker and canvas/
-        //    scrollback effects to `wall`. Skip pixel-only session/transcript IO while hidden.
+        //    scrollback effects to `wall`. While hidden, skip `ListSessions`/`FollowSession`
+        //    (restore's `on_feed_up` + `restart_follows` cover them) and DEFER `ReadSession`
+        //    rather than dropping it so `AgentViews` streams never stick on `loading` /
+        //    `loading_earlier`.
         let mut outbound_cmds = Vec::new();
         for effect in self.views.drain_effects() {
             match effect {
@@ -1871,6 +1891,13 @@ impl WallAgents {
                             until,
                             tail_bytes,
                         });
+                    } else if !self
+                        .deferred_session_reads
+                        .iter()
+                        .any(|(sid, u, _)| sid == &session_id && *u == until)
+                    {
+                        self.deferred_session_reads
+                            .push((session_id, until, tail_bytes));
                     }
                 }
                 AgentViewsEffect::FollowSession {
@@ -1885,6 +1912,8 @@ impl WallAgents {
                     }
                 }
                 AgentViewsEffect::UnfollowSession { session_id } => {
+                    self.deferred_session_reads
+                        .retain(|(sid, _, _)| sid != &session_id);
                     outbound_cmds.push(WorkerCmd::UnfollowSession { session_id });
                 }
                 AgentViewsEffect::ScrollTerminal { id, target } => match target {
@@ -1934,6 +1963,26 @@ impl WallAgents {
                     self.last_notice = Some(message);
                 }
                 AgentViewsEffect::FootprintChanged { .. } | AgentViewsEffect::Redraw => {}
+            }
+        }
+        if !any_open_view {
+            self.deferred_session_reads.clear();
+        } else if self.visible && !self.deferred_session_reads.is_empty() {
+            let open_sids: HashSet<String> = wall
+                .model()
+                .order()
+                .iter()
+                .filter(|id| self.views.is_marked_open(id))
+                .filter_map(|id| self.views.resolved_session_of(id).map(str::to_owned))
+                .collect();
+            for (session_id, until, tail_bytes) in self.deferred_session_reads.drain(..) {
+                if open_sids.contains(&session_id) {
+                    outbound_cmds.push(WorkerCmd::ReadSession {
+                        session_id,
+                        until,
+                        tail_bytes,
+                    });
+                }
             }
         }
 
@@ -6596,6 +6645,11 @@ impl WorkerState {
                     .remove(&session_id);
                 if let Some(old) = prev {
                     old.stop();
+                }
+                // Drop queued follows once sessions are no longer wanted (e.g. a `FollowSession`
+                // enqueued right before hiding); restore's `restart_follows` re-arms live follows.
+                if !self.active_want_sessions {
+                    return;
                 }
                 match self.resolve_session(&session_id) {
                     Ok(session) => {
@@ -12639,7 +12693,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        // Keep `events.jsonl` empty so no background `Connected` handshake races `argv_log`
+        // against the visibility-restore fresh read (order- and count-robust).
+        fs::write(&events, "").unwrap();
         fs::write(&argv_log, "").unwrap();
 
         write_stub(
@@ -12663,20 +12719,15 @@ mod tests {
         let mut wall = Wall::in_memory(RulesOptions::default());
         let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
 
-        // 1. Visible with Fleet panel open on Tasks tab (and task-1 selected): wait for startup
-        //    reads (`start_follow` + `Connected` `full_again`) to settle cleanly.
+        // 1. Visible with Fleet panel open on Tasks tab (and task-1 selected): wait for initial
+        //    load to settle cleanly.
         assert!(!wall.run("wall.fleet.open tasks task-1").is_err());
         assert!(
             wait_until(STUB_WAIT, || {
                 let _ = agents.pump(&mut wall, 0.0);
-                let views = fs::read_to_string(&argv_log)
-                    .unwrap_or_default()
-                    .lines()
-                    .filter(|l| l.contains("manage view"))
-                    .count();
-                views >= 2
-                    && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                wall.fleet_work().is_some_and(|w| w.known && !w.stale)
                     && agents.feed_state.lock().unwrap().in_flight_reads == 0
+                    && !agents.feed_state.lock().unwrap().model_reads_busy
             }),
             "initial load timed out; argv=\n{}",
             fs::read_to_string(&argv_log).unwrap_or_default()
@@ -12717,22 +12768,17 @@ mod tests {
             "hidden window must not spawn manage view, events, or item detail reads"
         );
 
-        // 3. Window becomes visible again: fresh restart (`start_follow` forced `--fresh` plus the
-        //    bus `Connected` handshake), and `last_selected_item` re-arms for `task-2`.
+        // 3. Window becomes visible again: exactly ONE fresh `manage view --fresh` read, and
+        //    `last_selected_item` re-arms for `task-2`.
         agents.set_visible(true);
         let _ = agents.pump(&mut wall, 0.0);
         assert!(
             wait_until(STUB_WAIT, || {
                 let _ = agents.pump(&mut wall, 0.0);
-                let cur = fs::read_to_string(&argv_log).unwrap_or_default();
-                let restore_views = cur[log_while_hidden.len()..]
-                    .lines()
-                    .filter(|l| l.contains("manage view"))
-                    .count();
-                restore_views >= 2
-                    && agents.feed_state.lock().unwrap().observed_visible_gen == 1
+                agents.feed_state.lock().unwrap().observed_visible_gen == 1
                     && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
                     && agents.feed_state.lock().unwrap().in_flight_reads == 0
+                    && !agents.feed_state.lock().unwrap().model_reads_busy
             }),
             "restore timed out; argv=\n{}",
             fs::read_to_string(&argv_log).unwrap_or_default()
@@ -12748,15 +12794,18 @@ mod tests {
             .lines()
             .filter(|l| l.contains("manage view"))
             .collect();
+        let fresh_reads = view_reads
+            .iter()
+            .filter(|l| l.split_whitespace().any(|w| w == "--fresh"))
+            .count();
         assert_eq!(
             view_reads.len(),
-            2,
-            "restoring visibility must perform only the fresh restart + Connected read; delta:\n{delta}"
+            1,
+            "restoring visibility must perform exactly ONE manage view read; delta:\n{delta}"
         );
-        assert!(
-            view_reads[0].split_whitespace().any(|w| w == "--fresh"),
-            "visibility-restore read must pass --fresh; got: {}",
-            view_reads[0]
+        assert_eq!(
+            fresh_reads, 1,
+            "visibility-restore read must pass --fresh; delta:\n{delta}"
         );
 
         // 4. Subsequent pumps and redundant `set_visible(true)` calls (e.g. focus changes or
@@ -12942,9 +12991,11 @@ mod tests {
     /// - `wallctl` fleet action verbs still run on demand and return their real outcome, leaving
     ///   zero background processes behind.
     /// - A mutation already running when the window hides finishes undisturbed.
-    /// - `bus_requested` (`wall.bus`) keeps the bus follower alive while hidden, drops pixel-only
-    ///   slices (`tasks`/`decisions`), and re-reads all wanted slices with ONE `--fresh` read on
-    ///   becoming visible again.
+    /// - Prior `wall.attach` / `wall.bus` calls from while visible do NOT keep `agent events`
+    ///   running after hiding; and a `wall.bus` invoked while hidden fetches one agents-only
+    ///   snapshot and then lapses back to zero processes.
+    /// - Becoming visible while a hidden `wall.bus` is in flight issues a `--fresh` read of all
+    ///   wanted slices.
     #[test]
     fn hidden_window_keeps_wallctl_actions_and_bus_requested_alive() {
         let scratch = Scratch::new("vis-nonpixel");
@@ -12954,6 +13005,8 @@ mod tests {
         let argv_log = scratch.0.join("argv.log");
         let claim_gate = scratch.0.join("claim.gate");
         let claim_entered = scratch.0.join("claim.entered");
+        let view_gate = scratch.0.join("view.gate");
+        let view_entered = scratch.0.join("view.entered");
 
         struct GateGuard(PathBuf);
         impl Drop for GateGuard {
@@ -12961,7 +13014,8 @@ mod tests {
                 let _ = fs::remove_file(&self.0);
             }
         }
-        let _gate_guard = GateGuard(claim_gate.clone());
+        let _claim_guard = GateGuard(claim_gate.clone());
+        let _view_guard = GateGuard(view_gate.clone());
 
         fs::write(
             &view_json,
@@ -12974,7 +13028,16 @@ mod tests {
                     "local": true,
                     "reachable": true,
                     "slices": ["agents"],
-                    "agents": []
+                    "agents": [{
+                        "name": "worker",
+                        "backend": "claude",
+                        "session": "worker",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": false,
+                        "status": "idle"
+                    }]
                 }],
                 "tasks": [{
                     "id": "task-open",
@@ -12989,7 +13052,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&events, "").unwrap();
         fs::write(&argv_log, "").unwrap();
 
         write_stub(
@@ -12999,7 +13062,12 @@ mod tests {
                  printf '%s\\n' \"$*\" >> '{log}'\n\
                  while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
                  case \"${{1:-}}\" in\n\
-                   manage) cat '{vf}' ;;\n\
+                   manage)\n\
+                     if [ -f '{vgate}' ]; then\n\
+                       printf '1\\n' > '{ventered}'\n\
+                       while [ -f '{vgate}' ]; do sleep 0.01; done\n\
+                     fi\n\
+                     cat '{vf}' ;;\n\
                    events) exec tail -n +1 -f '{events}' ;;\n\
                    task)\n\
                      if [ -f '{gate}' ]; then\n\
@@ -13009,6 +13077,8 @@ mod tests {
                      printf 'claimed task-open\\n' ;;\n\
                  esac\n",
                 log = argv_log.display(),
+                vgate = view_gate.display(),
+                ventered = view_entered.display(),
                 vf = view_json.display(),
                 events = events.display(),
                 gate = claim_gate.display(),
@@ -13079,42 +13149,67 @@ mod tests {
             "in-flight mutation must succeed across hide; got: {inflight_reply:?}"
         );
 
-        // 3. `bus_requested` (`wall.bus`) keeps the bus follower alive while hidden, drops
-        //    pixel-only slices (`tasks`/`decisions`), and re-reads with ONE `--fresh` on restore.
+        // 3. MED 4: A prior `wall.attach` / `wall.bus` from while visible must NOT pin `agent
+        //    events` alive after hiding.
         agents.set_visible(true);
-        agents.request_bus();
-        let _ = agents.pump(&mut wall, 0.0);
+        let _ = agents.run_verb(&mut wall, "wall.bus");
+        let _ = agents.run_verb(&mut wall, "wall.attach worker@host-a");
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
             wall.fleet_work().is_some_and(|w| w.known && !w.stale)
                 && agents.feed_state.lock().unwrap().in_flight_reads == 0
         }));
-
         agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                agents.is_idle()
+            }),
+            "past wall.bus/wall.attach from while visible must not keep the feed alive when hidden"
+        );
+
+        // 4. A `wall.bus` invoked while hidden fetches one agents-only snapshot (no pixel slices)
+        //    and then lapses back to zero processes once answered.
+        let log_before_hidden_bus = fs::read_to_string(&argv_log).unwrap();
+        let _ = agents.run_control_verb_blocking(&mut wall, "wall.bus");
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                let cur = fs::read_to_string(&argv_log).unwrap_or_default();
+                cur[log_before_hidden_bus.len()..].contains("manage view") && agents.is_idle()
+            }),
+            "hidden wall.bus must fetch one agents-only snapshot and lapse back to idle; argv=\n{}",
+            fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        let hidden_bus_delta =
+            &fs::read_to_string(&argv_log).unwrap()[log_before_hidden_bus.len()..];
+        assert!(
+            !hidden_bus_delta.contains("tasks") && !hidden_bus_delta.contains("decisions"),
+            "hidden wall.bus must not request pixel-only work slices:\n{hidden_bus_delta}"
+        );
+
+        // 5. Restoring visibility while a hidden `wall.bus` read is still in flight upgrades the
+        //    restored pixel slices to `--fresh`.
+        fs::write(&view_gate, "hold").unwrap();
+        let _ = fs::remove_file(&view_entered);
+        agents.request_bus();
         let _ = agents.pump(&mut wall, 0.0);
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
-            let st = agents.feed_state.lock().unwrap();
-            st.active
-                && st.work_stale
-                && !st.loaded_slices.contains(&Slice::Tasks)
-                && !st.loaded_slices.contains(&Slice::Decisions)
-                && st.in_flight_reads == 0
+            view_entered.exists()
         }));
-        assert!(
-            !agents.is_idle(),
-            "bus_requested must keep the bus follower alive while hidden"
-        );
-
         let log_before_bus_restore = fs::read_to_string(&argv_log).unwrap();
         agents.set_visible(true);
         let restore_gen = agents.visible_gen;
         let _ = agents.pump(&mut wall, 0.0);
+        let _ = fs::remove_file(&view_gate);
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
             agents.feed_state.lock().unwrap().observed_visible_gen == restore_gen
                 && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
                 && agents.feed_state.lock().unwrap().in_flight_reads == 0
+                && !agents.feed_state.lock().unwrap().model_reads_busy
         }));
         let log_after_bus_restore = fs::read_to_string(&argv_log).unwrap();
         let delta = &log_after_bus_restore[log_before_bus_restore.len()..];
@@ -13125,12 +13220,263 @@ mod tests {
         assert_eq!(
             view_reads.len(),
             1,
-            "restoring visibility with bus_requested must issue ONE manage view read; delta:\n{delta}"
+            "restoring visibility during an in-flight hidden bus read must issue ONE follow-up view read; delta:\n{delta}"
         );
         assert!(
             view_reads[0].split_whitespace().any(|w| w == "--fresh"),
-            "visibility-restore read with bus_requested must pass --fresh; got: {}",
+            "visibility-restore read must pass --fresh; got: {}",
             view_reads[0]
+        );
+        agents.shutdown();
+    }
+
+    /// HIGH 1 + LOW 5:
+    /// - Opening an Agent View while hidden (when `AgentViews` already has cached sessions)
+    ///   defers `ReadSession` rather than dropping it; while hidden zero transcript reads run and
+    ///   the view stays `loading`, and on restore the deferred read executes, `loading` clears,
+    ///   events populate, and live follow starts.
+    /// - A `WorkerCmd::FollowSession` already queued in `WorkerControl` when hiding is dropped
+    ///   by the worker (`!active_want_sessions`) so no follower starts while hidden.
+    /// - Opening and closing an Agent View while hidden drops its deferred read so restore runs
+    ///   zero transcript reads for the closed view.
+    #[test]
+    fn agent_view_opened_while_hidden_defers_read_and_clears_loading_on_restore() {
+        let scratch = Scratch::new("vis-agent-view");
+        let stub = scratch.0.join("agent");
+        let view_json = scratch.0.join("view.json");
+        let transcript_page = scratch.0.join("page.jsonl");
+        let follow_extra = scratch.0.join("follow.jsonl");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+
+        let transcript_file = scratch.0.join("sess-1.jsonl");
+        fs::write(&transcript_file, "").unwrap();
+        let transcript_path = transcript_file.to_string_lossy().into_owned();
+
+        fs::write(
+            &view_json,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "host-a",
+                "tasks_host": "host-a",
+                "hosts": [{
+                    "host": "host-a",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents", "sessions"],
+                    "agents": [{
+                        "name": "coder",
+                        "backend": "claude",
+                        "harness": "claude",
+                        "session": "coder",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle",
+                        "session_id": "sess-1",
+                        "transcript": transcript_path,
+                        "cwd": "/tmp/proj"
+                    }],
+                    "sessions": [{
+                        "session_id": "sess-1",
+                        "harness": "claude",
+                        "path": transcript_path,
+                        "size": 128,
+                        "mtime": "2026-12-05T08:59:00Z",
+                        "cwd": "/tmp/proj",
+                        "project": "repo",
+                        "title": "Deferred read test",
+                        "status": "idle",
+                        "agent": "coder"
+                    }]
+                }],
+                "tasks": [],
+                "decisions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &transcript_page,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "session_id": "sess-1",
+                    "harness": "claude",
+                    "cwd": "/tmp/proj",
+                    "title": "Deferred read test",
+                    "status": "idle"
+                }),
+                serde_json::json!({
+                    "type": "event",
+                    "op": "add",
+                    "id": "ev-1",
+                    "seq": 1,
+                    "at": 100,
+                    "line": 1,
+                    "ts": "2026-12-05T08:59:00Z",
+                    "turn": { "id": "t1", "index": 1 },
+                    "kind": "prompt",
+                    "prompt": { "origin": "human", "text": "hello from deferred read" }
+                })
+            ),
+        )
+        .unwrap();
+        fs::write(&follow_extra, "").unwrap();
+        fs::write(&events, "").unwrap();
+        fs::write(&argv_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{vf}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                   transcript)\n\
+                     mode=\"window\"\n\
+                     while [ $# -gt 0 ]; do case \"$1\" in --follow) mode=\"follow\" ;; esac; shift; done\n\
+                     if [ \"$mode\" = \"follow\" ]; then\n\
+                       exec tail -n +1 -f '{follow}'\n\
+                     else\n\
+                       cat '{page}'\n\
+                     fi ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                vf = view_json.display(),
+                events = events.display(),
+                follow = follow_extra.display(),
+                page = transcript_page.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("claude"));
+        let _ = wall.drain_effects();
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Open and close once while visible so `AgentViews` has `feed_ready == true` and
+        //    cached `sess-1` (matching a real running wall whose Agent View was opened earlier).
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder open")
+            .is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents
+                .describe(&wall, "gx-coder")
+                .is_some_and(|d| !d.loading && !d.rows.is_empty())
+        }));
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder close")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+
+        // 2. Hide the wall and wait for zero processes.
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+
+        // 3. LOW 5: Even if a `FollowSession` was queued just as the hide happened, the worker
+        //    must drop it while `!active_want_sessions` instead of spawning a follower.
+        let log_before_hidden_open = fs::read_to_string(&argv_log).unwrap();
+        {
+            let (lock, cvar) = &*agents.control;
+            let mut ctrl = lock.lock().unwrap();
+            ctrl.commands.push_back(WorkerCmd::FollowSession {
+                session_id: "sess-1".to_string(),
+                from_byte: None,
+            });
+            cvar.notify_one();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            agents.control.0.lock().unwrap().commands.is_empty()
+        }));
+        assert!(
+            agents.is_idle(),
+            "queued FollowSession while hidden must not start a transcript follower"
+        );
+        assert_eq!(
+            fs::read_to_string(&argv_log).unwrap(),
+            log_before_hidden_open,
+            "dropped FollowSession must not spawn `agent transcript --follow` while hidden"
+        );
+
+        // 4. HIGH 1: Open the Agent View while hidden (`ensure_stream` sets `loading = true` and
+        //    emits `ReadSession`). Must stay idle with zero transcript calls while hidden, then
+        //    flush the deferred read on restore so `loading` clears and live follow starts.
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder open")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(agents.is_idle());
+        assert_eq!(
+            fs::read_to_string(&argv_log).unwrap(),
+            log_before_hidden_open,
+            "opening an Agent View while hidden must defer ReadSession, not spawn while hidden"
+        );
+        let hidden_desc = agents
+            .describe(&wall, "gx-coder")
+            .expect("open view descriptor while hidden");
+        assert!(
+            hidden_desc.loading,
+            "stream should remain loading while hidden"
+        );
+
+        agents.set_visible(true);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                let ready = agents
+                    .describe(&wall, "gx-coder")
+                    .is_some_and(|d| !d.loading && !d.rows.is_empty());
+                let following = agents.followers.lock().unwrap().contains_key("sess-1");
+                ready && following
+            }),
+            "restoring visibility must flush the deferred ReadSession, clear loading, and start follow; desc={:?}",
+            agents.describe(&wall, "gx-coder")
+        );
+
+        // 5. Closing a view that was opened while hidden must drop its deferred read so restore
+        //    spawns zero transcript reads for the closed view.
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder close")
+            .is_err());
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder open")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder close")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        let log_before_closed_restore = fs::read_to_string(&argv_log).unwrap();
+        agents.set_visible(true);
+        let next_gen = agents.visible_gen;
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().observed_visible_gen == next_gen
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        let closed_delta =
+            &fs::read_to_string(&argv_log).unwrap()[log_before_closed_restore.len()..];
+        assert!(
+            !closed_delta.contains("transcript"),
+            "closing a view while hidden must drop its deferred ReadSession:\n{closed_delta}"
         );
         agents.shutdown();
     }
