@@ -95,6 +95,9 @@ fn wait_for_the_holder_to_go(sock: &Path, holder: Option<u32>) {
     }
 }
 
+/// The longest a stopped daemon's holder may take to exit before a test calls it stuck.
+const HOLDER_EXIT_CAP: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct WakeSignal {
     seq: Mutex<u64>,
@@ -2418,6 +2421,7 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
         )
         .expect("spawn");
 
+    let holder = holder_pid(&sock).expect("the scratch daemon's holder pid");
     let stopper = Termd::connect(&scratch.target(), "stopper", Box::new(|| {})).expect("connect");
     stopper.stop().expect("stop the scratch daemon");
     drop(stopper);
@@ -2430,9 +2434,20 @@ fn sessions_revive_starts_a_fresh_daemon_after_a_stop_and_a_terminal_lands_on_it
         "no News::Disconnected within 10 s of the stop"
     );
     assert!(sessions.primary_gone());
+    // Wait for the stopped holder to exit, not for a time: it removes its socket before it
+    // leaves, so once it is gone the socket must be. The bound only catches a holder that
+    // never exits; a loaded machine took more than the 5 s this waited until 2026-12-05.
+    let deadline = Instant::now() + HOLDER_EXIT_CAP;
+    while process_exists(holder) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
-        wait_for(&wake, &mut seen, Duration::from_secs(5), || !sock.exists()),
-        "the stopped daemon's socket is still there"
+        !process_exists(holder),
+        "the stopped daemon's holder {holder} still runs after {HOLDER_EXIT_CAP:?}"
+    );
+    assert!(
+        !sock.exists(),
+        "the stopped daemon's holder left, and its socket is still there"
     );
     assert!(
         sessions.take_reconnected().is_none(),
