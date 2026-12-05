@@ -8,9 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::fold::{ClusterMode, WrapMode};
 use glyph_field::GlyphFieldMode;
 use glyph_layout::repo::{RepoLayoutMode, Strategy};
+use glyph_text::fold::{ClusterMode, WrapMode};
 
 /// Windowed presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -269,8 +269,7 @@ impl LaunchConfig {
     }
 }
 
-/// The user's home directory (`agent-scene`'s, re-exported).
-pub use agent_scene::agent_transcript::agent_cli::home_dir;
+use agent_scene::agent_transcript::agent_cli::home_dir;
 
 /// Expand a leading `~` or `~/` to the home directory.
 pub fn expand_home(path: &Path) -> PathBuf {
@@ -388,7 +387,7 @@ mod tests {
         .expect("parse failed");
         assert_eq!(cfg.wrap_mode, Some(WrapMode::Down));
         assert!(cfg.settings.contains_key("glyph_scene"));
-        let s = crate::config::Settings::with_overrides(cfg.settings).expect("merge failed");
+        let s = glyph_config::Settings::with_overrides(cfg.settings).expect("merge failed");
         assert_eq!(s.glyph_scene.clear_color, [1.0, 0.0, 0.0, 1.0]);
     }
 
@@ -398,7 +397,7 @@ mod tests {
     fn example_file_parses() {
         let cfg = LaunchConfig::from_toml_str(include_str!("../../launch_config.example.toml"))
             .expect("launch_config.example.toml must parse");
-        crate::config::Settings::with_overrides(cfg.settings)
+        glyph_config::Settings::with_overrides(cfg.settings)
             .expect("launch_config.example.toml sections must merge");
     }
 

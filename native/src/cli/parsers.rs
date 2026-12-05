@@ -1,4 +1,4 @@
-use crate::fold;
+use glyph_text::fold;
 
 /// `--wrap-mode` -> the layout parameter. Delegates to WrapMode's FromStr implementation.
 pub fn parse_wrap_mode(s: &str) -> fold::WrapMode {
@@ -97,7 +97,7 @@ pub fn parse_wall_size(s: &str) -> Result<(u16, u16), String> {
 #[cfg(feature = "wgpu")]
 /// Parse windowed present mode string.
 pub fn parse_present_mode(s: &str) -> wgpu::PresentMode {
-    let mode: super::args::PresentMode = s
+    let mode: crate::launch_config::PresentMode = s
         .parse()
         .unwrap_or_else(|e| panic!("--present-mode: {e} (clap should have refused it)"));
     mode.into()

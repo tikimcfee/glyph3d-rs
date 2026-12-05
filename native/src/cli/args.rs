@@ -1,10 +1,10 @@
-use super::ops::{build_ops, Op};
+use super::ops::build_ops;
 use super::parsers::*;
-use crate::scene_data::{parse_verb, Verb};
+use crate::launch_config::PresentMode;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
+use glyph_engine::ops::Op;
+use glyph_scene_data::{parse_verb, Verb};
 use std::path::{Path, PathBuf};
-
-pub use crate::launch_config::PresentMode;
 
 /// Long-form help tail: the mode summary + verb reference + windowed keys from
 /// the hand-rolled parser's --help (nothing user-facing was dropped).
@@ -156,7 +156,7 @@ pub struct Cli {
     /// segment back in depth instead — one row per source line however long
     /// it is. `down` advances the visual row per wrap.
     #[arg(long, value_name = "MODE", default_value = "back")]
-    pub wrap_mode: crate::fold::WrapMode,
+    pub wrap_mode: glyph_text::fold::WrapMode,
     /// The wrap staircase's pitch: z step per intra-line wrap segment, as a
     /// multiple of the em cell height (`RepoParams::z_wrap_spacing` — the
     /// web's `zWrapSpacing`). 0 restores the flat layout exactly
@@ -173,7 +173,7 @@ pub struct Cli {
     /// is one glyph per UTF-8 leader. The emoji baselines pin `leader`
     /// explicitly.
     #[arg(long, value_name = "MODE", default_value = "cluster")]
-    pub cluster_mode: crate::fold::ClusterMode,
+    pub cluster_mode: glyph_text::fold::ClusterMode,
     /// Tab stops on a repo load, `--render-file` (a one-item repo load) and
     /// `--hyper-oracle-check`'s directory and text inputs: a tab advances to
     /// the next multiple of N display cells, counted from the start of its
@@ -182,7 +182,7 @@ pub struct Cli {
     /// Default: the config's layout.tab_width_cells (1), or for
     /// `--render-file` layout.render_file_tab_width_cells (4).
     #[arg(long, value_name = "N", value_parser = parse_tab_width)]
-    pub tab_width: Option<crate::fold::TabWidth>,
+    pub tab_width: Option<glyph_text::fold::TabWidth>,
     /// Spatial arrangement mode for the repository files across the canvas:
     /// `shelf` (default: height-classed shelves across the whole repo),
     /// `carrel` (hierarchical directory-based neighborhood carrels) or
@@ -211,7 +211,7 @@ pub struct Cli {
     /// (default: `[environment] mode` in config, itself `off`). Windowed:
     /// the B key toggles it live.
     #[arg(long, value_name = "MODE")]
-    pub environment: Option<crate::config::EnvironmentMode>,
+    pub environment: Option<glyph_config::EnvironmentMode>,
     /// Explicit ground plane height (world y) for `--environment ground`;
     /// default: the scene's lowest point minus `[environment] ground_gap`.
     #[arg(long, value_name = "Y", allow_negative_numbers = true)]
@@ -299,7 +299,7 @@ pub struct Cli {
     /// How to run rmuxai's `agent` (the launch config's `agent_binary` and
     /// session dirs; else `agent` on PATH).
     #[arg(skip)]
-    pub agent: crate::agent_transcript::AgentCli,
+    pub agent: agent_scene::agent_transcript::AgentCli,
 }
 
 /// The op-stream flags exactly as clap captures them (per-flag vectors).
@@ -375,7 +375,7 @@ pub fn parse_cli_from(matches: clap::ArgMatches) -> Result<Cli, String> {
     if let Some(path) = config_path {
         let cfg = crate::launch_config::LaunchConfig::from_file(&path)?;
         if !cfg.settings.is_empty() {
-            crate::config::install(cfg.settings.clone())
+            glyph_config::install(cfg.settings.clone())
                 .map_err(|e| format!("launch config '{}': {e}", path.display()))?;
         }
         cli.agent = crate::agent_transcript::agent_cli_from_launch_config(&cfg)

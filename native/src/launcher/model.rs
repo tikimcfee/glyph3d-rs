@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 
-use crate::agent_transcript::agent_cli::{describe_dirs, nest_subagents};
-use crate::agent_transcript::SessionInfo;
 use crate::cli::Cli;
 use crate::launch_config::{value_name, LaunchConfig};
+use agent_scene::agent_transcript::agent_cli::{describe_dirs, nest_subagents};
+use agent_scene::agent_transcript::SessionInfo;
 
 /// Repo presets the repo field cycles through when the config names none.
 /// Both are repo-relative, so they exist in every checkout.
@@ -279,10 +279,10 @@ impl Launcher {
     }
 
     fn resolve_lod_defaults(&mut self) {
-        let lod = crate::config::Settings::with_overrides(self.cfg.settings.clone())
+        let lod = glyph_config::Settings::with_overrides(self.cfg.settings.clone())
             .map(|s| s.lod)
             .unwrap_or_else(|_| {
-                crate::config::Settings::with_overrides(toml::Table::new())
+                glyph_config::Settings::with_overrides(toml::Table::new())
                     .expect("defaults load")
                     .lod
             });

@@ -1,7 +1,6 @@
 use super::args::RawOps;
-pub use crate::scene_data::{parse_verb, VERB_HEADS};
-use crate::scene_data::{PickCommand, Verb};
-pub use glyph_engine::ops::{apply_op, Op};
+use glyph_engine::ops::Op;
+use glyph_scene_data::{PickCommand, Verb};
 use std::path::PathBuf;
 
 /// --pick-row/--pick-col upgrade the most recent --pick-file pick into a

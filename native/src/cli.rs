@@ -12,5 +12,4 @@ mod tests;
 
 pub use args::*;
 pub use command::*;
-pub use ops::*;
 pub use parsers::*;

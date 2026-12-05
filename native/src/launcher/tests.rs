@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, ValueEnum};
 
 use super::model::{Control, Launcher, Target, View};
-use crate::cli::{parse_cli_from, Cli, PresentMode};
-use crate::fold::{ClusterMode, WrapMode};
+use crate::cli::{parse_cli_from, Cli};
+use crate::launch_config::PresentMode;
 use crate::launch_config::{value_name, LaunchConfig};
 use glyph_field::GlyphFieldMode;
 use glyph_layout::repo::{RepoLayoutMode, Strategy};
+use glyph_text::fold::{ClusterMode, WrapMode};
 
 fn names<T: ValueEnum>() -> Vec<String> {
     T::value_variants().iter().map(value_name).collect()

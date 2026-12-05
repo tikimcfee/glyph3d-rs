@@ -64,8 +64,8 @@ use std::time::Instant;
 
 use winit::event_loop::EventLoop;
 
-use crate::gpu::GpuContext;
-use crate::{Op, SceneChoice};
+use glyph_engine::{Op, Prefetch, SceneChoice, SceneCullOptions};
+use glyph_gpu::gpu::GpuContext;
 
 mod app;
 use app::App;
@@ -82,13 +82,13 @@ pub enum LiveStep {
 }
 
 pub struct LiveSource {
-    pub rx: std::sync::mpsc::Receiver<crate::seam::SurfaceUpdate>,
+    pub rx: std::sync::mpsc::Receiver<glyph_scene_data::seam::SurfaceUpdate>,
     pub content: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     pub params: glyph_layout::repo::RepoParams,
     pub emoji_sheet: std::path::PathBuf,
-    pub atlas: std::sync::Arc<crate::atlas::Atlas>,
-    pub last_style: std::collections::HashMap<String, crate::seam::SurfaceUpdate>,
-    pub backlog: Vec<crate::seam::SurfaceUpdate>,
+    pub atlas: std::sync::Arc<glyph_text::atlas::Atlas>,
+    pub last_style: std::collections::HashMap<String, glyph_scene_data::seam::SurfaceUpdate>,
+    pub backlog: Vec<glyph_scene_data::seam::SurfaceUpdate>,
     pub step: Option<std::sync::mpsc::Sender<LiveStep>>,
     pub step_count: usize,
 }
@@ -133,7 +133,7 @@ pub fn run(
     // z_wrap_spacing, Repo/Text cluster_mode) before rebuilding the scene
     // (windowed.rs's pending_relayout arm). Offscreen keeps borrowing its own.
     choice: SceneChoice,
-    cull_opts: crate::SceneCullOptions,
+    cull_opts: SceneCullOptions,
     ops: &[Op],
     ui: bool,
     shot: Option<(u64, std::path::PathBuf)>,
@@ -143,7 +143,7 @@ pub fn run(
 ) {
     run_with_prefetch(
         ctx,
-        crate::Prefetch::default(),
+        Prefetch::default(),
         choice,
         cull_opts,
         ops,
@@ -161,12 +161,12 @@ pub fn run(
 )]
 pub fn run_with_prefetch(
     ctx: GpuContext,
-    prefetch: crate::Prefetch,
+    prefetch: Prefetch,
     // Owned: the relayout arm mutates the choice's params (Repo's
     // z_wrap_spacing, Repo/Text cluster_mode) before rebuilding the scene
     // (windowed.rs's pending_relayout arm). Offscreen keeps borrowing its own.
     choice: SceneChoice,
-    cull_opts: crate::SceneCullOptions,
+    cull_opts: SceneCullOptions,
     ops: &[Op],
     ui: bool,
     shot: Option<(u64, std::path::PathBuf)>,

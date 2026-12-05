@@ -12,12 +12,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::glyph_scene::CameraMode;
-use crate::gpu::GpuContext;
+use glyph_engine::glyph_scene::CameraMode;
 #[cfg(feature = "egui-ui")]
-use crate::relayout::{rebuild_for_relayout, RelayoutRequest};
-use crate::scene::SceneKey;
-use crate::{Op, SceneChoice};
+use glyph_engine::relayout::{rebuild_for_relayout, RelayoutRequest};
+use glyph_engine::scene::SceneKey;
+use glyph_engine::{Op, Prefetch, SceneChoice, SceneCullOptions, SceneLoad};
+use glyph_gpu::gpu::GpuContext;
 
 use super::state::WindowState;
 #[cfg(feature = "egui-ui")]
@@ -115,7 +115,7 @@ fn route_key(egui_consumed: bool, pressed: bool, chord: bool, code: KeyCode) -> 
 fn relayout(
     ctx: &GpuContext,
     choice: &mut SceneChoice,
-    cull_opts: &mut crate::SceneCullOptions,
+    cull_opts: &mut SceneCullOptions,
     ui: bool,
     state: &mut WindowState,
     req: RelayoutRequest,
@@ -123,7 +123,7 @@ fn relayout(
     let viewport = (state.config.width, state.config.height);
     let live = state.ui_probe.as_ref();
     if let Some((scene, probe)) = rebuild_for_relayout(
-        &crate::SceneLoad::of(ctx),
+        &SceneLoad::of(ctx),
         viewport,
         choice,
         cull_opts,
@@ -140,12 +140,12 @@ fn relayout(
 
 pub(super) struct App<'a> {
     pub(super) ctx: GpuContext,
-    pub(super) prefetch: crate::Prefetch,
+    pub(super) prefetch: Prefetch,
     /// Owned, not borrowed: the relayout arm mutates the choice's params in
     /// place (Repo's z_wrap_spacing, Repo/Text cluster_mode) before rebuilding
     /// the scene.
     pub(super) choice: SceneChoice,
-    pub(super) cull_opts: crate::SceneCullOptions,
+    pub(super) cull_opts: SceneCullOptions,
     /// Stage G: scripted picks/verbs applied once at startup (smoke testing
     /// the same code path the windowed verbs use).
     pub(super) ops: &'a [Op],
@@ -363,13 +363,18 @@ impl App<'_> {
         // scene keeps its internal orbit; it ignores camera_mode).
         // Stage K (K3): with the UI on, install the debug-UI probe on the
         // concrete GlyphScene BEFORE type erasure (see build_scene_probed).
-        let scene_load = crate::SceneLoad::of(&self.ctx).with_prefetch(self.prefetch.clone());
+        let scene_load = SceneLoad::of(&self.ctx).with_prefetch(self.prefetch.clone());
         #[cfg(feature = "egui-ui")]
         let (mut scene, ui_probe) = if self.ui {
-            crate::build_scene_probed(&scene_load, &self.choice, CameraMode::Fly, self.cull_opts)
+            glyph_engine::build_scene_probed(
+                &scene_load,
+                &self.choice,
+                CameraMode::Fly,
+                self.cull_opts,
+            )
         } else {
             (
-                crate::build_scene_with_options(
+                glyph_engine::build_scene_with_options(
                     &scene_load,
                     &self.choice,
                     CameraMode::Fly,
@@ -379,7 +384,7 @@ impl App<'_> {
             )
         };
         #[cfg(not(feature = "egui-ui"))]
-        let mut scene = crate::build_scene_with_options(
+        let mut scene = glyph_engine::build_scene_with_options(
             &scene_load,
             &self.choice,
             CameraMode::Fly,
@@ -424,7 +429,7 @@ impl App<'_> {
         // windowed event handlers use).
         scene.set_viewport(config.width, config.height);
         for op in self.ops {
-            if let Some(line) = crate::cli::apply_op(scene.as_mut(), op) {
+            if let Some(line) = glyph_engine::ops::apply_op(scene.as_mut(), op) {
                 println!("{line}");
             }
         }
@@ -449,7 +454,7 @@ impl App<'_> {
             occluded_retry_at: Instant::now(),
             frames: 0,
             fps_window_start: Instant::now(),
-            profile: crate::gpu::ProfileAccumulator::default(),
+            profile: glyph_gpu::gpu::ProfileAccumulator::default(),
             #[cfg(feature = "egui-ui")]
             egui,
             #[cfg(feature = "egui-ui")]
@@ -829,7 +834,7 @@ impl App<'_> {
 
 fn poll_live(
     ctx: &GpuContext,
-    cull_opts: crate::SceneCullOptions,
+    cull_opts: SceneCullOptions,
     ui: bool,
     live: &mut Option<super::LiveSource>,
     state: &mut WindowState,
@@ -838,7 +843,7 @@ fn poll_live(
     // 2026-10-10 it rebuilt as Instanced whatever the run was launched with).
     let (cull, field_mode) = (cull_opts.cull, cull_opts.field_mode);
     let Some(src) = live else { return };
-    let mut arrived: Vec<crate::seam::SurfaceUpdate> = std::mem::take(&mut src.backlog);
+    let mut arrived: Vec<glyph_scene_data::seam::SurfaceUpdate> = std::mem::take(&mut src.backlog);
     while let Ok(update) = src.rx.try_recv() {
         arrived.push(update);
     }
@@ -848,12 +853,12 @@ fn poll_live(
     for update in &arrived {
         let entry = src.content.entry(update.file.0.clone()).or_default();
         match &update.content {
-            crate::seam::ContentDelta::Opened(bytes) => *entry = Arc::new(bytes.clone()),
-            crate::seam::ContentDelta::Edited { .. } => {
+            glyph_scene_data::seam::ContentDelta::Opened(bytes) => *entry = Arc::new(bytes.clone()),
+            glyph_scene_data::seam::ContentDelta::Edited { .. } => {
                 let owned = Arc::make_mut(entry);
                 update.content.apply(owned);
             }
-            crate::seam::ContentDelta::Tombstone => {
+            glyph_scene_data::seam::ContentDelta::Tombstone => {
                 src.content.remove(&update.file.0);
                 src.last_style.remove(&update.file.0);
                 continue;
@@ -890,7 +895,7 @@ fn poll_live(
                 continue;
             }
             let starts = glyph_layout::repo::line_starts_of(bytes);
-            let lines = crate::seam::normalized_fold_lines(&update.structure, &starts);
+            let lines = glyph_scene_data::seam::normalized_fold_lines(&update.structure, &starts);
             if !lines.is_empty() {
                 folds.insert(rel.clone(), lines);
             }
@@ -904,7 +909,7 @@ fn poll_live(
         })
         .collect();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    let load = crate::repo::load_items(
+    let load = glyph_engine::repo::load_items(
         glyph_layout::repo::WalkResult::from_files(files),
         std::time::Duration::ZERO,
         std::path::Path::new("."),
@@ -925,7 +930,7 @@ fn poll_live(
     let t_stage = t.elapsed();
     let t = Instant::now();
     let (mut scene, probe) = if ui {
-        crate::build_scene_from_staged_probed(
+        glyph_engine::build_scene_from_staged_probed(
             src.atlas.clone(),
             staged,
             CameraMode::Fly,
@@ -934,7 +939,7 @@ fn poll_live(
         )
     } else {
         (
-            crate::build_scene_from_staged_mode(
+            glyph_engine::build_scene_from_staged_mode(
                 src.atlas.clone(),
                 staged,
                 CameraMode::Fly,

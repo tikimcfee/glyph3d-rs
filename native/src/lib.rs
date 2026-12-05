@@ -1,50 +1,36 @@
-//! glyph3d-native library — core engine for glyph layout, text parsing, and GPU rendering.
+//! glyph3d-native library — CLI, launch config, TUI launcher, windowed host,
+//! and the documented facade linked by `experiments/`.
 
 pub mod agent_transcript;
 pub mod cli;
 pub mod launch_config;
 #[cfg(feature = "launcher")]
 pub mod launcher;
-pub mod library;
 pub mod wall;
 #[cfg(feature = "windowed")]
 pub mod windowed;
 
-pub use agent_scene::{revision, spatial_scene};
-pub use glyph_config as config;
+// ── External facade for `experiments/` (`fieldzed`, `gpu-direction/jit-text`) ──
+// Both experiment binaries live outside the gated workspace and link
+// `glyph3d-native` as their single renderer entry point. Everything inside
+// this crate imports the underlying workspace crates directly; these
+// re-exports exist solely to keep `experiments/`'s import surface intact.
+pub use glyph_engine::glyph_scene;
 #[cfg(feature = "wgpu")]
 pub use glyph_engine::offscreen;
-pub use glyph_engine::{
-    build_scene, build_scene_from_staged, build_scene_from_staged_mode,
-    build_scene_from_staged_probed, build_scene_probed, build_scene_with_options, build_text_scene,
-    CachedAgentSession, PlacedText, Prefetch, SceneChoice, SceneCullOptions, SceneLoad,
-};
-pub use glyph_engine::{glyph_scene, layout_stack, relayout, repo, scene, text_scene};
+pub use glyph_engine::{build_scene_from_staged, Op, SceneChoice, SceneCullOptions};
 #[cfg(feature = "wgpu")]
 pub use glyph_gpu::gpu;
-pub use glyph_gpu::{budget, OFFSCREEN_HEIGHT, OFFSCREEN_WIDTH};
-pub use glyph_layout::{fixture, hyper_oracle, layout, layout_hyper};
-pub use glyph_scene_data as scene_data;
-pub use glyph_scene_data::{seam, views};
-pub use glyph_text::{
-    atlas, atlas_dir, default_emoji_sheet, default_trie, float_tables, fold, glyph_trie,
-    repo_assets_dir, resolve_emoji_sheet, resolve_runtime_asset, resolve_runtime_asset_with,
-};
+pub use glyph_layout::layout;
+pub use glyph_scene_data::seam;
+pub use glyph_text::{atlas, default_emoji_sheet, fold};
 
-pub mod text {
-    pub use crate::text_scene::StagedText;
-    pub use glyph_text::text::*;
+/// Repository loading surface re-exported for `experiments/fieldzed`.
+pub mod repo {
+    pub use glyph_engine::repo::load_items;
+    pub use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy, WalkResult};
+    pub use glyph_scene_data::layout_types::RepoFile;
 }
-
-pub use cli::{apply_op, Op};
-pub use glyph_scene::{CameraMode, GlyphScene};
-#[cfg(feature = "wgpu")]
-pub use gpu::GpuContext;
-pub use layout::{LayoutEngine, LayoutGlyphs, VerifyLayout};
-#[cfg(feature = "wgpu")]
-pub use scene::SceneRenderer;
-pub use scene::{DemoScene, SceneLike};
-pub use scene_data::parse_verb;
 
 /// Display name set on `NSProcessInfo` before winit builds the macOS application menu.
 pub const WALL_MACOS_APP_NAME: &str = "Glyph3D Wall";

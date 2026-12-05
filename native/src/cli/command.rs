@@ -1,10 +1,11 @@
 //! Strongly-typed execution commands dispatched from CLI options.
 
-use super::args::{default_text_file, Cli, PresentMode};
-use super::ops::Op;
-use crate::resolve_emoji_sheet;
-use crate::{SceneChoice, SceneCullOptions};
+use super::args::{default_text_file, Cli};
+use crate::launch_config::PresentMode;
+use glyph_engine::ops::Op;
+use glyph_engine::{SceneChoice, SceneCullOptions};
 use glyph_layout::repo::{RepoParams, Strategy};
+use glyph_text::resolve_emoji_sheet;
 use std::path::PathBuf;
 
 /// Top-level action requested via the CLI.
@@ -86,8 +87,8 @@ pub enum FixtureTask {
     /// apply to directory and text inputs (fixtures carry their own).
     HyperOracle(
         Vec<PathBuf>,
-        crate::fold::ClusterMode,
-        crate::fold::TabWidth,
+        glyph_text::fold::ClusterMode,
+        glyph_text::fold::TabWidth,
     ),
 }
 
@@ -119,17 +120,17 @@ pub enum RenderTarget {
 impl Cli {
     /// The tab stops a repo load lays out with: `--tab-width`, else the
     /// config's `[layout] tab_width_cells` (2026-10-11).
-    pub fn resolved_tab_width(&self) -> crate::fold::TabWidth {
+    pub fn resolved_tab_width(&self) -> glyph_text::fold::TabWidth {
         self.tab_width
-            .unwrap_or_else(|| crate::config::settings().layout.tab_width())
+            .unwrap_or_else(|| glyph_config::settings().layout.tab_width())
     }
 
     /// The tab stops `--render-file`'s one-item load lays out with:
     /// `--tab-width`, else the config's `[layout] render_file_tab_width_cells`
     /// (4, what the CPU text stager it replaced laid out; 2026-10-11).
-    pub fn resolved_render_file_tab_width(&self) -> crate::fold::TabWidth {
+    pub fn resolved_render_file_tab_width(&self) -> glyph_text::fold::TabWidth {
         self.tab_width
-            .unwrap_or_else(|| crate::config::settings().layout.render_file_tab_width())
+            .unwrap_or_else(|| glyph_config::settings().layout.render_file_tab_width())
     }
 
     /// Resolve the parsed CLI flags into an explicit, strongly typed command.
@@ -255,7 +256,7 @@ impl Cli {
                 session: session.clone(),
                 agent: self.agent.clone(),
                 emoji_sheet,
-                layout_options: crate::spatial_scene::CarrelLayoutOptions {
+                layout_options: agent_scene::spatial_scene::CarrelLayoutOptions {
                     deck_window_limit: self.deck_window_limit,
                     deck_scroll_offset: self.deck_scroll_offset,
                     desk_revision_limit: self.desk_revision_limit,
@@ -295,7 +296,7 @@ impl Cli {
             file_backgrounds: self.file_backgrounds,
             file_bg_color: self
                 .file_bg_color
-                .unwrap_or(crate::config::settings().glyph_scene.file_bg_color),
+                .unwrap_or(glyph_config::settings().glyph_scene.file_bg_color),
             lod_min_px: self.show_glyphs_px,
             greeking: !self.no_greeking,
             greek_pure,
@@ -303,7 +304,7 @@ impl Cli {
             field_mode: self.field_mode,
             environment: self
                 .environment
-                .unwrap_or(crate::config::settings().environment.mode),
+                .unwrap_or(glyph_config::settings().environment.mode),
             ground_y: self.ground_y,
         };
 

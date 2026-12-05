@@ -114,9 +114,9 @@ pub fn save(path: &Path, baseline: &LaunchConfig, changed: &LaunchConfig) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::PresentMode;
-    use crate::fold::WrapMode;
+    use crate::launch_config::PresentMode;
     use glyph_field::GlyphFieldMode;
+    use glyph_text::fold::WrapMode;
 
     const FILE: &str = "\
 # My launch config
@@ -141,7 +141,7 @@ clear_color = [1.0, 0.0, 0.0, 1.0]
         changed.wrap_mode = Some(WrapMode::Down);
         changed.present_mode = Some(PresentMode::Mailbox);
         changed.show_glyphs_px = Some(2.0);
-        changed.cluster_mode = Some(crate::fold::ClusterMode::Leader);
+        changed.cluster_mode = Some(glyph_text::fold::ClusterMode::Leader);
         changed.load_repo = None;
         changed.demo = Some(true);
         let out = apply(FILE, &base, &changed).unwrap();

@@ -27,7 +27,23 @@ use clap::CommandFactory;
 use glyph3d_native::cli::{parse_cli_from, Cli, CliCommand, FixtureTask};
 #[cfg(feature = "wgpu")]
 use glyph3d_native::cli::{GpuInfoMode, RenderTarget};
-use glyph3d_native::*;
+#[cfg(feature = "windowed")]
+use glyph3d_native::launch_config;
+#[cfg(feature = "launcher")]
+use glyph3d_native::launcher;
+#[cfg(feature = "windowed")]
+use glyph3d_native::wall;
+#[cfg(feature = "windowed")]
+use glyph3d_native::windowed;
+#[cfg(all(feature = "windowed", target_os = "macos"))]
+use glyph3d_native::{set_macos_process_name, WALL_MACOS_APP_NAME};
+#[cfg(feature = "wgpu")]
+use glyph_engine::{offscreen, Prefetch, SceneChoice};
+#[cfg(feature = "wgpu")]
+use glyph_gpu::gpu;
+use glyph_layout::{fixture, hyper_oracle};
+#[cfg(feature = "wgpu")]
+use glyph_text::atlas;
 
 /// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set: this binary's info
 /// lines, wgpu's (hardware initialization diagnostics across machines) and naga's
@@ -52,7 +68,7 @@ wgpu=info,naga=warn";
 /// Parse the CLI and dispatch one run mode: a render (windowed or offscreen),
 /// a repo scan, or one of the exit-driver instruments (fixture, GPU info).
 fn main() {
-    wall::startup::init_process_start();
+    wall_render::startup::init_process_start();
     // Unified logging & tracing substrate.
     // tracing-log automatically captures all log::* records and routes them into tracing.
     // Filtering precedence:
@@ -142,7 +158,7 @@ fn main() {
             params,
             strategy,
         } => {
-            let load = repo::load_repo(&dir, &params, strategy);
+            let load = glyph_engine::repo::load_repo(&dir, &params, strategy);
             load.print_stats();
         }
         #[cfg(feature = "windowed")]
@@ -156,14 +172,14 @@ fn main() {
             #[cfg(target_os = "macos")]
             set_macos_process_name(WALL_MACOS_APP_NAME);
             let ctx = {
-                let _s = wall::startup::span("gpu_adapter_device");
+                let _s = wall_render::startup::span("gpu_adapter_device");
                 pollster::block_on(gpu::init(None))
             };
             // The test pattern needs no daemon: one fixed screen.
             let namespace = (!pattern).then_some(namespace);
-            wall::app::run(
+            wall_app::app::run(
                 ctx,
-                wall::app::WallOptions {
+                wall_app::app::WallOptions {
                     emoji_sheet,
                     namespace,
                     extra_namespaces,
@@ -192,7 +208,7 @@ fn main() {
                 std::process::exit(1);
             };
             let ctx = pollster::block_on(gpu::init(None));
-            wall::render_test_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
+            wall_render::render_test_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
         }
         #[cfg(feature = "wgpu")]
         CliCommand::WallChromePattern {
@@ -206,7 +222,7 @@ fn main() {
                 std::process::exit(1);
             };
             let ctx = pollster::block_on(gpu::init(None));
-            wall::render_chrome_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
+            wall_render::render_chrome_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
         }
         #[cfg(feature = "wgpu")]
         CliCommand::WallGolden {
@@ -219,12 +235,12 @@ fn main() {
                 eprintln!("error: --wall-golden requires --screenshot PATH");
                 std::process::exit(1);
             };
-            let scene = wall::WallGoldenScene::parse(&scene).unwrap_or_else(|e| {
+            let scene = wall_render::WallGoldenScene::parse(&scene).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             });
             let ctx = pollster::block_on(gpu::init(None));
-            wall::render_wall_golden_offscreen(&ctx, scene, &emoji_sheet, &path, frames);
+            wall_render::render_wall_golden_offscreen(&ctx, scene, &emoji_sheet, &path, frames);
         }
         #[cfg(feature = "wgpu")]
         CliCommand::WallReplay {
@@ -245,7 +261,7 @@ fn main() {
                 std::process::exit(1);
             });
             let ctx = pollster::block_on(gpu::init(None));
-            wall::render_replay_offscreen(
+            wall_render::render_replay_offscreen(
                 &ctx,
                 &bytes,
                 cols,

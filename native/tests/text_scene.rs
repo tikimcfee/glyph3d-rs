@@ -11,14 +11,14 @@
 
 use std::sync::Arc;
 
-use glyph3d_native::repo::load_texts;
-use glyph3d_native::{build_text_scene, CameraMode, PlacedText, SceneCullOptions, SceneLoad};
+use glyph_engine::repo::load_texts;
+use glyph_engine::{build_text_scene, CameraMode, PlacedText, SceneCullOptions, SceneLoad};
 use glyph_layout::repo::RepoParams;
 use glyph_scene_data::PickCommand;
 
-fn atlas() -> Arc<glyph3d_native::atlas::Atlas> {
-    Arc::new(glyph3d_native::atlas::Atlas::load(
-        &glyph3d_native::default_emoji_sheet(),
+fn atlas() -> Arc<glyph_text::atlas::Atlas> {
+    Arc::new(glyph_text::atlas::Atlas::load(
+        &glyph_text::default_emoji_sheet(),
     ))
 }
 

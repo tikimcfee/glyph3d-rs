@@ -1,8 +1,10 @@
 use super::*;
-use crate::fold;
-use crate::scene_data::{PickCommand, Verb};
-use crate::SceneChoice;
+use crate::launch_config::PresentMode;
 use clap::CommandFactory;
+use glyph_engine::ops::Op;
+use glyph_engine::SceneChoice;
+use glyph_scene_data::{parse_verb, PickCommand, Verb, VERB_HEADS};
+use glyph_text::fold;
 use std::path::PathBuf;
 
 fn try_parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -525,7 +527,7 @@ fn carrel_window_flags_reach_the_session_choice() {
     let defaults = options(&["--agent-session", "/s.jsonl"]);
     assert_eq!(
         defaults,
-        crate::spatial_scene::CarrelLayoutOptions::default()
+        agent_scene::spatial_scene::CarrelLayoutOptions::default()
     );
     let set = options(&[
         "--agent-session",
@@ -897,12 +899,12 @@ fn cli_action_dispatch_variants() {
             assert_eq!(paths.len(), 2);
             assert_eq!(
                 mode,
-                crate::fold::ClusterMode::Cluster,
+                glyph_text::fold::ClusterMode::Cluster,
                 "the CLI default mode rides along"
             );
             assert_eq!(
                 tab_width,
-                crate::fold::TabWidth::ONE_CELL,
+                glyph_text::fold::TabWidth::ONE_CELL,
                 "the default tab width rides along"
             );
         }
@@ -1265,7 +1267,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
     // 1. Explicit flag beats bundle Resources and repo checkout.
     let explicit = PathBuf::from("/custom/override-sheet.bin");
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             Some(&explicit),
             Some(&app_macos),
             &missing_repo,
@@ -1281,7 +1283,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
 
     // 2. Inside a macOS .app bundle with no repo checkout, Contents/Resources wins.
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             None,
             Some(&app_macos),
             &missing_repo,
@@ -1290,7 +1292,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
         bundled_sheet
     );
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             None,
             Some(&app_macos),
             &missing_repo,
@@ -1300,7 +1302,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
     );
     // Code-scene atlas files not placed in Contents/Resources/atlas still fall back to repo_assets.
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             None,
             Some(&app_macos),
             &missing_repo,
@@ -1316,7 +1318,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
     std::fs::create_dir_all(xdg_sheet.parent().unwrap()).unwrap();
     std::fs::write(&xdg_sheet, b"xdg-sheet").unwrap();
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             None,
             Some(&xdg_exe),
             &missing_repo,
@@ -1328,7 +1330,7 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
     // 4. Unbundled dev binary (target/release/glyph3d-native) falls back to repo assets.
     let dev_exe = root.join("target/release/glyph3d-native");
     assert_eq!(
-        crate::resolve_runtime_asset_with(
+        glyph_text::resolve_runtime_asset_with(
             None,
             Some(&dev_exe),
             &missing_repo,

@@ -9,15 +9,15 @@ use std::time::Instant;
 
 use winit::window::{CursorGrabMode, Window};
 
-use crate::gpu::GpuContext;
-use crate::scene::SceneLike;
+use glyph_engine::scene::SceneLike;
+use glyph_gpu::gpu::GpuContext;
 
 #[cfg(feature = "egui-ui")]
 use super::ui::{EguiUi, PANEL_VERBS};
 #[cfg(feature = "egui-ui")]
-use crate::relayout::RelayoutRequest;
+use glyph_engine::relayout::RelayoutRequest;
 #[cfg(feature = "egui-ui")]
-use crate::scene::SceneKey;
+use glyph_engine::scene::SceneKey;
 
 /// A `[ui]` colour setting (sRGB 0-255) as an egui colour.
 #[cfg(feature = "egui-ui")]
@@ -32,7 +32,7 @@ pub(super) struct WindowState {
     pub(super) depth: wgpu::TextureView,
     pub(super) scene: Box<dyn SceneLike>,
     /// The scene's draw: built with each scene (`SceneLike::make_renderer`).
-    pub(super) renderer: Box<dyn crate::scene::SceneRenderer>,
+    pub(super) renderer: Box<dyn glyph_engine::scene::SceneRenderer>,
     pub(super) start: Instant,
     /// Stage F/G: mouse-look is active only while the pointer is grabbed
     /// (right button held, or backquote toggle).
@@ -73,14 +73,14 @@ pub(super) struct WindowState {
     pub(super) fps_window_start: Instant,
     /// Stage H: GPU pass timing accumulator for the once-per-second line
     /// (only fed when GLYPH_PROFILE=1 built a profiler).
-    pub(super) profile: crate::gpu::ProfileAccumulator,
+    pub(super) profile: glyph_gpu::gpu::ProfileAccumulator,
     /// Stage K: egui overlay state; `None` under `--no-ui`.
     #[cfg(feature = "egui-ui")]
     pub(super) egui: Option<EguiUi>,
     /// Stage K (K3): debug-UI probe — camera/pick snapshot written by the
     /// scene each frame (None for the demo scene and under --no-ui).
     #[cfg(feature = "egui-ui")]
-    pub(super) ui_probe: Option<crate::glyph_scene::UiProbe>,
+    pub(super) ui_probe: Option<glyph_engine::glyph_scene::UiProbe>,
     /// Stage K (K3): the 1 Hz FPS figure, mirrored for the Debug panel (the
     /// println below stays the primary output — offscreen logs read it).
     #[cfg(feature = "egui-ui")]
@@ -133,7 +133,7 @@ pub(super) fn cam_pose_arg(eye: [f32; 3], yaw: f32, pitch: f32) -> String {
 /// frame. Drawn (as several lines) by the F8 HUD and printed verbatim by the
 /// field-mode self-test, so the two read the same numbers.
 #[cfg(feature = "egui-ui")]
-fn hud_line(snap: &crate::glyph_scene::UiProbeState, fps: f32) -> String {
+fn hud_line(snap: &glyph_engine::glyph_scene::UiProbeState, fps: f32) -> String {
     let mode = snap
         .field_mode
         .map(|m| m.to_string())
@@ -303,7 +303,7 @@ impl WindowState {
         glyph_field::map_read(
             &ctx.device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "the windowed shot's readback",
         );
 
@@ -526,7 +526,7 @@ impl WindowState {
                 }
                 s if s == 3 + DRAG_STEPS => {
                     self.scene.on_key(SceneKey::G, true);
-                    let verb = crate::parse_verb("move-group 0 0 0")
+                    let verb = glyph_scene_data::parse_verb("move-group 0 0 0")
                         .expect("selftest verb literal must parse like the CLI");
                     let line = self.scene.apply_verb(&verb).unwrap_or_default();
                     println!("GRAB-SELFTEST step {s} (g, released): {line}");
@@ -573,7 +573,7 @@ impl WindowState {
         self.renderer.render(
             ctx,
             &mut encoder,
-            &crate::scene::FrameTarget {
+            &glyph_engine::scene::FrameTarget {
                 color_view: &view,
                 // Stage L (L3): the composite's copy-vs-shader split keys on
                 // the format; the copy path needs the texture handle.
@@ -679,7 +679,7 @@ impl WindowState {
                 // (egui::Window shows fine without one).
                 // K3: the Debug window. Every scene-facing call below is the
                 // exact API the CLI ops use — verb buttons parse CLI-literal
-                // strings through crate::parse_verb and call
+                // strings through glyph_scene_data::parse_verb and call
                 // SceneLike::apply_verb; the determinism chain never learns
                 // egui exists.
                 egui::Window::new("Debug")
@@ -697,13 +697,13 @@ impl WindowState {
                         match &probe_snap {
                             Some(snap) => {
                                 let mode = match snap.camera_mode {
-                                    Some(crate::glyph_scene::CameraMode::Front { zoom }) => {
+                                    Some(glyph_engine::glyph_scene::CameraMode::Front { zoom }) => {
                                         format!("Front(zoom {zoom:.2})")
                                     }
-                                    Some(crate::glyph_scene::CameraMode::Orbit) => {
+                                    Some(glyph_engine::glyph_scene::CameraMode::Orbit) => {
                                         "Orbit".to_string()
                                     }
-                                    Some(crate::glyph_scene::CameraMode::Fly) => "Fly".to_string(),
+                                    Some(glyph_engine::glyph_scene::CameraMode::Fly) => "Fly".to_string(),
                                     None => "—".to_string(),
                                 };
                                 ui.label(format!(
@@ -740,7 +740,7 @@ impl WindowState {
                                 }
                                 if snap.grabbed_zone.is_some() || snap.grabbed_group.is_some() {
                                     ui.colored_label(
-                                        ui_rgb(crate::config::settings().ui.grab_active),
+                                        ui_rgb(glyph_config::settings().ui.grab_active),
                                         format!(
                                             "ACTIVE GRAB: {}",
                                             if let Some(z) = &snap.grabbed_zone {
@@ -784,7 +784,7 @@ impl WindowState {
                         ui.horizontal_wrapped(|ui| {
                             for spec in PANEL_VERBS {
                                 if ui.button(*spec).clicked() {
-                                    let verb = crate::parse_verb(spec)
+                                    let verb = glyph_scene_data::parse_verb(spec)
                                         .expect("panel verb literal must parse like the CLI");
                                     if let Some(line) = self.scene.apply_verb(&verb) {
                                         println!("{line}");
@@ -833,9 +833,9 @@ impl WindowState {
                                     .text("Show glyphs — rows this tall become glyphs; below, a file is its rectangle"),
                             );
                             if detail.changed() {
-                                p.keep_lod_order(crate::glyph_scene::LodHandle::TextDetail);
+                                p.keep_lod_order(glyph_engine::glyph_scene::LodHandle::TextDetail);
                             } else if show.changed() {
-                                p.keep_lod_order(crate::glyph_scene::LodHandle::ShowGlyphs);
+                                p.keep_lod_order(glyph_engine::glyph_scene::LodHandle::ShowGlyphs);
                             }
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut p.file_backgrounds, "File card backgrounds");
@@ -1075,7 +1075,7 @@ impl WindowState {
                                                     let half_h_needed = dynst
                                                         .half[1]
                                                         .max(dynst.half[0] / viewport_aspect);
-                                                    let dist = crate::glyph_scene::fit_distance(half_h_needed);
+                                                    let dist = glyph_engine::glyph_scene::fit_distance(half_h_needed);
                                                     self.scene.set_cam_pose(
                                                         [dynst.center[0], dynst.center[1], dist],
                                                         0.0,
@@ -1157,12 +1157,12 @@ impl WindowState {
                                 )).strong());
                                 if carrel.layout_options.deck_scroll_offset > 0 {
                                     ui.colored_label(
-                                        ui_rgb(crate::config::settings().ui.history_back),
+                                        ui_rgb(glyph_config::settings().ui.history_back),
                                         format!("(-{} back in history)", carrel.layout_options.deck_scroll_offset),
                                     );
                                 } else {
                                     ui.colored_label(
-                                        ui_rgb(crate::config::settings().ui.history_live),
+                                        ui_rgb(glyph_config::settings().ui.history_live),
                                         "(LIVE / LATEST)",
                                     );
                                 }
@@ -1212,7 +1212,7 @@ impl WindowState {
                             if !carrel.beat_summary.is_empty() {
                                 ui.separator();
                                 ui.label(egui::RichText::new("Active Beat:").heading());
-                                ui.colored_label(ui_rgb(crate::config::settings().ui.beat_summary), &carrel.beat_summary);
+                                ui.colored_label(ui_rgb(glyph_config::settings().ui.beat_summary), &carrel.beat_summary);
                             }
                             if !carrel.prompt_summary.is_empty() {
                                 ui.separator();
@@ -1225,7 +1225,7 @@ impl WindowState {
                                 ui.collapsing(format!("Workdesk Files ({})", carrel.touched_files.len()), |ui| {
                                     for (path, act, total) in &carrel.touched_files {
                                         ui.horizontal(|ui| {
-                                            ui.colored_label(ui_rgb(crate::config::settings().ui.workdesk_bullet), "•");
+                                            ui.colored_label(ui_rgb(glyph_config::settings().ui.workdesk_bullet), "•");
                                             ui.label(format!("{path} (active: R{act}, total: {total})"));
                                         });
                                     }
@@ -1237,11 +1237,11 @@ impl WindowState {
                 if *session_browser_open {
                     // Listed by rmuxai (`agent sessions --json`, and where it
                     // looked: `--dirs`), read again on ⟳.
-                    let list_sessions = |report: &mut Result<String, String>| -> Result<Vec<crate::agent_transcript::SessionInfo>, String> {
+                    let list_sessions = |report: &mut Result<String, String>| -> Result<Vec<agent_scene::agent_transcript::SessionInfo>, String> {
                         let agent = crate::agent_transcript::agent_cli_from_launch_config(
                             &crate::launch_config::LaunchConfig::load_or_default(),
                         )?;
-                        *report = agent.dirs().map(|d| crate::agent_transcript::agent_cli::describe_dirs(&d));
+                        *report = agent.dirs().map(|d| agent_scene::agent_transcript::agent_cli::describe_dirs(&d));
                         agent.sessions()
                     };
                     if discovered_sessions.is_none() {
@@ -1273,7 +1273,7 @@ impl WindowState {
                             // 2. Filter tabs
                             ui.horizontal(|ui| {
                                 ui.selectable_value(session_filter_harness, None, "All");
-                                for h in crate::agent_transcript::HarnessKind::ALL {
+                                for h in agent_scene::agent_transcript::HarnessKind::ALL {
                                     ui.selectable_value(session_filter_harness, Some(h), h.label());
                                 }
                             });
@@ -1298,7 +1298,7 @@ impl WindowState {
                                 }
                                 None => return,
                             };
-                            let nested = crate::agent_transcript::agent_cli::nest_subagents(all_sessions);
+                            let nested = agent_scene::agent_transcript::agent_cli::nest_subagents(all_sessions);
                             if nested.is_empty() {
                                 ui.label(
                                     "rmuxai found no sessions. Point claude_projects_dir, agy_brain_dir or \
@@ -1309,7 +1309,7 @@ impl WindowState {
                             }
 
                             let filter_lower = session_filter_text.to_lowercase();
-                            let shown = |s: &crate::agent_transcript::SessionInfo| {
+                            let shown = |s: &agent_scene::agent_transcript::SessionInfo| {
                                 session_filter_harness.is_none_or(|h| s.harness_kind() == Some(h))
                                     && (filter_lower.is_empty()
                                         || [&s.title, &s.session_id, &s.project, &s.path]
@@ -1317,7 +1317,7 @@ impl WindowState {
                                             .any(|f| f.to_lowercase().contains(&filter_lower)))
                             };
                             // A parent stays when a subagent of it matches.
-                            let filtered: Vec<(&crate::agent_transcript::SessionInfo, Vec<&crate::agent_transcript::SessionInfo>)> = nested
+                            let filtered: Vec<(&agent_scene::agent_transcript::SessionInfo, Vec<&agent_scene::agent_transcript::SessionInfo>)> = nested
                                 .into_iter()
                                 .filter_map(|(top, subs)| {
                                     let subs: Vec<_> = subs.into_iter().filter(|s| shown(s)).collect();
@@ -1344,11 +1344,11 @@ impl WindowState {
                                                 if is_sub {
                                                     ui.label("  └ subagent");
                                                 }
-                                                let ui_colors = &crate::config::settings().ui;
+                                                let ui_colors = &glyph_config::settings().ui;
                                                 let (color, tag) = match s.harness_kind() {
-                                                    Some(crate::agent_transcript::HarnessKind::Claude) => (ui_colors.harness_claude, "[Claude]"),
-                                                    Some(crate::agent_transcript::HarnessKind::Agy) => (ui_colors.harness_agy, "[Antigravity]"),
-                                                    Some(crate::agent_transcript::HarnessKind::Kimi) => (ui_colors.harness_kimi, "[Kimi]"),
+                                                    Some(agent_scene::agent_transcript::HarnessKind::Claude) => (ui_colors.harness_claude, "[Claude]"),
+                                                    Some(agent_scene::agent_transcript::HarnessKind::Agy) => (ui_colors.harness_agy, "[Antigravity]"),
+                                                    Some(agent_scene::agent_transcript::HarnessKind::Kimi) => (ui_colors.harness_kimi, "[Kimi]"),
                                                     None => (ui_colors.project_name, s.harness.as_str()),
                                                 };
                                                 ui.colored_label(ui_rgb(color), tag);
@@ -1364,7 +1364,7 @@ impl WindowState {
                                                             &crate::launch_config::LaunchConfig::load_or_default(),
                                                         )
                                                         .and_then(|agent| {
-                                                            crate::agent_transcript::load_session(&agent, &s.path).map(|l| (agent, l))
+                                                            agent_scene::agent_transcript::load_session(&agent, &s.path).map(|l| (agent, l))
                                                         });
                                                         match loaded {
                                                             Ok((agent, loaded)) => {
@@ -1377,7 +1377,7 @@ impl WindowState {
                                                             Err(e) => *session_load_error = Some(e),
                                                         }
                                                     }
-                                                    if let Some(m) = crate::agent_transcript::agent_cli::parse_rfc3339(&s.mtime) {
+                                                    if let Some(m) = agent_scene::agent_transcript::agent_cli::parse_rfc3339(&s.mtime) {
                                                         if let Ok(dur) = std::time::SystemTime::now().duration_since(m) {
                                                             ui.label(egui::RichText::new(format_relative_time(dur)).weak().small());
                                                         }
@@ -1387,7 +1387,7 @@ impl WindowState {
                                             let title = if s.title.is_empty() { "(untitled)" } else { s.title.as_str() };
                                             ui.label(egui::RichText::new(title).strong());
                                             ui.horizontal(|ui| {
-                                                let prefix = crate::agent_transcript::types::truncate_chars(&s.session_id, 16);
+                                                let prefix = agent_scene::agent_transcript::types::truncate_chars(&s.session_id, 16);
                                                 ui.label(egui::RichText::new(format!("ID: {prefix}…")).weak().small());
                                                 let kb = (s.size as f64) / 1024.0;
                                                 ui.label(egui::RichText::new(format!("{kb:.1} KB")).weak().small());
@@ -1531,7 +1531,7 @@ impl WindowState {
         let elapsed = self.fps_window_start.elapsed();
         if elapsed.as_secs_f32() >= 1.0 {
             let profile_suffix = if ctx.profiler.is_some() {
-                let cpu = crate::gpu::take_cpu_scope_summary(ctx);
+                let cpu = glyph_gpu::gpu::take_cpu_scope_summary(ctx);
                 format!(
                     " | profile: GPU {} | CPU {}",
                     if self.profile.scopes.is_empty() {
@@ -1565,7 +1565,7 @@ impl WindowState {
             }
             self.frames = 0;
             self.fps_window_start = Instant::now();
-            self.profile = crate::gpu::ProfileAccumulator::default();
+            self.profile = glyph_gpu::gpu::ProfileAccumulator::default();
         }
     }
 

@@ -1,28 +1,13 @@
-//! Agent sessions, read from rmuxai's `agent` CLI and staged as an Agent Carrel.
+//! Host-side bridge building [`agent_scene::agent_transcript::AgentCli`] from `LaunchConfig`.
 //!
-//! rmuxai is the one reader of agent transcripts (Claude Code, agy, Kimi
-//! Code); this renderer reads only what its `agent` CLI prints, and nothing
-//! here opens a harness's transcript or scans a harness's directories.
-//! - [`agent_cli`]: runs `agent sessions --json` (the session list) and
-//!   `agent transcript <session>` (one session's events).
-//! - [`events`]: the event stream (rmuxai's `docs/EVENTS.md`) folded into an
-//!   [`AgentSession`]: events in stream order, updates applied in place.
-//! - [`types`]: beats, one per event (`AgentSession::linearize_events`).
-//! - [`staging`]: beats and file revisions staged as glyph records.
-//!
-//! The first three are UI-free: the terminal launcher, the F7 session
-//! browser and any other view call the same functions. They and
-//! [`load_session`] are `agent-scene`'s, [`staging`] is `glyph-engine`'s; this
-//! module re-exports them beside [`agent_cli_from_launch_config`], which reads
-//! the launch config only this crate knows.
+//! Transcript parsing and session loading live in `agent_scene::agent_transcript`;
+//! staging into glyph records lives in `glyph_engine::staging`.
 
 use std::path::PathBuf;
 
-use crate::launch_config::LaunchConfig;
+use agent_scene::agent_transcript::AgentCli;
 
-pub use agent_scene::agent_transcript::*;
-pub use glyph_engine::staging;
-pub use glyph_engine::staging::{stage_agent_session, stage_agent_session_with_options};
+use crate::launch_config::LaunchConfig;
 
 /// The `agent` a launch config names (else `agent` on PATH), with its
 /// session directories, if it sets any, written into an rmuxai app

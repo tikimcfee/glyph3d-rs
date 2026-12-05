@@ -29,10 +29,10 @@ pub(super) struct EguiUi {
     /// Agent session browser search query.
     pub(super) session_filter_text: String,
     /// Agent session browser harness filter tab.
-    pub(super) session_filter_harness: Option<crate::agent_transcript::HarnessKind>,
+    pub(super) session_filter_harness: Option<agent_scene::agent_transcript::HarnessKind>,
     /// The last `agent sessions --json`: the sessions, or why there are none.
     pub(super) discovered_sessions:
-        Option<Result<Vec<crate::agent_transcript::SessionInfo>, String>>,
+        Option<Result<Vec<agent_scene::agent_transcript::SessionInfo>, String>>,
     /// The field HUD (F8 toggles): the always-on top-left readout of what
     /// the glyph field is and what it did this frame. Independent of the
     /// Debug window; closed by default.
