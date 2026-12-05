@@ -240,6 +240,33 @@ code does not read is a `dead_code` warning against a zero-warning gate. That is
 deliberate: this repo shipped a manifest whose `needs` edges were declared and
 read by nothing at all.
 
+## Seeded worktrees
+
+For several builders on one host (2026-12-05, the t40 refactor pass, which ran three to five at once).
+A fresh worktree's first build is the whole workspace; cloning a warm `target/` makes it seconds, but a
+naive clone is wrong in three ways, measured:
+
+1. `cargo glyph` reads `<checkout>/target` (and refuses another `CARGO_TARGET_DIR`), so the clone goes
+   into the worktree's own `target/`, never a shared directory.
+2. Units cargo finds fresh keep the paths they were compiled with: `env!("CARGO_MANIFEST_DIR")`,
+   `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_*`. Measured: in a seeded worktree, `cargo glyph build` built
+   the SEED checkout, because glyph's `root()` is one of them. The sources that use them are touched.
+3. Cargo's fingerprints hold absolute paths to files outside a package (the workspace `Cargo.toml`,
+   `config/defaults.toml`, test corpora). They are rewritten to the worktree's path, which only an
+   equal-length path keeps valid in cargo's binary dep-info: hence NAME's 4 characters, `seed`'s length.
+
+Then files equal to the seed's revision take the seed checkout's mtimes, and changed files are touched
+last. `tools/wt-start.sh` does all of it, after `tools/seed-refresh.sh` when the seed's recorded revision
+(`../<repo>-seed/target/.seed-rev`) isn't `origin/main`: no timer, the first worktree after a landing
+pays the refresh. The clone is copy-on-write (btrfs/XFS reflink on Linux, clonefile on macOS APFS), so
+a 20 GB `target/` costs nothing until it is rebuilt. A naive clone without 2 and 3 is safe only while
+every workspace crate rebuilds once anyway (new mtimes everywhere); pinning mtimes without 2 and 3 is not.
+
+Measured on a 32-core host with the seed current: a new worktree in about 6 s; its first clippy 3.6 s,
+`cargo glyph build` 25 s (the path-baking units rebuild); a one-line edit in a leaf crate then costs
+about 1-2 s of clippy. `tools/gpu-run.sh CMD` takes a per-repository lock (`flock`, Linux), because
+several GPU suites at once on a GPU shared with other work fail with out-of-memory.
+
 ## Tools, and how to read and edit code with them
 
 **`pixi.toml` is the one declaration of the tools this repo uses** (since
