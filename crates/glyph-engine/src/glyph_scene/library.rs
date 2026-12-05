@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use super::GlyphScene;
-use glyph_library::LibraryVerb;
+use glyph_scene_data::LibraryVerb;
 
 /// What noting a library move cost on the CPU, after the node writes.
 #[derive(Clone, Copy, Debug, Default)]

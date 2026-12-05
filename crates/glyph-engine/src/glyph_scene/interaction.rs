@@ -329,7 +329,7 @@ impl GlyphScene {
         // A library load takes the deck keys for its volumes (the picked
         // file's, else every volume): the same verbs `--verb` scripts.
         if self.has_library() {
-            use glyph_library::{FormCmd, LibraryVerb, Page};
+            use glyph_scene_data::{FormCmd, LibraryVerb, Page};
             let verb = match key {
                 K::BracketRight | K::N | K::ArrowRight | K::Period => {
                     Some(LibraryVerb::Page(Page::Next))

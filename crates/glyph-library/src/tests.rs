@@ -5,14 +5,15 @@
 
 use std::collections::HashMap;
 
+use glyph_config::{Form, Sort, Stack};
+use glyph_scene_data::{FormCmd, LibraryVerb, Page};
 use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
 use super::book::{contain_fit, deck_slot, ease_k, ease_step, splay_grid, splay_slot, SplayDims};
 use super::plan::{
-    build_tree, flow_boxes, ordered_pack, plan, slot_for, sort_books, stack_extent, Form, LibFile,
-    Opts, Sort, Stack,
+    build_tree, flow_boxes, ordered_pack, plan, slot_for, sort_books, stack_extent, LibFile, Opts,
 };
-use super::{FormCmd, Library, LibraryVerb, Page};
+use super::Library;
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
@@ -511,7 +512,7 @@ fn a_dragged_directory_keeps_its_place_through_every_replan() {
             match *cmd {
                 "page" => drop(l.page(t, None, Page::Next)),
                 "form" => drop(l.form(t, None, FormCmd::Toggle)),
-                _ => drop(l.set_stack(t, super::plan::Stack::Y)),
+                _ => drop(l.set_stack(t, Stack::Y)),
             }
             for _ in 0..4 {
                 l.tick(t, 1.0 / 60.0);

@@ -27,11 +27,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use glyph_config::{DepthAlign, Form, Sort, Stack};
+use glyph_scene_data::{FaceSpec, FormCmd, Page};
 use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
 use super::book::{ease_k, ease_step};
-use super::plan::{build_tree, plan, DirNode, Form, LibFile, Opts, Plan, Sort, Stack, VolumeState};
-pub use glyph_scene_data::{FaceSpec, FormCmd, Page};
+use super::plan::{build_tree, plan, DirNode, LibFile, Opts, Plan, VolumeState};
 
 /// What one animation step did and cost.
 #[derive(Clone, Debug, Default)]
@@ -556,7 +557,7 @@ impl Opts {
             dir_gap: f64::from(s.dir_gap),
             depth_z: f64::from(s.depth_z),
             aspect: f64::from(s.aspect),
-            depth_front: s.depth_align == super::DepthAlign::Front,
+            depth_front: s.depth_align == DepthAlign::Front,
         }
     }
 }

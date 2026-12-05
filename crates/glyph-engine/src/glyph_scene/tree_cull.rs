@@ -729,8 +729,10 @@ mod tests {
     use crate::glyph_scene::cull::{
         cull_segments, frustum_planes, BlockCull, CullState, CullView, PhaseDraws, SegCull,
     };
+    use glyph_config::Form;
     use glyph_library::plan::LibFile;
-    use glyph_library::{Form, FormCmd, Library, Page};
+    use glyph_library::Library;
+    use glyph_scene_data::{FormCmd, Page};
 
     /// A small deterministic generator (no rand dependency).
     struct Lcg(u64);

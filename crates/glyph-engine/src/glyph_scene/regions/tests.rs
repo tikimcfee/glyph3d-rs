@@ -12,8 +12,10 @@ use crate::glyph_scene::cull::{CullState, SegCull};
 #[cfg(feature = "wgpu")]
 use crate::glyph_scene::nodes::read_buffer;
 use crate::glyph_scene::tree_cull::{Aabb, TreeCull};
+use glyph_config::Form;
 use glyph_library::plan::LibFile;
-use glyph_library::{Form, FormCmd, Library, Page};
+use glyph_library::Library;
+use glyph_scene_data::{FormCmd, Page};
 
 /// A nested library: chains (`tools/gen`, `a/b/c` compress to one
 /// directory each), a four-deep branch, files of every shape and depth.

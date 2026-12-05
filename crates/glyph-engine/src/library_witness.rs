@@ -4,8 +4,10 @@
 use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
 use agent_scene::spatial_scene::SpatialScene;
-use glyph_library::plan::{Form, LibFile};
-use glyph_library::{FormCmd, Library, Page};
+use glyph_config::Form;
+use glyph_library::plan::LibFile;
+use glyph_library::Library;
+use glyph_scene_data::{FormCmd, Page};
 use glyph_scene_data::{GroupRow, MeshInstance};
 
 /// A mock file whose content box is `w` x `h` from its origin, as a repo

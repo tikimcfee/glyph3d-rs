@@ -140,8 +140,10 @@ mod tests {
     use super::{face_instance, LibraryFaces, MeshInstance};
     use crate::glyph_scene::nodes::{read_buffer, write_runs, GroupNodes};
     use crate::glyph_scene::GroupRow;
+    use glyph_config::Form;
     use glyph_library::plan::LibFile;
-    use glyph_library::{Form, FormCmd, Library, Page};
+    use glyph_library::Library;
+    use glyph_scene_data::{FormCmd, Page};
 
     /// What reaches the GPU (2026-10-26, the twins as the path): after
     /// each frame's flush and face update, the group table and the face

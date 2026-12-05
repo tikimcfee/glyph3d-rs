@@ -40,9 +40,7 @@ pub mod book;
 pub mod plan;
 pub mod runtime;
 
-pub use glyph_config::{DepthAlign, Form, Sort, Stack};
-pub use glyph_scene_data::LibraryVerb;
-pub use runtime::{FaceSpec, FormCmd, LibNodes, Library, LibraryTick, Page};
+pub use runtime::{LibNodes, Library, LibraryTick};
 
 /// Each file's group row as the tree resolves it (the chain walk, whose
 /// bits the frame resolve gives every node): world translation, rotation and the
