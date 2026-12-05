@@ -7,8 +7,7 @@ use std::collections::HashMap;
 
 use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
-use crate::glyph_scene::mesh::MeshInstance;
-use crate::glyph_scene::GroupRow;
+use crate::scene_data::{GroupRow, MeshInstance};
 use crate::spatial_scene::SpatialScene;
 
 use super::book::{contain_fit, deck_slot, ease_k, ease_step, splay_grid, splay_slot, SplayDims};
@@ -359,7 +358,7 @@ fn library_verbs_parse_and_refuse() {
     assert!(LibraryVerb::parse("form", &["open"]).is_err());
     assert!(LibraryVerb::parse("library-sort", &["size", "up"]).is_err());
     assert!(
-        crate::cli::parse_verb("page-next").is_ok(),
+        crate::scene_data::parse_verb("page-next").is_ok(),
         "--verb reaches the library parser"
     );
 }
@@ -479,7 +478,7 @@ fn assert_tree_matches_bevy(lib: &Library, t: &NodeTables, tints: &[[f32; 3]], w
     let got_faces: Vec<MeshInstance> = n
         .sheet
         .iter()
-        .map(|&s| crate::glyph_scene::faces::face_instance(&t.world(s).unwrap().0, spec))
+        .map(|&s| crate::scene_data::face_instance(&t.world(s).unwrap().0, spec))
         .collect();
     assert_eq!(
         got_faces.len(),

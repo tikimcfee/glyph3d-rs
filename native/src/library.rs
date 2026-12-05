@@ -41,70 +41,8 @@ pub mod plan;
 pub mod runtime;
 
 pub use crate::config::{DepthAlign, Form, Sort, Stack};
+pub use crate::scene_data::LibraryVerb;
 pub use runtime::{FaceSpec, FormCmd, LibNodes, Library, LibraryTick, Page};
-
-/// One runtime control, as `--verb` spells it (and the windowed keys build).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LibraryVerb {
-    Page(Page),
-    Form(FormCmd),
-    Stack(Stack),
-    /// The sort and whether it is reversed.
-    Sort(Sort, bool),
-}
-
-impl LibraryVerb {
-    /// `word` is the verb's first token, `args` the rest.
-    pub fn parse(word: &str, args: &[&str]) -> Result<Self, String> {
-        let arg = |i: usize, what: &str| {
-            args.get(i)
-                .copied()
-                .ok_or_else(|| format!("{word}: missing {what}"))
-        };
-        Ok(match word {
-            "page-next" => LibraryVerb::Page(Page::Next),
-            "page-prev" => LibraryVerb::Page(Page::Prev),
-            "page-first" => LibraryVerb::Page(Page::First),
-            "page-last" => LibraryVerb::Page(Page::Last),
-            "page-to" => {
-                let n: usize = arg(0, "page number (1-based)")?
-                    .parse()
-                    .map_err(|_| format!("{word}: page number must be a positive integer"))?;
-                if n == 0 {
-                    return Err(format!("{word}: pages count from 1"));
-                }
-                LibraryVerb::Page(Page::To(n - 1))
-            }
-            "form" => LibraryVerb::Form(match arg(0, "deck|splay|toggle")? {
-                "deck" => FormCmd::Set(Form::Deck),
-                "splay" => FormCmd::Set(Form::Splay),
-                "toggle" => FormCmd::Toggle,
-                other => return Err(format!("{word}: {other:?} is not deck|splay|toggle")),
-            }),
-            "library-stack" => LibraryVerb::Stack(match arg(0, "x|y|z")? {
-                "x" => Stack::X,
-                "y" => Stack::Y,
-                "z" => Stack::Z,
-                other => return Err(format!("{word}: {other:?} is not x|y|z")),
-            }),
-            "library-sort" => {
-                let sort = match arg(0, "name|size|ext")? {
-                    "name" => Sort::Name,
-                    "size" => Sort::Size,
-                    "ext" => Sort::Ext,
-                    other => return Err(format!("{word}: {other:?} is not name|size|ext")),
-                };
-                let reverse = match args.get(1).copied() {
-                    None => false,
-                    Some("reverse") => true,
-                    Some(other) => return Err(format!("{word}: {other:?} is not 'reverse'")),
-                };
-                LibraryVerb::Sort(sort, reverse)
-            }
-            other => return Err(format!("{other:?} is not a library verb")),
-        })
-    }
-}
 
 /// Each file's group row as the tree resolves it (the chain walk, whose
 /// bits the frame resolve gives every node): world translation, rotation and the
@@ -115,14 +53,14 @@ pub fn seated_rows(
     t: &glyph_scene_graph::NodeTables,
     nodes: &LibNodes,
     tints: &[[f32; 3]],
-) -> Vec<crate::glyph_scene::GroupRow> {
+) -> Vec<crate::scene_data::GroupRow> {
     nodes
         .file
         .iter()
         .zip(tints)
         .map(|(&f, tint)| {
             let (w, _) = t.world(f).expect("library nodes are live");
-            let mut g = crate::glyph_scene::GroupRow::tinted([0.0; 3], *tint);
+            let mut g = crate::scene_data::GroupRow::tinted([0.0; 3], *tint);
             g.cols[0] = [w.translation[0], w.translation[1], w.translation[2], 0.0];
             g.cols[1] = w.rotation;
             g.cols[3] = [w.scale, w.scale, w.scale, 0.0];

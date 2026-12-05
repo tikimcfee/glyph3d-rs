@@ -6,8 +6,8 @@ use super::tab_stop::TabStops;
 use super::types::{ItemPrepass, SendPtr};
 use crate::atlas::TrieTable;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
-use crate::glyph_scene::GlyphInstance;
 use crate::layout::types::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
+use crate::scene_data::GlyphInstance;
 use rayon::prelude::*;
 
 pub fn layout_pass2_host(

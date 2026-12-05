@@ -18,12 +18,12 @@ use wgpu::util::DeviceExt;
 
 use super::cull::BackdropGpu;
 use super::environment::EnvironmentGpu;
-use super::instance::{FrameUniform, GroupRow};
 use super::mesh::MeshPipeline;
 use super::regions::RegionsGpu;
 use super::target::{CompositeState, MASK_FORMAT, POOL_FORMAT, SCENE_SAMPLE_COUNT};
 use super::{pipelines, GlyphScene};
 use crate::gpu::GpuContext;
+use crate::scene_data::{FrameUniform, GroupRow};
 
 /// The depth format every glyph pass tests against.
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

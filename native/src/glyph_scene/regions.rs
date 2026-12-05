@@ -60,6 +60,7 @@ use super::nodes::{run_rows, upload_runs};
 use super::tree_cull::{is_empty, Aabb, TreeCull};
 use crate::library::plan::Plan;
 use crate::library::LibNodes;
+pub use crate::scene_data::{RegionCost, RegionInstance, RegionParams};
 
 /// Every `[library] region_*` dial, colours linear.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,26 +138,6 @@ pub(super) fn region_color(depth: u32, max_depth: u32, spec: &RegionSpec) -> [f3
     [c[0], c[1], c[2], a]
 }
 
-/// The instance library_regions.wgsl draws (its vertex attributes), 64 B.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct RegionInstance {
-    pub col0: [f32; 4],
-    pub col1: [f32; 4],
-    pub col2: [f32; 4],
-    pub color: [f32; 4],
-}
-
-/// The region draw's dials: `RegionParams` in library_regions.wgsl less its
-/// picked index and count.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RegionParams {
-    pub edge_opacity: f32,
-    pub edge_px: f32,
-    pub picked_opacity: f32,
-    pub picked_edge_opacity: f32,
-}
-
 /// `RegionParams` in library_regions.wgsl, 32 B (`count` is read by no
 /// shader since the compose pass went; the layout stays the shader's).
 #[repr(C)]
@@ -171,10 +152,6 @@ struct RegionParamsGpu {
     _pad: [u32; 2],
 }
 
-const _: () = assert!(
-    std::mem::size_of::<RegionInstance>() == 64,
-    "library_regions.wgsl draws 64 B instances"
-);
 const _: () = assert!(
     std::mem::size_of::<RegionParamsGpu>() == 32,
     "RegionParams in library_regions.wgsl is 32 B"
@@ -427,19 +404,6 @@ impl RegionTable {
         }
         best.map(|(_, tt, r)| (r, tt))
     }
-}
-
-/// What one frame's region work did and cost on the CPU (`REGIONTIME`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RegionCost {
-    /// Refit slots taken from the tree cull (any library node).
-    pub refits: usize,
-    /// Instances recomposed (a refit box or a resolved directory).
-    pub composed: usize,
-    /// Instances whose bytes changed, and the bytes written for them.
-    pub uploaded: usize,
-    pub bytes: usize,
-    pub ms: f64,
 }
 
 /// The regions on the host: the table, the instances as the host composed

@@ -1,6 +1,6 @@
-use super::ops::{build_ops, parse_verb, Op};
+use super::ops::{build_ops, Op};
 use super::parsers::*;
-use crate::glyph_scene::Verb;
+use crate::scene_data::{parse_verb, Verb};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use std::path::{Path, PathBuf};
 

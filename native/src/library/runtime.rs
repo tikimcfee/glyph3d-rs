@@ -31,23 +31,7 @@ use glyph_scene_graph::{Appearance, NodeHandle, NodeTables, Similarity};
 
 use super::book::{ease_k, ease_step};
 use super::plan::{build_tree, plan, DirNode, Form, LibFile, Opts, Plan, Sort, Stack, VolumeState};
-
-/// A paging request (`pageTo` / `scroll`: clamped at both ends, no wrap).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Next,
-    Prev,
-    First,
-    Last,
-    To(usize),
-}
-
-/// A form request for the volumes in scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormCmd {
-    Set(Form),
-    Toggle,
-}
+pub use crate::scene_data::{FaceSpec, FormCmd, Page};
 
 /// What one animation step did and cost.
 #[derive(Clone, Debug, Default)]
@@ -73,15 +57,6 @@ pub struct LibNodes {
     pub sheet: Vec<NodeHandle>,
     pub mount: Vec<NodeHandle>,
     pub file: Vec<NodeHandle>,
-}
-
-/// The page face behind every sheet: a quad `size` wide centred on the
-/// sheet, `gap` behind its plane (`[library] page_faces`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FaceSpec {
-    pub size: [f32; 2],
-    pub gap: f32,
-    pub color: [f32; 4],
 }
 
 pub struct Library {

@@ -1,7 +1,7 @@
 //! Staged scene payload handed from text, repo, and agent producers to
 //! `GlyphScene::new`.
 
-use crate::glyph_scene::{GroupRow, PickContext, SegCull};
+use crate::scene_data::{GroupRow, PickContext, SegCull};
 
 /// The staged result: instances + group rows + world bounds (for camera fit).
 pub struct StagedText {

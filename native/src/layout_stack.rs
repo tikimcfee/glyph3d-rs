@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use crate::glyph_scene::GroupRow;
 use crate::repo::params::{FileView, RepoLayoutMode, RepoParams};
+use crate::scene_data::GroupRow;
 use crate::spatial_scene::SpatialScene;
 use bevy_ecs::entity::Entity;
 use bevy_transform::components::Transform;

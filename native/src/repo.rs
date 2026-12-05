@@ -22,8 +22,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::glyph_scene::{GlyphInstance, GroupRow};
 use crate::layout::{GlyphArena, ItemParams, LayoutGlyphs, LayoutItem, Paint};
+use crate::scene_data::{GlyphInstance, GroupRow};
 use crate::text::StagedText;
 
 pub use crate::layout_stack::{LayoutController, LayoutStack, LayoutZone, SpatialLayoutStrategy};
@@ -773,7 +773,7 @@ impl RepoLoad {
             let s = scale_of(v);
             let tint = if is_flat {
                 let area = (v.width as f64 * v.height as f64).max(1e-3);
-                let ink_frac = (v.slot_count as f64 * crate::glyph_scene::GLYPH_CELL_AREA as f64
+                let ink_frac = (v.slot_count as f64 * crate::scene_data::GLYPH_CELL_AREA as f64
                     / area)
                     .min(1.0);
                 let e = (ink_frac * crate::config::settings().lod.backdrop_gain as f64).min(1.0);
@@ -783,7 +783,7 @@ impl RepoLoad {
                 let fast_tint = file_tints.and_then(|t| t.get(view));
                 match fast_tint {
                     Some(acc) if !acc.has_emoji => {
-                        let accum = crate::glyph_scene::SegTintAccum::from_parts(
+                        let accum = crate::scene_data::SegTintAccum::from_parts(
                             acc.sum, acc.cells, slot_ink,
                         );
                         accum.finish(v.slot_count, v.width, v.height)
@@ -792,7 +792,7 @@ impl RepoLoad {
                         // The file's slot range folded in arena order: chunk slices
                         // ascend and concatenate exactly, so a range that straddles a
                         // chunk boundary tints bit-identically to the contiguous fold.
-                        let mut tint = crate::glyph_scene::SegTintAccum::new(slot_ink);
+                        let mut tint = crate::scene_data::SegTintAccum::new(slot_ink);
                         let want = v.slot_base..v.slot_base + v.slot_count;
                         // An emitted arena: Pass 2 captured this item's
                         // (glyph, color) pairs, its whole slot range in slot
@@ -823,25 +823,25 @@ impl RepoLoad {
             let fast_blocks = file_blocks.and_then(|fb| fb.get(view));
             let blocks = if let Some(fbs) = fast_blocks {
                 fbs.iter()
-                    .map(|lb| crate::glyph_scene::BlockCull {
+                    .map(|lb| crate::scene_data::BlockCull {
                         min: [
                             v.offset[0] + lb.min[0] * s[0]
-                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[0] * s[0],
+                                - crate::scene_data::BLOCK_CULL_PAD_MIN[0] * s[0],
                             v.offset[1] + lb.min[1] * s[1]
-                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[1] * s[1],
+                                - crate::scene_data::BLOCK_CULL_PAD_MIN[1] * s[1],
                             v.offset[2] + lb.min[2] * s[2]
-                                - crate::glyph_scene::BLOCK_CULL_PAD_MIN[2] * s[2],
+                                - crate::scene_data::BLOCK_CULL_PAD_MIN[2] * s[2],
                         ],
                         max: [
                             v.offset[0]
                                 + lb.max[0] * s[0]
-                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[0] * s[0],
+                                + crate::scene_data::BLOCK_CULL_PAD_MAX[0] * s[0],
                             v.offset[1]
                                 + lb.max[1] * s[1]
-                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[1] * s[1],
+                                + crate::scene_data::BLOCK_CULL_PAD_MAX[1] * s[1],
                             v.offset[2]
                                 + lb.max[2] * s[2]
-                                + crate::glyph_scene::BLOCK_CULL_PAD_MAX[2] * s[2],
+                                + crate::scene_data::BLOCK_CULL_PAD_MAX[2] * s[2],
                         ],
                         slot_base: (v.slot_base as u32) + lb.slot_base,
                         slot_count: lb.slot_count,
@@ -850,21 +850,21 @@ impl RepoLoad {
             } else {
                 build_file_blocks(v, s, &chunks)
             };
-            crate::glyph_scene::SegCull {
+            crate::scene_data::SegCull {
                 min: [
                     v.offset[0] + v.ink.min[0] * s[0]
-                        - crate::glyph_scene::SEG_CULL_PAD_MIN[0] * s[0],
+                        - crate::scene_data::SEG_CULL_PAD_MIN[0] * s[0],
                     v.offset[1] + v.ink.min[1] * s[1]
-                        - crate::glyph_scene::SEG_CULL_PAD_MIN[1] * s[1],
+                        - crate::scene_data::SEG_CULL_PAD_MIN[1] * s[1],
                     v.offset[2] + v.ink.min[2] * s[2],
                 ],
                 max: [
                     v.offset[0]
                         + v.ink.max[0] * s[0]
-                        + crate::glyph_scene::SEG_CULL_PAD_MAX[0] * s[0],
+                        + crate::scene_data::SEG_CULL_PAD_MAX[0] * s[0],
                     v.offset[1]
                         + v.ink.max[1] * s[1]
-                        + crate::glyph_scene::SEG_CULL_PAD_MAX[1] * s[1],
+                        + crate::scene_data::SEG_CULL_PAD_MAX[1] * s[1],
                     v.offset[2] + v.ink.max[2] * s[2],
                 ],
                 slot_base: v.slot_base as u32,
@@ -879,7 +879,7 @@ impl RepoLoad {
         // concatenate in file order, so the table is bit-identical. Small
         // repos stay serial (thread spawn would cost more than the pass).
         let sp_segments = tracing::info_span!("repo.segments").entered();
-        let segments: Vec<crate::glyph_scene::SegCull> = {
+        let segments: Vec<crate::scene_data::SegCull> = {
             use rayon::prelude::*;
             self.files
                 .par_iter()
@@ -888,21 +888,21 @@ impl RepoLoad {
                 .collect()
         };
         drop(sp_segments);
-        let pick_files: Vec<crate::glyph_scene::PickFileInfo> = self
+        let pick_files: Vec<crate::scene_data::PickFileInfo> = self
             .files
             .iter()
-            .map(|v| crate::glyph_scene::PickFileInfo {
+            .map(|v| crate::scene_data::PickFileInfo {
                 rel_path: v.rel_path.clone(),
                 item: v.item,
                 aabb_min: [
-                    v.ink.min[0] - crate::glyph_scene::SEG_CULL_PAD_MIN[0],
-                    v.ink.min[1] - crate::glyph_scene::SEG_CULL_PAD_MIN[1],
-                    v.ink.min[2] - crate::glyph_scene::PICK_AABB_PAD_Z,
+                    v.ink.min[0] - crate::scene_data::SEG_CULL_PAD_MIN[0],
+                    v.ink.min[1] - crate::scene_data::SEG_CULL_PAD_MIN[1],
+                    v.ink.min[2] - crate::scene_data::PICK_AABB_PAD_Z,
                 ],
                 aabb_max: [
-                    v.ink.max[0] + crate::glyph_scene::SEG_CULL_PAD_MAX[0],
-                    v.ink.max[1] + crate::glyph_scene::SEG_CULL_PAD_MAX[1],
-                    v.ink.max[2] + crate::glyph_scene::PICK_AABB_PAD_Z,
+                    v.ink.max[0] + crate::scene_data::SEG_CULL_PAD_MAX[0],
+                    v.ink.max[1] + crate::scene_data::SEG_CULL_PAD_MAX[1],
+                    v.ink.max[2] + crate::scene_data::PICK_AABB_PAD_Z,
                 ],
             })
             .collect();
@@ -957,7 +957,7 @@ impl RepoLoad {
             bounds_min: self.bounds_min,
             bounds_max: self.bounds_max,
             focus_bounds,
-            pick: Some(crate::glyph_scene::PickContext {
+            pick: Some(crate::scene_data::PickContext {
                 root: self.root,
                 files: pick_files,
                 // Envelope-owned content is the CALLER's to inject (it owns
@@ -1206,7 +1206,7 @@ impl GroupRows {
 /// builds (ink plus the segment pads, no z pad) before the group's T·R·S,
 /// so `offset + local * scale` is that segment.
 fn segment_local_box(v: &FileView) -> ([f32; 3], [f32; 3]) {
-    use crate::glyph_scene::{SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN};
+    use crate::scene_data::{SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN};
     (
         [
             v.ink.min[0] - SEG_CULL_PAD_MIN[0],

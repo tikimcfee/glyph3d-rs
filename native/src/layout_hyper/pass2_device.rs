@@ -16,8 +16,8 @@ use super::page::Pager;
 use super::tab_stop::TabStops;
 use super::types::Pass2DeviceOutput;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
-use crate::glyph_scene::{BlockCull, SUBSEG_BLOCK_SIZE};
 use crate::layout::types::{FileTintAccum, InkExtent, ItemPlacement, PageExtent, Paint};
+use crate::scene_data::{BlockCull, SUBSEG_BLOCK_SIZE};
 use glyph_field_derived::DerivedSlot;
 use rayon::prelude::*;
 
@@ -1452,7 +1452,7 @@ pub(crate) fn pass2_chunk_range<E: SlotEmit>(
     range: std::ops::Range<usize>,
     dest_addr: usize,
 ) -> Vec<ChunkPass2Output> {
-    let lut = crate::glyph_scene::srgb_to_linear_table();
+    let lut = crate::scene_data::srgb_to_linear_table();
     range
         .into_par_iter()
         .map(|chunk_idx| layout_pass2_chunk::<E>(inputs, chunk_idx, dest_addr, lut))
@@ -1464,7 +1464,7 @@ pub(crate) fn pass2_merge<E: SlotEmit>(
     inputs: &super::emit::EmitInputs<'_, '_>,
     chunk_results: &[ChunkPass2Output],
 ) -> Pass2DeviceOutput {
-    let lut = crate::glyph_scene::srgb_to_linear_table();
+    let lut = crate::scene_data::srgb_to_linear_table();
     let mut placements = Vec::with_capacity(inputs.items.len());
     let mut file_tints = Vec::with_capacity(inputs.items.len());
     let mut file_blocks = Vec::with_capacity(inputs.items.len());
@@ -1656,7 +1656,7 @@ pub(crate) fn emit_windows<E: SlotEmit>(
     total_slots: usize,
     sink: &mut impl WindowSink,
 ) -> (Pass2DeviceOutput, Vec<Vec<u32>>) {
-    let lut = crate::glyph_scene::srgb_to_linear_table();
+    let lut = crate::scene_data::srgb_to_linear_table();
     let n = inputs.chunks.len();
     let slot_end = |c: usize| {
         if c + 1 < n {

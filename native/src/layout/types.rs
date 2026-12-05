@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::glyph_scene::GlyphInstance;
+use crate::scene_data::GlyphInstance;
 
 /// Stage-timing metrics for backend execution.
 #[derive(Clone, Copy, Debug, Default)]
@@ -474,7 +474,7 @@ pub struct EmittedSlots {
     /// Precomputed in-flight tint accumulators per item, avoiding 3 GB mapped memory readback.
     pub file_tints: Vec<FileTintAccum>,
     /// Precomputed in-flight local block bounds per item, avoiding 3 GB mapped memory readback in build_file_blocks.
-    pub file_blocks: Vec<Vec<crate::glyph_scene::BlockCull>>,
+    pub file_blocks: Vec<Vec<crate::scene_data::BlockCull>>,
     /// Per item: `(glyph_id, color)` pairs captured at emission for items
     /// whose fast tint is not final (`has_emoji`), empty otherwise — so the
     /// tint fold never reads the slots back. Empty when not produced.

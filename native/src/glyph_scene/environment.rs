@@ -15,7 +15,8 @@
 
 use std::cell::Cell;
 
-use bytemuck::{Pod, Zeroable};
+#[cfg(feature = "wgpu")]
+use bytemuck::Zeroable;
 use glam::{DVec3, Mat4};
 #[cfg(feature = "wgpu")]
 use wgpu::util::DeviceExt;
@@ -23,28 +24,7 @@ use wgpu::util::DeviceExt;
 #[cfg(feature = "wgpu")]
 use super::target::{POOL_FORMAT, SCENE_SAMPLE_COUNT};
 use crate::config::EnvironmentMode;
-
-/// `struct Env` in environment.wgsl: two mat4 then eleven vec4, 304 B. Pinned
-/// on both sides — here and in `native/tests/wgsl.rs` (naga's span).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct EnvUniform {
-    /// The inverse of proj × view-rotation (camera-relative), column-major.
-    pub inv_vp_rel: [f32; 16],
-    pub vp_rel: [f32; 16],
-    /// xyz = eye (world), w = ground_y.
-    pub eye: [f32; 4],
-    pub grid_origin: [f32; 4],
-    pub spacing: [f32; 4],
-    pub fade: [f32; 4],
-    pub ground: [f32; 4],
-    pub minor_line: [f32; 4],
-    pub major_line: [f32; 4],
-    pub axis_x: [f32; 4],
-    pub axis_z: [f32; 4],
-    pub sky_horizon: [f32; 4],
-    pub sky_zenith: [f32; 4],
-}
+pub use crate::scene_data::EnvUniform;
 
 /// What the environment needs from the frame's camera.
 pub(super) struct EnvCamera {
@@ -254,13 +234,6 @@ fn uniform(cam: &EnvCamera, ground_y: f32) -> EnvUniform {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn env_uniform_is_304_bytes() {
-        // Two mat4 (128) + eleven vec4 (176); naga's span for `struct Env`
-        // is pinned to the same figure in native/tests/wgsl.rs.
-        assert_eq!(std::mem::size_of::<EnvUniform>(), 304);
-    }
 
     #[test]
     fn grid_phase_survives_a_far_eye() {

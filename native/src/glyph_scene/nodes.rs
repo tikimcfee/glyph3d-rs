@@ -63,18 +63,7 @@ use glyph_scene_graph::upload::{plan_upload, UploadPlan};
 use glyph_scene_graph::{Appearance, FramePlan, NodeHandle, NodeTables, Similarity};
 
 use super::GroupRow;
-
-/// What one host table's upload did and cost (the instruments:
-/// `GLYPH_LIBRARY_TIMING`, the profiler's CPU scopes).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UploadCost {
-    /// Rows whose bytes changed.
-    pub rows: usize,
-    /// Bytes the runs cover (whole runs: a run may carry clean rows).
-    pub bytes: usize,
-    /// Host time: rebuilding the rows, planning and queueing the writes.
-    pub ms: f64,
-}
+pub use crate::scene_data::UploadCost;
 
 /// The runs `rows` (ascending, unique) of a `len`-row table go up in, by
 /// `plan_upload`'s choice: a few coalesced runs, or the whole table as one.

@@ -1932,7 +1932,7 @@ mod tests {
             em_height_fu,
         );
         let prepasses = agg.prepasses;
-        assert!(prepasses[0].survivor_count > crate::glyph_scene::SUBSEG_BLOCK_SIZE as u32);
+        assert!(prepasses[0].survivor_count > crate::scene_data::SUBSEG_BLOCK_SIZE as u32);
 
         let mut slot_bases = Vec::new();
         let mut slots_acc = 0u32;

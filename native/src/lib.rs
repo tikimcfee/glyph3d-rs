@@ -20,6 +20,7 @@ pub mod relayout;
 pub mod repo;
 pub mod revision;
 pub mod scene;
+pub mod scene_data;
 pub mod seam;
 pub mod spatial_scene;
 pub mod text_scene;
@@ -42,7 +43,7 @@ pub mod text {
     pub use glyph_text::text::*;
 }
 
-pub use cli::{apply_op, parse_verb, Op};
+pub use cli::{apply_op, Op};
 pub use glyph_scene::{CameraMode, GlyphScene};
 #[cfg(feature = "wgpu")]
 pub use gpu::GpuContext;
@@ -50,6 +51,7 @@ pub use layout::{LayoutEngine, LayoutGlyphs, VerifyLayout};
 #[cfg(feature = "wgpu")]
 pub use scene::SceneRenderer;
 pub use scene::{DemoScene, SceneLike};
+pub use scene_data::parse_verb;
 
 /// An Agent Carrel's session once read: a rebuild (a deck dial moved)
 /// restages it without running `agent transcript` again.

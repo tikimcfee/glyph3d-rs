@@ -3,7 +3,7 @@ use crate::layout::types::{FileTintAccum, ItemPlacement};
 pub struct Pass2DeviceOutput {
     pub placements: Vec<ItemPlacement>,
     pub file_tints: Vec<FileTintAccum>,
-    pub file_blocks: Vec<Vec<crate::glyph_scene::BlockCull>>,
+    pub file_blocks: Vec<Vec<crate::scene_data::BlockCull>>,
 }
 
 #[repr(align(64))]

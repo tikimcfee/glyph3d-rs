@@ -1,5 +1,5 @@
 use super::*;
-use crate::glyph_scene::GroupRow;
+use crate::scene_data::GroupRow;
 use glam::{Quat, Vec3};
 
 #[test]
