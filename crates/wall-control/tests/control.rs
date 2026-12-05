@@ -405,9 +405,20 @@ fn foreign_uid_peers_are_refused_in_unit_and_live_server_checks() {
         .unwrap();
 
     let mut client = Client::connect(&target).unwrap();
-    client
-        .set_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
+    // On macOS, `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` returns `EINVAL` (`InvalidInput`) when
+    // the server has already closed the rejected foreign-uid connection before we set timeouts.
+    match client.set_timeout(Some(Duration::from_millis(500))) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ) => {}
+        Err(err) => panic!("unexpected set_timeout error on foreign-uid peer: {err}"),
+    }
     let send_res = client.send("wall.split right");
     assert!(send_res.is_err(), "foreign-uid connection must be dropped");
     assert!(server.try_recv().is_none());
