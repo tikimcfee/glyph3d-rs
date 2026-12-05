@@ -3718,6 +3718,14 @@ impl WallCore {
 
     /// The edges to draw this frame and the messages in flight, each routed
     /// through the group frames between its ends ([`crate::bundle`]).
+    ///
+    /// The routes are built again every frame, pans included, on purpose: a
+    /// route is a few dozen de Boor evaluations (microseconds for a hundred
+    /// edges), while a cache would have to key on the zoom as well (title bars
+    /// and group headers are sized in screen px, so their world rects change
+    /// with it) and would draw a stale route whenever a rect moved without a
+    /// model generation bump. The join with the fleet is cached
+    /// ([`GraphCache`]), since that is the cost.
     fn graph_edge_frames(
         &mut self,
         terminals: &[TerminalFrame],
@@ -3851,22 +3859,33 @@ impl WallCore {
         (edges, flights)
     }
 
-    /// The wall's group tree as edge routing reads it: each drawn group's
-    /// frame (header included) and parent, and the terminals in each.
+    /// The wall's group tree as edge routing reads it: every group and its
+    /// parent, each drawn group's frame (header included), and the terminals in
+    /// each.
     fn group_tree(&self, group_frames: &[GroupFrame]) -> crate::bundle::GroupTree {
+        let frames: HashMap<&str, Rect> = group_frames
+            .iter()
+            .map(|g| {
+                let (f, h) = (g.frame_rect, g.header_rect);
+                let rect = Rect::new(
+                    f.min_x.min(h.min_x),
+                    f.min_y.min(h.min_y),
+                    f.max_x.max(h.max_x),
+                    f.max_y.max(h.max_y),
+                );
+                (g.id.as_str(), rect)
+            })
+            .collect();
         let mut tree = crate::bundle::GroupTree::new();
-        for g in group_frames {
-            let (f, h) = (g.frame_rect, g.header_rect);
-            let rect = Rect::new(
-                f.min_x.min(h.min_x),
-                f.min_y.min(h.min_y),
-                f.max_x.max(h.max_x),
-                f.max_y.max(h.max_y),
+        for gid in self.groups.ids() {
+            tree.group(
+                &gid,
+                self.groups.parent_of(&gid),
+                frames.get(gid.as_str()).copied(),
             );
-            tree.group(&g.id, self.groups.parent_of(&g.id), rect);
-            if let Some(group) = self.groups.group(&g.id) {
+            if let Some(group) = self.groups.group(&gid) {
                 for m in &group.members {
-                    tree.member(m, &g.id);
+                    tree.member(m, &gid);
                 }
             }
         }
@@ -6427,6 +6446,12 @@ impl Wall {
         core.record_layout("the font changed", Source::System("font"));
     }
 
+    /// The wall's clock, in ms: the latest the host has given it (a tick, or
+    /// [`Self::set_now_ms`] before an input or a verb).
+    pub fn now_ms(&self) -> f64 {
+        self.router.context.now_ms
+    }
+
     /// Advance the wall's monotonic clock (`now_ms`) before out-of-band actions
     /// (`run`, `notify`, `key`, `deliver_clipboard`) on an idle window so timed
     /// notices and hold timers do not stamp a stale pre-idle timestamp.
@@ -6452,6 +6477,8 @@ impl Wall {
     /// hold-to-close timers, daemon restart grace timers, and timed notices.
     /// Returns `true` if another animation frame should be scheduled.
     pub fn tick(&mut self, dt_secs: f64, now_ms: f64) -> bool {
+        // Assigned, not raised as `set_now_ms` does: the host's clock is monotonic,
+        // and a test may start a fresh timeline (settling a camera from 0).
         self.router.context.now_ms = now_ms;
         self.router.context.advance_termd_clock(dt_secs, now_ms);
         let cam_moving = self
@@ -7241,22 +7268,27 @@ impl Wall {
 
     /// Record a message `from` sent `to` (agents or terminals, as `wall.graph.message`
     /// takes them), seen by the host: `at` is when its source says it was sent, and
-    /// `live` that it was sent just now (it pulses along its edge) rather than read
-    /// from a backlog. The edge's count.
+    /// `arrived_ms` the host's clock when it arrived live (it travels its edge from
+    /// then, [`crate::graph::flight_state`]), `None` for one read from a backlog.
+    /// The clock is the caller's to give: a wall that has gone idle has not ticked,
+    /// and its own clock may be minutes behind. The edge's count.
     pub fn note_message(
         &mut self,
         from: &str,
         to: &str,
         text: &str,
         at: Option<&str>,
-        live: bool,
+        arrived_ms: Option<f64>,
     ) -> u32 {
+        if let Some(now) = arrived_ms {
+            self.set_now_ms(now);
+        }
         let c = &mut self.router.context;
         let (f, t) = (c.graph_node_id(from), c.graph_node_id(to));
         if f.is_empty() || t.is_empty() || f == t {
             return 0;
         }
-        let arrived = live.then_some(c.now_ms);
+        let arrived = arrived_ms.map(|_| c.now_ms);
         let n = c.graph.note_message(&f, &t, text, at, arrived);
         c.graph_gen += 1;
         c.model.notify_view_changed();

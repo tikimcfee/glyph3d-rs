@@ -6176,7 +6176,7 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     // backlog never flies.
     assert_eq!(
         h.wall
-            .note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false),
+            .note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), None),
         1
     );
     assert!(h.wall.run("wall.graph").text.contains("edge message ui@m2 -> far@hub x1 last 2026-11-28T17:00:00Z \"ping\" (not drawn: an end has no terminal)"));
@@ -6215,6 +6215,35 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     assert_eq!(h.frame().graph_edges.len(), 1, "the spawn edge stays");
     let data = h.wall.run("wall.graph").data.unwrap();
     assert_eq!(data["edges"][0]["kind"], "spawn");
+}
+
+#[test]
+fn a_live_message_after_a_long_idle_starts_its_flight_at_the_sender() {
+    use wall_core::graph::TRAVEL_MS;
+    let mut h = Harness::new();
+    let a = h.spawn();
+    let b = h.spawn();
+    h.settle();
+    assert!(!h.frame().animating, "settled and idle");
+    // The wall goes idle: nothing ticks it for half a minute. The host's clock
+    // goes on, and a message arriving now is stamped with it.
+    let arrived = h.now_ms + 30_000.0;
+    assert_eq!(h.wall.note_message(&a, &b, "hi", None, Some(arrived)), 1);
+    let f = h.frame();
+    assert_eq!(f.message_flights.len(), 1);
+    assert_eq!(
+        f.message_flights[0].progress, 0.0,
+        "it leaves from the sender"
+    );
+    assert!(f.animating, "it is drawn every frame");
+    // The next tick, a frame later, finds it just leaving, not long gone.
+    h.now_ms = arrived + 16.0;
+    h.wall.tick(0.016, h.now_ms);
+    let f = h.frame();
+    assert_eq!(f.message_flights.len(), 1, "still in flight");
+    let p = f.message_flights[0].progress;
+    assert!(p > 0.0 && p < 16.0 / TRAVEL_MS, "{p}");
+    assert!(f.animating);
 }
 
 #[test]

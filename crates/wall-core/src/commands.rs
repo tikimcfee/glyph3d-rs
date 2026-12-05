@@ -2675,7 +2675,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.graph.message",
         "<from> <to> [text…]",
-        "Record that one agent sent another a message (the host records `agent send`s itself): its edge counts it, and it pulses along the edge as it arrives",
+        "Record that one agent sent another a message (the host records `agent send`s itself): its edge counts it, and the message travels from the sender's terminal to the receiver's and goes",
         |args, wall| {
             let (Some(from), Some(to)) = (args.first(), args.get(1)) else {
                 return Err("usage: wall.graph.message <from> <to> [text…]".to_string());

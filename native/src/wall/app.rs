@@ -2364,13 +2364,14 @@ impl App {
         }
         let mut agents_changed = false;
         let mut agents_ui_relevant = false;
+        let now_ms = self.now_ms();
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
             if agents.has_open_views(wall) {
                 if let Some(Terminals::Live(sessions)) = &self.terms {
                     agents.sync_sessions(sessions);
                 }
             }
-            agents_changed = agents.pump(wall);
+            agents_changed = agents.pump(wall, now_ms);
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
             }
@@ -2758,7 +2759,7 @@ impl App {
                     || g.ui.as_ref().is_some_and(WallUi::has_pending_input));
             // Reuse the cached offscreen egui texture whenever nothing any panel
             // displays has changed: panning/zooming (when no panel tracks the
-            // camera), 15 Hz graph pulses, streaming terminal output, and typing
+            // camera), messages in flight along graph edges, streaming terminal output, and typing
             // into terminals all skip `ctx.run_ui`, tessellation, and buffer
             // uploads, compositing only the active panel rects inside the main pass.
             let over_ui = g.ui.as_ref().is_some_and(|ui| {

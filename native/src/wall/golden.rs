@@ -673,16 +673,61 @@ mod tests {
                 assert_eq!(frame.message_flights.len(), 1);
                 let f = &frame.message_flights[0];
                 assert!((f.progress - 0.5).abs() < 1e-9, "{}", f.progress);
-                // Bundled: the two links leaving `left` for `right` share its port.
-                let port = |from: &str, to: &str| {
+                // Bundled: t1 (top of `left`) and t3 (its bottom) leave far apart,
+                // but their links to t4 run as one trunk half way between the groups.
+                let edge = |from: &str, to: &str| {
                     frame
                         .graph_edges
                         .iter()
                         .find(|e| e.from_terminal == from && e.to_terminal == to)
-                        .map(|e| e.points.len())
+                        .unwrap_or_else(|| panic!("no edge {from} -> {to}"))
                 };
-                assert_eq!(port("t1", "t4"), Some(wall_core::bundle::SAMPLES + 1));
-                assert_eq!(port("t3", "t4"), Some(wall_core::bundle::SAMPLES + 1));
+                let group = |name: &str| {
+                    frame
+                        .groups
+                        .iter()
+                        .find(|g| g.name == name)
+                        .unwrap_or_else(|| panic!("no group {name}"))
+                        .frame_rect
+                };
+                let (left, right) = (group("left"), group("right"));
+                let mid_x = (left.max_x + right.min_x) * 0.5;
+                // The curve's height where it crosses `mid_x`.
+                let y_at = |pts: &[wall_core::geom::Point]| {
+                    pts.windows(2)
+                        .find(|w| (w[0].x - mid_x) * (w[1].x - mid_x) <= 0.0)
+                        .map(|w| {
+                            let t = (mid_x - w[0].x) / (w[1].x - w[0].x);
+                            w[0].y + (w[1].y - w[0].y) * t
+                        })
+                        .expect("crosses the gap")
+                };
+                let (top, bottom) = (edge("t1", "t4"), edge("t3", "t4"));
+                let apart = (top.points[0].y - bottom.points[0].y).abs();
+                let trunk = (y_at(&top.points) - y_at(&bottom.points)).abs();
+                assert!(
+                    apart > 0.4 * left.height() && trunk < 0.1 * apart,
+                    "apart {apart} at the windows, {trunk} in the trunk"
+                );
+                // Unbundled, the same two would cross the gap far apart.
+                let loose = wall_core::bundle::Routing {
+                    tree: wall_core::bundle::GroupTree::new(),
+                    strength: 0.0,
+                };
+                let straight = |e: &wall_core::wall::GraphEdgeFrame| {
+                    loose.curve(
+                        &wall_core::bundle::EdgeEnds {
+                            from: &e.from_terminal,
+                            to: &e.to_terminal,
+                            from_rect: e.from_rect,
+                            to_rect: e.to_rect,
+                        },
+                        e.kind.bow(),
+                        wall_core::bundle::SAMPLES,
+                    )
+                };
+                let unbundled = (y_at(&straight(top)) - y_at(&straight(bottom))).abs();
+                assert!(trunk < 0.25 * unbundled, "{trunk} bundled vs {unbundled}");
             }
             if scene == WallGoldenScene::Labels {
                 assert_eq!(

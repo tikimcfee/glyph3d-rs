@@ -722,7 +722,10 @@ impl WallAgents {
     ///
     /// Returns `true` iff the bus snapshot, session pairing, event rows, or terminal scrollback
     /// effects changed and a frame redraw should be scheduled.
-    pub fn pump(&mut self, wall: &mut Wall) -> bool {
+    ///
+    /// `now_ms` is the host's clock (`App::now_ms`): a message that arrives live
+    /// starts its flight then, whether or not the wall has ticked lately.
+    pub fn pump(&mut self, wall: &mut Wall, now_ms: f64) -> bool {
         let gen_before = self.views.generation();
         let mut bus_changed = false;
         let mut wall_mutated = false;
@@ -1173,7 +1176,8 @@ impl WallAgents {
             .clone();
         if let Some(fleet) = fleet {
             for (m, live) in fleet.drain_messages() {
-                if wall.note_message(&m.from, &m.to, &m.preview, Some(&m.at), live) > 0 {
+                let arrived = live.then_some(now_ms);
+                if wall.note_message(&m.from, &m.to, &m.preview, Some(&m.at), arrived) > 0 {
                     wall_mutated = true;
                 }
             }
@@ -1204,12 +1208,14 @@ impl WallAgents {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
-            let _ = self.pump(wall);
+            let now = wall.now_ms();
+            let _ = self.pump(wall, now);
             return reply;
         }
         self.note_bus_verb(line);
         let reply = wall.run(line);
-        let _ = self.pump(wall);
+        let now = wall.now_ms();
+        let _ = self.pump(wall, now);
         reply
     }
 
@@ -1225,12 +1231,14 @@ impl WallAgents {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
-            let _ = self.pump(wall);
+            let now = wall.now_ms();
+            let _ = self.pump(wall, now);
             return reply;
         }
         self.note_bus_verb(line);
         let reply = wall.run_with_screens(line, screens);
-        let _ = self.pump(wall);
+        let now = wall.now_ms();
+        let _ = self.pump(wall, now);
         reply
     }
 
@@ -1358,7 +1366,8 @@ impl WallAgents {
             changed = true;
         }
 
-        if self.pump(wall) {
+        let now = wall.now_ms();
+        if self.pump(wall, now) {
             changed = true;
         }
         changed
@@ -2193,7 +2202,7 @@ mod tests {
         let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
         assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             !bus_rows(&wall).is_empty()
         }));
         assert_eq!(
@@ -2217,7 +2226,7 @@ mod tests {
             .success());
         let mut redrawn = false;
         assert!(wait_until(STUB_WAIT, || {
-            redrawn |= agents.pump(&mut wall);
+            redrawn |= agents.pump(&mut wall, 0.0);
             wall.bus_stale().is_some()
         }));
         assert!(redrawn, "going stale asks for a frame");
@@ -2253,7 +2262,7 @@ mod tests {
         // Still down several failed restarts later, since the same moment, and saying
         // what the restarts now die of.
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             wall.bus_reason().contains("the bus is down")
         }));
         assert_eq!(
@@ -2266,7 +2275,7 @@ mod tests {
         fs::write(&fleet, fleet_line("helper", "idle")).unwrap();
         fs::remove_file(&down).unwrap();
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             wall.bus_stale().is_none()
         }));
         assert_eq!(
@@ -2297,7 +2306,7 @@ mod tests {
         let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
         assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             !bus_rows(&wall).is_empty()
         }));
         assert_eq!(
@@ -2309,12 +2318,12 @@ mod tests {
         // Sidebar closed: nothing wants the fleet, and the follower is stopped.
         assert!(wall.run("wall.sidebar close").text.starts_with("OK"));
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             agents.fleet_slot.lock().unwrap().is_none()
         }));
         // With no feed running, the fleet the wall still holds is as of when the last
         // one was up, and says so.
-        let _ = agents.pump(&mut wall);
+        let _ = agents.pump(&mut wall, 0.0);
         let closed = wall.bus_stale().cloned();
         assert!(
             closed.is_some(),
@@ -2328,7 +2337,7 @@ mod tests {
         let mut shown_unmarked = None;
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 // Until the new follower's first snapshot the old list shows, and
                 // never as live: marked as of the moment the last feed was up.
                 if bus_rows(&wall) != other && wall.bus_stale() != closed.as_ref() {
@@ -2409,7 +2418,7 @@ mod tests {
         assert!(!asked.is_err(), "{asked:?}");
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 wall.notice() == Some("agent cleanup lead@laptop-2: removed lead@laptop-2")
             }),
             "notice: {:?}",
@@ -2418,7 +2427,7 @@ mod tests {
         let _ = agents.run_verb(&mut wall, "wall agent manage revive old-helper");
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 wall.notice().is_some_and(|n| {
                     n.starts_with("agent revive old-helper failed:") && n.contains("no handoff")
                 })
@@ -2473,7 +2482,7 @@ mod tests {
 
         for _ in 0..5 {
             assert!(
-                !agents.pump(&mut wall),
+                !agents.pump(&mut wall, 0.0),
                 "idle wall pump must report no changes"
             );
             thread::sleep(Duration::from_millis(25));
@@ -2702,10 +2711,10 @@ mod tests {
 
         // `gx-coder` is an agent terminal, so `pump` starts the fleet follower and delivers
         // `Wall::set_bus_snapshot`.
-        let _ = agents.pump(&mut wall);
+        let _ = agents.pump(&mut wall, 0.0);
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 wall.run("wall.bus").text.contains("coder")
             }),
             "bus snapshot should populate wall.bus, got: {}",
@@ -2723,7 +2732,7 @@ mod tests {
 
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 let host = WallHostAdapter {
                     wall: &wall,
                     fleet: agents.last_fleet.as_ref(),
@@ -2783,7 +2792,7 @@ mod tests {
 
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 let host = WallHostAdapter {
                     wall: &wall,
                     fleet: agents.last_fleet.as_ref(),
@@ -2809,7 +2818,7 @@ mod tests {
 
         assert!(
             wait_until(STUB_WAIT, || {
-                let _ = agents.pump(&mut wall);
+                let _ = agents.pump(&mut wall, 0.0);
                 agents.describe(&wall, "gx-coder").is_some_and(|d| {
                     d.rows.len() == 3
                         && !d.has_earlier
@@ -2852,7 +2861,7 @@ mod tests {
                 title: "claude".to_string(),
             },
         );
-        let _ = agents.pump(&mut wall);
+        let _ = agents.pump(&mut wall, 0.0);
         let _ = wall.drain_effects();
 
         let jump_reply = agents.run_verb(&mut wall, "wall.agent.jump gx-coder ev-live");
@@ -3009,7 +3018,7 @@ mod tests {
         );
 
         // With zero Agent Views open, termd status sync must NOT trigger a redraw.
-        assert!(!agents.pump(&mut wall));
+        assert!(!agents.pump(&mut wall, 0.0));
         let _ = wall.on_termd_status(
             serde_json::json!({
                 "daemon": { "ns": "probe", "pid": 1 },
@@ -3026,14 +3035,14 @@ mod tests {
             2_000,
         );
         assert!(
-            !agents.pump(&mut wall),
+            !agents.pump(&mut wall, 0.0),
             "background termd status updates with zero open Agent Views must not trigger redraws"
         );
 
         // Open Agent View on t1 while title is still shell default -> falls through to /Users/user.
         let _ = agents.run_verb(&mut wall, "wall.agent t1 open");
         assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             !agents.views().sessions().is_empty()
         }));
         assert_eq!(agents.views().resolved_session_of("t1"), None);
@@ -3050,7 +3059,7 @@ mod tests {
             },
         );
         assert!(
-            agents.pump(&mut wall),
+            agents.pump(&mut wall, 0.0),
             "live OSC title change to gx-coder must rebind and request one redraw"
         );
         assert_eq!(
@@ -3101,10 +3110,10 @@ mod tests {
         let _ = agents.run_verb(&mut wall, "wall.agent t1 open");
 
         let ready = wait_until(Duration::from_secs(8), || {
-            let _ = agents.pump(&mut wall);
+            let _ = agents.pump(&mut wall, 0.0);
             !agents.views().sessions().is_empty() && agents.last_fleet.is_some()
         });
-        let _ = agents.pump(&mut wall);
+        let _ = agents.pump(&mut wall, 0.0);
 
         let session_count = agents.views().sessions().len();
         let fleet_count = agents.last_fleet.as_ref().map_or(0, |f| f.agents.len());

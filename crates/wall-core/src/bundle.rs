@@ -39,10 +39,13 @@ pub const SAMPLES: usize = 32;
 const MAX_DEPTH: usize = 64;
 
 /// The wall's group tree as bundling needs it: each group's parent and frame
-/// (title header included), and the innermost group each terminal is in.
+/// (title header included), and the innermost group each terminal is in. Every
+/// group is in the tree, framed or not: a group with no frame drawn (a freeform
+/// one whose own members are all hidden) still holds what is nested in it, and
+/// so still decides which groups an edge's two ends share.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GroupTree {
-    groups: HashMap<String, (Option<String>, Rect)>,
+    groups: HashMap<String, (Option<String>, Option<Rect>)>,
     homes: HashMap<String, String>,
 }
 
@@ -52,8 +55,8 @@ impl GroupTree {
         Self::default()
     }
 
-    /// Add group `id`, nested in `parent` (if any), framed by `rect`.
-    pub fn group(&mut self, id: &str, parent: Option<&str>, rect: Rect) -> &mut Self {
+    /// Add group `id`, nested in `parent` (if any), framed by `rect` (if drawn).
+    pub fn group(&mut self, id: &str, parent: Option<&str>, rect: Option<Rect>) -> &mut Self {
         self.groups
             .insert(id.to_string(), (parent.map(str::to_string), rect));
         self
@@ -65,7 +68,7 @@ impl GroupTree {
         self
     }
 
-    /// The groups holding `terminal`, innermost first (only those with a frame).
+    /// The groups holding `terminal`, innermost first, framed or not.
     pub fn chain(&self, terminal: &str) -> Vec<&str> {
         let mut out = Vec::new();
         let mut at = self.homes.get(terminal).map(String::as_str);
@@ -83,7 +86,7 @@ impl GroupTree {
     }
 
     fn rect(&self, gid: &str) -> Option<Rect> {
-        self.groups.get(gid).map(|(_, r)| *r)
+        self.groups.get(gid).and_then(|(_, r)| *r)
     }
 }
 
@@ -451,15 +454,15 @@ mod tests {
     fn a_group_chain_runs_innermost_first_and_survives_a_cycle() {
         let r = Rect::new(0.0, 0.0, 1.0, 1.0);
         let mut t = GroupTree::new();
-        t.group("g-1", None, r)
-            .group("g-2", Some("g-1"), r)
-            .group("g-3", Some("g-2"), r)
+        t.group("g-1", None, Some(r))
+            .group("g-2", Some("g-1"), Some(r))
+            .group("g-3", Some("g-2"), Some(r))
             .member("t1", "g-3");
         assert_eq!(t.chain("t1"), ["g-3", "g-2", "g-1"]);
         assert!(t.chain("loose").is_empty());
         let mut c = GroupTree::new();
-        c.group("a", Some("b"), r)
-            .group("b", Some("a"), r)
+        c.group("a", Some("b"), Some(r))
+            .group("b", Some("a"), Some(r))
             .member("t", "a");
         assert_eq!(c.chain("t"), ["a", "b"]);
     }
@@ -467,8 +470,8 @@ mod tests {
     /// Two groups side by side, three terminals in each.
     fn two_groups() -> (GroupTree, Vec<(&'static str, Rect)>) {
         let mut t = GroupTree::new();
-        t.group("left", None, Rect::new(0.0, 0.0, 100.0, 300.0))
-            .group("right", None, Rect::new(400.0, 0.0, 500.0, 300.0));
+        t.group("left", None, Some(Rect::new(0.0, 0.0, 100.0, 300.0)))
+            .group("right", None, Some(Rect::new(400.0, 0.0, 500.0, 300.0)));
         let mut wins = Vec::new();
         for (i, id) in ["a1", "a2", "a3"].into_iter().enumerate() {
             let y = 10.0 + 100.0 * i as f64;
@@ -540,10 +543,18 @@ mod tests {
     #[test]
     fn the_common_ancestor_is_left_out_and_nested_groups_each_add_a_port() {
         let mut t = GroupTree::new();
-        t.group("outer", None, Rect::new(0.0, 0.0, 1000.0, 400.0))
-            .group("l", Some("outer"), Rect::new(10.0, 10.0, 300.0, 390.0))
-            .group("ll", Some("l"), Rect::new(20.0, 20.0, 150.0, 380.0))
-            .group("r", Some("outer"), Rect::new(700.0, 10.0, 990.0, 390.0))
+        t.group("outer", None, Some(Rect::new(0.0, 0.0, 1000.0, 400.0)))
+            .group(
+                "l",
+                Some("outer"),
+                Some(Rect::new(10.0, 10.0, 300.0, 390.0)),
+            )
+            .group("ll", Some("l"), Some(Rect::new(20.0, 20.0, 150.0, 380.0)))
+            .group(
+                "r",
+                Some("outer"),
+                Some(Rect::new(700.0, 10.0, 990.0, 390.0)),
+            )
             .member("x", "ll")
             .member("y", "r")
             .member("z", "outer");
@@ -561,9 +572,20 @@ mod tests {
             control_polygon(&t, &ends("y", y, "z", z), Bow(0.0)).len(),
             6
         );
+        // A group with no frame drawn still holds what is nested in it: with P
+        // frameless, x (in C, in P, in R) and y (in R) still share R.
+        let mut gap = t.clone();
+        gap.group("p", Some("outer"), None)
+            .group("c", Some("p"), Some(Rect::new(20.0, 20.0, 150.0, 380.0)))
+            .member("x", "c");
+        assert_eq!(gap.chain("x"), ["c", "p", "outer"]);
+        let p = control_polygon(&gap, &ends("x", x, "z", z), Bow(0.0));
+        // anchor, lead, c's port, its lift, lead, anchor: no outer port.
+        assert_eq!(p.len(), 6, "{p:?}");
+        assert!(near(p[2], Point::new(150.0, 200.0)), "{:?}", p[2]);
         // Two terminals in one group join directly, as two loose ones do.
         let mut same = GroupTree::new();
-        same.group("g", None, Rect::new(0.0, 0.0, 1000.0, 400.0))
+        same.group("g", None, Some(Rect::new(0.0, 0.0, 1000.0, 400.0)))
             .member("p", "g")
             .member("q", "g");
         assert_eq!(
