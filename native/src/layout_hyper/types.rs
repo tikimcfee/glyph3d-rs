@@ -1,4 +1,4 @@
-use crate::layout::{FileTintAccum, ItemPlacement};
+use crate::layout::types::{FileTintAccum, ItemPlacement};
 
 pub struct Pass2DeviceOutput {
     pub placements: Vec<ItemPlacement>,

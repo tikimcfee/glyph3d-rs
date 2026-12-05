@@ -7,7 +7,7 @@ use super::types::{ItemPrepass, SendPtr};
 use crate::atlas::TrieTable;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
 use crate::glyph_scene::GlyphInstance;
-use crate::layout::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
+use crate::layout::types::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
 use rayon::prelude::*;
 
 pub fn layout_pass2_host(
@@ -153,10 +153,10 @@ pub fn layout_pass2_host(
                     if span_idx < spans.len() && p >= spans[span_idx].start {
                         spans[span_idx].color
                     } else {
-                        crate::layout::DEFAULT_COLOR_PACKED
+                        crate::layout::types::DEFAULT_COLOR_PACKED
                     }
                 } else {
-                    crate::layout::DEFAULT_COLOR_PACKED
+                    crate::layout::types::DEFAULT_COLOR_PACKED
                 };
 
                 if r.glyph_id != 0 {
@@ -242,7 +242,7 @@ pub fn layout_pass2_host(
 
 /// Computes bit-exact ItemPlacement for a single item from its parameters and bytes.
 pub fn compute_single_item_placement(
-    p: &crate::layout::ItemParams,
+    p: &crate::layout::types::ItemParams,
     bytes: &[u8],
     slot_base: u32,
     max_row_extent: f64,

@@ -16,7 +16,7 @@
 //! a tab again from the true line state (`walk_line_state`), and every later
 //! pass takes the seed it computes.
 
-use crate::layout::LayoutItem;
+use crate::layout::types::LayoutItem;
 
 /// Chunk threshold: files larger than 64 KiB are split.
 pub const CHUNK_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -136,7 +136,7 @@ pub fn slice_items_into_chunks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::ItemParams;
+    use crate::layout::types::ItemParams;
 
     #[test]
     fn test_short_file_single_chunk() {
@@ -144,7 +144,7 @@ mod tests {
         let params = ItemParams::default();
         let items = [LayoutItem {
             bytes: text,
-            paint: crate::layout::Paint::Flat(0),
+            paint: crate::layout::types::Paint::Flat(0),
             params,
             group_id: 0,
         }];
@@ -170,7 +170,7 @@ mod tests {
         let params = ItemParams::default();
         let items = [LayoutItem {
             bytes: &text,
-            paint: crate::layout::Paint::Flat(0),
+            paint: crate::layout::types::Paint::Flat(0),
             params,
             group_id: 0,
         }];

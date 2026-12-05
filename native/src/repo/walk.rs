@@ -36,15 +36,7 @@ pub const SOURCE_EXTENSIONS: &[&str] = &[
     "scala", "php", "pl", "r", "jl", "nim", "d", "vue", "svelte",
 ];
 
-/// One walked source file.
-#[derive(Clone, Debug)]
-pub struct RepoFile {
-    pub rel_path: String,
-    /// Parent directory (relative, "" at the root) — the group-tint key.
-    pub dir: String,
-    pub bytes: Vec<u8>,
-    pub newline_count: usize,
-}
+pub use crate::layout::types::RepoFile;
 
 #[derive(Clone, Debug)]
 pub struct WalkResult {
@@ -74,26 +66,6 @@ impl WalkResult {
             skipped_non_utf8: 0,
             dirs_visited: 1,
             walk_dur: std::time::Duration::ZERO,
-        }
-    }
-}
-
-impl RepoFile {
-    /// An in-memory file: `rel_path` as it would appear under a repo root
-    /// (the dir-tint key is its parent, "" at the root — same rule the
-    /// walker derives).
-    pub fn in_memory(rel_path: impl Into<String>, bytes: Vec<u8>) -> RepoFile {
-        let rel_path = rel_path.into();
-        let dir = rel_path
-            .rfind('/')
-            .map(|i| rel_path[..i].to_string())
-            .unwrap_or_default();
-        let newline_count = memchr::memchr_iter(b'\n', &bytes).count();
-        RepoFile {
-            rel_path,
-            dir,
-            bytes,
-            newline_count,
         }
     }
 }

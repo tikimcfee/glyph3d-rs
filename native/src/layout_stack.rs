@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::glyph_scene::GroupRow;
-use crate::repo::{FileView, RepoLayoutMode, RepoParams};
+use crate::repo::params::{FileView, RepoLayoutMode, RepoParams};
 use crate::spatial_scene::SpatialScene;
 use bevy_ecs::entity::Entity;
 use bevy_transform::components::Transform;
@@ -302,7 +302,7 @@ impl LayoutController {
                 v.group_id,
                 Transform::from_xyz(v.offset[0], v.offset[1], v.offset[2]),
                 ([0.0, -v.height, v.z_min], [v.width, 0.0, v.z_max]),
-                crate::repo::dir_tint(&v.dir),
+                crate::repo::params::dir_tint(&v.dir),
             );
             self.file_entities[i] = file_node;
         }

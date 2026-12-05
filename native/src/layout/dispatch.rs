@@ -1,0 +1,78 @@
+//! Unified layout backend dispatch container (`LayoutEngine`).
+
+use super::types::{
+    BackendPhases, GlyphArena, GlyphRecord, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
+    VerifyLayout,
+};
+
+/// A unified container for layout engines (today one: the pure-Rust HyperLayout).
+/// Allows versioned or alternative layout engines to be integrated cleanly behind a common interface.
+pub enum LayoutEngine {
+    Hyper(crate::layout_hyper::HyperLayout),
+}
+
+impl Default for LayoutEngine {
+    fn default() -> Self {
+        Self::hyper()
+    }
+}
+
+impl LayoutEngine {
+    /// Constructs a HyperLayout engine (parallel Rayon CPU layout).
+    pub fn hyper() -> Self {
+        Self::Hyper(crate::layout_hyper::HyperLayout::new())
+    }
+
+    /// A HyperLayout engine laying out for a field: it emits `field_mode`'s
+    /// own slot format directly (20 B `DerivedSlot`s in host blocks), which
+    /// the field then keeps with no transcode, checked against `home`.
+    pub fn hyper_for_field(
+        home: crate::budget::SlotHome,
+        field_mode: glyph_field::GlyphFieldMode,
+    ) -> Self {
+        Self::Hyper(crate::layout_hyper::HyperLayout::for_field(
+            home, field_mode,
+        ))
+    }
+
+    /// Sets prefetched inputs from the background prefetch thread for HyperLayout.
+    pub(crate) fn set_hyper_prefetched(&mut self, data: crate::layout_hyper::PrefetchedHyperData) {
+        let Self::Hyper(h) = self;
+        h.set_prefetched(data);
+    }
+
+    /// Retrieve generic backend execution phases.
+    pub fn phases(&self) -> BackendPhases {
+        BackendPhases::default()
+    }
+}
+
+impl LayoutGlyphs for LayoutEngine {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Hyper(b) => b.name(),
+        }
+    }
+
+    fn layout_validated_items(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+    ) -> Result<Vec<ItemPlacement>, LayoutError> {
+        match self {
+            Self::Hyper(b) => b.layout_validated_items(items, arena),
+        }
+    }
+}
+
+impl VerifyLayout for LayoutEngine {
+    fn layout_validated_items_recording(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+    ) -> Result<(Vec<ItemPlacement>, Vec<GlyphRecord>), LayoutError> {
+        match self {
+            Self::Hyper(b) => b.layout_validated_items_recording(items, arena),
+        }
+    }
+}
