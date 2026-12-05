@@ -115,6 +115,9 @@ pub struct TeamChip {
     pub blocked_by_decision: bool,
     /// The pointer is over it: its full title is shown.
     pub hovered: bool,
+    /// The fleet's work is stale (its feed is not running): drawn dimmed,
+    /// the last known.
+    pub stale: bool,
 }
 
 impl TeamChip {
@@ -135,13 +138,30 @@ fn truncate(label: &str, chars: usize) -> String {
     }
 }
 
+/// `name` with `@host` when it has none and `host` is known: the fleet's task
+/// owners and the graph's agents name one agent alike only once both are
+/// qualified (either may be bare when its host is not yet read).
+pub fn qualify(name: &str, host: &str) -> String {
+    if name.contains('@') || host.is_empty() || name.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}@{host}")
+    }
+}
+
+/// Whether a header `header` world units tall draws chips at `zoom` at all
+/// (too small, it shows none, and so shows no work).
+pub fn header_draws_chips(header: &Rect, zoom: f64) -> bool {
+    header.height() * CHIP_HEIGHT * zoom >= CHIP_MIN_PX
+}
+
 /// Lay out `owners`' chips in `room`, left to right after the team's name.
 /// Chips that do not fit are counted on a last "+N" chip.
 pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
     let z = room.zoom.max(1e-9);
     let px = |v: f64| v / z;
     let h = room.header.height() * CHIP_HEIGHT;
-    if h * z < CHIP_MIN_PX || owners.is_empty() {
+    if !header_draws_chips(&room.header, z) || owners.is_empty() {
         return Vec::new();
     }
     let text_h = h * CHIP_TEXT;
@@ -172,9 +192,10 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
         }
         for t in &o.tasks {
             let left_after = total - placed - 1;
-            // Room for this chip, and for a "+N" after it when more follow.
+            // Room for this chip, and for a "+N" after it when more follow
+            // (after an owner's gap, the wider, should the next be another's).
             let reserve = if left_after > 0 {
-                px(CHIP_GAP_PX) + more_width(left_after)
+                px(OWNER_GAP_PX) + more_width(left_after)
             } else {
                 0.0
             };
@@ -206,6 +227,7 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
                 state: t.state.clone(),
                 blocked_by_decision: t.blocked_by_decision,
                 hovered: false,
+                stale: false,
             });
             placed += 1;
             x += w + px(CHIP_GAP_PX);
@@ -229,6 +251,7 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
                 state: String::new(),
                 blocked_by_decision: false,
                 hovered: false,
+                stale: false,
             });
         }
     }
@@ -376,5 +399,44 @@ mod tests {
         assert_eq!(chips.len(), 1, "{chips:?}");
         assert!(chips[0].label.ends_with('…') && chips[0].label.chars().count() >= 4);
         assert!(chips[0].rect.max_x <= 34.0);
+    }
+
+    #[test]
+    fn the_plus_chip_survives_an_overflow_at_an_owner_boundary() {
+        // Sweep the header's width so the overflow falls at every point,
+        // owner boundaries included: whenever a chip is left out, a "+N"
+        // chip counts it, within the header.
+        let owners = [
+            owner("lead@m2", &[("t-1", "plan"), ("t-2", "ship")]),
+            owner("ui@m2", &[("t-3", "menu"), ("t-4", "tests")]),
+            owner("db@m2", &[("t-5", "schema")]),
+        ];
+        // (Five chips fit by about x 38: sweep the widths before that.)
+        for step in 0..1000 {
+            let right = 21.0 + step as f64 * 0.02;
+            let r = ChipRoom {
+                header: Rect::new(0.0, 100.0, right, 102.0),
+                ..room(20.0)
+            };
+            let chips = layout(&r, &owners);
+            let shown = chips.iter().filter(|c| c.task_id.is_some()).count();
+            if shown < 5 && !chips.is_empty() {
+                let last = chips.last().unwrap();
+                assert!(
+                    last.task_id.is_none() && last.label == format!("+{}", 5 - shown),
+                    "header to {right}: {chips:?}"
+                );
+            }
+            assert!(chips.iter().all(|c| c.rect.max_x <= right + 1e-9));
+        }
+    }
+
+    #[test]
+    fn bare_names_qualify_with_their_host_and_only_a_drawable_header_draws_chips() {
+        assert_eq!(qualify("ui", "m2"), "ui@m2");
+        assert_eq!(qualify("ui@hub", "m2"), "ui@hub");
+        assert_eq!(qualify("ui", ""), "ui");
+        assert!(header_draws_chips(&room(20.0).header, 20.0));
+        assert!(!header_draws_chips(&room(20.0).header, 3.0));
     }
 }

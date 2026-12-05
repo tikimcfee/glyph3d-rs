@@ -715,6 +715,25 @@ struct GraphCache {
     flights: Vec<crate::graph::Flight>,
 }
 
+/// What team chips read, once per change: the teams the graph plans, the
+/// agent each terminal shows, every owner's open tasks (owners and agents
+/// qualified alike), and whether the work is stale.
+#[derive(Debug)]
+struct TeamWork {
+    plans: Vec<crate::teams::TeamPlan>,
+    agent_of: HashMap<String, String>,
+    open: BTreeMap<String, Vec<crate::team_chips::ChipTask>>,
+    host: String,
+    stale: bool,
+}
+
+/// [`TeamWork`] as of `(bus_gen, model generation, graph_gen)`.
+type TeamWorkCache = ((u64, u64, u64), Option<std::sync::Arc<TeamWork>>);
+
+/// How far past the viewport (as a share of its size) a team's header still
+/// keeps the tasks wanted once wanted: a pan across the edge does not flip it.
+const TEAM_WANT_MARGIN: f64 = 0.5;
+
 // ── WallCore: everything inside CommandRouter<WallCore> ──────────────────────
 
 struct WallCore {
@@ -786,7 +805,12 @@ struct WallCore {
     /// Whether a team chip was on screen at the last frame (it keeps the
     /// fleet's tasks wanted), and the chips drawn then, for the pointer.
     team_chips_on_screen: bool,
-    drawn_chips: Vec<crate::team_chips::TeamChip>,
+    drawn_chips: Vec<(String, crate::team_chips::TeamChip)>,
+    /// The chip the pointer is over: its group and index.
+    hovered_chip: Option<(String, usize)>,
+    /// What team chips read, kept while the bus, the layout and the graph are
+    /// as they were ([`Self::team_work`]).
+    team_work_cache: Option<TeamWorkCache>,
     last_pointer_mods: Mods,
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
@@ -1618,6 +1642,8 @@ impl WallCore {
             last_pointer_screen: None,
             team_chips_on_screen: false,
             drawn_chips: Vec::new(),
+            hovered_chip: None,
+            team_work_cache: None,
             last_pointer_mods: Mods::default(),
             last_map_labels: Vec::new(),
             lasso_screen: None,
@@ -3250,14 +3276,27 @@ impl WallCore {
         }
 
         // Group frames and headers.
+        let team_work = self.team_work();
         let groups_view = self.read_groups_view();
         let mut group_frames = Vec::new();
-        let team_work = self.team_work();
-        let pointer_world = self
-            .last_pointer_screen
-            .map(|p| self.model.camera().to_world(p));
         let mut chips_on_screen = false;
         let visible_world = self.model.camera().visible_rect();
+        // Once wanted, a team's header keeps the tasks wanted until it is well
+        // past the viewport; only then does it let go.
+        let margin_world = {
+            let (w, h) = (visible_world.width(), visible_world.height());
+            Rect::new(
+                visible_world.min_x - w * TEAM_WANT_MARGIN,
+                visible_world.min_y - h * TEAM_WANT_MARGIN,
+                visible_world.max_x + w * TEAM_WANT_MARGIN,
+                visible_world.max_y + h * TEAM_WANT_MARGIN,
+            )
+        };
+        let want_rect = if self.team_chips_on_screen {
+            margin_world
+        } else {
+            visible_world
+        };
         for gid in self.groups.ids() {
             let Ok(group) = self.groups.get(&gid) else {
                 continue;
@@ -3303,18 +3342,25 @@ impl WallCore {
             } else {
                 (GROUP_HEADER_STYLE.fill_idle, GROUP_HEADER_STYLE.text_idle)
             };
-            // A team's members' open tasks, as chips after its name.
+            // A team's members' open tasks, as chips after its name: laid out
+            // only for a team near the screen, and only big enough to draw.
+            let draws = group.team.is_some()
+                && !self.fullscreen.active()
+                && crate::team_chips::header_draws_chips(&header_rect, zoom);
             let mut chips = match (group.team.as_deref(), &team_work) {
-                (Some(lead), Some((plans, agent_of, open))) => {
+                (Some(lead), Some(work)) if draws && header_rect.overlaps(&margin_world) => {
                     let lone = crate::teams::TeamPlan {
                         lead: lead.to_string(),
                         cells: Vec::new(),
                         level: 1,
                     };
-                    let plan = plans.iter().find(|p| p.lead == lead).unwrap_or(&lone);
-                    let members =
-                        crate::team_chips::members(plan, &|t: &str| agent_of.get(t).cloned());
-                    let owners = crate::team_chips::team_tasks(&members, open);
+                    let plan = work.plans.iter().find(|p| p.lead == lead).unwrap_or(&lone);
+                    let members: Vec<String> =
+                        crate::team_chips::members(plan, &|t: &str| work.agent_of.get(t).cloned())
+                            .iter()
+                            .map(|m| crate::team_chips::qualify(m, &work.host))
+                            .collect();
+                    let owners = crate::team_chips::team_tasks(&members, &work.open);
                     crate::team_chips::layout(
                         &crate::team_chips::ChipRoom {
                             header: header_rect,
@@ -3328,17 +3374,14 @@ impl WallCore {
                 }
                 _ => Vec::new(),
             };
-            if let Some(p) = pointer_world {
-                for c in &mut chips {
-                    c.hovered = c.contains(p);
-                }
+            for (i, c) in chips.iter_mut().enumerate() {
+                c.hovered = self.hovered_chip.as_ref() == Some(&(gid.clone(), i));
+                c.stale = team_work.as_ref().is_some_and(|w| w.stale);
             }
-            // A team's header on screen is where its chips show: it wants the
-            // fleet's tasks (with none yet there are no chips to count, so
-            // the header is what counts).
-            chips_on_screen |= group.team.is_some()
-                && !self.fullscreen.active()
-                && header_rect.overlaps(&visible_world);
+            // A team's header on screen, big enough for chips, is where its
+            // chips show: it wants the fleet's tasks (with none yet there are
+            // no chips to count, so the header is what counts).
+            chips_on_screen |= draws && header_rect.overlaps(&want_rect);
             group_frames.push(GroupFrame {
                 id: gid.clone(),
                 name,
@@ -3362,7 +3405,7 @@ impl WallCore {
         self.team_chips_on_screen = chips_on_screen;
         self.drawn_chips = group_frames
             .iter()
-            .flat_map(|g| g.chips.iter().cloned())
+            .flat_map(|g| g.chips.iter().map(|c| (g.id.clone(), c.clone())))
             .collect();
 
         // Update title bars and map labels for all shown terminals.
@@ -4237,20 +4280,22 @@ impl WallCore {
         }
     }
 
-    /// What team chips read: the teams the graph plans, the agent each
-    /// terminal shows, and every owner's open tasks; `None` when no group is
-    /// a team or no task is open (nothing to plan).
-    #[expect(
-        clippy::type_complexity,
-        reason = "three parts read together once per frame"
-    )]
-    fn team_work(
-        &self,
-    ) -> Option<(
-        Vec<crate::teams::TeamPlan>,
-        HashMap<String, String>,
-        BTreeMap<String, Vec<crate::team_chips::ChipTask>>,
-    )> {
+    /// What team chips read ([`TeamWork`]), kept while the bus, the layout
+    /// and the graph are as they were; `None` when no group is a team or no
+    /// task is open (nothing to plan).
+    fn team_work(&mut self) -> Option<std::sync::Arc<TeamWork>> {
+        let key = (self.bus_gen, self.model.generation(), self.graph_gen);
+        if let Some((k, work)) = &self.team_work_cache {
+            if *k == key {
+                return work.clone();
+            }
+        }
+        let work = self.build_team_work().map(std::sync::Arc::new);
+        self.team_work_cache = Some((key, work.clone()));
+        work
+    }
+
+    fn build_team_work(&self) -> Option<TeamWork> {
         let open = self.open_tasks_by_owner();
         let any_team = self
             .groups
@@ -4269,7 +4314,14 @@ impl WallCore {
             .filter(|n| n.agent)
             .filter_map(|n| n.terminal.clone().map(|t| (t, n.id.clone())))
             .collect();
-        Some((plans, agent_of, open))
+        let snap = self.bus.as_ref()?;
+        Some(TeamWork {
+            plans,
+            agent_of,
+            open,
+            host: snap.host.clone().unwrap_or_default(),
+            stale: snap.work.stale,
+        })
     }
 
     /// Every owner's open tasks, as team chips show them, from the fleet's
@@ -4278,10 +4330,12 @@ impl WallCore {
         let Some(work) = self.bus.as_ref().map(|s| &s.work) else {
             return BTreeMap::new();
         };
+        // Owners qualified with the work's host, as the graph's agents are
+        // with the bus's ([`crate::team_chips::qualify`]).
         work.open_tasks_by_owner()
             .into_iter()
             .map(|(owner, tasks)| {
-                let chips = tasks
+                let chips: Vec<crate::team_chips::ChipTask> = tasks
                     .into_iter()
                     .map(|t| crate::team_chips::ChipTask {
                         id: t.id.clone(),
@@ -4290,18 +4344,41 @@ impl WallCore {
                         blocked_by_decision: t.blocked_by_decision,
                     })
                     .collect();
-                (owner.to_string(), chips)
+                (crate::team_chips::qualify(owner, &work.tasks_host), chips)
             })
-            .collect()
+            .fold(
+                BTreeMap::new(),
+                |mut acc: BTreeMap<String, Vec<_>>, (k, v)| {
+                    acc.entry(k).or_default().extend(v);
+                    acc
+                },
+            )
     }
 
-    /// The task a team chip at world point `at` opens (`Some(None)` for a
-    /// "+N" chip), if one is there.
-    fn team_chip_at(&self, at: Point) -> Option<Option<String>> {
+    /// The task a chip of `group`'s header at world point `at` opens
+    /// (`Some(None)` for a "+N" chip), if one is there.
+    fn team_chip_at(&self, at: Point, group: &str) -> Option<Option<String>> {
         self.drawn_chips
             .iter()
-            .find(|c| c.contains(at))
-            .map(|c| c.task_id.clone())
+            .find(|(g, c)| g == group && c.contains(at))
+            .map(|(_, c)| c.task_id.clone())
+    }
+
+    /// The index among `group`'s chips of the one at world point `at`.
+    fn team_chip_index(&self, at: Point, group: &str) -> Option<usize> {
+        self.drawn_chips
+            .iter()
+            .filter(|(g, _)| g == group)
+            .position(|(_, c)| c.contains(at))
+    }
+
+    /// The pointer is over `chip` (group and index), or over none: a change
+    /// redraws, as a hovered link does.
+    fn set_hovered_chip(&mut self, chip: Option<(String, usize)>) {
+        if self.hovered_chip != chip {
+            self.hovered_chip = chip;
+            self.model.notify_view_changed();
+        }
     }
 
     /// The wall's group tree as edge routing reads it: every group and its
@@ -6180,8 +6257,16 @@ impl PointerHost for PointerBridge<'_, '_> {
         self.router.context.model.notify_changed();
     }
 
-    fn team_chip_at(&self, at: Point) -> Option<Option<String>> {
-        self.router.context.team_chip_at(at)
+    fn team_chip_at(&self, at: Point, group: &str) -> Option<Option<String>> {
+        self.router.context.team_chip_at(at, group)
+    }
+
+    fn team_chip_index(&self, at: Point, group: &str) -> Option<usize> {
+        self.router.context.team_chip_index(at, group)
+    }
+
+    fn set_hovered_chip(&mut self, chip: Option<(String, usize)>) {
+        self.router.context.set_hovered_chip(chip);
     }
 
     fn clip_at(&self, at: Point) -> Option<String> {

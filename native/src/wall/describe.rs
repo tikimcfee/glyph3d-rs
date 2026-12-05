@@ -288,6 +288,7 @@ pub fn describe_frame_chrome_with_options(
                     blocked_by_decision: c.blocked_by_decision,
                     hovered: c.hovered,
                     full: &c.full,
+                    stale: c.stale,
                 })
                 .collect();
             push_team_chips(

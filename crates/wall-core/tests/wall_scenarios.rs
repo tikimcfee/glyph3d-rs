@@ -7586,12 +7586,173 @@ fn a_teams_header_shows_its_members_open_tasks_as_chips() {
         .filter_map(|c| c.task_id.as_deref())
         .collect();
     assert_eq!(ids, ["t-1"], "ui's left with it");
-    // Off screen, the team keeps nothing wanted.
-    // (Zoomed far in at the viewport's corner, the team's header is off it.)
-    h.wall.pinch(1.0, 1.0, 60.0);
+}
+
+/// Team chips, the pointer and the screen (m2-lead's review of 939ff299):
+/// a hover change redraws and shows a pointer cursor; where two teams'
+/// headers overlap, the one on top answers; a team's header keeps the tasks
+/// wanted until well past the viewport's edge, and starts to only once on
+/// it; a header too small for chips wants nothing.
+#[test]
+fn team_chips_hover_redraws_answer_from_the_top_and_want_the_screen() {
+    let mut h = Harness::new();
+    for name in ["a", "a1", "b", "b1"] {
+        appear_agent(&mut h, name);
+    }
+    let mut snap = team_fleet(&[("a", ""), ("a1", "a"), ("b", ""), ("b1", "b")]);
+    // Owners named bare, the work's host qualifying them.
+    snap.work = wall_core::fleet::FleetWork {
+        tasks_host: "host-a".to_owned(),
+        tasks: vec![
+            fleet_task("ta", "a's task", "open", "a"),
+            fleet_task("ta2", "a's second", "review", "a"),
+            fleet_task("tb", "b's task", "open", "b"),
+        ],
+        known: true,
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(Some(snap), "");
+    h.pump();
+    h.run_ok("wall.agents.teams on");
+    h.run_ok("wall.fit");
+    h.settle();
+    let (ga, gb) = (team_group(&h, "a").unwrap(), team_group(&h, "b").unwrap());
+    // The two teams placed apart (teams form where their terminals are).
+    let below = {
+        let f = h.frame();
+        let r = |g: &str| f.groups.iter().find(|x| x.id == g).unwrap().frame_rect;
+        r(&ga).min_y - r(&gb).max_y - 20.0
+    };
+    h.run_ok(&format!("wall.group.move {gb} 0 {below}"));
+    h.run_ok("wall.fit");
+    h.settle();
+    let chip_of = |h: &mut Harness, g: &str| {
+        let f = h.frame();
+        f.groups
+            .iter()
+            .find(|x| x.id == g)
+            .and_then(|x| x.chips.first().cloned())
+            .expect("a chip")
+    };
+    let (ca, cb) = (chip_of(&mut h, &ga), chip_of(&mut h, &gb));
+    assert_eq!(
+        ca.task_id.as_deref(),
+        Some("ta"),
+        "bare owner qualified by the work's host"
+    );
+    assert_eq!(cb.task_id.as_deref(), Some("tb"));
+
+    // Hover: a change asks for a redraw, and the cursor says it clicks.
+    let _ = h.wall.drain_effects();
+    let s = h.screen_pt(rect_center(ca.rect));
+    let over = h.ptr(s, None, Buttons::NONE, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert!(
+        h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::Redraw)),
+        "a hover change redraws"
+    );
+    assert_eq!(h.wall.cursor(), CursorIcon::Pointer);
+    assert!(chip_of(&mut h, &ga).hovered);
+    // Chip to chip in one header (the header's own hover unchanged): the
+    // move still asks for a redraw, and the next chip is the hovered one.
+    let second = {
+        let f = h.frame();
+        f.groups.iter().find(|x| x.id == ga).unwrap().chips[1].rect
+    };
+    let _ = h.wall.drain_effects();
+    let s2 = h.screen_pt(rect_center(second));
+    let next = h.ptr(s2, None, Buttons::NONE, MODS_NONE);
+    h.wall.pointer_move(&next, &h.screens);
+    assert!(
+        h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::Redraw)),
+        "chip to chip redraws"
+    );
+    {
+        let f = h.frame();
+        let chips = &f.groups.iter().find(|x| x.id == ga).unwrap().chips;
+        assert!(!chips[0].hovered && chips[1].hovered);
+    }
+
+    // Overlapped: b's first chip moved onto a's; the header on top answers.
+    let d = (
+        rect_center(ca.rect).x - rect_center(cb.rect).x,
+        rect_center(ca.rect).y - rect_center(cb.rect).y,
+    );
+    h.run_ok(&format!("wall.group.move {gb} {} {}", d.0, d.1));
+    h.settle();
+    let (ca, cb) = (chip_of(&mut h, &ga), chip_of(&mut h, &gb));
+    let p = rect_center(ca.rect);
+    assert!(cb.rect.contains(p), "the two chips overlap: {ca:?} {cb:?}");
+    let top = match h.wall.hit(p) {
+        Some(wall_core::pointer::CanvasHit::GroupHeader { group }) => group,
+        other => panic!("{other:?}"),
+    };
+    h.click_world(p, MODS_NONE);
+    let want = if top == ga { "ta" } else { "tb" };
+    assert_eq!(h.wall.fleet_panel().selected.as_deref(), Some(want));
+
+    // The edge: wanted on screen, still wanted just past the edge, let go
+    // well past it; from there, wanted again only once back on screen.
+    h.run_ok(&format!("wall.group.move {gb} {} {}", -d.0, -d.1));
+    h.run_ok("wall.fit");
     h.settle();
     let _ = h.frame();
-    assert!(!h.wall.has_team_chips(), "off screen: not wanted");
+    assert!(h.wall.has_team_chips());
+    let vis = h.wall.camera().visible_rect();
+    let headers = |h: &mut Harness| {
+        let f = h.frame();
+        f.groups
+            .iter()
+            .filter(|g| g.id == ga || g.id == gb)
+            .map(|g| g.header_rect)
+            .collect::<Vec<_>>()
+    };
+    // Both teams moved right until their headers start just past the edge.
+    let lefts: f64 = headers(&mut h)
+        .iter()
+        .map(|r| r.min_x)
+        .fold(f64::MAX, f64::min);
+    let past = vis.max_x - lefts + vis.width() * 0.1;
+    for g in [&ga, &gb] {
+        h.run_ok(&format!("wall.group.move {g} {past} 0"));
+    }
+    let _ = h.frame();
+    assert!(h.wall.has_team_chips(), "just past the edge: still wanted");
+    for g in [&ga, &gb] {
+        h.run_ok(&format!("wall.group.move {g} {} 0", vis.width()));
+    }
+    let _ = h.frame();
+    assert!(!h.wall.has_team_chips(), "well past it: let go");
+    for g in [&ga, &gb] {
+        h.run_ok(&format!("wall.group.move {g} {} 0", -vis.width()));
+    }
+    let _ = h.frame();
+    assert!(
+        !h.wall.has_team_chips(),
+        "back to just past the edge: not yet"
+    );
+    for g in [&ga, &gb] {
+        h.run_ok(&format!("wall.group.move {g} {} 0", -past));
+    }
+    let _ = h.frame();
+    assert!(h.wall.has_team_chips(), "on screen again: wanted");
+
+    // Zoomed out until a header is too small for chips: on screen, but it
+    // shows no work, so wants none.
+    h.wall.pinch(500.0, 400.0, 0.02);
+    h.settle();
+    let f = h.frame();
+    assert!(
+        f.groups.iter().all(|g| g.chips.is_empty()),
+        "no chips at this zoom"
+    );
+    assert!(!h.wall.has_team_chips(), "too small to draw: not wanted");
 }
 
 /// Agent teams (Ivan, 2026-12-04): turned on, the agents already running are

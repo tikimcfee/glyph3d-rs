@@ -735,9 +735,17 @@ pub trait PointerHost {
     /// Update or clear the screen-space lasso polygon overlay (`None` clears).
     fn set_lasso(&mut self, _points: Option<&[Point]>) {}
 
-    /// The task a team chip at world point `at` opens (`Some(None)`: a "+N"
-    /// chip, the Tasks tab itself), if a chip is there.
-    fn team_chip_at(&self, _at: Point) -> Option<Option<String>> {
+    /// The task a chip of team group `group`'s header at world point `at`
+    /// opens (`Some(None)`: a "+N" chip, the Tasks tab itself), if one is there.
+    fn team_chip_at(&self, _at: Point, _group: &str) -> Option<Option<String>> {
+        None
+    }
+
+    /// The pointer is over chip `index` of `group`'s header (or over none).
+    fn set_hovered_chip(&mut self, _chip: Option<(String, usize)>) {}
+
+    /// The index of `group`'s chip at world point `at`, if any.
+    fn team_chip_index(&self, _at: Point, _group: &str) -> Option<usize> {
         None
     }
 
@@ -2333,7 +2341,7 @@ impl WallPointer {
                     host.drop_group(&group, drag.into_group.as_deref(), nest);
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
-                } else if let Some(task) = host.team_chip_at(drag.start_world) {
+                } else if let Some(task) = host.team_chip_at(drag.start_world, &group) {
                     // A click on a team chip opens its task in the docked Tasks tab.
                     let mut cmd = vec!["wall.fleet.open".to_owned(), "tasks".to_owned()];
                     cmd.extend(task);
@@ -2990,9 +2998,22 @@ impl WallPointer {
 
         host.set_hovered(hovered_id);
         host.set_hovered_group(hovered_group_id);
+        // A chip of the header that is on top here (the hit's own group: one
+        // behind it is hidden).
+        let chip = match &hit {
+            Some(CanvasHit::GroupHeader { group }) => {
+                let world = host.to_world(screen_x, screen_y);
+                host.team_chip_index(world, group)
+                    .map(|i| (group.clone(), i))
+            }
+            _ => None,
+        };
+        let on_chip = chip.is_some();
+        host.set_hovered_chip(chip);
         self.mouse
             .hover(host, screen_x, screen_y, mods, hit.as_ref());
         let cursor = match &hit {
+            Some(CanvasHit::GroupHeader { .. }) if on_chip => CursorIcon::Pointer,
             None => {
                 if mods.shift {
                     CursorIcon::Crosshair

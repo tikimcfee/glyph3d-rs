@@ -805,6 +805,8 @@ pub struct TeamChipDesc<'a> {
     /// Hovered: its `full` title is shown above it.
     pub hovered: bool,
     pub full: &'a str,
+    /// The fleet's work is stale: drawn dimmed.
+    pub stale: bool,
 }
 
 /// A chip's fill for a task state.
@@ -831,10 +833,16 @@ pub fn push_team_chips(
     z: f32,
 ) {
     for c in chips {
+        let dim = |mut rgba: [f32; 4]| {
+            if c.stale {
+                rgba[3] *= 0.45;
+            }
+            rgba
+        };
         shapes.push(Shape::Rect(RectShape {
             rect: c.rect,
             z,
-            fill: Some(team_chip_fill(c.state)),
+            fill: Some(dim(team_chip_fill(c.state))),
             stroke: c.hovered.then_some([0.95, 0.97, 1.0, 0.9]),
             stroke_px: view.phys_px(1.0),
             dash: DashStyle::SOLID,
@@ -851,7 +859,7 @@ pub fn push_team_chips(
                         c.rect.center().y + 0.5 * c.text_height,
                     ),
                     LabelHeight::World(c.text_height),
-                    [0.97, 0.98, 1.0, 1.0],
+                    dim([0.97, 0.98, 1.0, 1.0]),
                     z + 0.002,
                 )
                 .with_clip(c.rect),
@@ -866,9 +874,10 @@ pub fn push_team_chips(
             }));
         }
         if c.hovered && !c.full.is_empty() {
-            // The full title in a pill just above the chip.
-            let h = c.rect.height().max(c.text_height);
-            let text_h = h * 0.62;
+            // The full title in a pill just above the chip, a fixed size on
+            // screen (readable even when the chip is a bare pill).
+            let h = view.css_to_world(20.0);
+            let text_h = view.css_to_world(12.0);
             let w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, c.full, text_h)
                 + h * 0.8;
             let min = Vec2::new(c.rect.min.x, c.rect.max.y + h * 0.25);
@@ -2848,6 +2857,7 @@ mod tests {
             blocked_by_decision: blocked,
             hovered,
             full: "plan the release · lead@m2 (review)",
+            stale: false,
         };
         let (mut shapes, mut labels) = (Vec::new(), Vec::new());
         push_team_chips(
@@ -2877,6 +2887,20 @@ mod tests {
         assert_eq!((shapes.len(), labels.len()), (3, 1));
         assert!(matches!(shapes[1], Shape::Dot(_)));
         assert_eq!(labels[0].text, "plan the release · lead@m2 (review)");
+        // The tooltip's text is a fixed size on screen, whatever the chip's.
+        let LabelHeight::World(tip_h) = labels[0].height else {
+            panic!("{:?}", labels[0].height)
+        };
+        assert!((tip_h - view.css_to_world(12.0)).abs() < 1e-6);
+        // Stale work is drawn dimmed.
+        let (mut shapes, mut labels) = (Vec::new(), Vec::new());
+        let mut stale = chip("plan", "review", false, false);
+        stale.stale = true;
+        push_team_chips(&mut shapes, &mut labels, &mut fonts, view, &[stale], 5.0);
+        let Shape::Rect(dim) = &shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
+        assert!(dim.fill.unwrap()[3] < team_chip_fill("review")[3]);
     }
 
     #[test]
