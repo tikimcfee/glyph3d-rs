@@ -7,9 +7,10 @@
 # the snapshot's `messages` (a backlog; one of them a held then delivered pair sharing
 # one msg id) and one appended as `message` lines after the wall has started (live, held
 # then delivered over the bus). It checks that the wall draws the spawn edge between the
-# two agents' terminals, counts each message once, pulses the live one, and takes edges
-# of its own from the CLI
-# (`wall.graph.link`, `wall.graph.message`, `wall.graph hide|show`), and saves a PNG of
+# two agents' terminals, counts each message once (backlog stays off-canvas until
+# `wall.config messageHistory true`, where it draws as faint lines), flies the live one
+# (`message_flight`), and takes edges of its own from the CLI
+# (`wall.graph.link`, `wall.graph.message`, `wall.graph hide|show`), and saves PNGs of
 # the edges under target/glyph-scratch/wall-smoke-graph/. It kills only the PIDs it
 # started.
 
@@ -165,15 +166,25 @@ else
 fi
 
 # ── 2. Backlog messages from the snapshot (two steps of one count once) ──────
-W="$(wait_for app.where "^graph_edge message ui@smoke->lead@smoke ")"
-if grep -q '^graph_edge message lead@smoke->ui@smoke .*count=1 pulse=0.00 label="lead: start on the menus"' <<<"$W" \
-    && grep -q '^graph_edge message ui@smoke->lead@smoke .*count=1 pulse=0.00' <<<"$W"; then
-    record_pass "backlog messages, no pulse" "both directions, count=1 each"
+# Messages are events: backlog never flies and leaves no standing line until
+# `wall.config messageHistory true`, which draws them as faint lines.
+G="$(wait_for wall.graph 'edge message ui@smoke -> lead@smoke x1 ')"
+W_OFF="$(ctl app.where)"
+ctl wall.config messageHistory true >/dev/null
+W_HIST="$(wait_for app.where '^graph_edge message ui@smoke->lead@smoke .* faint ')"
+ctl wall.config messageHistory false >/dev/null
+if grep -q 'edge message lead@smoke -> ui@smoke x1 .*"lead: start on the menus"' <<<"$G" \
+    && grep -q 'edge message ui@smoke -> lead@smoke x1 .*"ui: menus done"' <<<"$G" \
+    && ! grep -q '^message_flight ' <<<"$W_OFF" \
+    && ! grep -q '^graph_edge message ' <<<"$W_OFF" \
+    && grep -q '^graph_edge message lead@smoke->ui@smoke .*count=1 points=[0-9]* faint label="lead: start on the menus"' <<<"$W_HIST" \
+    && grep -q '^graph_edge message ui@smoke->lead@smoke .*count=1 points=[0-9]* faint label="ui: menus done"' <<<"$W_HIST"; then
+    record_pass "backlog messages, faint history" "both directions, count=1, no flight; faint on history"
 else
-    record_fail "backlog messages, no pulse" "$(grep '^graph_edge message' <<<"$W" | tr '\n' ' ')"
+    record_fail "backlog messages, faint history" "graph=$(grep '^edge message' <<<"$G" | tr '\n' ' ') off=$(grep -E '^(graph_edge message|message_flight)' <<<"$W_OFF" | tr '\n' ' ') hist=$(grep '^graph_edge message' <<<"$W_HIST" | tr '\n' ' ')"
 fi
 
-# ── 3. A message recorded after start arrives live, once, and pulses ─────────
+# ── 3. A message recorded after start arrives live, once, and flies ──────────
 python3 - "$EVENTS" <<'PY'
 import json, sys
 with open(sys.argv[1], "a") as fh:
@@ -182,14 +193,17 @@ with open(sys.argv[1], "a") as fh:
                              "from": "lead@smoke", "to": "ui@smoke", "at": f"2026-11-28T17:12:0{i}Z",
                              "state": state, "via": "bus", "preview": "lead: and the sidebar"}) + "\n")
 PY
-W="$(wait_for app.where '^graph_edge message lead@smoke->ui@smoke .*count=2 ')"
-PULSE="$(sed -n 's/^graph_edge message lead@smoke->ui@smoke .*pulse=\([0-9.]*\).*/\1/p' <<<"$W")"
-if grep -q '^graph_edge message lead@smoke->ui@smoke .*count=2 .*label="lead: and the sidebar"' <<<"$W" \
-    && python3 -c "import sys; sys.exit(0 if float('${PULSE:-0}') > 0 else 1)"; then
-    ctl app.shot "$SHOT_DIR/graph-pulse.png" >/dev/null 2>&1 || true
-    record_pass "live message pulses" "count=2 pulse=$PULSE"
+W="$(wait_for app.where '^message_flight lead@smoke->ui@smoke .*preview="lead: and the sidebar"')"
+ALPHA="$(sed -n 's/^message_flight lead@smoke->ui@smoke .*alpha=\([0-9.]*\).*/\1/p' <<<"$W" | head -1)"
+G="$(wait_for wall.graph 'edge message lead@smoke -> ui@smoke x2 ')"
+if grep -q '^message_flight lead@smoke->ui@smoke .*preview="lead: and the sidebar"' <<<"$W" \
+    && ! grep -q '^graph_edge message ' <<<"$W" \
+    && grep -q 'edge message lead@smoke -> ui@smoke x2 .*"lead: and the sidebar"' <<<"$G" \
+    && python3 -c "import sys; sys.exit(0 if float('${ALPHA:-0}') > 0 else 1)"; then
+    ctl app.shot "$SHOT_DIR/graph-flight.png" >/dev/null 2>&1 || true
+    record_pass "live message flies" "count=2 alpha=$ALPHA"
 else
-    record_fail "live message pulses" "pulse=${PULSE:-none}: $(grep '^graph_edge message lead' <<<"$W")"
+    record_fail "live message flies" "alpha=${ALPHA:-none}: where=$(grep -E '^(message_flight|graph_edge message)' <<<"$W" | tr '\n' ' ') graph=$(grep '^edge message lead' <<<"$G" | tr '\n' ' ')"
 fi
 
 # ── 4. The CLI: a link of one's own, a message, hide and show ────────────────
@@ -211,14 +225,21 @@ else
     record_fail "wall.graph.message" "$SENT"
 fi
 
+# Default (messageHistory=false): spawn + link = 2 drawn edges; with messageHistory=true: 4.
 ctl wall.graph hide >/dev/null
 HIDDEN="$(ctl app.where | grep -c '^graph_edge ')"
 ctl wall.graph show >/dev/null
 SHOWN="$(wait_for app.where '^graph_edge ' | grep -c '^graph_edge ')"
-if [[ "$HIDDEN" -eq 0 && "$SHOWN" -eq 4 ]]; then
-    record_pass "wall.graph hide / show" "edges hidden=$HIDDEN shown=$SHOWN"
+ctl wall.config messageHistory true >/dev/null
+SHOWN_HIST="$(wait_for app.where '^graph_edge message ' | grep -c '^graph_edge ')"
+ctl wall.graph hide >/dev/null
+HIDDEN_HIST="$(ctl app.where | grep -c '^graph_edge ')"
+ctl wall.graph show >/dev/null
+ctl wall.config messageHistory false >/dev/null
+if [[ "$HIDDEN" -eq 0 && "$SHOWN" -eq 2 && "$HIDDEN_HIST" -eq 0 && "$SHOWN_HIST" -eq 4 ]]; then
+    record_pass "wall.graph hide / show" "edges hidden=$HIDDEN/$HIDDEN_HIST shown=$SHOWN (history=$SHOWN_HIST)"
 else
-    record_fail "wall.graph hide / show" "edges hidden=$HIDDEN shown=$SHOWN (want 0 and 4)"
+    record_fail "wall.graph hide / show" "edges hidden=$HIDDEN/$HIDDEN_HIST shown=$SHOWN history=$SHOWN_HIST (want 0/0, 2, 4)"
 fi
 
 LISTED="$(ctl wall.graph)"
