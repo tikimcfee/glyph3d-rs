@@ -1,5 +1,6 @@
 //! Pure logic, text sanitization, filtering/sorting, and usage grouping for the Fleet panel (no `egui`).
 
+use super::super::super::keycaps_for_fonts;
 use wall_core::fleet::{
     FleetDecision, FleetFrictionHost, FleetHistoryRow, FleetPanelData, FleetSessionRow, FleetTab,
     FleetTask, FleetUsageLine, FleetWork,
@@ -74,9 +75,10 @@ fn is_unsafe_display_char(c: char) -> bool {
 }
 
 /// Sanitize untrusted multiline text for display: strips control/bidi characters and caps
-/// total length. Keycaps (`⇧⌥⌃⌘`) stay: the wall's fonts draw them (`panels::text` tests).
+/// total length. Keycaps (`⇧⌥⌃⌘`) stay when the wall's fonts loaded (they draw them; the
+/// `panels::text` tests), and are spelled out when they did not (`keycaps_for_fonts`).
 pub(super) fn clean_text(raw: &str) -> String {
-    let sanitized = raw;
+    let sanitized = keycaps_for_fonts(raw);
     let mut out = String::with_capacity(sanitized.len().min(MAX_DETAIL_CHARS));
     let mut count = 0usize;
     let mut truncated = false;
@@ -89,33 +91,6 @@ pub(super) fn clean_text(raw: &str) -> String {
             break;
         }
         out.push(c);
-        count += 1;
-    }
-    if truncated {
-        out.push('…');
-    }
-    out
-}
-
-/// Sanitize and elide an untrusted single-line string for fixed-height virtualized rows.
-pub(super) fn clean_single_line(raw: &str, max_chars: usize) -> String {
-    let sanitized = raw;
-    let mut out = String::with_capacity(sanitized.len().min(max_chars.saturating_mul(2)));
-    let mut count = 0usize;
-    let mut truncated = false;
-    for c in sanitized.chars() {
-        if is_unsafe_display_char(c) {
-            continue;
-        }
-        let mapped = match c {
-            '\n' | '\r' | '\t' => ' ',
-            other => other,
-        };
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(mapped);
         count += 1;
     }
     if truncated {

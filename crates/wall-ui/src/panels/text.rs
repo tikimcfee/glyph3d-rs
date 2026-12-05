@@ -20,8 +20,9 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 /// glyph per line and grow without bound; this keeps a squeezed box short and readable.
 pub(crate) const MIN_WRAP_W: f32 = 24.0;
 
-/// Horizontal padding inside a pill, in spaces of its own font.
-const PILL_PAD: &str = "\u{2009}";
+/// Horizontal padding inside a pill: a no-break space, the one space egui never breaks a
+/// line at, so a line cannot end on a pill's padding.
+const PILL_PAD: char = '\u{A0}';
 
 /// Which face a span is set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,8 +133,103 @@ impl WrapText {
     pub(crate) fn text(&self) -> String {
         self.spans
             .iter()
-            .map(|s| s.text.trim_matches(PILL_PAD.chars().next().unwrap_or(' ')))
+            .map(|s| {
+                if s.background == egui::Color32::TRANSPARENT {
+                    s.text.as_str()
+                } else {
+                    s.text.trim_matches(PILL_PAD)
+                }
+            })
             .collect()
+    }
+
+    /// The text as laid out (pills with their padding).
+    fn raw_text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// The first `chars` chars of the text, then `…`, on one line (a structural cut snapped
+    /// to a grapheme boundary).
+    fn cut_to(&self, chars: usize) -> Self {
+        let mut left = chars;
+        let mut spans = Vec::new();
+        for span in &self.spans {
+            if left == 0 {
+                break;
+            }
+            let n = span.text.chars().count();
+            let mut kept = span.clone();
+            if n > left {
+                kept.text = span.text.chars().take(left).collect();
+            }
+            left -= n.min(left);
+            spans.push(kept);
+        }
+        if let Some(last) = spans.last_mut() {
+            last.text.push('…');
+        }
+        Self {
+            spans,
+            structural: false,
+        }
+    }
+
+    /// A copy whose tokens wider than `max_w` are cut into lines at grapheme boundaries: egui
+    /// would break them anywhere, between a base char and its combining mark or emoji
+    /// modifier. `None` when no token is that wide (the common case, measured only when a
+    /// token could be).
+    fn with_long_tokens_split(&self, painter: &egui::Painter, max_w: f32) -> Option<Self> {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        if !max_w.is_finite() {
+            return None;
+        }
+        let mut out = self.clone();
+        let mut changed = false;
+        for span in &mut out.spans {
+            let font = match span.face {
+                Face::Sans => egui::FontId::proportional(span.size),
+                Face::Mono => egui::FontId::monospace(span.size),
+            };
+            // No glyph is wider than ~1.2 em: a token shorter than this fits for certain.
+            let surely_fits = (max_w / (span.size * 1.2)).floor() as usize;
+            let mut text = String::with_capacity(span.text.len());
+            // Tokens as egui's word wrap sees them: runs between whitespace, a no-break
+            // space (a pill's padding) inside its token.
+            for word in span
+                .text
+                .split_inclusive(|c: char| c.is_whitespace() && c != '\u{A0}')
+            {
+                let long = word.chars().count() > surely_fits
+                    && !word.trim().is_empty()
+                    && painter
+                        .layout_no_wrap(word.to_string(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                        > max_w;
+                if !long {
+                    text.push_str(word);
+                    continue;
+                }
+                changed = true;
+                // A little slack for kerning between graphemes measured one by one.
+                let budget = max_w * 0.97;
+                let mut line_w = 0.0;
+                for g in word.graphemes(true) {
+                    let w = painter
+                        .layout_no_wrap(g.to_string(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x;
+                    if line_w > 0.0 && line_w + w > budget {
+                        text.push('\n');
+                        line_w = 0.0;
+                    }
+                    text.push_str(g);
+                    line_w += w;
+                }
+            }
+            span.text = text;
+        }
+        changed.then_some(out)
     }
 
     /// The layout job for `width`: word wrap (egui breaks inside a token only when the token
@@ -183,7 +279,44 @@ impl WrapText {
 
     /// [`Self::galley`] for painter-drawn chrome (no `Ui` at hand).
     pub(crate) fn layout(&self, painter: &egui::Painter, width: f32) -> Arc<egui::Galley> {
-        painter.layout_job(self.job(width))
+        if self.structural {
+            return self.layout_cut(painter, width).0;
+        }
+        match self.with_long_tokens_split(painter, wrap_width(width)) {
+            Some(split) => painter.layout_job(split.job(width)),
+            None => painter.layout_job(self.job(width)),
+        }
+    }
+
+    /// A structural line at `width` and whether it was cut. The cut falls between grapheme
+    /// clusters (egui's elision cuts between chars, which can strip a combining mark or an
+    /// emoji's modifier from the last one kept).
+    pub(crate) fn layout_cut(
+        &self,
+        painter: &egui::Painter,
+        width: f32,
+    ) -> (Arc<egui::Galley>, bool) {
+        let mut line = self.clone();
+        line.structural = true;
+        let galley = painter.layout_job(line.job(width));
+        if !galley.elided {
+            return (galley, false);
+        }
+        let kept = galley.rows.first().map_or(0, |row| {
+            let n = row.glyphs.len();
+            if row.glyphs.last().is_some_and(|g| g.chr == '…') {
+                n - 1
+            } else {
+                n
+            }
+        });
+        let snapped = snap_to_grapheme(&self.raw_text(), kept);
+        if snapped == kept {
+            return (galley, true);
+        }
+        let mut job = self.cut_to(snapped).job(f32::INFINITY);
+        job.wrap.max_rows = 1;
+        (painter.layout_job(job), true)
     }
 
     /// The height this text takes at `width` (for rows sized before they are drawn).
@@ -194,9 +327,12 @@ impl WrapText {
     /// Lays the text out at `width`, allocates its size (the hit area follows the wrapped
     /// height) and paints it. A structural line that was cut shows the whole text on hover.
     pub(crate) fn show(self, ui: &mut egui::Ui, width: f32) -> egui::Response {
-        let galley = self.galley(ui, width);
+        let (galley, elided) = if self.structural {
+            self.layout_cut(ui.painter(), width)
+        } else {
+            (self.galley(ui, width), false)
+        };
         let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-        let elided = galley.elided;
         if ui.is_rect_visible(rect) {
             ui.painter()
                 .galley(rect.min, galley, egui::Color32::PLACEHOLDER);
@@ -227,11 +363,10 @@ pub(crate) fn elide_line(
     } else {
         Face::Sans
     };
-    let galley = WrapText::new()
+    let (galley, cut) = WrapText::new()
         .span(text, face, font.size, egui::Color32::WHITE)
-        .structural()
-        .layout(painter, max_w);
-    if !galley.elided {
+        .layout_cut(painter, max_w);
+    if !cut {
         return text.to_string();
     }
     galley
@@ -239,6 +374,20 @@ pub(crate) fn elide_line(
         .first()
         .map(|row| row.glyphs.iter().map(|g| g.chr).collect())
         .unwrap_or_default()
+}
+
+/// The largest grapheme boundary at or before `chars` chars into `text`, in chars.
+fn snap_to_grapheme(text: &str, chars: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut at = 0usize;
+    for g in text.graphemes(true) {
+        let n = g.chars().count();
+        if at + n > chars {
+            break;
+        }
+        at += n;
+    }
+    at
 }
 
 /// The width a wrapping box is laid out at: `width`, unless it is not a usable width.
@@ -258,56 +407,124 @@ fn structural_width(width: f32) -> f32 {
     }
 }
 
-/// A vertical scroll list of rows of differing heights that lays out only the rows in view:
-/// `heights[i]` is row `i`'s height and `add_row(ui, i)` must allocate exactly that (plus
-/// nothing else); rows are `gap` apart. Ids stay stable as the view scrolls
-/// (`skip_ahead_auto_ids`), as in `ScrollArea::show_rows`.
+/// The measured heights of a list's wrapping rows at one width. A row is measured when it is
+/// first drawn and kept until the list's rows or its width change ([`Self::reset`], or a new
+/// width or length in [`show_wrapped_rows`]); a row not yet measured counts as `estimate`.
+/// So a frame builds and lays out only the rows in view, however long the list.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowHeights {
+    width: f32,
+    heights: Vec<Option<f32>>,
+    /// How many rows the last [`show_wrapped_rows`] built (tests: it stays O(rows in view)).
+    pub(crate) built_last_frame: usize,
+}
+
+impl RowHeights {
+    /// Forgets every height: the rows' text changed.
+    pub(crate) fn reset(&mut self) {
+        self.heights.clear();
+    }
+
+    /// Sizes the cache for `len` rows wrapping at `width`, forgetting heights measured at
+    /// another width or for another number of rows.
+    pub(crate) fn fit(&mut self, len: usize, width: f32) {
+        if self.heights.len() != len || self.width.to_bits() != width.to_bits() {
+            self.width = width;
+            self.heights = vec![None; len];
+        }
+    }
+
+    fn height(&self, i: usize, estimate: f32) -> f32 {
+        self.heights
+            .get(i)
+            .copied()
+            .flatten()
+            .unwrap_or(estimate)
+            .max(0.0)
+    }
+
+    /// How many rows have a measured height (tests).
+    #[cfg(test)]
+    pub(crate) fn measured(&self) -> usize {
+        self.heights.iter().filter(|h| h.is_some()).count()
+    }
+
+    /// The list's height, `gap` between rows, unmeasured rows at `estimate`.
+    pub(crate) fn total(&self, estimate: f32, gap: f32) -> f32 {
+        let n = self.heights.len();
+        let sum: f32 = (0..n).map(|i| self.height(i, estimate)).sum();
+        (sum + gap * n.saturating_sub(1) as f32).max(0.0)
+    }
+}
+
+/// A vertical scroll list of `len` rows of differing heights that builds only the rows in
+/// view: `add_row(ui, i)` draws row `i` and returns the height it allocated, which `rows`
+/// keeps (`width` is what the rows wrap to: a new one measures them again). Rows are `gap`
+/// apart. Ids stay stable as the view scrolls (`skip_ahead_auto_ids`), as in
+/// `ScrollArea::show_rows`; a row whose height differed from its estimate asks for one more
+/// frame, so the list settles where it is.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scroll area, the list's heights and how to draw a row are all the caller's"
+)]
 pub(crate) fn show_wrapped_rows(
     ui: &mut egui::Ui,
     area: egui::ScrollArea,
-    heights: &[f32],
+    rows: &mut RowHeights,
+    len: usize,
+    width: f32,
+    estimate: f32,
     gap: f32,
-    mut add_row: impl FnMut(&mut egui::Ui, usize),
+    mut add_row: impl FnMut(&mut egui::Ui, usize) -> f32,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
-    let total = rows_total_height(heights, gap);
+    rows.fit(len, width);
+    rows.built_last_frame = 0;
+    let total = rows.total(estimate, gap);
     area.show_viewport(ui, |ui, viewport| {
         ui.set_height(total);
-        let (first, top) = first_row_in_view(heights, gap, viewport.min.y);
+        let (first, top) =
+            first_row_in_view(|i| rows.height(i, estimate), len, gap, viewport.min.y);
         let rect = egui::Rect::from_x_y_ranges(
             ui.max_rect().x_range(),
             (ui.max_rect().top() + top)..=(ui.max_rect().top() + total.max(top)),
         );
+        let mut changed = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.spacing_mut().item_spacing.y = gap;
             ui.skip_ahead_auto_ids(first);
             let mut y = top;
-            for (i, h) in heights.iter().enumerate().skip(first) {
+            for i in first..len {
                 if y > viewport.max.y {
                     break;
                 }
-                add_row(ui, i);
+                let h = add_row(ui, i);
+                rows.built_last_frame += 1;
+                if rows.heights[i] != Some(h) {
+                    changed |= rows.heights[i].is_some_and(|old| (old - h).abs() > 0.5)
+                        || (rows.heights[i].is_none() && (h - estimate).abs() > 0.5);
+                    rows.heights[i] = Some(h);
+                }
                 y += h + gap;
             }
         });
+        if changed {
+            ui.ctx().request_repaint();
+        }
     })
 }
 
-/// The height of `heights` laid out `gap` apart.
-pub(crate) fn rows_total_height(heights: &[f32], gap: f32) -> f32 {
-    let sum: f32 = heights.iter().map(|h| h.max(0.0)).sum();
-    (sum + gap * heights.len().saturating_sub(1) as f32).max(0.0)
-}
-
-/// The first row whose bottom is at or below `y`, and that row's top.
-fn first_row_in_view(heights: &[f32], gap: f32, y: f32) -> (usize, f32) {
+/// The first row whose bottom is at or below `y`, and that row's top; past the end (a list
+/// that shrank while scrolled), the last row, so the view is never blank.
+fn first_row_in_view(height: impl Fn(usize) -> f32, len: usize, gap: f32, y: f32) -> (usize, f32) {
     let mut top = 0.0;
-    for (i, h) in heights.iter().enumerate() {
-        if top + h.max(0.0) >= y {
+    for i in 0..len {
+        let h = height(i).max(0.0);
+        if top + h >= y || i + 1 == len {
             return (i, top);
         }
-        top += h.max(0.0) + gap;
+        top += h + gap;
     }
-    (heights.len(), top)
+    (0, 0.0)
 }
 
 #[cfg(test)]
@@ -339,13 +556,19 @@ mod tests {
         got.expect("the frame ran")
     }
 
-    /// The text of each laid-out line, trailing spaces dropped.
+    /// The text of each laid-out line, trailing spaces dropped: the galley's text cut at each
+    /// row's char count (a glyph per char; a glyph's own `chr` does not spell out a shaped
+    /// cluster such as a ZWJ family).
     fn lines(galley: &egui::Galley) -> Vec<String> {
+        let mut chars = galley.text().chars();
         galley
             .rows
             .iter()
             .map(|row| {
-                let line: String = row.glyphs.iter().map(|g| g.chr).collect();
+                let line: String = chars
+                    .by_ref()
+                    .take(row.char_count_including_newline().0)
+                    .collect();
                 line.trim_end().to_string()
             })
             .collect()
@@ -390,6 +613,70 @@ mod tests {
         assert!(got.len() > 2, "{got:?}");
         assert_eq!(got[1..].concat(), path);
         assert!(!galley.elided);
+    }
+
+    /// Whether `line` starts with a char that belongs to the cluster before it: a combining
+    /// mark, an emoji modifier, a variation selector or a joiner.
+    fn starts_inside_a_cluster(line: &str) -> bool {
+        line.chars().next().is_some_and(|c| {
+            matches!(c, '\u{0300}'..='\u{036F}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{FE0F}' | '\u{200D}')
+        })
+    }
+
+    #[test]
+    fn an_over_long_token_breaks_between_clusters_never_inside_one() {
+        let ctx = ctx();
+        // One token far wider than the line, made of clusters: e + combining acute, a
+        // thumbs-up with a skin tone, a family joined by ZWJs.
+        let token: String = "e\u{301}👍🏽x👨\u{200D}👩\u{200D}👧".repeat(12);
+        for face in [Face::Sans, Face::Mono] {
+            for width in [40.0, 57.0, 83.0, 120.0] {
+                let g = frame(&ctx, |ui| {
+                    WrapText::new()
+                        .sans("path ", 12.0, TEXT)
+                        .span(token.clone(), face, 12.0, TEXT)
+                        .galley(ui, width)
+                });
+                let got = lines(&g);
+                assert!(got.len() > 2, "{face:?} {width}: {got:?}");
+                let all: String = got.concat().split_whitespace().collect();
+                assert_eq!(
+                    all,
+                    format!("path{token}"),
+                    "{face:?} {width}: nothing lost"
+                );
+                for line in &got {
+                    assert!(
+                        !starts_inside_a_cluster(line),
+                        "{face:?} {width}: a line starts inside a cluster: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_structural_cut_keeps_clusters_whole() {
+        let ctx = ctx();
+        let text: String = "ae\u{301}e\u{301}e\u{301}👍🏽👍🏽👍🏽 tail".repeat(4);
+        let font = egui::FontId::proportional(12.0);
+        let mut cuts = 0;
+        for width in [20.0, 26.0, 33.0, 41.0, 50.0, 64.0, 77.0, 90.0] {
+            let cut = frame(&ctx, |ui| elide_line(ui.painter(), &text, &font, width));
+            if cut.is_empty() || cut == text {
+                continue;
+            }
+            cuts += 1;
+            let kept = cut.trim_end_matches('…');
+            assert!(text.starts_with(kept), "{width}: {cut:?}");
+            // The next char of the text, after what was kept, starts a cluster.
+            let next = text[kept.len()..].chars().next();
+            assert!(
+                !next.is_some_and(|c| starts_inside_a_cluster(&c.to_string())),
+                "{width}: the cut split a cluster: {cut:?}"
+            );
+        }
+        assert!(cuts >= 4, "only {cuts} widths cut the line");
     }
 
     #[test]
@@ -462,6 +749,13 @@ mod tests {
     }
 
     #[test]
+    fn keycaps_stay_with_the_wall_fonts_and_are_spelled_out_without_them() {
+        use super::super::keycaps_for;
+        assert_eq!(keycaps_for("⌘⇧K ⌥⌃X", false), "⌘⇧K ⌥⌃X");
+        assert_eq!(keycaps_for("⌘⇧K ⌥⌃X", true), "⌘Shift+K Opt+Ctrl+X");
+    }
+
+    #[test]
     fn keycaps_draw_in_both_faces() {
         // egui draws a char from the first face of its family that has it. Each family of
         // the wall's chain must have a face with each keycap. (egui's own `has_glyph` cannot
@@ -516,13 +810,16 @@ mod tests {
         }
         let empty = frame(&ctx, |ui| WrapText::new().galley(ui, 200.0));
         assert!(empty.size().x <= 0.5, "{:?}", empty.size());
-        // Emoji and CJK wrap without splitting a char, and lose none.
+        // Emoji and CJK wrap, lose nothing, and no line starts inside a cluster.
         let mixed = "状态 ok 🙂 读取 done 東京 タスク 完了 👍🏽 next";
         let g = frame(&ctx, |ui| {
             WrapText::new().sans(mixed, 12.0, TEXT).galley(ui, 60.0)
         });
-        assert!(g.rows.len() > 1);
-        assert_eq!(g.text(), mixed);
+        let got = lines(&g);
+        assert!(got.len() > 1, "{got:?}");
+        let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+        assert_eq!(squeeze(&got.join(" ")), squeeze(mixed), "{got:?}");
+        assert!(got.iter().all(|l| !starts_inside_a_cluster(l)), "{got:?}");
     }
 
     #[test]
@@ -534,7 +831,33 @@ mod tests {
         assert_eq!(t.text(), "review ready to land after one more look");
         let g = frame(&ctx, |ui| t.galley(ui, 110.0));
         assert!(g.rows.len() > 1 && !g.elided);
-        assert_eq!(lines(&g).join(" ").replace('\u{2009}', ""), t.text());
+        assert_eq!(lines(&g).join(" ").replace(PILL_PAD, ""), t.text());
+        // A line never breaks at a pill's padding (a sliver of fill alone at a line's end):
+        // across widths that put a break near the pill, its text keeps both pads beside it.
+        // (From 60 px: narrower, the pill alone is wider than a line and must break.)
+        for width in (60..160).step_by(3) {
+            let g = frame(&ctx, |ui| {
+                WrapText::new()
+                    .sans("one two three ", 12.0, TEXT)
+                    .pill("review", 10.0, TEXT, egui::Color32::DARK_BLUE)
+                    .sans("ready", 12.0, TEXT)
+                    .galley(ui, width as f32)
+            });
+            let mut chars = g.text().chars();
+            for row in &g.rows {
+                let raw: String = chars
+                    .by_ref()
+                    .take(row.char_count_including_newline().0)
+                    .collect();
+                if raw.contains("review") {
+                    let whole = format!("{PILL_PAD}review{PILL_PAD}");
+                    assert!(
+                        raw.contains(&whole),
+                        "{width}: {raw:?} splits the pill from its pad"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -583,12 +906,21 @@ mod tests {
     #[test]
     fn rows_in_view_follow_their_heights() {
         let heights = [30.0, 60.0, 30.0, 90.0];
-        assert_eq!(rows_total_height(&heights, 4.0), 210.0 + 12.0);
-        assert_eq!(rows_total_height(&[], 4.0), 0.0);
-        assert_eq!(first_row_in_view(&heights, 4.0, 0.0), (0, 0.0));
-        assert_eq!(first_row_in_view(&heights, 4.0, 40.0), (1, 34.0));
-        assert_eq!(first_row_in_view(&heights, 4.0, 93.0), (1, 34.0));
-        assert_eq!(first_row_in_view(&heights, 4.0, 99.0), (2, 98.0));
-        assert_eq!(first_row_in_view(&heights, 4.0, 1000.0), (4, 226.0));
+        let h = |i: usize| heights[i];
+        assert_eq!(first_row_in_view(h, 4, 4.0, 0.0), (0, 0.0));
+        assert_eq!(first_row_in_view(h, 4, 4.0, 40.0), (1, 34.0));
+        assert_eq!(first_row_in_view(h, 4, 4.0, 93.0), (1, 34.0));
+        assert_eq!(first_row_in_view(h, 4, 4.0, 99.0), (2, 98.0));
+        // Past the end (the list shrank while scrolled): the last row, not nothing.
+        assert_eq!(first_row_in_view(h, 4, 4.0, 1000.0), (3, 132.0));
+        assert_eq!(first_row_in_view(h, 0, 4.0, 50.0), (0, 0.0));
+        let mut rows = RowHeights::default();
+        rows.fit(4, 100.0);
+        assert_eq!(rows.total(28.0, 4.0), 4.0 * 28.0 + 12.0);
+        rows.heights[1] = Some(60.0);
+        assert_eq!(rows.total(28.0, 4.0), 3.0 * 28.0 + 60.0 + 12.0);
+        // A new width or length measures again.
+        rows.fit(4, 120.0);
+        assert_eq!(rows.heights, vec![None; 4]);
     }
 }

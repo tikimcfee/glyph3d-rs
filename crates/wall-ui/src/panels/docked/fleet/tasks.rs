@@ -17,7 +17,7 @@ use super::state::{
     BLUE_ACCENT, GREEN_BG, RED_BG,
 };
 use super::widgets::{draw_banner, draw_list_row, draw_pill, offer_button, row_height, row_text_w};
-use crate::panels::text::{rows_total_height, show_wrapped_rows, WrapText};
+use crate::panels::text::{show_wrapped_rows, WrapText};
 
 pub(super) fn show_tasks_tab(
     ui: &mut egui::Ui,
@@ -93,14 +93,9 @@ pub(super) fn show_tasks_tab(
     let rem_h = (avail_h - used_h).max(120.0);
     let row_w = (inner_w - 10.0).max(100.0);
     let text_w = row_text_w(row_w, false);
-    let rows: Vec<WrapText> = state
-        .cache
-        .tasks
-        .iter()
-        .map(|&idx| task_row_text(&input.work.tasks[idx]))
-        .collect();
-    let heights: Vec<f32> = rows.iter().map(|t| row_height(ui, t, text_w)).collect();
-    let list_natural = (rows_total_height(&heights, 4.0) + 4.0).min(rem_h * 0.44);
+    let n = state.cache.tasks.len();
+    state.cache.tasks_rows.fit(n, row_w);
+    let list_natural = (state.cache.tasks_rows.total(LIST_ROW_H, 4.0) + 4.0).min(rem_h * 0.44);
     let list_h = list_natural.max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
@@ -108,34 +103,47 @@ pub(super) fn show_tasks_tab(
         .id_salt("wall_fleet_tasks_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
-    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
-        let task = &input.work.tasks[state.cache.tasks[pos]];
-        let is_selected = selected_id == Some(task.id.as_str());
-        let (row_bg, stroke_col) = if is_selected {
-            (ACTIVE_ROW_BG, BLUE_ACCENT)
-        } else {
-            (NOTICE_BG, HEAD_BORDER)
-        };
-        ui.push_id(("task_row", task.id.as_str()), |ui| {
-            let row = draw_list_row(
-                ui,
-                row_w,
-                heights[pos],
-                &rows[pos],
-                false,
-                egui::Sense::click(),
-                row_bg,
-                stroke_col,
-            );
-            if row
-                .response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                clicked_id = Some(task.id.clone());
-            }
-        });
-    });
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.tasks_rows,
+        cache.tasks.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let task = &input.work.tasks[cache.tasks[pos]];
+            let text = task_row_text(task);
+            let height = row_height(ui, &text, text_w);
+            let is_selected = selected_id == Some(task.id.as_str());
+            let (row_bg, stroke_col) = if is_selected {
+                (ACTIVE_ROW_BG, BLUE_ACCENT)
+            } else {
+                (NOTICE_BG, HEAD_BORDER)
+            };
+            ui.push_id(("task_row", task.id.as_str()), |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    false,
+                    egui::Sense::click(),
+                    row_bg,
+                    stroke_col,
+                );
+                if row
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    clicked_id = Some(task.id.clone());
+                }
+            });
+            height
+        },
+    );
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
         out.push(format!("wall.fleet.open tasks {id}"));
@@ -475,6 +483,56 @@ mod tests {
         assert!(rect.max.x <= dock.max.x, "{rect:?} past the dock {dock:?}");
         let (_, next, ..) = row("monolith1-t40");
         assert!(next.min.y > rect.max.y, "{next:?} overlaps {rect:?}");
+    }
+
+    /// t96 review: a frame builds and lays out only the rows in view, however long the list,
+    /// and measures a row once until the list or the width changes.
+    #[test]
+    fn a_long_list_builds_only_the_rows_in_view() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let base = work.tasks[0].clone();
+        work.tasks = (0..400)
+            .map(|i| {
+                let mut t = base.clone();
+                t.id = format!("monolith1-t{}", 1000 + i);
+                t.title = format!("task {i}: wrap the fleet rows and keep them readable");
+                t
+            })
+            .collect();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        for _ in 0..3 {
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+                let _ = show(ctx, &mut state, &input, &mut verbs);
+            });
+        }
+        let rows = &state.cache.tasks_rows;
+        assert!(
+            (1..40).contains(&rows.built_last_frame),
+            "{} rows built in a steady frame",
+            rows.built_last_frame
+        );
+        let measured = rows.measured();
+        assert!(measured < 60, "{measured} of 400 rows measured");
     }
 
     /// P6 + E1: Filtered/sorted row indices are cached across stationary frames and invalidated on

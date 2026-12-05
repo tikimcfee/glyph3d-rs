@@ -17,7 +17,7 @@ use super::state::{
     decision_answer_input_id, FleetPanelInput, FleetPanelState, AMBER_BG, BLUE_ACCENT, RED_BG,
 };
 use super::widgets::{draw_banner, draw_list_row, draw_pill, row_height, row_text_w, small_button};
-use crate::panels::text::{rows_total_height, show_wrapped_rows, WrapText};
+use crate::panels::text::{show_wrapped_rows, WrapText};
 
 pub(super) fn show_decisions_tab(
     ui: &mut egui::Ui,
@@ -94,14 +94,9 @@ pub(super) fn show_decisions_tab(
     let rem_h = (avail_h - used_h).max(120.0);
     let row_w = (inner_w - 10.0).max(100.0);
     let text_w = row_text_w(row_w, false);
-    let rows: Vec<WrapText> = state
-        .cache
-        .decisions
-        .iter()
-        .map(|&idx| decision_row_text(&input.work.decisions[idx]))
-        .collect();
-    let heights: Vec<f32> = rows.iter().map(|t| row_height(ui, t, text_w)).collect();
-    let list_natural = (rows_total_height(&heights, 4.0) + 4.0).min(rem_h * 0.40);
+    let n = state.cache.decisions.len();
+    state.cache.decisions_rows.fit(n, row_w);
+    let list_natural = (state.cache.decisions_rows.total(LIST_ROW_H, 4.0) + 4.0).min(rem_h * 0.40);
     let list_h = list_natural.max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
@@ -109,35 +104,48 @@ pub(super) fn show_decisions_tab(
         .id_salt("wall_fleet_decisions_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
-    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
-        let dec = &input.work.decisions[state.cache.decisions[pos]];
-        let is_selected = selected_id == Some(dec.id.as_str());
-        let row_bg = if is_selected {
-            ACTIVE_ROW_BG
-        } else {
-            NOTICE_BG
-        };
-        let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
-        ui.push_id(("decision_row", dec.id.as_str()), |ui| {
-            let row = draw_list_row(
-                ui,
-                row_w,
-                heights[pos],
-                &rows[pos],
-                false,
-                egui::Sense::click(),
-                row_bg,
-                stroke_col,
-            );
-            if row
-                .response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                clicked_id = Some(dec.id.clone());
-            }
-        });
-    });
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.decisions_rows,
+        cache.decisions.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let dec = &input.work.decisions[cache.decisions[pos]];
+            let text = decision_row_text(dec);
+            let height = row_height(ui, &text, text_w);
+            let is_selected = selected_id == Some(dec.id.as_str());
+            let row_bg = if is_selected {
+                ACTIVE_ROW_BG
+            } else {
+                NOTICE_BG
+            };
+            let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
+            ui.push_id(("decision_row", dec.id.as_str()), |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    false,
+                    egui::Sense::click(),
+                    row_bg,
+                    stroke_col,
+                );
+                if row
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    clicked_id = Some(dec.id.clone());
+                }
+            });
+            height
+        },
+    );
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
         out.push(format!("wall.fleet.open decisions {id}"));

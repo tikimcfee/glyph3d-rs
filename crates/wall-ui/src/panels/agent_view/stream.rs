@@ -353,6 +353,8 @@ pub(super) fn render_event_row(
         (sum_top + g.size().y + (2.0 * s).max(1.0) - line_rect.max.y).max(0.0)
     });
     let row_rect = if extra_h > 0.0 {
+        // The row's lines are one row: no item spacing between its first line and the rest.
+        ui.add_space(-ui.spacing().item_spacing.y);
         let (more, _) = ui.allocate_exact_size(egui::vec2(width, extra_h), egui::Sense::hover());
         line_rect.union(more)
     } else {

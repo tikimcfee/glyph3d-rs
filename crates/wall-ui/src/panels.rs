@@ -71,6 +71,20 @@ pub(crate) fn sanitize_egui_text(text: &str) -> String {
         .replace('⌃', "Ctrl+")
 }
 
+/// `text` as the fonts can draw it: whole when the wall's fonts loaded (they have the
+/// keycaps), else with `⇧⌥⌃` spelled out ([`sanitize_egui_text`]).
+pub(crate) fn keycaps_for_fonts(text: &str) -> std::borrow::Cow<'_, str> {
+    keycaps_for(text, crate::ui::wall_fonts_missing())
+}
+
+fn keycaps_for(text: &str, fonts_missing: bool) -> std::borrow::Cow<'_, str> {
+    if fonts_missing {
+        std::borrow::Cow::Owned(sanitize_egui_text(text))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// Lay out `text` on a single line, truncating with `…` if it exceeds `max_width`.
 pub(crate) fn layout_elided(
     painter: &egui::Painter,

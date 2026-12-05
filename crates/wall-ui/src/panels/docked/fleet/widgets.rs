@@ -5,7 +5,7 @@ use wall_core::fleet::OfferState;
 use crate::panels::theme::BTN_ON_BG;
 
 use super::super::{AMBER, BORDER, BRIGHT, ERR_RED, MUTED, NOTICE_BG, TEXT};
-use super::logic::{clean_line, clean_single_line, clean_text, PendingConfirm, LIST_ROW_H};
+use super::logic::{clean_line, clean_text, PendingConfirm, LIST_ROW_H};
 use super::state::{AMBER_BG, RED_BG};
 use crate::panels::text::{wrap_width, WrapText};
 
@@ -93,9 +93,9 @@ pub(super) fn draw_pill(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: eg
     let text = WrapText::new()
         .mono(clean_line(text), 10.0, fg)
         .structural();
-    let galley = text.galley(ui, ui.available_width() - pad.x);
+    let (galley, cut) = text.layout_cut(ui.painter(), ui.available_width() - pad.x);
     let (rect, response) = ui.allocate_exact_size(galley.size() + pad, egui::Sense::hover());
-    if galley.elided {
+    if cut {
         response.on_hover_text(text.text());
     }
     if ui.is_rect_visible(rect) {
@@ -145,8 +145,8 @@ pub(super) fn small_button(
     fg: egui::Color32,
     bg: egui::Color32,
 ) -> bool {
-    // Structural: a button's label is one line (the labels are short verbs).
-    let clean = clean_single_line(label, 48);
+    // A button shows its whole label (host names head the Data and Usage tabs).
+    let clean = clean_line(label);
     ui.add(
         egui::Button::new(
             egui::RichText::new(clean)

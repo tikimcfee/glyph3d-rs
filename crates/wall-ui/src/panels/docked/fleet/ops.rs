@@ -9,6 +9,7 @@ use super::super::{
 };
 use super::logic::{
     clean_line, clean_text, quote_verb_arg, ConfirmItemKey, FrictionDisplayItem, PendingConfirm,
+    LIST_ROW_H,
 };
 use super::state::{
     friction_note_input_id, FleetPanelInput, FleetPanelState, AMBER_BG, BLUE_ACCENT, GREEN_BG,
@@ -53,75 +54,71 @@ pub(super) fn show_sessions_tab(
     let row_w = (inner_w - 10.0).max(100.0);
     let mut new_confirm: Option<PendingConfirm> = None;
     let has_button = |s: &FleetSessionRow| s.local && !s.session_id.is_empty();
-    let rows: Vec<WrapText> = state
-        .cache
-        .sessions
-        .iter()
-        .map(|&idx| session_row_text(&input.data.sessions[idx]))
-        .collect();
-    let heights: Vec<f32> = state
-        .cache
-        .sessions
-        .iter()
-        .zip(&rows)
-        .map(|(&idx, t)| {
-            let b = has_button(&input.data.sessions[idx]);
-            row_height(ui, t, row_text_w(row_w, b))
-        })
-        .collect();
-
     let area = egui::ScrollArea::vertical()
         .id_salt("wall_fleet_sessions_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
-    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
-        let s = &input.data.sessions[state.cache.sessions[pos]];
-        let key = s.key();
-        ui.push_id(("session_row", s.host.as_str(), s.session_id.as_str()), |ui| {
-            let row = draw_list_row(
-                ui,
-                row_w,
-                heights[pos],
-                &rows[pos],
-                has_button(s),
-                egui::Sense::hover(),
-                NOTICE_BG,
-                HEAD_BORDER,
-            );
-            let Some(button) = row.button_rect else {
-                return;
-            };
-            if s.untracked {
-                if row_button(ui, button, "Track", OK_GREEN, GREEN_BG, true) {
-                    out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.sessions_rows,
+        cache.sessions.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let s = &input.data.sessions[cache.sessions[pos]];
+            let text = session_row_text(s);
+            let height = row_height(ui, &text, row_text_w(row_w, has_button(s)));
+            let key = s.key();
+            ui.push_id(("session_row", s.host.as_str(), s.session_id.as_str()), |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    has_button(s),
+                    egui::Sense::hover(),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                );
+                let Some(button) = row.button_rect else {
+                    return;
+                };
+                if s.untracked {
+                    if row_button(ui, button, "Track", OK_GREEN, GREEN_BG, true) {
+                        out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
+                    }
+                } else if row_button(ui, button, "Untrack", AMBER, AMBER_BG, true) {
+                    let running = s.state == "running";
+                    let verb = if running {
+                        format!("wall.fleet.untrack --force {}", quote_verb_arg(&key))
+                    } else {
+                        format!("wall.fleet.untrack {}", quote_verb_arg(&key))
+                    };
+                    let body = if running {
+                        "This session is RUNNING now; untracking requires --force. Transcript files on disk are kept."
+                            .to_string()
+                    } else {
+                        "Remove this session from tracked agent records (the transcript file on disk is kept)."
+                            .to_string()
+                    };
+                    new_confirm = Some(PendingConfirm {
+                        tab: FleetTab::Sessions,
+                        item_key: ConfirmItemKey::Session(key.clone()),
+                        title: format!("Untrack session {}", clean_line(&key)),
+                        body,
+                        yes_label: "Untrack".to_string(),
+                        verb,
+                        danger: running,
+                        expires_at_ms: None,
+                    });
                 }
-            } else if row_button(ui, button, "Untrack", AMBER, AMBER_BG, true) {
-                let running = s.state == "running";
-                let verb = if running {
-                    format!("wall.fleet.untrack --force {}", quote_verb_arg(&key))
-                } else {
-                    format!("wall.fleet.untrack {}", quote_verb_arg(&key))
-                };
-                let body = if running {
-                    "This session is RUNNING now; untracking requires --force. Transcript files on disk are kept."
-                        .to_string()
-                } else {
-                    "Remove this session from tracked agent records (the transcript file on disk is kept)."
-                        .to_string()
-                };
-                new_confirm = Some(PendingConfirm {
-                    tab: FleetTab::Sessions,
-                    item_key: ConfirmItemKey::Session(key.clone()),
-                    title: format!("Untrack session {}", clean_line(&key)),
-                    body,
-                    yes_label: "Untrack".to_string(),
-                    verb,
-                    danger: running,
-                    expires_at_ms: None,
-                });
-            }
-        });
-    });
+            });
+            height
+        },
+    );
     if let Some(c) = new_confirm {
         state.pending_confirm = Some(c);
     }
@@ -199,94 +196,93 @@ pub(super) fn show_friction_tab(
         }
         _ => false,
     };
-    let rows: Vec<WrapText> = state
-        .cache
-        .friction
-        .iter()
-        .map(|item| friction_row_text(input, item))
-        .collect();
-    let heights: Vec<f32> = state
-        .cache
-        .friction
-        .iter()
-        .zip(&rows)
-        .map(|(item, t)| row_height(ui, t, row_text_w(row_w, has_button(item))))
-        .collect();
-
     let area = egui::ScrollArea::vertical()
         .id_salt("wall_fleet_friction_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
-    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
-        let item = &state.cache.friction[pos];
-        let (id, bg, stroke) = match *item {
-            FrictionDisplayItem::HostHeader(hi) => (
-                egui::Id::new(("friction_host", input.data.friction[hi].host.as_str())),
-                egui::Color32::TRANSPARENT,
-                egui::Color32::TRANSPARENT,
-            ),
-            FrictionDisplayItem::HostError(hi) => (
-                egui::Id::new(("friction_err", input.data.friction[hi].host.as_str())),
-                RED_BG,
-                egui::Color32::TRANSPARENT,
-            ),
-            FrictionDisplayItem::Entry(hi, ei) => (
-                egui::Id::new((
-                    "friction_row",
-                    input.data.friction[hi].host.as_str(),
-                    input.data.friction[hi].entries[ei].id,
-                )),
-                NOTICE_BG,
-                HEAD_BORDER,
-            ),
-        };
-        ui.push_id(id, |ui| {
-            let row = draw_list_row(
-                ui,
-                row_w,
-                heights[pos],
-                &rows[pos],
-                has_button(item),
-                egui::Sense::hover(),
-                bg,
-                stroke,
-            );
-            let (FrictionDisplayItem::Entry(hi, ei), Some(button)) = (*item, row.button_rect)
-            else {
-                return;
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.friction_rows,
+        cache.friction.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let item = &cache.friction[pos];
+            let text = friction_row_text(input, item);
+            let height = row_height(ui, &text, row_text_w(row_w, has_button(item)));
+            let (id, bg, stroke) = match *item {
+                FrictionDisplayItem::HostHeader(hi) => (
+                    egui::Id::new(("friction_host", input.data.friction[hi].host.as_str())),
+                    egui::Color32::TRANSPARENT,
+                    egui::Color32::TRANSPARENT,
+                ),
+                FrictionDisplayItem::HostError(hi) => (
+                    egui::Id::new(("friction_err", input.data.friction[hi].host.as_str())),
+                    RED_BG,
+                    egui::Color32::TRANSPARENT,
+                ),
+                FrictionDisplayItem::Entry(hi, ei) => (
+                    egui::Id::new((
+                        "friction_row",
+                        input.data.friction[hi].host.as_str(),
+                        input.data.friction[hi].entries[ei].id,
+                    )),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                ),
             };
-            let host = &input.data.friction[hi];
-            let r = &host.entries[ei];
-            let can_resolve = !note_trimmed.is_empty();
-            let bg = if can_resolve { GREEN_BG } else { FIELD_BG };
-            if row_button(ui, button, "Resolve", OK_GREEN, bg, can_resolve) && can_resolve {
-                // Preserve the note verbatim after `--` (matching decision answers).
-                let verb = format!("wall.friction.resolve {} -- {}", r.id, note_trimmed);
-                if !r.links.is_empty() {
-                    new_confirm = Some(PendingConfirm {
-                        tab: FleetTab::Friction,
-                        item_key: ConfirmItemKey::Friction {
-                            host: host.host.clone(),
-                            id: r.id,
-                        },
-                        title: format!("Resolve #{} (linked across hosts)", r.id),
-                        body: format!(
-                            "Linked records: {}. Resolving locally with note: {}",
-                            clean_text(&r.links.join(", ")),
-                            clean_text(&note_trimmed)
-                        ),
-                        yes_label: "Resolve".to_string(),
-                        verb,
-                        danger: false,
-                        expires_at_ms: None,
-                    });
-                } else {
-                    out.push(verb);
-                    clear_note = true;
+            ui.push_id(id, |ui| {
+                let row = draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    has_button(item),
+                    egui::Sense::hover(),
+                    bg,
+                    stroke,
+                );
+                let (FrictionDisplayItem::Entry(hi, ei), Some(button)) = (*item, row.button_rect)
+                else {
+                    return;
+                };
+                let host = &input.data.friction[hi];
+                let r = &host.entries[ei];
+                let can_resolve = !note_trimmed.is_empty();
+                let bg = if can_resolve { GREEN_BG } else { FIELD_BG };
+                if row_button(ui, button, "Resolve", OK_GREEN, bg, can_resolve) && can_resolve {
+                    // Preserve the note verbatim after `--` (matching decision answers).
+                    let verb = format!("wall.friction.resolve {} -- {}", r.id, note_trimmed);
+                    if !r.links.is_empty() {
+                        new_confirm = Some(PendingConfirm {
+                            tab: FleetTab::Friction,
+                            item_key: ConfirmItemKey::Friction {
+                                host: host.host.clone(),
+                                id: r.id,
+                            },
+                            title: format!("Resolve #{} (linked across hosts)", r.id),
+                            body: format!(
+                                "Linked records: {}. Resolving locally with note: {}",
+                                clean_text(&r.links.join(", ")),
+                                clean_text(&note_trimmed)
+                            ),
+                            yes_label: "Resolve".to_string(),
+                            verb,
+                            danger: false,
+                            expires_at_ms: None,
+                        });
+                    } else {
+                        out.push(verb);
+                        clear_note = true;
+                    }
                 }
-            }
-        });
-    });
+            });
+            height
+        },
+    );
     if clear_note {
         state.friction_note.clear();
     }
@@ -324,33 +320,39 @@ pub(super) fn show_history_tab(
 
     let row_w = (inner_w - 10.0).max(100.0);
     let text_w = row_text_w(row_w, false);
-    let rows: Vec<WrapText> = state
-        .cache
-        .history
-        .iter()
-        .map(|&idx| history_row_text(&input.data.history[idx]))
-        .collect();
-    let heights: Vec<f32> = rows.iter().map(|t| row_height(ui, t, text_w)).collect();
     let area = egui::ScrollArea::vertical()
         .id_salt("wall_fleet_history_list")
         .max_height(avail_h.max(60.0))
         .auto_shrink([false, false]);
-    show_wrapped_rows(ui, area, &heights, 4.0, |ui, pos| {
-        let idx = state.cache.history[pos];
-        let h = &input.data.history[idx];
-        ui.push_id(("history_row", idx, h.at.as_str()), |ui| {
-            draw_list_row(
-                ui,
-                row_w,
-                heights[pos],
-                &rows[pos],
-                false,
-                egui::Sense::hover(),
-                NOTICE_BG,
-                HEAD_BORDER,
-            );
-        });
-    });
+    let cache = &mut state.cache;
+    show_wrapped_rows(
+        ui,
+        area,
+        &mut cache.history_rows,
+        cache.history.len(),
+        row_w,
+        LIST_ROW_H,
+        4.0,
+        |ui, pos| {
+            let idx = cache.history[pos];
+            let h = &input.data.history[idx];
+            let text = history_row_text(h);
+            let height = row_height(ui, &text, text_w);
+            ui.push_id(("history_row", idx, h.at.as_str()), |ui| {
+                draw_list_row(
+                    ui,
+                    row_w,
+                    height,
+                    &text,
+                    false,
+                    egui::Sense::hover(),
+                    NOTICE_BG,
+                    HEAD_BORDER,
+                );
+            });
+            height
+        },
+    );
 }
 
 /// A session's list row: harness, state and host, its agent, tokens, age and flags, then

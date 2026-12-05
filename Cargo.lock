@@ -4896,6 +4896,7 @@ dependencies = [
  "serde_json",
  "term-cells",
  "ttf-parser",
+ "unicode-segmentation",
  "wall-core",
  "wall-render",
  "wgpu",
