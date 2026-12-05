@@ -1,6 +1,6 @@
 use super::*;
-use crate::scene_data::GroupRow;
 use glam::{Quat, Vec3};
+use glyph_scene_data::GroupRow;
 
 #[test]
 fn test_ecs_hierarchy_propagation() {

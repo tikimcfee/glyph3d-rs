@@ -1,0 +1,18 @@
+[package]
+name = "agent-scene"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Carrel & 3D spatial scene subsystem: rmuxai transcript event model, R(n) file revision engine, and Bevy ECS spatial scene graph."
+
+[dependencies]
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-scene-data = { path = "../glyph-scene-data" }
+bevy_ecs = { version = "0.20.0-rc.2", default-features = false, features = ["std"] }
+bevy_transform = { version = "0.20.0-rc.2", default-features = false, features = ["std", "bevy-support"] }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+log = "0.4"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+
+[lints]
+workspace = true

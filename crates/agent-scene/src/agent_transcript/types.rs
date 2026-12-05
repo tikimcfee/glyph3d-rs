@@ -501,7 +501,7 @@ impl TranscriptEventKind {
 
     /// Banner pair (mind, impact): `[agent_cards.banners]`.
     pub fn banner_colors(&self) -> ([f32; 4], [f32; 4]) {
-        let b = &crate::config::settings().agent_cards.banners;
+        let b = &glyph_config::settings().agent_cards.banners;
         let [mind, impact] = match self {
             Self::UserPrompt { .. } => b.user_prompt,
             Self::Thinking { .. } => b.thinking,

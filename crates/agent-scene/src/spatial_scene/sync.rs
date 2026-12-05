@@ -2,9 +2,9 @@ use super::{
     GlobalTransform, GlyphGroupBinding, MeshInstance, SceneMeshDraws, SceneMeshKind,
     SceneMeshMaterial, SpatialScene, Visible,
 };
-use crate::scene_data::GroupRow;
 use bevy_ecs::prelude::*;
 use glam::{Affine3A, Quat, Vec3};
+use glyph_scene_data::GroupRow;
 
 impl SpatialScene {
     /// Return the pre-extracted scene mesh instances ready for GPU dispatch.
