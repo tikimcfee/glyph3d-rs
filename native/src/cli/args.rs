@@ -4,48 +4,7 @@ use crate::glyph_scene::Verb;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use std::path::{Path, PathBuf};
 
-/// Windowed presentation mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-#[value(rename_all = "lower")]
-pub enum PresentMode {
-    #[default]
-    Fifo,
-    Mailbox,
-    Immediate,
-}
-
-#[cfg(feature = "wgpu")]
-impl From<PresentMode> for wgpu::PresentMode {
-    fn from(m: PresentMode) -> Self {
-        match m {
-            PresentMode::Fifo => wgpu::PresentMode::Fifo,
-            PresentMode::Mailbox => wgpu::PresentMode::Mailbox,
-            PresentMode::Immediate => wgpu::PresentMode::Immediate,
-        }
-    }
-}
-
-impl std::fmt::Display for PresentMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PresentMode::Fifo => write!(f, "fifo"),
-            PresentMode::Mailbox => write!(f, "mailbox"),
-            PresentMode::Immediate => write!(f, "immediate"),
-        }
-    }
-}
-
-impl std::str::FromStr for PresentMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "fifo" => Ok(PresentMode::Fifo),
-            "mailbox" => Ok(PresentMode::Mailbox),
-            "immediate" => Ok(PresentMode::Immediate),
-            other => Err(format!("unknown present mode {other:?}")),
-        }
-    }
-}
+pub use crate::launch_config::PresentMode;
 
 /// Long-form help tail: the mode summary + verb reference + windowed keys from
 /// the hand-rolled parser's --help (nothing user-facing was dropped).
