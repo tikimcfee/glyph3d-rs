@@ -1,5 +1,6 @@
 //! Control socket server owned by the native wall window.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io::{self, BufReader};
@@ -8,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -122,7 +123,8 @@ impl ServerBuilder {
     }
 }
 
-/// Takes the lock beside `socket_path` (`<socket>.lock`, `0600`, never removed) that a
+/// Takes the lock beside `socket_path` (`<socket>.lock`, never removed; made `0644`, as
+/// flock needs only read access to it) that a
 /// wall holds for as long as its [`Server`] lives: held by another process, that
 /// process holds the namespace ([`Error::AlreadyRunning`]), whether or not it answers
 /// (stopped, starved, its listen backlog full); free, no live wall does, as the kernel
@@ -188,11 +190,12 @@ enum Probe {
 
 /// Connects to `socket_path` on a thread of its own, waiting at most `wait`: a full
 /// listen backlog blocks a connect on Linux, and the namespace lock is held meanwhile.
-/// One probe at a time per process: one still blocked (a stopped wall from before the
-/// lock) answers every later bind as unanswered rather than leave a thread per retry.
+/// One probe at a time per socket path: one still blocked (a stopped wall from before
+/// the lock) answers every later bind of that path as unanswered rather than leave a
+/// thread per retry. Other paths probe as usual: a probe blocked on one namespace never
+/// makes another's dead socket look alive (it did while the flag was one per process).
 fn probe(socket_path: &Path, wait: Duration) -> Probe {
-    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+    if !claim_probe(socket_path) {
         return Probe::Unanswered;
     }
     let (tx, rx) = mpsc::channel();
@@ -200,11 +203,11 @@ fn probe(socket_path: &Path, wait: Duration) -> Probe {
     let spawned = thread::Builder::new()
         .name("wall-control-probe".into())
         .spawn(move || {
-            let _ = tx.send(UnixStream::connect(path));
-            IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = tx.send(UnixStream::connect(&path));
+            release_probe(&path);
         });
     if spawned.is_err() {
-        IN_FLIGHT.store(false, Ordering::SeqCst);
+        release_probe(socket_path);
         return Probe::Unanswered;
     }
     match rx.recv_timeout(wait) {
@@ -220,6 +223,24 @@ fn probe(socket_path: &Path, wait: Duration) -> Probe {
         Ok(Err(err)) => Probe::Failed(err),
         Err(_) => Probe::Unanswered,
     }
+}
+
+/// The socket paths with a probe in flight ([`probe`]).
+static PROBING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Mark `path` as probed; `false` when a probe of it is already in flight.
+fn claim_probe(path: &Path) -> bool {
+    PROBING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(path.to_path_buf())
+}
+
+fn release_probe(path: &Path) {
+    PROBING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(path);
 }
 
 /// Binds `socket_path` with the namespace lock held. A socket file already there is
@@ -434,5 +455,26 @@ impl Drop for Server {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_in_flight_holds_back_only_its_own_path() {
+        let dir = std::env::temp_dir().join(format!("wc-probe-{}", std::process::id()));
+        let (busy, dead) = (dir.join("busy.sock"), dir.join("dead.sock"));
+        // A probe of `busy` still blocked (as on a stopped wall's full backlog).
+        assert!(claim_probe(&busy));
+        assert!(matches!(
+            probe(&busy, Duration::from_millis(50)),
+            Probe::Unanswered
+        ));
+        // Another path is probed as usual: nothing listens there, so it is dead.
+        assert!(matches!(probe(&dead, Duration::from_secs(5)), Probe::Dead));
+        release_probe(&busy);
+        assert!(matches!(probe(&busy, Duration::from_secs(5)), Probe::Dead));
     }
 }
