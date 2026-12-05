@@ -12,7 +12,6 @@
 //! while a hold is actively in progress and cease on the exact frame the hold
 //! completes or cancels.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 /// Default hold duration before `×` closes a terminal (`WallConfig::close_hold_ms`).
@@ -30,7 +29,6 @@ const FG_AGENT_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0x8e, 0xf0, 0xb8)
 
 const BG_HOVER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x2d, 0x3d);
 const BG_AGENT_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0x16, 0x40, 0x2c);
-const HOLD_RING_COLOR: egui::Color32 = egui::Color32::from_rgb(0xe5, 0x53, 0x4b);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoldSource {
@@ -530,21 +528,7 @@ fn paint_bar_button(
         let clamped = progress.clamp(0.0, 1.0);
         if clamped > 0.005 {
             let radius = (8.5 / 20.0) * size;
-            let ring_w = (1.6 * (size / 18.0)).clamp(1.1, 1.7);
-            let segments = ((clamped * 32.0).ceil() as usize).max(2);
-            let mut pts = Vec::with_capacity(segments + 1);
-            for idx in 0..=segments {
-                let t = idx as f32 / segments as f32;
-                let angle = -FRAC_PI_2 + clamped * TAU * t;
-                pts.push(egui::pos2(
-                    c.x + radius * angle.cos(),
-                    c.y + radius * angle.sin(),
-                ));
-            }
-            painter.add(egui::Shape::line(
-                pts,
-                egui::Stroke::new(ring_w, HOLD_RING_COLOR),
-            ));
+            super::paint_hold_ring(painter, c, radius, clamped);
         }
     }
 }
@@ -1166,7 +1150,7 @@ mod tests {
     #[test]
     fn external_hold_progress_paints_ring_on_bar_and_fallback_badge_without_duplicate_close() {
         fn has_ring_shape(shapes: &[egui::epaint::ClippedShape]) -> bool {
-            let want = egui::epaint::ColorMode::Solid(HOLD_RING_COLOR);
+            let want = egui::epaint::ColorMode::Solid(crate::panels::HOLD_RING_COLOR);
             shapes.iter().any(|cs| match &cs.shape {
                 egui::Shape::Path(p) => p.stroke.color == want && p.points.len() >= 3,
                 egui::Shape::Vec(v) => v.iter().any(|s| {

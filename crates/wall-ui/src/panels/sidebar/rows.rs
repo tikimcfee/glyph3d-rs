@@ -676,6 +676,7 @@ pub(super) fn draw_entry_row(
             close_hold_ms,
             pointer_in_row,
             &mut state.hold_close,
+            &mut state.hold_close_latched,
         );
         if held_active {
             tool_interacted = true;

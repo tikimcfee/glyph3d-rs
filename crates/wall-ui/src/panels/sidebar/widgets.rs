@@ -1,11 +1,12 @@
 //! Sidebar micro-widgets: tool buttons, hold-to-close ring, vector marks, header labels, and mode toggle.
 
-use std::f32::consts::TAU;
+use std::time::Duration;
 
 use wall_core::sidebar::{EntryRow, SidebarMode};
 
 use super::super::{
-    layout_elided, paint_chrome_icon, parse_hex_color, sanitize_egui_text, ChromeIcon,
+    layout_elided, paint_chrome_icon, paint_hold_ring, parse_hex_color, sanitize_egui_text,
+    ChromeIcon,
 };
 use super::logic::{push_cmd, SHIP_W};
 use super::state::{SidebarState, FG_FAINT, FG_TEXT};
@@ -50,14 +51,15 @@ pub(super) fn row_tool_btn(
 }
 
 /// Paint a `HoldClose` `18x18` button (`Sidebar.jsx:10-17` + `holdPress.js`):
-/// holding primary press over `hold_ms` fills a `#e5534b` progress arc around `×`
-/// and returns `true` once completed.
+/// holding primary press over `hold_ms` fills a `#e5534b` progress arc around `×`,
+/// fires once, and latches until the pointer is released.
 pub(super) fn hold_close_btn(
     ui: &mut egui::Ui,
     term_id: &str,
     hold_ms: u64,
     visible: bool,
     hold_slot: &mut Option<(String, f64)>,
+    hold_latched: &mut bool,
 ) -> (bool, bool) {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click_and_drag());
@@ -71,7 +73,8 @@ pub(super) fn hold_close_btn(
     let mut interacted = false;
     let mut fired = false;
 
-    if (resp.is_pointer_button_down_on() || (primary_down && pointer_over && resp.hovered()))
+    if !*hold_latched
+        && (resp.is_pointer_button_down_on() || (primary_down && pointer_over && resp.hovered()))
         && pointer_over
     {
         interacted = true;
@@ -102,37 +105,27 @@ pub(super) fn hold_close_btn(
                 egui::Color32::from_rgb(0xe6, 0xe9, 0xef),
             );
             if progress > 0.0 {
-                let steps = ((progress * 28.0).ceil() as usize).max(2);
-                let center = rect.center();
-                let radius = 7.6_f32;
-                let pts: Vec<egui::Pos2> = (0..=steps)
-                    .map(|k| {
-                        let frac = (k as f32) / (steps as f32);
-                        let angle = -std::f32::consts::FRAC_PI_2 + (progress as f32) * TAU * frac;
-                        egui::pos2(
-                            center.x + radius * angle.cos(),
-                            center.y + radius * angle.sin(),
-                        )
-                    })
-                    .collect();
-                ui.painter().add(egui::Shape::line(
-                    pts,
-                    egui::Stroke::new(1.6, egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
-                ));
+                paint_hold_ring(ui.painter(), rect.center(), 7.6, progress as f32);
             }
         }
 
         if progress >= 1.0 {
             *hold_slot = None;
+            *hold_latched = true;
             fired = true;
         } else {
-            ui.ctx().request_repaint();
+            let remaining = Duration::from_secs_f64((need_secs - (now - start)).max(0.001));
+            ui.ctx()
+                .request_repaint_after(remaining.min(Duration::from_millis(16)));
         }
     } else {
         if hold_slot.as_ref().is_some_and(|(id, _)| id == term_id) {
             *hold_slot = None;
         }
-        if resp.clicked() && hold_ms == 0 {
+        if *hold_latched && primary_down && pointer_over {
+            interacted = true;
+        }
+        if !*hold_latched && resp.clicked() && hold_ms == 0 {
             interacted = true;
             fired = true;
         }

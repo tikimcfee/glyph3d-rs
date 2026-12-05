@@ -447,6 +447,50 @@ pub(crate) fn dock_buttons(
     }
 }
 
+/// Hold-to-close progress arc colour (`#e5534b`).
+pub(crate) const HOLD_RING_COLOR: egui::Color32 = egui::Color32::from_rgb(0xe5, 0x53, 0x4b);
+
+/// Hold-to-close faint background track ring (`#e5534b` at alpha 48/255).
+pub(crate) fn hold_ring_track_color() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, 48)
+}
+
+/// Paint a hold-to-close progress ring: a faint `#e5534b` (alpha 48) full track
+/// circle (`1.4 px`) and, when `progress > 0`, a clockwise `#e5534b` (`1.6 px`)
+/// arc from 12 o'clock subdivided into up to 32 segments.
+pub(crate) fn paint_hold_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    progress: f32,
+) {
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.4, hold_ring_track_color()),
+    );
+
+    let clamped = progress.clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        return;
+    }
+    let steps = ((clamped * 32.0).ceil() as usize).max(2);
+    let mut points = Vec::with_capacity(steps + 1);
+    for step in 0..=steps {
+        let t = (step as f32 / steps as f32) * clamped;
+        let angle = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+        let (sin_a, cos_a) = angle.sin_cos();
+        points.push(egui::pos2(
+            center.x + radius * cos_a,
+            center.y + radius * sin_a,
+        ));
+    }
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(1.6, HOLD_RING_COLOR),
+    ));
+}
+
 /// Offscreen helper: run `draw` in a fresh [`egui::Context`] over a solid
 /// `clear` background and write the rendered RGBA8 image to `path` using
 /// `egui_wgpu::Renderer`.
@@ -635,6 +679,57 @@ mod tests {
         ];
         let line = format_verb_line(&spaced);
         assert_eq!(CommandRouter::<()>::parse_line(&line), spaced);
+    }
+
+    #[test]
+    fn paint_hold_ring_draws_faint_track_and_32_segment_arc() {
+        let ctx = egui::Context::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let full = crate::ui::headless_pass(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(0.0),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("test_hold_ring"),
+                ));
+                paint_hold_ring(&painter, egui::pos2(50.0, 50.0), 7.5, 1.0);
+            },
+        );
+        let mut flat = Vec::new();
+        for cs in &full.shapes {
+            match &cs.shape {
+                egui::Shape::Vec(v) => flat.extend(v.iter()),
+                other => flat.push(other),
+            }
+        }
+        let want_track = hold_ring_track_color();
+        let has_track = flat.iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::Circle(c)
+                    if c.stroke.color == want_track
+                        && (c.stroke.width - 1.4).abs() < 1e-4
+                        && (c.radius - 7.5).abs() < 1e-4
+            )
+        });
+        assert!(has_track, "expected 1.4px faint track circle");
+
+        let want_arc = egui::epaint::ColorMode::Solid(HOLD_RING_COLOR);
+        let has_arc = flat.iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::Path(p)
+                    if p.stroke.color == want_arc
+                        && (p.stroke.width - 1.6).abs() < 1e-4
+                        && p.points.len() == 33
+            )
+        });
+        assert!(has_arc, "expected 1.6px 32-segment (33-point) arc");
     }
 
     #[test]
