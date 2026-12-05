@@ -15,7 +15,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase};
 
 #[cfg(feature = "egui-ui")]
-use crate::wall::ui::UiEventOutcome;
+use wall_ui::ui::UiEventOutcome;
 
 use super::App;
 
@@ -576,7 +576,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let full = crate::wall::ui::headless_pass(ctx, raw, |root_ui| {
+        let full = wall_ui::ui::headless_pass(ctx, raw, |root_ui| {
             egui::Area::new(egui::Id::new("test_panel"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(952.0, 0.0))

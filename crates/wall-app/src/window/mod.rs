@@ -41,7 +41,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon as WinitCursorIcon, Fullscreen, Window, WindowAttributes};
 
-use super::renderer::WallStyle;
+use wall_render::renderer::WallStyle;
 
 mod placement;
 
@@ -611,23 +611,23 @@ mod tests {
     use wall_core::model::{CellGeometry, WallEffect};
     use wall_core::wall::{TerminalAppeared, WallOptions as RulesOptions};
 
-    use crate::wall::camera::WallCamera;
-    use crate::wall::chrome::ChromeFonts;
-    use crate::wall::describe::describe_frame_chrome;
-    use crate::wall::labels::{Label, LabelHeight};
-    use crate::wall::metrics::CellMetrics;
-    use crate::wall::shapes::Shape;
+    use wall_render::camera::WallCamera;
+    use wall_render::chrome::ChromeFonts;
+    use wall_render::describe::describe_frame_chrome;
+    use wall_render::labels::{Label, LabelHeight};
+    use wall_render::metrics::CellMetrics;
+    use wall_render::shapes::Shape;
 
     fn load_test_fonts() -> (CellMetrics, FontAtlas, FamilyId) {
-        let specs = glyph_font::default_font_chain(&crate::wall::glyphs::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&wall_render::glyphs::default_fonts_dir());
         let atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)
             .unwrap_or_else(|| atlas.default_family());
         let fm = atlas.family_metrics(family);
-        let raw_w = (f64::from(fm.advance_fu) * f64::from(crate::text::CELL_HEIGHT_WORLD)
+        let raw_w = (f64::from(fm.advance_fu) * f64::from(glyph_text::text::CELL_HEIGHT_WORLD)
             / fm.extents.em_height()) as f32;
-        let metrics = CellMetrics::snapped(raw_w, crate::text::CELL_HEIGHT_WORLD);
+        let metrics = CellMetrics::snapped(raw_w, glyph_text::text::CELL_HEIGHT_WORLD);
         (metrics, atlas, family)
     }
 
@@ -669,7 +669,7 @@ mod tests {
 
         let (metrics, mut atlas, family) = load_test_fonts();
         assert!(
-            (metrics.cell_height - crate::text::CELL_HEIGHT_WORLD).abs() < 1e-6,
+            (metrics.cell_height - glyph_text::text::CELL_HEIGHT_WORLD).abs() < 1e-6,
             "CellMetrics is normalized in world units, independent of DPI"
         );
 
@@ -794,7 +794,7 @@ mod tests {
         #[cfg(feature = "egui-ui")]
         {
             let ctx = egui::Context::default();
-            crate::wall::ui::configure_wall_context(&ctx, &crate::config::settings().wall);
+            wall_ui::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
             for expected_ppp in [1.0_f32, 2.0_f32] {
                 let mut raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -807,7 +807,7 @@ mod tests {
                     .entry(egui::ViewportId::ROOT)
                     .or_default()
                     .native_pixels_per_point = Some(expected_ppp);
-                let out = crate::wall::ui::headless_pass(&ctx, raw, |_ui| {});
+                let out = wall_ui::ui::headless_pass(&ctx, raw, |_ui| {});
                 assert!((out.pixels_per_point - expected_ppp).abs() < 1e-6);
                 assert!((ctx.pixels_per_point() - expected_ppp).abs() < 1e-6);
             }

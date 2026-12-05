@@ -119,10 +119,9 @@ impl App {
         let ui_pointer = false;
         #[cfg(feature = "egui-ui")]
         if ui_pointer {
-            if let (Some(g), Some(eb)) =
-                (&mut self.gfx, crate::wall::ui::winit_button_to_egui(button))
+            if let (Some(g), Some(eb)) = (&mut self.gfx, wall_ui::ui::winit_button_to_egui(button))
             {
-                let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                 let pos = egui::pos2(self.cursor.x as f32, self.cursor.y as f32);
                 let ui = g.ensure_ui(&self.ctx.device);
                 ui.push_script_pointer_moved(pos);
@@ -137,7 +136,7 @@ impl App {
             self.modifiers = prev;
             #[cfg(feature = "egui-ui")]
             if let Some(ui) = self.gfx.as_mut().and_then(|g| g.ui.as_mut()) {
-                ui.set_script_modifiers(crate::wall::ui::winit_mods_to_egui(prev));
+                ui.set_script_modifiers(wall_ui::ui::winit_mods_to_egui(prev));
             }
         }
     }
@@ -148,9 +147,8 @@ impl App {
             self.modifiers = m;
         }
         #[cfg(feature = "egui-ui")]
-        if let (Some(g), Some(eb)) = (&mut self.gfx, crate::wall::ui::winit_button_to_egui(button))
-        {
-            let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+        if let (Some(g), Some(eb)) = (&mut self.gfx, wall_ui::ui::winit_button_to_egui(button)) {
+            let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
             let pos = egui::pos2(self.cursor.x as f32, self.cursor.y as f32);
             g.ensure_ui(&self.ctx.device)
                 .push_script_pointer_button(pos, eb, false, emods);
@@ -163,17 +161,17 @@ impl App {
             self.modifiers = prev;
             #[cfg(feature = "egui-ui")]
             if let Some(ui) = self.gfx.as_mut().and_then(|g| g.ui.as_mut()) {
-                ui.set_script_modifiers(crate::wall::ui::winit_mods_to_egui(prev));
+                ui.set_script_modifiers(wall_ui::ui::winit_mods_to_egui(prev));
             }
         }
     }
 
-    fn script_key(&mut self, k: &crate::wall::script::ScriptKey) -> &'static str {
-        use crate::wall::script::{modifier_bit_of_physical, ScriptKeyPhase};
+    fn script_key(&mut self, k: &crate::script::ScriptKey) -> &'static str {
+        use crate::script::{modifier_bit_of_physical, ScriptKeyPhase};
         #[cfg(feature = "egui-ui")]
         let panels_want_keys = {
             let eff_mods = self.modifiers | k.mods;
-            let mapped = crate::wall::keys::key_from_parts(
+            let mapped = crate::keys::key_from_parts(
                 k.physical,
                 &k.logical,
                 k.text.as_deref(),
@@ -211,8 +209,8 @@ impl App {
                     self.modifiers |= k.mods;
                     #[cfg(feature = "egui-ui")]
                     if let Some(g) = &mut self.gfx {
-                        let ekey = crate::wall::ui::winit_key_to_egui(k.physical, &k.logical);
-                        let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                        let ekey = wall_ui::ui::winit_key_to_egui(k.physical, &k.logical);
+                        let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                         g.ensure_ui(&self.ctx.device).push_script_key(
                             ekey,
                             true,
@@ -223,8 +221,8 @@ impl App {
                     self.draw(false);
                     #[cfg(feature = "egui-ui")]
                     if let Some(g) = &mut self.gfx {
-                        let ekey = crate::wall::ui::winit_key_to_egui(k.physical, &k.logical);
-                        let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                        let ekey = wall_ui::ui::winit_key_to_egui(k.physical, &k.logical);
+                        let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                         g.ensure_ui(&self.ctx.device)
                             .push_script_key(ekey, false, emods, None);
                     }
@@ -236,8 +234,8 @@ impl App {
                     self.modifiers |= k.mods;
                     #[cfg(feature = "egui-ui")]
                     if let Some(g) = &mut self.gfx {
-                        let ekey = crate::wall::ui::winit_key_to_egui(k.physical, &k.logical);
-                        let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                        let ekey = wall_ui::ui::winit_key_to_egui(k.physical, &k.logical);
+                        let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                         g.ensure_ui(&self.ctx.device).push_script_key(
                             ekey,
                             true,
@@ -256,8 +254,8 @@ impl App {
                     #[cfg(feature = "egui-ui")]
                     if let Some(g) = &mut self.gfx {
                         let eff = self.modifiers | k.mods;
-                        let ekey = crate::wall::ui::winit_key_to_egui(k.physical, &k.logical);
-                        let emods = crate::wall::ui::winit_mods_to_egui(eff);
+                        let ekey = wall_ui::ui::winit_key_to_egui(k.physical, &k.logical);
+                        let emods = wall_ui::ui::winit_mods_to_egui(eff);
                         g.ensure_ui(&self.ctx.device).push_script_key(
                             ekey,
                             true,
@@ -277,8 +275,8 @@ impl App {
                     }
                     #[cfg(feature = "egui-ui")]
                     if let Some(g) = &mut self.gfx {
-                        let ekey = crate::wall::ui::winit_key_to_egui(k.physical, &k.logical);
-                        let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                        let ekey = wall_ui::ui::winit_key_to_egui(k.physical, &k.logical);
+                        let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                         g.ensure_ui(&self.ctx.device)
                             .push_script_key(ekey, false, emods, None);
                     }
@@ -291,7 +289,7 @@ impl App {
                 ScriptKeyPhase::Tap => {
                     let prev = self.modifiers;
                     self.modifiers |= k.mods;
-                    let down = crate::wall::keys::key_from_parts(
+                    let down = crate::keys::key_from_parts(
                         k.physical,
                         &k.logical,
                         k.text.as_deref(),
@@ -299,7 +297,7 @@ impl App {
                         false,
                         self.modifiers,
                     );
-                    let up = crate::wall::keys::key_from_parts(
+                    let up = crate::keys::key_from_parts(
                         k.physical,
                         &k.logical,
                         None,
@@ -315,7 +313,7 @@ impl App {
                 ScriptKeyPhase::Repeat => {
                     let prev = self.modifiers;
                     self.modifiers |= k.mods;
-                    let rep = crate::wall::keys::key_from_parts(
+                    let rep = crate::keys::key_from_parts(
                         k.physical,
                         &k.logical,
                         k.text.as_deref(),
@@ -334,7 +332,7 @@ impl App {
                     let eff = self.modifiers | k.mods;
                     let prev = self.modifiers;
                     self.modifiers = eff;
-                    let down = crate::wall::keys::key_from_parts(
+                    let down = crate::keys::key_from_parts(
                         k.physical,
                         &k.logical,
                         k.text.as_deref(),
@@ -352,7 +350,7 @@ impl App {
                     if let Some(bit) = modifier_bit_of_physical(k.physical) {
                         self.modifiers.remove(bit);
                     }
-                    let up = crate::wall::keys::key_from_parts(
+                    let up = crate::keys::key_from_parts(
                         k.physical,
                         &k.logical,
                         None,
@@ -367,8 +365,8 @@ impl App {
         }
     }
 
-    pub(super) fn run_script(&mut self, cmd: crate::wall::script::ScriptCommand) -> String {
-        use crate::wall::script::{button_label, keys_for_typed_text, ScriptCommand};
+    pub(super) fn run_script(&mut self, cmd: crate::script::ScriptCommand) -> String {
+        use crate::script::{button_label, keys_for_typed_text, ScriptCommand};
         match cmd {
             ScriptCommand::Latency { reset } => {
                 let out = format!(
@@ -388,11 +386,8 @@ impl App {
                 match &mut self.wall {
                     Some(wall) => {
                         let described = wall.frame();
-                        let mut out = crate::wall::script::format_where(
-                            &described,
-                            self.cursor,
-                            wall.platform(),
-                        );
+                        let mut out =
+                            crate::script::format_where(&described, self.cursor, wall.platform());
                         out.push_str(&format!(
                             "\npaper grid_show={} grid_minor={}",
                             described.paper.grid_show, described.paper.grid.grid_minor
@@ -528,7 +523,7 @@ impl App {
                 dt_ms,
                 mods,
             } => {
-                use crate::wall::script::ScriptScrollUnit;
+                use crate::script::ScriptScrollUnit;
                 if let Some(dt) = dt_ms {
                     self.clock_offset_ms += dt;
                 }
@@ -542,7 +537,7 @@ impl App {
                 // As a real wheel: egui hears it only over the UI (`window_event`).
                 #[cfg(feature = "egui-ui")]
                 if let Some(g) = self.gfx.as_mut().filter(|_| ui_pointer) {
-                    let emods = crate::wall::ui::winit_mods_to_egui(self.modifiers);
+                    let emods = wall_ui::ui::winit_mods_to_egui(self.modifiers);
                     g.ensure_ui(&self.ctx.device).push_script_wheel(
                         egui::pos2(x as f32, y as f32),
                         egui::vec2(dx as f32, dy as f32),
@@ -563,12 +558,12 @@ impl App {
                 self.modifiers = prev;
                 #[cfg(feature = "egui-ui")]
                 if let Some(ui) = self.gfx.as_mut().and_then(|g| g.ui.as_mut()) {
-                    ui.set_script_modifiers(crate::wall::ui::winit_mods_to_egui(prev));
+                    ui.set_script_modifiers(wall_ui::ui::winit_mods_to_egui(prev));
                 }
                 format!("OK: wheel ({dx:.2}, {dy:.2}) at ({x:.2}, {y:.2})")
             }
             ScriptCommand::WheelSeq { x, y, mods, steps } => {
-                use crate::wall::script::ScriptScrollUnit;
+                use crate::script::ScriptScrollUnit;
                 let prev = self.modifiers;
                 self.modifiers = mods;
                 self.script_move(x, y, true);
@@ -607,7 +602,7 @@ impl App {
                 amount,
                 phase,
             } => {
-                use crate::wall::script::ScriptPinchAmount;
+                use crate::script::ScriptPinchAmount;
                 self.script_move(x, y, true);
                 #[cfg(feature = "egui-ui")]
                 let ui_pointer = self.script_pointer_goes_to_ui();
@@ -663,7 +658,7 @@ impl App {
                 format!("OK: typed {count} key(s)")
             }
             ScriptCommand::Ime(ime_cmd) => {
-                use crate::wall::script::ScriptIme;
+                use crate::script::ScriptIme;
                 match ime_cmd {
                     ScriptIme::Preedit(text) => {
                         self.script_ime_preedit = (!text.is_empty()).then_some(text);
@@ -687,7 +682,7 @@ impl App {
                 format!("OK: focus {}", if on { "on" } else { "off" })
             }
             ScriptCommand::Clipboard(clip_cmd) => {
-                use crate::wall::script::ScriptClipboard;
+                use crate::script::ScriptClipboard;
                 match clip_cmd {
                     ScriptClipboard::Get => self.last_copied.clone().unwrap_or_default(),
                     ScriptClipboard::Clear => {
@@ -710,7 +705,7 @@ impl App {
                 }
             }
             ScriptCommand::Primary(clip_cmd) => {
-                use crate::wall::script::ScriptClipboard;
+                use crate::script::ScriptClipboard;
                 match clip_cmd {
                     ScriptClipboard::Get => self.read_primary_selection().unwrap_or_default(),
                     ScriptClipboard::Clear => {

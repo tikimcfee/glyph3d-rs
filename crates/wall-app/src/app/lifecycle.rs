@@ -14,8 +14,8 @@ use wall_core::wall::{
 };
 use winit::event_loop::ActiveEventLoop;
 
-use crate::wall::renderer::{WallRenderer, WallStyle, WALL_DEPTH_FORMAT};
-use crate::wall::session::Sessions;
+use crate::session::Sessions;
+use wall_render::renderer::{WallRenderer, WallStyle, WALL_DEPTH_FORMAT};
 
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;
@@ -137,8 +137,8 @@ impl App {
         let opts = self.opts.take().expect("the window opens once");
         self.exit_after = opts.exit_after;
         self.persistent_ns.clone_from(&opts.namespace);
-        self.run_mode_info = (opts.namespace.is_some() && opts.exit_after.is_none())
-            .then(crate::wall::run_mode::detect);
+        self.run_mode_info =
+            (opts.namespace.is_some() && opts.exit_after.is_none()).then(crate::run_mode::detect);
 
         let proxy_ctl = self.proxy.clone();
         let gate_ctl = self.wakes.clone();
@@ -154,14 +154,14 @@ impl App {
         // window, opening a second `WallStore` writer, or stealing `Role::Own`
         // size ownership from the running wall window.
         if let Some(ns) = &opts.namespace {
-            let _s = crate::wall::startup::span("control_socket_bind");
+            let _s = wall_render::startup::span("control_socket_bind");
             match wall_control::Server::bind(&wall_control::Target::namespace(ns.clone()), control_wake.clone()) {
                 Ok(server) => self.control = Some(server),
                 // Started by a mode switch: the wall holding the namespace is the one
                 // this replaces. It is asked to quit only now, with this one booted.
-                Err(wall_control::Error::AlreadyRunning { .. }) if crate::wall::run_mode::takeover_requested() => {
+                Err(wall_control::Error::AlreadyRunning { .. }) if crate::run_mode::takeover_requested() => {
                     let target = wall_control::Target::namespace(ns.clone());
-                    match crate::wall::run_mode::take_over(&target, control_wake.clone()) {
+                    match crate::run_mode::take_over(&target, control_wake.clone()) {
                         Ok(server) => self.control = Some(server),
                         Err(e) => {
                             eprintln!("error: could not take namespace `{ns}` over: {e}");
@@ -204,7 +204,7 @@ impl App {
         // Start `g3d-termd` connect/spawn/list/adopt off the window thread right away so it
         // overlaps macOS AppKit window creation and never blocks Frame 1.
         let pending_termd = opts.namespace.as_ref().map(|ns| {
-            crate::wall::startup::PendingTermd::spawn_with_extra(
+            wall_render::startup::PendingTermd::spawn_with_extra(
                 ns.clone(),
                 opts.extra_namespaces.clone(),
                 session_wake.clone(),
@@ -213,7 +213,7 @@ impl App {
 
         let store = store_dir();
         let window = {
-            let _s = crate::wall::startup::span("window_create");
+            let _s = wall_render::startup::span("window_create");
             let (win_attrs, restore_fullscreen) =
                 self.win
                     .prepare_open(event_loop, &store, opts.namespace.as_deref());
@@ -229,7 +229,7 @@ impl App {
             w
         };
         let (surface, format, config, depth) = {
-            let _s = crate::wall::startup::span("surface_configure");
+            let _s = wall_render::startup::span("surface_configure");
             let surface = self
                 .ctx
                 .instance
@@ -282,7 +282,7 @@ impl App {
                 view_formats: vec![],
             };
             surface.configure(&self.ctx.device, &config);
-            let depth = crate::scene::create_depth(
+            let depth = glyph_gpu::create_depth(
                 &self.ctx.device,
                 WALL_DEPTH_FORMAT,
                 config.width,
@@ -342,7 +342,7 @@ impl App {
             ..RulesOptions::default()
         };
         let mut wall = {
-            let _s = crate::wall::startup::span("wall_store_load");
+            let _s = wall_render::startup::span("wall_store_load");
             if opts.namespace.is_some() {
                 Wall::open(store, namespace.clone(), rules)
             } else {
@@ -357,7 +357,7 @@ impl App {
         let terms = if opts.namespace.is_some() {
             Terminals::Connecting
         } else {
-            let screen = crate::wall::test_pattern::build_primary_screen();
+            let screen = wall_render::test_pattern::build_primary_screen();
             wall.terminal_appeared(
                 TerminalAppeared::new("pattern", u32::from(screen.cols), u32::from(screen.rows))
                     .with_title(screen.title.clone()),
@@ -390,12 +390,10 @@ impl App {
         if self.exit_after.is_none() {
             self.draw(true);
         }
-        let launch_cfg = crate::launch_config::LaunchConfig::load_or_default();
-        let agent_opts = crate::wall::agents::options_from_launch_config(&launch_cfg)
-            .unwrap_or_else(|e| {
-                log::warn!("{e}");
-                crate::wall::agents::WallAgentsOptions::default()
-            });
+        let agent_opts = (opts.agent_options)().unwrap_or_else(|e| {
+            log::warn!("{e}");
+            wall_agents::WallAgentsOptions::default()
+        });
         // An attach terminal runs the `agent` this wall's own feed runs, when that is a
         // binary the wall found: one CLI and one store for what is listed and what is
         // attached (a configured `agent_binary` included), and a test's stub CLI the only
@@ -410,13 +408,13 @@ impl App {
         }
         // The focus goes out through the same `agent` (`wall.focus.publish`; off by default).
         if let (Some(ns), None) = (&opts.namespace, opts.exit_after) {
-            self.focus_publisher = Some(crate::wall::focus_publish::FocusPublisher::start(
+            self.focus_publisher = Some(crate::focus_publish::FocusPublisher::start(
                 agent_opts.cli.program.clone(),
                 ns.clone(),
                 Arc::clone(&session_wake),
             ));
         }
-        self.agents = Some(crate::wall::agents::WallAgents::with_options(
+        self.agents = Some(wall_agents::WallAgents::with_options(
             agent_opts,
             session_wake,
         ));
@@ -596,7 +594,7 @@ impl App {
         g.config.width = sync.physical_width;
         g.config.height = sync.physical_height;
         g.surface.configure(&self.ctx.device, &g.config);
-        g.depth = crate::scene::create_depth(
+        g.depth = glyph_gpu::create_depth(
             &self.ctx.device,
             WALL_DEPTH_FORMAT,
             sync.physical_width,

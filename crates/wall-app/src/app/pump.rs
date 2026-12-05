@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared};
 
-use crate::wall::session::News;
+use crate::session::News;
 
 use super::{epoch_now_ms, lifecycle::adopt_returned_termd, App, Terminals};
 
@@ -34,7 +34,7 @@ impl App {
             for id in sessions.ids() {
                 live_count += 1;
                 if let Some(sb) = sessions.scrollback(id) {
-                    let next = crate::wall::describe::TerminalScrollback {
+                    let next = wall_render::describe::TerminalScrollback {
                         offset: sb.offset,
                         max: sb.max,
                         viewing: sb.viewing,
@@ -72,7 +72,7 @@ impl App {
                         within_margins,
                         rewritten_cols,
                     } => {
-                        crate::wall::startup::mark_once("first_repaint_applied");
+                        wall_render::startup::mark_once("first_repaint_applied");
                         if let Some(screen) = sessions.screen(&id) {
                             if let Some(agents) = &mut self.agents {
                                 agents.note_terminal_scrolled(

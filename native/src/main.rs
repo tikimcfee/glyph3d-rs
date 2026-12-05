@@ -150,6 +150,10 @@ fn main() {
                     namespace,
                     extra_namespaces,
                     exit_after: frames.map(u64::from),
+                    agent_options: Box::new(|| {
+                        let launch_cfg = launch_config::LaunchConfig::load_or_default();
+                        wall::agents::options_from_launch_config(&launch_cfg)
+                    }),
                 },
             );
         }

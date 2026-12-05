@@ -540,7 +540,7 @@ fn ascii_punct_keycode(ch: char) -> Option<(KeyCode, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wall::script::{parse_script_line, ScriptCommand};
+    use crate::script::{parse_script_line, ScriptCommand};
 
     #[test]
     fn parses_key_chords_and_typed_strings_matching_winit_and_wall_conventions() {

@@ -40,12 +40,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
-use crate::gpu::GpuContext;
+use glyph_gpu::gpu::GpuContext;
 
-use super::renderer::WallRenderer;
-use super::session::Sessions;
+use crate::session::Sessions;
+use wall_render::renderer::WallRenderer;
 #[cfg(feature = "egui-ui")]
-use super::ui::{UiEventOutcome, WallUi};
+use wall_ui::ui::{UiEventOutcome, WallUi};
 
 mod clipboard;
 mod control;
@@ -89,7 +89,7 @@ fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
     }))
 }
 
-pub use super::wake::Wake;
+pub use crate::wake::Wake;
 
 /// How the window is opened.
 pub struct WallOptions {
@@ -102,7 +102,15 @@ pub struct WallOptions {
     /// Draw this many frames, one after another, then exit (`--frames`): how
     /// a script checks the window came up and drew.
     pub exit_after: Option<u64>,
+    /// Builds the agent feeds' options (the host reads its launch config there). Called
+    /// once, in `open`, after the first frame is drawn, so that reading stays off the
+    /// first paint.
+    pub agent_options: AgentOptionsBuilder,
 }
+
+/// What [`WallOptions::agent_options`] holds: a one-shot builder of the agent feeds'
+/// options, whose error is logged and replaced by the defaults.
+pub type AgentOptionsBuilder = Box<dyn FnOnce() -> Result<wall_agents::WallAgentsOptions, String>>;
 
 /// Where the wall's terminals come from.
 enum Terminals {
@@ -122,16 +130,17 @@ impl Terminals {
         }
     }
 
-    fn scrollback(&self, id: &str) -> Option<super::describe::TerminalScrollback> {
+    fn scrollback(&self, id: &str) -> Option<wall_render::describe::TerminalScrollback> {
         match self {
             Terminals::Connecting | Terminals::Fixed(_) => None,
-            Terminals::Live(s) => s
-                .scrollback(id)
-                .map(|sb| super::describe::TerminalScrollback {
-                    offset: sb.offset,
-                    max: sb.max,
-                    viewing: sb.viewing,
-                }),
+            Terminals::Live(s) => {
+                s.scrollback(id)
+                    .map(|sb| wall_render::describe::TerminalScrollback {
+                        offset: sb.offset,
+                        max: sb.max,
+                        viewing: sb.viewing,
+                    })
+            }
         }
     }
 }
@@ -160,7 +169,7 @@ struct Gfx {
 impl Gfx {
     fn ensure_ui(&mut self, device: &wgpu::Device) -> &mut WallUi {
         self.ui.get_or_insert_with(|| {
-            let _s = super::startup::span("egui_init");
+            let _s = wall_render::startup::span("egui_init");
             WallUi::new(device, &self.window, self.config.format)
         })
     }
@@ -179,15 +188,15 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     wall: Option<Wall>,
     terms: Option<Terminals>,
-    agents: Option<super::agents::WallAgents>,
+    agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
-    /// through [`super::agents::WallAgentsPanel`].
+    /// through [`crate::agents_panel::WallAgentsPanel`].
     #[cfg(feature = "egui-ui")]
-    agent_panel_state: super::panels::agent_view::AgentViewPanelState,
+    agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState,
     /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
-    focus_publisher: Option<super::focus_publish::FocusPublisher>,
+    focus_publisher: Option<crate::focus_publish::FocusPublisher>,
     /// Keypress-to-glyph timing (`app.latency`).
-    latency: super::latency::KeyLatency,
+    latency: crate::latency::KeyLatency,
     /// The socket `wallctl` reaches this wall by; None if it could not bind
     /// (another wall holds the namespace) or the wall has no namespace.
     control: Option<wall_control::Server>,
@@ -212,7 +221,7 @@ struct App {
     #[cfg(feature = "egui-ui")]
     hud_open: bool,
     #[cfg(feature = "egui-ui")]
-    panels: super::mount::Panels,
+    panels: wall_ui::mount::Panels,
     #[cfg(feature = "egui-ui")]
     ui_repaint_at: Option<Instant>,
     blink_repaint_at: Option<Instant>,
@@ -241,20 +250,20 @@ struct App {
     #[cfg(feature = "egui-ui")]
     was_over_ui: bool,
     /// Last drawn scrolled-back jump-to-live pills (back-to-front by Z), for hover/click.
-    scrollback_pills: Vec<super::describe::ScrollbackPillHit>,
+    scrollback_pills: Vec<wall_render::describe::ScrollbackPillHit>,
     /// Terminal whose scrolled-back pill is currently under the pointer.
     hovered_scrollback_pill: Option<String>,
     /// Terminal whose scrolled-back pill received a primary press (released click runs jump-live).
     pressed_scrollback_pill: Option<String>,
     /// Last seen scrollback state per live terminal so async `ViewReply` / `status_follow`
     /// metadata updates trigger a redraw even when `screen.generation` did not change.
-    scrollback_snapshot: HashMap<String, super::describe::TerminalScrollback>,
-    win: super::window::WindowLifecycle,
+    scrollback_snapshot: HashMap<String, wall_render::describe::TerminalScrollback>,
+    win: crate::window::WindowLifecycle,
     /// Next wake deadline while `termd` is in a restarting/unreachable trouble state
     /// so the rules' notice grace timers advance even while the window is idle.
     termd_tick_at: Option<Instant>,
     /// Background `g3d-termd` connect/spawn/list/adopt in flight at startup.
-    pending_termd: Option<super::startup::PendingTermd>,
+    pending_termd: Option<wall_render::startup::PendingTermd>,
     /// True while waiting for initial `g3d-termd` startup (shows `"starting termd..."` notice).
     starting_termd: bool,
     occluded: bool,
@@ -265,7 +274,7 @@ struct App {
     /// an idle Wayland/X11 wall can never get stuck hidden waiting for a redraw.
     window_occluded: bool,
     wakes: Arc<WakeGate>,
-    perf: super::perf::WallPerf,
+    perf: crate::perf::WallPerf,
     /// Active OS dead-key or IME preedit composition string (`WindowEvent::Ime(Ime::Preedit)`).
     ime_preedit: Option<String>,
     /// Active `wallctl app.ime preedit` composition string; kept separate from [`Self::ime_preedit`]
@@ -344,7 +353,7 @@ impl App {
     }
 
     fn mods(&self) -> Mods {
-        super::keys::mods(self.modifiers)
+        crate::keys::mods(self.modifiers)
     }
 
     fn redraw(&self) {
@@ -404,7 +413,7 @@ impl ApplicationHandler<Wake> for App {
                     .wall
                     .as_ref()
                     .map_or(OptionAsAlt::Auto, |w| w.config().option_as_alt);
-                let mapped = super::keys::key_event(kev, self.modifiers, opt_alt);
+                let mapped = crate::keys::key_event(kev, self.modifiers, opt_alt);
                 !menu_open && chord_bypasses_panel_input(Platform::host(), &mapped)
             }
             _ => false,
@@ -817,9 +826,9 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         terms: None,
         agents: None,
         #[cfg(feature = "egui-ui")]
-        agent_panel_state: super::panels::agent_view::AgentViewPanelState::new(),
+        agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),
         focus_publisher: None,
-        latency: super::latency::KeyLatency::default(),
+        latency: crate::latency::KeyLatency::default(),
         control: None,
         pending_shot: None,
         quit: false,
@@ -836,7 +845,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         #[cfg(feature = "egui-ui")]
         hud_open: std::env::var("GLYPH_WALL_HUD").is_ok_and(|v| !v.is_empty() && v != "0"),
         #[cfg(feature = "egui-ui")]
-        panels: super::mount::Panels::new(),
+        panels: wall_ui::mount::Panels::new(),
         #[cfg(feature = "egui-ui")]
         ui_repaint_at: None,
         blink_repaint_at: None,
@@ -853,14 +862,14 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         hovered_scrollback_pill: None,
         pressed_scrollback_pill: None,
         scrollback_snapshot: HashMap::new(),
-        win: super::window::WindowLifecycle::new(),
+        win: crate::window::WindowLifecycle::new(),
         termd_tick_at: None,
         pending_termd: None,
         starting_termd: false,
         occluded: false,
         window_occluded: false,
         wakes: Arc::new(WakeGate::default()),
-        perf: super::perf::WallPerf::from_env(),
+        perf: crate::perf::WallPerf::from_env(),
         ime_preedit: None,
         script_ime_preedit: None,
         last_ime_area: None,

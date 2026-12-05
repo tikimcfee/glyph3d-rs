@@ -9,27 +9,11 @@
 //! the `wgpu` feature.
 
 pub mod agents;
-#[cfg(feature = "windowed")]
-pub mod app;
-#[cfg(feature = "windowed")]
-pub mod focus_publish;
-#[cfg(feature = "windowed")]
-pub mod keys;
-#[cfg(feature = "windowed")]
-pub mod latency;
-#[cfg(feature = "windowed")]
-pub mod perf;
-#[cfg(feature = "windowed")]
-pub mod run_mode;
-#[cfg(feature = "windowed")]
-pub mod script;
-#[cfg(feature = "windowed")]
-pub mod session;
-#[cfg(feature = "windowed")]
-pub mod wake;
-#[cfg(feature = "windowed")]
-pub mod window;
 
+#[cfg(feature = "windowed")]
+pub use wall_app::{
+    app, focus_publish, keys, latency, perf, run_mode, script, session, wake, window,
+};
 #[cfg(feature = "wgpu")]
 pub use wall_render::renderer;
 pub use wall_render::{

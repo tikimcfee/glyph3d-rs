@@ -2,9 +2,9 @@
 //!
 //! Activated by `GLYPH_WALL_PERF=1` (or `GLYPH_WALL_PERF_IDLE_MS=<ms>` /
 //! `GLYPH_WALL_PERF_MAX_MS=<ms>`). Collects per-frame CPU durations on the
-//! window's thread split into [`super::app`] `App::pump` and `App::draw`
+//! window's thread split into [`crate::app`] `App::pump` and `App::draw`
 //! (excluding swapchain VSync wait inside `get_current_texture`), summed
-//! [`UploadStats`] from [`super::renderer::WallRenderer`], process CPU time,
+//! [`UploadStats`] from [`wall_render::renderer::WallRenderer`], process CPU time,
 //! and wall-clock FPS, then prints one `wall-perf:` summary line at exit.
 //!
 //! When `GLYPH_WALL_PERF_MAX_MS` is set and an unbounded flood wedges the
@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use winit::event_loop::{ControlFlow, EventLoopProxy};
 
-use crate::gpu::GpuContext;
+use glyph_gpu::gpu::GpuContext;
 
-use super::renderer::UploadStats;
-use super::wake::Wake;
+use crate::wake::Wake;
+use wall_render::renderer::UploadStats;
 
 /// Default settle window before starting an untouched idle measurement so the
 /// opening `wall.fit` camera ease (`EASE_RATE = 14/s`) has snapped home.
@@ -117,7 +117,7 @@ struct OccludedBacking {
     texture: wgpu::Texture,
 }
 
-/// Optional performance accumulator driven from [`super::app`].
+/// Optional performance accumulator driven from [`crate::app`].
 pub struct WallPerf {
     enabled: bool,
     max_wall: Option<Duration>,
@@ -532,7 +532,7 @@ impl WallPerf {
             glyph_field::wait_for(
                 &ctx.device,
                 Some(sub),
-                crate::config::settings().gpu.wait_limit(),
+                glyph_config::settings().gpu.wait_limit(),
                 "wall-perf occluded frame",
             );
             let gpu_wait = cpu_done.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;

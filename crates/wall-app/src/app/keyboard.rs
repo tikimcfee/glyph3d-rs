@@ -274,7 +274,7 @@ impl App {
             .wall
             .as_ref()
             .map_or(OptionAsAlt::Auto, |w| w.config().option_as_alt);
-        let key = crate::wall::keys::key_event(ev, self.modifiers, opt_alt);
+        let key = crate::keys::key_event(ev, self.modifiers, opt_alt);
         self.key_input(key);
         if self.quit {
             event_loop.exit();

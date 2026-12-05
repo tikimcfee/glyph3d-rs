@@ -68,7 +68,7 @@ impl App {
             }
             WallEffect::SwitchMode { to, tree } => {
                 let ns = self.persistent_ns.clone().unwrap_or_default();
-                let started = crate::wall::run_mode::start_switch(to, &tree, &ns);
+                let started = crate::run_mode::start_switch(to, &tree, &ns);
                 if let Some(wall) = &mut self.wall {
                     let line = match started {
                         // The script's own first word, when it beat this, says more.
@@ -80,7 +80,7 @@ impl App {
                             .then(|| {
                                 format!(
                                     "wall.mode report started in g3d --ns {} terminal {id}",
-                                    crate::wall::run_mode::HOST_NS
+                                    crate::run_mode::HOST_NS
                                 )
                             }),
                         Err(e) => Some(format!("wall.mode failed {e}")),

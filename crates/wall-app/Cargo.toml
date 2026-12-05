@@ -1,0 +1,46 @@
+[package]
+name = "wall-app"
+version = "0.1.0"
+edition = "2021"
+description = "The terminal wall's shell: the winit event loop (App), the window's lifecycle, scripted input, keys, sessions, perf and latency probes, run mode and focus publishing; no engine."
+
+[features]
+default = ["egui-ui"]
+# The egui overlay: wall-ui's WallUi and panels, and the Agent View panel bridge
+# (`agents_panel`). Off, the shell runs the wall with no egui in its tree.
+egui-ui = ["dep:wall-ui", "dep:egui"]
+
+[dependencies]
+wall-render = { path = "../wall-render" }
+wall-core = { path = "../wall-core" }
+wall-agents = { path = "../wall-agents" }
+wall-control = { path = "../wall-control" }
+wall-history = { path = "../wall-history" }
+wall-ui = { path = "../wall-ui", optional = true }
+term-session = { path = "../term-session" }
+term-cells = { path = "../term-cells" }
+agent-feed = { path = "../agent-feed" }
+glyph-config = { path = "../glyph-config" }
+glyph-gpu = { path = "../glyph-gpu" }
+glyph-text = { path = "../glyph-text" }
+glyph-font = { path = "../glyph-font" }
+glyph-field = { path = "../glyph-field" }
+egui = { version = "0.36", optional = true }
+winit = "0.30"
+wgpu = "30"
+# The system clipboard, for the wall's paste (and copy) chords. Already in
+# the graph through egui-winit; text only.
+arboard = { version = "3", default-features = false }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+image = "0.25"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Primary selection (`PRIMARY`) on Wayland (`zwp_primary_selection_device_manager_v1`),
+# matching the exact 0.7.3 crate `egui-winit` already links in `Cargo.lock`.
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7"
+
+[lints]
+workspace = true

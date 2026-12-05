@@ -1942,7 +1942,6 @@ name = "glyph3d-native"
 version = "0.1.0"
 dependencies = [
  "agent-feed",
- "arboard",
  "bevy_ecs",
  "bevy_transform",
  "bytemuck",
@@ -1976,7 +1975,6 @@ dependencies = [
  "serde",
  "serde_json",
  "simdutf8",
- "smithay-clipboard",
  "term-cells",
  "term-session",
  "termd-client",
@@ -1985,6 +1983,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wall-agents",
+ "wall-app",
  "wall-control",
  "wall-core",
  "wall-history",
@@ -4733,6 +4732,36 @@ dependencies = [
  "serde_json",
  "term-session",
  "wall-core",
+]
+
+[[package]]
+name = "wall-app"
+version = "0.1.0"
+dependencies = [
+ "agent-feed",
+ "arboard",
+ "egui",
+ "glam",
+ "glyph-config",
+ "glyph-field",
+ "glyph-font",
+ "glyph-gpu",
+ "glyph-text",
+ "image",
+ "log",
+ "serde",
+ "serde_json",
+ "smithay-clipboard",
+ "term-cells",
+ "term-session",
+ "wall-agents",
+ "wall-control",
+ "wall-core",
+ "wall-history",
+ "wall-render",
+ "wall-ui",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

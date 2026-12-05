@@ -278,7 +278,7 @@ impl App {
                 }
                 _ => {}
             }
-            if let Some(parsed) = crate::wall::script::parse_script_line(&line) {
+            if let Some(parsed) = crate::script::parse_script_line(&line) {
                 let reply = match parsed {
                     Ok(cmd) => self.run_script(cmd),
                     Err(err) => format!("ERR: {err}"),

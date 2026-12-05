@@ -13,14 +13,14 @@ use wall_core::wall::screen_lookup;
 use wall_core::wall::WallFrame as Described;
 
 #[cfg(feature = "egui-ui")]
-use crate::wall::agents::WallAgentsPanel;
-use crate::wall::camera::WallCamera;
-use crate::wall::cell::{CellLinkHover, CellSelection};
-use crate::wall::labels::Label;
-use crate::wall::renderer::{TerminalDraw, WallFrame, WallRenderer, WallTarget};
-use crate::wall::shapes::Shape;
+use crate::agents_panel::WallAgentsPanel;
+use wall_render::camera::WallCamera;
+use wall_render::cell::{CellLinkHover, CellSelection};
+use wall_render::labels::Label;
+use wall_render::renderer::{TerminalDraw, WallFrame, WallRenderer, WallTarget};
+use wall_render::shapes::Shape;
 #[cfg(feature = "egui-ui")]
-use crate::wall::ui::{show_debug_hud, DebugHudInput, HudTerminalInfo, WallUi};
+use wall_ui::ui::{show_debug_hud, DebugHudInput, HudTerminalInfo, WallUi};
 
 #[cfg(feature = "egui-ui")]
 use super::pointer::pointer_target;
@@ -154,7 +154,7 @@ impl App {
         let frame = if to_surface && !self.win.is_minimized_or_zero() {
             let Some(g) = &mut self.gfx else { return };
             let _s =
-                (self.frames == 0).then(|| crate::wall::startup::span("first_surface_acquire"));
+                (self.frames == 0).then(|| wall_render::startup::span("first_surface_acquire"));
             match g.surface.get_current_texture() {
                 Cst::Success(f) | Cst::Suboptimal(f) => {
                     self.occluded = false;
@@ -314,7 +314,7 @@ impl App {
 
         let mut shapes: Vec<Shape> = Vec::new();
         let mut labels: Vec<Label<'static>> = Vec::new();
-        let mut pill_hits: Vec<crate::wall::describe::ScrollbackPillHit> = Vec::new();
+        let mut pill_hits: Vec<wall_render::describe::ScrollbackPillHit> = Vec::new();
         if described.notice.is_none() {
             described.notice = self
                 .starting_termd
@@ -324,12 +324,12 @@ impl App {
         let paper = {
             let metrics = g.renderer.metrics();
             let family = g.renderer.font_family();
-            let mut fonts = crate::wall::chrome::ChromeFonts::new(
+            let mut fonts = wall_render::chrome::ChromeFonts::new(
                 metrics,
                 g.renderer.glyphs_mut().atlas_mut(),
                 family,
             );
-            let paper = crate::wall::describe::describe_frame_chrome_with_options(
+            let paper = wall_render::describe::describe_frame_chrome_with_options(
                 &described,
                 &camera,
                 viewport,
@@ -355,7 +355,7 @@ impl App {
                                 focused.cell_origin.y as f32
                                     - f32::from(screen.cursor.row) * cell_size.y,
                             );
-                            let body_rect = crate::wall::metrics::WorldRect::new(
+                            let body_rect = wall_render::metrics::WorldRect::new(
                                 Vec2::new(
                                     focused.body_rect.min_x as f32,
                                     focused.body_rect.min_y as f32,
@@ -365,12 +365,12 @@ impl App {
                                     focused.body_rect.max_y as f32,
                                 ),
                             );
-                            crate::wall::chrome::push_ime_preedit(
+                            wall_render::chrome::push_ime_preedit(
                                 &mut shapes,
                                 &mut labels,
                                 &mut fonts,
-                                crate::wall::chrome::ChromeView::new(camera.zoom, sf),
-                                &crate::wall::chrome::ImePreeditDesc {
+                                wall_render::chrome::ChromeView::new(camera.zoom, sf),
+                                &wall_render::chrome::ImePreeditDesc {
                                     text: preedit_text,
                                     cursor_top_left,
                                     cell_size,
@@ -428,7 +428,7 @@ impl App {
                 &wall_frame,
             )
         } else {
-            crate::wall::renderer::UploadStats::default()
+            wall_render::renderer::UploadStats::default()
         };
 
         let camera_gesture_active = self.camera_gesture_until.is_some_and(|t| now < t);
@@ -672,9 +672,9 @@ impl App {
                 ms(t_submitted, t_end),
             ]);
             if presented {
-                crate::wall::startup::mark_once("first_frame_presented");
+                wall_render::startup::mark_once("first_frame_presented");
                 if !draws.is_empty() && g.renderer.pipelines_ready() {
-                    crate::wall::startup::mark_once("first_terminal_frame_presented");
+                    wall_render::startup::mark_once("first_terminal_frame_presented");
                 }
             }
         }
@@ -688,7 +688,7 @@ impl App {
         if asked.is_some() || counted.is_some() {
             g.renderer.wait_for_pipelines();
             for path in asked.iter().map(|(p, _)| p.clone()).chain(counted) {
-                crate::wall::renderer::render_wall_to_png_with_overlay(
+                wall_render::renderer::render_wall_to_png_with_overlay(
                     &self.ctx,
                     &mut g.renderer,
                     &camera,
@@ -798,16 +798,16 @@ impl App {
 #[cfg(test)]
 mod render_id_tests {
     use super::*;
-    use crate::wall::renderer::{WallFrame, WallStyle};
     use term_cells::Screen;
+    use wall_render::renderer::{WallFrame, WallStyle};
 
     #[test]
     fn render_ids_free_closed_and_reconnected_terminals_in_renderer() {
-        let ctx = crate::gpu::test_device::context();
+        let ctx = glyph_gpu::gpu::test_device::context();
         let mut renderer = WallRenderer::new(
             &ctx.device,
             &ctx.queue,
-            &crate::default_emoji_sheet(),
+            &glyph_text::default_emoji_sheet(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
             WallStyle::default(),
         );

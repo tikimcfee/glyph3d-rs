@@ -53,7 +53,7 @@ pub enum ScriptPinchAmount {
 /// One parsed `app.*` scripted-input or inspection command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptCommand {
-    /// `app.latency [reset]`: keypress-to-glyph timing (`super::latency`); `reset` forgets it after reporting.
+    /// `app.latency [reset]`: keypress-to-glyph timing (`crate::latency`); `reset` forgets it after reporting.
     Latency { reset: bool },
     /// `app.move <x> <y>`
     Move { x: f64, y: f64 },

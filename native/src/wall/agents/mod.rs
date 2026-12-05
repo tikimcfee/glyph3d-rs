@@ -5,10 +5,8 @@
 
 pub use wall_agents::*;
 
-#[cfg(feature = "egui-ui")]
-mod egui;
 mod launch;
 
-#[cfg(feature = "egui-ui")]
-pub use egui::WallAgentsPanel;
 pub use launch::options_from_launch_config;
+#[cfg(feature = "egui-ui")]
+pub use wall_app::agents_panel::WallAgentsPanel;

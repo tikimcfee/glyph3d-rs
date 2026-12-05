@@ -5,7 +5,7 @@
 use wall_agents::WallAgents;
 use wall_core::wall::Wall;
 
-use crate::wall::panels::agent_view::{AgentViewPanelInput, AgentViewPanelState};
+use wall_ui::panels::agent_view::{AgentViewPanelInput, AgentViewPanelState};
 
 /// The Agent View panel's side of [`WallAgents`], kept in the wall's host because
 /// `crates/wall-agents` depends on no egui.
@@ -69,7 +69,7 @@ impl WallAgentsPanel for WallAgents {
         out_verbs: &mut Vec<String>,
     ) {
         let input = self.panel_input(wall, viewport_px, scale_factor);
-        crate::wall::panels::agent_view::show(ctx, panel_state, &input, out_verbs);
+        wall_ui::panels::agent_view::show(ctx, panel_state, &input, out_verbs);
     }
 
     fn apply_panel_outputs(
