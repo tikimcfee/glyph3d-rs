@@ -209,10 +209,13 @@ imports the others' internals:
   window-owned `front_screen` buffers without locking the emulator and yields
   `News` (`Filled`, `Resized`, `Title`, `Modes`, `Ended`, `Disconnected`),
   waking the event loop through `EventLoopProxy<Wake>`. `agents.rs`
-  (`WallAgents`) bridges `agent-feed` (`FleetFollower`, `SessionPoller`,
-  `LineFollower`) to `wall_core::agent_views::AgentViews` on a `Condvar`-parked
-  worker thread (zero subprocesses when no agent terminal, Agent View, sidebar,
-  or palette is active) using the same coalesced `Wake` gate.
+  (`WallAgents`) drives `agent-manager-core`'s `Model` + `Follower` (through
+  `agent-feed`'s `AgentCli` and projections, plus `LineFollower` for open
+  transcripts) into `wall_core::bus` and `wall_core::agent_views::AgentViews`
+  on a `Condvar`-parked worker thread (zero subprocesses when no agent
+  terminal, Agent View, sidebar, or palette is active; `Slice::Sessions`
+  requested only while an Agent View is open) using the same coalesced `Wake`
+  gate.
 - **`wall_core::wall::WallFrame` → `describe.rs` → `chrome.rs` → `WallRenderer`
   + `WallUi` / `mount.rs`**: `Wall::frame()` produces a device-free description;
   `describe::describe_frame_chrome_with_scrollback` delegates every canvas

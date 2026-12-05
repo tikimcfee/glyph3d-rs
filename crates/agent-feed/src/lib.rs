@@ -21,12 +21,12 @@ pub mod fleet;
 pub mod sessions;
 pub mod transcript;
 
-pub use agent_manage::{AgentRow, HostView, MessageLine, SessionRow, Slice, View};
+pub use agent_manage::{is_all_slices, AgentRow, HostView, MessageLine, SessionRow, Slice, View};
 pub use agent_manager_core::{
     follow::{BusLine, Follow, HostRead, StatusEvent, ViewRead},
     runner::{
-        read_host_view_for, read_view_for, read_view_slices, run_cli, AgentCli as ManagerAgentCli,
-        Ended, Follower as BusFollower,
+        read_host_view_for, read_view_for, read_view_slices, run_cli, view_args,
+        AgentCli as ManagerAgentCli, Ended, Follower as BusFollower,
     },
     state::{Effect as ModelEffect, Model as FleetModel},
 };

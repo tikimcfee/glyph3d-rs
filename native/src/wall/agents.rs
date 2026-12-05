@@ -35,17 +35,20 @@
 //!    `take_stick_bottom_changes` -> `AgentViews::set_stick_bottom`) plus emitted `wall.*` verbs.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Read as _;
+use std::process::{Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
-    agent_row_to_fleet_agent, local_host_of, local_sessions_from_view, message_matches_filter,
-    read_host_view_for, read_transcript_window, read_view_for, read_view_slices,
-    resolve_session_in_list, session_shape, view_to_fleet_snapshot, AgentCli, AgentCliConfig,
-    BusFollower, BusLine, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow,
-    HostFilter, HostRead, LineFollower, ManagerAgentCli, ModelEffect, SessionInfo, Slice,
-    TranscriptWindow, Utc, View, ViewRead, WindowParams,
+    agent_row_to_fleet_agent, is_all_slices, local_host_of, local_sessions_from_view,
+    message_matches_filter, read_host_view_for, read_transcript_window, read_view_for,
+    read_view_slices, resolve_session_in_list, session_shape, view_args, view_to_fleet_snapshot,
+    AgentCli, AgentCliConfig, BusFollower, BusLine, Ended, FleetAgent, FleetMessage, FleetModel,
+    FleetSnapshot, Follow, HostFilter, HostRead, LineFollower, ManagerAgentCli, ModelEffect,
+    SessionInfo, Slice, TranscriptWindow, Utc, View, ViewRead, WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -68,11 +71,26 @@ use wall_core::wall::{ScreenLookup, Wall};
 #[cfg(feature = "egui-ui")]
 use super::panels::agent_view::{AgentViewPanelInput, AgentViewPanelState};
 
-/// Initial fallback reconnect delay if `agent events` exits unexpectedly (`5s`).
+/// Initial fallback reconnect / failed-read retry delay (`5s`).
 pub const FLEET_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Upper cap on exponential fallback reconnect backoff for `agent events` (`30s`).
+/// Upper cap on exponential fallback reconnect / failed-read retry backoff (`30s`).
 pub const FLEET_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Upper bound on a single `agent manage view` subprocess before it is killed and retried (`15s`).
+pub const VIEW_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Grace period for a healthy in-flight `agent manage view` read to finish cleanly on
+/// `stop_follow` before the worker cancels and kills it (`500ms`).
+const STOP_READ_JOIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Upper bound on [`WallAgents::shutdown`] waiting for the worker thread on the window thread
+/// (`1s`) before detaching, so `Drop` never hangs the window.
+const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_secs(1);
+
+/// Maximum number of departed agent records kept in the temporary side map (until rmuxai
+/// `manage view --departed` lands in monolith1-t27).
+const MAX_DEPARTED: usize = 256;
 
 /// Options controlling how [`WallAgents`] locates `agent` and filters its background feed.
 #[derive(Clone, Debug)]
@@ -83,10 +101,12 @@ pub struct WallAgentsOptions {
     /// Which hosts to include in the projected fleet snapshot and message stream
     /// (from `launch_config.toml`'s `agent_hosts`; defaults to [`HostFilter::All`]).
     pub host_filter: HostFilter,
-    /// Initial fallback reconnect delay when `agent events` exits unexpectedly while active.
+    /// Initial fallback reconnect / failed-read retry delay while active.
     pub initial_backoff: Duration,
-    /// Upper cap on exponential fallback reconnect backoff while active.
+    /// Upper cap on exponential fallback reconnect / failed-read retry backoff while active.
     pub max_backoff: Duration,
+    /// Timeout for a single `agent manage view` subprocess (defaults to [`VIEW_READ_TIMEOUT`]).
+    pub view_read_timeout: Duration,
 }
 
 impl Default for WallAgentsOptions {
@@ -96,6 +116,7 @@ impl Default for WallAgentsOptions {
             host_filter: HostFilter::All,
             initial_backoff: FLEET_INITIAL_BACKOFF,
             max_backoff: FLEET_MAX_BACKOFF,
+            view_read_timeout: VIEW_READ_TIMEOUT,
         }
     }
 }
@@ -511,6 +532,8 @@ pub struct WallAgents {
     inbox: Arc<Mutex<WorkerInbox>>,
     feed_state: Arc<Mutex<FeedState>>,
     followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
+    shutdown_cancel: Arc<AtomicBool>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     synced_store_views: BTreeMap<String, AgentViewState>,
     synced_termd_rows: Vec<TermdTerminalStatus>,
@@ -546,16 +569,29 @@ impl WallAgents {
         let feed_state = Arc::new(Mutex::new(FeedState::default()));
         let followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let shutdown_cancel = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let control_bg = Arc::clone(&control);
         let inbox_bg = Arc::clone(&inbox);
         let feed_bg = Arc::clone(&feed_state);
         let followers_bg = Arc::clone(&followers);
+        let shutdown_bg = Arc::clone(&shutdown_cancel);
+        let done_bg = Arc::clone(&worker_done);
 
         let worker = thread::Builder::new()
             .name("wall-agents-worker".to_string())
             .spawn(move || {
-                run_agents_worker(opts, control_bg, inbox_bg, feed_bg, followers_bg, wake)
+                run_agents_worker(
+                    opts,
+                    control_bg,
+                    inbox_bg,
+                    feed_bg,
+                    followers_bg,
+                    shutdown_bg,
+                    done_bg,
+                    wake,
+                )
             })
             .expect("spawning wall-agents-worker thread must succeed");
 
@@ -567,6 +603,8 @@ impl WallAgents {
             inbox,
             feed_state,
             followers,
+            shutdown_cancel,
+            worker_done,
             worker: Some(worker),
             synced_store_views: BTreeMap::new(),
             synced_termd_rows: Vec::new(),
@@ -1306,8 +1344,9 @@ impl WallAgents {
     }
 
     /// Stop the background worker, bus follower, in-flight view reads, and all active transcript
-    /// followers cleanly.
+    /// followers cleanly, bounding the wait so `Drop` never blocks the window thread indefinitely.
     pub fn shutdown(&mut self) {
+        self.shutdown_cancel.store(true, Ordering::Relaxed);
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
@@ -1328,7 +1367,25 @@ impl WallAgents {
             f.stop();
         }
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + SHUTDOWN_JOIN_BOUND;
+            let (lock, cvar) = &*self.worker_done;
+            let mut done = lock.lock().expect("worker done mutex poisoned");
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar
+                    .wait_timeout(done, remaining)
+                    .expect("worker done condvar poisoned");
+                done = next;
+            }
+            if *done {
+                drop(done);
+                let _ = handle.join();
+            } else {
+                log::warn!("wall-agents-worker did not stop within {SHUTDOWN_JOIN_BOUND:?}; detaching on shutdown");
+            }
         }
     }
 
@@ -1673,6 +1730,140 @@ enum WorkItem {
     Internal(Box<WorkerMsg>),
     Command(WorkerCmd),
     Reconnect,
+    RetryRead,
+}
+
+struct InFlightRead {
+    handle: JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().expect("worker done mutex poisoned");
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+fn run_view_process(
+    cli: &ManagerAgentCli,
+    args: &[String],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    shutdown_cancel: &AtomicBool,
+) -> Result<(bool, String, String), String> {
+    let Some(agent) = cli.agent.as_deref() else {
+        return Err("no agent binary configured".to_string());
+    };
+    let mut child = Process::new(agent)
+        .args(&cli.prefix_args)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run {}: {e}", agent.display()))?;
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let start = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) || shutdown_cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("manage view cancelled".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_reader.join().unwrap_or_default();
+                let stderr = err_reader.join().unwrap_or_default();
+                return Ok((status.success(), stdout, stderr));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "manage view timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("manage view wait failed: {e}"));
+            }
+        }
+    }
+}
+
+fn run_view_bounded(
+    cli: &ManagerAgentCli,
+    slices: &[Slice],
+    host: Option<&str>,
+    fresh: bool,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    shutdown_cancel: &AtomicBool,
+) -> Result<View, String> {
+    if cli.fixture.is_some() {
+        return match host {
+            Some(h) => read_host_view_for(
+                cli,
+                &HostRead {
+                    host: h.to_string(),
+                    seq: 0,
+                    slices: slices.to_vec(),
+                    fresh,
+                },
+            ),
+            None => read_view_for(
+                cli,
+                &ViewRead {
+                    seq: 0,
+                    slices: slices.to_vec(),
+                    fresh,
+                },
+            ),
+        };
+    }
+    let args = view_args(slices, host, fresh);
+    let (mut ok, mut stdout, mut stderr) =
+        run_view_process(cli, &args, timeout, cancel, shutdown_cancel)?;
+    let unknown_flag = stderr.contains("unknown flag") || stdout.contains("unknown flag");
+    if !ok && unknown_flag && (!is_all_slices(slices) || fresh) {
+        let fallback = view_args(&[], host, false);
+        (ok, stdout, stderr) = run_view_process(cli, &fallback, timeout, cancel, shutdown_cancel)?;
+    }
+    if !ok {
+        let why = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "manage view failed"
+        };
+        return Err(format!("agent {}: {why}", args.join(" ")));
+    }
+    serde_json::from_str(&stdout).map_err(|e| format!("agent {}: bad JSON: {e}", args.join(" ")))
 }
 
 struct WorkerState {
@@ -1682,19 +1873,31 @@ struct WorkerState {
     inbox: Arc<Mutex<WorkerInbox>>,
     feed_state: Arc<Mutex<FeedState>>,
     followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
+    shutdown_cancel: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     model: FleetModel,
     follower: BusFollower,
-    in_flight_reads: Vec<JoinHandle<()>>,
+    in_flight_reads: Vec<InFlightRead>,
+    /// Bounded temporary side map for agents removed mid-session (until rmuxai
+    /// `manage view --departed` lands in monolith1-t27).
     departed: HashMap<(String, String), FleetAgent>,
+    departed_order: VecDeque<(String, String)>,
+    /// Cached `(host, name) -> model` so unloading `Slice::Sessions` when an Agent View closes
+    /// never flips an agent's model back to `None` or triggers spurious `rebind_open_views`.
+    last_known_model: HashMap<(String, String), String>,
     active_want_fleet: bool,
     active_want_sessions: bool,
     session_gen: u64,
     snap_gen: u64,
     last_published_body: Option<(Option<String>, Vec<String>, Vec<FleetAgent>)>,
+    /// True from `start_follow()` until its initial full read completes, so an immediately
+    /// arriving `BusLine::Connected` does not queue a redundant second full read.
+    initial_read_in_flight: bool,
     awaiting_bus_connected: bool,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
+    retry_read_at: Option<Instant>,
+    retry_read_delay: Duration,
     cached_sessions: Vec<SessionInfo>,
     last_sessions_shape: Option<String>,
     ever_delivered_sessions: bool,
@@ -1709,6 +1912,7 @@ impl WorkerState {
         inbox: Arc<Mutex<WorkerInbox>>,
         feed_state: Arc<Mutex<FeedState>>,
         followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
+        shutdown_cancel: Arc<AtomicBool>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let manager_cli = opts.cli.to_manager_cli();
@@ -1720,19 +1924,25 @@ impl WorkerState {
             inbox,
             feed_state,
             followers,
+            shutdown_cancel,
             wake,
             model: FleetModel::new(),
             follower: BusFollower::new(),
             in_flight_reads: Vec::new(),
             departed: HashMap::new(),
+            departed_order: VecDeque::new(),
+            last_known_model: HashMap::new(),
             active_want_fleet: false,
             active_want_sessions: false,
             session_gen: 0,
             snap_gen: 0,
             last_published_body: None,
+            initial_read_in_flight: false,
             awaiting_bus_connected: false,
             reconnect_at: None,
             reconnect_delay: initial_backoff,
+            retry_read_at: None,
+            retry_read_delay: initial_backoff,
             cached_sessions: Vec::new(),
             last_sessions_shape: None,
             ever_delivered_sessions: false,
@@ -1749,13 +1959,17 @@ impl WorkerState {
         self.opts.max_backoff.max(self.initial_backoff())
     }
 
+    fn view_read_timeout(&self) -> Duration {
+        self.opts.view_read_timeout.max(Duration::from_millis(50))
+    }
+
     fn reap_finished_reads(&mut self) {
         let mut remaining = Vec::with_capacity(self.in_flight_reads.len());
-        for handle in self.in_flight_reads.drain(..) {
-            if handle.is_finished() {
-                let _ = handle.join();
+        for read in self.in_flight_reads.drain(..) {
+            if read.handle.is_finished() {
+                let _ = read.handle.join();
             } else {
-                remaining.push(handle);
+                remaining.push(read);
             }
         }
         self.in_flight_reads = remaining;
@@ -1765,10 +1979,37 @@ impl WorkerState {
             .in_flight_reads = self.in_flight_reads.len();
     }
 
-    fn join_all_reads(&mut self) {
-        for handle in self.in_flight_reads.drain(..) {
-            let _ = handle.join();
+    fn join_all_reads_bounded(&mut self, immediate_kill: bool) {
+        if self.in_flight_reads.is_empty() {
+            return;
         }
+        if immediate_kill {
+            for r in &self.in_flight_reads {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let grace_deadline = Instant::now() + STOP_READ_JOIN_GRACE;
+            while Instant::now() < grace_deadline {
+                self.reap_finished_reads();
+                if self.in_flight_reads.is_empty() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            for r in &self.in_flight_reads {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let kill_deadline = Instant::now() + STOP_READ_JOIN_GRACE;
+        while Instant::now() < kill_deadline {
+            self.reap_finished_reads();
+            if self.in_flight_reads.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Any remaining read after cancellation is detached so stop/shutdown never hangs.
+        self.in_flight_reads.clear();
         self.feed_state
             .lock()
             .expect("feed state mutex poisoned")
@@ -1818,11 +2059,23 @@ impl WorkerState {
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let timeout = self.view_read_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let shutdown_bg = Arc::clone(&self.shutdown_cancel);
         let read_for_thread = read.clone();
         let spawned = thread::Builder::new()
             .name("wall-agents-view-read".to_string())
             .spawn(move || {
-                let result = read_view_for(&cli, &read_for_thread);
+                let result = run_view_bounded(
+                    &cli,
+                    &read_for_thread.slices,
+                    None,
+                    read_for_thread.fresh,
+                    timeout,
+                    &cancel_bg,
+                    &shutdown_bg,
+                );
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
@@ -1834,7 +2087,7 @@ impl WorkerState {
             });
         match spawned {
             Ok(handle) => {
-                self.in_flight_reads.push(handle);
+                self.in_flight_reads.push(InFlightRead { handle, cancel });
                 self.feed_state
                     .lock()
                     .expect("feed state mutex poisoned")
@@ -1857,11 +2110,23 @@ impl WorkerState {
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let timeout = self.view_read_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let shutdown_bg = Arc::clone(&self.shutdown_cancel);
         let read_for_thread = read.clone();
         let spawned = thread::Builder::new()
             .name("wall-agents-host-read".to_string())
             .spawn(move || {
-                let result = read_host_view_for(&cli, &read_for_thread);
+                let result = run_view_bounded(
+                    &cli,
+                    &read_for_thread.slices,
+                    Some(read_for_thread.host.as_str()),
+                    read_for_thread.fresh,
+                    timeout,
+                    &cancel_bg,
+                    &shutdown_bg,
+                );
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::HostReadDone {
@@ -1873,7 +2138,7 @@ impl WorkerState {
             });
         match spawned {
             Ok(handle) => {
-                self.in_flight_reads.push(handle);
+                self.in_flight_reads.push(InFlightRead { handle, cancel });
                 self.feed_state
                     .lock()
                     .expect("feed state mutex poisoned")
@@ -1917,19 +2182,34 @@ impl WorkerState {
     }
 
     fn record_bus_outage(&mut self, reason: String) {
-        {
+        let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+            let was_down = state.down_since.is_some();
+            let reason_changed = state.error.as_deref() != Some(reason.as_str());
             state.error = Some(reason);
             state.down_since.get_or_insert_with(SystemTime::now);
-            state.change_seq = state.change_seq.wrapping_add(1);
+            if !was_down || reason_changed {
+                state.change_seq = state.change_seq.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            (self.wake)();
         }
-        (self.wake)();
     }
 
     fn schedule_reconnect(&mut self) {
         let delay = self.reconnect_delay;
         self.reconnect_at = Some(Instant::now() + delay);
         self.reconnect_delay = delay.saturating_mul(2).min(self.max_backoff());
+    }
+
+    fn schedule_read_retry(&mut self) {
+        let delay = self.retry_read_delay;
+        self.retry_read_at = Some(Instant::now() + delay);
+        self.retry_read_delay = delay.saturating_mul(2).min(self.max_backoff());
     }
 
     fn drain_model_messages(&mut self) -> bool {
@@ -1951,12 +2231,19 @@ impl WorkerState {
         true
     }
 
-    fn project_snapshot(&mut self) -> FleetSnapshot {
+    fn project_snapshot(&mut self) -> (FleetSnapshot, bool) {
         let mut snap = view_to_fleet_snapshot(&self.model.view, &self.opts.host_filter, 0);
-        for a in &snap.agents {
-            if a.live {
-                let key = (a.host.clone().unwrap_or_default(), a.name.clone());
-                self.departed.remove(&key);
+        for a in &mut snap.agents {
+            let key = (a.host.clone().unwrap_or_default(), a.name.clone());
+            if a.live && self.departed.remove(&key).is_some() {
+                self.departed_order.retain(|k| k != &key);
+            }
+            // Keep the last known model per agent so closing an Agent View (which unloads
+            // `Slice::Sessions`) never flips `model` back to `None` or triggers `rebind_open_views`.
+            if let Some(m) = a.model.as_deref().filter(|m| !m.is_empty()) {
+                self.last_known_model.insert(key, m.to_string());
+            } else if let Some(cached) = self.last_known_model.get(&key) {
+                a.model = Some(cached.clone());
             }
         }
         let local_host = snap.host.as_deref().unwrap_or("").to_string();
@@ -1965,43 +2252,60 @@ impl WorkerState {
             .iter()
             .map(|a| (a.host.clone().unwrap_or_default(), a.name.clone()))
             .collect();
-        for ((host, name), agent) in &self.departed {
-            if !self.opts.host_filter.includes(host, &local_host) {
+        for key in &self.departed_order {
+            if !self.opts.host_filter.includes(&key.0, &local_host) {
                 continue;
             }
-            if existing.insert((host.clone(), name.clone())) {
-                snap.agents.push(agent.clone());
+            if existing.insert(key.clone()) {
+                if let Some(agent) = self.departed.get(key) {
+                    snap.agents.push(agent.clone());
+                }
             }
         }
+        self.last_known_model.retain(|k, _| existing.contains(k));
         let body = (snap.host.clone(), snap.dirs.clone(), snap.agents.clone());
-        if self.snap_gen == 0 || self.last_published_body.as_ref() != Some(&body) {
+        let body_changed = self.snap_gen == 0 || self.last_published_body.as_ref() != Some(&body);
+        if body_changed {
             self.snap_gen = self.snap_gen.saturating_add(1).max(1);
             self.last_published_body = Some(body);
         }
         snap.gen = self.snap_gen;
-        snap
+        (snap, body_changed)
     }
 
-    fn publish_snapshot(&mut self, mark_confirmed: bool) {
-        let snap = self.project_snapshot();
+    /// Publish the latest projected snapshot into `feed_state`, returning `true` iff any
+    /// observable snapshot, confirmation, or health state changed (avoiding redundant wakes on
+    /// no-op bus lines).
+    fn publish_snapshot(&mut self, mark_confirmed: bool) -> bool {
+        let (snap, body_changed) = self.project_snapshot();
         let healthy = matches!(self.model.following, Follow::On)
             && !self.awaiting_bus_connected
             && self.model.load_error.is_none();
-        {
+        let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
-            state.snapshot = Some(snap);
+            let newly_confirmed = mark_confirmed && !state.has_fresh_snapshot;
             if mark_confirmed {
                 state.has_fresh_snapshot = true;
             }
+            let cleared_outage = healthy
+                && state.has_fresh_snapshot
+                && (state.down_since.is_some() || state.error.is_some());
             if healthy && state.has_fresh_snapshot {
                 state.down_since = None;
                 state.error = None;
             }
-            state.change_seq = state.change_seq.wrapping_add(1);
-        }
+            if body_changed || newly_confirmed || cleared_outage {
+                state.snapshot = Some(snap);
+                state.change_seq = state.change_seq.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
         if healthy {
             self.reconnect_delay = self.initial_backoff();
         }
+        changed
     }
 
     fn maybe_emit_sessions(&mut self, force: bool) -> bool {
@@ -2051,16 +2355,26 @@ impl WorkerState {
             };
             departed.end_reason = Some(end_reason);
         }
-        self.departed
-            .insert((host.to_string(), agent.to_string()), departed);
+        let key = (host.to_string(), agent.to_string());
+        if self.departed.insert(key.clone(), departed).is_none() {
+            self.departed_order.push_back(key);
+            while self.departed_order.len() > MAX_DEPARTED {
+                if let Some(oldest) = self.departed_order.pop_front() {
+                    self.departed.remove(&oldest);
+                }
+            }
+        }
     }
 
-    fn stop_all_feeds(&mut self, wake_ui: bool) {
+    fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
+        self.initial_read_in_flight = false;
         self.awaiting_bus_connected = false;
         self.reconnect_at = None;
         self.reconnect_delay = self.initial_backoff();
+        self.retry_read_at = None;
+        self.retry_read_delay = self.initial_backoff();
         self.sessions_loaded = false;
         self.ever_delivered_sessions = false;
         self.last_sessions_shape = None;
@@ -2068,7 +2382,7 @@ impl WorkerState {
         self.model.stop_follow();
         self.follower.stop_follow();
         self.stop_transcript_followers();
-        self.join_all_reads();
+        self.join_all_reads_bounded(immediate_kill);
         // Drain every completion from the joined in-flight read threads and hand it to
         // `model` (with `model.follow == false`) so `model.reads.full` and `model.reads.hosts`
         // clear cleanly and the next `start_follow()` can issue a fresh read immediately.
@@ -2105,7 +2419,7 @@ impl WorkerState {
     fn handle_demand(&mut self, want_fleet: bool, want_sessions: bool) {
         if !want_fleet {
             if self.active_want_fleet {
-                self.stop_all_feeds(true);
+                self.stop_all_feeds(true, false);
             } else {
                 self.stop_transcript_followers();
             }
@@ -2118,9 +2432,12 @@ impl WorkerState {
             self.session_gen = self.session_gen.wrapping_add(1);
             self.snap_gen = 0;
             self.last_published_body = None;
+            self.initial_read_in_flight = true;
             self.awaiting_bus_connected = false;
             self.reconnect_at = None;
             self.reconnect_delay = self.initial_backoff();
+            self.retry_read_at = None;
+            self.retry_read_delay = self.initial_backoff();
             self.sessions_loaded = false;
             self.ever_delivered_sessions = false;
             self.last_sessions_shape = None;
@@ -2178,6 +2495,29 @@ impl WorkerState {
                 if !self.active_want_fleet || stream_gen != self.follower.generation() {
                     return;
                 }
+                // Avoid queueing a redundant second full read when `BusLine::Connected` arrives
+                // while `start_follow()`'s initial full read is already in flight.
+                if matches!(line, BusLine::Connected)
+                    && self.initial_read_in_flight
+                    && self.model.reads.busy()
+                    && !self.awaiting_bus_connected
+                {
+                    self.reconnect_at = None;
+                    self.reconnect_delay = self.initial_backoff();
+                    return;
+                }
+                // Clear stale `tool_input` on `waiting -> waiting` transitions while the fresh
+                // `Slice::Agents` host read fetches the new prompt's redacted `tool_input`.
+                if let BusLine::Status(e) = &line {
+                    if e.status == "waiting" || e.event == "PermissionRequest" {
+                        if let Some(h) = self.model.view.hosts.iter_mut().find(|h| h.host == e.host)
+                        {
+                            if let Some(a) = h.agents.iter_mut().find(|a| a.name == e.agent) {
+                                a.tool_input.clear();
+                            }
+                        }
+                    }
+                }
                 if let BusLine::Agent {
                     host,
                     agent,
@@ -2195,18 +2535,20 @@ impl WorkerState {
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
+                        self.retry_read_at = None;
                         self.record_bus_outage("waiting for the agent bus".to_string());
-                        should_wake = false; // already woke inside `record_bus_outage`
+                        should_wake = false; // already woke inside `record_bus_outage` if changed
                     }
                     BusLine::Connected => {
                         self.awaiting_bus_connected = false;
                         self.reconnect_at = None;
                         self.reconnect_delay = self.initial_backoff();
+                        self.retry_read_at = None;
+                        self.retry_read_delay = self.initial_backoff();
                     }
                     BusLine::Status(_) | BusLine::Agent { .. } | BusLine::Alive { .. } => {
                         if self.model.has_view {
-                            self.publish_snapshot(false);
-                            should_wake = true;
+                            should_wake |= self.publish_snapshot(false);
                         }
                         if self.sessions_loaded && self.maybe_emit_sessions(false) {
                             should_wake = true;
@@ -2214,8 +2556,7 @@ impl WorkerState {
                     }
                     BusLine::Message(_) => {
                         if self.model.has_view {
-                            self.publish_snapshot(false);
-                            should_wake = true;
+                            should_wake |= self.publish_snapshot(false);
                         }
                     }
                     BusLine::Session { .. } | BusLine::Changed { .. } => {
@@ -2233,6 +2574,7 @@ impl WorkerState {
                 if !self.follower.on_ended(stream_gen) || !self.active_want_fleet {
                     return;
                 }
+                self.retry_read_at = None;
                 self.feed_state
                     .lock()
                     .expect("feed state mutex poisoned")
@@ -2258,17 +2600,22 @@ impl WorkerState {
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     return;
                 }
+                self.initial_read_in_flight = false;
                 let ok = result.is_ok();
                 let had_sessions = read.slices.is_empty() || read.slices.contains(&Slice::Sessions);
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
-                    let _ = self.drain_model_messages();
-                    self.publish_snapshot(true);
+                    self.retry_read_at = None;
+                    self.retry_read_delay = self.initial_backoff();
+                    let mut should_wake = self.drain_model_messages();
+                    should_wake |= self.publish_snapshot(true);
                     if had_sessions && self.active_want_sessions {
                         self.sessions_loaded = true;
-                        let _ = self.maybe_emit_sessions(false);
+                        should_wake |= self.maybe_emit_sessions(false);
                     }
-                    (self.wake)();
+                    if should_wake {
+                        (self.wake)();
+                    }
                 } else {
                     let err = self
                         .model
@@ -2283,6 +2630,14 @@ impl WorkerState {
                             .push_back(WorkerEvent::SessionsError(err.clone()));
                     }
                     self.record_bus_outage(err);
+                    // While the bus stream stays up, recover from a failed full read via bounded
+                    // exponential backoff (stops on first success and while idle).
+                    if matches!(self.model.following, Follow::On)
+                        && !self.awaiting_bus_connected
+                        && matches!(eff, ModelEffect::None)
+                    {
+                        self.schedule_read_retry();
+                    }
                 }
                 self.dispatch_effect(eff);
             }
@@ -2298,13 +2653,15 @@ impl WorkerState {
                 let had_sessions = read.slices.is_empty() || read.slices.contains(&Slice::Sessions);
                 let eff = self.model.host_read_done(&read, result, Utc::now());
                 if ok && self.model.has_view {
-                    let _ = self.drain_model_messages();
-                    self.publish_snapshot(false);
+                    let mut should_wake = self.drain_model_messages();
+                    should_wake |= self.publish_snapshot(false);
                     if had_sessions && self.active_want_sessions {
                         self.sessions_loaded = true;
-                        let _ = self.maybe_emit_sessions(false);
+                        should_wake |= self.maybe_emit_sessions(false);
                     }
-                    (self.wake)();
+                    if should_wake {
+                        (self.wake)();
+                    }
                 }
                 self.dispatch_effect(eff);
             }
@@ -2321,6 +2678,23 @@ impl WorkerState {
             self.model.following = Follow::Ended(why.clone());
             self.record_bus_outage(why);
             self.schedule_reconnect();
+        }
+    }
+
+    fn handle_retry_read(&mut self) {
+        if !self.active_want_fleet
+            || !matches!(self.model.following, Follow::On)
+            || self.awaiting_bus_connected
+            || self.model.reads.busy()
+        {
+            return;
+        }
+        let slices = self.model.wanted_slices_vec();
+        if !slices.is_empty() {
+            self.dispatch_effect(ModelEffect::Refresh {
+                slices,
+                fresh: true,
+            });
         }
     }
 
@@ -2513,21 +2887,32 @@ impl WorkerState {
             if let Some(cmd) = ctrl.commands.pop_front() {
                 return WorkItem::Command(cmd);
             }
-            if let Some(due) = self.reconnect_at {
-                if self.active_want_fleet {
-                    let now = Instant::now();
-                    if now >= due {
+            if !self.active_want_fleet {
+                self.reconnect_at = None;
+                self.retry_read_at = None;
+            }
+            let next_timer = match (self.reconnect_at, self.retry_read_at) {
+                (Some(a), Some(b)) => Some(if a <= b { (a, true) } else { (b, false) }),
+                (Some(a), None) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            if let Some((due, is_reconnect)) = next_timer {
+                let now = Instant::now();
+                if now >= due {
+                    if is_reconnect {
                         self.reconnect_at = None;
                         return WorkItem::Reconnect;
                     }
-                    let wait_for = due.saturating_duration_since(now);
-                    let (next_ctrl, _) = cvar
-                        .wait_timeout(ctrl, wait_for)
-                        .expect("agents worker control condvar poisoned");
-                    ctrl = next_ctrl;
-                    continue;
+                    self.retry_read_at = None;
+                    return WorkItem::RetryRead;
                 }
-                self.reconnect_at = None;
+                let wait_for = due.saturating_duration_since(now);
+                let (next_ctrl, _) = cvar
+                    .wait_timeout(ctrl, wait_for)
+                    .expect("agents worker control condvar poisoned");
+                ctrl = next_ctrl;
+                continue;
             }
             ctrl = cvar
                 .wait(ctrl)
@@ -2536,19 +2921,34 @@ impl WorkerState {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker entrypoint receives the shared coordination handles created by WallAgents::with_options"
+)]
 fn run_agents_worker(
     opts: WallAgentsOptions,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     inbox: Arc<Mutex<WorkerInbox>>,
     feed_state: Arc<Mutex<FeedState>>,
     followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
+    shutdown_cancel: Arc<AtomicBool>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut state = WorkerState::new(opts, control, inbox, feed_state, followers, wake);
+    let _done_guard = WorkerDoneGuard(worker_done);
+    let mut state = WorkerState::new(
+        opts,
+        control,
+        inbox,
+        feed_state,
+        followers,
+        shutdown_cancel,
+        wake,
+    );
     loop {
         match state.next_work() {
             WorkItem::Stop => {
-                state.stop_all_feeds(false);
+                state.stop_all_feeds(false, true);
                 break;
             }
             WorkItem::Demand {
@@ -2558,6 +2958,7 @@ fn run_agents_worker(
             WorkItem::Internal(msg) => state.handle_internal(*msg),
             WorkItem::Command(cmd) => state.handle_cmd(cmd),
             WorkItem::Reconnect => state.handle_reconnect(),
+            WorkItem::RetryRead => state.handle_retry_read(),
         }
     }
 }
@@ -2674,6 +3075,7 @@ mod tests {
             host_filter: HostFilter::All,
             initial_backoff: Duration::from_millis(40),
             max_backoff: Duration::from_millis(80),
+            view_read_timeout: VIEW_READ_TIMEOUT,
         }
     }
 
@@ -3862,473 +4264,465 @@ mod tests {
     }
 
     /// Replay parity test (monolith1-t7 / Phase 4a):
-    /// Feeds the exact same multi-host agent lifecycle + message stream through a legacy
-    /// `agent export` reference fold and through the new `agent-manager-core` `Model` +
-    /// `WallAgents` pipeline, asserting identical `AgentsSnapshot` fields, `bus_hosts` ordering,
-    /// `find_departed_bus_agent`, and deduplicated message edges (backlog + live).
+    /// Loads the oracle JSONs generated by running the retired `de85497e` `FleetState` fold over
+    /// `crates/agent-feed/tests/fixtures/parity_de85497e/export_*.jsonl` (including agents ended
+    /// before start, `attached: false` -> `ended (gone)`, redacted `tool_input` on `waiting`,
+    /// mid-stream `removed`, multi-host backlog + live deduplicated messages, and host filtering)
+    /// and diffs the new `agent-manager-core` `Model` + `WallAgents` pipeline against them.
     #[test]
-    fn replay_parity_between_legacy_export_fold_and_shared_model() {
-        let scratch = Scratch::new("parity");
-        let stub = scratch.0.join("agent");
-        let view_file = scratch.0.join("view.json");
-        let events_file = scratch.0.join("events.jsonl");
-
-        // Initial multi-host view:
-        // - local host `laptop-2` with `lead`, child `worker`, and `gone` (`attached: false` -> ended/gone)
-        // - remote host `workstation` with `remote-ui` (spawned by `lead`)
-        // - backlog messages on both hosts, including a duplicate `msg` key (`held` + `delivered`)
-        let initial_view = serde_json::json!({
-            "at": "2026-12-04T10:00:00Z",
-            "host": "laptop-2",
-            "hosts": [
-                {
-                    "host": "laptop-2",
-                    "reachable": true,
-                    "slices": ["agents"],
-                    "data": { "dir": "/s/local" },
-                    "agents": [
-                        {
-                            "name": "lead",
-                            "backend": "claude",
-                            "model": "claude-opus-5-5",
-                            "session": "agent-lead",
-                            "namespace": "agents",
-                            "cwd": "/work",
-                            "created_at": "2026-12-04T09:00:00Z",
-                            "live": true,
-                            "attached": true,
-                            "status": "idle",
-                            "status_at": "2026-12-04T09:55:00Z",
-                            "session_id": "sess-lead",
-                            "transcript": "/tmp/sess-lead.jsonl",
-                            "harness": "claude",
-                            "transcript_size": 4096,
-                            "transcript_mtime": "2026-12-04T09:55:00Z"
-                        },
-                        {
-                            "name": "worker",
-                            "parent": "lead",
-                            "backend": "claude",
-                            "model": "claude-sonnet-4-6",
-                            "session": "agent-worker",
-                            "namespace": "agents",
-                            "cwd": "/work/sub",
-                            "created_at": "2026-12-04T09:05:00Z",
-                            "live": true,
-                            "attached": true,
-                            "status": "processing",
-                            "event": "PreToolUse",
-                            "detail": "Read: lib.rs",
-                            "tool": "Read",
-                            "status_at": "2026-12-04T09:58:00Z",
-                            "session_id": "sess-worker",
-                            "transcript": "/tmp/sess-worker.jsonl",
-                            "harness": "claude",
-                            "transcript_size": 2048,
-                            "transcript_mtime": "2026-12-04T09:58:00Z"
-                        },
-                        {
-                            "name": "gone",
-                            "backend": "agy",
-                            "session": "agent-gone",
-                            "namespace": "agents",
-                            "created_at": "2026-12-04T09:01:00Z",
-                            "live": true,
-                            "attached": false,
-                            "status": "processing"
-                        }
-                    ],
-                    "messages": [
-                        {
-                            "id": 1,
-                            "msg": "laptop-2:1",
-                            "origin": "laptop-2",
-                            "from": "lead@laptop-2",
-                            "to": "worker@laptop-2",
-                            "at": "2026-12-04T09:10:00Z",
-                            "state": "held",
-                            "via": "local",
-                            "preview": "lead: start phase 4a"
-                        },
-                        {
-                            "id": 2,
-                            "msg": "laptop-2:1",
-                            "origin": "laptop-2",
-                            "from": "lead@laptop-2",
-                            "to": "worker@laptop-2",
-                            "at": "2026-12-04T09:10:01Z",
-                            "state": "delivered",
-                            "via": "local",
-                            "preview": "lead: start phase 4a"
-                        }
-                    ]
-                },
-                {
-                    "host": "workstation",
-                    "reachable": true,
-                    "slices": ["agents"],
-                    "data": { "dir": "/s/remote" },
-                    "agents": [
-                        {
-                            "name": "remote-ui",
-                            "parent": "lead",
-                            "backend": "claude",
-                            "model": "claude-opus-5-5",
-                            "session": "agent-remote-ui",
-                            "cwd": "/srv/app",
-                            "created_at": "2026-12-04T09:02:00Z",
-                            "live": true,
-                            "status": "idle"
-                        }
-                    ],
-                    "messages": [
-                        {
-                            "id": 10,
-                            "msg": "workstation:1",
-                            "origin": "workstation",
-                            "from": "remote-ui@workstation",
-                            "to": "lead@laptop-2",
-                            "at": "2026-12-04T09:12:00Z",
-                            "state": "delivered",
-                            "via": "bus",
-                            "preview": "remote-ui: ready"
-                        }
-                    ]
-                }
-            ]
-        });
-
-        // After `worker` enters `waiting` (PermissionRequest), the host refresh returns the
-        // redacted-on-bus `tool_input` via `manage view --host laptop-2 --only agents`, and
-        // after `gone` is removed (`cleanup`), the host refresh omits `gone` from live agents.
-        // Whole-view refreshes keep every host (`laptop-2` and `workstation`).
-        let laptop_after_waiting = serde_json::json!({
-            "host": "laptop-2",
-            "reachable": true,
-            "slices": ["agents"],
-            "data": { "dir": "/s/local" },
-            "agents": [
-                initial_view["hosts"][0]["agents"][0].clone(),
-                {
-                    "name": "worker",
-                    "parent": "lead",
-                    "backend": "claude",
-                    "model": "claude-sonnet-4-6",
-                    "session": "agent-worker",
-                    "namespace": "agents",
-                    "cwd": "/work/sub",
-                    "created_at": "2026-12-04T09:05:00Z",
-                    "live": true,
-                    "attached": true,
-                    "status": "waiting",
-                    "event": "PermissionRequest",
-                    "detail": "Bash: cargo test",
-                    "tool": "Bash",
-                    "tool_input": "{\"command\":\"cargo test\"}",
-                    "status_at": "2026-12-04T10:01:00Z",
-                    "since": "2026-12-04T10:01:00Z",
-                    "session_id": "sess-worker",
-                    "transcript": "/tmp/sess-worker.jsonl",
-                    "harness": "claude",
-                    "transcript_size": 2048,
-                    "transcript_mtime": "2026-12-04T09:58:00Z"
-                }
-            ],
-            "messages": initial_view["hosts"][0]["messages"].clone()
-        });
-        let view_after_waiting = serde_json::json!({
-            "at": "2026-12-04T10:01:00Z",
-            "host": "laptop-2",
-            "hosts": [
-                laptop_after_waiting,
-                initial_view["hosts"][1].clone()
-            ]
-        });
-
-        fs::write(&view_file, initial_view.to_string()).unwrap();
-        fs::write(&events_file, "{\"kind\":\"connected\"}\n").unwrap();
-        write_stub(
-            &stub,
-            &format!(
-                "#!/bin/sh\n\
-                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
-                 case \"${{1:-}}\" in\n\
-                   manage) cat '{view}' ;;\n\
-                   events) exec tail -n +1 -f '{events}' ;;\n\
-                 esac\n",
-                view = view_file.display(),
-                events = events_file.display(),
-            ),
-        );
-
-        // 1. Run the new shared-model pipeline through `WallAgents` + `Wall`.
-        let mut wall_new = Wall::in_memory(RulesOptions::default());
-        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
-        assert!(wall_new.run("wall.sidebar open").text.starts_with("OK"));
-        assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall_new, 1_000.0);
-            wall_core::bus::bus_hosts(wall_new.bus_snapshot())
-                .iter()
-                .map(|h| h.agents.len())
-                .sum::<usize>()
-                == 4
-        }));
-
-        // Update the host view for the post-waiting / post-cleanup read, then emit:
-        // (a) an in-place PreToolUse status line,
-        // (b) a waiting PermissionRequest status line WITHOUT tool_input (redacted on bus),
-        // (c) a live message duplicated as `held` then `delivered`,
-        // (d) a `removed` event for `gone`.
-        fs::write(&view_file, view_after_waiting.to_string()).unwrap();
-        {
-            use std::io::Write as _;
-            let mut f = fs::OpenOptions::new()
-                .append(true)
-                .open(&events_file)
-                .unwrap();
-            for line in [
-                serde_json::json!({
-                    "kind": "status",
-                    "host": "laptop-2",
-                    "agent": "worker",
-                    "status": "processing",
-                    "event": "PreToolUse",
-                    "tool": "Edit",
-                    "detail": "agents.rs",
-                    "at": "2026-12-04T10:00:30Z"
-                }),
-                serde_json::json!({
-                    "kind": "status",
-                    "host": "laptop-2",
-                    "agent": "worker",
-                    "status": "waiting",
-                    "event": "PermissionRequest",
-                    "tool": "Bash",
-                    "detail": "Bash: cargo test",
-                    "at": "2026-12-04T10:01:00Z"
-                }),
-                serde_json::json!({
-                    "kind": "message",
-                    "id": 3,
-                    "msg": "laptop-2:2",
-                    "origin": "laptop-2",
-                    "from": "worker@laptop-2",
-                    "to": "lead@laptop-2",
-                    "at": "2026-12-04T10:01:05Z",
-                    "state": "held",
-                    "via": "local",
-                    "preview": "worker: ready for review"
-                }),
-                serde_json::json!({
-                    "kind": "message",
-                    "id": 4,
-                    "msg": "laptop-2:2",
-                    "origin": "laptop-2",
-                    "from": "worker@laptop-2",
-                    "to": "lead@laptop-2",
-                    "at": "2026-12-04T10:01:06Z",
-                    "state": "delivered",
-                    "via": "local",
-                    "preview": "worker: ready for review"
-                }),
-                serde_json::json!({
-                    "kind": "agent",
-                    "host": "laptop-2",
-                    "agent": "gone",
-                    "change": "removed",
-                    "reason": "cleanup",
-                    "at": "2026-12-04T10:01:10Z"
-                }),
-            ] {
-                writeln!(f, "{line}").unwrap();
-            }
+    fn replay_parity_against_de85497e_export_fold_oracle() {
+        #[derive(serde::Deserialize)]
+        struct OracleMsg {
+            from: String,
+            to: String,
+            at: String,
+            preview: String,
+            live: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct OracleFile {
+            snapshot: AgentsSnapshot,
+            messages: Vec<OracleMsg>,
         }
 
-        // Wait until the agents-slice refresh restores redacted `tool_input`, the live message
-        // arrives, and `gone` leaves the live host list.
-        let parity_ready = wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall_new, 2_000.0);
-            let worker_ok =
-                wall_core::bus::find_bus_agent(wall_new.bus_snapshot(), "worker@laptop-2")
-                    .is_some_and(|w| {
-                        w.agent.status.as_deref() == Some("waiting")
-                            && w.agent.tool_input.as_deref() == Some("{\"command\":\"cargo test\"}")
-                    });
-            let gone_departed =
-                wall_core::bus::find_departed_bus_agent(wall_new.bus_snapshot(), "gone@laptop-2")
-                    .is_some();
-            let msg_ok = wall_new
-                .run("wall.graph")
-                .text
-                .contains("worker@laptop-2 -> lead@laptop-2");
-            worker_ok && gone_departed && msg_ok
-        });
-        if !parity_ready {
-            let graph_txt = wall_new.run("wall.graph").text;
-            panic!(
-                "shared model should fold status, redacted tool_input refresh, live message, and removal; bus={:?}, graph={graph_txt}",
-                wall_new.bus_snapshot(),
+        fn run_case(
+            label: &str,
+            filter: HostFilter,
+            oracle_json: &str,
+            expect_initial_live: usize,
+        ) {
+            let oracle: OracleFile = serde_json::from_str(oracle_json).expect("parse oracle JSON");
+            let scratch = Scratch::new(label);
+            let stub = scratch.0.join("agent");
+            let view_file = scratch.0.join("view.json");
+            let events_file = scratch.0.join("events.jsonl");
+
+            let initial_view = serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [
+                    {
+                        "host": "laptop-2",
+                        "reachable": true,
+                        "slices": ["agents"],
+                        "data": { "dir": "/s/local" },
+                        "agents": [
+                            {
+                                "name": "lead",
+                                "backend": "claude",
+                                "model": "claude-opus-5-5",
+                                "session": "agent-lead",
+                                "namespace": "agents",
+                                "cwd": "/work",
+                                "created_at": "2026-12-04T09:00:00Z",
+                                "live": true,
+                                "attached": true,
+                                "status": "idle",
+                                "status_at": "2026-12-04T09:55:00Z",
+                                "session_id": "sess-lead",
+                                "transcript": "/tmp/sess-lead.jsonl",
+                                "harness": "claude",
+                                "transcript_size": 4096,
+                                "transcript_mtime": "2026-12-04T09:55:00Z"
+                            },
+                            {
+                                "name": "old-departed",
+                                "backend": "claude",
+                                "session": "agent-old",
+                                "namespace": "agents",
+                                "created_at": "2026-12-04T08:30:00Z",
+                                "live": false,
+                                "attached": false,
+                                "status": "ended",
+                                "end_reason": "quit"
+                            },
+                            {
+                                "name": "rebooted",
+                                "backend": "agy",
+                                "session": "agent-rebooted",
+                                "namespace": "agents",
+                                "created_at": "2026-12-04T09:01:00Z",
+                                "live": true,
+                                "attached": false,
+                                "status": "processing"
+                            },
+                            {
+                                "name": "worker",
+                                "parent": "lead",
+                                "backend": "claude",
+                                "model": "claude-sonnet-4-6",
+                                "session": "agent-worker",
+                                "namespace": "agents",
+                                "cwd": "/work/sub",
+                                "created_at": "2026-12-04T09:05:00Z",
+                                "live": true,
+                                "attached": true,
+                                "status": "processing",
+                                "event": "PreToolUse",
+                                "detail": "Read: lib.rs",
+                                "tool": "Read",
+                                "status_at": "2026-12-04T09:58:00Z",
+                                "session_id": "sess-worker",
+                                "transcript": "/tmp/sess-worker.jsonl",
+                                "harness": "claude",
+                                "transcript_size": 2048,
+                                "transcript_mtime": "2026-12-04T09:58:00Z"
+                            },
+                            {
+                                "name": "ephemeral",
+                                "backend": "claude",
+                                "session": "agent-eph",
+                                "namespace": "agents",
+                                "created_at": "2026-12-04T09:06:00Z",
+                                "live": true,
+                                "attached": true,
+                                "status": "idle"
+                            }
+                        ],
+                        "messages": [
+                            {
+                                "id": 1,
+                                "msg": "laptop-2:1",
+                                "origin": "laptop-2",
+                                "from": "lead@laptop-2",
+                                "to": "worker@laptop-2",
+                                "at": "2026-12-04T09:10:00Z",
+                                "state": "held",
+                                "via": "local",
+                                "preview": "lead: start phase 4a"
+                            },
+                            {
+                                "id": 2,
+                                "msg": "laptop-2:1",
+                                "origin": "laptop-2",
+                                "from": "lead@laptop-2",
+                                "to": "worker@laptop-2",
+                                "at": "2026-12-04T09:10:01Z",
+                                "state": "delivered",
+                                "via": "local",
+                                "preview": "lead: start phase 4a"
+                            }
+                        ]
+                    },
+                    {
+                        "host": "workstation",
+                        "reachable": true,
+                        "slices": ["agents"],
+                        "agents": [
+                            {
+                                "name": "remote-ui",
+                                "parent": "lead",
+                                "backend": "claude",
+                                "model": "claude-opus-5-5",
+                                "session": "agent-remote-ui",
+                                "cwd": "/srv/app",
+                                "created_at": "2026-12-04T09:02:00Z",
+                                "live": true,
+                                "status": "idle"
+                            },
+                            {
+                                "name": "remote-old",
+                                "backend": "claude",
+                                "session": "agent-remote-old",
+                                "created_at": "2026-12-04T08:40:00Z",
+                                "live": false,
+                                "status": "ended",
+                                "end_reason": "closed"
+                            }
+                        ],
+                        "messages": [
+                            {
+                                "id": 10,
+                                "msg": "workstation:1",
+                                "origin": "workstation",
+                                "from": "remote-ui@workstation",
+                                "to": "lead@laptop-2",
+                                "at": "2026-12-04T09:12:00Z",
+                                "state": "delivered",
+                                "via": "bus",
+                                "preview": "remote-ui: ready"
+                            }
+                        ]
+                    },
+                    {
+                        "host": "ignored-host",
+                        "reachable": true,
+                        "slices": ["agents"],
+                        "agents": [
+                            {
+                                "name": "noise",
+                                "backend": "claude",
+                                "session": "agent-noise",
+                                "created_at": "2026-12-04T09:03:00Z",
+                                "live": true,
+                                "status": "idle"
+                            }
+                        ],
+                        "messages": [
+                            {
+                                "id": 20,
+                                "msg": "ignored-host:1",
+                                "origin": "ignored-host",
+                                "from": "noise@ignored-host",
+                                "to": "lead@laptop-2",
+                                "at": "2026-12-04T09:13:00Z",
+                                "state": "delivered",
+                                "via": "bus",
+                                "preview": "noise: ignored"
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            // Post-waiting / post-cleanup view returned by `manage view --departed` (`t27` shape):
+            // `worker` carries redacted-on-bus `tool_input`, `old-departed` & `ephemeral` carry
+            // `live: false`.
+            let laptop_after = serde_json::json!({
+                "host": "laptop-2",
+                "reachable": true,
+                "slices": ["agents"],
+                "data": { "dir": "/s/local" },
+                "agents": [
+                    initial_view["hosts"][0]["agents"][0].clone(),
+                    initial_view["hosts"][0]["agents"][1].clone(),
+                    initial_view["hosts"][0]["agents"][2].clone(),
+                    {
+                        "name": "worker",
+                        "parent": "lead",
+                        "backend": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "session": "agent-worker",
+                        "namespace": "agents",
+                        "cwd": "/work/sub",
+                        "created_at": "2026-12-04T09:05:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "waiting",
+                        "event": "PermissionRequest",
+                        "detail": "Bash: cargo test",
+                        "tool": "Bash",
+                        "tool_input": "{\"command\":\"cargo test\"}",
+                        "status_at": "2026-12-04T10:01:00Z",
+                        "since": "2026-12-04T10:01:00Z",
+                        "session_id": "sess-worker",
+                        "transcript": "/tmp/sess-worker.jsonl",
+                        "harness": "claude",
+                        "transcript_size": 2048,
+                        "transcript_mtime": "2026-12-04T09:58:00Z"
+                    },
+                    {
+                        "name": "ephemeral",
+                        "backend": "claude",
+                        "session": "agent-eph",
+                        "namespace": "agents",
+                        "created_at": "2026-12-04T09:06:00Z",
+                        "live": false,
+                        "attached": false,
+                        "status": "ended",
+                        "end_reason": "cleanup"
+                    }
+                ],
+                "messages": initial_view["hosts"][0]["messages"].clone()
+            });
+            let view_after = serde_json::json!({
+                "at": "2026-12-04T10:01:00Z",
+                "host": "laptop-2",
+                "hosts": [
+                    laptop_after,
+                    initial_view["hosts"][1].clone(),
+                    initial_view["hosts"][2].clone()
+                ]
+            });
+
+            fs::write(&view_file, initial_view.to_string()).unwrap();
+            fs::write(&events_file, "{\"kind\":\"connected\"}\n").unwrap();
+            write_stub(
+                &stub,
+                &format!(
+                    "#!/bin/sh\n\
+                     while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                     case \"${{1:-}}\" in\n\
+                       manage) cat '{view}' ;;\n\
+                       events) exec tail -n +1 -f '{events}' ;;\n\
+                     esac\n",
+                    view = view_file.display(),
+                    events = events_file.display(),
+                ),
+            );
+
+            let mut wall_new = Wall::in_memory(RulesOptions::default());
+            let mut opts = fast_fleet_options(&stub);
+            opts.host_filter = filter;
+            let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+            assert!(wall_new.run("wall.sidebar open").text.starts_with("OK"));
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall_new, 1_000.0);
+                wall_core::bus::bus_hosts(wall_new.bus_snapshot())
+                    .iter()
+                    .map(|h| h.agents.len())
+                    .sum::<usize>()
+                    == expect_initial_live
+            }));
+
+            fs::write(&view_file, view_after.to_string()).unwrap();
+            {
+                use std::io::Write as _;
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&events_file)
+                    .unwrap();
+                for line in [
+                    serde_json::json!({
+                        "kind": "status",
+                        "host": "laptop-2",
+                        "agent": "worker",
+                        "status": "processing",
+                        "event": "PreToolUse",
+                        "tool": "Edit",
+                        "detail": "agents.rs",
+                        "at": "2026-12-04T10:00:30Z"
+                    }),
+                    serde_json::json!({
+                        "kind": "status",
+                        "host": "laptop-2",
+                        "agent": "worker",
+                        "status": "waiting",
+                        "event": "PermissionRequest",
+                        "tool": "Bash",
+                        "detail": "Bash: cargo test",
+                        "at": "2026-12-04T10:01:00Z"
+                    }),
+                    serde_json::json!({
+                        "kind": "message",
+                        "id": 3,
+                        "msg": "laptop-2:2",
+                        "origin": "laptop-2",
+                        "from": "worker@laptop-2",
+                        "to": "lead@laptop-2",
+                        "at": "2026-12-04T10:01:05Z",
+                        "state": "held",
+                        "via": "local",
+                        "preview": "worker: ready for review"
+                    }),
+                    serde_json::json!({
+                        "kind": "message",
+                        "id": 4,
+                        "msg": "laptop-2:2",
+                        "origin": "laptop-2",
+                        "from": "worker@laptop-2",
+                        "to": "lead@laptop-2",
+                        "at": "2026-12-04T10:01:06Z",
+                        "state": "delivered",
+                        "via": "local",
+                        "preview": "worker: ready for review"
+                    }),
+                    serde_json::json!({
+                        "kind": "message",
+                        "id": 21,
+                        "msg": "ignored-host:2",
+                        "origin": "ignored-host",
+                        "from": "noise@ignored-host",
+                        "to": "lead@laptop-2",
+                        "at": "2026-12-04T10:01:07Z",
+                        "state": "delivered",
+                        "via": "bus",
+                        "preview": "noise: live ignored"
+                    }),
+                    serde_json::json!({
+                        "kind": "agent",
+                        "host": "laptop-2",
+                        "agent": "ephemeral",
+                        "change": "removed",
+                        "reason": "cleanup",
+                        "at": "2026-12-04T10:01:10Z"
+                    }),
+                ] {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+
+            let parity_ready = wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall_new, 2_000.0);
+                let worker_ok =
+                    wall_core::bus::find_bus_agent(wall_new.bus_snapshot(), "worker@laptop-2")
+                        .is_some_and(|w| {
+                            w.agent.status.as_deref() == Some("waiting")
+                                && w.agent.tool_input.as_deref()
+                                    == Some("{\"command\":\"cargo test\"}")
+                        });
+                let eph_departed = wall_core::bus::find_departed_bus_agent(
+                    wall_new.bus_snapshot(),
+                    "ephemeral@laptop-2",
+                )
+                .is_some();
+                let msg_ok = wall_new
+                    .run("wall.graph")
+                    .text
+                    .contains("worker@laptop-2 -> lead@laptop-2");
+                worker_ok && eph_departed && msg_ok
+            });
+            assert!(parity_ready, "{label}: timed out waiting for parity state");
+            agents.shutdown();
+
+            // Normalize only the intentionally different fields (`gen` counts incremental updates;
+            // `dirs`/`data_dir` belong to `Slice::Data`, omitted by the wall's `Slice::Agents`
+            // subscription and unread by `wall-core`). Every other field must match the real
+            // `de85497e` `FleetState` oracle byte-for-byte.
+            let mut expected_snap = oracle.snapshot;
+            expected_snap.dirs.clear();
+            for a in &mut expected_snap.agents {
+                a.data_dir.clear();
+            }
+            let mut actual_snap = wall_new.bus_snapshot().cloned().expect("bus snapshot");
+            actual_snap.gen = expected_snap.gen;
+            assert_eq!(actual_snap.host, expected_snap.host, "{label}: host");
+            assert_eq!(actual_snap.agents, expected_snap.agents, "{label}: agents");
+            assert_eq!(
+                wall_core::bus::bus_hosts(Some(&actual_snap)),
+                wall_core::bus::bus_hosts(Some(&expected_snap)),
+                "{label}: bus_hosts"
+            );
+            for dep in [
+                "old-departed@laptop-2",
+                "remote-old@workstation",
+                "ephemeral@laptop-2",
+            ] {
+                assert_eq!(
+                    wall_core::bus::find_departed_bus_agent(Some(&actual_snap), dep),
+                    wall_core::bus::find_departed_bus_agent(Some(&expected_snap), dep),
+                    "{label}: departed {dep}"
+                );
+            }
+
+            let mut wall_oracle = Wall::in_memory(RulesOptions::default());
+            wall_oracle.set_bus_snapshot(Some(expected_snap), String::new());
+            for m in &oracle.messages {
+                let arrived = m.live.then_some(2_000.0);
+                let _ = wall_oracle.note_message(&m.from, &m.to, &m.preview, Some(&m.at), arrived);
+            }
+            assert_eq!(
+                wall_new.run("wall.graph").text,
+                wall_oracle.run("wall.graph").text,
+                "{label}: wall.graph edges must match de85497e oracle verbatim"
             );
         }
-        agents.shutdown();
 
-        // 2. Build the exact reference `Wall` from the legacy `agent export` fold contract.
-        //    (`dirs` / `data_dir` belong to `Slice::Data`, intentionally omitted by the wall's
-        //    `Slice::Agents`-only default subscription and unread by `wall-core`.)
-        let mut wall_legacy = Wall::in_memory(RulesOptions::default());
-        let expected_snap = AgentsSnapshot {
-            gen: 1,
-            host: Some("laptop-2".to_string()),
-            dirs: Vec::new(),
-            agents: vec![
-                AgentRecord {
-                    name: "lead".to_string(),
-                    host: Some("laptop-2".to_string()),
-                    parent: String::new(),
-                    backend: "claude".to_string(),
-                    model: Some("claude-opus-5-5".to_string()),
-                    session: "agent-lead".to_string(),
-                    namespace: Some("agents".to_string()),
-                    data_dir: String::new(),
-                    cwd: Some("/work".to_string()),
-                    created_at: "2026-12-04T09:00:00Z".to_string(),
-                    live: true,
-                    attached: Some(true),
-                    status: Some("idle".to_string()),
-                    end_reason: None,
-                    event: None,
-                    detail: None,
-                    tool: None,
-                    tool_input: None,
-                    status_at: Some("2026-12-04T09:55:00Z".to_string()),
-                    session_id: Some("sess-lead".to_string()),
-                    transcript: Some("/tmp/sess-lead.jsonl".to_string()),
-                    harness: Some("claude".to_string()),
-                    transcript_size: Some(4096),
-                    transcript_mtime: agent_feed::parse_rfc3339_ms("2026-12-04T09:55:00Z"),
-                },
-                AgentRecord {
-                    name: "remote-ui".to_string(),
-                    host: Some("workstation".to_string()),
-                    parent: "lead".to_string(),
-                    backend: "claude".to_string(),
-                    model: Some("claude-opus-5-5".to_string()),
-                    session: "agent-remote-ui".to_string(),
-                    namespace: None,
-                    data_dir: String::new(),
-                    cwd: Some("/srv/app".to_string()),
-                    created_at: "2026-12-04T09:02:00Z".to_string(),
-                    live: true,
-                    attached: None,
-                    status: Some("idle".to_string()),
-                    end_reason: None,
-                    event: None,
-                    detail: None,
-                    tool: None,
-                    tool_input: None,
-                    status_at: None,
-                    session_id: None,
-                    transcript: None,
-                    harness: None,
-                    transcript_size: None,
-                    transcript_mtime: None,
-                },
-                AgentRecord {
-                    name: "worker".to_string(),
-                    host: Some("laptop-2".to_string()),
-                    parent: "lead".to_string(),
-                    backend: "claude".to_string(),
-                    model: Some("claude-sonnet-4-6".to_string()),
-                    session: "agent-worker".to_string(),
-                    namespace: Some("agents".to_string()),
-                    data_dir: String::new(),
-                    cwd: Some("/work/sub".to_string()),
-                    created_at: "2026-12-04T09:05:00Z".to_string(),
-                    live: true,
-                    attached: Some(true),
-                    status: Some("waiting".to_string()),
-                    end_reason: None,
-                    event: Some("PermissionRequest".to_string()),
-                    detail: Some("Bash: cargo test".to_string()),
-                    tool: Some("Bash".to_string()),
-                    tool_input: Some("{\"command\":\"cargo test\"}".to_string()),
-                    status_at: Some("2026-12-04T10:01:00Z".to_string()),
-                    session_id: Some("sess-worker".to_string()),
-                    transcript: Some("/tmp/sess-worker.jsonl".to_string()),
-                    harness: Some("claude".to_string()),
-                    transcript_size: Some(2048),
-                    transcript_mtime: agent_feed::parse_rfc3339_ms("2026-12-04T09:58:00Z"),
-                },
-                AgentRecord {
-                    name: "gone".to_string(),
-                    host: Some("laptop-2".to_string()),
-                    parent: String::new(),
-                    backend: "agy".to_string(),
-                    model: None,
-                    session: "agent-gone".to_string(),
-                    namespace: Some("agents".to_string()),
-                    data_dir: String::new(),
-                    cwd: None,
-                    created_at: "2026-12-04T09:01:00Z".to_string(),
-                    live: false,
-                    attached: Some(false),
-                    status: Some("ended".to_string()),
-                    end_reason: Some("gone".to_string()),
-                    event: None,
-                    detail: None,
-                    tool: None,
-                    tool_input: None,
-                    status_at: None,
-                    session_id: None,
-                    transcript: None,
-                    harness: None,
-                    transcript_size: None,
-                    transcript_mtime: None,
-                },
-            ],
-        };
-        wall_legacy.set_bus_snapshot(Some(expected_snap.clone()), String::new());
-        let _ = wall_legacy.note_message(
-            "lead@laptop-2",
-            "worker@laptop-2",
-            "lead: start phase 4a",
-            Some("2026-12-04T09:10:00Z"),
-            None,
+        run_case(
+            "parity-all",
+            HostFilter::All,
+            include_str!(
+                "../../../crates/agent-feed/tests/fixtures/parity_de85497e/expected_all_hosts.json"
+            ),
+            6,
         );
-        let _ = wall_legacy.note_message(
-            "remote-ui@workstation",
-            "lead@laptop-2",
-            "remote-ui: ready",
-            Some("2026-12-04T09:12:00Z"),
-            None,
-        );
-        let _ = wall_legacy.note_message(
-            "worker@laptop-2",
-            "lead@laptop-2",
-            "worker: ready for review",
-            Some("2026-12-04T10:01:05Z"),
-            Some(2_000.0),
-        );
-
-        // 3. Diff the AgentsSnapshot (ignoring `gen` which counts incremental updates),
-        //    the host-grouped view, departed lookup, and the relationship graph edges!
-        let mut actual_snap = wall_new.bus_snapshot().cloned().expect("bus snapshot");
-        actual_snap.gen = expected_snap.gen;
-        assert_eq!(actual_snap.host, expected_snap.host);
-        assert_eq!(actual_snap.dirs, expected_snap.dirs);
-        assert_eq!(actual_snap.agents, expected_snap.agents);
-        assert_eq!(
-            wall_core::bus::bus_hosts(Some(&actual_snap)),
-            wall_core::bus::bus_hosts(Some(&expected_snap))
-        );
-        assert_eq!(
-            wall_core::bus::find_departed_bus_agent(Some(&actual_snap), "gone@laptop-2"),
-            wall_core::bus::find_departed_bus_agent(Some(&expected_snap), "gone@laptop-2")
-        );
-        assert_eq!(
-            wall_new.run("wall.graph").text,
-            wall_legacy.run("wall.graph").text,
-            "spawn and deduplicated message edges must match legacy export fold verbatim"
+        run_case(
+            "parity-filtered",
+            HostFilter::Only(vec!["workstation".to_string()]),
+            include_str!(
+                "../../../crates/agent-feed/tests/fixtures/parity_de85497e/expected_filtered_workstation.json"
+            ),
+            5,
         );
     }
 
@@ -4408,5 +4802,760 @@ mod tests {
             "recovery via connected must not have spawned a second events child"
         );
         agents.shutdown();
+    }
+
+    /// Closing the last Agent View drops `Slice::Sessions` while keeping `Slice::Agents` alive:
+    /// subsequent session-only bus events must not trigger `manage view --only ...sessions...`.
+    #[test]
+    fn sessions_slice_drops_when_agent_view_closes() {
+        let scratch = Scratch::new("sessions-drop");
+        let stub = scratch.0.join("agent");
+        let calls_file = scratch.0.join("calls.log");
+        let events_file = scratch.0.join("events.jsonl");
+        let transcript_file = scratch.0.join("coder.jsonl");
+        let view_agents = scratch.0.join("view-agents.json");
+        let view_all = scratch.0.join("view-all.json");
+
+        fs::write(&transcript_file, "").unwrap();
+        fs::write(&calls_file, "").unwrap();
+        fs::write(&events_file, "{\"kind\":\"connected\"}\n").unwrap();
+        let agent_row = serde_json::json!({
+            "name": "coder",
+            "backend": "claude",
+            "session": "coder",
+            "namespace": "agents",
+            "cwd": "/work",
+            "created_at": "2026-12-04T09:00:00Z",
+            "live": true,
+            "attached": true,
+            "status": "idle",
+            "session_id": "sess-1",
+            "transcript": transcript_file,
+            "harness": "claude"
+        });
+        fs::write(
+            &view_agents,
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [agent_row]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &view_all,
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents", "sessions"],
+                    "agents": [agent_row],
+                    "sessions": [{
+                        "session_id": "sess-1",
+                        "harness": "claude",
+                        "path": transcript_file,
+                        "size": 0,
+                        "mtime": "2026-12-04T10:00:00Z",
+                        "cwd": "/work",
+                        "status": "idle",
+                        "agent": "coder"
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{calls}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     case \" $* \" in\n\
+                       *\"sessions\"*) cat '{view_all}' ;;\n\
+                       *) cat '{view_agents}' ;;\n\
+                     esac\n\
+                     ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                   transcript) exit 0 ;;\n\
+                 esac\n",
+                calls = calls_file.display(),
+                view_all = view_all.display(),
+                view_agents = view_agents.display(),
+                events = events_file.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
+        let _ = wall.drain_effects();
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            !bus_rows(&wall).is_empty()
+        }));
+
+        // Open Agent View -> `sessions` slice is requested and delivered.
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder open")
+            .is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            !agents.views().sessions().is_empty()
+        }));
+        assert!(
+            fs::read_to_string(&calls_file)
+                .unwrap()
+                .contains("sessions"),
+            "opening Agent View must request Slice::Sessions"
+        );
+
+        // Close Agent View while sidebar remains open -> `Slice::Sessions` is dropped.
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder close")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        thread::sleep(Duration::from_millis(60));
+        let calls_after_close = fs::read_to_string(&calls_file).unwrap();
+
+        // Emit a standalone session event AND an agent status Stop event (which refreshes wanted
+        // slices): the resulting host refresh must ask ONLY for `agents`, never `sessions`!
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&events_file)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "session",
+                    "host": "laptop-2",
+                    "harness": "claude",
+                    "session_id": "sess-untracked-9",
+                    "event": "SessionStart",
+                    "status": "processing",
+                    "at": "2026-12-04T10:01:00Z"
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "status",
+                    "host": "laptop-2",
+                    "agent": "coder",
+                    "status": "idle",
+                    "event": "Stop",
+                    "at": "2026-12-04T10:01:05Z"
+                })
+            )
+            .unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            let now = fs::read_to_string(&calls_file).unwrap();
+            now.len() > calls_after_close.len()
+        }));
+        thread::sleep(Duration::from_millis(60));
+        let final_calls = fs::read_to_string(&calls_file).unwrap();
+        let added = &final_calls[calls_after_close.len()..];
+        assert!(
+            added.contains("--only agents") && !added.contains("sessions"),
+            "after Agent View closes, bus events must refresh only `agents`, never `sessions`; added calls:\n{added}"
+        );
+        agents.shutdown();
+    }
+
+    /// A failed full `manage view` read while `agent events` stays up recovers automatically via
+    /// bounded backoff — both on initial startup failure and on a later refresh failure — and
+    /// stops retrying once healthy.
+    #[test]
+    fn failed_full_read_recovers_via_bounded_backoff_while_bus_stays_up() {
+        let scratch = Scratch::new("retry-read");
+        let stub = scratch.0.join("agent");
+        let view = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+        let fail_flag = scratch.0.join("fail-view");
+        let pid_file = scratch.0.join("events.pid");
+        let calls_file = scratch.0.join("manage.calls");
+
+        fs::write(&view, fleet_view_json("helper", "processing")).unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&fail_flag, "").unwrap();
+        fs::write(&calls_file, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     printf 'manage\\n' >> '{calls}'\n\
+                     if [ -f '{fail}' ]; then echo 'temporary view failure' >&2; exit 1; fi\n\
+                     cat '{view}'\n\
+                     ;;\n\
+                   events)\n\
+                     echo $$ > '{pid}'\n\
+                     exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                calls = calls_file.display(),
+                fail = fail_flag.display(),
+                view = view.display(),
+                pid = pid_file.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+
+        // Phase A: first full read fails while `events` stays up.
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.bus_reason().contains("temporary view failure")
+        }));
+        assert!(wait_until(STUB_WAIT, || pid_file.exists()));
+        let events_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(pid_is_alive(&events_pid));
+
+        // Clear failure flag: bounded retry recovers automatically on the SAME `events` child.
+        fs::remove_file(&fail_flag).unwrap();
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            bus_rows(&wall) == vec![("helper@laptop-2".to_string(), "processing".to_string())]
+                && wall.bus_stale().is_none()
+        }));
+        assert_eq!(fs::read_to_string(&pid_file).unwrap().trim(), events_pid);
+
+        // Once healthy, retry timer stops completely (no further `manage` calls while quiet).
+        thread::sleep(Duration::from_millis(60));
+        let calls_at_healthy = fs::read_to_string(&calls_file).unwrap().lines().count();
+        thread::sleep(Duration::from_millis(160));
+        let _ = agents.pump(&mut wall, 0.0);
+        assert_eq!(
+            fs::read_to_string(&calls_file).unwrap().lines().count(),
+            calls_at_healthy,
+            "healthy feed must not keep polling manage view after recovery"
+        );
+
+        // Phase B: later full read (triggered by Waiting -> Connected) fails, leaving stale
+        // banner, then recovers automatically when `fail_flag` clears.
+        fs::write(&fail_flag, "").unwrap();
+        fs::write(&view, fleet_view_json("helper", "idle")).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(f, "{{\"kind\":\"waiting\"}}").unwrap();
+            writeln!(f, "{{\"kind\":\"connected\"}}").unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.bus_stale().is_some() && wall.bus_reason().contains("temporary view failure")
+        }));
+        fs::remove_file(&fail_flag).unwrap();
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.bus_stale().is_none()
+                && bus_rows(&wall) == vec![("helper@laptop-2".to_string(), "idle".to_string())]
+        }));
+        assert_eq!(fs::read_to_string(&pid_file).unwrap().trim(), events_pid);
+        agents.shutdown();
+    }
+
+    /// Duplicate / no-op bus lines must not wake the window callback; only genuine fleet,
+    /// message, session, or health changes may wake it.
+    #[test]
+    fn wakes_only_on_change_not_noop_bus_lines() {
+        let scratch = Scratch::new("wake-noop");
+        let stub = scratch.0.join("agent");
+        let view = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+
+        fs::write(
+            &view,
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "helper",
+                        "backend": "claude",
+                        "session": "helper",
+                        "namespace": "agents",
+                        "created_at": "2026-12-04T09:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "processing",
+                        "event": "PreToolUse",
+                        "tool": "Read",
+                        "detail": "a.rs",
+                        "status_at": "2026-12-04T10:00:00Z",
+                        "since": "2026-12-04T10:00:00Z",
+                        "session_id": "sess-1",
+                        "harness": "claude"
+                    }],
+                    "messages": [{
+                        "id": 1,
+                        "msg": "laptop-2:1",
+                        "origin": "laptop-2",
+                        "from": "lead@laptop-2",
+                        "to": "helper@laptop-2",
+                        "at": "2026-12-04T09:50:00Z",
+                        "state": "delivered",
+                        "via": "local",
+                        "preview": "hi"
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{view}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                view = view.display(),
+                events = events.display(),
+            ),
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(
+            fast_fleet_options(&stub),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            bus_rows(&wall) == vec![("helper@laptop-2".to_string(), "processing".to_string())]
+        }));
+        // Let startup settle (initial read + connected skip).
+        thread::sleep(Duration::from_millis(80));
+        let _ = agents.pump(&mut wall, 0.0);
+        let wakes_before = wakes.load(Ordering::SeqCst);
+
+        // Send 5 identical status lines and a duplicate delivered message: zero wakes!
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            for _ in 0..5 {
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({
+                        "kind": "status",
+                        "host": "laptop-2",
+                        "agent": "helper",
+                        "status": "processing",
+                        "event": "PreToolUse",
+                        "tool": "Read",
+                        "detail": "a.rs",
+                        "at": "2026-12-04T10:00:00Z"
+                    })
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "message",
+                    "id": 1,
+                    "msg": "laptop-2:1",
+                    "origin": "laptop-2",
+                    "from": "lead@laptop-2",
+                    "to": "helper@laptop-2",
+                    "at": "2026-12-04T09:50:00Z",
+                    "state": "delivered",
+                    "via": "local",
+                    "preview": "hi"
+                })
+            )
+            .unwrap();
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            wakes_before,
+            "identical status lines and duplicate messages must not wake the window"
+        );
+
+        // A real change (`tool: Read -> Edit`) wakes the window immediately.
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "status",
+                    "host": "laptop-2",
+                    "agent": "helper",
+                    "status": "processing",
+                    "event": "PreToolUse",
+                    "tool": "Edit",
+                    "detail": "b.rs",
+                    "at": "2026-12-04T10:00:05Z"
+                })
+            )
+            .unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wakes.load(Ordering::SeqCst) > wakes_before
+        }));
+        agents.shutdown();
+    }
+
+    /// Model enriched from `Slice::Sessions` while an Agent View is open must not flip back to
+    /// `None` when the Agent View closes (unloading `Slice::Sessions`).
+    #[test]
+    fn model_does_not_flip_when_agent_view_opens_and_closes() {
+        let scratch = Scratch::new("model-stable");
+        let stub = scratch.0.join("agent");
+        let events = scratch.0.join("events.jsonl");
+        let transcript = scratch.0.join("coder.jsonl");
+        let view_agents = scratch.0.join("view-agents.json");
+        let view_all = scratch.0.join("view-all.json");
+
+        fs::write(&transcript, "").unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        let agent_no_model = serde_json::json!({
+            "name": "coder",
+            "backend": "claude",
+            "session": "coder",
+            "namespace": "agents",
+            "cwd": "/work",
+            "created_at": "2026-12-04T09:00:00Z",
+            "live": true,
+            "attached": true,
+            "status": "processing",
+            "session_id": "sess-coder",
+            "transcript": transcript,
+            "harness": "claude"
+        });
+        fs::write(
+            &view_agents,
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [agent_no_model]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &view_all,
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents", "sessions"],
+                    "agents": [agent_no_model],
+                    "sessions": [{
+                        "session_id": "sess-coder",
+                        "harness": "claude",
+                        "path": transcript,
+                        "model": "claude-opus-5-5",
+                        "agent": "coder",
+                        "status": "processing"
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     case \" $* \" in\n\
+                       *\"sessions\"*) cat '{view_all}' ;;\n\
+                       *) cat '{view_agents}' ;;\n\
+                     esac ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                   transcript) exit 0 ;;\n\
+                 esac\n",
+                view_all = view_all.display(),
+                view_agents = view_agents.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
+        let _ = wall.drain_effects();
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder open")
+            .is_err());
+
+        // While Agent View is open, `coder` learns `claude-opus-5-5` from `Slice::Sessions`.
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2")
+                .is_some_and(|a| a.agent.model.as_deref() == Some("claude-opus-5-5"))
+        }));
+
+        // Close Agent View (unloads `Slice::Sessions`) and trigger an agents-only status change:
+        // `coder`'s model must stay `Some("claude-opus-5-5")`!
+        assert!(!agents
+            .run_verb(&mut wall, "wall.agent gx-coder close")
+            .is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "status",
+                    "host": "laptop-2",
+                    "agent": "coder",
+                    "status": "processing",
+                    "event": "PreToolUse",
+                    "tool": "Edit",
+                    "detail": "agents.rs",
+                    "at": "2026-12-04T10:01:00Z"
+                })
+            )
+            .unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2")
+                .is_some_and(|a| a.agent.tool.as_deref() == Some("Edit"))
+        }));
+        assert_eq!(
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2")
+                .and_then(|a| a.agent.model),
+            Some("claude-opus-5-5".to_string()),
+            "closing Agent View must not flip cached agent model back to None"
+        );
+        agents.shutdown();
+    }
+
+    /// Transitioning directly from `waiting` (tool A) to `waiting` (tool B) must clear tool A's
+    /// stale `tool_input` immediately until the fresh `Slice::Agents` host read supplies tool B's.
+    #[test]
+    fn waiting_to_waiting_clears_stale_tool_input_until_refresh() {
+        let scratch = Scratch::new("wait-wait");
+        let stub = scratch.0.join("agent");
+        let view = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+        let gate = scratch.0.join("hold-refresh");
+
+        let make_view = |tool: &str, input: &str| {
+            serde_json::json!({
+                "at": "2026-12-04T10:00:00Z",
+                "host": "laptop-2",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "worker",
+                        "backend": "claude",
+                        "session": "worker",
+                        "namespace": "agents",
+                        "created_at": "2026-12-04T09:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "waiting",
+                        "event": "PermissionRequest",
+                        "tool": tool,
+                        "tool_input": input,
+                        "status_at": "2026-12-04T10:00:00Z",
+                        "since": "2026-12-04T10:00:00Z",
+                        "session_id": "sess-w"
+                    }]
+                }]
+            })
+            .to_string()
+        };
+        fs::write(&view, make_view("Bash", "{\"cmd\":\"old\"}")).unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     while [ -f '{gate}' ]; do sleep 0.02; done\n\
+                     cat '{view}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                gate = gate.display(),
+                view = view.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "worker@laptop-2")
+                .is_some_and(|a| a.agent.tool_input.as_deref() == Some("{\"cmd\":\"old\"}"))
+        }));
+
+        // Hold the next host read, then emit a second `waiting` status for `Write`:
+        // `tool_input` must clear to `None` immediately (never displaying `"old"` for `Write`).
+        fs::write(&gate, "").unwrap();
+        fs::write(&view, make_view("Write", "{\"path\":\"new.rs\"}")).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "kind": "status",
+                    "host": "laptop-2",
+                    "agent": "worker",
+                    "status": "waiting",
+                    "event": "PermissionRequest",
+                    "tool": "Write",
+                    "detail": "Write: new.rs",
+                    "at": "2026-12-04T10:01:00Z"
+                })
+            )
+            .unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "worker@laptop-2").is_some_and(
+                |a| a.agent.tool.as_deref() == Some("Write") && a.agent.tool_input.is_none(),
+            )
+        }));
+
+        // Release the host read -> fresh `tool_input` populates.
+        fs::remove_file(&gate).unwrap();
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "worker@laptop-2")
+                .is_some_and(|a| a.agent.tool_input.as_deref() == Some("{\"path\":\"new.rs\"}"))
+        }));
+        agents.shutdown();
+    }
+
+    /// A hung `agent manage view` child is killed and reaped when `view_read_timeout` expires
+    /// (and immediately on `shutdown`), so neither idle transitions nor window `Drop` can hang.
+    #[test]
+    fn hung_manage_view_is_killed_on_timeout_and_stop() {
+        let scratch = Scratch::new("hung-view");
+        let stub = scratch.0.join("agent");
+        let pids_log = scratch.0.join("pids.log");
+        fs::write(&pids_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     printf 'manage:%s\\n' \"$$\" >> '{pids}'\n\
+                     exec sleep 600 ;;\n\
+                   events)\n\
+                     printf 'events:%s\\n' \"$$\" >> '{pids}'\n\
+                     printf '{{\"kind\":\"connected\"}}\\n'\n\
+                     exec sleep 600 ;;\n\
+                 esac\n",
+                pids = pids_log.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut opts = fast_fleet_options(&stub);
+        opts.view_read_timeout = Duration::from_millis(120);
+        let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+
+        // First hung `manage view` hits `view_read_timeout` -> killed, reaped, and reported.
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.bus_reason().contains("timed out")
+        }));
+        let first_manage_pid = fs::read_to_string(&pids_log)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("manage:"))
+            .unwrap()
+            .to_string();
+        assert!(
+            !pid_is_alive(&first_manage_pid),
+            "timed-out manage view pid {first_manage_pid} must be killed and reaped"
+        );
+
+        // Wait for a retry manage view to start, then call `shutdown()` immediately: it must
+        // kill the hung child and return well under 1s.
+        let _ = wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&pids_log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.starts_with("manage:"))
+                .count()
+                >= 2
+        });
+        let t0 = Instant::now();
+        agents.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown must not block on a hung manage view: {:?}",
+            t0.elapsed()
+        );
+        for line in fs::read_to_string(&pids_log).unwrap().lines() {
+            if let Some((kind, pid)) = line.split_once(':') {
+                assert!(
+                    !pid_is_alive(pid),
+                    "child {kind}:{pid} must be dead after shutdown"
+                );
+            }
+        }
     }
 }

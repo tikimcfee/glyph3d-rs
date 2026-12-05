@@ -189,14 +189,17 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     a Loro document until 2026-12-03, which only mirrored the layout and held
     the log; sync, when it comes, goes behind `LayoutHistory`. Depends on
     `wall-core` alone.
-  - `crates/agent-feed` — background `rmuxai` subprocess followers
-    (`FleetFollower` over `agent export --json --follow --all`, `SessionPoller`
-    over `agent sessions --json`, `TranscriptFollower` and `LineFollower` over
-    `agent transcript <id> --follow` with tail-window `load_earlier`; the
-    fleet follower also hands on export's `message` lines, every host's,
-    once each by `msg`, for who sent whom a message). Depends
-    on `std` and `serde`/`serde_json` alone: must not depend on a window, GPU,
-    or async runtime.
+  - `crates/agent-feed` — `rmuxai` integration for the wall: host CLI
+    discovery (`AgentCli::to_manager_cli`), pure projection from
+    `agent-manager-core`'s shared `Model` / `View` (`agent -q events
+    --all-hosts --json --all-kinds` + sliced `agent manage view --json --only
+    ...`) onto `FleetSnapshot`, deduplicated backlog + live message edges, and
+    Agent View `SessionInfo` lists (retiring `agent export --follow` and the
+    10 s `agent sessions` poll), plus `TranscriptFollower` and `LineFollower`
+    over `agent transcript <id> --follow` with tail-window `load_earlier`.
+    Depends on `agent-manager-core` (`default-features = false`,
+    `relaunch-watch` off), `agent-manage`, `chrono`, and `serde`/`serde_json`
+    alone: must not depend on a window, GPU, or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
     resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
