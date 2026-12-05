@@ -25,7 +25,7 @@
 
 use crate::atlas::{AsciiFastEntry, TrieTable};
 use crate::fold::ClusterMode;
-use crate::layout::ItemParams;
+use crate::layout::types::ItemParams;
 use crate::text::fu_to_world;
 
 type ResolvedChar = AsciiFastEntry;

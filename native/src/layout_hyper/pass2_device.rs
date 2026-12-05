@@ -17,7 +17,7 @@ use super::tab_stop::TabStops;
 use super::types::Pass2DeviceOutput;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
 use crate::glyph_scene::{BlockCull, SUBSEG_BLOCK_SIZE};
-use crate::layout::{FileTintAccum, InkExtent, ItemPlacement, PageExtent, Paint};
+use crate::layout::types::{FileTintAccum, InkExtent, ItemPlacement, PageExtent, Paint};
 use glyph_field_derived::DerivedSlot;
 use rayon::prelude::*;
 
@@ -439,7 +439,7 @@ fn layout_pass2_chunk<E: SlotEmit>(
                         }
                         file_cells += line_c.len();
                     } else {
-                        let def = crate::layout::DEFAULT_COLOR_PACKED;
+                        let def = crate::layout::types::DEFAULT_COLOR_PACKED;
                         let c0 = (def & 0xFF) as usize;
                         let c1 = ((def >> 8) & 0xFF) as usize;
                         let c2 = ((def >> 16) & 0xFF) as usize;
@@ -556,7 +556,7 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 0xFFFF_FFFF
                             }
                         } else {
-                            crate::layout::DEFAULT_COLOR_PACKED
+                            crate::layout::types::DEFAULT_COLOR_PACKED
                         }
                     };
 
@@ -675,7 +675,7 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                     get_color(char_idx0 + 7),
                                 )
                             } else {
-                                let def = crate::layout::DEFAULT_COLOR_PACKED;
+                                let def = crate::layout::types::DEFAULT_COLOR_PACKED;
                                 (def, def, def, def, def, def, def, def)
                             };
 
@@ -822,10 +822,10 @@ fn layout_pass2_chunk<E: SlotEmit>(
                                 )
                             } else {
                                 (
-                                    crate::layout::DEFAULT_COLOR_PACKED,
-                                    crate::layout::DEFAULT_COLOR_PACKED,
-                                    crate::layout::DEFAULT_COLOR_PACKED,
-                                    crate::layout::DEFAULT_COLOR_PACKED,
+                                    crate::layout::types::DEFAULT_COLOR_PACKED,
+                                    crate::layout::types::DEFAULT_COLOR_PACKED,
+                                    crate::layout::types::DEFAULT_COLOR_PACKED,
+                                    crate::layout::types::DEFAULT_COLOR_PACKED,
                                 )
                             };
 
@@ -1267,10 +1267,10 @@ fn layout_pass2_chunk<E: SlotEmit>(
             if span_idx < spans.len() && p >= spans[span_idx].start {
                 spans[span_idx].color
             } else {
-                crate::layout::DEFAULT_COLOR_PACKED
+                crate::layout::types::DEFAULT_COLOR_PACKED
             }
         } else {
-            crate::layout::DEFAULT_COLOR_PACKED
+            crate::layout::types::DEFAULT_COLOR_PACKED
         };
 
         if r.glyph_id != 0 {

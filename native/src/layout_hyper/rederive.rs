@@ -4,7 +4,7 @@ use super::char_resolve::{resolve_byte_char, ResolveCtx};
 use super::tab_stop::TabStops;
 use crate::atlas::TrieTable;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
-use crate::layout::{ByteSpan, GlyphRecord, ItemParams, DEFAULT_COLOR_PACKED};
+use crate::layout::types::{ByteSpan, GlyphRecord, ItemParams, DEFAULT_COLOR_PACKED};
 use crate::text::fu_to_world;
 
 /// Deterministic single-item record generation in pure Rust, bit-identical to the layout pipeline.
