@@ -427,6 +427,7 @@ pub(crate) fn tokenize_whitespace_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
+    let mut saw_quote = false;
     let mut escaped = false;
     for ch in line.chars() {
         if escaped {
@@ -444,17 +445,19 @@ pub(crate) fn tokenize_whitespace_line(line: &str) -> Vec<String> {
         }
         if ch == '"' {
             in_quote = !in_quote;
+            saw_quote = true;
             continue;
         }
         if ch.is_whitespace() && !in_quote {
-            if !current.is_empty() {
+            if !current.is_empty() || saw_quote {
                 tokens.push(std::mem::take(&mut current));
+                saw_quote = false;
             }
             continue;
         }
         current.push(ch);
     }
-    if !current.is_empty() {
+    if !current.is_empty() || saw_quote {
         tokens.push(current);
     }
     tokens
@@ -898,12 +901,13 @@ impl<C> CommandRouter<C> {
     }
 
     /// Tokenize `input` using `CommandRouter.parse`'s exact rules:
-    /// ASCII `' '` separates tokens outside `"..."`, `"` toggles quoting, and `\n`, `\t`,
-    /// `\<ch>` escape the following character both inside and outside quotes.
+    /// ASCII `' '` separates tokens outside `"..."`, `"` toggles quoting (so `""` yields an empty
+    /// token), and `\n`, `\t`, `\<ch>` escape the following character both inside and outside quotes.
     pub fn parse_line(input: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_quote = false;
+        let mut saw_quote = false;
         let mut escaped = false;
 
         for ch in input.chars() {
@@ -922,17 +926,19 @@ impl<C> CommandRouter<C> {
             }
             if ch == '"' {
                 in_quote = !in_quote;
+                saw_quote = true;
                 continue;
             }
             if ch == ' ' && !in_quote {
-                if !current.is_empty() {
+                if !current.is_empty() || saw_quote {
                     tokens.push(std::mem::take(&mut current));
+                    saw_quote = false;
                 }
                 continue;
             }
             current.push(ch);
         }
-        if !current.is_empty() {
+        if !current.is_empty() || saw_quote {
             tokens.push(current);
         }
         tokens
@@ -1851,9 +1857,9 @@ mod tests {
 
     #[test]
     fn quote_verb_token_and_format_verb_line_round_trip_table() {
-        // Every non-empty input class from the D1d audit table must match its
-        // exact formatted form and round-trip losslessly through both
-        // `CommandRouter::parse_line` and `tokenize_whitespace_line`.
+        // Every input class from the D1d audit table (including `""`) must
+        // match its exact formatted form and round-trip losslessly through
+        // both `CommandRouter::parse_line` and `tokenize_whitespace_line`.
         let cases: &[(&str, &str, &str)] = &[
             ("plain word", "hello", "hello"),
             ("internal single space", "a b", "\"a b\""),
@@ -1898,15 +1904,77 @@ mod tests {
             );
         }
 
-        // Empty string: emitted as `""`, which both `CommandRouter::parse_line`
-        // and `tokenize_whitespace_line` currently drop because they check
-        // `!current.is_empty()` without tracking whether quotes were seen.
-        // Pin the current behaviour here; a separate bug fixes this: the
-        // tokenizers drop an empty quoted token.
+        // Empty string: emitted as `""` and preserved as an empty token by both
+        // `CommandRouter::parse_line` and `tokenize_whitespace_line`.
         assert_eq!(quote_verb_token(""), "\"\"");
         let empty_line = format_verb_line(&["v", ""]);
         assert_eq!(empty_line, "v \"\"");
-        assert_eq!(CommandRouter::<()>::parse_line(&empty_line), vec!["v"]);
-        assert_eq!(tokenize_whitespace_line(&empty_line), vec!["v"]);
+        assert_eq!(CommandRouter::<()>::parse_line(&empty_line), vec!["v", ""]);
+        assert_eq!(tokenize_whitespace_line(&empty_line), vec!["v", ""]);
+        assert_eq!(
+            CommandRouter::<()>::parse_line(&format_verb_line(&[""])),
+            vec![""]
+        );
+        assert_eq!(tokenize_whitespace_line(&format_verb_line(&[""])), vec![""]);
+    }
+
+    #[test]
+    fn parse_line_and_tokenize_preserve_empty_quoted_tokens() {
+        let cases: &[(&str, &[&str])] = &[
+            // Empty / whitespace-only inputs still yield no tokens.
+            ("", &[]),
+            ("   ", &[]),
+            // Empty quoted token alone, at start, middle, end, and consecutive.
+            ("\"\"", &[""]),
+            ("v \"\"", &["v", ""]),
+            ("\"\" v", &["", "v"]),
+            ("a \"\" b", &["a", "", "b"]),
+            ("a \"\" \"\" b", &["a", "", "", "b"]),
+            // Adjacent quotes without separator stay one token (shell semantics).
+            ("\"\"\"\"", &[""]),
+            ("a\"\"b", &["ab"]),
+            ("\"\"a", &["a"]),
+            ("a\"\"", &["a"]),
+            // Escaped quotes & backslashes.
+            ("v \\\"\\\"", &["v", "\"\""]),
+            ("v \"\\\"\"", &["v", "\""]),
+            ("v \"\\\\\"", &["v", "\\"]),
+            ("v \\", &["v"]),
+            // Lone unmatched quote yields an empty token, matching unclosed `"abc`.
+            ("\"", &[""]),
+            ("v \"", &["v", ""]),
+            ("v \"abc", &["v", "abc"]),
+            // UTF-8 multibyte chars next to quotes.
+            ("日本語 \"\"", &["日本語", ""]),
+            ("\"\" 🎉", &["", "🎉"]),
+            ("日本語\"\"🎉", &["日本語🎉"]),
+            ("\"café\" \"\" \"日本語\"", &["café", "", "日本語"]),
+            // Non-empty values remain unchanged.
+            (
+                "wall.config background #203040",
+                &["wall.config", "background", "#203040"],
+            ),
+            (
+                "wall.config focusForBot \"bot 1\"",
+                &["wall.config", "focusForBot", "bot 1"],
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                CommandRouter::<()>::parse_line(input),
+                exp,
+                "parse_line({input:?})"
+            );
+            assert_eq!(
+                tokenize_whitespace_line(input),
+                exp,
+                "tokenize_whitespace_line({input:?})"
+            );
+        }
+
+        // `tokenize_whitespace_line` also splits on non-space whitespace around `""`.
+        assert_eq!(tokenize_whitespace_line("v\t\"\"\n\"\""), vec!["v", "", ""]);
     }
 }
