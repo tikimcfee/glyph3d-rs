@@ -26,6 +26,7 @@ fn split_verb_words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
+    let mut saw_quote = false;
     let mut escaped = false;
     for ch in line.trim().chars() {
         if escaped {
@@ -43,17 +44,19 @@ fn split_verb_words(line: &str) -> Vec<String> {
         }
         if ch == '"' {
             in_quote = !in_quote;
+            saw_quote = true;
             continue;
         }
         if ch.is_whitespace() && !in_quote {
-            if !cur.is_empty() {
+            if !cur.is_empty() || saw_quote {
                 words.push(std::mem::take(&mut cur));
+                saw_quote = false;
             }
             continue;
         }
         cur.push(ch);
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() || saw_quote {
         words.push(cur);
     }
     words
@@ -572,6 +575,7 @@ fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), Str
         // Parse one prefix word using `split_verb_words` rules.
         let mut cur = String::new();
         let mut in_quote = false;
+        let mut saw_quote = false;
         let mut escaped = false;
         while i < after_verb.len() {
             let c = after_verb[i..].chars().next().unwrap();
@@ -591,6 +595,7 @@ fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), Str
             }
             if c == '"' {
                 in_quote = !in_quote;
+                saw_quote = true;
                 continue;
             }
             if c.is_whitespace() && !in_quote {
@@ -598,7 +603,7 @@ fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), Str
             }
             cur.push(c);
         }
-        if !cur.is_empty() {
+        if !cur.is_empty() || saw_quote {
             words.push(cur);
         }
     }
@@ -1633,3 +1638,58 @@ pub(super) fn validate_parsed_fleet_action(
 }
 
 // ── Background worker loop (`wall-agents-worker`) ────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::{split_before_double_dash, split_verb_words};
+
+    #[test]
+    fn split_verb_words_and_double_dash_preserve_empty_quoted_tokens() {
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("  \t  ", &[]),
+            ("\"\"", &[""]),
+            ("v \"\"", &["v", ""]),
+            ("\"\" v", &["", "v"]),
+            ("a \"\" b", &["a", "", "b"]),
+            ("a \"\" \"\" b", &["a", "", "", "b"]),
+            ("\"\"\"\"", &[""]),
+            ("a\"\"b", &["ab"]),
+            ("v \\\"\\\"", &["v", "\"\""]),
+            ("v \"\\\"\"", &["v", "\""]),
+            ("v \"\\\\\"", &["v", "\\"]),
+            ("\"", &[""]),
+            ("v \"", &["v", ""]),
+            ("v \"abc", &["v", "abc"]),
+            ("日本語 \"\"", &["日本語", ""]),
+            ("\"\" 🎉", &["", "🎉"]),
+            ("日本語\"\"🎉", &["日本語🎉"]),
+            ("\"café\" \"\" \"日本語\"", &["café", "", "日本語"]),
+            (
+                "wall.task.claim t1 --as \"lead@host\"",
+                &["wall.task.claim", "t1", "--as", "lead@host"],
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(split_verb_words(input), exp, "split_verb_words({input:?})");
+        }
+
+        assert_eq!(
+            split_before_double_dash("d1 --option \"\" -- yes").unwrap(),
+            (
+                vec!["d1".to_string(), "--option".to_string(), String::new()],
+                "yes"
+            )
+        );
+        assert_eq!(
+            split_before_double_dash("d1 \"\" -- yes").unwrap(),
+            (vec!["d1".to_string(), String::new()], "yes")
+        );
+        assert_eq!(
+            split_before_double_dash("\"\" -- 日本語").unwrap(),
+            (vec![String::new()], "日本語")
+        );
+    }
+}

@@ -613,6 +613,15 @@ mod tests {
         ];
         let line = format_verb_line(&spaced);
         assert_eq!(CommandRouter::<()>::parse_line(&line), spaced);
+
+        let cleared = vec![
+            "wall.config".to_string(),
+            "focusForBot".to_string(),
+            String::new(),
+        ];
+        let cleared_line = format_verb_line(&cleared);
+        assert_eq!(cleared_line, "wall.config focusForBot \"\"");
+        assert_eq!(CommandRouter::<()>::parse_line(&cleared_line), cleared);
     }
 
     #[test]
