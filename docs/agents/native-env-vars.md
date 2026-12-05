@@ -208,7 +208,9 @@ documentation.
 - `GLYPH_WALL_VISIBILITY=always` — windowed, for smoke scripts: the agents
   feed runs as if the window were visible while the OS reports it covered
   (`WindowEvent::Occluded`) or minimised, where it would otherwise stop until
-  the window is shown again. Any other value, or none, leaves that default.
+  the window is shown again. Unset, empty or `window` keeps that default; any
+  other value (a typo such as `alwyas`, or `1`) prints a `wall:` warning naming
+  it on stderr at startup and keeps the default too.
   The `wall-smoke*.sh` scripts set it, since anything on a person's desktop
   can cover their window mid-run; `wallctl app.where`'s `window` line says
   `visible=`, `occluded=`, how many times the window was `covered=` since it

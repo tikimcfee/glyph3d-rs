@@ -878,9 +878,17 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         occluded: false,
         window_occluded: false,
         times_covered: 0,
-        agents_ignore_visibility: pump::agents_ignore_visibility(
-            std::env::var("GLYPH_WALL_VISIBILITY").ok().as_deref(),
-        ),
+        agents_ignore_visibility: match pump::agents_ignore_visibility(
+            std::env::var_os("GLYPH_WALL_VISIBILITY")
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+        ) {
+            Ok(ignore) => ignore,
+            Err(warning) => {
+                eprintln!("{warning}");
+                false
+            }
+        },
         wakes: Arc::new(WakeGate::default()),
         perf: crate::perf::WallPerf::from_env(),
         ime_preedit: None,

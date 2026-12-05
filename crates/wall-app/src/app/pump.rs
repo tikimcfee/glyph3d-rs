@@ -285,9 +285,19 @@ impl App {
 
 /// `GLYPH_WALL_VISIBILITY`'s value: `always` keeps the agents feed running while the window is
 /// covered or minimised, for smoke scripts on a person's desktop, where any window may cover
-/// theirs. Anything else (or unset) leaves the feed following the window.
-pub(super) fn agents_ignore_visibility(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("always"))
+/// theirs; unset, empty or `window` leaves the feed following the window. Any other value is
+/// an `Err` with the warning to print: the caller falls back to following the window, so a
+/// typo is said out loud rather than bringing back a covered smoke's failures in silence.
+pub(super) fn agents_ignore_visibility(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("window") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("always") => Ok(true),
+        Some(v) => Err(format!(
+            "wall: GLYPH_WALL_VISIBILITY={v:?} is not `always` or `window`; \
+             the agents feed follows the window (it stops while the window is covered)"
+        )),
+    }
 }
 
 /// Whether the host window is currently visible on screen (not occluded and not minimised or
@@ -311,12 +321,20 @@ mod tests {
 
     #[test]
     fn only_glyph_wall_visibility_always_keeps_the_agents_feed_on_a_hidden_window() {
-        assert!(agents_ignore_visibility(Some("always")));
-        assert!(agents_ignore_visibility(Some("ALWAYS")));
-        assert!(agents_ignore_visibility(Some(" always ")));
-        assert!(!agents_ignore_visibility(None));
-        assert!(!agents_ignore_visibility(Some("")));
-        assert!(!agents_ignore_visibility(Some("window")));
-        assert!(!agents_ignore_visibility(Some("1")));
+        assert_eq!(agents_ignore_visibility(Some("always")), Ok(true));
+        assert_eq!(agents_ignore_visibility(Some("ALWAYS")), Ok(true));
+        assert_eq!(agents_ignore_visibility(Some(" always ")), Ok(true));
+        assert_eq!(agents_ignore_visibility(None), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some("")), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some("window")), Ok(false));
+        assert_eq!(agents_ignore_visibility(Some(" Window ")), Ok(false));
+        // Anything else is said out loud, naming the value and what the wall does instead.
+        for typo in ["alwyas", "yes", "1", "true", "always,"] {
+            let warning = agents_ignore_visibility(Some(typo)).expect_err(typo);
+            assert!(
+                warning.contains(&format!("{typo:?}")) && warning.contains("follows the window"),
+                "{typo}: {warning}"
+            );
+        }
     }
 }
