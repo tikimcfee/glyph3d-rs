@@ -30,11 +30,7 @@ use crate::text::fu_to_world;
 
 type ResolvedChar = AsciiFastEntry;
 
-/// The probe key's capacity: the longest sequence (in FE0F-normalized
-/// codepoints) HyperLayout can match. `TrieTable::load` refuses an atlas
-/// whose `seq_max` exceeds it, so the probe never truncates a key the fold
-/// would have built.
-pub(crate) const MAX_SEQ_KEY: usize = 16;
+pub(crate) use crate::atlas::MAX_SEQ_KEY;
 
 /// Whether an item's layout runs the sequence pass. Read once per item.
 #[inline(always)]

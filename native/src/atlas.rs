@@ -52,6 +52,12 @@ pub const ATLAS_TEX_WIDTH: u32 = 1024;
 /// 2026-09-10. Add a constant back when a reader lands.
 pub const FLAG_MISSING: u32 = 1;
 
+/// The probe key's capacity: the longest sequence (in FE0F-normalized
+/// codepoints) HyperLayout can match. `TrieTable::load` refuses an atlas
+/// whose `seq_max` exceeds it, so the probe never truncates a key the fold
+/// would have built.
+pub const MAX_SEQ_KEY: usize = 16;
+
 /// Primary-font layout metrics (glyphs.bin header).
 #[derive(Clone, Copy, Debug)]
 pub struct PrimaryMetrics {
@@ -358,7 +364,7 @@ impl TrieTable {
             );
         }
         assert!(
-            seq_max as usize <= crate::layout_hyper::char_resolve::MAX_SEQ_KEY,
+            seq_max as usize <= MAX_SEQ_KEY,
             "codepoints.bin: seq_max {seq_max} exceeds HyperLayout's probe key buffer"
         );
         for b in 0..128u8 {
