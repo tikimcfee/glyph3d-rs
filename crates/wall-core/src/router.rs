@@ -423,7 +423,7 @@ pub fn redact_relay_secrets(text: &str) -> String {
     redact_bearer(&s)
 }
 
-pub(crate) fn tokenize_whitespace_line(line: &str) -> Vec<String> {
+pub(crate) fn tokenize_whitespace_line(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
@@ -457,10 +457,13 @@ pub(crate) fn tokenize_whitespace_line(line: &str) -> Vec<String> {
         }
         current.push(ch);
     }
+    if in_quote {
+        return Err("unclosed quote".to_string());
+    }
     if !current.is_empty() || saw_quote {
         tokens.push(current);
     }
-    tokens
+    Ok(tokens)
 }
 
 /// Decode a `call <base64>` JSON string-array (or `{cmd, args}`) invocation into its raw argv.
@@ -584,7 +587,13 @@ fn is_secret_tokens(raw_text: &str, tokens: &[String], depth: usize) -> bool {
 /// Whether `line` invokes a secret-bearing command (`relay.token`, `wall.token`,
 /// `relay.connect` with a token, or a `call` bundle wrapping one; `isSecretCommand`).
 pub fn is_secret_command(line: &str) -> bool {
-    let tokens = tokenize_whitespace_line(line.trim());
+    let trimmed = line.trim();
+    let tokens = tokenize_whitespace_line(trimmed).unwrap_or_else(|_| {
+        trimmed
+            .split_whitespace()
+            .map(|s| s.trim_matches('"').to_string())
+            .collect()
+    });
     is_secret_tokens(line, &tokens, 0)
 }
 
@@ -903,7 +912,9 @@ impl<C> CommandRouter<C> {
     /// Tokenize `input` using `CommandRouter.parse`'s exact rules:
     /// ASCII `' '` separates tokens outside `"..."`, `"` toggles quoting (so `""` yields an empty
     /// token), and `\n`, `\t`, `\<ch>` escape the following character both inside and outside quotes.
-    pub fn parse_line(input: &str) -> Vec<String> {
+    ///
+    /// Returns `Err("unclosed quote")` if `input` ends with an unmatched `"`.
+    pub fn parse_line(input: &str) -> Result<Vec<String>, String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_quote = false;
@@ -938,14 +949,17 @@ impl<C> CommandRouter<C> {
             }
             current.push(ch);
         }
+        if in_quote {
+            return Err("unclosed quote".to_string());
+        }
         if !current.is_empty() || saw_quote {
             tokens.push(current);
         }
-        tokens
+        Ok(tokens)
     }
 
     /// Instance wrapper matching `router.parse(input)` in JS.
-    pub fn parse(&self, input: &str) -> Vec<String> {
+    pub fn parse(&self, input: &str) -> Result<Vec<String>, String> {
         Self::parse_line(input)
     }
 }
@@ -1026,7 +1040,7 @@ impl<C> CommandRouter<C> {
     ) -> CommandReply {
         let (name, args) = match input.into() {
             CommandInput::Argv(argv) => {
-                let Some(head) = argv.first() else {
+                let Some(head) = argv.first().filter(|h| !h.is_empty()) else {
                     return CommandReply::err("empty command");
                 };
                 (head.to_lowercase(), argv[1..].to_vec())
@@ -1036,8 +1050,11 @@ impl<C> CommandRouter<C> {
                 if trimmed.is_empty() {
                     return CommandReply::err("empty command");
                 }
-                let tokens = Self::parse_line(trimmed);
-                let Some(head) = tokens.first() else {
+                let tokens = match Self::parse_line(trimmed) {
+                    Ok(t) => t,
+                    Err(err) => return CommandReply::err(err),
+                };
+                let Some(head) = tokens.first().filter(|h| !h.is_empty()) else {
                     return CommandReply::err("empty command");
                 };
                 (head.to_lowercase(), tokens[1..].to_vec())
@@ -1047,8 +1064,11 @@ impl<C> CommandRouter<C> {
                 if trimmed.is_empty() {
                     return CommandReply::err("empty command");
                 }
-                let tokens = Self::parse_line(trimmed);
-                let Some(head) = tokens.first() else {
+                let tokens = match Self::parse_line(trimmed) {
+                    Ok(t) => t,
+                    Err(err) => return CommandReply::err(err),
+                };
+                let Some(head) = tokens.first().filter(|h| !h.is_empty()) else {
                     return CommandReply::err("empty command");
                 };
                 (head.to_lowercase(), tokens[1..].to_vec())
@@ -1893,12 +1913,12 @@ mod tests {
             );
 
             assert_eq!(
-                CommandRouter::<()>::parse_line(&line),
+                CommandRouter::<()>::parse_line(&line).unwrap(),
                 vec!["v".to_string(), input.to_string()],
                 "{label}: CommandRouter::parse_line round-trip"
             );
             assert_eq!(
-                tokenize_whitespace_line(&line),
+                tokenize_whitespace_line(&line).unwrap(),
                 vec!["v".to_string(), input.to_string()],
                 "{label}: tokenize_whitespace_line round-trip"
             );
@@ -1909,13 +1929,22 @@ mod tests {
         assert_eq!(quote_verb_token(""), "\"\"");
         let empty_line = format_verb_line(&["v", ""]);
         assert_eq!(empty_line, "v \"\"");
-        assert_eq!(CommandRouter::<()>::parse_line(&empty_line), vec!["v", ""]);
-        assert_eq!(tokenize_whitespace_line(&empty_line), vec!["v", ""]);
         assert_eq!(
-            CommandRouter::<()>::parse_line(&format_verb_line(&[""])),
+            CommandRouter::<()>::parse_line(&empty_line).unwrap(),
+            vec!["v", ""]
+        );
+        assert_eq!(
+            tokenize_whitespace_line(&empty_line).unwrap(),
+            vec!["v", ""]
+        );
+        assert_eq!(
+            CommandRouter::<()>::parse_line(&format_verb_line(&[""])).unwrap(),
             vec![""]
         );
-        assert_eq!(tokenize_whitespace_line(&format_verb_line(&[""])), vec![""]);
+        assert_eq!(
+            tokenize_whitespace_line(&format_verb_line(&[""])).unwrap(),
+            vec![""]
+        );
     }
 
     #[test]
@@ -1940,10 +1969,6 @@ mod tests {
             ("v \"\\\"\"", &["v", "\""]),
             ("v \"\\\\\"", &["v", "\\"]),
             ("v \\", &["v"]),
-            // Lone unmatched quote yields an empty token, matching unclosed `"abc`.
-            ("\"", &[""]),
-            ("v \"", &["v", ""]),
-            ("v \"abc", &["v", "abc"]),
             // UTF-8 multibyte chars next to quotes.
             ("日本語 \"\"", &["日本語", ""]),
             ("\"\" 🎉", &["", "🎉"]),
@@ -1963,18 +1988,54 @@ mod tests {
         for &(input, expected) in cases {
             let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(
-                CommandRouter::<()>::parse_line(input),
+                CommandRouter::<()>::parse_line(input).unwrap(),
                 exp,
                 "parse_line({input:?})"
             );
             assert_eq!(
-                tokenize_whitespace_line(input),
+                tokenize_whitespace_line(input).unwrap(),
                 exp,
                 "tokenize_whitespace_line({input:?})"
             );
         }
 
         // `tokenize_whitespace_line` also splits on non-space whitespace around `""`.
-        assert_eq!(tokenize_whitespace_line("v\t\"\"\n\"\""), vec!["v", "", ""]);
+        assert_eq!(
+            tokenize_whitespace_line("v\t\"\"\n\"\"").unwrap(),
+            vec!["v", "", ""]
+        );
+
+        // Unclosed quotes fail loud in both tokenizers and in `CommandRouter::execute`.
+        for bad in ["\"", "v \"", "v \"abc", "wall.config focusForBot \""] {
+            assert_eq!(
+                CommandRouter::<()>::parse_line(bad),
+                Err("unclosed quote".to_string()),
+                "parse_line({bad:?})"
+            );
+            assert_eq!(
+                tokenize_whitespace_line(bad),
+                Err("unclosed quote".to_string()),
+                "tokenize_whitespace_line({bad:?})"
+            );
+        }
+        // Secrets inside an unclosed quote are still recognized as secret commands.
+        assert!(is_secret_command("wall.token \"SECRET_UNCLOSED"));
+
+        // `execute` rejects unclosed quotes without running anything, and rejects an empty
+        // head (`""` / `[""]`) with `ERR: empty command` rather than matching every command.
+        let mut router = CommandRouter::new(0usize);
+        router.register("demo.set", RegisterMeta::default(), |_args, hits, _| {
+            *hits += 1;
+            Ok("OK".into())
+        });
+        let unclosed = router.execute("demo.set \"");
+        assert_eq!(unclosed.text, "ERR: unclosed quote");
+        assert_eq!(router.context, 0, "unclosed quote must not run any handler");
+
+        let empty_quoted = router.execute("\"\"");
+        assert_eq!(empty_quoted.text, "ERR: empty command");
+        let empty_argv = router.execute([""]);
+        assert_eq!(empty_argv.text, "ERR: empty command");
+        assert_eq!(router.context, 0);
     }
 }

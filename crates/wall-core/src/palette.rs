@@ -733,24 +733,25 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
         && direct_token_input(trimmed_q).is_none()
         && !is_bare_token_command(trimmed_q)
     {
-        let argv = crate::router::tokenize_whitespace_line(trimmed_q);
-        if !argv.is_empty() {
-            listed.push(PaletteItem {
-                key: format!("action:run:{trimmed_q}"),
-                kind: PaletteItemKind::Action {
-                    id: "run-verb".to_string(),
-                    effect: PaletteEffect::Run {
-                        cmd: argv,
-                        close: true,
+        if let Ok(argv) = crate::router::tokenize_whitespace_line(trimmed_q) {
+            if !argv.is_empty() {
+                listed.push(PaletteItem {
+                    key: format!("action:run:{trimmed_q}"),
+                    kind: PaletteItemKind::Action {
+                        id: "run-verb".to_string(),
+                        effect: PaletteEffect::Run {
+                            cmd: argv,
+                            close: true,
+                        },
                     },
-                },
-                label: trimmed_q.to_string(),
-                detail: "run command".to_string(),
-                depth: 0,
-                hidden: false,
-                dim: false,
-                score: 0,
-            });
+                    label: trimmed_q.to_string(),
+                    detail: "run command".to_string(),
+                    depth: 0,
+                    hidden: false,
+                    dim: false,
+                    score: 0,
+                });
+            }
         }
     }
 

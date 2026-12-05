@@ -5615,6 +5615,14 @@ mod tests {
         assert!(!set_bot.is_err(), "{}", set_bot.text);
         assert_eq!(set_bot.data.unwrap()["focusForBot"], json!("helper-bot"));
 
+        // A typo with an unclosed quote fails loud and leaves the setting untouched.
+        let unclosed_cfg = r.execute("wall.config focusForBot \"");
+        assert_eq!(unclosed_cfg.text, "ERR: unclosed quote");
+        assert_eq!(
+            r.execute("wall.config focusForBot").data.unwrap()["focusForBot"],
+            json!("helper-bot")
+        );
+
         // Clearing via `""` must WRITE an empty string rather than reading back `helper-bot`.
         let clear_bot = r.execute("wall.config focusForBot \"\"");
         assert!(!clear_bot.is_err(), "{}", clear_bot.text);

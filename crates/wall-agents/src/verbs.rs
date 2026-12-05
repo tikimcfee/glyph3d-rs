@@ -22,7 +22,7 @@ use super::host::WallHostAdapter;
 use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
 
-fn split_verb_words(line: &str) -> Vec<String> {
+fn split_verb_words(line: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
@@ -56,10 +56,13 @@ fn split_verb_words(line: &str) -> Vec<String> {
         }
         cur.push(ch);
     }
+    if in_quote {
+        return Err("unclosed quote".to_string());
+    }
     if !cur.is_empty() || saw_quote {
         words.push(cur);
     }
-    words
+    Ok(words)
 }
 
 impl WallAgents {
@@ -178,7 +181,9 @@ impl WallAgents {
     // ── egui panel integration (`#[cfg(feature = "egui-ui")]`) ───────────────
 
     fn note_bus_verb(&mut self, line: &str) {
-        let decoded = decode_verb_line(line);
+        let Ok(decoded) = decode_verb_line(line) else {
+            return;
+        };
         let words = decoded.words();
         let head = words.first().map_or("", String::as_str);
         let sub = words.get(1).map_or("", String::as_str);
@@ -203,7 +208,10 @@ impl WallAgents {
         line: &str,
         control_reply: &mut Option<ControlReplyGuard>,
     ) -> FleetVerbDispatch {
-        let decoded = decode_verb_line(line);
+        let decoded = match decode_verb_line(line) {
+            Ok(d) => d,
+            Err(err) => return FleetVerbDispatch::Immediate(CommandReply::err(err)),
+        };
         let Some((canonical, head_len)) = match_fleet_action_verb(decoded.words()) else {
             return FleetVerbDispatch::NotHandled;
         };
@@ -302,7 +310,9 @@ impl WallAgents {
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
-        let decoded = decode_verb_line(line);
+        let Ok(decoded) = decode_verb_line(line) else {
+            return None;
+        };
         let words = decoded.words();
         let first = words.first()?.as_str();
         let (canonical, args): (&str, &[String]) = match first {
@@ -423,6 +433,7 @@ impl WallAgents {
 }
 
 /// Decoded representation of a verb invocation before fleet/stream dispatch.
+#[derive(Debug)]
 enum DecodedVerb {
     /// Came from a `call <b64>` bundle (unwrapped up to 3 levels); each element is an exact argv
     /// item with no extra quote stripping.
@@ -446,22 +457,52 @@ impl DecodedVerb {
 /// identically whether sent as a plain line or as a `call` bundle. Matches `CommandRouter`'s
 /// rule: nested `call`-in-`call` is NOT unwrapped (left for `CommandRouter` to refuse with
 /// `"ERR: call cannot wrap call"`).
-fn decode_verb_line(line: &str) -> DecodedVerb {
-    let words = split_verb_words(line);
+///
+/// Rejects an unclosed `"` with `Err("unclosed quote")`, except inside the raw verbatim prose
+/// tail after `--` on `wall.decision.answer` / `wall.friction.resolve` (whose prefix options
+/// before `--` are still checked for unclosed quotes by [`split_before_double_dash`]).
+fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
+    let words = match split_verb_words(line) {
+        Ok(words) => words,
+        Err(err) => {
+            let trimmed = line.trim();
+            let head_probe: Vec<String> = trimmed
+                .split_whitespace()
+                .take(3)
+                .map(str::to_owned)
+                .collect();
+            if let Some((canonical, head_len)) = match_fleet_action_verb(&head_probe) {
+                if matches!(canonical, "wall.decision.answer" | "wall.friction.resolve") {
+                    let after_verb = skip_verb_words(trimmed, head_len);
+                    if let Ok((pre, tail)) = split_before_double_dash(after_verb) {
+                        let mut words = head_probe[..head_len].to_vec();
+                        words.extend(pre);
+                        words.push("--".to_string());
+                        words.push(tail.to_string());
+                        return Ok(DecodedVerb::RawLine {
+                            words,
+                            raw: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
     if words.len() == 2 && words[0].eq_ignore_ascii_case("call") {
         if let Some(cur) = decode_call_invocation(&words[1]) {
             if !cur
                 .first()
                 .is_some_and(|head| head.eq_ignore_ascii_case("call"))
             {
-                return DecodedVerb::Argv(cur);
+                return Ok(DecodedVerb::Argv(cur));
             }
         }
     }
-    DecodedVerb::RawLine {
+    Ok(DecodedVerb::RawLine {
         words,
         raw: line.to_string(),
-    }
+    })
 }
 
 fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
@@ -546,10 +587,28 @@ fn skip_verb_words(raw: &str, count: usize) -> &str {
     ""
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SplitDoubleDashError {
+    MissingDelimiter,
+    UnclosedQuote,
+}
+
+impl SplitDoubleDashError {
+    fn into_decision_message(self) -> String {
+        match self {
+            Self::MissingDelimiter => {
+                "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
+                    .to_string()
+            }
+            Self::UnclosedQuote => "unclosed quote".to_string(),
+        }
+    }
+}
+
 /// Split `after_verb` into `(prefix_words_before_dd, verbatim_tail_after_dd)` at the first
 /// unquoted `--` token. Everything after `--` (minus the single separating whitespace character)
 /// is returned untouched without quote stripping, backslash unescaping, or whitespace collapsing.
-fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), String> {
+fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), SplitDoubleDashError> {
     let mut words = Vec::new();
     let bytes = after_verb.as_bytes();
     let mut i = 0usize;
@@ -603,11 +662,14 @@ fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), Str
             }
             cur.push(c);
         }
+        if in_quote {
+            return Err(SplitDoubleDashError::UnclosedQuote);
+        }
         if !cur.is_empty() || saw_quote {
             words.push(cur);
         }
     }
-    Err("usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".to_string())
+    Err(SplitDoubleDashError::MissingDelimiter)
 }
 
 enum FleetVerbDispatch {
@@ -1115,7 +1177,8 @@ fn parse_fleet_action(
             let (prefix_words, verbatim_text): (Vec<String>, String) = if let Some(after_verb) =
                 raw_after_verb
             {
-                let (pre, tail) = split_before_double_dash(after_verb)?;
+                let (pre, tail) = split_before_double_dash(after_verb)
+                    .map_err(SplitDoubleDashError::into_decision_message)?;
                 (pre, tail.to_string())
             } else {
                 let Some(sep) = args.iter().position(|a| a == "--") else {
@@ -1182,28 +1245,38 @@ fn parse_fleet_action(
             // leading `-` intact): supports `<id> -- <verbatim>`, `<id> <verbatim raw tail>`,
             // `<id> "<quoted>"`, and `call` bundles with a single verbatim note argument.
             let (id_str, note): (String, String) = if let Some(after_verb) = raw_after_verb {
-                if let Ok((pre, tail)) = split_before_double_dash(after_verb) {
-                    if pre.len() != 1 {
-                        return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                match split_before_double_dash(after_verb) {
+                    Ok((pre, tail)) => {
+                        if pre.len() != 1 {
+                            return Err(
+                                "usage: wall.friction.resolve <id> [--] <note...>".to_string()
+                            );
+                        }
+                        (pre[0].clone(), tail.to_string())
                     }
-                    (pre[0].clone(), tail.to_string())
-                } else {
-                    let Some(first) = args.first() else {
-                        return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
-                    };
-                    let raw_rest = skip_verb_words(after_verb, 1);
-                    let rest_after_sep = raw_rest
-                        .chars()
-                        .next()
-                        .filter(|c| c.is_whitespace())
-                        .map_or(raw_rest, |c| &raw_rest[c.len_utf8()..]);
-                    let note_text =
-                        if args.len() == 2 && rest_after_sep.trim_start().starts_with('"') {
-                            args[1].clone()
-                        } else {
-                            rest_after_sep.to_string()
+                    Err(SplitDoubleDashError::UnclosedQuote) => {
+                        return Err("unclosed quote".to_string());
+                    }
+                    Err(SplitDoubleDashError::MissingDelimiter) => {
+                        let Some(first) = args.first() else {
+                            return Err(
+                                "usage: wall.friction.resolve <id> [--] <note...>".to_string()
+                            );
                         };
-                    (first.clone(), note_text)
+                        let raw_rest = skip_verb_words(after_verb, 1);
+                        let rest_after_sep = raw_rest
+                            .chars()
+                            .next()
+                            .filter(|c| c.is_whitespace())
+                            .map_or(raw_rest, |c| &raw_rest[c.len_utf8()..]);
+                        let note_text =
+                            if args.len() == 2 && rest_after_sep.trim_start().starts_with('"') {
+                                args[1].clone()
+                            } else {
+                                rest_after_sep.to_string()
+                            };
+                        (first.clone(), note_text)
+                    }
                 }
             } else {
                 let Some(first) = args.first() else {
@@ -1641,7 +1714,9 @@ pub(super) fn validate_parsed_fleet_action(
 
 #[cfg(test)]
 mod tests {
-    use super::{split_before_double_dash, split_verb_words};
+    use super::{
+        decode_verb_line, split_before_double_dash, split_verb_words, SplitDoubleDashError,
+    };
 
     #[test]
     fn split_verb_words_and_double_dash_preserve_empty_quoted_tokens() {
@@ -1658,9 +1733,6 @@ mod tests {
             ("v \\\"\\\"", &["v", "\"\""]),
             ("v \"\\\"\"", &["v", "\""]),
             ("v \"\\\\\"", &["v", "\\"]),
-            ("\"", &[""]),
-            ("v \"", &["v", ""]),
-            ("v \"abc", &["v", "abc"]),
             ("日本語 \"\"", &["日本語", ""]),
             ("\"\" 🎉", &["", "🎉"]),
             ("日本語\"\"🎉", &["日本語🎉"]),
@@ -1673,8 +1745,46 @@ mod tests {
 
         for &(input, expected) in cases {
             let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(split_verb_words(input), exp, "split_verb_words({input:?})");
+            assert_eq!(
+                split_verb_words(input).unwrap(),
+                exp,
+                "split_verb_words({input:?})"
+            );
         }
+
+        // Unclosed quotes fail loud in `split_verb_words`, `decode_verb_line`, and
+        // `split_before_double_dash`.
+        for bad in ["\"", "v \"", "v \"abc", "wall.task.claim t1 --as \"lead"] {
+            assert_eq!(
+                split_verb_words(bad),
+                Err("unclosed quote".to_string()),
+                "split_verb_words({bad:?}) must reject unclosed quote"
+            );
+            assert_eq!(
+                decode_verb_line(bad).unwrap_err(),
+                "unclosed quote",
+                "decode_verb_line({bad:?}) must reject unclosed quote"
+            );
+        }
+        assert_eq!(
+            split_before_double_dash("\"d1 -- yes"),
+            Err(SplitDoubleDashError::UnclosedQuote)
+        );
+        assert_eq!(
+            split_before_double_dash("d1 --option \"a -- yes"),
+            Err(SplitDoubleDashError::UnclosedQuote)
+        );
+        assert_eq!(
+            decode_verb_line("wall.decision.answer \"d1 -- yes").unwrap_err(),
+            "unclosed quote"
+        );
+        // Raw verbatim prose AFTER `--` may still contain an unmatched literal quote.
+        let verbatim = decode_verb_line("wall.decision.answer d1 -- use 5\" pipe")
+            .expect("verbatim tail after `--` may contain a literal quote");
+        assert_eq!(
+            verbatim.words(),
+            &["wall.decision.answer", "d1", "--", "use 5\" pipe"]
+        );
 
         assert_eq!(
             split_before_double_dash("d1 --option \"\" -- yes").unwrap(),
