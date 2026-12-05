@@ -7,7 +7,11 @@
 # <checkout>/target and refuses another CARGO_TARGET_DIR, so neither the seed nor a worktree sets it.
 set -euo pipefail
 unset CARGO_TARGET_DIR
-source "$(cd "$(dirname "$0")" && pwd)/worktree/common.sh"
+# Find tools/ from the checkout this runs in (a runner may execute a copy of the script elsewhere,
+# e.g. `agent run`), falling back to the script's own directory.
+TOOLS="$(git rev-parse --show-toplevel 2>/dev/null)/tools"
+[ -f "$TOOLS/worktree/common.sh" ] || TOOLS=$(cd "$(dirname "$0")" && pwd)
+source "$TOOLS/worktree/common.sh"
 git -C "$MAIN" fetch -q origin
 if [ ! -d "$SEEDWT" ]; then
   git -C "$MAIN" worktree add -q --detach "$SEEDWT" origin/main
