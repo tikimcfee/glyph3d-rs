@@ -46,6 +46,17 @@ impl From<PaletteSnapshot> for PaletteInput {
     }
 }
 
+/// Pending inline confirmation for person-initiated destructive verbs run through the palette
+/// (`wall.fleet.untrack --force`, `wall.task.update --state cancelled`, `wall.friction.resolve`,
+/// `wall.agent.cleanup`). CLI / `wallctl` callers remain direct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteConfirm {
+    pub title: String,
+    pub body: String,
+    pub cmd_line: String,
+    pub close: bool,
+}
+
 /// Persistent view state for the palette held across frames by the caller.
 #[derive(Clone, Debug, Default)]
 pub struct PaletteState {
@@ -65,6 +76,8 @@ pub struct PaletteState {
     pub item_count: usize,
     /// The edge grips, and a resize drag in progress.
     pub resize: ResizeState,
+    /// Pending confirmation banner for a destructive verb submitted by a person.
+    pub pending_confirm: Option<PaletteConfirm>,
 }
 
 impl PaletteState {
@@ -79,6 +92,7 @@ impl PaletteState {
         self.palette = Palette::new(mode);
         self.wants_keyboard = true;
         self.last_pointer_pos = None;
+        self.pending_confirm = None;
     }
 
     /// Toggle the palette open (`Find` mode) or closed.
@@ -98,6 +112,7 @@ impl PaletteState {
         self.last_pointer_pos = None;
         self.last_rect = None;
         self.item_count = 0;
+        self.pending_confirm = None;
     }
 
     /// Whether the palette wants keyboard events routed to `egui` rather than
@@ -107,14 +122,115 @@ impl PaletteState {
     }
 }
 
+enum DestructiveRoute {
+    /// Route `wall.fleet.prune <days>` through the Data tab's `--dry-run` confirmation flow so
+    /// the person sees what would be deleted before confirming.
+    PruneDryRun(u32),
+    /// Require an explicit confirmation step inside the palette before running.
+    Confirm { title: String, body: String },
+}
+
+fn canonical_cmd_and_args(cmd: &[String]) -> Option<(String, &[String])> {
+    let head = cmd.first()?.as_str();
+    if head == "wall" {
+        let sub1 = cmd.get(1)?.as_str();
+        let sub2 = cmd.get(2)?.as_str();
+        Some((format!("wall.{sub1}.{sub2}"), &cmd[3..]))
+    } else {
+        Some((head.to_string(), &cmd[1..]))
+    }
+}
+
+fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
+    let (canonical, args) = canonical_cmd_and_args(cmd)?;
+    match canonical.as_str() {
+        "wall.fleet.prune" => {
+            if args.iter().any(|a| a == "--dry-run") {
+                return None;
+            }
+            let days = args
+                .iter()
+                .find_map(|a| a.parse::<u32>().ok())
+                .filter(|&d| d > 0)?;
+            Some(DestructiveRoute::PruneDryRun(days))
+        }
+        "wall.fleet.untrack" => {
+            if args.iter().any(|a| a == "--force") {
+                Some(DestructiveRoute::Confirm {
+                    title: "Force untrack running session?".to_string(),
+                    body: format!(
+                        "Runs `{}` (force-untracks a running session).",
+                        format_verb_line(cmd)
+                    ),
+                })
+            } else {
+                None
+            }
+        }
+        "wall.task.update" => {
+            let cancels = args
+                .windows(2)
+                .any(|w| w[0] == "--state" && w[1] == "cancelled")
+                || args.iter().any(|a| a == "--state=cancelled");
+            if cancels {
+                Some(DestructiveRoute::Confirm {
+                    title: "Cancel task?".to_string(),
+                    body: format!(
+                        "Runs `{}` (closes the task as cancelled).",
+                        format_verb_line(cmd)
+                    ),
+                })
+            } else {
+                None
+            }
+        }
+        "wall.friction.resolve" => Some(DestructiveRoute::Confirm {
+            title: "Resolve friction item?".to_string(),
+            body: format!(
+                "Runs `{}` (also resolves any linked cross-host friction entries).",
+                format_verb_line(cmd)
+            ),
+        }),
+        "wall.agent.cleanup" => Some(DestructiveRoute::Confirm {
+            title: "Clean up agent?".to_string(),
+            body: format!(
+                "Runs `{}` (stops the agent if live and deletes its state/record).",
+                format_verb_line(cmd)
+            ),
+        }),
+        _ => None,
+    }
+}
+
 fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Vec<String>) {
     match effect {
         PaletteEffect::Run { cmd, close } => {
-            if !cmd.is_empty() {
-                out.push(format_verb_line(&cmd));
+            if cmd.is_empty() {
+                if close {
+                    state.close();
+                }
+                return;
             }
-            if close {
-                state.close();
+            match classify_person_destructive(&cmd) {
+                Some(DestructiveRoute::PruneDryRun(days)) => {
+                    out.push("wall.fleet.open data".to_string());
+                    out.push(format!("wall.fleet.prune {days} --dry-run"));
+                    state.close();
+                }
+                Some(DestructiveRoute::Confirm { title, body }) => {
+                    state.pending_confirm = Some(PaletteConfirm {
+                        title,
+                        body,
+                        cmd_line: format_verb_line(&cmd),
+                        close,
+                    });
+                }
+                None => {
+                    out.push(format_verb_line(&cmd));
+                    if close {
+                        state.close();
+                    }
+                }
             }
         }
         PaletteEffect::EnterRename { .. } | PaletteEffect::EnterToken | PaletteEffect::Noop => {}
@@ -249,6 +365,8 @@ pub fn show(
     state.last_pointer_pos = pointer_now;
 
     let mut chosen_row: Option<usize> = None;
+    let mut confirm_clicked = false;
+    let mut cancel_confirm_clicked = false;
     let mut modal_rect = egui::Rect::NOTHING;
 
     // The scrim, then the box, over every other chrome panel: they share its
@@ -333,6 +451,7 @@ pub fn show(
                         ui.add(edit);
                     });
                 if query_buf != state.palette.query {
+                    state.pending_confirm = None;
                     state.palette.set_query(query_buf);
                 }
 
@@ -344,6 +463,65 @@ pub fn show(
                     egui::CornerRadius::ZERO,
                     egui::Color32::from_rgb(0x2a, 0x30, 0x3c),
                 );
+
+                // Inline confirmation banner for destructive verbs submitted by a person.
+                if let Some(confirm) = state.pending_confirm.clone() {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(0x36, 0x18, 0x1a))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(0xe5, 0x53, 0x4b),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width((box_width - 24.0).max(80.0));
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            ui.label(
+                                egui::RichText::new(&confirm.title)
+                                    .monospace()
+                                    .size(12.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
+                            );
+                            ui.label(
+                                egui::RichText::new(&confirm.body)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(0xe6, 0xe9, 0xef)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Confirm (Enter)")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_clicked = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Cancel (Esc)")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(0xe6, 0xe9, 0xef)),
+                                        )
+                                        .fill(egui::Color32::from_rgb(0x1b, 0x21, 0x30)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_confirm_clicked = true;
+                                }
+                            });
+                        });
+                }
 
                 // Apply keyboard navigation after `TextEdit` updated `query`,
                 // so the rendered row highlight reflects this frame's arrows.
@@ -495,9 +673,26 @@ pub fn show(
     modal_rect = modal_rect.union(area_resp.response.rect);
     state.last_rect = Some(modal_rect);
 
-    // Handle Escape (`P-panels.md`: Escape clears the search then closes).
+    if cancel_confirm_clicked {
+        state.pending_confirm = None;
+        return;
+    }
+
+    if confirm_clicked {
+        if let Some(confirm) = state.pending_confirm.take() {
+            out.push(confirm.cmd_line);
+            if confirm.close {
+                state.close();
+            }
+        }
+        return;
+    }
+
+    // Handle Escape (`P-panels.md`: Escape cancels pending confirm, or clears the search then closes).
     if esc_pressed {
-        if state.palette.mode == PaletteMode::Find && !state.palette.query.is_empty() {
+        if state.pending_confirm.is_some() {
+            state.pending_confirm = None;
+        } else if state.palette.mode == PaletteMode::Find && !state.palette.query.is_empty() {
             state.palette.set_query("");
         } else {
             state.close();
@@ -506,12 +701,20 @@ pub fn show(
     }
 
     if let Some(idx) = chosen_row {
+        state.pending_confirm = None;
         let effect = state.palette.choose_at(&input.snapshot, idx);
         dispatch_effect(state, effect, out);
         return;
     }
 
     if enter_pressed {
+        if let Some(confirm) = state.pending_confirm.take() {
+            out.push(confirm.cmd_line);
+            if confirm.close {
+                state.close();
+            }
+            return;
+        }
         let effect = state.palette.submit(&input.snapshot);
         dispatch_effect(state, effect, out);
         return;
@@ -803,5 +1006,89 @@ mod tests {
         );
         assert!(!state.open);
         assert!(out.is_empty());
+    }
+
+    /// F2: Person-initiated destructive verbs submitted via the palette require confirmation
+    /// (`Esc` cancels, second `Enter` executes), and `wall.fleet.prune <days>` routes through
+    /// the Fleet Data tab's `--dry-run` preview first instead of deleting immediately.
+    #[test]
+    fn destructive_verbs_in_palette_confirm_first_and_prune_runs_dry_run() {
+        let ctx = egui::Context::default();
+        let input = sample_input();
+        let vp = egui::vec2(1000.0, 700.0);
+
+        for destructive in [
+            "wall.agent.cleanup worker",
+            "wall.task.update monolith1-t8 --state cancelled",
+            "wall.fleet.untrack --force agy:sess-1",
+            "wall.friction.resolve 14 fixed",
+        ] {
+            let mut state = PaletteState::default();
+            state.open_find();
+            state.palette.set_query(destructive);
+            let mut out = Vec::new();
+
+            // First Enter arms pending_confirm without executing.
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert!(
+                out.is_empty(),
+                "destructive verb `{destructive}` must not execute on first Enter"
+            );
+            assert!(
+                state.pending_confirm.is_some(),
+                "destructive verb `{destructive}` must show confirmation banner"
+            );
+            assert!(state.open);
+
+            // Escape cancels the confirmation without emitting or closing.
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![key_press(egui::Key::Escape)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert!(state.pending_confirm.is_none());
+            assert!(out.is_empty());
+            assert!(state.open);
+
+            // Re-arm and press Enter again -> executes and closes.
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert!(state.pending_confirm.is_some());
+            assert!(out.is_empty());
+
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert_eq!(out.len(), 1, "confirmed `{destructive}` should emit once");
+            assert!(!state.open);
+        }
+
+        // `wall.fleet.prune 14` opens Data tab and runs `--dry-run` first (never deletes directly).
+        let mut state = PaletteState::default();
+        state.open_find();
+        state.palette.set_query("wall.fleet.prune 14");
+        let mut out = Vec::new();
+        let _ = crate::wall::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(
+            out,
+            vec![
+                "wall.fleet.open data".to_string(),
+                "wall.fleet.prune 14 --dry-run".to_string(),
+            ]
+        );
+        assert!(!state.open);
     }
 }

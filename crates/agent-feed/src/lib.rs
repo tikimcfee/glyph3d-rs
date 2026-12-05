@@ -23,15 +23,21 @@ pub mod transcript;
 
 pub use agent_manage::{
     human_age, human_bytes, human_tokens, is_all_slices, validate_stage_text, AgentRow,
-    DecisionDetail, DecisionRow, HostView, MessageLine, SessionRow, Slice, TaskDetail, TaskRow,
-    View,
+    DecisionDetail, DecisionRow, HostView, MessageLine, SessionRow, SessionState, Slice,
+    TaskDetail, TaskRow, View,
 };
 pub use agent_manager_core::{
     commands::{
-        agent_offers as manager_agent_offers, cleanup_confirm as manager_cleanup_confirm,
-        decide_answer_command as manager_decide_answer_command, task_cancel_confirm,
-        task_offers as manager_task_offers, Command as ManagerCommand, Offer as ManagerOffer,
-        DECIDE_ANSWER_CLI_PERSON_NOTE,
+        address as manager_address, agent_offers as manager_agent_offers, backup as manager_backup,
+        cleanup_confirm as manager_cleanup_confirm, decide_answer as manager_decide_answer,
+        decide_answer_command as manager_decide_answer_command,
+        friction_confirm as manager_friction_confirm, friction_resolve as manager_friction_resolve,
+        prune as manager_prune, prune_confirm as manager_prune_confirm,
+        prune_dry_run as manager_prune_dry_run, task_block as manager_task_block,
+        task_cancel_confirm, task_claim as manager_task_claim, task_offers as manager_task_offers,
+        task_release as manager_task_release, task_update_state as manager_task_update_state,
+        track as manager_track, untrack_confirm as manager_untrack_confirm,
+        Command as ManagerCommand, Offer as ManagerOffer, DECIDE_ANSWER_CLI_PERSON_NOTE,
     },
     data as manager_data,
     decisions::DecisionLine,
@@ -42,6 +48,7 @@ pub use agent_manager_core::{
         view_args, view_args_with, AgentCli as ManagerAgentCli, Ended, Follower as BusFollower,
         ItemAnswer,
     },
+    sessions::SessionLine,
     state::{Effect as ModelEffect, Model as FleetModel},
     tasks::TaskLine,
     usage as manager_usage,

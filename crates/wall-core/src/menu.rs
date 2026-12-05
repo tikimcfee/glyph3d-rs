@@ -354,6 +354,8 @@ pub struct MenuAgent {
     /// Its status word (`idle`, `processing`, `waiting`, `ended`, ...): what
     /// its management rows offer ([`agent_manage_items`]).
     pub status: String,
+    /// Tool currently awaiting permission approval (passed as `--expect` on approve/deny).
+    pub tool: String,
     /// Manager-computed action offers (when present, governs which actions are offered).
     pub offers: Option<crate::fleet::AgentOffers>,
 }
@@ -561,7 +563,14 @@ fn agent_on<'a>(id: &str, state: &'a MenuState) -> Option<&'a MenuAgent> {
 /// conversation, re-briefed) or resumed, and any eligible one cleaned up (stopped,
 /// its record deleted), held like a close.
 pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
-    let action_verb = |what: &str| vec![format!("wall.agent.{what}"), agent.target.clone()];
+    let action_verb = |what: &str| {
+        let mut v = vec![format!("wall.agent.{what}"), agent.target.clone()];
+        if matches!(what, "approve" | "deny") && !agent.tool.is_empty() {
+            v.push("--expect".to_string());
+            v.push(agent.tool.clone());
+        }
+        v
+    };
     let chip = |what: &str, label: &str| ChoiceOption {
         id: what.to_owned(),
         label: label.to_owned(),
@@ -1424,6 +1433,7 @@ mod tests {
                     attachable: true,
                     on_wall: None,
                     status: "idle".to_owned(),
+                    tool: String::new(),
                     offers: None,
                 },
                 MenuAgent {
@@ -1432,6 +1442,7 @@ mod tests {
                     attachable: true,
                     on_wall: Some("t4".to_owned()),
                     status: "waiting".to_owned(),
+                    tool: "Bash".to_owned(),
                     offers: None,
                 },
                 MenuAgent {
@@ -1440,6 +1451,7 @@ mod tests {
                     attachable: false,
                     on_wall: None,
                     status: "ended".to_owned(),
+                    tool: String::new(),
                     offers: None,
                 },
             ],
@@ -1642,8 +1654,8 @@ mod tests {
         assert_eq!(
             chips(&lead),
             [
-                strs(["wall.agent.approve", "lead@laptop-2"]),
-                strs(["wall.agent.deny", "lead@laptop-2"]),
+                strs(["wall.agent.approve", "lead@laptop-2", "--expect", "Bash"]),
+                strs(["wall.agent.deny", "lead@laptop-2", "--expect", "Bash"]),
             ]
         );
         let reviewer = of("reviewer@laptop-2");

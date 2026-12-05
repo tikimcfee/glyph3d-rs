@@ -561,6 +561,8 @@ impl Panels {
                 placement: fp,
                 work,
                 data: wall.fleet_data(),
+                work_gen: wall.bus_gen(),
+                data_gen: wall.fleet_data_gen(),
                 selected: wall.fleet_panel().selected.as_deref(),
                 dock_rect: dock_rect(viewport, fp.side, dock.fleet, dock.widths.fleet),
                 platform,

@@ -423,7 +423,7 @@ pub fn redact_relay_secrets(text: &str) -> String {
     redact_bearer(&s)
 }
 
-fn tokenize_whitespace_line(line: &str) -> Vec<String> {
+pub(crate) fn tokenize_whitespace_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
@@ -460,7 +460,8 @@ fn tokenize_whitespace_line(line: &str) -> Vec<String> {
     tokens
 }
 
-fn decode_call_invocation(b64: &str) -> Option<Vec<String>> {
+/// Decode a `call <base64>` JSON string-array (or `{cmd, args}`) invocation into its raw argv.
+pub fn decode_call_invocation(b64: &str) -> Option<Vec<String>> {
     if b64.is_empty() {
         return None;
     }
@@ -488,6 +489,35 @@ fn decode_call_invocation(b64: &str) -> Option<Vec<String>> {
         out.push(json_arg_to_string(a));
     }
     Some(out)
+}
+
+/// Encode an argv slice as a `call <base64>` wire line whose arguments preserve exact whitespace,
+/// quotes, backslashes, and leading `-` characters verbatim.
+pub fn encode_call_invocation(argv: &[String]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let json = serde_json::to_string(argv).unwrap_or_else(|_| "[]".to_string());
+    let bytes = json.as_bytes();
+    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        b64.push(TABLE[(b0 >> 2) as usize] as char);
+        b64.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            b64.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if i + 2 < bytes.len() {
+            b64.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        i += 3;
+    }
+    format!("call {b64}")
 }
 
 fn is_secret_tokens(raw_text: &str, tokens: &[String], depth: usize) -> bool {

@@ -3,20 +3,21 @@
 //! `wall::agents` (never borrowing `agent_manager_core::Model` into egui).
 //!
 //! Stateless draw contract: `show(ctx, state, input, out) -> bool` reads `FleetPanelInput`, keeps
-//! view-only filter/draft/confirm state in `FleetPanelState`, and emits first-class `wall.*`
+//! view-only filter/draft/confirm/cache state in `FleetPanelState`, and emits first-class `wall.*`
 //! verbs (`wall.fleet.*`, `wall.task.*`, `wall.decision.answer`, `wall.friction.resolve`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use wall_core::dock::{PanelKind, DOCK_WIDTHS};
 use wall_core::fleet::{
-    FleetDataLine, FleetDecision, FleetDecisionDetail, FleetPanelData, FleetTab, FleetTask,
-    FleetTaskDetail, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState,
+    FleetDataLine, FleetDecision, FleetDecisionDetail, FleetPanelData, FleetPrunePreview, FleetTab,
+    FleetTask, FleetTaskDetail, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState,
 };
 use wall_core::input::Platform;
 use wall_core::store::{FleetPanelPlacement, PanelSide};
 
 use super::super::resize::{self, ResizeSpec, ResizeState};
+use super::super::sanitize_egui_text;
 use super::{
     dock_buttons_rtl, handle_head_drag, panel_viewport_rect, resolve_panel_box, HeadDragState,
     ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER,
@@ -34,6 +35,12 @@ const GREEN_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x33, 0x24);
 const BLUE_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x74, 0xb9, 0xff);
 const BAR_TRACK_BG: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x20, 0x2c);
 
+/// Fixed single-line height for virtualized list rows rendered via `ScrollArea::show_rows`.
+const LIST_ROW_H: f32 = 28.0;
+
+/// Upper bound on detail text bodies so an enormous note or task body never stalls layout.
+const MAX_DETAIL_CHARS: usize = 8192;
+
 const ALL_TABS: &[FleetTab] = &[
     FleetTab::Tasks,
     FleetTab::Decisions,
@@ -48,9 +55,49 @@ const ALL_TABS: &[FleetTab] = &[
 pub const DECIDE_ANSWER_PERSON_NOTE: &str =
     "Decision answers require direct person proof in a clean terminal. Confirming stages the exact `agent decide answer` command in a display terminal for you to inspect and press Enter.";
 
+/// Stable `egui::Id` for the Fleet panel's filter input.
+pub(crate) fn filter_input_id() -> egui::Id {
+    egui::Id::new("wall_fleet_filter")
+}
+
+/// Stable `egui::Id` for a task's block-reason input, keyed by task id so feed refreshes never
+/// shift widget IDs and drop keyboard focus into a terminal.
+pub(crate) fn block_reason_input_id(task_id: &str) -> egui::Id {
+    egui::Id::new(("wall_fleet_block_reason", task_id))
+}
+
+/// Stable `egui::Id` for a decision's verbatim answer input, keyed by decision id so arriving rows
+/// never shift widget IDs and leak typing/Enter into a terminal.
+pub(crate) fn decision_answer_input_id(decision_id: &str) -> egui::Id {
+    egui::Id::new(("wall_fleet_decision_answer", decision_id))
+}
+
+/// Stable `egui::Id` for the Friction tab's resolve-note input.
+pub(crate) fn friction_note_input_id() -> egui::Id {
+    egui::Id::new("wall_fleet_friction_note")
+}
+
+/// Stable `egui::Id` for the Data tab's prune-days input.
+pub(crate) fn prune_days_input_id() -> egui::Id {
+    egui::Id::new("wall_fleet_prune_days")
+}
+
+/// Item identity that a [`PendingConfirm`] belongs to; when that item leaves the open set or
+/// selection/tab changes, the confirmation is dropped automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmItemKey {
+    Task(String),
+    Decision(String),
+    Session(String),
+    Friction(i64),
+    Prune(u32),
+}
+
 /// Pending inline confirmation for destructive or terminal-staged fleet actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingConfirm {
+    pub tab: FleetTab,
+    pub item_key: ConfirmItemKey,
     pub title: String,
     pub body: String,
     pub yes_label: String,
@@ -64,9 +111,36 @@ pub struct FleetPanelInput<'a> {
     pub placement: &'a FleetPanelPlacement,
     pub work: &'a FleetWork,
     pub data: &'a FleetPanelData,
+    /// Monotonic generation of `work` (`wall.bus_gen()`), used to cache filtered/sorted indices.
+    pub work_gen: u64,
+    /// Monotonic generation of `data` (`wall.fleet_data_gen()`), used to cache filtered/sorted rows.
+    pub data_gen: u64,
     pub selected: Option<&'a str>,
     pub dock_rect: Option<egui::Rect>,
     pub platform: Platform,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FrictionDisplayItem {
+    HostHeader(usize),
+    HostError(usize),
+    Entry(usize, usize),
+}
+
+/// Cached filtered/sorted row indices across frames keyed on snapshot generations and filter state
+/// so stationary frames do zero O(N log N) sorting or lowercase allocations.
+#[derive(Clone, Debug, Default)]
+struct FleetListCache {
+    tasks_key: Option<(u64, String, bool, usize)>,
+    tasks: Vec<usize>,
+    decisions_key: Option<(u64, String, bool, usize)>,
+    decisions: Vec<usize>,
+    sessions_key: Option<(u64, String, usize)>,
+    sessions: Vec<usize>,
+    friction_key: Option<(u64, String, usize)>,
+    friction: Vec<FrictionDisplayItem>,
+    history_key: Option<(u64, String, usize)>,
+    history: Vec<usize>,
 }
 
 /// Persistent view-only state for the Fleet panel across frames.
@@ -89,9 +163,16 @@ pub struct FleetPanelState {
     pub prune_days: String,
     pub collapsed_hosts: BTreeSet<String>,
     pub pending_confirm: Option<PendingConfirm>,
+    /// When `Some(days)`, a `wall.fleet.prune <days> --dry-run` is in flight awaiting preview.
+    pub waiting_prune_dry_run: Option<u32>,
+    last_promoted_prune_preview: Option<FleetPrunePreview>,
     last_selected_task: Option<String>,
     last_selected_decision: Option<String>,
+    focused_input_id: Option<egui::Id>,
     blurred: bool,
+    cache: FleetListCache,
+    #[cfg(test)]
+    pub(crate) cache_rebuilds: usize,
 }
 
 impl Default for FleetPanelState {
@@ -113,9 +194,15 @@ impl Default for FleetPanelState {
             prune_days: "30".to_string(),
             collapsed_hosts: BTreeSet::new(),
             pending_confirm: None,
+            waiting_prune_dry_run: None,
+            last_promoted_prune_preview: None,
             last_selected_task: None,
             last_selected_decision: None,
+            focused_input_id: None,
             blurred: false,
+            cache: FleetListCache::default(),
+            #[cfg(test)]
+            cache_rebuilds: 0,
         }
     }
 }
@@ -126,11 +213,275 @@ impl FleetPanelState {
         self.wants_keyboard
     }
 
-    /// Release keyboard focus from any inline Fleet text input (for example when clicking the canvas).
+    /// Release keyboard focus from every inline Fleet text input (for example when clicking the
+    /// canvas or running a navigation chord).
     pub fn blur(&mut self) {
         self.blurred = true;
         self.wants_keyboard = false;
     }
+
+    fn ensure_tasks_cache(&mut self, input: &FleetPanelInput<'_>) {
+        let key = (
+            input.work_gen,
+            self.filter.clone(),
+            self.show_closed_tasks,
+            input.work.tasks.len(),
+        );
+        if self.cache.tasks_key.as_ref() == Some(&key) {
+            return;
+        }
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = input
+            .work
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.show_closed_tasks || t.is_open())
+            .filter(|(_, t)| {
+                needle.is_empty()
+                    || t.id.to_ascii_lowercase().contains(&needle)
+                    || t.title.to_ascii_lowercase().contains(&needle)
+                    || t.owner.to_ascii_lowercase().contains(&needle)
+                    || t.state.to_ascii_lowercase().contains(&needle)
+                    || t.source.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        indices.sort_by(|&ai, &bi| {
+            let a = &input.work.tasks[ai];
+            let b = &input.work.tasks[bi];
+            task_state_rank(&a.state)
+                .cmp(&task_state_rank(&b.state))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.cache.tasks = indices;
+        self.cache.tasks_key = Some(key);
+        #[cfg(test)]
+        {
+            self.cache_rebuilds += 1;
+        }
+    }
+
+    fn ensure_decisions_cache(&mut self, input: &FleetPanelInput<'_>) {
+        let key = (
+            input.work_gen,
+            self.filter.clone(),
+            self.show_answered_decisions,
+            input.work.decisions.len(),
+        );
+        if self.cache.decisions_key.as_ref() == Some(&key) {
+            return;
+        }
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = input
+            .work
+            .decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.show_answered_decisions || d.is_open())
+            .filter(|(_, d)| {
+                needle.is_empty()
+                    || d.id.to_ascii_lowercase().contains(&needle)
+                    || d.question.to_ascii_lowercase().contains(&needle)
+                    || d.item_id.to_ascii_lowercase().contains(&needle)
+                    || d.kind.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        indices.sort_by(|&ai, &bi| {
+            let a = &input.work.decisions[ai];
+            let b = &input.work.decisions[bi];
+            let a_open = u8::from(!a.is_open());
+            let b_open = u8::from(!b.is_open());
+            a_open
+                .cmp(&b_open)
+                .then_with(|| b.blocking.cmp(&a.blocking))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.cache.decisions = indices;
+        self.cache.decisions_key = Some(key);
+        #[cfg(test)]
+        {
+            self.cache_rebuilds += 1;
+        }
+    }
+
+    fn ensure_sessions_cache(&mut self, input: &FleetPanelInput<'_>) {
+        let key = (
+            input.data_gen,
+            self.filter.clone(),
+            input.data.sessions.len(),
+        );
+        if self.cache.sessions_key.as_ref() == Some(&key) {
+            return;
+        }
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let indices: Vec<usize> = input
+            .data
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                needle.is_empty()
+                    || s.session_id.to_ascii_lowercase().contains(&needle)
+                    || s.host.to_ascii_lowercase().contains(&needle)
+                    || s.agent.to_ascii_lowercase().contains(&needle)
+                    || s.project.to_ascii_lowercase().contains(&needle)
+                    || s.title.to_ascii_lowercase().contains(&needle)
+                    || s.harness.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        self.cache.sessions = indices;
+        self.cache.sessions_key = Some(key);
+        #[cfg(test)]
+        {
+            self.cache_rebuilds += 1;
+        }
+    }
+
+    fn ensure_friction_cache(&mut self, input: &FleetPanelInput<'_>) {
+        let total_entries: usize = input.data.friction.iter().map(|h| h.entries.len()).sum();
+        let key = (input.data_gen, self.filter.clone(), total_entries);
+        if self.cache.friction_key.as_ref() == Some(&key) {
+            return;
+        }
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+        for (hi, host) in input.data.friction.iter().enumerate() {
+            items.push(FrictionDisplayItem::HostHeader(hi));
+            if !host.error.is_empty() {
+                items.push(FrictionDisplayItem::HostError(hi));
+            }
+            let mut entries: Vec<usize> = host
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    needle.is_empty()
+                        || r.summary.to_ascii_lowercase().contains(&needle)
+                        || r.kind.to_ascii_lowercase().contains(&needle)
+                        || r.id.to_string().contains(&needle)
+                })
+                .map(|(ei, _)| ei)
+                .collect();
+            entries.sort_by_key(|&ei| {
+                let r = &host.entries[ei];
+                (u8::from(!r.is_open()), std::cmp::Reverse(r.votes), r.id)
+            });
+            for ei in entries {
+                items.push(FrictionDisplayItem::Entry(hi, ei));
+            }
+        }
+        self.cache.friction = items;
+        self.cache.friction_key = Some(key);
+        #[cfg(test)]
+        {
+            self.cache_rebuilds += 1;
+        }
+    }
+
+    fn ensure_history_cache(&mut self, input: &FleetPanelInput<'_>) {
+        let key = (
+            input.data_gen,
+            self.filter.clone(),
+            input.data.history.len(),
+        );
+        if self.cache.history_key.as_ref() == Some(&key) {
+            return;
+        }
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let indices: Vec<usize> = input
+            .data
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                needle.is_empty()
+                    || h.command_line.to_ascii_lowercase().contains(&needle)
+                    || h.host.to_ascii_lowercase().contains(&needle)
+                    || h.agent.to_ascii_lowercase().contains(&needle)
+                    || h.error.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        self.cache.history = indices;
+        self.cache.history_key = Some(key);
+        #[cfg(test)]
+        {
+            self.cache_rebuilds += 1;
+        }
+    }
+}
+
+fn is_unsafe_display_char(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
+}
+
+/// Sanitize untrusted multiline text for egui display: replaces modifier glyphs missing from
+/// Hack (`sanitize_egui_text`), strips control/bidi characters, and caps total length.
+fn clean_text(raw: &str) -> String {
+    let sanitized = sanitize_egui_text(raw);
+    let mut out = String::with_capacity(sanitized.len().min(MAX_DETAIL_CHARS));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for c in sanitized.chars() {
+        if is_unsafe_display_char(c) {
+            continue;
+        }
+        if count >= MAX_DETAIL_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Sanitize and elide an untrusted single-line string for fixed-height virtualized rows.
+fn clean_single_line(raw: &str, max_chars: usize) -> String {
+    let sanitized = sanitize_egui_text(raw);
+    let mut out = String::with_capacity(sanitized.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for c in sanitized.chars() {
+        if is_unsafe_display_char(c) {
+            continue;
+        }
+        let mapped = match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Compute an approximate character budget for single-line monospace text inside `avail_px`.
+fn mono_char_budget(avail_px: f32, font_px: f32) -> usize {
+    let char_w = (font_px * 0.62).max(4.0);
+    ((avail_px / char_w).floor() as usize).clamp(8, 220)
 }
 
 /// Quote a single argument for a wall command line (`wall_core::commands::split_args`).
@@ -189,6 +540,55 @@ fn task_state_rank(state: &str) -> u8 {
     }
 }
 
+fn confirm_still_valid(
+    confirm: &PendingConfirm,
+    active_tab: FleetTab,
+    input: &FleetPanelInput<'_>,
+) -> bool {
+    if confirm.tab != active_tab {
+        return false;
+    }
+    match &confirm.item_key {
+        ConfirmItemKey::Task(id) => {
+            if let Some(sel) = input.selected {
+                if sel != id {
+                    return false;
+                }
+            }
+            input
+                .work
+                .tasks
+                .iter()
+                .find(|t| t.id == *id)
+                .is_some_and(FleetTask::is_open)
+        }
+        ConfirmItemKey::Decision(id) => {
+            if let Some(sel) = input.selected {
+                if sel != id {
+                    return false;
+                }
+            }
+            input
+                .work
+                .decisions
+                .iter()
+                .find(|d| d.id == *id)
+                .is_some_and(FleetDecision::is_open)
+        }
+        ConfirmItemKey::Session(key) => input
+            .data
+            .sessions
+            .iter()
+            .any(|s| s.local && !s.untracked && s.key() == *key),
+        ConfirmItemKey::Friction(id) => input
+            .data
+            .friction
+            .iter()
+            .any(|h| h.local && h.entries.iter().any(|e| e.id == *id && e.is_open())),
+        ConfirmItemKey::Prune(_) => true,
+    }
+}
+
 /// Draw the docked or floating Fleet panel for one frame, appending emitted `wall.*` verbs to `out`.
 ///
 /// Returns `true` iff an inline text box inside the panel wants keyboard input this frame.
@@ -201,12 +601,35 @@ pub fn show(
     state.wants_keyboard = false;
     state.tab_rects.clear();
 
+    let do_blur = std::mem::take(&mut state.blurred);
+    if do_blur {
+        let prev_focus = state.focused_input_id.take();
+        let last_task = state.last_selected_task.clone();
+        let last_dec = state.last_selected_decision.clone();
+        ctx.memory_mut(|m| {
+            if let Some(id) = prev_focus {
+                m.surrender_focus(id);
+            }
+            m.surrender_focus(filter_input_id());
+            m.surrender_focus(friction_note_input_id());
+            m.surrender_focus(prune_days_input_id());
+            if let Some(tid) = last_task.as_deref() {
+                m.surrender_focus(block_reason_input_id(tid));
+            }
+            if let Some(did) = last_dec.as_deref() {
+                m.surrender_focus(decision_answer_input_id(did));
+            }
+        });
+    }
+
     if !input.placement.open {
         state.last_rect = None;
         state.header_drag_rect = None;
         state.head_drag = HeadDragState::default();
         state.resize = ResizeState::default();
         state.pending_confirm = None;
+        state.waiting_prune_dry_run = None;
+        state.focused_input_id = None;
         return false;
     }
 
@@ -265,11 +688,37 @@ pub fn show(
 
     let open_decisions = input.work.open_decisions().len();
     let active_tab = input.placement.tab;
-    let mut any_text_focused = false;
-    let do_blur = std::mem::take(&mut state.blurred);
-    if do_blur {
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("wall_fleet_filter")));
+
+    // Promote a newly completed `wall.fleet.prune <days> --dry-run` preview into the inline
+    // confirmation box (quoting the dry-run stdout before actual deletion).
+    if let Some(preview) = input.data.prune_preview.as_ref() {
+        if active_tab == FleetTab::Data
+            && state.last_promoted_prune_preview.as_ref() != Some(preview)
+        {
+            state.last_promoted_prune_preview = Some(preview.clone());
+            state.waiting_prune_dry_run = None;
+            state.pending_confirm = Some(PendingConfirm {
+                tab: FleetTab::Data,
+                item_key: ConfirmItemKey::Prune(preview.days),
+                title: clean_text(&preview.title),
+                body: clean_text(&preview.body),
+                yes_label: "Prune".to_string(),
+                verb: format!("wall.fleet.prune {}", preview.days),
+                danger: true,
+            });
+        }
+    } else {
+        state.last_promoted_prune_preview = None;
     }
+
+    // Drop any stale confirmation whose item closed or whose tab/selection moved away.
+    if let Some(confirm) = state.pending_confirm.as_ref() {
+        if !confirm_still_valid(confirm, active_tab, input) {
+            state.pending_confirm = None;
+        }
+    }
+
+    let mut focused_id: Option<egui::Id> = None;
 
     let area_resp = egui::Area::new(egui::Id::new("wall_fleet_panel"))
         .fixed_pos(origin)
@@ -310,7 +759,7 @@ pub fn show(
                                 let mut title = "fleet".to_string();
                                 if !input.work.tasks_host.is_empty() {
                                     title.push_str(" · ");
-                                    title.push_str(&input.work.tasks_host);
+                                    title.push_str(&clean_single_line(&input.work.tasks_host, 40));
                                 }
                                 if input.work.stale {
                                     title.push_str(" · stale");
@@ -415,15 +864,15 @@ pub fn show(
                         ui.set_width((width - 20.0).max(80.0));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                            let fid = filter_input_id();
                             let edit = egui::TextEdit::singleline(&mut state.filter)
-                                .id(egui::Id::new("wall_fleet_filter"))
+                                .id(fid)
                                 .hint_text("filter…")
                                 .font(egui::FontId::monospace(11.5))
                                 .desired_width((width - 140.0).max(90.0))
                                 .background_color(FIELD_BG);
-                            let r = ui.add(edit);
-                            if r.has_focus() {
-                                any_text_focused = true;
+                            if ui.add(edit).has_focus() {
+                                focused_id = Some(fid);
                             }
                             if !state.filter.is_empty() && small_button(ui, "×", MUTED, BTN_ON_BG)
                             {
@@ -459,7 +908,7 @@ pub fn show(
 
                 // ── Global error / last action feedback / confirmation ───
                 if !input.data.error.is_empty() {
-                    draw_banner(ui, width, &input.data.error, ERR_RED, RED_BG);
+                    draw_banner(ui, width, &clean_text(&input.data.error), ERR_RED, RED_BG);
                 }
                 if let Some(msg) = input
                     .data
@@ -467,13 +916,14 @@ pub fn show(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                 {
-                    let is_err = msg.contains("failed:") || msg.starts_with("ERR");
+                    let clean_msg = clean_text(msg);
+                    let is_err = clean_msg.contains("failed:") || clean_msg.starts_with("ERR");
                     let (fg, bg) = if is_err {
                         (ERR_RED, RED_BG)
                     } else {
                         (OK_GREEN, GREEN_BG)
                     };
-                    draw_banner(ui, width, msg, fg, bg);
+                    draw_banner(ui, width, &clean_msg, fg, bg);
                 }
                 if let Some(confirm) = state.pending_confirm.clone() {
                     draw_confirm_box(ui, width, &confirm, &mut state.pending_confirm, out);
@@ -481,45 +931,77 @@ pub fn show(
 
                 // ── Active tab body ──────────────────────────────────────
                 let body_h = (max_height - (ui.cursor().top() - origin.y) - 6.0).max(80.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("wall_fleet_body", active_tab.as_str()))
-                    .max_height(body_h)
-                    .auto_shrink([false, false])
+                let inner_w = (width - 20.0).max(120.0);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                let inner_w = (width - 28.0).max(120.0);
-                                ui.set_width(inner_w);
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                                match active_tab {
-                                    FleetTab::Tasks => {
-                                        any_text_focused |=
-                                            show_tasks_tab(ui, state, input, inner_w, out);
-                                    }
-                                    FleetTab::Decisions => {
-                                        any_text_focused |=
-                                            show_decisions_tab(ui, state, input, inner_w, out);
-                                    }
-                                    FleetTab::Sessions => {
-                                        show_sessions_tab(ui, state, input, out);
-                                    }
-                                    FleetTab::Friction => {
-                                        any_text_focused |=
-                                            show_friction_tab(ui, state, input, inner_w, out);
-                                    }
-                                    FleetTab::History => {
-                                        show_history_tab(ui, state, input);
-                                    }
-                                    FleetTab::Data => {
-                                        any_text_focused |=
-                                            show_data_tab(ui, state, input, inner_w, out);
-                                    }
-                                    FleetTab::Usage => {
-                                        show_usage_tab(ui, state, input, inner_w);
-                                    }
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        match active_tab {
+                            FleetTab::Tasks => {
+                                if let Some(id) =
+                                    show_tasks_tab(ui, state, input, inner_w, body_h - 12.0, out)
+                                {
+                                    focused_id = Some(id);
                                 }
-                            });
+                            }
+                            FleetTab::Decisions => {
+                                if let Some(id) = show_decisions_tab(
+                                    ui,
+                                    state,
+                                    input,
+                                    inner_w,
+                                    body_h - 12.0,
+                                    out,
+                                ) {
+                                    focused_id = Some(id);
+                                }
+                            }
+                            FleetTab::Sessions => {
+                                show_sessions_tab(ui, state, input, inner_w, body_h - 12.0, out);
+                            }
+                            FleetTab::Friction => {
+                                if let Some(id) =
+                                    show_friction_tab(ui, state, input, inner_w, body_h - 12.0, out)
+                                {
+                                    focused_id = Some(id);
+                                }
+                            }
+                            FleetTab::History => {
+                                show_history_tab(ui, state, input, inner_w, body_h - 12.0);
+                            }
+                            FleetTab::Data => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("wall_fleet_data_scroll")
+                                    .max_height((body_h - 12.0).max(60.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if let Some(id) = show_data_tab(
+                                            ui,
+                                            state,
+                                            input,
+                                            (inner_w - 8.0).max(100.0),
+                                            out,
+                                        ) {
+                                            focused_id = Some(id);
+                                        }
+                                    });
+                            }
+                            FleetTab::Usage => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("wall_fleet_usage_scroll")
+                                    .max_height((body_h - 12.0).max(60.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        show_usage_tab(
+                                            ui,
+                                            state,
+                                            input,
+                                            (inner_w - 8.0).max(100.0),
+                                        );
+                                    });
+                            }
+                        }
                     });
             });
 
@@ -562,14 +1044,16 @@ pub fn show(
         });
     let _ = area_resp;
 
-    state.wants_keyboard = any_text_focused;
+    state.focused_input_id = focused_id;
+    state.wants_keyboard = focused_id.is_some();
     state.wants_keyboard
 }
 
 fn draw_pill(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
+    let clean = clean_single_line(text, 48);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), egui::FontId::monospace(10.0), fg);
+        .layout_no_wrap(clean, egui::FontId::monospace(10.0), fg);
     let pad = egui::vec2(10.0, 2.0);
     let (rect, _) = ui.allocate_exact_size(galley.size() + pad, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -584,9 +1068,10 @@ fn draw_pill(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Color32) -> bool {
+    let clean = clean_single_line(label, 48);
     ui.add(
         egui::Button::new(
-            egui::RichText::new(label)
+            egui::RichText::new(clean)
                 .font(egui::FontId::monospace(11.0))
                 .color(fg),
         )
@@ -618,8 +1103,8 @@ fn offer_button(
     .corner_radius(egui::CornerRadius::same(4));
     let resp = ui.add_enabled(offer.ready, btn);
     let resp = if !offer.why_off.is_empty() {
-        resp.on_disabled_hover_text(&offer.why_off)
-            .on_hover_text(&offer.why_off)
+        let tip = clean_text(&offer.why_off);
+        resp.on_disabled_hover_text(tip.clone()).on_hover_text(tip)
     } else {
         resp
     };
@@ -689,11 +1174,19 @@ fn show_tasks_tab(
     state: &mut FleetPanelState,
     input: &FleetPanelInput<'_>,
     inner_w: f32,
+    avail_h: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
+    let start_y = ui.cursor().top();
     if !input.data.tasks_error.is_empty() {
-        draw_banner(ui, inner_w, &input.data.tasks_error, ERR_RED, RED_BG);
+        draw_banner(
+            ui,
+            inner_w,
+            &clean_text(&input.data.tasks_error),
+            ERR_RED,
+            RED_BG,
+        );
     }
     if !input.work.known && input.work.tasks.is_empty() {
         ui.label(
@@ -701,120 +1194,145 @@ fn show_tasks_tab(
                 .font(egui::FontId::monospace(11.5))
                 .color(MUTED),
         );
-        return false;
+        return None;
     }
 
-    let needle = state.filter.trim().to_ascii_lowercase();
-    let mut rows: Vec<&FleetTask> = input
-        .work
-        .tasks
-        .iter()
-        .filter(|t| state.show_closed_tasks || t.is_open())
-        .filter(|t| {
-            needle.is_empty()
-                || t.id.to_ascii_lowercase().contains(&needle)
-                || t.title.to_ascii_lowercase().contains(&needle)
-                || t.owner.to_ascii_lowercase().contains(&needle)
-                || t.state.to_ascii_lowercase().contains(&needle)
-                || t.source.to_ascii_lowercase().contains(&needle)
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        task_state_rank(&a.state)
-            .cmp(&task_state_rank(&b.state))
-            .then_with(|| a.priority.cmp(&b.priority))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    if rows.is_empty() {
+    state.ensure_tasks_cache(input);
+    let total = state.cache.tasks.len();
+    if total == 0 {
         ui.label(
             egui::RichText::new("No matching tasks.")
                 .font(egui::FontId::monospace(11.5))
                 .color(MUTED),
         );
-        return false;
+        return None;
     }
 
-    let selected_id = input
+    let selected_idx = input
         .selected
-        .filter(|id| rows.iter().any(|t| t.id == *id))
-        .or_else(|| rows.first().map(|t| t.id.as_str()));
+        .and_then(|id| {
+            state
+                .cache
+                .tasks
+                .iter()
+                .copied()
+                .find(|&idx| input.work.tasks[idx].id == id)
+        })
+        .or_else(|| state.cache.tasks.first().copied());
+    let selected_id = selected_idx.map(|idx| input.work.tasks[idx].id.as_str());
 
     if state.last_selected_task.as_deref() != selected_id {
         state.last_selected_task = selected_id.map(str::to_string);
         state.block_reason.clear();
     }
 
-    for task in &rows {
-        let is_selected = selected_id == Some(task.id.as_str());
-        let row_bg = if is_selected {
-            ACTIVE_ROW_BG
-        } else {
-            NOTICE_BG
-        };
-        let resp = egui::Frame::NONE
-            .fill(row_bg)
-            .stroke(egui::Stroke::new(
-                1.0,
-                if is_selected {
+    let used_h = (ui.cursor().top() - start_y).max(0.0);
+    let rem_h = (avail_h - used_h).max(120.0);
+    let list_natural = (total as f32 * (LIST_ROW_H + 4.0) + 4.0).min(rem_h * 0.44);
+    let list_h = list_natural.max(LIST_ROW_H + 8.0);
+    let row_w = (inner_w - 10.0).max(100.0);
+
+    let mut clicked_id: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_tasks_list")
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            for pos in range {
+                let idx = state.cache.tasks[pos];
+                let task = &input.work.tasks[idx];
+                let is_selected = selected_id == Some(task.id.as_str());
+                let row_bg = if is_selected {
+                    ACTIVE_ROW_BG
+                } else {
+                    NOTICE_BG
+                };
+                let stroke_col = if is_selected {
                     BLUE_ACCENT
                 } else {
                     HEAD_BORDER
-                },
-            ))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.set_width((inner_w - 16.0).max(80.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                    draw_pill(ui, &task.state, task_state_color(&task.state), FIELD_BG);
-                    ui.label(
-                        egui::RichText::new(format!("p{}", task.priority))
-                            .font(egui::FontId::monospace(10.5))
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        egui::RichText::new(&task.id)
-                            .font(egui::FontId::monospace(11.0))
-                            .strong()
-                            .color(BRIGHT),
-                    );
-                    ui.label(
-                        egui::RichText::new(&task.title)
-                            .font(egui::FontId::monospace(11.0))
-                            .color(TEXT),
-                    );
-                    if !task.owner.is_empty() {
-                        draw_pill(ui, &task.owner, BLUE_ACCENT, FIELD_BG);
+                };
+                ui.push_id(("task_row", task.id.as_str()), |ui| {
+                    let (row_rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(row_w, LIST_ROW_H), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui.is_rect_visible(row_rect) {
+                        ui.painter().rect(
+                            row_rect,
+                            egui::CornerRadius::same(4),
+                            row_bg,
+                            egui::Stroke::new(1.0, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(content);
+                        child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+                        draw_pill(
+                            &mut child,
+                            &task.state,
+                            task_state_color(&task.state),
+                            FIELD_BG,
+                        );
+                        child.label(
+                            egui::RichText::new(format!("p{}", task.priority))
+                                .font(egui::FontId::monospace(10.5))
+                                .color(MUTED),
+                        );
+                        child.label(
+                            egui::RichText::new(clean_single_line(&task.id, 32))
+                                .font(egui::FontId::monospace(11.0))
+                                .strong()
+                                .color(BRIGHT),
+                        );
+                        if task.blocked_by_decision {
+                            draw_pill(&mut child, "dec", AMBER, AMBER_BG);
+                        }
+                        if !task.owner.is_empty() {
+                            draw_pill(&mut child, &task.owner, BLUE_ACCENT, FIELD_BG);
+                        }
+                        let title_budget = mono_char_budget(child.available_width(), 11.0);
+                        child.label(
+                            egui::RichText::new(clean_single_line(&task.title, title_budget))
+                                .font(egui::FontId::monospace(11.0))
+                                .color(TEXT),
+                        );
                     }
-                    if task.blocked_by_decision {
-                        draw_pill(ui, "decision", AMBER, AMBER_BG);
+                    if resp.clicked() {
+                        clicked_id = Some(task.id.clone());
                     }
                 });
-            })
-            .response
-            .interact(egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.clicked() {
-            state.pending_confirm = None;
-            out.push(format!("wall.fleet.open tasks {}", task.id));
-        }
+            }
+        });
+    if let Some(id) = clicked_id {
+        state.pending_confirm = None;
+        out.push(format!("wall.fleet.open tasks {id}"));
     }
 
-    if let Some(sel_id) = selected_id {
-        if let Some(task) = rows.iter().find(|t| t.id == sel_id) {
-            ui.add_space(6.0);
-            focused |= show_task_detail_card(
-                ui,
-                state,
-                task,
-                input.data.task_details.get(sel_id),
-                &input.work.decisions,
-                inner_w,
-                out,
-            );
-        }
+    if let Some(idx) = selected_idx {
+        let task = &input.work.tasks[idx];
+        let detail_h = (rem_h - list_h - 8.0).max(120.0);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("wall_fleet_task_detail", task.id.as_str()))
+            .max_height(detail_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                focused = show_task_detail_card(
+                    ui,
+                    state,
+                    task,
+                    input.data.task_details.get(task.id.as_str()),
+                    &input.work.decisions,
+                    (inner_w - 8.0).max(100.0),
+                    out,
+                );
+            });
     }
     focused
 }
@@ -827,8 +1345,8 @@ fn show_task_detail_card(
     decisions: &[FleetDecision],
     inner_w: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
     let offers = detail
         .map(|d| d.offers.clone())
         .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, decisions));
@@ -844,10 +1362,14 @@ fn show_task_detail_card(
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
             ui.label(
-                egui::RichText::new(format!("{} · {}", task.id, task.title))
-                    .font(egui::FontId::monospace(12.0))
-                    .strong()
-                    .color(BRIGHT),
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    clean_single_line(&task.id, 64),
+                    clean_text(&task.title)
+                ))
+                .font(egui::FontId::monospace(12.0))
+                .strong()
+                .color(BRIGHT),
             );
             ui.horizontal_wrapped(|ui| {
                 draw_pill(ui, &task.state, task_state_color(&task.state), FIELD_BG);
@@ -864,7 +1386,7 @@ fn show_task_detail_card(
             });
             if !task.blocked_reason.is_empty() {
                 ui.label(
-                    egui::RichText::new(format!("blocked: {}", task.blocked_reason))
+                    egui::RichText::new(format!("blocked: {}", clean_text(&task.blocked_reason)))
                         .font(egui::FontId::monospace(11.0))
                         .color(ERR_RED),
                 );
@@ -889,12 +1411,14 @@ fn show_task_detail_card(
                 }
                 if offer_button(ui, "Cancel task", &offers.cancel, ERR_RED, RED_BG) {
                     let body = if !offers.cancel_confirm.is_empty() {
-                        offers.cancel_confirm.clone()
+                        clean_text(&offers.cancel_confirm)
                     } else {
                         format!("Cancel task {}? This closes it.", task.id)
                     };
                     state.pending_confirm = Some(PendingConfirm {
-                        title: format!("Cancel {}", task.id),
+                        tab: FleetTab::Tasks,
+                        item_key: ConfirmItemKey::Task(task.id.clone()),
+                        title: format!("Cancel {}", clean_single_line(&task.id, 48)),
                         body,
                         yes_label: "Cancel task".to_string(),
                         verb: format!("wall.task.update {} --state cancelled", task.id),
@@ -905,13 +1429,15 @@ fn show_task_detail_card(
 
             if task.is_open() && task.state != "blocked" {
                 ui.horizontal(|ui| {
+                    let bid = block_reason_input_id(&task.id);
                     let edit = egui::TextEdit::singleline(&mut state.block_reason)
+                        .id(bid)
                         .hint_text("block reason…")
                         .font(egui::FontId::monospace(11.0))
                         .desired_width((inner_w - 110.0).max(80.0))
                         .background_color(FIELD_BG);
                     if ui.add(edit).has_focus() {
-                        focused = true;
+                        focused = Some(bid);
                     }
                     let trimmed = state.block_reason.trim();
                     let can_block = !trimmed.is_empty();
@@ -927,7 +1453,7 @@ fn show_task_detail_card(
                     );
                     if can_block && resp.clicked() {
                         let q = quote_verb_arg(trimmed);
-                        out.push(format!("wall.task.update {} --block --note {q}", task.id));
+                        out.push(format!("wall.task.update {} --block {q}", task.id));
                         state.block_reason.clear();
                     }
                 });
@@ -936,7 +1462,7 @@ fn show_task_detail_card(
             if let Some(d) = detail {
                 if !d.body.is_empty() {
                     ui.label(
-                        egui::RichText::new(&d.body)
+                        egui::RichText::new(clean_text(&d.body))
                             .font(egui::FontId::monospace(11.0))
                             .color(TEXT),
                     );
@@ -960,7 +1486,7 @@ fn show_task_detail_card(
                         .collect::<Vec<_>>()
                         .join(" · ");
                         ui.label(
-                            egui::RichText::new(format!("  {summary}"))
+                            egui::RichText::new(format!("  {}", clean_text(&summary)))
                                 .font(egui::FontId::monospace(10.5))
                                 .color(LABEL),
                         );
@@ -968,7 +1494,7 @@ fn show_task_detail_card(
                 }
                 if !d.deps.is_empty() {
                     ui.label(
-                        egui::RichText::new(format!("deps: {}", d.deps.join(", ")))
+                        egui::RichText::new(format!("deps: {}", clean_text(&d.deps.join(", "))))
                             .font(egui::FontId::monospace(10.5))
                             .color(DESC_TEXT),
                     );
@@ -984,7 +1510,9 @@ fn show_task_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  [{} {}] {}",
-                                n.created_at, n.author, n.body
+                                clean_single_line(&n.created_at, 32),
+                                clean_single_line(&n.author, 32),
+                                clean_text(&n.body)
                             ))
                             .font(egui::FontId::monospace(10.5))
                             .color(TEXT),
@@ -1002,7 +1530,9 @@ fn show_task_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  {} · {} ({})",
-                                a.kind, a.ref_value, a.host
+                                clean_single_line(&a.kind, 24),
+                                clean_single_line(&a.ref_value, 96),
+                                clean_single_line(&a.host, 32)
                             ))
                             .font(egui::FontId::monospace(10.5))
                             .color(LABEL),
@@ -1019,11 +1549,19 @@ fn show_decisions_tab(
     state: &mut FleetPanelState,
     input: &FleetPanelInput<'_>,
     inner_w: f32,
+    avail_h: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
+    let start_y = ui.cursor().top();
     if !input.data.decisions_error.is_empty() {
-        draw_banner(ui, inner_w, &input.data.decisions_error, ERR_RED, RED_BG);
+        draw_banner(
+            ui,
+            inner_w,
+            &clean_text(&input.data.decisions_error),
+            ERR_RED,
+            RED_BG,
+        );
     }
     if !input.work.known && input.work.decisions.is_empty() {
         ui.label(
@@ -1031,45 +1569,32 @@ fn show_decisions_tab(
                 .font(egui::FontId::monospace(11.5))
                 .color(MUTED),
         );
-        return false;
+        return None;
     }
 
-    let needle = state.filter.trim().to_ascii_lowercase();
-    let mut rows: Vec<&FleetDecision> = input
-        .work
-        .decisions
-        .iter()
-        .filter(|d| state.show_answered_decisions || d.is_open())
-        .filter(|d| {
-            needle.is_empty()
-                || d.id.to_ascii_lowercase().contains(&needle)
-                || d.question.to_ascii_lowercase().contains(&needle)
-                || d.item_id.to_ascii_lowercase().contains(&needle)
-                || d.kind.to_ascii_lowercase().contains(&needle)
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        let a_open = u8::from(!a.is_open());
-        let b_open = u8::from(!b.is_open());
-        a_open
-            .cmp(&b_open)
-            .then_with(|| b.blocking.cmp(&a.blocking))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    if rows.is_empty() {
+    state.ensure_decisions_cache(input);
+    let total = state.cache.decisions.len();
+    if total == 0 {
         ui.label(
             egui::RichText::new("No matching decisions.")
                 .font(egui::FontId::monospace(11.5))
                 .color(MUTED),
         );
-        return false;
+        return None;
     }
 
-    let selected_id = input
+    let selected_idx = input
         .selected
-        .filter(|id| rows.iter().any(|d| d.id == *id))
-        .or_else(|| rows.first().map(|d| d.id.as_str()));
+        .and_then(|id| {
+            state
+                .cache
+                .decisions
+                .iter()
+                .copied()
+                .find(|&idx| input.work.decisions[idx].id == id)
+        })
+        .or_else(|| state.cache.decisions.first().copied());
+    let selected_id = selected_idx.map(|idx| input.work.decisions[idx].id.as_str());
 
     if state.last_selected_decision.as_deref() != selected_id {
         state.last_selected_decision = selected_id.map(str::to_string);
@@ -1077,67 +1602,99 @@ fn show_decisions_tab(
         state.decision_answer_text.clear();
     }
 
-    for dec in &rows {
-        let is_selected = selected_id == Some(dec.id.as_str());
-        let row_bg = if is_selected {
-            ACTIVE_ROW_BG
-        } else {
-            NOTICE_BG
-        };
-        let status_col = if dec.is_open() { AMBER } else { OK_GREEN };
-        let resp = egui::Frame::NONE
-            .fill(row_bg)
-            .stroke(egui::Stroke::new(
-                1.0,
-                if is_selected { AMBER } else { HEAD_BORDER },
-            ))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.set_width((inner_w - 16.0).max(80.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                    draw_pill(ui, &dec.status, status_col, FIELD_BG);
-                    if dec.blocking {
-                        draw_pill(ui, "blocking", ERR_RED, RED_BG);
+    let used_h = (ui.cursor().top() - start_y).max(0.0);
+    let rem_h = (avail_h - used_h).max(120.0);
+    let list_natural = (total as f32 * (LIST_ROW_H + 4.0) + 4.0).min(rem_h * 0.40);
+    let list_h = list_natural.max(LIST_ROW_H + 8.0);
+    let row_w = (inner_w - 10.0).max(100.0);
+
+    let mut clicked_id: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_decisions_list")
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            for pos in range {
+                let idx = state.cache.decisions[pos];
+                let dec = &input.work.decisions[idx];
+                let is_selected = selected_id == Some(dec.id.as_str());
+                let row_bg = if is_selected {
+                    ACTIVE_ROW_BG
+                } else {
+                    NOTICE_BG
+                };
+                let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
+                let status_col = if dec.is_open() { AMBER } else { OK_GREEN };
+                ui.push_id(("decision_row", dec.id.as_str()), |ui| {
+                    let (row_rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(row_w, LIST_ROW_H), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui.is_rect_visible(row_rect) {
+                        ui.painter().rect(
+                            row_rect,
+                            egui::CornerRadius::same(4),
+                            row_bg,
+                            egui::Stroke::new(1.0, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(content);
+                        child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+                        draw_pill(&mut child, &dec.status, status_col, FIELD_BG);
+                        if dec.blocking {
+                            draw_pill(&mut child, "blocking", ERR_RED, RED_BG);
+                        }
+                        if !dec.kind.is_empty() {
+                            draw_pill(&mut child, &dec.kind, DESC_TEXT, FIELD_BG);
+                        }
+                        child.label(
+                            egui::RichText::new(clean_single_line(&dec.id, 32))
+                                .font(egui::FontId::monospace(11.0))
+                                .strong()
+                                .color(BRIGHT),
+                        );
+                        let q_budget = mono_char_budget(child.available_width(), 11.0);
+                        child.label(
+                            egui::RichText::new(clean_single_line(&dec.question, q_budget))
+                                .font(egui::FontId::monospace(11.0))
+                                .color(TEXT),
+                        );
                     }
-                    if !dec.kind.is_empty() {
-                        draw_pill(ui, &dec.kind, DESC_TEXT, FIELD_BG);
+                    if resp.clicked() {
+                        clicked_id = Some(dec.id.clone());
                     }
-                    ui.label(
-                        egui::RichText::new(&dec.id)
-                            .font(egui::FontId::monospace(11.0))
-                            .strong()
-                            .color(BRIGHT),
-                    );
-                    ui.label(
-                        egui::RichText::new(&dec.question)
-                            .font(egui::FontId::monospace(11.0))
-                            .color(TEXT),
-                    );
                 });
-            })
-            .response
-            .interact(egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.clicked() {
-            state.pending_confirm = None;
-            out.push(format!("wall.fleet.open decisions {}", dec.id));
-        }
+            }
+        });
+    if let Some(id) = clicked_id {
+        state.pending_confirm = None;
+        out.push(format!("wall.fleet.open decisions {id}"));
     }
 
-    if let Some(sel_id) = selected_id {
-        if let Some(dec) = rows.iter().find(|d| d.id == sel_id) {
-            ui.add_space(6.0);
-            focused |= show_decision_detail_card(
-                ui,
-                state,
-                dec,
-                input.data.decision_details.get(sel_id),
-                inner_w,
-                out,
-            );
-        }
+    if let Some(idx) = selected_idx {
+        let dec = &input.work.decisions[idx];
+        let detail_h = (rem_h - list_h - 8.0).max(120.0);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("wall_fleet_decision_detail", dec.id.as_str()))
+            .max_height(detail_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                focused = show_decision_detail_card(
+                    ui,
+                    state,
+                    dec,
+                    input.data.decision_details.get(dec.id.as_str()),
+                    (inner_w - 8.0).max(100.0),
+                    out,
+                );
+            });
     }
     focused
 }
@@ -1149,8 +1706,8 @@ fn show_decision_detail_card(
     detail: Option<&FleetDecisionDetail>,
     inner_w: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
     let needs = detail
         .map(|d| d.needs.as_str())
         .filter(|s| !s.is_empty())
@@ -1175,10 +1732,14 @@ fn show_decision_detail_card(
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
             ui.label(
-                egui::RichText::new(format!("{} · {}", dec.id, dec.question))
-                    .font(egui::FontId::monospace(12.0))
-                    .strong()
-                    .color(BRIGHT),
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    clean_single_line(&dec.id, 64),
+                    clean_text(&dec.question)
+                ))
+                .font(egui::FontId::monospace(12.0))
+                .strong()
+                .color(BRIGHT),
             );
 
             // Provenance strip: ALWAYS visible (`TASKS.md §5`).
@@ -1213,9 +1774,12 @@ fn show_decision_detail_card(
             if let Some(d) = detail {
                 if !d.recommendation.is_empty() {
                     ui.label(
-                        egui::RichText::new(format!("recommended: {}", d.recommendation))
-                            .font(egui::FontId::monospace(11.0))
-                            .color(OK_GREEN),
+                        egui::RichText::new(format!(
+                            "recommended: {}",
+                            clean_text(&d.recommendation)
+                        ))
+                        .font(egui::FontId::monospace(11.0))
+                        .color(OK_GREEN),
                     );
                 }
                 if !d.options.is_empty() {
@@ -1242,9 +1806,9 @@ fn show_decision_detail_card(
                                 draw_pill(ui, &opt.key, DESC_TEXT, FIELD_BG);
                             }
                             let label = if opt.detail.is_empty() {
-                                opt.label.clone()
+                                clean_text(&opt.label)
                             } else {
-                                format!("{} — {}", opt.label, opt.detail)
+                                format!("{} — {}", clean_text(&opt.label), clean_text(&opt.detail))
                             };
                             ui.label(
                                 egui::RichText::new(label)
@@ -1266,36 +1830,56 @@ fn show_decision_detail_card(
                             ui.set_width((inner_w - 38.0).max(80.0));
                             if !d.chosen_option.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(format!("option: {}", d.chosen_option))
-                                        .font(egui::FontId::monospace(10.5))
-                                        .color(OK_GREEN),
+                                    egui::RichText::new(format!(
+                                        "option: {}",
+                                        clean_single_line(&d.chosen_option, 48)
+                                    ))
+                                    .font(egui::FontId::monospace(10.5))
+                                    .color(OK_GREEN),
                                 );
                             }
                             if !d.answer_verbatim.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(format!("answer: {}", d.answer_verbatim))
-                                        .font(egui::FontId::monospace(11.0))
-                                        .color(BRIGHT),
+                                    egui::RichText::new(format!(
+                                        "answer: {}",
+                                        clean_text(&d.answer_verbatim)
+                                    ))
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(BRIGHT),
                                 );
                             }
                             let mut meta_parts = Vec::new();
                             if !d.answered_by.is_empty() {
-                                meta_parts.push(format!("by {}", d.answered_by));
+                                meta_parts
+                                    .push(format!("by {}", clean_single_line(&d.answered_by, 48)));
                             }
                             if !d.answered_host.is_empty() {
-                                meta_parts.push(format!("on {}", d.answered_host));
+                                meta_parts.push(format!(
+                                    "on {}",
+                                    clean_single_line(&d.answered_host, 48)
+                                ));
                             }
                             if !d.answered_at.is_empty() {
-                                meta_parts.push(format!("at {}", d.answered_at));
+                                meta_parts
+                                    .push(format!("at {}", clean_single_line(&d.answered_at, 48)));
                             }
                             if !d.relayed_from_host.is_empty() {
-                                meta_parts.push(format!("relayed from {}", d.relayed_from_host));
+                                meta_parts.push(format!(
+                                    "relayed from {}",
+                                    clean_single_line(&d.relayed_from_host, 48)
+                                ));
                             }
                             if !d.relayed_msg_ref.is_empty() {
-                                meta_parts.push(format!("msg {}", d.relayed_msg_ref));
+                                meta_parts.push(format!(
+                                    "msg {}",
+                                    clean_single_line(&d.relayed_msg_ref, 48)
+                                ));
                             }
                             if !d.relayed_msg_at.is_empty() {
-                                meta_parts.push(format!("msg_at {}", d.relayed_msg_at));
+                                meta_parts.push(format!(
+                                    "msg_at {}",
+                                    clean_single_line(&d.relayed_msg_at, 48)
+                                ));
                             }
                             if d.recorded_after_fact {
                                 meta_parts.push("recorded_after_fact".to_string());
@@ -1321,7 +1905,9 @@ fn show_decision_detail_card(
                         ui.label(
                             egui::RichText::new(format!(
                                 "  [{} {}] {}",
-                                n.created_at, n.author, n.body
+                                clean_single_line(&n.created_at, 32),
+                                clean_single_line(&n.author, 32),
+                                clean_text(&n.body)
                             ))
                             .font(egui::FontId::monospace(10.5))
                             .color(TEXT),
@@ -1338,13 +1924,15 @@ fn show_decision_detail_card(
                         .font(egui::FontId::monospace(10.5))
                         .color(DESC_TEXT),
                 );
+                let aid = decision_answer_input_id(&dec.id);
                 let edit = egui::TextEdit::singleline(&mut state.decision_answer_text)
+                    .id(aid)
                     .hint_text("verbatim answer text…")
                     .font(egui::FontId::monospace(11.0))
                     .desired_width((inner_w - 30.0).max(80.0))
                     .background_color(FIELD_BG);
                 if ui.add(edit).has_focus() {
-                    focused = true;
+                    focused = Some(aid);
                 }
                 let text = state.decision_answer_text.trim();
                 let can_stage = !text.is_empty();
@@ -1363,14 +1951,15 @@ fn show_decision_detail_card(
                 );
                 if can_stage && btn.clicked() {
                     let opt = state.decision_option.trim();
+                    // Verbatim form: options strictly before `--`, raw operator text after `--`.
                     let verb = if opt.is_empty() {
-                        format!("wall.decision.answer {} {}", dec.id, quote_verb_arg(text))
+                        format!("wall.decision.answer {} -- {}", dec.id, text)
                     } else {
                         format!(
-                            "wall.decision.answer {} --option {} {}",
+                            "wall.decision.answer {} --option {} -- {}",
                             dec.id,
                             quote_verb_arg(opt),
-                            quote_verb_arg(text)
+                            text
                         )
                     };
                     let cli_preview = if opt.is_empty() {
@@ -1384,8 +1973,13 @@ fn show_decision_detail_card(
                         )
                     };
                     state.pending_confirm = Some(PendingConfirm {
-                        title: format!("Stage answer for {}", dec.id),
-                        body: format!("{DECIDE_ANSWER_PERSON_NOTE}\n\n{cli_preview}"),
+                        tab: FleetTab::Decisions,
+                        item_key: ConfirmItemKey::Decision(dec.id.clone()),
+                        title: format!("Stage answer for {}", clean_single_line(&dec.id, 48)),
+                        body: format!(
+                            "{DECIDE_ANSWER_PERSON_NOTE}\n\n{}",
+                            clean_text(&cli_preview)
+                        ),
                         yes_label: "Stage in terminal".to_string(),
                         verb,
                         danger: false,
@@ -1400,6 +1994,8 @@ fn show_sessions_tab(
     ui: &mut egui::Ui,
     state: &mut FleetPanelState,
     input: &FleetPanelInput<'_>,
+    inner_w: f32,
+    avail_h: f32,
     out: &mut Vec<String>,
 ) {
     if !input.data.is_tab_loaded(FleetTab::Sessions) && input.data.sessions.is_empty() {
@@ -1410,22 +2006,9 @@ fn show_sessions_tab(
         );
         return;
     }
-    let needle = state.filter.trim().to_ascii_lowercase();
-    let rows: Vec<_> = input
-        .data
-        .sessions
-        .iter()
-        .filter(|s| {
-            needle.is_empty()
-                || s.session_id.to_ascii_lowercase().contains(&needle)
-                || s.host.to_ascii_lowercase().contains(&needle)
-                || s.agent.to_ascii_lowercase().contains(&needle)
-                || s.project.to_ascii_lowercase().contains(&needle)
-                || s.title.to_ascii_lowercase().contains(&needle)
-                || s.harness.to_ascii_lowercase().contains(&needle)
-        })
-        .collect();
-    if rows.is_empty() {
+    state.ensure_sessions_cache(input);
+    let total = state.cache.sessions.len();
+    if total == 0 {
         ui.label(
             egui::RichText::new("No matching sessions.")
                 .font(egui::FontId::monospace(11.5))
@@ -1434,33 +2017,113 @@ fn show_sessions_tab(
         return;
     }
 
-    for s in rows {
-        let key = s.key();
-        egui::Frame::NONE
-            .fill(NOTICE_BG)
-            .stroke(egui::Stroke::new(1.0, HEAD_BORDER))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                    draw_pill(ui, &s.harness, BLUE_ACCENT, FIELD_BG);
+    let footer_h = if input.data.sessions_omitted > 0 {
+        22.0
+    } else {
+        0.0
+    };
+    let list_h = (avail_h - footer_h).max(60.0);
+    let row_w = (inner_w - 10.0).max(100.0);
+    let mut new_confirm: Option<PendingConfirm> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_sessions_list")
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            for pos in range {
+                let idx = state.cache.sessions[pos];
+                let s = &input.data.sessions[idx];
+                let key = s.key();
+                ui.push_id(("session_row", s.host.as_str(), s.session_id.as_str()), |ui| {
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(row_w, LIST_ROW_H),
+                        egui::Sense::hover(),
+                    );
+                    if !ui.is_rect_visible(row_rect) {
+                        return;
+                    }
+                    ui.painter().rect(
+                        row_rect,
+                        egui::CornerRadius::same(4),
+                        NOTICE_BG,
+                        egui::Stroke::new(1.0, HEAD_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(content)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.set_clip_rect(content);
+                    child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+
+                    draw_pill(&mut child, &s.harness, BLUE_ACCENT, FIELD_BG);
+                    let state_col = if matches!(s.state.as_str(), "running" | "live") {
+                        OK_GREEN
+                    } else {
+                        MUTED
+                    };
                     draw_pill(
-                        ui,
+                        &mut child,
                         if s.state.is_empty() { "—" } else { &s.state },
-                        if s.state == "live" { OK_GREEN } else { MUTED },
+                        state_col,
                         FIELD_BG,
                     );
                     if !s.host.is_empty() {
-                        draw_pill(ui, &s.host, DESC_TEXT, FIELD_BG);
+                        draw_pill(&mut child, &s.host, DESC_TEXT, FIELD_BG);
+                    }
+                    if s.local && !s.session_id.is_empty() {
+                        if s.untracked {
+                            if small_button(&mut child, "Track", OK_GREEN, GREEN_BG) {
+                                out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
+                            }
+                        } else if small_button(&mut child, "Untrack", AMBER, AMBER_BG) {
+                            let running = s.state == "running";
+                            let verb = if running {
+                                format!("wall.fleet.untrack --force {}", quote_verb_arg(&key))
+                            } else {
+                                format!("wall.fleet.untrack {}", quote_verb_arg(&key))
+                            };
+                            let body = if running {
+                                "This session is RUNNING now; untracking requires --force. Transcript files on disk are kept."
+                                    .to_string()
+                            } else {
+                                "Remove this session from tracked agent records (the transcript file on disk is kept)."
+                                    .to_string()
+                            };
+                            new_confirm = Some(PendingConfirm {
+                                tab: FleetTab::Sessions,
+                                item_key: ConfirmItemKey::Session(key.clone()),
+                                title: format!("Untrack session {}", clean_single_line(&key, 48)),
+                                body,
+                                yes_label: "Untrack".to_string(),
+                                verb,
+                                danger: running,
+                            });
+                        }
                     }
                     if !s.agent.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&s.agent)
+                        child.label(
+                            egui::RichText::new(clean_single_line(&s.agent, 28))
                                 .font(egui::FontId::monospace(11.0))
                                 .strong()
                                 .color(BRIGHT),
                         );
+                    }
+                    if !s.tokens_display.is_empty() {
+                        draw_pill(&mut child, &s.tokens_display, MUTED, FIELD_BG);
+                    }
+                    if !s.age.is_empty() {
+                        draw_pill(&mut child, &s.age, MUTED, FIELD_BG);
+                    }
+                    if s.stale {
+                        draw_pill(&mut child, "stale", AMBER, AMBER_BG);
+                    }
+                    if s.untracked {
+                        draw_pill(&mut child, "untracked", AMBER, AMBER_BG);
                     }
                     let summary = if !s.title.is_empty() {
                         &s.title
@@ -1469,43 +2132,17 @@ fn show_sessions_tab(
                     } else {
                         &s.session_id
                     };
-                    ui.label(
-                        egui::RichText::new(summary)
+                    let budget = mono_char_budget(child.available_width(), 11.0);
+                    child.label(
+                        egui::RichText::new(clean_single_line(summary, budget))
                             .font(egui::FontId::monospace(11.0))
                             .color(TEXT),
                     );
-                    if !s.tokens_display.is_empty() {
-                        draw_pill(ui, &s.tokens_display, MUTED, FIELD_BG);
-                    }
-                    if !s.size_display.is_empty() {
-                        draw_pill(ui, &s.size_display, MUTED, FIELD_BG);
-                    }
-                    if !s.age.is_empty() {
-                        draw_pill(ui, &s.age, MUTED, FIELD_BG);
-                    }
-                    if s.stale {
-                        draw_pill(ui, "stale", AMBER, AMBER_BG);
-                    }
-                    if s.untracked {
-                        draw_pill(ui, "untracked", AMBER, AMBER_BG);
-                    }
-                    if s.local && !s.session_id.is_empty() {
-                        if s.untracked {
-                            if small_button(ui, "Track", OK_GREEN, GREEN_BG) {
-                                out.push(format!("wall.fleet.track {}", quote_verb_arg(&key)));
-                            }
-                        } else if small_button(ui, "Untrack", AMBER, AMBER_BG) {
-                            state.pending_confirm = Some(PendingConfirm {
-                                title: format!("Untrack session {key}"),
-                                body: "Remove this session from tracked agent records (the transcript file on disk is kept).".to_string(),
-                                yes_label: "Untrack".to_string(),
-                                verb: format!("wall.fleet.untrack {}", quote_verb_arg(&key)),
-                                danger: false,
-                            });
-                        }
-                    }
                 });
-            });
+            }
+        });
+    if let Some(c) = new_confirm {
+        state.pending_confirm = Some(c);
     }
     if input.data.sessions_omitted > 0 {
         ui.label(
@@ -1524,18 +2161,19 @@ fn show_friction_tab(
     state: &mut FleetPanelState,
     input: &FleetPanelInput<'_>,
     inner_w: f32,
+    avail_h: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
+    let start_y = ui.cursor().top();
     if !input.data.is_tab_loaded(FleetTab::Friction) && input.data.friction.is_empty() {
         ui.label(
             egui::RichText::new("Loading friction…")
                 .font(egui::FontId::monospace(11.5))
                 .color(MUTED),
         );
-        return false;
+        return None;
     }
-    let needle = state.filter.trim().to_ascii_lowercase();
 
     // Inline resolve note box for local open friction rows.
     ui.horizontal(|ui| {
@@ -1544,13 +2182,15 @@ fn show_friction_tab(
                 .font(egui::FontId::monospace(10.5))
                 .color(DESC_TEXT),
         );
+        let fid = friction_note_input_id();
         let edit = egui::TextEdit::singleline(&mut state.friction_note)
+            .id(fid)
             .hint_text("how it was fixed…")
             .font(egui::FontId::monospace(11.0))
             .desired_width((inner_w - 110.0).max(80.0))
             .background_color(FIELD_BG);
         if ui.add(edit).has_focus() {
-            focused = true;
+            focused = Some(fid);
         }
     });
 
@@ -1563,110 +2203,191 @@ fn show_friction_tab(
         return focused;
     }
 
-    for host in &input.data.friction {
-        let is_local = host.local;
-        ui.label(
-            egui::RichText::new(if is_local {
-                format!("{} (local)", host.host)
-            } else {
-                host.host.clone()
-            })
-            .font(egui::FontId::monospace(11.5))
-            .strong()
-            .color(BRIGHT),
-        );
-        if !host.error.is_empty() {
-            draw_banner(ui, inner_w, &host.error, ERR_RED, RED_BG);
-        }
-        let mut rows: Vec<_> = host
-            .entries
-            .iter()
-            .filter(|r| {
-                needle.is_empty()
-                    || r.summary.to_ascii_lowercase().contains(&needle)
-                    || r.kind.to_ascii_lowercase().contains(&needle)
-                    || r.id.to_string().contains(&needle)
-            })
-            .collect();
-        rows.sort_by_key(|r| (u8::from(!r.is_open()), std::cmp::Reverse(r.votes), r.id));
+    state.ensure_friction_cache(input);
+    let total = state.cache.friction.len();
+    let used_h = (ui.cursor().top() - start_y).max(0.0);
+    let list_h = (avail_h - used_h - 4.0).max(60.0);
+    let row_w = (inner_w - 10.0).max(100.0);
+    let mut new_confirm: Option<PendingConfirm> = None;
+    let mut clear_note = false;
+    let note_trimmed = state.friction_note.trim().to_string();
 
-        for r in rows {
-            egui::Frame::NONE
-                .fill(NOTICE_BG)
-                .stroke(egui::Stroke::new(1.0, HEAD_BORDER))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                        draw_pill(
-                            ui,
-                            &format!("#{}", r.id),
-                            if r.is_open() { AMBER } else { MUTED },
-                            FIELD_BG,
-                        );
-                        draw_pill(ui, &r.kind, DESC_TEXT, FIELD_BG);
-                        draw_pill(ui, &format!("+{}", r.votes), BLUE_ACCENT, FIELD_BG);
-                        ui.label(
-                            egui::RichText::new(&r.summary)
-                                .font(egui::FontId::monospace(11.0))
-                                .color(if r.is_open() { TEXT } else { MUTED }),
-                        );
-                        if !r.links.is_empty() {
+    egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_friction_list")
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            for pos in range {
+                match state.cache.friction[pos] {
+                    FrictionDisplayItem::HostHeader(hi) => {
+                        let host = &input.data.friction[hi];
+                        ui.push_id(("friction_host", host.host.as_str()), |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, LIST_ROW_H),
+                                egui::Sense::hover(),
+                            );
+                            if !ui.is_rect_visible(rect) {
+                                return;
+                            }
+                            let label = if host.local {
+                                format!("{} (local)", clean_single_line(&host.host, 40))
+                            } else {
+                                clean_single_line(&host.host, 40)
+                            };
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child.label(
+                                egui::RichText::new(label)
+                                    .font(egui::FontId::monospace(11.5))
+                                    .strong()
+                                    .color(BRIGHT),
+                            );
+                        });
+                    }
+                    FrictionDisplayItem::HostError(hi) => {
+                        let host = &input.data.friction[hi];
+                        ui.push_id(("friction_err", host.host.as_str()), |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, LIST_ROW_H),
+                                egui::Sense::hover(),
+                            );
+                            if !ui.is_rect_visible(rect) {
+                                return;
+                            }
+                            ui.painter().rect_filled(rect, egui::CornerRadius::same(3), RED_BG);
+                            let content = rect.shrink2(egui::vec2(6.0, 3.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(content)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            let budget = mono_char_budget(content.width(), 10.5);
+                            child.label(
+                                egui::RichText::new(clean_single_line(&host.error, budget))
+                                    .font(egui::FontId::monospace(10.5))
+                                    .color(ERR_RED),
+                            );
+                        });
+                    }
+                    FrictionDisplayItem::Entry(hi, ei) => {
+                        let host = &input.data.friction[hi];
+                        let r = &host.entries[ei];
+                        let is_local = host.local;
+                        ui.push_id(("friction_row", host.host.as_str(), r.id), |ui| {
+                            let (row_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, LIST_ROW_H),
+                                egui::Sense::hover(),
+                            );
+                            if !ui.is_rect_visible(row_rect) {
+                                return;
+                            }
+                            ui.painter().rect(
+                                row_rect,
+                                egui::CornerRadius::same(4),
+                                NOTICE_BG,
+                                egui::Stroke::new(1.0, HEAD_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(content)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child.set_clip_rect(content);
+                            child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+
                             draw_pill(
-                                ui,
-                                &format!("links: {}", r.links.join(",")),
-                                MUTED,
+                                &mut child,
+                                &format!("#{}", r.id),
+                                if r.is_open() { AMBER } else { MUTED },
                                 FIELD_BG,
                             );
-                        }
-                        if !r.resolution.is_empty() {
-                            draw_pill(ui, &r.resolution, OK_GREEN, GREEN_BG);
-                        }
-                        if is_local && r.is_open() {
-                            let note = state.friction_note.trim();
-                            let can_resolve = !note.is_empty();
-                            let resp = ui.add_enabled(
-                                can_resolve,
-                                egui::Button::new(
-                                    egui::RichText::new("Resolve")
-                                        .font(egui::FontId::monospace(10.5))
-                                        .color(if can_resolve { OK_GREEN } else { MUTED }),
-                                )
-                                .fill(if can_resolve { GREEN_BG } else { FIELD_BG })
-                                .stroke(egui::Stroke::new(1.0, BORDER)),
-                            );
-                            if can_resolve && resp.clicked() {
-                                let verb = format!(
-                                    "wall.friction.resolve {} {}",
-                                    r.id,
-                                    quote_verb_arg(note)
+                            draw_pill(&mut child, &r.kind, DESC_TEXT, FIELD_BG);
+                            draw_pill(&mut child, &format!("+{}", r.votes), BLUE_ACCENT, FIELD_BG);
+                            if is_local && r.is_open() {
+                                let can_resolve = !note_trimmed.is_empty();
+                                let resp = child.add_enabled(
+                                    can_resolve,
+                                    egui::Button::new(
+                                        egui::RichText::new("Resolve")
+                                            .font(egui::FontId::monospace(10.5))
+                                            .color(if can_resolve { OK_GREEN } else { MUTED }),
+                                    )
+                                    .fill(if can_resolve { GREEN_BG } else { FIELD_BG })
+                                    .stroke(egui::Stroke::new(1.0, BORDER)),
                                 );
-                                if !r.links.is_empty() {
-                                    state.pending_confirm = Some(PendingConfirm {
-                                        title: format!("Resolve #{} (linked across hosts)", r.id),
-                                        body: format!(
-                                            "Linked records: {}. Resolving locally with note: {note}",
-                                            r.links.join(", ")
-                                        ),
-                                        yes_label: "Resolve".to_string(),
-                                        verb,
-                                        danger: false,
-                                    });
-                                } else {
-                                    out.push(verb);
-                                    state.friction_note.clear();
+                                if can_resolve && resp.clicked() {
+                                    let verb = format!(
+                                        "wall.friction.resolve {} {}",
+                                        r.id,
+                                        quote_verb_arg(&note_trimmed)
+                                    );
+                                    if !r.links.is_empty() {
+                                        new_confirm = Some(PendingConfirm {
+                                            tab: FleetTab::Friction,
+                                            item_key: ConfirmItemKey::Friction(r.id),
+                                            title: format!(
+                                                "Resolve #{} (linked across hosts)",
+                                                r.id
+                                            ),
+                                            body: format!(
+                                                "Linked records: {}. Resolving locally with note: {}",
+                                                clean_text(&r.links.join(", ")),
+                                                clean_text(&note_trimmed)
+                                            ),
+                                            yes_label: "Resolve".to_string(),
+                                            verb,
+                                            danger: false,
+                                        });
+                                    } else {
+                                        out.push(verb);
+                                        clear_note = true;
+                                    }
                                 }
                             }
-                        }
-                    });
-                });
-        }
+                            if !r.links.is_empty() {
+                                draw_pill(
+                                    &mut child,
+                                    &format!("links:{}", r.links.len()),
+                                    MUTED,
+                                    FIELD_BG,
+                                );
+                            }
+                            if !r.resolution.is_empty() {
+                                draw_pill(&mut child, &r.resolution, OK_GREEN, GREEN_BG);
+                            }
+                            let budget = mono_char_budget(child.available_width(), 11.0);
+                            child.label(
+                                egui::RichText::new(clean_single_line(&r.summary, budget))
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(if r.is_open() { TEXT } else { MUTED }),
+                            );
+                        });
+                    }
+                }
+            }
+        });
+    if clear_note {
+        state.friction_note.clear();
+    }
+    if let Some(c) = new_confirm {
+        state.pending_confirm = Some(c);
     }
     focused
 }
 
-fn show_history_tab(ui: &mut egui::Ui, state: &FleetPanelState, input: &FleetPanelInput<'_>) {
+fn show_history_tab(
+    ui: &mut egui::Ui,
+    state: &mut FleetPanelState,
+    input: &FleetPanelInput<'_>,
+    inner_w: f32,
+    avail_h: f32,
+) {
     if !input.data.is_tab_loaded(FleetTab::History) && input.data.history.is_empty() {
         ui.label(
             egui::RichText::new("Loading command history…")
@@ -1675,20 +2396,9 @@ fn show_history_tab(ui: &mut egui::Ui, state: &FleetPanelState, input: &FleetPan
         );
         return;
     }
-    let needle = state.filter.trim().to_ascii_lowercase();
-    let rows: Vec<_> = input
-        .data
-        .history
-        .iter()
-        .filter(|h| {
-            needle.is_empty()
-                || h.command_line.to_ascii_lowercase().contains(&needle)
-                || h.host.to_ascii_lowercase().contains(&needle)
-                || h.agent.to_ascii_lowercase().contains(&needle)
-                || h.error.to_ascii_lowercase().contains(&needle)
-        })
-        .collect();
-    if rows.is_empty() {
+    state.ensure_history_cache(input);
+    let total = state.cache.history.len();
+    if total == 0 {
         ui.label(
             egui::RichText::new("No command history.")
                 .font(egui::FontId::monospace(11.5))
@@ -1697,44 +2407,71 @@ fn show_history_tab(ui: &mut egui::Ui, state: &FleetPanelState, input: &FleetPan
         return;
     }
 
-    for h in rows {
-        let code_col = if h.exit_code == 0 { OK_GREEN } else { ERR_RED };
-        egui::Frame::NONE
-            .fill(NOTICE_BG)
-            .stroke(egui::Stroke::new(1.0, HEAD_BORDER))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    let row_w = (inner_w - 10.0).max(100.0);
+    egui::ScrollArea::vertical()
+        .id_salt("wall_fleet_history_list")
+        .max_height(avail_h.max(60.0))
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            for pos in range {
+                let idx = state.cache.history[pos];
+                let h = &input.data.history[idx];
+                let code_col = if h.exit_code == 0 { OK_GREEN } else { ERR_RED };
+                ui.push_id(("history_row", idx, h.at.as_str()), |ui| {
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(row_w, LIST_ROW_H), egui::Sense::hover());
+                    if !ui.is_rect_visible(row_rect) {
+                        return;
+                    }
+                    ui.painter().rect(
+                        row_rect,
+                        egui::CornerRadius::same(4),
+                        NOTICE_BG,
+                        egui::Stroke::new(1.0, HEAD_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    let content = row_rect.shrink2(egui::vec2(6.0, 3.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(content)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.set_clip_rect(content);
+                    child.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+
                     if !h.age.is_empty() {
-                        draw_pill(ui, &h.age, MUTED, FIELD_BG);
+                        draw_pill(&mut child, &h.age, MUTED, FIELD_BG);
                     }
                     if !h.host.is_empty() {
-                        draw_pill(ui, &h.host, DESC_TEXT, FIELD_BG);
+                        draw_pill(&mut child, &h.host, DESC_TEXT, FIELD_BG);
                     }
                     if !h.agent.is_empty() {
-                        draw_pill(ui, &h.agent, BLUE_ACCENT, FIELD_BG);
+                        draw_pill(&mut child, &h.agent, BLUE_ACCENT, FIELD_BG);
                     }
-                    draw_pill(ui, &format!("exit {}", h.exit_code), code_col, FIELD_BG);
-                    if !h.duration.is_empty() {
-                        draw_pill(ui, &h.duration, MUTED, FIELD_BG);
-                    }
-                    ui.label(
-                        egui::RichText::new(&h.command_line)
-                            .font(egui::FontId::monospace(11.0))
-                            .color(TEXT),
+                    draw_pill(
+                        &mut child,
+                        &format!("exit {}", h.exit_code),
+                        code_col,
+                        FIELD_BG,
                     );
-                    if !h.error.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&h.error)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(ERR_RED),
-                        );
+                    if !h.duration.is_empty() {
+                        draw_pill(&mut child, &h.duration, MUTED, FIELD_BG);
                     }
+                    let text = if h.error.is_empty() {
+                        h.command_line.as_str()
+                    } else {
+                        h.error.as_str()
+                    };
+                    let budget = mono_char_budget(child.available_width(), 11.0);
+                    child.label(
+                        egui::RichText::new(clean_single_line(text, budget))
+                            .font(egui::FontId::monospace(11.0))
+                            .color(if h.error.is_empty() { TEXT } else { ERR_RED }),
+                    );
                 });
-            });
-    }
+            }
+        });
 }
 
 fn show_data_tab(
@@ -1743,8 +2480,8 @@ fn show_data_tab(
     input: &FleetPanelInput<'_>,
     inner_w: f32,
     out: &mut Vec<String>,
-) -> bool {
-    let mut focused = false;
+) -> Option<egui::Id> {
+    let mut focused = None;
     // Local maintenance actions bar
     ui.horizontal_wrapped(|ui| {
         if small_button(ui, "Back up", OK_GREEN, GREEN_BG) {
@@ -1755,14 +2492,21 @@ fn show_data_tab(
                 .font(egui::FontId::monospace(10.5))
                 .color(DESC_TEXT),
         );
+        let pid = prune_days_input_id();
         let edit = egui::TextEdit::singleline(&mut state.prune_days)
+            .id(pid)
             .font(egui::FontId::monospace(11.0))
             .desired_width(44.0)
             .background_color(FIELD_BG);
         if ui.add(edit).has_focus() {
-            focused = true;
+            focused = Some(pid);
         }
-        let days = state.prune_days.trim().parse::<u32>().ok().filter(|&d| d > 0);
+        let days = state
+            .prune_days
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| d > 0);
         let resp = ui.add_enabled(
             days.is_some(),
             egui::Button::new(
@@ -1775,14 +2519,18 @@ fn show_data_tab(
         );
         if let Some(d) = days {
             if resp.clicked() {
-                state.pending_confirm = Some(PendingConfirm {
-                    title: format!("Prune old fleet data (> {d} days)"),
-                    body: format!("Delete ended session logs and old records older than {d} days on this host?"),
-                    yes_label: "Prune".to_string(),
-                    verb: format!("wall.fleet.prune {d}"),
-                    danger: true,
-                });
+                // Run a dry-run first so the confirmation quotes what will actually be deleted.
+                state.waiting_prune_dry_run = Some(d);
+                state.pending_confirm = None;
+                out.push(format!("wall.fleet.prune {d} --dry-run"));
             }
+        }
+        if let Some(d) = state.waiting_prune_dry_run {
+            ui.label(
+                egui::RichText::new(format!("running prune >{d}d dry-run…"))
+                    .font(egui::FontId::monospace(10.5))
+                    .color(AMBER),
+            );
         }
     });
 
@@ -1805,7 +2553,7 @@ fn show_data_tab(
 
     let needle = state.filter.trim().to_ascii_lowercase();
     let mut current_collapsed = false;
-    for line in &input.data.data {
+    for (idx, line) in input.data.data.iter().enumerate() {
         match line {
             FleetDataLine::Host {
                 name,
@@ -1819,21 +2567,28 @@ fn show_data_tab(
                 let arrow = if collapsed { "▸" } else { "▾" };
                 let suffix = if *local { " (local)" } else { "" };
                 let fg = if *reachable { BRIGHT } else { ERR_RED };
-                ui.horizontal_wrapped(|ui| {
-                    if small_button(ui, &format!("{arrow} {name}{suffix}"), fg, BTN_ON_BG) {
-                        if collapsed {
-                            state.collapsed_hosts.remove(&key);
-                        } else {
-                            state.collapsed_hosts.insert(key);
+                ui.push_id(("data_host", name.as_str(), idx), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if small_button(
+                            ui,
+                            &format!("{arrow} {}{suffix}", clean_single_line(name, 40)),
+                            fg,
+                            BTN_ON_BG,
+                        ) {
+                            if collapsed {
+                                state.collapsed_hosts.remove(&key);
+                            } else {
+                                state.collapsed_hosts.insert(key);
+                            }
                         }
-                    }
-                    if !note.is_empty() {
-                        ui.label(
-                            egui::RichText::new(note)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(DESC_TEXT),
-                        );
-                    }
+                        if !note.is_empty() {
+                            ui.label(
+                                egui::RichText::new(clean_single_line(note, 80))
+                                    .font(egui::FontId::monospace(10.5))
+                                    .color(DESC_TEXT),
+                            );
+                        }
+                    });
                 });
             }
             FleetDataLine::Heading { title, summary } => {
@@ -1843,7 +2598,7 @@ fn show_data_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new(title)
+                        egui::RichText::new(clean_single_line(title, 64))
                             .font(egui::FontId::monospace(11.0))
                             .strong()
                             .color(LABEL),
@@ -1874,7 +2629,7 @@ fn show_data_tab(
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(name)
+                                egui::RichText::new(clean_single_line(name, 64))
                                     .font(egui::FontId::monospace(11.0))
                                     .color(if *top { BRIGHT } else { TEXT }),
                             );
@@ -1883,7 +2638,7 @@ fn show_data_tab(
                             }
                             if !detail.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(detail)
+                                    egui::RichText::new(clean_single_line(detail, 96))
                                         .font(egui::FontId::monospace(10.0))
                                         .color(DESC_TEXT),
                                 );
@@ -1900,7 +2655,7 @@ fn show_data_tab(
                     continue;
                 }
                 ui.label(
-                    egui::RichText::new(format!("  {text}"))
+                    egui::RichText::new(format!("  {}", clean_text(text)))
                         .font(egui::FontId::monospace(10.5))
                         .color(AMBER),
                 );
@@ -1935,7 +2690,7 @@ fn show_usage_tab(
 
     let needle = state.filter.trim().to_ascii_lowercase();
     let mut current_collapsed = false;
-    for line in &input.data.usage {
+    for (idx, line) in input.data.usage.iter().enumerate() {
         match line {
             FleetUsageLine::Host {
                 name,
@@ -1954,21 +2709,28 @@ fn show_usage_tab(
                 } else {
                     BRIGHT
                 };
-                ui.horizontal_wrapped(|ui| {
-                    if small_button(ui, &format!("{arrow} {name}"), fg, BTN_ON_BG) {
-                        if collapsed {
-                            state.collapsed_hosts.remove(&key);
-                        } else {
-                            state.collapsed_hosts.insert(key);
+                ui.push_id(("usage_host", name.as_str(), idx), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if small_button(
+                            ui,
+                            &format!("{arrow} {}", clean_single_line(name, 40)),
+                            fg,
+                            BTN_ON_BG,
+                        ) {
+                            if collapsed {
+                                state.collapsed_hosts.remove(&key);
+                            } else {
+                                state.collapsed_hosts.insert(key);
+                            }
                         }
-                    }
-                    if !note.is_empty() {
-                        ui.label(
-                            egui::RichText::new(note)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(if *warn { AMBER } else { DESC_TEXT }),
-                        );
-                    }
+                        if !note.is_empty() {
+                            ui.label(
+                                egui::RichText::new(clean_single_line(note, 80))
+                                    .font(egui::FontId::monospace(10.5))
+                                    .color(if *warn { AMBER } else { DESC_TEXT }),
+                            );
+                        }
+                    });
                 });
             }
             FleetUsageLine::Heading { title, summary } => {
@@ -1978,7 +2740,7 @@ fn show_usage_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new(title)
+                        egui::RichText::new(clean_single_line(title, 64))
                             .font(egui::FontId::monospace(11.0))
                             .strong()
                             .color(LABEL),
@@ -2012,7 +2774,7 @@ fn show_usage_tab(
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(label)
+                                egui::RichText::new(clean_single_line(label, 64))
                                     .font(egui::FontId::monospace(11.0))
                                     .color(BRIGHT),
                             );
@@ -2046,7 +2808,7 @@ fn show_usage_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(14.0);
                     ui.label(
-                        egui::RichText::new(name)
+                        egui::RichText::new(clean_single_line(name, 64))
                             .font(egui::FontId::monospace(11.0))
                             .color(TEXT),
                     );
@@ -2055,7 +2817,7 @@ fn show_usage_tab(
                     }
                     if !detail.is_empty() {
                         ui.label(
-                            egui::RichText::new(detail)
+                            egui::RichText::new(clean_single_line(detail, 96))
                                 .font(egui::FontId::monospace(10.0))
                                 .color(DESC_TEXT),
                         );
@@ -2067,7 +2829,7 @@ fn show_usage_tab(
                     continue;
                 }
                 ui.label(
-                    egui::RichText::new(format!("  {text}"))
+                    egui::RichText::new(format!("  {}", clean_text(text)))
                         .font(egui::FontId::monospace(10.5))
                         .color(if *bad { ERR_RED } else { AMBER }),
                 );
@@ -2247,7 +3009,7 @@ pub(crate) mod test_fixtures {
             local: true,
             session_id: "sess-1".to_string(),
             harness: "agy".to_string(),
-            state: "live".to_string(),
+            state: "running".to_string(),
             agent: "wall-ui-agy".to_string(),
             project: "glyph3d-rs".to_string(),
             title: "Fleet panel".to_string(),
@@ -2351,6 +3113,32 @@ mod tests {
         out
     }
 
+    fn click_point(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        w: f32,
+        h: f32,
+        state: &mut FleetPanelState,
+        input: &FleetPanelInput<'_>,
+        verbs: &mut Vec<String>,
+    ) {
+        for pressed in [true, false] {
+            let mut raw = raw_viewport(w, h);
+            raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = run_headless(ctx, raw, |ctx| {
+                let _ = show(ctx, state, input, verbs);
+            });
+        }
+    }
+
     #[test]
     fn all_seven_tabs_render_on_frame_zero_and_clicking_tab_emits_fleet_open() {
         let ctx = make_ctx();
@@ -2368,6 +3156,8 @@ mod tests {
                 placement: &placement,
                 work: &work,
                 data: &data,
+                work_gen: 1,
+                data_gen: 1,
                 selected: None,
                 dock_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(760.0, 0.0),
@@ -2400,6 +3190,8 @@ mod tests {
             placement: &placement,
             work: &work,
             data: &data,
+            work_gen: 1,
+            data_gen: 1,
             selected: None,
             dock_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(760.0, 0.0),
@@ -2412,29 +3204,7 @@ mod tests {
             let _ = show(ctx, &mut state, &input, &mut verbs);
         });
         let dec_pos = state.tab_rects["decisions"].center();
-        let mut press = raw_viewport(1280.0, 800.0);
-        press.events = vec![
-            egui::Event::PointerMoved(dec_pos),
-            egui::Event::PointerButton {
-                pos: dec_pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        let _ = run_headless(&ctx, press, |ctx| {
-            let _ = show(ctx, &mut state, &input, &mut verbs);
-        });
-        let mut release = raw_viewport(1280.0, 800.0);
-        release.events = vec![egui::Event::PointerButton {
-            pos: dec_pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }];
-        let _ = run_headless(&ctx, release, |ctx| {
-            let _ = show(ctx, &mut state, &input, &mut verbs);
-        });
+        click_point(&ctx, dec_pos, 1280.0, 800.0, &mut state, &input, &mut verbs);
         assert!(
             verbs.iter().any(|v| v == "wall.fleet.open decisions"),
             "expected tab click to emit wall.fleet.open decisions, got {verbs:?}"
@@ -2451,6 +3221,8 @@ mod tests {
             placement: &placement,
             work: &work,
             data: &data,
+            work_gen: 1,
+            data_gen: 1,
             selected: None,
             dock_rect: None,
             platform: Platform::Mac,
@@ -2465,7 +3237,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_provenance_always_rendered_and_destructive_or_staged_actions_require_confirm() {
+    fn decision_provenance_always_rendered_and_verbatim_stage_answer_uses_double_dash() {
         let ctx = make_ctx();
         let (work, data) = sample_work_and_data();
 
@@ -2484,6 +3256,8 @@ mod tests {
             placement: &placement,
             work: &work,
             data: &data,
+            work_gen: 1,
+            data_gen: 1,
             selected: Some("monolith1-d10"),
             dock_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(700.0, 0.0),
@@ -2519,8 +3293,9 @@ mod tests {
             );
         }
 
-        // 2. Open decision: select `monolith1-d17`, fill option + verbatim answer, then click
-        //    "Stage answer" -> opens PendingConfirm with person-proof note (no verb emitted yet).
+        // 2. Open decision: select `monolith1-d17`, fill option + verbatim text containing quotes,
+        //    backslashes, leading `-`, and `--option` -> click "Stage answer" -> PendingConfirm
+        //    emits `wall.decision.answer <id> --option <key> -- <verbatim>` untouched.
         let open_input = FleetPanelInput {
             selected: Some("monolith1-d17"),
             ..input
@@ -2528,8 +3303,9 @@ mod tests {
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             let _ = show(ctx, &mut state, &open_input, &mut verbs);
         });
+        let tricky = "-leading \"quoted\" \\path --option B";
         state.decision_option = "A".to_string();
-        state.decision_answer_text = "Option A stands".to_string();
+        state.decision_answer_text = tricky.to_string();
         let out2 = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             let _ = show(ctx, &mut state, &open_input, &mut verbs);
         });
@@ -2542,21 +3318,15 @@ mod tests {
             }
         }
         let stage_pos = stage_btn_rect.expect("Stage answer button").center();
-        for pressed in [true, false] {
-            let mut raw = raw_viewport(1280.0, 820.0);
-            raw.events = vec![
-                egui::Event::PointerMoved(stage_pos),
-                egui::Event::PointerButton {
-                    pos: stage_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ];
-            let _ = run_headless(&ctx, raw, |ctx| {
-                let _ = show(ctx, &mut state, &open_input, &mut verbs);
-            });
-        }
+        click_point(
+            &ctx,
+            stage_pos,
+            1280.0,
+            820.0,
+            &mut state,
+            &open_input,
+            &mut verbs,
+        );
         assert!(
             verbs.is_empty(),
             "Stage answer must confirm before emitting verb: {verbs:?}"
@@ -2565,13 +3335,354 @@ mod tests {
             .pending_confirm
             .as_ref()
             .expect("Stage answer must open PendingConfirm");
+        assert_eq!(confirm.tab, FleetTab::Decisions);
+        assert_eq!(
+            confirm.item_key,
+            ConfirmItemKey::Decision("monolith1-d17".to_string())
+        );
         assert!(confirm.body.contains(DECIDE_ANSWER_PERSON_NOTE));
-        assert!(confirm
-            .body
-            .contains("agent decide answer --option=A -- monolith1-d17"));
         assert_eq!(
             confirm.verb,
-            "wall.decision.answer monolith1-d17 --option A \"Option A stands\""
+            format!("wall.decision.answer monolith1-d17 --option A -- {tricky}")
         );
+    }
+
+    /// P1 + P2: A focused decision answer TextEdit keeps focus across a feed refresh that prepends
+    /// new rows above it (never dropping `wants_keyboard` into a terminal), and `blur()` releases
+    /// focus from EVERY TextEdit in the panel (filter, block_reason, decision_answer, friction_note,
+    /// prune_days).
+    #[test]
+    fn focused_answer_keeps_focus_when_rows_arrive_and_blur_releases_every_field() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let mut state = FleetPanelState::default();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Decisions,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = Some(egui::Rect::from_min_size(
+            egui::pos2(700.0, 0.0),
+            egui::vec2(580.0, 820.0),
+        ));
+        let mut verbs = Vec::new();
+        let input1 = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            selected: Some("monolith1-d17"),
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &input1, &mut verbs);
+        });
+
+        // Focus the decision answer field explicitly by its stable ID.
+        let answer_id = decision_answer_input_id("monolith1-d17");
+        ctx.memory_mut(|m| m.request_focus(answer_id));
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            assert!(
+                show(ctx, &mut state, &input1, &mut verbs),
+                "decision answer field must claim keyboard focus"
+            );
+        });
+
+        // A feed refresh prepends two brand-new blocking decisions ahead of `monolith1-d17`.
+        work.decisions.insert(
+            0,
+            FleetDecision {
+                id: "monolith1-d01".to_string(),
+                item_id: "monolith1-t8".to_string(),
+                kind: "design".to_string(),
+                blocking: true,
+                question: "Brand new urgent decision?".to_string(),
+                status: "open".to_string(),
+            },
+        );
+        work.decisions.insert(
+            1,
+            FleetDecision {
+                id: "monolith1-d02".to_string(),
+                item_id: "monolith1-t8".to_string(),
+                kind: "design".to_string(),
+                blocking: true,
+                question: "Second urgent decision?".to_string(),
+                status: "open".to_string(),
+            },
+        );
+        let input2 = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 2,
+            data_gen: 1,
+            selected: Some("monolith1-d17"),
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            assert!(
+                show(ctx, &mut state, &input2, &mut verbs),
+                "adding new decision rows mid-typing MUST NOT drop focus from decision answer"
+            );
+        });
+        assert!(ctx.memory(|m| m.has_focus(answer_id)));
+
+        // P2: `blur()` must surrender focus on EVERY text field in the Fleet panel.
+        let all_fields = [
+            (FleetTab::Decisions, Some("monolith1-d17"), answer_id),
+            (
+                FleetTab::Tasks,
+                Some("monolith1-t8"),
+                block_reason_input_id("monolith1-t8"),
+            ),
+            (FleetTab::Tasks, Some("monolith1-t8"), filter_input_id()),
+            (FleetTab::Friction, None, friction_note_input_id()),
+            (FleetTab::Data, None, prune_days_input_id()),
+        ];
+        for (tab, sel, field_id) in all_fields {
+            let p = FleetPanelPlacement {
+                open: true,
+                side: PanelSide::Right,
+                tab,
+                ..FleetPanelPlacement::default()
+            };
+            let inp = FleetPanelInput {
+                placement: &p,
+                work: &work,
+                data: &data,
+                work_gen: 2,
+                data_gen: 1,
+                selected: sel,
+                dock_rect: dock,
+                platform: Platform::Mac,
+            };
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+                let _ = show(ctx, &mut state, &inp, &mut verbs);
+            });
+            ctx.memory_mut(|m| m.request_focus(field_id));
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+                assert!(
+                    show(ctx, &mut state, &inp, &mut verbs),
+                    "field {field_id:?} on {tab:?} should have focus"
+                );
+            });
+            state.blur();
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+                assert!(
+                    !show(ctx, &mut state, &inp, &mut verbs),
+                    "blur() must surrender focus from {field_id:?} on {tab:?}"
+                );
+            });
+            assert!(!ctx.memory(|m| m.has_focus(field_id)));
+        }
+    }
+
+    /// P4: `PendingConfirm` is tied to its item key and drops automatically when the item closes,
+    /// selection moves, or the active tab changes.
+    #[test]
+    fn pending_confirm_drops_when_item_closes_or_selection_or_tab_changes() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let mut state = FleetPanelState {
+            pending_confirm: Some(PendingConfirm {
+                tab: FleetTab::Decisions,
+                item_key: ConfirmItemKey::Decision("monolith1-d17".to_string()),
+                title: "Stage answer".to_string(),
+                body: "confirm".to_string(),
+                yes_label: "Stage".to_string(),
+                verb: "wall.decision.answer monolith1-d17 -- yes".to_string(),
+                danger: false,
+            }),
+            ..FleetPanelState::default()
+        };
+        let dock = Some(egui::Rect::from_min_size(
+            egui::pos2(700.0, 0.0),
+            egui::vec2(580.0, 820.0),
+        ));
+        let p_dec = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Decisions,
+            ..FleetPanelPlacement::default()
+        };
+        let mut verbs = Vec::new();
+        // While open & selected, confirm survives.
+        let inp = FleetPanelInput {
+            placement: &p_dec,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            selected: Some("monolith1-d17"),
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &inp, &mut verbs);
+        });
+        assert!(state.pending_confirm.is_some());
+
+        // Selection moves to another decision -> confirm drops.
+        let inp_other = FleetPanelInput {
+            selected: Some("monolith1-d10"),
+            ..inp
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &inp_other, &mut verbs);
+        });
+        assert!(state.pending_confirm.is_none());
+
+        // Restore confirm, then close the decision on the server -> confirm drops.
+        state.pending_confirm = Some(PendingConfirm {
+            tab: FleetTab::Decisions,
+            item_key: ConfirmItemKey::Decision("monolith1-d17".to_string()),
+            title: "Stage answer".to_string(),
+            body: "confirm".to_string(),
+            yes_label: "Stage".to_string(),
+            verb: "wall.decision.answer monolith1-d17 -- yes".to_string(),
+            danger: false,
+        });
+        work.decisions[0].status = "answered".to_string();
+        let inp_closed = FleetPanelInput {
+            placement: &p_dec,
+            work: &work,
+            data: &data,
+            work_gen: 2,
+            data_gen: 1,
+            selected: Some("monolith1-d17"),
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &inp_closed, &mut verbs);
+        });
+        assert!(state.pending_confirm.is_none());
+    }
+
+    /// F2 (Data tab): clicking Prune emits `wall.fleet.prune <days> --dry-run` first, and when
+    /// `data.prune_preview` arrives it opens `PendingConfirm` quoting the dry-run output before
+    /// emitting the real `wall.fleet.prune <days>`.
+    #[test]
+    fn data_tab_prune_runs_dry_run_first_and_promotes_preview_to_confirm() {
+        let ctx = make_ctx();
+        let (work, mut data) = sample_work_and_data();
+        let mut state = FleetPanelState::default();
+        let p_data = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Data,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = Some(egui::Rect::from_min_size(
+            egui::pos2(700.0, 0.0),
+            egui::vec2(580.0, 820.0),
+        ));
+        let mut verbs = Vec::new();
+        let inp = FleetPanelInput {
+            placement: &p_data,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            selected: None,
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let out = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &inp, &mut verbs);
+        });
+        let prune_pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Prune" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("Prune button");
+        click_point(&ctx, prune_pos, 1280.0, 820.0, &mut state, &inp, &mut verbs);
+        assert_eq!(verbs, vec!["wall.fleet.prune 30 --dry-run".to_string()]);
+        assert_eq!(state.waiting_prune_dry_run, Some(30));
+        assert!(state.pending_confirm.is_none());
+
+        // Dry-run completes and populates `data.prune_preview` -> opens PendingConfirm with output.
+        data.prune_preview = Some(FleetPrunePreview {
+            days: 30,
+            title: "Prune data older than 30 days on IL-Air-M2?".to_string(),
+            body: "The dry run says this would be deleted:\n\n3 old logs (14 MB)\n".to_string(),
+        });
+        let inp2 = FleetPanelInput {
+            placement: &p_data,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 2,
+            selected: None,
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &inp2, &mut verbs);
+        });
+        assert!(state.waiting_prune_dry_run.is_none());
+        let c = state
+            .pending_confirm
+            .as_ref()
+            .expect("prune preview must promote to PendingConfirm");
+        assert_eq!(c.verb, "wall.fleet.prune 30");
+        assert!(c.body.contains("3 old logs (14 MB)"));
+    }
+
+    /// P6: Filtered/sorted row indices are cached across frames with matching `(work_gen, data_gen,
+    /// filter)` and only rebuilt when inputs change.
+    #[test]
+    fn list_cache_reuses_filtered_indices_across_stationary_frames() {
+        let ctx = make_ctx();
+        let (work, data) = sample_work_and_data();
+        let mut state = FleetPanelState::default();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = Some(egui::Rect::from_min_size(
+            egui::pos2(760.0, 0.0),
+            egui::vec2(520.0, 800.0),
+        ));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 7,
+            data_gen: 3,
+            selected: None,
+            dock_rect: dock,
+            platform: Platform::Mac,
+        };
+        let mut verbs = Vec::new();
+        for _ in 0..5 {
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+                let _ = show(ctx, &mut state, &input, &mut verbs);
+            });
+        }
+        assert_eq!(
+            state.cache_rebuilds, 1,
+            "stationary frames must reuse cached filtered/sorted indices"
+        );
+        let input_next = FleetPanelInput {
+            work_gen: 8,
+            ..input
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+            let _ = show(ctx, &mut state, &input_next, &mut verbs);
+        });
+        assert_eq!(state.cache_rebuilds, 2);
     }
 }

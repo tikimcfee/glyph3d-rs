@@ -2946,45 +2946,49 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
-    for (verb_name, desc) in [
+    for (verb_name, usage, desc) in [
         (
             "wall.agent.approve",
-            "Approve an agent's waiting permission prompt",
+            "<name[@host]> [--expect <tool>]",
+            "Approve an agent's waiting permission prompt (optionally guarding the expected tool)",
         ),
         (
             "wall.agent.deny",
-            "Deny an agent's waiting permission prompt",
+            "<name[@host]> [--expect <tool>]",
+            "Deny an agent's waiting permission prompt (optionally guarding the expected tool)",
         ),
         (
             "wall.agent.resume",
+            "<name[@host]>",
             "Resume an ended claude/agy agent in place",
         ),
         (
             "wall.agent.revive",
+            "<name[@host]>",
             "Revive a local ended claude/agy agent on its conversation",
         ),
         (
             "wall.agent.cleanup",
-            "Stop and clean up a local agent (deletes its record)",
+            "<name[@host]>",
+            "Stop and clean up a local agent (CLI/wallctl runs directly; UI confirms first)",
         ),
     ] {
-        reg(
-            router,
-            verb_name,
-            "<name[@host]>",
-            desc,
-            move |args, _wall| {
-                let Some(target) = args
-                    .first()
-                    .filter(|s| args.len() == 1 && crate::bus::is_bus_target(s))
-                else {
-                    return Err(format!("usage: {verb_name} <name[@host]>"));
-                };
-                Err(format!(
-                    "{verb_name} {target}: requires the wall's live agent host"
-                ))
-            },
-        );
+        reg(router, verb_name, usage, desc, move |args, _wall| {
+            let valid_len = if matches!(verb_name, "wall.agent.approve" | "wall.agent.deny") {
+                matches!(args.len(), 1..=3)
+            } else {
+                args.len() == 1
+            };
+            let Some(target) = args
+                .first()
+                .filter(|s| valid_len && crate::bus::is_bus_target(s))
+            else {
+                return Err(format!("usage: {verb_name} {usage}"));
+            };
+            Err(format!(
+                "{verb_name} {target}: requires the wall's live agent host"
+            ))
+        });
     }
 
     reg(
@@ -3009,7 +3013,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.task.update",
         "<id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]",
-        "Update a fleet task's state, ownership, or block reason",
+        "Update a fleet task's state, ownership, or block reason (CLI/wallctl runs directly; UI confirms cancellation)",
         |args, _wall| {
             let Some(id) = args
                 .first()
@@ -3047,11 +3051,11 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.decision.answer",
-        "<id> [--option <key>] <verbatim text...>",
-        "Stage an exact `agent decide answer` command in a clean display terminal for direct person proof",
+        "<id> [--option <key>] -- <verbatim text...>",
+        "Stage an exact `agent decide answer` command in a clean display terminal for direct person proof (options before `--`, verbatim text after `--`)",
         |args, _wall| {
             let Some(id) = args.first().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
-                return Err("usage: wall.decision.answer <id> [--option <key>] <text...>".into());
+                return Err("usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".into());
             };
             Err(format!(
                 "wall.decision.answer {id}: requires the wall's live agent host"
@@ -3063,9 +3067,12 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.friction.resolve",
         "<id> <note...>",
-        "Resolve an open friction item on this host with a note",
+        "Resolve an open friction item on this host with a note (CLI/wallctl runs directly; UI confirms linked entries)",
         |args, _wall| {
-            let Some(id) = args.first().filter(|s| s.parse::<i64>().is_ok()) else {
+            let Some(id) = args
+                .first()
+                .filter(|s| s.parse::<u64>().ok().is_some_and(|n| n > 0))
+            else {
                 return Err("usage: wall.friction.resolve <id> <note...>".into());
             };
             if args.len() < 2 {
@@ -3093,15 +3100,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.fleet.prune",
-        "<days>",
-        "Prune this host's agent data older than <days> days",
+        "<days> [--dry-run]",
+        "Prune this host's agent data older than <days> days (CLI/wallctl runs directly; UI runs --dry-run and confirms first)",
         |args, _wall| {
             let Some(days) = args
                 .first()
                 .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&d| args.len() == 1 && d > 0)
+                .filter(|&d| d > 0 && (args.len() == 1 || (args.len() == 2 && args[1] == "--dry-run")))
             else {
-                return Err("usage: wall.fleet.prune <days>".into());
+                return Err("usage: wall.fleet.prune <days> [--dry-run]".into());
             };
             Err(format!(
                 "wall.fleet.prune {days}: requires the wall's live agent host"
@@ -3113,7 +3120,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.fleet.untrack",
         "[--force] <harness:session_id...>",
-        "Stop tracking one or more local harness sessions",
+        "Stop tracking one or more local harness sessions (CLI/wallctl runs directly; UI confirms first)",
         |args, _wall| {
             if args.is_empty() {
                 return Err("usage: wall.fleet.untrack [--force] <harness:session_id...>".into());

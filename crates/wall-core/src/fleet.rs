@@ -514,6 +514,15 @@ pub enum FleetUsageLine {
     },
 }
 
+/// Dry-run preview produced before confirming `wall.fleet.prune <days>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPrunePreview {
+    pub days: u32,
+    pub title: String,
+    pub body: String,
+}
+
 /// Plain-data per-tab contents for the docked Fleet panel (`Wall::fleet_data`).
 ///
 /// Kept separate from [`FleetWork`] on [`crate::bus::AgentsSnapshot`] so routine status
@@ -554,6 +563,9 @@ pub struct FleetPanelData {
     pub error: String,
     #[serde(default)]
     pub last_action_output: Option<String>,
+    /// Latest `wall.fleet.prune <days> --dry-run` preview awaiting user confirmation in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_preview: Option<FleetPrunePreview>,
 }
 
 impl FleetPanelData {

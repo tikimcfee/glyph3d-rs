@@ -44,15 +44,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
     human_age, human_bytes, human_tokens, is_all_slices, item_args, local_host_of,
-    local_sessions_from_view, manager_agent_offers, manager_cleanup_confirm, manager_data,
-    manager_history, manager_task_offers, manager_usage, message_matches_filter,
-    read_host_view_for, read_transcript_window, read_view_for, resolve_session_in_list,
-    session_shape, task_cancel_confirm, validate_stage_text, view_args_with,
+    local_sessions_from_view, manager_address, manager_agent_offers, manager_backup,
+    manager_cleanup_confirm, manager_data, manager_decide_answer, manager_friction_resolve,
+    manager_history, manager_prune, manager_prune_confirm, manager_prune_dry_run,
+    manager_task_block, manager_task_claim, manager_task_offers, manager_task_release,
+    manager_task_update_state, manager_track, manager_untrack_confirm, manager_usage,
+    message_matches_filter, read_host_view_for, read_transcript_window, read_view_for,
+    resolve_session_in_list, session_shape, task_cancel_confirm, view_args_with,
     view_to_fleet_snapshot, AgentCli, AgentCliConfig, BusFollower, BusLine, DecisionDetail,
     DecisionLine, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow,
     HostFilter, HostRead, ItemAnswer, ItemKind, ItemRead, LineFollower, Local, ManagerAgentCli,
-    ManagerCommand, ManagerOffer, ModelEffect, SessionInfo, Slice, TaskDetail, TaskLine, TaskRow,
-    TranscriptWindow, Utc, View, ViewRead, WindowParams,
+    ManagerOffer, ModelEffect, SessionInfo, SessionLine, SessionState, Slice, TaskDetail, TaskLine,
+    TaskRow, TranscriptWindow, Utc, View, ViewRead, WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -68,11 +71,12 @@ use wall_core::config::AgentSide;
 use wall_core::fleet::{
     AgentOffers, FleetDataLine, FleetDecision, FleetDecisionDetail, FleetDecisionNote,
     FleetDecisionOption, FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetPanelData,
-    FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote,
-    FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
+    FleetPrunePreview, FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail,
+    FleetTaskNote, FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState,
+    TaskOffers,
 };
 use wall_core::layout::BAR_ROOM;
-use wall_core::router::{redact_relay_secrets, CommandReply};
+use wall_core::router::{decode_call_invocation, redact_relay_secrets, CommandReply};
 use wall_core::sidebar::BusStale;
 use wall_core::snap::GridSpec;
 use wall_core::store::AgentViewState;
@@ -192,6 +196,7 @@ enum WorkerCmd {
         label: String,
         args: Vec<String>,
         refresh_slices: Vec<Slice>,
+        prune_dry_run_days: Option<u32>,
     },
     /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
     ReadItemDetail {
@@ -222,6 +227,12 @@ enum WorkerEvent {
     /// A `WorkerCmd::RunAction` finished: `agent`'s own words, or its error.
     ActionFinished {
         label: String,
+        result: Result<String, String>,
+    },
+    /// A `wall.fleet.prune <days> --dry-run` finished: its stdout is quoted in the Fleet
+    /// panel's confirmation dialog before real deletion.
+    PruneDryRunFinished {
+        days: u32,
         result: Result<String, String>,
     },
 }
@@ -288,6 +299,12 @@ struct FeedState {
     agent_offers: HashMap<(String, String), AgentOffers>,
     work: FleetWork,
     panel_data: FleetPanelData,
+    /// Latest `agent-manager-core` [`View`] snapshot and health/slice flags, used to validate
+    /// fleet action verbs through `agent-manager-core::commands::*` without blocking the worker.
+    view: Option<View>,
+    view_healthy: bool,
+    work_stale: bool,
+    loaded_slices: HashSet<Slice>,
     error: Option<String>,
     down_since: Option<SystemTime>,
     pending_messages: Vec<(FleetMessage, bool)>,
@@ -749,6 +766,7 @@ pub(crate) fn project_fleet_panel_data(
         read_at: view.at.clone(),
         error: load_error.unwrap_or("").to_string(),
         last_action_output: None,
+        prune_preview: None,
     }
 }
 
@@ -1578,6 +1596,44 @@ impl WallAgents {
                     wall.set_fleet_action_output(Some(said));
                     wall_mutated = true;
                 }
+                WorkerEvent::PruneDryRunFinished { days, result } => {
+                    match result {
+                        Ok(out) => {
+                            let view_opt = self
+                                .feed_state
+                                .lock()
+                                .expect("feed state mutex poisoned")
+                                .view
+                                .clone();
+                            let confirm = match view_opt {
+                                Some(v) => manager_prune_confirm(&v, days, &out),
+                                None => manager_prune_confirm(&View::default(), days, &out),
+                            };
+                            wall.set_fleet_prune_preview(Some(FleetPrunePreview {
+                                days,
+                                title: confirm.title,
+                                body: confirm.body,
+                            }));
+                            let first = out
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("dry-run complete");
+                            let said = format!("manage prune >{days}d (dry-run): {}", first.trim());
+                            log::info!("{said}");
+                            wall.notify(&said);
+                            wall.set_fleet_action_output(Some(said));
+                        }
+                        Err(err) => {
+                            wall.set_fleet_prune_preview(None);
+                            let said =
+                                format!("manage prune >{days}d dry-run failed: {}", err.trim());
+                            log::info!("{said}");
+                            wall.notify(&said);
+                            wall.set_fleet_action_output(Some(said));
+                        }
+                    }
+                    wall_mutated = true;
+                }
                 WorkerEvent::ReadResult {
                     session_id,
                     until,
@@ -1843,7 +1899,7 @@ impl WallAgents {
     /// `collapse`, `show`, `jump`, `earlier`) against [`AgentViews`], and forwarding all other
     /// verbs to `wall`, then pumping any resulting state/effect transitions immediately.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
-        if let Some(reply) = self.try_run_fleet_action_verb(line) {
+        if let Some(reply) = self.try_run_fleet_action_verb(wall, line) {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -1866,7 +1922,7 @@ impl WallAgents {
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
-        if let Some(reply) = self.try_run_fleet_action_verb(line) {
+        if let Some(reply) = self.try_run_fleet_action_verb(wall, line) {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -2206,7 +2262,8 @@ impl WallAgents {
     }
 
     fn note_bus_verb(&mut self, line: &str) {
-        let words = split_verb_words(line);
+        let decoded = decode_verb_line(line);
+        let words = decoded.words();
         let head = words.first().map_or("", String::as_str);
         let sub = words.get(1).map_or("", String::as_str);
         if matches!(head, "wall.bus" | "wall.attach")
@@ -2219,71 +2276,64 @@ impl WallAgents {
     /// First-class `wall.*` fleet/agent/task/decision/friction action verbs (replacing the
     /// retired `wall.agent.manage` and `MANAGE_ACTIONS` — zero aliases).
     ///
-    /// Hands the built `agent` argv to the worker on a dedicated thread and answers immediately;
-    /// when `agent` finishes, its output lands in `wall.notify` and `wall.set_fleet_action_output`
-    /// and any affected slices refresh.
-    fn try_run_fleet_action_verb(&mut self, line: &str) -> Option<CommandReply> {
-        let words = split_verb_words(line);
-        let first = words.first()?.as_str();
-        let (canonical, args): (&str, &[String]) = match first {
-            "wall.agent.approve"
-            | "wall.agent.deny"
-            | "wall.agent.resume"
-            | "wall.agent.revive"
-            | "wall.agent.cleanup"
-            | "wall.task.claim"
-            | "wall.task.update"
-            | "wall.task.done"
-            | "wall.decision.answer"
-            | "wall.friction.resolve"
-            | "wall.fleet.backup"
-            | "wall.fleet.prune"
-            | "wall.fleet.untrack"
-            | "wall.fleet.track" => (first, &words[1..]),
-            "wall" => match (
-                words.get(1).map(String::as_str),
-                words.get(2).map(String::as_str),
-            ) {
-                (Some("agent"), Some("approve")) => ("wall.agent.approve", &words[3..]),
-                (Some("agent"), Some("deny")) => ("wall.agent.deny", &words[3..]),
-                (Some("agent"), Some("resume")) => ("wall.agent.resume", &words[3..]),
-                (Some("agent"), Some("revive")) => ("wall.agent.revive", &words[3..]),
-                (Some("agent"), Some("cleanup")) => ("wall.agent.cleanup", &words[3..]),
-                (Some("task"), Some("claim")) => ("wall.task.claim", &words[3..]),
-                (Some("task"), Some("update")) => ("wall.task.update", &words[3..]),
-                (Some("task"), Some("done")) => ("wall.task.done", &words[3..]),
-                (Some("decision"), Some("answer")) => ("wall.decision.answer", &words[3..]),
-                (Some("friction"), Some("resolve")) => ("wall.friction.resolve", &words[3..]),
-                (Some("fleet"), Some("backup")) => ("wall.fleet.backup", &words[3..]),
-                (Some("fleet"), Some("prune")) => ("wall.fleet.prune", &words[3..]),
-                (Some("fleet"), Some("untrack")) => ("wall.fleet.untrack", &words[3..]),
-                (Some("fleet"), Some("track")) => ("wall.fleet.track", &words[3..]),
-                _ => return None,
-            },
-            _ => return None,
+    /// Decodes `call <b64>` bundles first, validates every action against the live
+    /// `agent-manager-core` [`View`] via `agent_manager_core::commands::*` (failing loud when
+    /// stale, unloaded, or disallowed), hands the built `agent` argv to the worker on a dedicated
+    /// thread, and answers immediately; when `agent` finishes, its output lands in `wall.notify`
+    /// and `wall.set_fleet_action_output` and any affected slices refresh.
+    fn try_run_fleet_action_verb(&mut self, wall: &mut Wall, line: &str) -> Option<CommandReply> {
+        let decoded = decode_verb_line(line);
+        let (canonical, head_len) = match_fleet_action_verb(decoded.words())?;
+
+        let (view_opt, view_healthy, work_stale, loaded_slices) = {
+            let state = self.feed_state.lock().expect("feed state mutex poisoned");
+            (
+                state.view.clone(),
+                state.view_healthy,
+                state.work_stale,
+                state.loaded_slices.clone(),
+            )
+        };
+        let validation = ActionValidationContext {
+            view: view_opt.as_ref(),
+            view_healthy,
+            work_stale,
+            loaded_slices: &loaded_slices,
         };
 
-        let parsed = parse_fleet_action_args(canonical, args);
-        let (label, cli_args, refresh_slices) = match parsed {
-            Ok(v) => v,
-            Err(err) => return Some(CommandReply::err(err)),
+        let raw_after_verb = match &decoded {
+            DecodedVerb::Argv(_) => None,
+            DecodedVerb::RawLine { raw, .. } => Some(skip_verb_words(raw, head_len)),
         };
+        let args = &decoded.words()[head_len..];
+
+        let built =
+            match validate_and_build_fleet_action(canonical, args, raw_after_verb, &validation) {
+                Ok(v) => v,
+                Err(err) => return Some(CommandReply::err(err)),
+            };
+
+        if built.clears_prune_preview {
+            wall.set_fleet_prune_preview(None);
+        }
 
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
             ctrl.commands.push_back(WorkerCmd::RunAction {
-                label: label.clone(),
-                args: cli_args,
-                refresh_slices,
+                label: built.label.clone(),
+                args: built.cli_args,
+                refresh_slices: built.refresh_slices,
+                prune_dry_run_days: built.prune_dry_run_days,
             });
             cvar.notify_one();
         }
-        Some(CommandReply::ok(format!("{label}: asked"), None))
+        Some(CommandReply::ok(format!("{}: asked", built.label), None))
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
-        let words = split_verb_words(line);
+        let decoded = decode_verb_line(line);
+        let words = decoded.words();
         let first = words.first()?.as_str();
         let (canonical, args): (&str, &[String]) = match first {
             "wall.agent.expand"
@@ -2408,24 +2458,427 @@ impl Drop for WallAgents {
     }
 }
 
-/// Parse and validate a first-class fleet/agent/task/decision/friction action verb into
-/// `(human_label, agent_cli_args, refresh_slices)`.
-pub(crate) fn parse_fleet_action_args(
+/// Decoded representation of a verb invocation before fleet/stream dispatch.
+enum DecodedVerb {
+    /// Came from a `call <b64>` bundle (unwrapped up to 3 levels); each element is an exact argv
+    /// item with no extra quote stripping.
+    Argv(Vec<String>),
+    /// Came from a raw command line string; preserves the raw line so verbatim tails after `--`
+    /// (e.g. `wall.decision.answer <id> [--option <key>] -- <verbatim text>`) keep quotes,
+    /// backslashes, whitespace, and leading `-` intact.
+    RawLine { words: Vec<String>, raw: String },
+}
+
+impl DecodedVerb {
+    fn words(&self) -> &[String] {
+        match self {
+            Self::Argv(v) => v,
+            Self::RawLine { words, .. } => words,
+        }
+    }
+}
+
+/// Decode a verb line, unwrapping `call <b64>` bundles (up to 3 levels deep, matching
+/// `wall_core::router::CommandRouter::run`) so fleet and stream verbs work identically whether
+/// sent as a plain line or as a `call` bundle.
+fn decode_verb_line(line: &str) -> DecodedVerb {
+    let words = split_verb_words(line);
+    if words.len() == 2 && words[0] == "call" {
+        if let Some(mut cur) = decode_call_invocation(&words[1]) {
+            for _ in 0..2 {
+                if cur.len() == 2 && cur[0] == "call" {
+                    if let Some(next) = decode_call_invocation(&cur[1]) {
+                        cur = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+            return DecodedVerb::Argv(cur);
+        }
+    }
+    DecodedVerb::RawLine {
+        words,
+        raw: line.to_string(),
+    }
+}
+
+fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
+    let first = words.first()?.as_str();
+    match first {
+        "wall.agent.approve" => Some(("wall.agent.approve", 1)),
+        "wall.agent.deny" => Some(("wall.agent.deny", 1)),
+        "wall.agent.resume" => Some(("wall.agent.resume", 1)),
+        "wall.agent.revive" => Some(("wall.agent.revive", 1)),
+        "wall.agent.cleanup" => Some(("wall.agent.cleanup", 1)),
+        "wall.task.claim" => Some(("wall.task.claim", 1)),
+        "wall.task.update" => Some(("wall.task.update", 1)),
+        "wall.task.done" => Some(("wall.task.done", 1)),
+        "wall.decision.answer" => Some(("wall.decision.answer", 1)),
+        "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
+        "wall.fleet.backup" => Some(("wall.fleet.backup", 1)),
+        "wall.fleet.prune" => Some(("wall.fleet.prune", 1)),
+        "wall.fleet.untrack" => Some(("wall.fleet.untrack", 1)),
+        "wall.fleet.track" => Some(("wall.fleet.track", 1)),
+        "wall" => match (
+            words.get(1).map(String::as_str),
+            words.get(2).map(String::as_str),
+        ) {
+            (Some("agent"), Some("approve")) => Some(("wall.agent.approve", 3)),
+            (Some("agent"), Some("deny")) => Some(("wall.agent.deny", 3)),
+            (Some("agent"), Some("resume")) => Some(("wall.agent.resume", 3)),
+            (Some("agent"), Some("revive")) => Some(("wall.agent.revive", 3)),
+            (Some("agent"), Some("cleanup")) => Some(("wall.agent.cleanup", 3)),
+            (Some("task"), Some("claim")) => Some(("wall.task.claim", 3)),
+            (Some("task"), Some("update")) => Some(("wall.task.update", 3)),
+            (Some("task"), Some("done")) => Some(("wall.task.done", 3)),
+            (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
+            (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
+            (Some("fleet"), Some("backup")) => Some(("wall.fleet.backup", 3)),
+            (Some("fleet"), Some("prune")) => Some(("wall.fleet.prune", 3)),
+            (Some("fleet"), Some("untrack")) => Some(("wall.fleet.untrack", 3)),
+            (Some("fleet"), Some("track")) => Some(("wall.fleet.track", 3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Skip `count` tokens from `raw` using the same quoting rules as [`split_verb_words`] and return
+/// the exact untouched remainder slice.
+fn skip_verb_words(raw: &str, count: usize) -> &str {
+    if count == 0 {
+        return raw;
+    }
+    let mut skipped = 0usize;
+    let mut in_word = false;
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            in_word = true;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            in_word = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            in_word = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quote {
+            if in_word {
+                skipped += 1;
+                in_word = false;
+                if skipped == count {
+                    return &raw[idx..];
+                }
+            }
+            continue;
+        }
+        in_word = true;
+    }
+    ""
+}
+
+/// Split `after_verb` into `(prefix_words_before_dd, verbatim_tail_after_dd)` at the first
+/// unquoted `--` token. Everything after `--` (minus the single separating whitespace character)
+/// is returned untouched without quote stripping, backslash unescaping, or whitespace collapsing.
+fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), String> {
+    let mut words = Vec::new();
+    let bytes = after_verb.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip whitespace before the next token.
+        let ch = after_verb[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        // Check for an unquoted `--` delimiter token.
+        if after_verb[i..].starts_with("--") {
+            let after_dd = i + 2;
+            if after_dd == after_verb.len() {
+                return Ok((words, ""));
+            }
+            if let Some(next_ch) = after_verb[after_dd..].chars().next() {
+                if next_ch.is_whitespace() {
+                    return Ok((words, &after_verb[after_dd + next_ch.len_utf8()..]));
+                }
+            }
+        }
+        // Parse one prefix word using `split_verb_words` rules.
+        let mut cur = String::new();
+        let mut in_quote = false;
+        let mut escaped = false;
+        while i < after_verb.len() {
+            let c = after_verb[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            if escaped {
+                match c {
+                    'n' => cur.push('\n'),
+                    't' => cur.push('\t'),
+                    other => cur.push(other),
+                }
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == '"' {
+                in_quote = !in_quote;
+                continue;
+            }
+            if c.is_whitespace() && !in_quote {
+                break;
+            }
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+    }
+    Err("usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".to_string())
+}
+
+struct ActionValidationContext<'a> {
+    view: Option<&'a View>,
+    view_healthy: bool,
+    work_stale: bool,
+    loaded_slices: &'a HashSet<Slice>,
+}
+
+struct BuiltFleetAction {
+    label: String,
+    cli_args: Vec<String>,
+    refresh_slices: Vec<Slice>,
+    prune_dry_run_days: Option<u32>,
+    clears_prune_preview: bool,
+}
+
+fn require_healthy_view<'a>(ctx: &'a ActionValidationContext<'a>) -> Result<&'a View, String> {
+    if !ctx.view_healthy {
+        return Err(
+            "fleet view is not loaded or is stale; wait for the feed to refresh".to_string(),
+        );
+    }
+    ctx.view.ok_or_else(|| {
+        "fleet view is not loaded or is stale; wait for the feed to refresh".to_string()
+    })
+}
+
+fn require_slice<'a>(
+    ctx: &'a ActionValidationContext<'a>,
+    slice: Slice,
+    name: &str,
+) -> Result<&'a View, String> {
+    let view = require_healthy_view(ctx)?;
+    if !ctx.loaded_slices.contains(&slice) {
+        return Err(format!(
+            "{name} view is not loaded yet; open the {name} tab or wait for refresh"
+        ));
+    }
+    Ok(view)
+}
+
+fn require_work_view<'a>(
+    ctx: &'a ActionValidationContext<'a>,
+    slice: Slice,
+) -> Result<&'a View, String> {
+    let view = require_healthy_view(ctx)?;
+    if ctx.work_stale || !ctx.loaded_slices.contains(&slice) {
+        return Err(
+            "tasks/decisions view is stale or not loaded yet; wait for refresh".to_string(),
+        );
+    }
+    Ok(view)
+}
+
+fn find_agent_in_view(view: &View, target: &str) -> Result<(usize, usize), String> {
+    if let Some((name, host)) = target.split_once('@') {
+        for (hi, hv) in view.hosts.iter().enumerate() {
+            if hv.host == host {
+                if let Some(ai) = hv.agents.iter().position(|a| a.name == name) {
+                    return Ok((hi, ai));
+                }
+            }
+        }
+        return Err(format!("unknown agent '{target}' in current fleet view"));
+    }
+    let local = local_host_of(view);
+    for (hi, hv) in view.hosts.iter().enumerate() {
+        if hv.host == local {
+            if let Some(ai) = hv.agents.iter().position(|a| a.name == target) {
+                return Ok((hi, ai));
+            }
+        }
+    }
+    Err(format!(
+        "unknown local agent '{target}' in current fleet view"
+    ))
+}
+
+fn resolve_session_lines(view: &View, keys: &[String]) -> Result<Vec<SessionLine>, String> {
+    let local = local_host_of(view);
+    let mut lines = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some((harness, session_id)) = key.split_once(':') else {
+            return Err(format!("invalid session key '{key}'"));
+        };
+        if harness.is_empty() || session_id.is_empty() {
+            return Err(format!("invalid session key '{key}'"));
+        }
+        let mut found: Option<SessionLine> = None;
+        for (hi, hv) in view.hosts.iter().enumerate() {
+            if hv.host == local {
+                if let Some(si) = hv
+                    .sessions
+                    .iter()
+                    .position(|s| s.harness == harness && s.session_id == session_id)
+                {
+                    found = Some(SessionLine {
+                        host: hi,
+                        index: si,
+                        depth: 0,
+                        subagents: 0,
+                    });
+                    break;
+                }
+            }
+        }
+        if let Some(line) = found {
+            lines.push(line);
+            continue;
+        }
+        // Check whether the session exists on a remote host so we can let `agent-manager-core`
+        // explain why remote tracking/untracking is disallowed.
+        for (hi, hv) in view.hosts.iter().enumerate() {
+            if hv.host != local {
+                if let Some(si) = hv
+                    .sessions
+                    .iter()
+                    .position(|s| s.harness == harness && s.session_id == session_id)
+                {
+                    found = Some(SessionLine {
+                        host: hi,
+                        index: si,
+                        depth: 0,
+                        subagents: 0,
+                    });
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(line) => lines.push(line),
+            None => return Err(format!("unknown session '{key}' in current fleet view")),
+        }
+    }
+    Ok(lines)
+}
+
+/// Validate a first-class fleet/agent/task/decision/friction action verb against the live
+/// `agent-manager-core` [`View`] via `agent_manager_core::commands::*`, returning the exact CLI
+/// argv or a loud error if the view is stale/unloaded or the action is disallowed.
+fn validate_and_build_fleet_action(
     verb: &str,
     args: &[String],
-) -> Result<(String, Vec<String>, Vec<Slice>), String> {
+    raw_after_verb: Option<&str>,
+    ctx: &ActionValidationContext<'_>,
+) -> Result<BuiltFleetAction, String> {
     match verb {
-        "wall.agent.approve" | "wall.agent.deny" | "wall.agent.resume" | "wall.agent.revive"
-        | "wall.agent.cleanup" => {
+        "wall.agent.approve" | "wall.agent.deny" => {
+            let sub = verb.strip_prefix("wall.agent.").unwrap_or(verb);
+            let Some(target) = args.first().filter(|s| is_bus_target(s)) else {
+                return Err(format!("usage: {verb} <name[@host]> [--expect <tool>]"));
+            };
+            let mut expect: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--expect" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err(format!("{verb}: --expect requires a tool name"));
+                    };
+                    expect = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--expect=") {
+                    if val.is_empty() {
+                        return Err(format!("{verb}: --expect requires a tool name"));
+                    }
+                    expect = Some(val.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("{verb}: unexpected argument '{}'", args[i]));
+                }
+            }
+            let view = require_healthy_view(ctx)?;
+            let (hi, ai) = find_agent_in_view(view, target)?;
+            let hv = &view.hosts[hi];
+            let a = &hv.agents[ai];
+            if !hv.reachable {
+                return Err(format!(
+                    "{verb} {target}: host '{}' is unreachable",
+                    hv.host
+                ));
+            }
+            if !a.live || a.status != "waiting" {
+                let state = if a.live { a.status.as_str() } else { "ended" };
+                return Err(format!(
+                    "{verb} {target}: agent is {state}, not waiting on a prompt"
+                ));
+            }
+            if let Some(exp) = expect.as_deref() {
+                if !a.tool.is_empty() && a.tool != exp {
+                    return Err(format!(
+                        "{verb} {target}: agent is now waiting on '{}', not '{exp}'",
+                        a.tool
+                    ));
+                }
+            }
+            let addr = manager_address(view, hi, a);
+            let mut cli_args = vec![sub.to_string(), addr];
+            if let Some(exp) = expect {
+                cli_args.push("--expect".to_string());
+                cli_args.push(exp);
+            }
+            Ok(BuiltFleetAction {
+                label: format!("agent {sub} {target}"),
+                cli_args,
+                refresh_slices: vec![Slice::Agents],
+                prune_dry_run_days: None,
+                clears_prune_preview: false,
+            })
+        }
+        "wall.agent.resume" | "wall.agent.revive" | "wall.agent.cleanup" => {
             let sub = verb.strip_prefix("wall.agent.").unwrap_or(verb);
             let Some(target) = args.first().filter(|s| args.len() == 1 && is_bus_target(s)) else {
                 return Err(format!("usage: {verb} <name[@host]>"));
             };
-            Ok((
-                format!("agent {sub} {target}"),
-                vec![sub.to_string(), target.clone()],
-                vec![Slice::Agents],
-            ))
+            let view = require_healthy_view(ctx)?;
+            let (hi, ai) = find_agent_in_view(view, target)?;
+            let offers = manager_agent_offers(view, hi, ai);
+            let offer = match verb {
+                "wall.agent.resume" => offers.resume,
+                "wall.agent.revive" => offers.revive,
+                "wall.agent.cleanup" => offers.cleanup,
+                _ => unreachable!(),
+            };
+            match offer {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("agent {sub} {target}"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Agents],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("{verb} {target}: {why}")),
+            }
         }
         "wall.task.claim" => {
             let Some(id) = args
@@ -2456,17 +2909,20 @@ pub(crate) fn parse_fleet_action_args(
                     ));
                 }
             }
-            let mut cli_args = vec!["task".to_string(), "claim".to_string()];
-            if let Some(owner) = as_owner {
-                cli_args.push(format!("--as={owner}"));
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.claim: unknown task '{id}'"));
+            };
+            match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("task claim {id}"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
             }
-            cli_args.push("--".to_string());
-            cli_args.push(id.clone());
-            Ok((
-                format!("task claim {id}"),
-                cli_args,
-                vec![Slice::Tasks, Slice::Decisions],
-            ))
         }
         "wall.task.update" => {
             let Some(id) = args
@@ -2548,52 +3004,77 @@ pub(crate) fn parse_fleet_action_args(
                         .to_string(),
                 );
             }
-            if let Some(reason) = block_reason {
-                return Ok((
-                    format!("task block {id}"),
-                    vec![
-                        "task".to_string(),
-                        "block".to_string(),
-                        format!("--reason={reason}"),
-                        "--".to_string(),
-                        id.clone(),
-                    ],
-                    vec![Slice::Tasks, Slice::Decisions],
-                ));
+            if block_reason.is_some() && note.is_some() {
+                return Err("wall.task.update: --block cannot be combined with --note".to_string());
             }
-            let mut cli_args = vec!["task".to_string(), "update".to_string()];
-            if release {
-                cli_args.push("--release".to_string());
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.update: unknown task '{id}'"));
+            };
+            let note_str = note.as_deref().unwrap_or("");
+            if let Some(reason) = block_reason {
+                return match manager_task_block(view, idx, &reason) {
+                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                        label: format!("task block {id}"),
+                        cli_args: cmd.args,
+                        refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                        prune_dry_run_days: None,
+                        clears_prune_preview: false,
+                    }),
+                    ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
+                };
+            }
+            let offer = if release {
+                manager_task_release(view, idx, note_str)
             } else if unblock {
-                cli_args.push("--unblock".to_string());
+                if view.tasks[idx].state != "blocked" {
+                    ManagerOffer::Off(format!(
+                        "{} is {}, not blocked",
+                        view.tasks[idx].id, view.tasks[idx].state
+                    ))
+                } else {
+                    manager_task_update_state(view, idx, "unblock", note_str)
+                }
             } else if let Some(st) = state {
-                match st.as_str() {
-                    "open" | "in_progress" | "review" | "cancelled" => {
-                        cli_args.push(format!("--state={st}"));
-                    }
-                    "done" => {
-                        cli_args = vec!["task".to_string(), "done".to_string()];
-                    }
-                    "green" | "landed" | "installed" | "blocked" => {
-                        return Err(format!(
-                            "wall.task.update: '{st}' cannot be set as a raw state flip"
-                        ));
-                    }
-                    other => {
-                        return Err(format!("wall.task.update: unknown state '{other}'"));
+                manager_task_update_state(view, idx, &st, note_str)
+            } else {
+                let t = &view.tasks[idx];
+                if matches!(
+                    t.state.as_str(),
+                    "done" | "cancelled" | "landed" | "installed"
+                ) {
+                    ManagerOffer::Off(format!("{} is already {}", t.id, t.state))
+                } else {
+                    let trimmed = note_str.trim();
+                    if trimmed.is_empty() {
+                        ManagerOffer::Off("wall.task.update: --note requires text".to_string())
+                    } else {
+                        return Ok(BuiltFleetAction {
+                            label: format!("task update {id}"),
+                            cli_args: vec![
+                                "task".to_string(),
+                                "update".to_string(),
+                                format!("--note={trimmed}"),
+                                "--".to_string(),
+                                id.clone(),
+                            ],
+                            refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                            prune_dry_run_days: None,
+                            clears_prune_preview: false,
+                        });
                     }
                 }
+            };
+            match offer {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("task update {id}"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
             }
-            if let Some(n) = note {
-                cli_args.push(format!("--note={n}"));
-            }
-            cli_args.push("--".to_string());
-            cli_args.push(id.clone());
-            Ok((
-                format!("task update {id}"),
-                cli_args,
-                vec![Slice::Tasks, Slice::Decisions],
-            ))
         }
         "wall.task.done" => {
             let Some(id) = args
@@ -2621,75 +3102,99 @@ pub(crate) fn parse_fleet_action_args(
                     return Err(format!("wall.task.done: unexpected argument '{}'", args[i]));
                 }
             }
-            let mut cli_args = vec!["task".to_string(), "done".to_string()];
-            if let Some(n) = note {
-                cli_args.push(format!("--note={n}"));
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.done: unknown task '{id}'"));
+            };
+            match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("task done {id}"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
             }
-            cli_args.push("--".to_string());
-            cli_args.push(id.clone());
-            Ok((
-                format!("task done {id}"),
-                cli_args,
-                vec![Slice::Tasks, Slice::Decisions],
-            ))
         }
         "wall.decision.answer" => {
-            let Some(id) = args
+            // Options are parsed strictly before `--`; everything after `--` is verbatim answer
+            // text with quotes, backslashes, whitespace, and leading `-` preserved.
+            let (prefix_words, verbatim_text): (Vec<String>, String) =
+                if let Some(after_verb) = raw_after_verb {
+                    let (pre, tail) = split_before_double_dash(after_verb)?;
+                    (pre, tail.to_string())
+                } else {
+                    let Some(sep) = args.iter().position(|a| a == "--") else {
+                        return Err(
+                        "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
+                            .to_string(),
+                    );
+                    };
+                    let pre = args[..sep].to_vec();
+                    let tail_slice = &args[sep + 1..];
+                    let text = if tail_slice.len() == 1 {
+                        tail_slice[0].clone()
+                    } else {
+                        tail_slice.join(" ")
+                    };
+                    (pre, text)
+                };
+            let Some(id) = prefix_words
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
             else {
                 return Err(
-                    "usage: wall.decision.answer <id> [--option <key>] <verbatim text...>"
+                    "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
                         .to_string(),
                 );
             };
             let mut option = String::new();
-            let mut text_parts = Vec::new();
             let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--option" && text_parts.is_empty() {
-                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+            while i < prefix_words.len() {
+                if prefix_words[i] == "--option" {
+                    let Some(val) = prefix_words.get(i + 1).filter(|s| !s.is_empty()) else {
                         return Err("wall.decision.answer: --option requires a key".to_string());
                     };
                     option = val.clone();
                     i += 2;
-                } else if let Some(val) = args[i].strip_prefix("--option=") {
+                } else if let Some(val) = prefix_words[i].strip_prefix("--option=") {
                     if val.is_empty() {
                         return Err("wall.decision.answer: --option requires a key".to_string());
                     }
                     option = val.to_string();
                     i += 1;
                 } else {
-                    text_parts.push(args[i].as_str());
-                    i += 1;
+                    return Err(format!(
+                        "wall.decision.answer: unexpected argument '{}' before `--`",
+                        prefix_words[i]
+                    ));
                 }
             }
-            let text = text_parts.join(" ");
-            let text = text.trim();
-            if text.is_empty() {
+            if verbatim_text.trim().is_empty() {
                 return Err("wall.decision.answer: enter verbatim answer text".to_string());
             }
-            let mut inner_args = vec!["decide".to_string(), "answer".to_string()];
-            if !option.is_empty() {
-                inner_args.push(format!("--option={option}"));
+            let view = require_work_view(ctx, Slice::Decisions)?;
+            let Some(idx) = view.decisions.iter().position(|d| d.id == *id) else {
+                return Err(format!("wall.decision.answer: unknown decision '{id}'"));
+            };
+            match manager_decide_answer(view, idx, &option, &verbatim_text) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("stage decision answer {id}"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Decisions, Slice::Tasks],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
-            inner_args.push("--".to_string());
-            inner_args.push(id.clone());
-            inner_args.push(text.to_string());
-            let inner_line = ManagerCommand { args: inner_args }.line();
-            if let Err(err) = validate_stage_text(&inner_line) {
-                return Err(format!(
-                    "cannot stage in a terminal ({err}); run in a terminal: {inner_line}"
-                ));
-            }
-            Ok((
-                format!("stage decision answer {id}"),
-                vec!["stage".to_string(), "--".to_string(), inner_line],
-                vec![Slice::Decisions, Slice::Tasks],
-            ))
         }
         "wall.friction.resolve" => {
-            let Some(id) = args.first().filter(|s| s.parse::<i64>().is_ok()) else {
+            let Some(id) = args
+                .first()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&id| id > 0)
+            else {
                 return Err("usage: wall.friction.resolve <id> <note...>".to_string());
             };
             let note = args[1..].join(" ");
@@ -2699,46 +3204,110 @@ pub(crate) fn parse_fleet_action_args(
                     "wall.friction.resolve: write a note saying how it was resolved".to_string(),
                 );
             }
-            Ok((
-                format!("friction resolve #{id}"),
-                vec![
-                    "friction".to_string(),
-                    "resolve".to_string(),
-                    id.clone(),
-                    "--note".to_string(),
-                    note.to_string(),
-                ],
-                vec![Slice::Friction],
-            ))
+            let view = require_slice(ctx, Slice::Friction, "friction")?;
+            let id_i64 = i64::try_from(id)
+                .map_err(|_| format!("wall.friction.resolve: invalid friction id '{id}'"))?;
+            let local = local_host_of(view);
+            let mut found: Option<(usize, usize)> = None;
+            for (hi, hv) in view.hosts.iter().enumerate() {
+                if hv.host == local {
+                    if let Some(fi) = hv.friction.iter().position(|f| f.id == id_i64) {
+                        found = Some((hi, fi));
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for (hi, hv) in view.hosts.iter().enumerate() {
+                    if hv.host != local {
+                        if let Some(fi) = hv.friction.iter().position(|f| f.id == id_i64) {
+                            found = Some((hi, fi));
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((hi, fi)) = found else {
+                return Err(format!(
+                    "wall.friction.resolve: unknown friction item #{id}"
+                ));
+            };
+            match manager_friction_resolve(view, hi, fi, note) {
+                ManagerOffer::Ready(_) => Ok(BuiltFleetAction {
+                    label: format!("friction resolve #{id}"),
+                    cli_args: vec![
+                        "friction".to_string(),
+                        "resolve".to_string(),
+                        id.to_string(),
+                        format!("--note={note}"),
+                    ],
+                    refresh_slices: vec![Slice::Friction],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
+            }
         }
         "wall.fleet.backup" => {
             if !args.is_empty() {
                 return Err("wall.fleet.backup takes no arguments".to_string());
             }
-            Ok((
-                "manage backup".to_string(),
-                vec!["manage".to_string(), "backup".to_string()],
-                vec![Slice::Data],
-            ))
+            let view = require_healthy_view(ctx)?;
+            match manager_backup(view) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: "manage backup".to_string(),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Data],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.fleet.backup: {why}")),
+            }
         }
         "wall.fleet.prune" => {
-            let Some(days) = args
-                .first()
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&d| args.len() == 1 && d > 0)
-            else {
-                return Err("usage: wall.fleet.prune <days>".to_string());
+            let mut days: Option<u32> = None;
+            let mut dry_run = false;
+            for a in args {
+                if a == "--dry-run" {
+                    dry_run = true;
+                } else if days.is_none() {
+                    let Ok(parsed) = a.parse::<u32>() else {
+                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
+                    };
+                    if parsed == 0 {
+                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
+                    }
+                    days = Some(parsed);
+                } else {
+                    return Err(format!("wall.fleet.prune: unexpected argument '{a}'"));
+                }
+            }
+            let Some(days) = days else {
+                return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
             };
-            Ok((
-                format!("manage prune >{days}d"),
-                vec![
-                    "manage".to_string(),
-                    "prune".to_string(),
-                    "--older-than".to_string(),
-                    format!("{days}d"),
-                ],
-                vec![Slice::Data],
-            ))
+            let view = require_healthy_view(ctx)?;
+            if let ManagerOffer::Off(why) = manager_backup(view) {
+                return Err(format!("wall.fleet.prune: {why}"));
+            }
+            if dry_run {
+                let cmd = manager_prune_dry_run(days);
+                Ok(BuiltFleetAction {
+                    label: format!("manage prune >{days}d (dry-run)"),
+                    cli_args: cmd.args,
+                    refresh_slices: Vec::new(),
+                    prune_dry_run_days: Some(days),
+                    clears_prune_preview: true,
+                })
+            } else {
+                let cmd = manager_prune(days);
+                Ok(BuiltFleetAction {
+                    label: format!("manage prune >{days}d"),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Data],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: true,
+                })
+            }
         }
         "wall.fleet.untrack" => {
             if args.is_empty() {
@@ -2746,45 +3315,65 @@ pub(crate) fn parse_fleet_action_args(
                     "usage: wall.fleet.untrack [--force] <harness:session_id...>".to_string(),
                 );
             }
-            let mut cli_args = vec!["manage".to_string(), "untrack".to_string()];
-            let mut count = 0usize;
+            let mut force = false;
+            let mut keys = Vec::new();
             for a in args {
                 if a == "--force" {
-                    cli_args.push("--force".to_string());
+                    force = true;
                 } else if !a.starts_with('-') && a.contains(':') {
-                    cli_args.push(a.clone());
-                    count += 1;
+                    keys.push(a.clone());
                 } else {
                     return Err(format!("wall.fleet.untrack: invalid session key '{a}'"));
                 }
             }
-            if count == 0 {
+            if keys.is_empty() {
                 return Err(
                     "wall.fleet.untrack: expected at least one harness:session_id".to_string(),
                 );
             }
-            Ok((
-                format!("untrack {count} session(s)"),
+            let view = require_slice(ctx, Slice::Sessions, "sessions")?;
+            let lines = resolve_session_lines(view, &keys)?;
+            let confirm = manager_untrack_confirm(view, &lines, "")
+                .map_err(|why| format!("wall.fleet.untrack: {why}"))?;
+            let any_running = lines
+                .iter()
+                .any(|l| view.hosts[l.host].sessions[l.index].state == SessionState::Running);
+            if any_running && !force {
+                return Err("wall.fleet.untrack: running session requires --force".to_string());
+            }
+            let mut cli_args = confirm.command.args;
+            if force && !cli_args.iter().any(|a| a == "--force") {
+                cli_args.insert(2, "--force".to_string());
+            }
+            Ok(BuiltFleetAction {
+                label: format!("untrack {} session(s)", keys.len()),
                 cli_args,
-                vec![Slice::Sessions],
-            ))
+                refresh_slices: vec![Slice::Sessions],
+                prune_dry_run_days: None,
+                clears_prune_preview: false,
+            })
         }
         "wall.fleet.track" => {
             if args.is_empty() {
                 return Err("usage: wall.fleet.track <harness:session_id...>".to_string());
             }
-            let mut cli_args = vec!["manage".to_string(), "track".to_string()];
             for a in args {
                 if a.starts_with('-') || !a.contains(':') {
                     return Err(format!("wall.fleet.track: invalid session key '{a}'"));
                 }
-                cli_args.push(a.clone());
             }
-            Ok((
-                format!("track {} session(s)", args.len()),
-                cli_args,
-                vec![Slice::Sessions],
-            ))
+            let view = require_slice(ctx, Slice::Sessions, "sessions")?;
+            let lines = resolve_session_lines(view, args)?;
+            match manager_track(view, &lines) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: format!("track {} session(s)", args.len()),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Sessions],
+                    prune_dry_run_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.fleet.track: {why}")),
+            }
         }
         _ => Err(format!("unknown fleet action verb '{verb}'")),
     }
@@ -3805,6 +4394,10 @@ impl WorkerState {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
             let was_down = state.down_since.is_some();
             let reason_changed = state.error.as_deref() != Some(reason.as_str());
+            state.view_healthy = false;
+            if state.work.known {
+                state.work_stale = true;
+            }
             state.error = Some(reason);
             state.down_since.get_or_insert_with(SystemTime::now);
             if !was_down || reason_changed {
@@ -3931,6 +4524,10 @@ impl WorkerState {
         }
         let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+            state.view = Some(self.model.view.clone());
+            state.view_healthy = healthy;
+            state.work_stale = work_stale;
+            state.loaded_slices = self.loaded_slices.clone();
             let newly_confirmed = mark_confirmed && !state.has_fresh_snapshot;
             if mark_confirmed {
                 state.has_fresh_snapshot = true;
@@ -4138,6 +4735,10 @@ impl WorkerState {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
             state.active = false;
             state.has_fresh_snapshot = false;
+            state.view = None;
+            state.view_healthy = false;
+            state.work_stale = true;
+            state.loaded_slices.clear();
             state.in_flight_reads = 0;
             state.follower_pid = None;
             state.change_seq = state.change_seq.wrapping_add(1);
@@ -4865,11 +5466,13 @@ impl WorkerState {
                 label,
                 args,
                 refresh_slices,
+                prune_dry_run_days,
             } => {
                 let cli = self.opts.cli.clone();
                 let inbox = Arc::clone(&self.inbox);
                 let control = Arc::clone(&self.control);
                 let wake = Arc::clone(&self.wake);
+                let label_on_err = label.clone();
                 let spawned = thread::Builder::new()
                     .name("wall-fleet-action".to_string())
                     .spawn(move || {
@@ -4878,11 +5481,16 @@ impl WorkerState {
                             .run(&arg_refs)
                             .map(|out| String::from_utf8_lossy(&out).into_owned());
                         let ok = result.is_ok();
+                        let event = if let Some(days) = prune_dry_run_days {
+                            WorkerEvent::PruneDryRunFinished { days, result }
+                        } else {
+                            WorkerEvent::ActionFinished { label, result }
+                        };
                         inbox
                             .lock()
                             .expect("agents inbox mutex poisoned")
                             .events
-                            .push_back(WorkerEvent::ActionFinished { label, result });
+                            .push_back(event);
                         if ok && !refresh_slices.is_empty() {
                             let (lock, cvar) = &*control;
                             let mut ctrl =
@@ -4894,7 +5502,25 @@ impl WorkerState {
                         wake();
                     });
                 if let Err(err) = spawned {
-                    log::warn!("fleet action: no thread to run agent on: {err}");
+                    let msg = format!("could not spawn action thread: {err}");
+                    log::warn!("fleet action '{label_on_err}': {msg}");
+                    let event = if let Some(days) = prune_dry_run_days {
+                        WorkerEvent::PruneDryRunFinished {
+                            days,
+                            result: Err(msg),
+                        }
+                    } else {
+                        WorkerEvent::ActionFinished {
+                            label: label_on_err,
+                            result: Err(msg),
+                        }
+                    };
+                    self.inbox
+                        .lock()
+                        .expect("agents inbox mutex poisoned")
+                        .events
+                        .push_back(event);
+                    (self.wake)();
                 }
             }
             WorkerCmd::ReadItemDetail { kind, id } => {
@@ -5429,6 +6055,34 @@ mod tests {
             Arc::new(|| {}),
         );
 
+        let view: View = serde_json::from_value(serde_json::json!({
+            "at": "2026-12-05T09:00:00Z",
+            "host": "laptop-2",
+            "hosts": [{
+                "host": "laptop-2",
+                "local": true,
+                "reachable": true,
+                "agents": [
+                    {
+                        "name": "lead",
+                        "backend": "claude",
+                        "live": true,
+                        "status": "idle",
+                        "session": "lead"
+                    },
+                    {
+                        "name": "old-helper",
+                        "backend": "claude",
+                        "live": true,
+                        "status": "ended",
+                        "session_id": "sess-old"
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        seed_test_view(&agents, view, true, false, &[Slice::Agents]);
+
         for bad in [
             "wall.agent.manage",
             "wall.agent.manage cleanup lead@laptop-2",
@@ -5437,12 +6091,13 @@ mod tests {
         ] {
             assert!(agents.run_verb(&mut wall, bad).is_err(), "{bad}");
         }
+        // `cleanup` and `revive` are local-only and pass the bare agent name (not `name@host`).
         let asked = agents.run_verb(&mut wall, "wall.agent.cleanup lead@laptop-2");
         assert!(!asked.is_err(), "{asked:?}");
         assert!(
             wait_until(STUB_WAIT, || {
                 let _ = agents.pump(&mut wall, 0.0);
-                wall.notice() == Some("agent cleanup lead@laptop-2: removed lead@laptop-2")
+                wall.notice() == Some("agent cleanup lead@laptop-2: removed lead")
             }),
             "notice: {:?}",
             wall.notice()
@@ -5461,7 +6116,7 @@ mod tests {
         let calls = fs::read_to_string(&calls_file).unwrap_or_default();
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
-            ["cleanup lead@laptop-2", "revive old-helper"]
+            ["cleanup lead", "revive old-helper"]
         );
         agents.shutdown();
     }
@@ -9048,9 +9703,165 @@ mod tests {
         agents.shutdown();
     }
 
+    fn seed_test_view(
+        agents: &WallAgents,
+        view: View,
+        healthy: bool,
+        work_stale: bool,
+        slices: &[Slice],
+    ) {
+        let mut state = agents.feed_state.lock().unwrap();
+        state.view = Some(view);
+        state.view_healthy = healthy;
+        state.work_stale = work_stale;
+        state.loaded_slices = slices.iter().copied().collect();
+    }
+
+    fn rich_action_test_view() -> View {
+        serde_json::from_value(serde_json::json!({
+            "at": "2026-12-05T09:00:00Z",
+            "host": "laptop-2",
+            "tasks_host": "monolith1",
+            "stage_display": true,
+            "hosts": [
+                {
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "agents": [
+                        {
+                            "name": "coder",
+                            "backend": "claude",
+                            "live": true,
+                            "status": "waiting",
+                            "tool": "Bash",
+                            "session": "coder"
+                        },
+                        {
+                            "name": "old-coder",
+                            "backend": "claude",
+                            "live": true,
+                            "status": "ended",
+                            "session_id": "sess-old"
+                        }
+                    ],
+                    "sessions": [
+                        {
+                            "session_id": "sess-stopped",
+                            "harness": "agy",
+                            "state": "ended",
+                            "untracked": false,
+                            "mtime": "2026-12-05T08:00:00Z",
+                            "size": 1024
+                        },
+                        {
+                            "session_id": "sess-running",
+                            "harness": "agy",
+                            "state": "running",
+                            "untracked": false,
+                            "mtime": "2026-12-05T08:50:00Z",
+                            "size": 2048
+                        },
+                        {
+                            "session_id": "sess-untracked",
+                            "harness": "agy",
+                            "state": "ended",
+                            "untracked": true,
+                            "mtime": "2026-12-05T08:00:00Z",
+                            "size": 512
+                        }
+                    ],
+                    "friction": [
+                        {
+                            "id": 14,
+                            "kind": "bug",
+                            "status": "open",
+                            "summary": "Reap read thread race",
+                            "votes": 2,
+                            "created_at": "2026-12-05T08:00:00Z"
+                        }
+                    ]
+                },
+                {
+                    "host": "monolith1",
+                    "local": false,
+                    "reachable": true,
+                    "agents": [
+                        {
+                            "name": "remote-coder",
+                            "backend": "claude",
+                            "live": true,
+                            "status": "waiting",
+                            "tool": "Edit",
+                            "session": "remote-coder"
+                        },
+                        {
+                            "name": "remote-old",
+                            "backend": "claude",
+                            "live": true,
+                            "status": "ended",
+                            "resumable": true,
+                            "session_id": "sess-rem-old"
+                        }
+                    ]
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "monolith1-t-open",
+                    "title": "Open task",
+                    "state": "open",
+                    "priority": 1,
+                    "source": "glyph3d-rs"
+                },
+                {
+                    "id": "monolith1-t8",
+                    "title": "Docked Fleet panel",
+                    "state": "in_progress",
+                    "priority": 1,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs"
+                },
+                {
+                    "id": "monolith1-t-blocked",
+                    "title": "Blocked by open decision",
+                    "state": "blocked",
+                    "prev_state": "in_progress",
+                    "priority": 1,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs"
+                }
+            ],
+            "decisions": [
+                {
+                    "id": "monolith1-d17",
+                    "item_id": "monolith1-t-blocked",
+                    "kind": "design",
+                    "blocking": true,
+                    "question": "Topbar badge stale rule?",
+                    "status": "open",
+                    "options": [
+                        { "key": "A", "label": "Dim when stale" },
+                        { "key": "B", "label": "Hide when stale" }
+                    ]
+                },
+                {
+                    "id": "monolith1-d10",
+                    "item_id": "monolith1-t8",
+                    "kind": "design",
+                    "blocking": false,
+                    "question": "Already answered?",
+                    "status": "answered"
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
     /// Every first-class fleet/agent/task/decision/friction verb runs the expected `agent` CLI
-    /// arguments, `wall.decision.answer` stages `agent decide answer` through `agent stage -- ...`
-    /// (never directly), and retired `wall.agent.manage` is refused (zero aliases).
+    /// arguments validated against the live `Model` view, `wall.decision.answer` stages the exact
+    /// `agent decide answer` command through `agent stage -- ...` (never directly), and retired
+    /// `wall.agent.manage` is refused (zero aliases).
     #[test]
     fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
         let scratch = Scratch::new("fleet-verbs");
@@ -9059,8 +9870,14 @@ mod tests {
         write_stub(
             &stub,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho \"ok: $*\"\n",
-                calls_file.display()
+                "#!/bin/sh\n\
+                 first=1\n\
+                 for a in \"$@\"; do\n\
+                   if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
+                 done\n\
+                 printf '\\n' >> '{log}'\n\
+                 echo \"ok: $*\"\n",
+                log = calls_file.display()
             ),
         );
 
@@ -9073,15 +9890,20 @@ mod tests {
             Arc::new(|| {}),
         );
 
+        seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
+
         // Retired alias and malformed forms must fail without invoking the CLI.
         for bad in [
-            "wall.agent.manage approve lead@laptop-2",
+            "wall.agent.manage approve coder@laptop-2",
             "wall.agent.approve",
             "wall.agent.deny --all",
             "wall.task.claim",
             "wall.task.update monolith1-t8",
             "wall.decision.answer monolith1-d17",
+            "wall.decision.answer monolith1-d17 --option A missing-double-dash",
             "wall.friction.resolve 14",
+            "wall.friction.resolve 0 zero-id",
+            "wall.friction.resolve -5 negative-id",
             "wall.fleet.prune 0",
             "wall.fleet.untrack",
             "wall.fleet.track",
@@ -9094,40 +9916,56 @@ mod tests {
 
         let cases: &[(&str, &str)] = &[
             (
-                "wall.agent.approve coder@laptop-2",
-                "approve coder@laptop-2",
+                "wall.agent.approve coder@laptop-2 --expect Bash",
+                "approve\tcoder\t--expect\tBash",
             ),
-            ("wall.agent.deny coder@laptop-2", "deny coder@laptop-2"),
-            ("wall.agent.resume coder@laptop-2", "resume coder@laptop-2"),
-            ("wall.agent.revive coder@laptop-2", "revive coder@laptop-2"),
             (
-                "wall.agent.cleanup coder@laptop-2",
-                "cleanup coder@laptop-2",
+                "wall.agent.deny remote-coder@monolith1 --expect Edit",
+                "deny\tremote-coder@monolith1\t--expect\tEdit",
             ),
-            ("wall.task.claim monolith1-t8", "task claim -- monolith1-t8"),
+            (
+                "wall.agent.resume remote-old@monolith1",
+                "resume\tremote-old@monolith1",
+            ),
+            ("wall.agent.revive old-coder@laptop-2", "revive\told-coder"),
+            ("wall.agent.cleanup coder@laptop-2", "cleanup\tcoder"),
+            (
+                "wall.task.claim monolith1-t-open",
+                "task\tclaim\t--\tmonolith1-t-open",
+            ),
             (
                 "wall.task.update monolith1-t8 --state review --note \"ready\"",
-                "task update --state=review --note=ready -- monolith1-t8",
+                "task\tupdate\t--state=review\t--note=ready\t--\tmonolith1-t8",
             ),
             (
                 "wall.task.done monolith1-t8 --note \"landed\"",
-                "task done --note=landed -- monolith1-t8",
+                "task\tdone\t--note=landed\t--\tmonolith1-t8",
             ),
             (
-                "wall.decision.answer monolith1-d17 --option A \"Option A stands\"",
-                "stage -- agent decide answer --option=A -- monolith1-d17 'Option A stands'",
+                "wall.decision.answer monolith1-d17 --option A -- Option A stands",
+                "stage\t--\tagent decide answer --option=A -- monolith1-d17 'Option A stands'",
             ),
             (
-                "wall.friction.resolve 14 \"joined read thread\"",
-                "friction resolve 14 --note joined read thread",
+                "wall.friction.resolve 14 \"-leading dash note\"",
+                "friction\tresolve\t14\t--note=-leading dash note",
             ),
-            ("wall.fleet.backup", "manage backup"),
-            ("wall.fleet.prune 14", "manage prune --older-than 14d"),
-            ("wall.fleet.untrack agy:sess-1", "manage untrack agy:sess-1"),
-            ("wall.fleet.track agy:sess-1", "manage track agy:sess-1"),
+            ("wall.fleet.backup", "manage\tbackup"),
+            ("wall.fleet.prune 14", "manage\tprune\t--older-than\t14d"),
+            (
+                "wall.fleet.untrack agy:sess-stopped",
+                "manage\tuntrack\tagy:sess-stopped",
+            ),
+            (
+                "wall.fleet.untrack --force agy:sess-running",
+                "manage\tuntrack\t--force\tagy:sess-running",
+            ),
+            (
+                "wall.fleet.track agy:sess-untracked",
+                "manage\ttrack\tagy:sess-untracked",
+            ),
         ];
 
-        for (i, (verb, expected_argv)) in cases.iter().enumerate() {
+        for (i, (verb, expected_tab_argv)) in cases.iter().enumerate() {
             let reply = agents.run_verb(&mut wall, verb);
             assert!(!reply.is_err(), "verb {verb} failed: {reply:?}");
             let expected_count = i + 1;
@@ -9144,12 +9982,12 @@ mod tests {
             );
             let logged = fs::read_to_string(&calls_file).unwrap_or_default();
             let last_line = logged.lines().last().unwrap_or_default();
-            assert!(
-                last_line.contains(expected_argv),
-                "verb {verb}: expected argv containing `{expected_argv}`, got `{last_line}`"
+            assert_eq!(
+                last_line, *expected_tab_argv,
+                "verb {verb}: exact argv mismatch"
             );
             assert!(
-                !last_line.starts_with("decide answer"),
+                !last_line.starts_with("decide\tanswer"),
                 "wall.decision.answer must stage via `agent stage -- ...`, never run directly"
             );
         }
@@ -9157,6 +9995,185 @@ mod tests {
             wall.fleet_data().last_action_output.is_some(),
             "last action output should be surfaced on wall.fleet_data()"
         );
+        agents.shutdown();
+    }
+
+    /// Round-2 review regression suite (F1, F2, F3, F4, F5, L2, L4):
+    /// - F1: `--expect` mismatch fails loud without running `agent`.
+    /// - F2: `wall.fleet.prune 14 --dry-run` populates `wall.fleet_data().prune_preview`.
+    /// - F3: Stale/unloaded views and `agent-manager-core` state-machine / blocking-decision /
+    ///   answered-decision / unknown-option / `stage_display == Some(false)` / running-untrack
+    ///   violations fail loud and spawn zero subprocesses.
+    /// - F4: `call <b64>` bundles decode cleanly before fleet dispatch (tested with a spaced,
+    ///   quoted, leading-dash decision answer).
+    /// - F5: `--option` after `--` stays in the verbatim answer text; quotes and backslashes survive.
+    /// - L4: Remote `cleanup` and `revive` are rejected loudly (`local host only`).
+    #[test]
+    fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verbatim_answers() {
+        let scratch = Scratch::new("fleet-r2-validation");
+        let calls_file = scratch.0.join("calls.log");
+        let stub = scratch.0.join("agent");
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 first=1\n\
+                 for a in \"$@\"; do\n\
+                   if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
+                 done\n\
+                 printf '\\n' >> '{log}'\n\
+                 case \"$1 $2\" in\n\
+                   'manage prune') echo 'would delete 3 old logs (14 MB)' ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac\n",
+                log = calls_file.display()
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(
+            WallAgentsOptions {
+                cli: AgentCli::shell_script(&stub),
+                ..WallAgentsOptions::default()
+            },
+            Arc::new(|| {}),
+        );
+
+        // 1. F3: Unloaded view must refuse every action loudly without spawning `agent`.
+        assert!(agents
+            .run_verb(&mut wall, "wall.task.claim monolith1-t-open")
+            .is_err());
+        assert!(agents
+            .run_verb(&mut wall, "wall.agent.approve coder@laptop-2 --expect Bash")
+            .is_err());
+
+        // 2. Seed a healthy live view and verify every F1/F3/L4 rejection fails loud.
+        seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
+        for (verb, expected_err_substr) in [
+            (
+                "wall.agent.approve coder@laptop-2 --expect Edit",
+                "waiting on 'Bash', not 'Edit'",
+            ),
+            (
+                "wall.agent.cleanup remote-coder@monolith1",
+                "this host only",
+            ),
+            ("wall.agent.revive remote-old@monolith1", "this host only"),
+            (
+                "wall.task.claim monolith1-t8",
+                "only open tasks can be claimed",
+            ),
+            (
+                "wall.task.update monolith1-t-blocked --unblock",
+                "blocked by open decision",
+            ),
+            (
+                "wall.decision.answer monolith1-d10 -- too late",
+                "already answered",
+            ),
+            (
+                "wall.decision.answer monolith1-d17 --option Z -- unknown opt",
+                "unknown option",
+            ),
+            ("wall.fleet.untrack agy:sess-running", "requires --force"),
+        ] {
+            let reply = agents.run_verb(&mut wall, verb);
+            assert!(reply.is_err(), "expected `{verb}` to fail, got {reply:?}");
+            assert!(
+                reply
+                    .text
+                    .to_lowercase()
+                    .contains(&expected_err_substr.to_lowercase()),
+                "verb `{verb}` error `{}` should mention `{expected_err_substr}`",
+                reply.text
+            );
+        }
+
+        // Stale work view must reject task/decision mutations loudly.
+        seed_test_view(&agents, rich_action_test_view(), true, true, &Slice::ALL);
+        assert!(agents
+            .run_verb(&mut wall, "wall.task.claim monolith1-t-open")
+            .is_err());
+        assert!(agents
+            .run_verb(&mut wall, "wall.decision.answer monolith1-d17 -- stale")
+            .is_err());
+
+        // `stage_display == Some(false)` must refuse staging a decision answer loudly.
+        let mut headless_view = rich_action_test_view();
+        headless_view.stage_display = Some(false);
+        seed_test_view(&agents, headless_view, true, false, &Slice::ALL);
+        let no_disp = agents.run_verb(&mut wall, "wall.decision.answer monolith1-d17 -- yes");
+        assert!(no_disp.is_err());
+        assert!(no_disp.text.contains("no_display"), "got: {}", no_disp.text);
+
+        // Zero subprocesses should have run across all rejections above.
+        assert!(
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "rejected actions must never spawn `agent`"
+        );
+
+        // 3. Restore healthy view with display: test F5 verbatim raw line (`--option` after `--`,
+        //    quotes, backslashes, leading `-`).
+        seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
+        let verbatim_line =
+            r#"wall.decision.answer monolith1-d17 --option A -- -say "hi" \path --option B"#;
+        let r1 = agents.run_verb(&mut wall, verbatim_line);
+        assert!(!r1.is_err(), "raw verbatim answer failed: {r1:?}");
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 1
+        }));
+        let logged1 = fs::read_to_string(&calls_file).unwrap();
+        let line1 = logged1.lines().next().unwrap();
+        assert_eq!(
+            line1,
+            "stage\t--\tagent decide answer --option=A -- monolith1-d17 '-say \"hi\" \\path --option B'"
+        );
+
+        // 4. F4: Send a spaced/quoted decision answer through a `call <b64>` bundle!
+        let call_line = wall_core::router::encode_call_invocation(&[
+            "wall.decision.answer".to_string(),
+            "monolith1-d17".to_string(),
+            "--option".to_string(),
+            "B".to_string(),
+            "--".to_string(),
+            "-keep \"spaces\" and \\slash".to_string(),
+        ]);
+        let r2 = agents.run_verb(&mut wall, &call_line);
+        assert!(!r2.is_err(), "call bundle decision answer failed: {r2:?}");
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 2
+        }));
+        let logged2 = fs::read_to_string(&calls_file).unwrap();
+        let line2 = logged2.lines().nth(1).unwrap();
+        assert_eq!(
+            line2,
+            "stage\t--\tagent decide answer --option=B -- monolith1-d17 '-keep \"spaces\" and \\slash'"
+        );
+
+        // 5. F2: `wall.fleet.prune 14 --dry-run` populates `wall.fleet_data().prune_preview` with
+        //    the quoted dry-run output.
+        let r3 = agents.run_verb(&mut wall, "wall.fleet.prune 14 --dry-run");
+        assert!(!r3.is_err(), "prune dry-run failed: {r3:?}");
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_data().prune_preview.is_some()
+        }));
+        let preview = wall.fleet_data().prune_preview.as_ref().unwrap();
+        assert_eq!(preview.days, 14);
+        assert!(preview.body.contains("would delete 3 old logs (14 MB)"));
         agents.shutdown();
     }
 
@@ -9346,6 +10363,37 @@ mod tests {
                         && agents.feed_state.lock().unwrap().in_flight_reads == 0
                 }),
                 "tab `{tab}` should request slice `{slice_name}`"
+            );
+        }
+
+        // L1: Switching away from `usage` back to `tasks` unwants `usage` (and every other
+        // non-work tab slice) so a subsequent refresh does NOT request `usage` again.
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        let log_before_reopen = fs::read_to_string(&argv_log).unwrap();
+        // Switch to `sessions` to force a fresh view read and verify `usage`/`data`/`history`/
+        // `friction` are no longer requested.
+        assert!(!wall.run("wall.fleet.open sessions").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            let cur = fs::read_to_string(&argv_log).unwrap_or_default();
+            cur.len() > log_before_reopen.len()
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        let log_after_reopen = fs::read_to_string(&argv_log).unwrap();
+        let delta = &log_after_reopen[log_before_reopen.len()..];
+        assert!(
+            log_has_only_slice(delta, "sessions"),
+            "expected sessions slice in refresh delta:\n{delta}"
+        );
+        for unwanted in ["usage", "data", "history", "friction"] {
+            assert!(
+                !log_has_only_slice(delta, unwanted),
+                "unwanted tab slice `{unwanted}` must not be requested after switching away:\n{delta}"
             );
         }
 

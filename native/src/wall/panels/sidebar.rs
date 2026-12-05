@@ -889,16 +889,25 @@ fn draw_entry_row(
         None => 0.0,
     };
     let tools_shown = e.terminal.is_some() && pointer_in_row;
-    let inline_offers: Vec<(&'static str, egui::Color32, egui::Color32, String)> = if !tools_shown {
+    let offers_on_line2 = e.terminal.is_some();
+    let inline_offers: Vec<(&'static str, egui::Color32, egui::Color32, String)> =
         if let Some(a) = &e.agent {
             if let Some(offers) = &a.offers {
                 let mut pills = Vec::new();
+                let expect_suffix = if a.tool.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " --expect {}",
+                        format_verb_line(std::slice::from_ref(&a.tool))
+                    )
+                };
                 if offers.approve.ready {
                     pills.push((
                         "approve",
                         egui::Color32::from_rgb(0x6e, 0xe7, 0xa0),
                         egui::Color32::from_rgb(0x14, 0x33, 0x24),
-                        format!("wall.agent.approve {}", a.target),
+                        format!("wall.agent.approve {}{expect_suffix}", a.target),
                     ));
                 }
                 if offers.deny.ready {
@@ -906,10 +915,10 @@ fn draw_entry_row(
                         "deny",
                         egui::Color32::from_rgb(0xe5, 0x53, 0x4b),
                         egui::Color32::from_rgb(0x36, 0x18, 0x1a),
-                        format!("wall.agent.deny {}", a.target),
+                        format!("wall.agent.deny {}{expect_suffix}", a.target),
                     ));
                 }
-                if pills.is_empty() && pointer_in_row {
+                if pills.is_empty() && !offers_on_line2 && pointer_in_row {
                     if offers.revive.ready {
                         pills.push((
                             "revive",
@@ -932,10 +941,7 @@ fn draw_entry_row(
             }
         } else {
             Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+        };
     let offers_hit_w: f32 = if inline_offers.is_empty() {
         0.0
     } else {
@@ -945,6 +951,8 @@ fn draw_entry_row(
             .sum::<f32>()
             + 8.0
     };
+    let line1_offers_w = if offers_on_line2 { 0.0 } else { offers_hit_w };
+    let line2_offers_w = if offers_on_line2 { offers_hit_w } else { 0.0 };
 
     if ui.is_rect_visible(row_rect) {
         if e.focused {
@@ -1014,12 +1022,12 @@ fn draw_entry_row(
         let name_need = (e.name.chars().count() as f32 * 7.5).min(NAME_MIN_W);
 
         // Primary line (top): name on the left; `hidden` and agent status on the
-        // right (yielding to hover tools or inline manager offer buttons).
+        // right (yielding to hover tools or line-1 inline manager offer buttons).
         let right_edge = row_rect.right()
             - if tools_shown {
                 tools_hit_w
-            } else if offers_hit_w > 0.0 {
-                offers_hit_w
+            } else if line1_offers_w > 0.0 {
+                line1_offers_w
             } else {
                 8.0
             };
@@ -1080,9 +1088,15 @@ fn draw_entry_row(
         );
 
         // Subtitle line (bottom): fleet badge + model (or `not in fleet`) on the
-        // left; group pill and remote `@host` tag on the right (always visible).
+        // left; group pill and remote `@host` tag on the right (yielding to line-2
+        // approve/deny pills on terminal-backed waiting agents).
         let sub_font = egui::FontId::monospace(10.0);
-        let mut sub_right = row_rect.right() - 8.0;
+        let mut sub_right = row_rect.right()
+            - if line2_offers_w > 0.0 {
+                line2_offers_w
+            } else {
+                8.0
+            };
         let sub_min_left = 76.0_f32;
 
         // 1) Group info pill on the subtitle row (in both group and host modes).
@@ -1171,10 +1185,17 @@ fn draw_entry_row(
     let mut tool_interacted = false;
     if !inline_offers.is_empty() {
         if let Some(a) = &e.agent {
-            let offers_rect = egui::Rect::from_min_max(
-                egui::pos2(row_rect.left(), row_rect.top() + 3.0),
-                egui::pos2(row_rect.right(), row_rect.top() + 22.0),
-            );
+            let offers_rect = if offers_on_line2 {
+                egui::Rect::from_min_max(
+                    egui::pos2(row_rect.left(), row_rect.top() + 21.0),
+                    egui::pos2(row_rect.right(), row_rect.bottom() - 2.0),
+                )
+            } else {
+                egui::Rect::from_min_max(
+                    egui::pos2(row_rect.left(), row_rect.top() + 3.0),
+                    egui::pos2(row_rect.right(), row_rect.top() + 22.0),
+                )
+            };
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(offers_rect)
@@ -2578,5 +2599,112 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec!["wall.agent.deny gate@linux"]);
+    }
+
+    /// P3 + F1: A waiting agent that ALREADY has a terminal on the wall keeps its approve/deny
+    /// pills visible and clickable even while the row is hovered (never vanishing behind hover
+    /// tools), and passes `--expect <tool>` from `AgentRecord.tool`.
+    #[test]
+    fn terminal_backed_waiting_agent_keeps_clickable_approve_deny_with_expect_on_hover() {
+        use wall_core::fleet::{AgentOffers, OfferState};
+
+        let ctx = egui::Context::default();
+        let vp_size = egui::vec2(1280.0, 800.0);
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, vp_size);
+        let mut state = SidebarState::new(true, DockSide::Left);
+
+        let model = build_sidebar(&CoreSidebarInput {
+            terminals: vec![SidebarTerminal {
+                id: "gx-coder".to_string(),
+                name: "coder".to_string(),
+                group: None,
+                hidden: false,
+                attached: Some("coder@mac".to_string()),
+                agent_view_open: false,
+            }],
+            groups: Vec::new(),
+            collapsed_groups: std::collections::BTreeSet::new(),
+            focused_id: Some("gx-coder".into()),
+            bus: BusSnapshot {
+                host: "mac".into(),
+                agents: vec![BusAgentInput {
+                    name: "coder".into(),
+                    host: "mac".into(),
+                    status: "waiting".into(),
+                    tool: "Bash".into(),
+                    live: true,
+                    offers: Some(AgentOffers {
+                        approve: OfferState::ready(),
+                        deny: OfferState::ready(),
+                        cleanup: OfferState::ready(),
+                        ..AgentOffers::default()
+                    }),
+                    ..BusAgentInput::default()
+                }],
+                ..BusSnapshot::default()
+            },
+            mode: SidebarMode::Host,
+        });
+        let dock = dock_layout(&DockState {
+            sidebar: DockPanel::new(true, DockSide::Left),
+            ..DockState::default()
+        });
+        let input = SidebarInput {
+            model,
+            dock_rect: sidebar_dock_rect(vp, DockSide::Left, &dock),
+            platform: Platform::Mac,
+            close_hold_ms: 800,
+        };
+
+        let mut out = Vec::new();
+        settle(&ctx, vp, 0.1, &mut state, &input, &mut out);
+        let approve_rect = *state
+            .agent_offer_rects
+            .get(&("coder@mac".to_string(), "approve"))
+            .expect("terminal-backed waiting agent must show approve pill");
+        let deny_rect = *state
+            .agent_offer_rects
+            .get(&("coder@mac".to_string(), "deny"))
+            .expect("terminal-backed waiting agent must show deny pill");
+
+        // Hover directly over the row (turning on terminal hover tools) — approve/deny MUST stay!
+        let hover_raw = egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(0.15),
+            events: vec![egui::Event::PointerMoved(approve_rect.center())],
+            ..egui::RawInput::default()
+        };
+        let _ = crate::wall::ui::headless_pass(&ctx, hover_raw, |ui| {
+            show(ui.ctx(), &mut state, &input, &mut out);
+        });
+        assert!(
+            state
+                .agent_offer_rects
+                .contains_key(&("coder@mac".to_string(), "approve")),
+            "approve pill must not vanish when hovering a terminal-backed agent row"
+        );
+
+        click_at(
+            &ctx,
+            vp_size,
+            approve_rect.center(),
+            0.2,
+            &mut state,
+            &input,
+            &mut out,
+        );
+        assert_eq!(out, vec!["wall.agent.approve coder@mac --expect Bash"]);
+
+        out.clear();
+        click_at(
+            &ctx,
+            vp_size,
+            deny_rect.center(),
+            0.3,
+            &mut state,
+            &input,
+            &mut out,
+        );
+        assert_eq!(out, vec!["wall.agent.deny coder@mac --expect Bash"]);
     }
 }

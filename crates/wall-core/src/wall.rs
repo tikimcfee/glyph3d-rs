@@ -8399,15 +8399,33 @@ impl Wall {
     }
 
     /// Replace the docked Fleet panel's per-tab plain data (preserving any transient
-    /// `last_action_output` unless the incoming data sets one). Returns `true` iff changed.
+    /// `last_action_output` or `prune_preview` unless the incoming data sets one). Returns `true`
+    /// iff changed.
     pub fn set_fleet_data(&mut self, mut data: crate::fleet::FleetPanelData) -> bool {
         if data.last_action_output.is_none() {
             data.last_action_output = self.router.context.fleet_data.last_action_output.clone();
+        }
+        if data.prune_preview.is_none() {
+            data.prune_preview = self.router.context.fleet_data.prune_preview.clone();
         }
         if self.router.context.fleet_data == data {
             return false;
         }
         self.router.context.fleet_data = data;
+        self.router.context.fleet_data_gen = self.router.context.fleet_data_gen.wrapping_add(1);
+        self.router.context.model.notify_changed();
+        true
+    }
+
+    /// Record the latest `wall.fleet.prune <days> --dry-run` preview on `fleet_data`.
+    pub fn set_fleet_prune_preview(
+        &mut self,
+        preview: Option<crate::fleet::FleetPrunePreview>,
+    ) -> bool {
+        if self.router.context.fleet_data.prune_preview == preview {
+            return false;
+        }
+        self.router.context.fleet_data.prune_preview = preview;
         self.router.context.fleet_data_gen = self.router.context.fleet_data_gen.wrapping_add(1);
         self.router.context.model.notify_changed();
         true
@@ -8463,6 +8481,7 @@ impl Wall {
                     cwd: a.cwd.clone().unwrap_or_default(),
                     backend: a.backend.clone(),
                     model: a.model.clone().unwrap_or_default(),
+                    tool: a.tool.clone().unwrap_or_default(),
                     offers: a.offers.clone(),
                 })
                 .collect(),
