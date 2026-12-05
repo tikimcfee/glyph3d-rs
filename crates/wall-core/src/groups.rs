@@ -1006,7 +1006,7 @@ impl Groups {
     /// Finish dragging group `gid` by its header (after
     /// [`Groups::drag_end`]), let go over group `into`'s frame or none.
     ///
-    /// `nest` is the grouping key held at release (`⌃⌥`, Ivan, 2026-12-04):
+    /// `nest` is the grouping key held at release (`⌃⌥`, 2026-12-04):
     /// the only drop that changes what holds a group. With it, over another
     /// group it nests there, and over no group a nested one comes out to the
     /// top level where it was dropped; a refused nest puts it back where it

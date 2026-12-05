@@ -2502,7 +2502,7 @@ mod tests {
             &TerminalSessionMeta {
                 id: Some("t1".into()),
                 pwd: Some("/repo/solo/".into()),
-                cwd: Some("/home/me".into()),
+                cwd: Some("/home/user".into()),
                 ..Default::default()
             },
             &sessions,
@@ -2514,7 +2514,7 @@ mod tests {
             sid(TerminalSessionMeta {
                 id: Some("t1".into()),
                 pwd: Some("file://some-host/repo/so%6Co".into()),
-                cwd: Some("/home/me".into()),
+                cwd: Some("/home/user".into()),
                 ..Default::default()
             }),
             Some("solo".into())

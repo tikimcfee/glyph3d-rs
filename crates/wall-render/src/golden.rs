@@ -72,7 +72,7 @@ pub enum WallGoldenScene {
     /// Clips (`wall.clip.*`): three crossing wires gathered by two clips into
     /// a ribbon with tie marks along it, and a pinned clip holding nothing.
     Clips,
-    /// Team chips (monolith1-t9): an agent team's header showing its members'
+    /// Team chips (hub-t9): an agent team's header showing its members'
     /// open tasks, a chip per state, one blocked on a decision, one hovered.
     Chips,
 }

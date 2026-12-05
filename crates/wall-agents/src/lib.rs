@@ -120,7 +120,7 @@ pub struct WallAgents {
     last_fleet: Option<FleetSnapshot>,
     last_agent_offers: HashMap<(String, String), AgentOffers>,
     /// Last projected fleet work (`tasks` / `decisions`), preserved across idle/outage transitions
-    /// (with `stale = true`) so the topbar badge keeps the last known count per monolith1-d17 A.
+    /// (with `stale = true`) so the topbar badge keeps the last known count per hub-d17 A.
     last_work: FleetWork,
     last_selected_item: Option<(ItemKind, String)>,
     /// `(session_gen, change_seq)` of the last snapshot/error pulled from `feed_state`,
@@ -300,7 +300,7 @@ impl WallAgents {
 
     /// Record whether the topbar decision badge is currently shown on screen.
     ///
-    /// Per `monolith1-d17` option A, the badge never wakes an idle feed on its own; when the feed
+    /// Per `hub-d17` option A, the badge never wakes an idle feed on its own; when the feed
     /// is already running, showing the badge enables the `tasks`/`decisions` slices so the badge
     /// stays fresh, and while idle it dims the last known count.
     pub fn set_topbar_badge_shown(&mut self, shown: bool) {
@@ -524,7 +524,7 @@ impl WallAgents {
                     bus_changed = true;
                 }
             }
-            // Per monolith1-d17 option A: while idle/unconfirmed, preserve the last known
+            // Per hub-d17 option A: while idle/unconfirmed, preserve the last known
             // work counts on the wall snapshot and mark them stale so badges dim.
             // Update work in place without re-forming teams or bumping `bus_gen`.
             if self.last_work.known && !self.last_work.stale {
@@ -559,7 +559,7 @@ impl WallAgents {
                         self.fleet_seen_at = Some(SystemTime::now());
                     }
                     // Preserve last known work (marked stale) if the new feed session has not
-                    // fetched tasks/decisions yet (monolith1-d17 option A).
+                    // fetched tasks/decisions yet (hub-d17 option A).
                     let effective_work = if work.known {
                         work
                     } else if self.last_work.known {

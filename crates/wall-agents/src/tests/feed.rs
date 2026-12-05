@@ -296,7 +296,7 @@ fn live_host_sessions_and_fleet_pump_readonly_smoke() {
     agents.shutdown();
 }
 
-/// Zero-subprocess idle contract (monolith1-t7 / Phase 4a):
+/// Zero-subprocess idle contract (hub-t7 / Phase 4a):
 /// - An idle wall spawns zero child processes.
 /// - Opening the sidebar starts `agent events` + `agent manage view`.
 /// - Closing the sidebar while a slow `agent manage view` read is in flight kills and reaps
@@ -1154,7 +1154,7 @@ fn hung_manage_view_is_killed_on_timeout_and_stop() {
 }
 
 /// Verify `--departed` and `--hosts` CLI flags passed to `agent manage view` and
-/// `agent events` (rmuxai monolith1-t27):
+/// `agent events` (rmuxai hub-t27):
 /// - Full reads always pass `--departed`; routine `waiting` per-host reads omit `--departed`;
 ///   `agent removed` per-host reads pass `--departed`.
 /// - `HostFilter::All` uses `--all-hosts` / no `--hosts`; `HostFilter::Only(["workstation"])`
@@ -1916,7 +1916,7 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
         serde_json::json!({
             "at": "2026-12-05T09:00:00Z",
             "host": "laptop-2",
-            "tasks_host": "monolith1",
+            "tasks_host": "hub",
             "hosts": [{
                 "host": "laptop-2",
                 "local": true,
@@ -1934,7 +1934,7 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
                 }]
             }],
             "tasks": [{
-                "id": "monolith1-t31",
+                "id": "hub-t31",
                 "title": "Shared base",
                 "state": "in_progress",
                 "priority": 2,
@@ -1942,8 +1942,8 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
                 "source": "glyph3d-rs"
             }],
             "decisions": [{
-                "id": "monolith1-d17",
-                "item_id": "monolith1-t8",
+                "id": "hub-d17",
+                "item_id": "hub-t8",
                 "kind": "design",
                 "blocking": true,
                 "question": "Initial question?",
@@ -1983,7 +1983,7 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
                 && !w.stale
                 && w.tasks
                     .iter()
-                    .any(|t| t.id == "monolith1-t31" && t.state == "in_progress")
+                    .any(|t| t.id == "hub-t31" && t.state == "in_progress")
         }) && !agents.feed_state.lock().unwrap().model_reads_busy
     }));
 
@@ -1991,7 +1991,7 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
     fs::write(
         &task_file,
         serde_json::json!({
-            "id": "monolith1-t31",
+            "id": "hub-t31",
             "title": "Shared base",
             "state": "review",
             "priority": 2,
@@ -2004,8 +2004,8 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
     fs::write(
         &dec_file,
         serde_json::json!({
-            "id": "monolith1-d17",
-            "item_id": "monolith1-t8",
+            "id": "hub-d17",
+            "item_id": "hub-t8",
             "kind": "design",
             "blocking": true,
             "question": "Answered once?",
@@ -2019,12 +2019,12 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
         let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
         writeln!(
             f,
-            "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"tasks\",\"id\":\"monolith1-t31\"}}"
+            "{{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"tasks\",\"id\":\"hub-t31\"}}"
         )
         .unwrap();
         writeln!(
             f,
-            "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"decisions\",\"id\":\"monolith1-d17\"}}"
+            "{{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"decisions\",\"id\":\"hub-d17\"}}"
         )
         .unwrap();
     }
@@ -2034,10 +2034,10 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
             wall.fleet_work().is_some_and(|w| {
                 w.tasks
                     .iter()
-                    .any(|t| t.id == "monolith1-t31" && t.state == "review")
+                    .any(|t| t.id == "hub-t31" && t.state == "review")
                     && w.decisions
                         .iter()
-                        .any(|d| d.id == "monolith1-d17" && d.status == "answered")
+                        .any(|d| d.id == "hub-d17" && d.status == "answered")
             }) && !agents.feed_state.lock().unwrap().model_reads_busy
         }),
         "first changed events must update task/decision and clear model.reads.busy()"
@@ -2047,7 +2047,7 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
     fs::write(
         &task_file,
         serde_json::json!({
-            "id": "monolith1-t31",
+            "id": "hub-t31",
             "title": "Shared base",
             "state": "green",
             "priority": 2,
@@ -2060,8 +2060,8 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
     fs::write(
         &dec_file,
         serde_json::json!({
-            "id": "monolith1-d17",
-            "item_id": "monolith1-t8",
+            "id": "hub-d17",
+            "item_id": "hub-t8",
             "kind": "design",
             "blocking": true,
             "question": "Updated second time?",
@@ -2075,12 +2075,12 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
         let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
         writeln!(
             f,
-            "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"tasks\",\"id\":\"monolith1-t31\"}}"
+            "{{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"tasks\",\"id\":\"hub-t31\"}}"
         )
         .unwrap();
         writeln!(
             f,
-            "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"decisions\",\"id\":\"monolith1-d17\"}}"
+            "{{\"kind\":\"changed\",\"host\":\"hub\",\"what\":\"decisions\",\"id\":\"hub-d17\"}}"
         )
         .unwrap();
     }
@@ -2090,9 +2090,9 @@ fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
             wall.fleet_work().is_some_and(|w| {
                 w.tasks
                     .iter()
-                    .any(|t| t.id == "monolith1-t31" && t.state == "green")
+                    .any(|t| t.id == "hub-t31" && t.state == "green")
                     && w.decisions.iter().any(|d| {
-                        d.id == "monolith1-d17"
+                        d.id == "hub-d17"
                             && d.question == "Updated second time?"
                             && d.status == "open"
                     })

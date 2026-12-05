@@ -1790,7 +1790,7 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
     let link_script = "\
         printf '\\033[H\\033[2J'; \
         printf '\\033]8;;https://glyph3d.dev/docs\\033\\\\DOCS\\033]8;;\\033\\\\ plain '; \
-        printf '\\033]8;id=repo;https://github.com/lugotools/glyph3d\\007漢字\\033]8;;\\007!'; \
+        printf '\\033]8;id=repo;https://github.com/example/glyph3d\\007漢字\\033]8;;\\007!'; \
         printf k > \"$1\"; \
         exec sleep 60";
     let (t3, _, _) = sessions
@@ -1839,7 +1839,7 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
     for c in 11..=14 {
         assert_eq!(
             sessions.link_at(&t3, c, 0).as_deref(),
-            Some("https://github.com/lugotools/glyph3d"),
+            Some("https://github.com/example/glyph3d"),
             "wide CJK cell col {c} should resolve second OSC 8 URI"
         );
     }
@@ -1858,7 +1858,7 @@ fn part1_scroll_state_pipelined_bell_and_osc8_links() {
             let _ = reader2.pump();
             reader2.link_at(&t3, 0, 0).as_deref() == Some("https://glyph3d.dev/docs")
                 && reader2.link_at(&t3, 12, 0).as_deref()
-                    == Some("https://github.com/lugotools/glyph3d")
+                    == Some("https://github.com/example/glyph3d")
         }),
         "OSC 8 hyperlinks should survive g3d-termd REPAINT on re-adopt"
     );

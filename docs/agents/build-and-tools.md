@@ -39,7 +39,7 @@ the Instanced field's, was retired with it on 2026-10-31).
   seam's style runs). Every load
   paints flat; the lexical syntax heuristic that guessed keywords, strings
   and comments at load (`Paint::SyntaxHeuristic`, `--color-mode syntax`) was
-  retired on 2026-10-11 (Ivan: "it should be gone in general"), and with it
+  retired on 2026-10-11 (decision: "it should be gone in general"), and with it
   the agent cards' comment-line guess in shown source.
 - Modularized renderer: `glyph_scene.rs` is factored into `setup.rs`, `pipelines.rs`
   (composite) and `render.rs`; a frame is two halves (2026-10-26): `frame.rs`'s
@@ -215,7 +215,7 @@ day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`
   gate to redden for the stated reason, restored byte-exact and reported
   coverage; from 2026-10-26 it proved most of them in parallel under makepad's
   relax JIT, through a source overlay (`RELAX_OVERLAY`) that only a patched
-  makepad carried. Ivan retired it (2026-11-24) rather than keep a makepad
+  makepad carried. Retired on 2026-11-24 rather than keep a makepad
   patch for it: the prover, the mutations, the gates' `relax = ` routes and
   the overlay went together. The record is git history before that date and
   `out/PROVE-ON-RELAX-2026-10-26.md`. What it taught still holds (§ Earning a

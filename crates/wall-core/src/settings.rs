@@ -109,7 +109,7 @@ pub enum TextParser {
     /// Exactly one `COLSxROWS` pair (`100x30`), written back with a plain `x`.
     TerminalSize,
     /// A bot's name as the agent bus validates it (`[A-Za-z0-9][A-Za-z0-9._-]*`,
-    /// a hostname like `tinybot`), or empty for none.
+    /// a hostname like `voicebot`), or empty for none.
     BotName,
 }
 
@@ -990,7 +990,7 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             label: "Send focus to",
             summary: "The bot the focus is for; empty for any bot.",
             kind: KnobKind::Text { parser: TextParser::BotName },
-            description: "The voice bot the published focus is meant for (--for-bot, like tinybot): a bot acts only on focus meant for it, or for any bot when this is empty.",
+            description: "The voice bot the published focus is meant for (--for-bot, like voicebot): a bot acts only on focus meant for it, or for any bot when this is empty.",
         },
     ),
     (

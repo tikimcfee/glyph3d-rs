@@ -196,7 +196,7 @@ mod tests {
             "model": "claude-opus-4-6",
             "session": "coder",
             "namespace": "agents",
-            "cwd": "/Users/user/work",
+            "cwd": "/home/user/work",
             "created_at": "2026-11-26T17:55:00Z",
             "live": true,
             "attached": true,
@@ -211,7 +211,7 @@ mod tests {
             "path": transcript_file,
             "size": 1200,
             "mtime": "2026-11-26T18:00:00Z",
-            "cwd": "/Users/user/work",
+            "cwd": "/home/user/work",
             "project": "glyph3d-rs",
             "title": "Build native WallAgents",
             "status": "processing",
@@ -259,7 +259,7 @@ mod tests {
                 "type": "session",
                 "session_id": "sess-coder-1",
                 "harness": "claude",
-                "cwd": "/Users/user/work",
+                "cwd": "/home/user/work",
                 "title": "Build native WallAgents",
                 "status": "processing"
             })
@@ -451,7 +451,7 @@ mod tests {
                 view: 0,
                 cursor_row: 14,
                 alt_screen: false,
-                pwd: "/Users/user/work".to_string(),
+                pwd: "/home/user/work".to_string(),
                 title: "claude".to_string(),
             },
         );

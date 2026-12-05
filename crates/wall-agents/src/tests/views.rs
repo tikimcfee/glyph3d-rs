@@ -27,7 +27,7 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
         "model": "claude-opus-4-6",
         "session": "coder",
         "namespace": "agents",
-        "cwd": "/Users/user/work",
+        "cwd": "/home/user/work",
         "created_at": "2026-11-26T17:55:00Z",
         "live": true,
         "attached": true,
@@ -42,7 +42,7 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
         "path": transcript_file,
         "size": 1200,
         "mtime": "2026-11-26T18:00:00Z",
-        "cwd": "/Users/user/work",
+        "cwd": "/home/user/work",
         "project": "glyph3d-rs",
         "title": "Build native WallAgents",
         "status": "processing",
@@ -90,7 +90,7 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
             "type": "session",
             "session_id": "sess-coder-1",
             "harness": "claude",
-            "cwd": "/Users/user/work",
+            "cwd": "/home/user/work",
             "title": "Build native WallAgents",
             "status": "processing"
         })
@@ -286,7 +286,7 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
             view: 0,
             cursor_row: 14,
             alt_screen: false,
-            pwd: "/Users/user/work".to_string(),
+            pwd: "/home/user/work".to_string(),
             title: "claude".to_string(),
         },
     );
@@ -388,7 +388,7 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
             view: 0,
             cursor_row: 5,
             alt_screen: false,
-            pwd: "/Users/user/work".to_string(),
+            pwd: "/home/user/work".to_string(),
             title: "claude".to_string(),
         },
     );
@@ -497,8 +497,8 @@ fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
                 "cols": 80,
                 "rows": 24,
                 "title": "user@laptop-2:~",
-                "cwd": "/Users/user",
-                "pwd": "/Users/user",
+                "cwd": "/home/user",
+                "pwd": "/home/user",
                 "scrollback_rows": 0
             }]
         }),
@@ -523,8 +523,8 @@ fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
                 "cols": 80,
                 "rows": 24,
                 "title": "user@laptop-2:~",
-                "cwd": "/Users/user",
-                "pwd": "/Users/user",
+                "cwd": "/home/user",
+                "pwd": "/home/user",
                 "scrollback_rows": 5
             }]
         }),
@@ -535,7 +535,7 @@ fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
         "background termd status updates with zero open Agent Views must not trigger redraws"
     );
 
-    // Open Agent View on t1 while title is still shell default -> falls through to /Users/user.
+    // Open Agent View on t1 while title is still shell default -> falls through to `/home/user`.
     let _ = agents.run_verb(&mut wall, "wall.agent t1 open");
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
@@ -550,7 +550,7 @@ fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
         "t1",
         LiveTerminalMeta {
             title: "gx-coder".to_string(),
-            pwd: "/Users/user".to_string(),
+            pwd: "/home/user".to_string(),
             ..LiveTerminalMeta::default()
         },
     );
