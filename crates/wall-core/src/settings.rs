@@ -1004,6 +1004,33 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "edgeBundling",
+        KnobDef {
+            section: "agent",
+            label: "Edge bundling",
+            summary: "How tightly lines between terminals gather through their groups.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(1.0),
+                step: Some(0.05),
+                whole: false,
+                unit: None,
+            },
+            description: "How strongly the lines between terminals (spawns, links, messages) bundle through the group frames between their ends: every line leaving a group towards the same place leaves by the same point, so the lines into a group share one trunk. 0 draws each straight; 1 runs it through every frame it passes. A line between two terminals in no group, or in one group, is not bundled.",
+        },
+    ),
+    (
+        "messageHistory",
+        KnobDef {
+            section: "agent",
+            label: "Message history",
+            summary: "Keep a faint line between agents that have messaged.",
+            kind: KnobKind::Bool,
+            description: "Each message an agent sends travels from its terminal to the receiver's and goes. On, the wall also keeps a faint line, bundled like the rest, between every two agents that have messaged, as history. wall.graph.clear messages forgets it.",
+        },
+    ),
+    (
         "noticeMs",
         KnobDef {
             section: "status",
@@ -1909,9 +1936,11 @@ mod tests {
             .filter(|(_, d)| d.section == "groups")
             .map(|(k, _)| *k)
             .collect();
-        // The groups section, and agent teams, whose description says group.
+        // The groups section, and agent teams and edge bundling, whose
+        // descriptions say group.
         let mut expected_groups = expected_groups;
         expected_groups.push("agentTeams");
+        expected_groups.push("edgeBundling");
         assert_eq!(keys("GROUPS"), expected_groups);
         assert_eq!(keys("major colour"), vec!["gridMajorColor"]);
         assert_eq!(keys("closehold"), vec!["closeHoldMs"]);
@@ -2057,6 +2086,8 @@ mod tests {
                     "focusPublish",
                     "focusForBot",
                     "agentTeams",
+                    "edgeBundling",
+                    "messageHistory",
                 ],
             ),
             (
@@ -2077,7 +2108,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 59);
+        assert_eq!(all.len(), 61);
     }
 
     #[test]
@@ -2105,7 +2136,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 56);
+        assert_eq!(v.matched, 58);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2117,7 +2148,7 @@ mod tests {
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 7),
+                ("agent", 9),
                 ("status", 3),
             ]
         );

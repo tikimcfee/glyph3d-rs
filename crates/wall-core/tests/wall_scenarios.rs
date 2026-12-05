@@ -6054,7 +6054,7 @@ fn wall_mode_asks_the_host_for_a_switch_and_carries_on_when_it_fails() {
 
 #[test]
 fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
-    use wall_core::graph::{EdgeKind, PULSE_MS};
+    use wall_core::graph::{EdgeKind, FADE_MS, TRAVEL_MS};
     let mut h = Harness::new();
     let agent = |name: &str, host: &str, parent: &str| AgentRecord {
         name: name.to_owned(),
@@ -6104,45 +6104,83 @@ fn the_graph_draws_spawns_and_messages_between_the_terminals_agents_are_in() {
     );
     assert_ne!(spawn.from_terminal, spawn.to_terminal);
     assert!(spawn.from_rect.width() > 0.0 && spawn.to_rect.width() > 0.0);
-    assert!(!f.animating && !f.ambient, "a spawn edge does not animate");
+    assert!(!f.animating, "a spawn edge does not animate");
+    assert!(f.message_flights.is_empty());
+    // Its curve runs from one window to the other.
+    let (first, last) = (spawn.points[0], *spawn.points.last().unwrap());
+    let inside = |r: &wall_core::geom::Rect, p: wall_core::geom::Point| {
+        p.x >= r.min_x - 1e-9
+            && p.x <= r.max_x + 1e-9
+            && p.y >= r.min_y - 1e-9
+            && p.y <= r.max_y + 1e-9
+    };
+    assert!(inside(&spawn.from_rect, first) && inside(&spawn.to_rect, last));
+    assert!(!spawn.faint);
 
-    // A message, named the way an agent names its peer (bare: this host's), pulses.
+    // A message, named the way an agent names its peer (bare: this host's), is
+    // an event: it travels from the sender's terminal to the receiver's and goes,
+    // and leaves no line behind while the history is off.
     let sent = h.wall.run("wall.graph.message lead ui review the menu fix");
     assert_eq!(sent.text, "OK: lead@m2 -> ui@m2: 1 message");
     let f = h.frame();
-    let msg = f
-        .graph_edges
-        .iter()
-        .find(|e| e.kind == EdgeKind::Message)
-        .expect("drawn");
-    assert_eq!(
-        (msg.count, msg.label.as_deref()),
-        (1, Some("review the menu fix"))
-    );
-    // A pulse fades over seconds: it asks for slow redraws, not every refresh.
     assert!(
-        msg.pulse > 0.99 && f.ambient && !f.animating,
-        "pulse {}",
-        msg.pulse
+        f.graph_edges.iter().all(|e| e.kind != EdgeKind::Message),
+        "no standing message line: {:?}",
+        f.graph_edges
     );
-    h.now_ms += PULSE_MS + 1.0;
-    h.wall.tick(PULSE_MS / 1000.0, h.now_ms);
+    assert_eq!(f.message_flights.len(), 1);
+    let flight = &f.message_flights[0];
+    assert_eq!(
+        (
+            flight.from.as_str(),
+            flight.to.as_str(),
+            flight.preview.as_str()
+        ),
+        ("lead@m2", "ui@m2", "review the menu fix")
+    );
+    assert_eq!((flight.progress, flight.alpha), (0.0, 1.0));
+    assert_eq!(flight.head, flight.points[0], "it leaves from the sender");
+    assert!(f.animating, "a message in flight is drawn every frame");
+    h.now_ms += TRAVEL_MS / 2.0;
+    h.wall.tick(TRAVEL_MS / 2000.0, h.now_ms);
+    let f = h.frame();
+    let flight = &f.message_flights[0];
+    assert!((flight.progress - 0.5).abs() < 1e-9, "{}", flight.progress);
+    assert!(flight.trail.len() >= 2 && *flight.trail.last().unwrap() == flight.head);
+    h.now_ms += TRAVEL_MS / 2.0;
+    h.wall.tick(TRAVEL_MS / 2000.0, h.now_ms);
+    let f = h.frame();
+    let flight = &f.message_flights[0];
+    assert_eq!(flight.progress, 1.0);
+    assert_eq!(flight.head, *flight.points.last().unwrap(), "it arrives");
+    // Arrived and faded, it is gone, and the wall goes idle.
+    h.now_ms += FADE_MS;
+    h.wall.tick(FADE_MS / 1000.0, h.now_ms);
+    let f = h.frame();
+    assert!(f.message_flights.is_empty() && !f.animating);
+    // With the history on, the messages sent are a faint line, bundled like the rest.
+    h.run_ok("wall.config messageHistory true");
     let f = h.frame();
     let msg = f
         .graph_edges
         .iter()
         .find(|e| e.kind == EdgeKind::Message)
-        .unwrap();
-    assert_eq!(msg.pulse, 0.0);
+        .expect("drawn as history");
+    assert_eq!(
+        (msg.count, msg.label.as_deref(), msg.faint),
+        (1, Some("review the menu fix"), true)
+    );
+    assert!(!f.animating, "history does not animate");
+    h.run_ok("wall.config messageHistory false");
     // One to an agent with no terminal is listed, not drawn; one read from a
-    // backlog never pulses.
+    // backlog never flies.
     assert_eq!(
         h.wall
             .note_message("ui", "far@hub", "ping", Some("2026-11-28T17:00:00Z"), false),
         1
     );
     assert!(h.wall.run("wall.graph").text.contains("edge message ui@m2 -> far@hub x1 last 2026-11-28T17:00:00Z \"ping\" (not drawn: an end has no terminal)"));
-    assert!(!h.frame().ambient);
+    assert!(!h.frame().animating);
 
     // A link of one's own, labelled, between terminals by id.
     let (a, b) = (spawn.from_terminal.clone(), spawn.to_terminal.clone());

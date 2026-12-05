@@ -931,89 +931,31 @@ pub fn build_drop_preview(
 pub enum GraphEdgeStyle {
     /// Solid slate: `to` was spawned by `from`.
     Spawn,
-    /// Dashed green, thicker the more were sent: `from` sent `to` messages.
+    /// Faint dashed green, thicker the more were sent: the history of messages
+    /// `from` sent `to` (`messageHistory`; a message itself travels as a flight).
     Message,
     /// Dotted amber: drawn on purpose.
     Link,
 }
 
-/// One relationship between two windows, in world units.
+/// One relationship between two windows: its curve in world units, routed by
+/// `wall_core::bundle` from `from`'s window to `to`'s.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraphEdgeDesc {
-    pub from_rect: WorldRect,
-    pub to_rect: WorldRect,
+pub struct GraphEdgeDesc<'a> {
+    pub points: &'a [Vec2],
     pub z: f32,
     pub style: GraphEdgeStyle,
     /// Messages sent (1 for spawn and link).
     pub count: u32,
-    /// A live message's pulse: `1.0` as it leaves `from`, `0.0` once it has arrived.
-    pub pulse: f32,
 }
 
-/// Where a window's edge leaves it to meet `toward`: the middle of the side
-/// facing it, and that side's outward normal.
-fn graph_anchor(r: WorldRect, toward: Vec2) -> (Vec2, Vec2) {
-    let c = r.center();
-    let d = toward - c;
-    // Compare against the rect's own shape, so a wide window is left by its
-    // side only when the other is truly beside it.
-    let (hw, hh) = ((r.width() * 0.5).max(1e-3), (r.height() * 0.5).max(1e-3));
-    if (d.x / hw).abs() >= (d.y / hh).abs() {
-        let s = d.x.signum();
-        (Vec2::new(c.x + s * hw, c.y), Vec2::new(s, 0.0))
-    } else {
-        let s = d.y.signum();
-        (Vec2::new(c.x, c.y + s * hh), Vec2::new(0.0, s))
-    }
-}
-
-/// The edge's curve from `from` to `to`, `segments + 1` points: a cubic that
-/// leaves each window square to the side it leaves by, bowed to one side by
-/// kind so that a spawn, the messages each way and a link between the same two
-/// windows do not lie on one another.
-pub fn graph_edge_points(desc: &GraphEdgeDesc, segments: usize) -> Vec<Vec2> {
-    let (a, na) = graph_anchor(desc.from_rect, desc.to_rect.center());
-    let (b, nb) = graph_anchor(desc.to_rect, desc.from_rect.center());
-    let span = (b - a).length().max(1e-3);
-    // Windows side by side leave a gap far narrower than they are: the edge then
-    // loops out into room sized by the windows, not by the gap, so each kind
-    // stays apart and readable.
-    let size = desc
-        .from_rect
-        .width()
-        .min(desc.from_rect.height())
-        .min(desc.to_rect.width().min(desc.to_rect.height()));
-    let room = (size * 0.25).max(span);
-    let reach = room * 0.35;
-    let bow = match desc.style {
-        GraphEdgeStyle::Spawn => 0.0,
-        GraphEdgeStyle::Message => 0.14,
-        GraphEdgeStyle::Link => -0.14,
-    } * room;
-    // Perpendicular to a -> b: the edge back from b to a bows the other way.
-    let side = Vec2::new(-(b - a).y, (b - a).x) / span * bow;
-    let (p1, p2) = (a + na * reach + side, b + nb * reach + side);
-    let n = segments.max(1);
-    (0..=n)
-        .map(|i| {
-            let t = i as f32 / n as f32;
-            let u = 1.0 - t;
-            a * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + b * (t * t * t)
-        })
-        .collect()
-}
-
-/// Append a graph edge: its curve, a dot where it arrives, and a live
-/// message's pulse travelling along it.
-pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEdgeDesc) {
-    const SEGMENTS: usize = 28;
-    let pts = graph_edge_points(desc, SEGMENTS);
-    let pulse = desc.pulse.clamp(0.0, 1.0);
+/// Append a graph edge: its curve and a dot where it arrives.
+pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEdgeDesc<'_>) {
     let (color, width, dash) = match desc.style {
         GraphEdgeStyle::Spawn => ([0.56, 0.66, 0.86, 0.55], 1.5, DashStyle::SOLID),
         GraphEdgeStyle::Message => (
-            [0.43, 0.90, 0.63, 0.55 + 0.4 * pulse],
-            1.5 + (desc.count.max(1) as f32).log2().min(3.0) * 0.6,
+            [0.43, 0.90, 0.63, 0.28],
+            1.25 + (desc.count.max(1) as f32).log2().min(3.0) * 0.4,
             DashStyle::new(view.phys_px(6.0), view.phys_px(4.0)),
         ),
         GraphEdgeStyle::Link => (
@@ -1022,18 +964,11 @@ pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEd
             DashStyle::new(view.phys_px(2.0), view.phys_px(3.0)),
         ),
     };
-    let Some(&end) = pts.last() else {
+    let Some(&end) = desc.points.last() else {
         return;
     };
-    let pulse_at = (pulse > 0.0).then(|| {
-        // `1.0` at `from`, travelling to `to` as the pulse runs down.
-        let along = (1.0 - pulse) * SEGMENTS as f32;
-        let i = (along.floor() as usize).min(SEGMENTS - 1);
-        let f = along - i as f32;
-        pts[i] + (pts[i + 1] - pts[i]) * f
-    });
     shapes.push(Shape::Path(PathShape {
-        points: pts,
+        points: desc.points.to_vec(),
         z: desc.z,
         color,
         width_px: view.phys_px(width),
@@ -1042,17 +977,54 @@ pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEd
     shapes.push(Shape::Dot(DotShape {
         center: end,
         z: desc.z,
-        color: [color[0], color[1], color[2], 0.9],
-        radius_px: view.phys_px(3.0),
+        color: [color[0], color[1], color[2], (color[3] + 0.35).min(0.9)],
+        radius_px: view.phys_px(if desc.style == GraphEdgeStyle::Message {
+            2.0
+        } else {
+            3.0
+        }),
     }));
-    if let Some(at) = pulse_at {
-        shapes.push(Shape::Dot(DotShape {
-            center: at,
-            z: desc.z + 0.005,
-            color: [0.75, 1.0, 0.85, 0.35 + 0.6 * pulse],
-            radius_px: view.phys_px(5.0),
+}
+
+/// One message travelling between two windows, where it is this frame
+/// (`wall_core::wall::MessageFlightFrame`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MessageFlightDesc<'a> {
+    /// The stretch of its route just behind it, ending at `head`.
+    pub trail: &'a [Vec2],
+    pub head: Vec2,
+    /// `1.0` while it travels, fading to `0.0` once it has arrived.
+    pub alpha: f32,
+    pub z: f32,
+}
+
+/// Append a message in flight: a bright head and the trail it leaves along its
+/// route, both fading as it arrives. (Room for the message object, with a from
+/// and a to, to be drawn here later.)
+pub fn push_message_flight(
+    shapes: &mut Vec<Shape>,
+    view: ChromeView,
+    desc: &MessageFlightDesc<'_>,
+) {
+    let a = desc.alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    if desc.trail.len() >= 2 {
+        shapes.push(Shape::Path(PathShape {
+            points: desc.trail.to_vec(),
+            z: desc.z,
+            color: [0.43, 0.90, 0.63, 0.7 * a],
+            width_px: view.phys_px(2.5),
+            dash: DashStyle::SOLID,
         }));
     }
+    shapes.push(Shape::Dot(DotShape {
+        center: desc.head,
+        z: desc.z + 0.005,
+        color: [0.75, 1.0, 0.85, 0.95 * a],
+        radius_px: view.phys_px(5.0),
+    }));
 }
 
 // ── 6. Map Label with Pill and Leader (`wall/MapLabels.js` + `wall_core::labels`) ──
@@ -2553,69 +2525,75 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_edge_leaves_each_window_by_the_side_facing_the_other() {
-        let left = WorldRect::new(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0));
-        let right = WorldRect::new(Vec2::new(100.0, 5.0), Vec2::new(140.0, 35.0));
-        let below = WorldRect::new(Vec2::new(0.0, -100.0), Vec2::new(40.0, -70.0));
-        let desc = |from, to, style| GraphEdgeDesc {
-            from_rect: from,
-            to_rect: to,
-            z: 1.0,
+    fn a_graph_edge_draws_its_curve_and_an_arrival_dot_and_history_draws_faint() {
+        let view = ChromeView::new(10.0, 2.0);
+        let pts = [
+            Vec2::new(40.0, 15.0),
+            Vec2::new(70.0, 20.0),
+            Vec2::new(100.0, 15.0),
+        ];
+        let desc = |style, count| GraphEdgeDesc {
+            points: &pts,
+            z: 3.0,
             style,
-            count: 1,
-            pulse: 0.0,
+            count,
         };
-        let p = graph_edge_points(&desc(left, right, GraphEdgeStyle::Spawn), 10);
-        assert_eq!(
-            (p[0], p[10]),
-            (Vec2::new(40.0, 15.0), Vec2::new(100.0, 20.0))
-        );
-        let p = graph_edge_points(&desc(left, below, GraphEdgeStyle::Spawn), 10);
-        assert_eq!(
-            (p[0], p[10]),
-            (Vec2::new(20.0, 0.0), Vec2::new(20.0, -70.0))
-        );
-        // A message bows off the straight spawn, and the one back bows the other way.
-        let mid = |from, to, style| graph_edge_points(&desc(from, to, style), 10)[5];
-        let spawn = mid(left, right, GraphEdgeStyle::Spawn);
-        let there = mid(left, right, GraphEdgeStyle::Message);
-        let back = mid(right, left, GraphEdgeStyle::Message);
-        assert!((there.y - spawn.y).abs() > 4.0, "{there:?} {spawn:?}");
+        let mut shapes = Vec::new();
+        push_graph_edge(&mut shapes, view, &desc(GraphEdgeStyle::Spawn, 1));
+        assert_eq!(shapes.len(), 2);
+        let Shape::Path(spawn) = &shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
+        assert_eq!(spawn.points, pts.to_vec());
+        assert!(!spawn.dash.is_dashed());
+        assert!(matches!(shapes[1], Shape::Dot(d) if d.center == Vec2::new(100.0, 15.0)));
+        let mut shapes = Vec::new();
+        push_graph_edge(&mut shapes, view, &desc(GraphEdgeStyle::Message, 4));
+        let Shape::Path(history) = &shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
+        assert!(history.dash.is_dashed());
         assert!(
-            (there.y - spawn.y).signum() != (back.y - spawn.y).signum(),
-            "{there:?} {back:?}"
+            history.color[3] < spawn.color[3],
+            "history is fainter than a spawn"
         );
+        let mut none = Vec::new();
+        push_graph_edge(
+            &mut none,
+            view,
+            &GraphEdgeDesc {
+                points: &[],
+                z: 0.0,
+                style: GraphEdgeStyle::Link,
+                count: 1,
+            },
+        );
+        assert!(none.is_empty());
     }
 
     #[test]
-    fn a_graph_edge_draws_a_curve_an_arrival_dot_and_a_live_pulse() {
+    fn a_message_in_flight_draws_its_trail_and_head_and_fades_to_nothing() {
         let view = ChromeView::new(10.0, 2.0);
-        let mut desc = GraphEdgeDesc {
-            from_rect: WorldRect::new(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0)),
-            to_rect: WorldRect::new(Vec2::new(100.0, 0.0), Vec2::new(140.0, 30.0)),
-            z: 3.0,
-            style: GraphEdgeStyle::Message,
-            count: 4,
-            pulse: 0.0,
+        let trail = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)];
+        let desc = |alpha| MessageFlightDesc {
+            trail: &trail,
+            head: Vec2::new(5.0, 0.0),
+            alpha,
+            z: 1.0,
         };
         let mut shapes = Vec::new();
-        push_graph_edge(&mut shapes, view, &desc);
+        push_message_flight(&mut shapes, view, &desc(1.0));
         assert_eq!(shapes.len(), 2);
-        let Shape::Path(path) = &shapes[0] else {
-            panic!("{:?}", shapes[0])
+        assert!(matches!(shapes[1], Shape::Dot(d) if d.center == Vec2::new(5.0, 0.0)));
+        let mut half = Vec::new();
+        push_message_flight(&mut half, view, &desc(0.5));
+        let (Shape::Dot(full), Shape::Dot(faded)) = (&shapes[1], &half[1]) else {
+            panic!()
         };
-        assert!(
-            path.dash.is_dashed() && path.width_px > view.phys_px(1.5),
-            "four messages draw thicker"
-        );
-        assert!(matches!(shapes[1], Shape::Dot(d) if d.center == Vec2::new(100.0, 15.0)));
-        desc.pulse = 1.0;
-        let mut shapes = Vec::new();
-        push_graph_edge(&mut shapes, view, &desc);
-        assert!(
-            matches!(shapes[2], Shape::Dot(d) if d.center == Vec2::new(40.0, 15.0)),
-            "it leaves from `from`"
-        );
+        assert!(faded.color[3] < full.color[3]);
+        let mut gone = Vec::new();
+        push_message_flight(&mut gone, view, &desc(0.0));
+        assert!(gone.is_empty());
     }
 
     #[test]

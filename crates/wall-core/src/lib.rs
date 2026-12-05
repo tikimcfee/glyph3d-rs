@@ -15,6 +15,7 @@ pub mod input;
 
 pub mod agent_view;
 pub mod agent_views;
+pub mod bundle;
 pub mod bus;
 pub mod camera;
 pub mod chord;

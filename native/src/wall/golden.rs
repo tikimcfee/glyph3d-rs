@@ -63,10 +63,14 @@ pub enum WallGoldenScene {
     Mixed,
     /// Medium/overview-zoom mixed canvas where map-label pills activate alongside group headers.
     Labels,
+    /// Graph edges (edges v2): links between two groups bundled into one trunk,
+    /// a loose terminal's link into a group, a link inside a group, a faint
+    /// message history line and a message caught half way in flight.
+    Edges,
 }
 
 impl WallGoldenScene {
-    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`).
+    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`, `edges`).
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
             "split" => Ok(Self::Split),
@@ -74,8 +78,9 @@ impl WallGoldenScene {
             "fullscreen" => Ok(Self::Fullscreen),
             "mixed" => Ok(Self::Mixed),
             "labels" => Ok(Self::Labels),
+            "edges" => Ok(Self::Edges),
             other => Err(format!(
-                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels)"
+                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels, edges)"
             )),
         }
     }
@@ -88,6 +93,7 @@ impl WallGoldenScene {
             Self::Fullscreen => "fullscreen",
             Self::Mixed => "mixed",
             Self::Labels => "labels",
+            Self::Edges => "edges",
         }
     }
 }
@@ -276,6 +282,14 @@ fn build_scene(
             TermFixture::load("t4", "rust", "vim-rust.vt", 52, 16),
             TermFixture::load("t5", "prompt", "zsh-prompt.vt", 56, 22),
         ],
+        WallGoldenScene::Edges => vec![
+            TermFixture::load("t1", "files", "ls-color.vt", 44, 12),
+            TermFixture::load("t2", "graph", "git-log-graph.vt", 44, 12),
+            TermFixture::load("t3", "diff", "git-diff.vt", 44, 12),
+            TermFixture::load("t4", "rust", "vim-rust.vt", 44, 12),
+            TermFixture::load("t5", "prompt", "zsh-prompt.vt", 44, 12),
+            TermFixture::load("t6", "shell", "zsh-prompt.vt", 44, 12),
+        ],
         WallGoldenScene::Labels => vec![
             TermFixture::load("t1", "files", "ls-color.vt", 50, 16),
             TermFixture::load("t2", "graph", "git-log-graph.vt", 50, 16),
@@ -351,6 +365,39 @@ fn build_scene(
             run_ok(&mut wall, "wall.focus t5");
             run_ok(&mut wall, "wall.fit");
         }
+        WallGoldenScene::Edges => {
+            // Two one-column groups side by side, a loose terminal below between them.
+            run_ok(&mut wall, "wall.group t1 t2 t3");
+            run_ok(&mut wall, "wall.group.rename g-1 left");
+            run_ok(&mut wall, "wall.group.columns g-1 1");
+            run_ok(&mut wall, "wall.group t4 t5");
+            run_ok(&mut wall, "wall.group.rename g-2 right");
+            run_ok(&mut wall, "wall.group.columns g-2 1");
+            settle_resizes(&mut wall, &mut fixtures);
+            if let (Some(b1), Some(b2)) = (
+                group_union_rect(&wall, "g-1"),
+                group_union_rect(&wall, "g-2"),
+            ) {
+                let dx = (b1.max_x + 70.0) - b2.min_x;
+                let dy = b1.max_y - b2.max_y;
+                run_ok(&mut wall, &format!("wall.group.move g-2 {dx:.3} {dy:.3}"));
+            }
+            if let (Some(b1), Some(b2)) = (
+                group_union_rect(&wall, "g-1"),
+                group_union_rect(&wall, "g-2"),
+            ) {
+                let tx = (b1.max_x + b2.min_x) * 0.5 - 13.0;
+                let ty = b1.min_y - 12.0;
+                run_ok(&mut wall, &format!("terminal.move t6 {tx:.3} {ty:.3}"));
+            }
+            settle_resizes(&mut wall, &mut fixtures);
+            for link in ["t1 t4", "t2 t5", "t3 t4", "t6 t2", "t4 t5"] {
+                run_ok(&mut wall, &format!("wall.graph.link {link}"));
+            }
+            run_ok(&mut wall, "wall.config messageHistory true");
+            run_ok(&mut wall, "wall.focus t6");
+            run_ok(&mut wall, "wall.fit");
+        }
         WallGoldenScene::Labels => {
             // Exact zoomed-out mixed composition that previously caused map-label
             // pills (`files`, `diff`, `rust`) to overlap the `logs` / `code` group
@@ -394,6 +441,16 @@ fn build_scene(
     if scene != WallGoldenScene::Fullscreen {
         run_ok(&mut wall, "wall.fit");
         settle_camera(&mut wall);
+    }
+    if scene == WallGoldenScene::Edges {
+        // A message long arrived (its faint history line stays), then one caught
+        // half way: the clock is the wall's own, so the frame is the same each run.
+        let t0 = 100_000.0;
+        wall.set_now_ms(t0);
+        run_ok(&mut wall, "wall.graph.message t3 t5 build is green");
+        wall.set_now_ms(t0 + 10_000.0);
+        run_ok(&mut wall, "wall.graph.message t1 t5 review the menu fix");
+        wall.set_now_ms(t0 + 10_000.0 + wall_core::graph::TRAVEL_MS * 0.5);
     }
     if scene == WallGoldenScene::Labels {
         // Zoom to medium overview where every 50-col terminal is ~130 px wide
@@ -563,6 +620,7 @@ mod tests {
             ("fullscreen", WallGoldenScene::Fullscreen),
             ("mixed", WallGoldenScene::Mixed),
             ("labels", WallGoldenScene::Labels),
+            ("edges", WallGoldenScene::Edges),
         ] {
             assert_eq!(WallGoldenScene::parse(name), Ok(want));
             assert_eq!(want.as_str(), name);
@@ -571,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_wall_golden_scenes_build_and_settle_cleanly() {
+    fn every_wall_golden_scene_builds_and_settles_cleanly() {
         let geom = CellGeometry::with_padding(1.2, 2.4, 0.3, 0.3);
         let widths = CharWidths::from_unit_width(0.5);
         for scene in [
@@ -580,6 +638,7 @@ mod tests {
             WallGoldenScene::Fullscreen,
             WallGoldenScene::Mixed,
             WallGoldenScene::Labels,
+            WallGoldenScene::Edges,
         ] {
             let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
             let frame = wall.frame();
@@ -600,6 +659,30 @@ mod tests {
                     frame.fullscreen_backdrop.is_some(),
                     "fullscreen scene must have backdrop"
                 );
+            }
+            if scene == WallGoldenScene::Edges {
+                use wall_core::graph::EdgeKind;
+                let links = frame
+                    .graph_edges
+                    .iter()
+                    .filter(|e| e.kind == EdgeKind::Link)
+                    .count();
+                let faint: Vec<_> = frame.graph_edges.iter().filter(|e| e.faint).collect();
+                assert_eq!(links, 5, "{:?}", frame.graph_edges);
+                assert_eq!(faint.len(), 2, "two message pairs as history: {faint:?}");
+                assert_eq!(frame.message_flights.len(), 1);
+                let f = &frame.message_flights[0];
+                assert!((f.progress - 0.5).abs() < 1e-9, "{}", f.progress);
+                // Bundled: the two links leaving `left` for `right` share its port.
+                let port = |from: &str, to: &str| {
+                    frame
+                        .graph_edges
+                        .iter()
+                        .find(|e| e.from_terminal == from && e.to_terminal == to)
+                        .map(|e| e.points.len())
+                };
+                assert_eq!(port("t1", "t4"), Some(wall_core::bundle::SAMPLES + 1));
+                assert_eq!(port("t3", "t4"), Some(wall_core::bundle::SAMPLES + 1));
             }
             if scene == WallGoldenScene::Labels {
                 assert_eq!(

@@ -7,7 +7,11 @@
 //! - **message**: one agent sent another a message (`agent send`), recorded by
 //!   [`AgentGraph::note_message`] from the fleet feed's message lines (every
 //!   host's, over the bus; this host's `agent history` until 2026-11-28),
-//!   or from `wall.graph.message`;
+//!   or from `wall.graph.message`. A message that arrives live is also an
+//!   EVENT, a [`Flight`]: it travels its edge from sender to receiver and goes
+//!   ([`flight_state`], from when it was sent and now), so a pair that talks
+//!   for hours does not sit under a permanent line (edges v2, 2026-12-04). The
+//!   edge itself is drawn only as history, faint, when `messageHistory` is on;
 //! - **link**: one drawn on purpose by whoever drives the wall
 //!   (`wall.graph.link a b <label>`): a person, an agent, or the view's
 //!   specialist, to say what the feeds cannot ("reviews", "waits on").
@@ -19,10 +23,16 @@
 //! own. This module holds what is recorded and joins it with the fleet and the
 //! terminals the wall passes in; it draws nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-/// How long a message's pulse runs along its edge, in wall ms.
-pub const PULSE_MS: f64 = 4000.0;
+/// How long a message takes to travel its edge, in wall ms.
+pub const TRAVEL_MS: f64 = 1600.0;
+
+/// How long a message that has arrived takes to fade at its receiver, in wall ms.
+pub const FADE_MS: f64 = 600.0;
+
+/// The most messages kept in flight at once (the oldest go first).
+pub const MAX_FLIGHTS: usize = 64;
 
 /// The longest message preview kept, in chars.
 pub const PREVIEW_CHARS: usize = 120;
@@ -39,6 +49,17 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    /// Which way, and how far, an edge of this kind bows when it passes
+    /// through no group ([`crate::bundle::Bow`]): a spawn runs straight, the
+    /// messages and a link to either side of it.
+    pub fn bow(self) -> crate::bundle::Bow {
+        crate::bundle::Bow(match self {
+            Self::Spawn => 0.0,
+            Self::Message => 0.14,
+            Self::Link => -0.14,
+        })
+    }
+
     /// `spawn`, `message` or `link`.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -57,7 +78,7 @@ pub struct MessageEdge {
     /// When the last was sent, as its source says (`2026-11-28T17:11:43.884Z`).
     pub last_at: Option<String>,
     /// Wall ms the last one arrived, when it arrived live (a backlog read at
-    /// start has none, and pulses nothing).
+    /// start has none, and never flies).
     pub arrived_ms: Option<f64>,
     /// The start of the last one.
     pub preview: String,
@@ -68,6 +89,7 @@ pub struct MessageEdge {
 pub struct AgentGraph {
     messages: BTreeMap<(String, String), MessageEdge>,
     links: BTreeMap<(String, String), String>,
+    flights: VecDeque<Flight>,
     /// Whether the wall draws the edges (`wall.graph show|hide`).
     pub shown: bool,
 }
@@ -77,6 +99,7 @@ impl Default for AgentGraph {
         Self {
             messages: BTreeMap::new(),
             links: BTreeMap::new(),
+            flights: VecDeque::new(),
             shown: true,
         }
     }
@@ -114,17 +137,48 @@ pub struct GraphEdge {
     pub to_terminal: Option<String>,
 }
 
-impl GraphEdge {
-    /// How far the latest message's pulse has to run, `1.0` as it arrives to
-    /// `0.0` once [`PULSE_MS`] has passed (and `0.0` for anything else).
-    pub fn pulse(&self, now_ms: f64) -> f64 {
-        match self.arrived_ms {
-            Some(at) if self.kind == EdgeKind::Message => {
-                (1.0 - (now_ms - at) / PULSE_MS).clamp(0.0, 1.0)
-            }
-            _ => 0.0,
-        }
+/// One message sent live: an event that travels its edge and goes. It carries
+/// what a drawn message object will need (who sent it, to whom, its start).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flight {
+    pub from: String,
+    pub to: String,
+    /// Wall ms it was sent.
+    pub sent_ms: f64,
+    /// The start of the message.
+    pub preview: String,
+    /// The terminals the ends are drawn as, when on the wall ([`AgentGraph::view`]).
+    pub from_terminal: Option<String>,
+    pub to_terminal: Option<String>,
+}
+
+/// Where a message is at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlightState {
+    /// How far along its edge, `0.0` at the sender to `1.0` at the receiver,
+    /// eased so it leaves and arrives gently.
+    pub progress: f64,
+    /// `1.0` while it travels, fading to `0.0` at the receiver over [`FADE_MS`].
+    pub alpha: f64,
+}
+
+/// Where a message sent at `sent_ms` is at `now_ms`, or `None` once it has
+/// arrived and faded ([`TRAVEL_MS`] + [`FADE_MS`] after it was sent). A clock
+/// that steps back holds it at the sender.
+pub fn flight_state(sent_ms: f64, now_ms: f64) -> Option<FlightState> {
+    let t = (now_ms - sent_ms).max(0.0);
+    if t >= TRAVEL_MS + FADE_MS {
+        return None;
     }
+    let x = (t / TRAVEL_MS).min(1.0);
+    Some(FlightState {
+        progress: x * x * (3.0 - 2.0 * x),
+        alpha: if t <= TRAVEL_MS {
+            1.0
+        } else {
+            1.0 - (t - TRAVEL_MS) / FADE_MS
+        },
+    })
 }
 
 /// The nodes and edges at one moment ([`AgentGraph::view`]).
@@ -132,12 +186,16 @@ impl GraphEdge {
 pub struct GraphView {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// The messages sent live that may still be in flight, oldest first.
+    pub flights: Vec<Flight>,
 }
 
 impl GraphView {
-    /// Whether any message is still pulsing at `now_ms` (the wall keeps drawing).
-    pub fn pulsing(&self, now_ms: f64) -> bool {
-        self.edges.iter().any(|e| e.pulse(now_ms) > 0.0)
+    /// Whether any message is in flight at `now_ms` (the wall keeps drawing).
+    pub fn in_flight(&self, now_ms: f64) -> bool {
+        self.flights
+            .iter()
+            .any(|f| flight_state(f.sent_ms, now_ms).is_some())
     }
 
     /// The node `id` names.
@@ -196,10 +254,29 @@ impl AgentGraph {
         if let Some(at) = at.filter(|a| !a.is_empty()) {
             e.last_at = Some(at.to_string());
         }
-        if arrived_ms.is_some() {
-            e.arrived_ms = arrived_ms;
+        if let Some(sent_ms) = arrived_ms {
+            e.arrived_ms = Some(sent_ms);
+            if self.flights.len() >= MAX_FLIGHTS {
+                self.flights.pop_front();
+            }
+            self.flights.push_back(Flight {
+                from: from.to_string(),
+                to: to.to_string(),
+                sent_ms,
+                preview: e.preview.clone(),
+                from_terminal: None,
+                to_terminal: None,
+            });
         }
         e.count
+    }
+
+    /// Forget the messages that have arrived and faded by `now_ms`. How many went.
+    pub fn land_flights(&mut self, now_ms: f64) -> usize {
+        let before = self.flights.len();
+        self.flights
+            .retain(|f| flight_state(f.sent_ms, now_ms).is_some());
+        before - self.flights.len()
     }
 
     /// Draw (or relabel) a link `from` → `to`. Whether it is new.
@@ -228,6 +305,7 @@ impl AgentGraph {
         if messages {
             n += self.messages.len();
             self.messages.clear();
+            self.flights.clear();
         }
         if links {
             n += self.links.len();
@@ -339,7 +417,20 @@ impl AgentGraph {
                 to_terminal: terminal_of(to),
             });
         }
-        GraphView { nodes, edges }
+        let flights = self
+            .flights
+            .iter()
+            .map(|f| Flight {
+                from_terminal: terminal_of(&f.from),
+                to_terminal: terminal_of(&f.to),
+                ..f.clone()
+            })
+            .collect();
+        GraphView {
+            nodes,
+            edges,
+            flights,
+        }
     }
 }
 
@@ -420,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_count_up_keep_the_last_preview_and_pulse_only_when_live() {
+    fn messages_count_up_keep_the_last_preview_and_fly_only_when_live() {
         let mut g = AgentGraph::default();
         assert_eq!(
             g.note_message(
@@ -459,15 +550,67 @@ mod tests {
             (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
             (Some("t1"), None)
         );
-        assert_eq!(e.pulse(1000.0), 1.0);
-        assert!((e.pulse(1000.0 + PULSE_MS / 2.0) - 0.5).abs() < 1e-9);
-        assert_eq!(e.pulse(1000.0 + PULSE_MS), 0.0);
-        assert!(v.pulsing(1500.0) && !v.pulsing(1000.0 + PULSE_MS));
+        // The live one flies, from the sender's terminal; the backlog one does not.
+        assert_eq!(v.flights.len(), 1);
+        let f = &v.flights[0];
+        assert_eq!(
+            (f.from.as_str(), f.to.as_str(), f.sent_ms),
+            ("lead@m2", "far@hub", 1000.0)
+        );
+        assert_eq!(
+            (f.from_terminal.as_deref(), f.to_terminal.as_deref()),
+            (Some("t1"), None)
+        );
+        assert!(f.preview.starts_with("lead: xxx"));
+        assert!(v.in_flight(1500.0) && !v.in_flight(1000.0 + TRAVEL_MS + FADE_MS));
+        assert_eq!(g.land_flights(1000.0 + TRAVEL_MS), 0, "still fading");
+        assert_eq!(g.land_flights(1000.0 + TRAVEL_MS + FADE_MS), 1);
+        let v = g.view(&fleet(), &terminals());
+        assert!(v.flights.is_empty());
+        assert_eq!(v.edges.len(), 2, "the edge stays");
 
-        // A backlog message never pulses.
+        // A backlog message never flies.
         let mut quiet = AgentGraph::default();
         quiet.note_message("a@m2", "b@m2", "hi", None, None);
-        assert!(!quiet.view(&[], &[]).pulsing(0.0));
+        assert!(!quiet.view(&[], &[]).in_flight(0.0));
+
+        // At most MAX_FLIGHTS are kept, the oldest dropped first.
+        let mut busy = AgentGraph::default();
+        for i in 0..MAX_FLIGHTS + 3 {
+            busy.note_message("a", "b", "x", None, Some(i as f64));
+        }
+        let v = busy.view(&[], &[]);
+        assert_eq!(v.flights.len(), MAX_FLIGHTS);
+        assert_eq!(v.flights[0].sent_ms, 3.0);
+        assert_eq!(busy.clear(true, false), 1);
+        assert!(
+            busy.view(&[], &[]).flights.is_empty(),
+            "cleared with its edge"
+        );
+    }
+
+    #[test]
+    fn a_message_travels_from_sender_to_receiver_then_fades_and_goes() {
+        let at = |t: f64| flight_state(10_000.0, 10_000.0 + t);
+        assert_eq!(
+            at(0.0),
+            Some(FlightState {
+                progress: 0.0,
+                alpha: 1.0
+            })
+        );
+        let mid = at(TRAVEL_MS / 2.0).unwrap();
+        assert!((mid.progress - 0.5).abs() < 1e-12 && mid.alpha == 1.0);
+        // Eased: slow to leave, slow to arrive.
+        assert!(at(TRAVEL_MS * 0.1).unwrap().progress < 0.1);
+        assert!(at(TRAVEL_MS * 0.9).unwrap().progress > 0.9);
+        let arrived = at(TRAVEL_MS).unwrap();
+        assert_eq!((arrived.progress, arrived.alpha), (1.0, 1.0));
+        let fading = at(TRAVEL_MS + FADE_MS / 2.0).unwrap();
+        assert_eq!(fading.progress, 1.0);
+        assert!((fading.alpha - 0.5).abs() < 1e-12);
+        assert_eq!(at(TRAVEL_MS + FADE_MS), None);
+        assert_eq!(at(-50.0).map(|s| s.progress), Some(0.0));
     }
 
     #[test]

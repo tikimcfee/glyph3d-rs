@@ -572,10 +572,37 @@ pub struct GraphEdgeFrame {
     pub z: f64,
     /// Messages sent (1 for spawn and link).
     pub count: u32,
-    /// A live message's pulse, `1.0` as it arrives down to `0.0`.
-    pub pulse: f64,
     /// A link's label, or the last message's start.
     pub label: Option<String>,
+    /// Its curve in world units, from `from`'s window to `to`'s, routed
+    /// through the group frames between them ([`crate::bundle`]).
+    pub points: Vec<Point>,
+    /// Drawn faint: the history of messages sent (`messageHistory`).
+    pub faint: bool,
+}
+
+/// One message travelling from the terminal that sent it to the one it was
+/// sent to (edges v2): where it is this frame, as data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageFlightFrame {
+    /// The nodes it runs between (`name@host`, or a terminal id).
+    pub from: String,
+    pub to: String,
+    pub from_terminal: String,
+    pub to_terminal: String,
+    /// The whole route, as a message edge between the two would be drawn.
+    pub points: Vec<Point>,
+    /// How far along, `0.0` at the sender to `1.0` at the receiver.
+    pub progress: f64,
+    /// `1.0` while it travels, fading to `0.0` once it has arrived.
+    pub alpha: f64,
+    /// Where the message is.
+    pub head: Point,
+    /// The stretch of the route just behind it, its trail.
+    pub trail: Vec<Point>,
+    pub z: f64,
+    /// The start of the message.
+    pub preview: String,
 }
 
 /// Complete plain-data description of one rendered frame of the wall.
@@ -587,9 +614,6 @@ pub struct WallFrame {
     /// Something moves every frame (the camera, a glide, a fullscreen settle,
     /// a close hold): the host draws at the display's rate.
     pub animating: bool,
-    /// Something changes slowly (a message pulse fading along a graph edge):
-    /// the host redraws at a low rate of its choosing, not every refresh.
-    pub ambient: bool,
     /// Corner radius of terminals, their title bars and the panels, in CSS
     /// px (the `cornerRadius` knob; `0` = square).
     pub corner_radius: f64,
@@ -615,7 +639,12 @@ pub struct WallFrame {
     pub panels: PanelsFrame,
     /// The relationships drawn between terminals (`wall.graph`); empty when hidden.
     pub graph_edges: Vec<GraphEdgeFrame>,
+    /// The messages in flight between terminals; empty when the graph is hidden.
+    pub message_flights: Vec<MessageFlightFrame>,
 }
+
+/// How much of its route a message's trail covers behind it.
+const FLIGHT_TRAIL: f64 = 0.18;
 
 // ── Internal pending state ───────────────────────────────────────────────────
 
@@ -633,6 +662,14 @@ struct PendingSpawn {
 struct CloseHold {
     terminal_id: String,
     started_ms: f64,
+}
+
+/// The graph's edges and flights between two terminals, as of one generation.
+#[derive(Clone, Debug)]
+struct GraphCache {
+    key: (u64, u64, u64),
+    edges: Vec<crate::graph::GraphEdge>,
+    flights: Vec<crate::graph::Flight>,
 }
 
 // ── WallCore: everything inside CommandRouter<WallCore> ──────────────────────
@@ -673,9 +710,9 @@ struct WallCore {
     graph: crate::graph::AgentGraph,
     /// Monotonic counter bumped whenever `graph` edges/links/visibility change.
     graph_gen: u64,
-    /// Cached surviving wall-to-wall graph edges keyed by `(model_gen, bus_gen, graph_gen)`
-    /// so camera pan/zoom frames skip rebuilding `AgentGraph::view()`.
-    cached_graph_edges: Option<(u64, u64, u64, Vec<crate::graph::GraphEdge>)>,
+    /// Cached surviving wall-to-wall graph edges and flights keyed by `(model_gen, bus_gen,
+    /// graph_gen)` so camera pan/zoom frames skip rebuilding `AgentGraph::view()`.
+    cached_graph_edges: Option<GraphCache>,
     /// What the host last published of the focus, and how it went (`wall.focus.publish`).
     focus_report: Option<String>,
     /// Bumped whenever `focusPublish` or `focusForBot` is set, from anywhere: the host
@@ -3466,18 +3503,19 @@ impl WallCore {
             palette: self.model.store().palette_size(),
         };
 
-        let (graph_edges, graph_pulsing) = self.graph_edge_frames(&terminals, &title_bars);
+        let (graph_edges, message_flights) =
+            self.graph_edge_frames(&terminals, &title_bars, &group_frames);
         let animating = self.model.camera().moving()
             || pointer_gliding
             || self.fullscreen.settling()
-            || self.close_hold.is_some();
+            || self.close_hold.is_some()
+            || !message_flights.is_empty();
 
         WallFrame {
             camera,
             viewport: Size::new(vw, vh),
             scale_factor: self.scale_factor,
             animating,
-            ambient: graph_pulsing,
             corner_radius: self.model.config().corner_radius,
             paper,
             terminals,
@@ -3494,6 +3532,7 @@ impl WallCore {
             palette_open: self.palette_open,
             panels,
             graph_edges,
+            message_flights,
         }
     }
 
@@ -3677,39 +3716,46 @@ impl WallCore {
         acted.then(|| format!("agent teams: {lead}'s team ({gid})"))
     }
 
-    /// The edges to draw this frame, and whether a message is still pulsing.
+    /// The edges to draw this frame and the messages in flight, each routed
+    /// through the group frames between its ends ([`crate::bundle`]).
     fn graph_edge_frames(
         &mut self,
         terminals: &[TerminalFrame],
         title_bars: &[TitleBarFrame],
-    ) -> (Vec<GraphEdgeFrame>, bool) {
+        group_frames: &[GroupFrame],
+    ) -> (Vec<GraphEdgeFrame>, Vec<MessageFlightFrame>) {
+        if self.graph.land_flights(self.now_ms) > 0 {
+            self.graph_gen += 1;
+        }
         if !self.graph.shown || self.fullscreen.active() {
-            return (Vec::new(), false);
+            return (Vec::new(), Vec::new());
         }
         let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
-        let hit = self
-            .cached_graph_edges
-            .as_ref()
-            .is_some_and(|(mg, bg, gg, _)| (*mg, *bg, *gg) == cache_key);
-        if !hit {
+        if self.cached_graph_edges.as_ref().map(|c| c.key) != Some(cache_key) {
             let view = self.graph_view();
-            let wall_edges: Vec<crate::graph::GraphEdge> = view
+            let on_wall =
+                |f: Option<&str>, t: Option<&str>| matches!((f, t), (Some(f), Some(t)) if f != t);
+            let edges = view
                 .edges
                 .into_iter()
-                .filter(|e| {
-                    matches!(
-                        (e.from_terminal.as_deref(), e.to_terminal.as_deref()),
-                        (Some(ft), Some(tt)) if ft != tt
-                    )
-                })
+                .filter(|e| on_wall(e.from_terminal.as_deref(), e.to_terminal.as_deref()))
                 .collect();
-            self.cached_graph_edges = Some((cache_key.0, cache_key.1, cache_key.2, wall_edges));
+            let flights = view
+                .flights
+                .into_iter()
+                .filter(|f| on_wall(f.from_terminal.as_deref(), f.to_terminal.as_deref()))
+                .collect();
+            self.cached_graph_edges = Some(GraphCache {
+                key: cache_key,
+                edges,
+                flights,
+            });
         }
-        let Some((_, _, _, cached)) = &self.cached_graph_edges else {
-            return (Vec::new(), false);
+        let Some(cache) = &self.cached_graph_edges else {
+            return (Vec::new(), Vec::new());
         };
-        if cached.is_empty() {
-            return (Vec::new(), false);
+        if cache.edges.is_empty() && cache.flights.is_empty() {
+            return (Vec::new(), Vec::new());
         }
         let window = |id: &str| -> Option<(Rect, f64)> {
             let t = terminals.iter().find(|t| t.id == id)?;
@@ -3722,9 +3768,16 @@ impl WallCore {
             }
             Some((r, t.z))
         };
-        let mut pulsing = false;
-        let mut out = Vec::with_capacity(cached.len());
-        for e in cached {
+        let routing = crate::bundle::Routing {
+            tree: self.group_tree(group_frames),
+            strength: self.model.config().edge_bundling,
+        };
+        let history = self.model.config().message_history;
+        let mut edges = Vec::with_capacity(cache.edges.len());
+        for e in &cache.edges {
+            if e.kind == crate::graph::EdgeKind::Message && !history {
+                continue;
+            }
             let (Some(ft), Some(tt)) = (e.from_terminal.as_deref(), e.to_terminal.as_deref())
             else {
                 continue;
@@ -3732,9 +3785,13 @@ impl WallCore {
             let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
                 continue;
             };
-            let pulse = e.pulse(self.now_ms);
-            pulsing |= pulse > 0.0;
-            out.push(GraphEdgeFrame {
+            let ends = crate::bundle::EdgeEnds {
+                from: ft,
+                to: tt,
+                from_rect: fr,
+                to_rect: tr,
+            };
+            edges.push(GraphEdgeFrame {
                 kind: e.kind,
                 from: e.from.clone(),
                 to: e.to.clone(),
@@ -3744,11 +3801,76 @@ impl WallCore {
                 to_rect: tr,
                 z: fz.min(tz) - 0.05,
                 count: e.count,
-                pulse,
                 label: e.label.clone(),
+                points: routing.curve(&ends, e.kind.bow(), crate::bundle::SAMPLES),
+                faint: e.kind == crate::graph::EdgeKind::Message,
             });
         }
-        (out, pulsing)
+        let mut flights = Vec::new();
+        for f in &cache.flights {
+            let Some(state) = crate::graph::flight_state(f.sent_ms, self.now_ms) else {
+                continue;
+            };
+            let (Some(ft), Some(tt)) = (f.from_terminal.as_deref(), f.to_terminal.as_deref())
+            else {
+                continue;
+            };
+            let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
+                continue;
+            };
+            let ends = crate::bundle::EdgeEnds {
+                from: ft,
+                to: tt,
+                from_rect: fr,
+                to_rect: tr,
+            };
+            let points = routing.curve(
+                &ends,
+                crate::graph::EdgeKind::Message.bow(),
+                crate::bundle::SAMPLES,
+            );
+            let Some(head) = crate::bundle::along(&points, state.progress) else {
+                continue;
+            };
+            let trail =
+                crate::bundle::stretch(&points, state.progress - FLIGHT_TRAIL, state.progress);
+            flights.push(MessageFlightFrame {
+                from: f.from.clone(),
+                to: f.to.clone(),
+                from_terminal: ft.to_string(),
+                to_terminal: tt.to_string(),
+                points,
+                progress: state.progress,
+                alpha: state.alpha,
+                head,
+                trail,
+                z: fz.min(tz) - 0.04,
+                preview: f.preview.clone(),
+            });
+        }
+        (edges, flights)
+    }
+
+    /// The wall's group tree as edge routing reads it: each drawn group's
+    /// frame (header included) and parent, and the terminals in each.
+    fn group_tree(&self, group_frames: &[GroupFrame]) -> crate::bundle::GroupTree {
+        let mut tree = crate::bundle::GroupTree::new();
+        for g in group_frames {
+            let (f, h) = (g.frame_rect, g.header_rect);
+            let rect = Rect::new(
+                f.min_x.min(h.min_x),
+                f.min_y.min(h.min_y),
+                f.max_x.max(h.max_x),
+                f.max_y.max(h.max_y),
+            );
+            tree.group(&g.id, self.groups.parent_of(&g.id), rect);
+            if let Some(group) = self.groups.group(&g.id) {
+                for m in &group.members {
+                    tree.member(m, &g.id);
+                }
+            }
+        }
+        tree
     }
 
     fn agent_footprint_changed(&mut self, id: &str) {

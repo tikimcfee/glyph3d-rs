@@ -285,8 +285,6 @@ struct App {
     /// A key went to a terminal and nothing else changed: its echo draws the
     /// frame (`pump`), and this redraws if none came by then (`KEY_ECHO_FALLBACK`).
     key_echo_at: Option<Instant>,
-    /// The next redraw of something that changes slowly (`WallFrame::ambient`).
-    ambient_at: Option<Instant>,
     /// Bumped by whatever can change what the egui panels show other than the
     /// wall's own frame and model: input, control commands, the agent feed.
     ui_epoch: u64,
@@ -2493,7 +2491,6 @@ impl App {
         let t_framed = Instant::now();
         let termd_state = wall.termd().state();
         self.animating = moving || described.animating;
-        self.ambient_at = (described.ambient && !self.animating).then(|| now + AMBIENT_TICK);
         self.termd_tick_at = match termd_state {
             TermdState::Restarting => Some(Instant::now() + std::time::Duration::from_millis(200)),
             TermdState::Unreachable => Some(Instant::now() + std::time::Duration::from_secs(1)),
@@ -4672,14 +4669,6 @@ impl ApplicationHandler<Wake> for App {
                 next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
             }
         }
-        if let Some(deadline) = self.ambient_at {
-            if now >= deadline {
-                self.ambient_at = None;
-                self.redraw();
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
-            }
-        }
         if let Some(deadline) = self.key_echo_at {
             if now >= deadline {
                 self.key_echo_at = None;
@@ -4740,10 +4729,6 @@ fn is_modifier_code(code: &str) -> bool {
 /// elsewhere): a refresh and a half at 60 Hz.
 const KEY_ECHO_FALLBACK: std::time::Duration = std::time::Duration::from_millis(24);
 
-/// How often something that changes slowly redraws (`WallFrame::ambient`, a
-/// message's pulse fading over seconds): 15 Hz, not every refresh.
-const AMBIENT_TICK: std::time::Duration = std::time::Duration::from_millis(66);
-
 /// Open the wall and run until its window closes.
 pub fn run(ctx: GpuContext, opts: WallOptions) {
     let event_loop = EventLoop::<Wake>::with_user_event()
@@ -4783,7 +4768,6 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         ui_repaint_at: None,
         blink_repaint_at: None,
         key_echo_at: None,
-        ambient_at: None,
         ui_epoch: 0,
         #[cfg(feature = "egui-ui")]
         ui_kept_for: None,
@@ -5432,10 +5416,9 @@ mod pointer_fidelity_tests {
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
         let base = wall.frame();
 
-        // 15 Hz graph pulses, ambient flag, paper grid, and camera motion (when
+        // Graph edges and messages in flight, the animating flag, paper grid, and camera motion (when
         // no panel tracks the camera) must all keep the cached UI frame valid.
         let mut pulsed = base.clone();
-        pulsed.ambient = !pulsed.ambient;
         pulsed.animating = !pulsed.animating;
         pulsed.camera.x += 42.0;
         pulsed.graph_edges.push(wall_core::wall::GraphEdgeFrame {
@@ -5448,9 +5431,26 @@ mod pointer_fidelity_tests {
             to_rect: base.terminals[0].body_rect,
             z: 1.0,
             count: 1,
-            pulse: 0.75,
             label: Some("hi".to_string()),
+            points: vec![wall_core::geom::Point::new(0.0, 0.0)],
+            faint: true,
         });
+        let p = wall_core::geom::Point::new(1.0, 1.0);
+        pulsed
+            .message_flights
+            .push(wall_core::wall::MessageFlightFrame {
+                from: "a".to_string(),
+                to: "b".to_string(),
+                from_terminal: "t1".to_string(),
+                to_terminal: "t1".to_string(),
+                points: vec![p, p],
+                progress: 0.5,
+                alpha: 1.0,
+                head: p,
+                trail: vec![p, p],
+                z: 1.0,
+                preview: "hi".to_string(),
+            });
         assert!(ui_frame_matches(&base, &pulsed, false, false));
         // When an Agent View or hovered title bar tracks the camera, moving the
         // camera must invalidate the cached UI frame.
@@ -5464,7 +5464,7 @@ mod pointer_fidelity_tests {
 }
 
 /// Whether two wall frames show the exact same `egui` panel chrome, ignoring
-/// canvas-only churn (15 Hz `graph_edges` pulses, `ambient`, `animating`,
+/// canvas-only churn (`graph_edges`, `message_flights`, `animating`,
 /// `paper`, `map_labels`, `drop_preview`, and `camera` when `!camera_matters`).
 #[cfg(feature = "egui-ui")]
 fn ui_frame_matches(

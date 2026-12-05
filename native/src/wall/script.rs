@@ -1574,15 +1574,22 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
     // The relationships drawn between windows (`wall.graph`; `wall.graph` lists them all).
     for e in &described.graph_edges {
         lines.push(format!(
-            "graph_edge {} {}->{} terminals={}->{} count={} pulse={:.2} label={:?}",
+            "graph_edge {} {}->{} terminals={}->{} count={} points={}{} label={:?}",
             e.kind.as_str(),
             e.from,
             e.to,
             e.from_terminal,
             e.to_terminal,
             e.count,
-            e.pulse,
+            e.points.len(),
+            if e.faint { " faint" } else { "" },
             e.label.as_deref().unwrap_or(""),
+        ));
+    }
+    for f in &described.message_flights {
+        lines.push(format!(
+            "message_flight {}->{} terminals={}->{} progress={:.2} alpha={:.2} preview={:?}",
+            f.from, f.to, f.from_terminal, f.to_terminal, f.progress, f.alpha, f.preview,
         ));
     }
 

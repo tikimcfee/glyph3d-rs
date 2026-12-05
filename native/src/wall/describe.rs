@@ -13,10 +13,11 @@ use wall_core::wall::{TerminalFrame, WallFrame as DescribedFrame};
 use super::camera::WallCamera;
 use super::chrome::{
     push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame, push_lasso,
-    push_map_label, push_notice, push_scrollback_indicator, push_selection_outline, push_title_bar,
-    ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc,
-    GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, NoticeDesc,
-    NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
+    push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
+    push_selection_outline, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc,
+    FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc,
+    MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc,
+    SelectionOutlineDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -92,6 +93,15 @@ pub fn css_color(s: &str, alpha: f32) -> [f32; 4] {
 }
 
 #[inline]
+/// The smallest rect holding every point, if there is one.
+fn points_bounds(points: &[Vec2]) -> Option<WorldRect> {
+    let first = *points.first()?;
+    let (lo, hi) = points
+        .iter()
+        .fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    Some(WorldRect::new(lo, hi))
+}
+
 fn to_world_rect(r: Rect) -> WorldRect {
     WorldRect::new(
         Vec2::new(r.min_x as f32, r.min_y as f32),
@@ -387,18 +397,18 @@ pub fn describe_frame_chrome_with_options(
         );
     }
 
-    // 5b. Graph edges (`wall.graph`): under the windows they join, culled with them.
+    // 5b. Graph edges (`wall.graph`): under the windows they join, each along
+    // its routed curve, culled by the curve's bounds; then each message in flight.
     for edge in &described.graph_edges {
-        let (from_rect, to_rect) = (to_world_rect(edge.from_rect), to_world_rect(edge.to_rect));
-        if !from_rect.union(to_rect).intersects(visible) {
+        let points: Vec<Vec2> = edge.points.iter().map(|p| to_vec2(*p)).collect();
+        if !points_bounds(&points).is_some_and(|b| b.intersects(visible)) {
             continue;
         }
         push_graph_edge(
             shapes,
             view,
             &GraphEdgeDesc {
-                from_rect,
-                to_rect,
+                points: &points,
                 z: edge.z as f32,
                 style: match edge.kind {
                     wall_core::graph::EdgeKind::Spawn => GraphEdgeStyle::Spawn,
@@ -406,7 +416,24 @@ pub fn describe_frame_chrome_with_options(
                     wall_core::graph::EdgeKind::Link => GraphEdgeStyle::Link,
                 },
                 count: edge.count,
-                pulse: edge.pulse as f32,
+            },
+        );
+    }
+    for flight in &described.message_flights {
+        let trail: Vec<Vec2> = flight.trail.iter().map(|p| to_vec2(*p)).collect();
+        let head = to_vec2(flight.head);
+        let bounds = points_bounds(&trail).unwrap_or(WorldRect::new(head, head));
+        if !bounds.union(WorldRect::new(head, head)).intersects(visible) {
+            continue;
+        }
+        push_message_flight(
+            shapes,
+            view,
+            &MessageFlightDesc {
+                trail: &trail,
+                head,
+                alpha: flight.alpha as f32,
+                z: flight.z as f32,
             },
         );
     }

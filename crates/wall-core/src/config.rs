@@ -304,6 +304,8 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "focusPublish",
     "focusForBot",
     "agentTeams",
+    "edgeBundling",
+    "messageHistory",
     "groupLayout",
     "groupColumns",
     "groupGap",
@@ -387,6 +389,12 @@ pub struct WallConfig {
     /// Gather each agent and the agents it spawned into a group, nested for
     /// sub-teams (`wall.agents.teams`, 2026-12-04). Off until turned on.
     pub agent_teams: bool,
+    /// How strongly the graph's edges bundle through the group frames between
+    /// their ends (Holten's beta: `0` straight, `1` through every frame).
+    pub edge_bundling: f64,
+    /// Draw the messages agents have sent each other as faint lines, not only
+    /// each message as it travels (`wall.graph`, edges v2). Off until turned on.
+    pub message_history: bool,
     /// Layout mode a newly created group starts with.
     pub group_layout: GroupLayout,
     /// Column count for a new tiled group (`0` picks `ceil(sqrt(len))`).
@@ -497,6 +505,8 @@ impl Default for WallConfig {
             focus_publish: false,
             focus_for_bot: String::new(),
             agent_teams: false,
+            edge_bundling: crate::bundle::STRENGTH_DEFAULT,
+            message_history: false,
             group_layout: GroupLayout::Tile,
             group_columns: 0.0,
             group_gap: 2.0,
@@ -589,6 +599,8 @@ impl WallConfig {
             "focusPublish" => KnobValue::Bool(self.focus_publish),
             "focusForBot" => KnobValue::Text(self.focus_for_bot.clone()),
             "agentTeams" => KnobValue::Bool(self.agent_teams),
+            "edgeBundling" => KnobValue::Number(self.edge_bundling),
+            "messageHistory" => KnobValue::Bool(self.message_history),
             "groupLayout" => KnobValue::Text(self.group_layout.as_str().to_string()),
             "groupColumns" => KnobValue::Number(self.group_columns),
             "groupGap" => KnobValue::Number(self.group_gap),
@@ -702,6 +714,8 @@ impl WallConfig {
             "focusPublish" => self.focus_publish = flag(checked),
             "focusForBot" => self.focus_for_bot = text(checked).to_string(),
             "agentTeams" => self.agent_teams = flag(checked),
+            "edgeBundling" => self.edge_bundling = num(checked),
+            "messageHistory" => self.message_history = flag(checked),
             "groupLayout" => {
                 self.group_layout =
                     GroupLayout::parse(text(checked)).expect("checked groupLayout option")
@@ -811,8 +825,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 59);
-        assert_eq!(KNOBS.len(), 59);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 61);
+        assert_eq!(KNOBS.len(), 61);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }
