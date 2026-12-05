@@ -46,9 +46,9 @@ use agent_feed::{
     is_all_slices, local_host_of, local_sessions_from_view, message_matches_filter,
     read_host_view_for, read_transcript_window, read_view_for, resolve_session_in_list,
     session_shape, view_args_with, view_to_fleet_snapshot, AgentCli, AgentCliConfig, BusFollower,
-    BusLine, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow, HostFilter,
-    HostRead, LineFollower, ManagerAgentCli, ModelEffect, SessionInfo, Slice, TranscriptWindow,
-    Utc, View, ViewRead, WindowParams,
+    BusLine, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow,
+    HostFilter, HostRead, LineFollower, ManagerAgentCli, ModelEffect, SessionInfo, Slice, TaskRow,
+    TranscriptWindow, Utc, View, ViewRead, WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -61,6 +61,7 @@ use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
 };
 use wall_core::config::AgentSide;
+use wall_core::fleet::{FleetDecision, FleetTask, FleetWork};
 use wall_core::layout::BAR_ROOM;
 use wall_core::router::{redact_relay_secrets, CommandReply};
 use wall_core::sidebar::BusStale;
@@ -232,6 +233,7 @@ struct WorkerControl {
     stopped: bool,
     want_fleet: bool,
     want_sessions: bool,
+    want_work: bool,
     commands: VecDeque<WorkerCmd>,
     internal: VecDeque<WorkerMsg>,
 }
@@ -248,6 +250,7 @@ struct FeedState {
     session_gen: u64,
     has_fresh_snapshot: bool,
     snapshot: Option<FleetSnapshot>,
+    work: FleetWork,
     error: Option<String>,
     down_since: Option<SystemTime>,
     pending_messages: Vec<(FleetMessage, bool)>,
@@ -293,12 +296,62 @@ fn fleet_agent_to_bus(a: &FleetAgent) -> AgentRecord {
     }
 }
 
-fn fleet_snapshot_to_bus(snap: &FleetSnapshot) -> AgentsSnapshot {
+/// Project one `agent_manage::TaskRow` into plain-data [`FleetTask`].
+pub(crate) fn task_row_to_fleet_task(row: &TaskRow) -> FleetTask {
+    let owner = if !row.owner.is_empty() {
+        row.owner.clone()
+    } else if !row.claim_agent.is_empty() && !row.claim_host.is_empty() {
+        format!("{}@{}", row.claim_agent, row.claim_host)
+    } else {
+        row.claim_agent.clone()
+    };
+    FleetTask {
+        id: row.id.clone(),
+        title: row.title.clone(),
+        state: row.state.clone(),
+        priority: row.priority,
+        owner,
+        source: row.source.clone(),
+        blocked_reason: row.blocked_reason.clone(),
+        blocked_by_decision: row.blocked_by_decision,
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// Project one `agent_manage::DecisionRow` into plain-data [`FleetDecision`].
+pub(crate) fn decision_row_to_fleet_decision(row: &DecisionRow) -> FleetDecision {
+    FleetDecision {
+        id: row.id.clone(),
+        item_id: row.item_id.clone(),
+        kind: row.kind.clone(),
+        blocking: row.blocking,
+        question: row.question.clone(),
+        status: row.status.clone(),
+    }
+}
+
+/// Project `agent_manager_core`'s `tasks` and `decisions` slices onto plain-data [`FleetWork`].
+pub(crate) fn view_to_fleet_work(view: &View, known: bool, stale: bool) -> FleetWork {
+    FleetWork {
+        tasks_host: view.tasks_host.clone(),
+        tasks: view.tasks.iter().map(task_row_to_fleet_task).collect(),
+        decisions: view
+            .decisions
+            .iter()
+            .map(decision_row_to_fleet_decision)
+            .collect(),
+        known,
+        stale,
+    }
+}
+
+fn fleet_snapshot_to_bus(snap: &FleetSnapshot, work: FleetWork) -> AgentsSnapshot {
     AgentsSnapshot {
         gen: snap.gen,
         host: snap.host.clone(),
         dirs: snap.dirs.clone(),
         agents: snap.agents.iter().map(fleet_agent_to_bus).collect(),
+        work,
     }
 }
 
@@ -546,6 +599,9 @@ pub struct WallAgents {
     scrolled_rows: HashMap<String, u64>,
     live_meta: HashMap<String, LiveTerminalMeta>,
     last_fleet: Option<FleetSnapshot>,
+    /// Last projected fleet work (`tasks` / `decisions`), preserved across idle/outage transitions
+    /// (with `stale = true`) so the topbar badge keeps the last known count per monolith1-d17 A.
+    last_work: FleetWork,
     /// `(session_gen, change_seq)` of the last snapshot/error pulled from `feed_state`,
     /// avoiding per-frame full `FleetSnapshot` clones while unchanged.
     last_feed_key: Option<(u64, u64)>,
@@ -555,6 +611,9 @@ pub struct WallAgents {
     last_bus_reason: String,
     feed_requested: bool,
     bus_requested: bool,
+    /// Whether the topbar decision badge is currently visible on screen (only requests
+    /// `tasks`/`decisions` slices while the agent feed is also running).
+    topbar_badge_shown: bool,
     last_notice: Option<String>,
     #[cfg(test)]
     delivered_messages: Vec<(FleetMessage, bool)>,
@@ -619,11 +678,13 @@ impl WallAgents {
             scrolled_rows: HashMap::new(),
             live_meta: HashMap::new(),
             last_fleet: None,
+            last_work: FleetWork::default(),
             last_feed_key: None,
             fleet_seen_at: None,
             last_bus_reason: String::new(),
             feed_requested: false,
             bus_requested: false,
+            topbar_badge_shown: false,
             last_notice: None,
             #[cfg(test)]
             delivered_messages: Vec::new(),
@@ -699,6 +760,15 @@ impl WallAgents {
     /// or `wall.attach` when the Sidebar and Palette are closed).
     pub fn request_bus(&mut self) {
         self.bus_requested = true;
+    }
+
+    /// Record whether the topbar decision badge is currently shown on screen.
+    ///
+    /// Per `monolith1-d17` option A, the badge never wakes an idle feed on its own; when the feed
+    /// is already running, showing the badge enables the `tasks`/`decisions` slices so the badge
+    /// stays fresh, and while idle it dims the last known count.
+    pub fn set_topbar_badge_shown(&mut self, shown: bool) {
+        self.topbar_badge_shown = shown;
     }
 
     /// Update the wall's `agent_hosts` filter at runtime (forwarding to `Model::set_hosts`,
@@ -843,6 +913,7 @@ impl WallAgents {
             Updated {
                 has_fresh_snapshot: bool,
                 snapshot: Option<FleetSnapshot>,
+                work: FleetWork,
                 error: Option<String>,
                 down_since: Option<SystemTime>,
             },
@@ -863,6 +934,7 @@ impl WallAgents {
                     FeedPoll::Updated {
                         has_fresh_snapshot: state.has_fresh_snapshot,
                         snapshot: state.snapshot.clone(),
+                        work: state.work.clone(),
                         error: state.error.clone(),
                         down_since: state.down_since,
                     }
@@ -882,16 +954,31 @@ impl WallAgents {
                 has_fresh_snapshot, ..
             } => !has_fresh_snapshot,
         };
-        if unconfirmed && self.last_fleet.is_some() && wall.bus_stale().is_none() {
-            let at = self.fleet_seen_at.unwrap_or_else(SystemTime::now);
-            if wall.set_bus_stale(Some(bus_stale_at(at))) {
-                bus_changed = true;
+        if unconfirmed && self.last_fleet.is_some() {
+            if wall.bus_stale().is_none() {
+                let at = self.fleet_seen_at.unwrap_or_else(SystemTime::now);
+                if wall.set_bus_stale(Some(bus_stale_at(at))) {
+                    bus_changed = true;
+                }
+            }
+            // Per monolith1-d17 option A: while idle/unconfirmed, preserve the last known
+            // work counts on the wall snapshot and mark them stale so badges dim.
+            if self.last_work.known && !self.last_work.stale {
+                self.last_work.stale = true;
+                if let Some(prev) = &self.last_fleet {
+                    wall.set_bus_snapshot(
+                        Some(fleet_snapshot_to_bus(prev, self.last_work.clone())),
+                        self.last_bus_reason.clone(),
+                    );
+                    bus_changed = true;
+                }
             }
         }
 
         if let FeedPoll::Updated {
             has_fresh_snapshot,
             snapshot,
+            work,
             error,
             down_since,
         } = feed_poll
@@ -902,15 +989,28 @@ impl WallAgents {
                     if down_since.is_none() {
                         self.fleet_seen_at = Some(SystemTime::now());
                     }
+                    // Preserve last known work (marked stale) if the new feed session has not
+                    // fetched tasks/decisions yet (monolith1-d17 option A).
+                    let effective_work = if work.known {
+                        work
+                    } else if self.last_work.known {
+                        let mut kept = self.last_work.clone();
+                        kept.stale = true;
+                        kept
+                    } else {
+                        work
+                    };
                     // The fleet itself is compared, not its generation: a follower started
                     // anew (the sidebar closed and opened again) counts from 1 again, so
                     // until 2026-11-27 its first snapshot could carry the generation the
                     // last follower ended on and be taken for the fleet already shown.
                     let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
-                    if fleet_changed || reason != self.last_bus_reason {
-                        let bus_snap = fleet_snapshot_to_bus(&snap);
+                    let work_changed = self.last_work != effective_work;
+                    if fleet_changed || work_changed || reason != self.last_bus_reason {
+                        let bus_snap = fleet_snapshot_to_bus(&snap, effective_work.clone());
                         wall.set_bus_snapshot(Some(bus_snap), reason.clone());
                         self.last_fleet = Some(snap);
+                        self.last_work = effective_work;
                         self.last_bus_reason = reason;
                         bus_changed = true;
                         if fleet_changed {
@@ -926,7 +1026,15 @@ impl WallAgents {
                 }
             } else if !reason.is_empty() && reason != self.last_bus_reason {
                 if let Some(prev) = &self.last_fleet {
-                    wall.set_bus_snapshot(Some(fleet_snapshot_to_bus(prev)), reason.clone());
+                    let mut stale_work = self.last_work.clone();
+                    if stale_work.known {
+                        stale_work.stale = true;
+                    }
+                    self.last_work = stale_work.clone();
+                    wall.set_bus_snapshot(
+                        Some(fleet_snapshot_to_bus(prev, stale_work)),
+                        reason.clone(),
+                    );
                 } else {
                     wall.set_bus_snapshot(None, reason.clone());
                     wall.set_bus_stale(None);
@@ -1151,14 +1259,22 @@ impl WallAgents {
             }
         }
 
-        // 9. Update worker demand flags (`want_fleet`, `want_sessions`) and wake the worker
-        //    only when commands were queued or a demand flag changed.
+        // 9. Update worker demand flags (`want_fleet`, `want_sessions`, `want_work`) and wake the
+        //    worker only when commands were queued or a demand flag changed.
+        //    `tasks`/`decisions` slices are wanted ONLY while the agent feed runs AND something
+        //    shows work (docked Tasks/Decisions tab, topbar badge, or a team chip on screen).
+        let fleet_panel_open = wall.fleet_panel().open;
         let want_fleet = any_open_view
             || self.any_agent_terminal(wall)
             || wall.store().sidebar().open
             || wall.palette_open()
+            || fleet_panel_open
             || self.bus_requested;
         let want_sessions = any_open_view;
+        let shows_work = (fleet_panel_open && wall.fleet_panel().tab.shows_work())
+            || self.topbar_badge_shown
+            || wall.has_team_chips();
+        let want_work = want_fleet && shows_work;
 
         // 10. Who sent whom a message: the shared fleet model's deduplicated backlog (newest
         //     50 per host) merged with live `message` events, filtered by `host_filter`.
@@ -1182,10 +1298,12 @@ impl WallAgents {
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-            let demand_changed =
-                ctrl.want_fleet != want_fleet || ctrl.want_sessions != want_sessions;
+            let demand_changed = ctrl.want_fleet != want_fleet
+                || ctrl.want_sessions != want_sessions
+                || ctrl.want_work != want_work;
             ctrl.want_fleet = want_fleet;
             ctrl.want_sessions = want_sessions;
+            ctrl.want_work = want_work;
             let has_cmds = !outbound_cmds.is_empty();
             ctrl.commands.extend(outbound_cmds);
             if demand_changed || has_cmds {
@@ -1752,6 +1870,7 @@ enum WorkItem {
     Demand {
         want_fleet: bool,
         want_sessions: bool,
+        want_work: bool,
     },
     Internal(Box<WorkerMsg>),
     Command(WorkerCmd),
@@ -2101,9 +2220,12 @@ struct WorkerState {
     local_only_view: bool,
     active_want_fleet: bool,
     active_want_sessions: bool,
+    active_want_work: bool,
+    work_known: bool,
     session_gen: u64,
     snap_gen: u64,
     last_published_body: Option<(Option<String>, Vec<String>, Vec<FleetAgent>)>,
+    last_published_work: Option<FleetWork>,
     awaiting_bus_connected: bool,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
@@ -2147,9 +2269,12 @@ impl WorkerState {
             local_only_view: false,
             active_want_fleet: false,
             active_want_sessions: false,
+            active_want_work: false,
+            work_known: false,
             session_gen: 0,
             snap_gen: 0,
             last_published_body: None,
+            last_published_work: None,
             awaiting_bus_connected: false,
             reconnect_at: None,
             reconnect_delay: initial_backoff,
@@ -2306,6 +2431,10 @@ impl WorkerState {
         let mut slices = vec![Slice::Agents];
         if self.active_want_sessions {
             slices.push(Slice::Sessions);
+        }
+        if self.active_want_work && matches!(self.opts.host_filter, HostFilter::LocalOnly) {
+            slices.push(Slice::Tasks);
+            slices.push(Slice::Decisions);
         }
         let spawned = thread::Builder::new()
             .name("wall-agents-local-probe".to_string())
@@ -2464,7 +2593,23 @@ impl WorkerState {
             return;
         }
         match effect {
-            ModelEffect::None | ModelEffect::Run(_) | ModelEffect::ReadItems(_) => {}
+            ModelEffect::None | ModelEffect::Run(_) => {}
+            ModelEffect::ReadItems(reads) => {
+                if self.active_want_work {
+                    let mut slices = Vec::new();
+                    for r in reads {
+                        let s = r.kind.slice();
+                        if !slices.contains(&s) {
+                            slices.push(s);
+                        }
+                    }
+                    if !slices.is_empty() {
+                        if let Some(read) = self.model.begin_refresh_with(&slices, true) {
+                            self.spawn_view_read(read);
+                        }
+                    }
+                }
+            }
             ModelEffect::Refresh { slices, fresh } => {
                 if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
                     self.spawn_view_read(read);
@@ -2587,14 +2732,22 @@ impl WorkerState {
         (snap, body_changed)
     }
 
-    /// Publish the latest projected snapshot into `feed_state`, returning `true` iff any
-    /// observable snapshot, confirmation, or health state changed (avoiding redundant wakes on
-    /// no-op bus lines).
+    /// Publish the latest projected snapshot and fleet work into `feed_state`, returning `true`
+    /// iff any observable snapshot, work, confirmation, or health state changed (avoiding
+    /// redundant wakes on no-op bus lines).
     fn publish_snapshot(&mut self, mark_confirmed: bool) -> bool {
         let (snap, body_changed) = self.project_snapshot();
         let healthy = matches!(self.model.following, Follow::On)
             && !self.awaiting_bus_connected
             && self.model.load_error.is_none();
+        let work_err =
+            !self.model.view.tasks_error.is_empty() || !self.model.view.decisions_error.is_empty();
+        let work_stale = self.work_known && (!healthy || work_err || !self.active_want_work);
+        let work = view_to_fleet_work(&self.model.view, self.work_known, work_stale);
+        let work_changed = self.last_published_work.as_ref() != Some(&work);
+        if work_changed {
+            self.last_published_work = Some(work.clone());
+        }
         let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
             let newly_confirmed = mark_confirmed && !state.has_fresh_snapshot;
@@ -2608,8 +2761,9 @@ impl WorkerState {
                 state.down_since = None;
                 state.error = None;
             }
-            if body_changed || newly_confirmed || cleared_outage {
+            if body_changed || work_changed || newly_confirmed || cleared_outage {
                 state.snapshot = Some(snap);
+                state.work = work;
                 state.change_seq = state.change_seq.wrapping_add(1);
                 true
             } else {
@@ -2649,9 +2803,24 @@ impl WorkerState {
         }
     }
 
+    fn desired_slices(&self) -> Vec<Slice> {
+        let mut slices = vec![Slice::Agents];
+        if self.active_want_sessions {
+            slices.push(Slice::Sessions);
+        }
+        if self.active_want_work {
+            slices.push(Slice::Tasks);
+            slices.push(Slice::Decisions);
+        }
+        slices
+    }
+
     fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
+        self.active_want_work = false;
+        self.work_known = false;
+        self.last_published_work = None;
         self.probing_local_host = false;
         self.local_only_view = false;
         self.awaiting_bus_connected = false;
@@ -2706,7 +2875,7 @@ impl WorkerState {
         }
     }
 
-    fn handle_demand(&mut self, want_fleet: bool, want_sessions: bool) {
+    fn handle_demand(&mut self, want_fleet: bool, want_sessions: bool, want_work: bool) {
         if !want_fleet {
             if self.active_want_fleet {
                 self.stop_all_feeds(true, false);
@@ -2719,9 +2888,11 @@ impl WorkerState {
         if !self.active_want_fleet {
             self.active_want_fleet = true;
             self.active_want_sessions = want_sessions;
+            self.active_want_work = want_work;
             self.session_gen = self.session_gen.wrapping_add(1);
             self.snap_gen = 0;
             self.last_published_body = None;
+            self.last_published_work = None;
             self.probing_local_host = false;
             self.local_only_view = false;
             self.awaiting_bus_connected = false;
@@ -2733,10 +2904,7 @@ impl WorkerState {
             self.ever_delivered_sessions = false;
             self.last_sessions_shape = None;
 
-            let mut slices = vec![Slice::Agents];
-            if want_sessions {
-                slices.push(Slice::Sessions);
-            }
+            let slices = self.desired_slices();
             let _ = self.model.set_wanted_slices(slices);
 
             {
@@ -2775,23 +2943,26 @@ impl WorkerState {
             return;
         }
 
-        if want_sessions != self.active_want_sessions {
+        let sessions_changed = want_sessions != self.active_want_sessions;
+        let work_changed = want_work != self.active_want_work;
+        if sessions_changed || work_changed {
             self.active_want_sessions = want_sessions;
-            if want_sessions {
+            self.active_want_work = want_work;
+            if sessions_changed {
                 self.sessions_loaded = false;
                 self.ever_delivered_sessions = false;
                 self.last_sessions_shape = None;
-                let eff = self.model.want_slice(Slice::Sessions);
-                if !self.probing_local_host {
-                    self.dispatch_effect(eff);
+                if !want_sessions {
+                    self.pending_restart_follows = false;
+                    self.stop_transcript_followers();
                 }
-            } else {
-                self.model.unwant_slice(Slice::Sessions);
-                self.sessions_loaded = false;
-                self.ever_delivered_sessions = false;
-                self.last_sessions_shape = None;
-                self.pending_restart_follows = false;
-                self.stop_transcript_followers();
+            }
+            let eff = self.model.set_wanted_slices(self.desired_slices());
+            if work_changed && !want_work && self.model.has_view && self.publish_snapshot(false) {
+                (self.wake)();
+            }
+            if !self.probing_local_host {
+                self.dispatch_effect(eff);
             }
         }
     }
@@ -2941,7 +3112,18 @@ impl WorkerState {
                             // The local-only probe already fetched the complete local view.
                             let follow_eff = if let ModelEffect::Refresh { slices, fresh } = eff {
                                 if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
-                                    self.model.full_read_done(&read, Ok(view), Utc::now())
+                                    let had_work = is_all_slices(&read.slices)
+                                        || read.slices.contains(&Slice::Tasks)
+                                        || read.slices.contains(&Slice::Decisions);
+                                    let next =
+                                        self.model.full_read_done(&read, Ok(view), Utc::now());
+                                    if had_work
+                                        && (self.model.view.tasks_error.is_empty()
+                                            || self.model.view.decisions_error.is_empty())
+                                    {
+                                        self.work_known = true;
+                                    }
+                                    next
                                 } else {
                                     ModelEffect::None
                                 }
@@ -3008,8 +3190,17 @@ impl WorkerState {
                     }
                 }
                 let had_sessions = read.slices.is_empty() || read.slices.contains(&Slice::Sessions);
+                let had_work = is_all_slices(&read.slices)
+                    || read.slices.contains(&Slice::Tasks)
+                    || read.slices.contains(&Slice::Decisions);
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
+                    if had_work
+                        && (self.model.view.tasks_error.is_empty()
+                            || self.model.view.decisions_error.is_empty())
+                    {
+                        self.work_known = true;
+                    }
                     self.retry_read_at = None;
                     self.retry_read_delay = self.initial_backoff();
                     let mut should_wake = self.drain_model_messages();
@@ -3374,10 +3565,12 @@ impl WorkerState {
             }
             if ctrl.want_fleet != self.active_want_fleet
                 || ctrl.want_sessions != self.active_want_sessions
+                || ctrl.want_work != self.active_want_work
             {
                 return WorkItem::Demand {
                     want_fleet: ctrl.want_fleet,
                     want_sessions: ctrl.want_sessions,
+                    want_work: ctrl.want_work,
                 };
             }
             if let Some(msg) = ctrl.internal.pop_front() {
@@ -3453,7 +3646,8 @@ fn run_agents_worker(
             WorkItem::Demand {
                 want_fleet,
                 want_sessions,
-            } => state.handle_demand(want_fleet, want_sessions),
+                want_work,
+            } => state.handle_demand(want_fleet, want_sessions, want_work),
             WorkItem::Internal(msg) => state.handle_internal(*msg),
             WorkItem::Command(cmd) => state.handle_cmd(cmd),
             WorkItem::Reconnect => state.handle_reconnect(),
@@ -6727,6 +6921,293 @@ mod tests {
             }),
             "switching to HostFilter::All after/during a failed probe must start following"
         );
+        agents.shutdown();
+    }
+
+    /// Direct projection test from `agent_manage::TaskRow` / `DecisionRow` fixtures onto
+    /// `wall_core::fleet::FleetWork` (`open_tasks`, `open_tasks_by_owner`, `open_decisions`,
+    /// explicit `owner` vs `claim_agent@claim_host` fallback, and `known`/`stale` flags).
+    #[test]
+    fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
+        let view = View {
+            at: "2026-12-05T09:00:00Z".to_string(),
+            host: "IL-Air-M2".to_string(),
+            tasks_host: "monolith1".to_string(),
+            tasks: vec![
+                TaskRow {
+                    id: "monolith1-t31".to_string(),
+                    title: "Shared fleet base".to_string(),
+                    state: "in_progress".to_string(),
+                    priority: 2,
+                    owner: "m2-lead@IL-Air-M2".to_string(),
+                    source: "glyph3d-rs".to_string(),
+                    updated_at: "2026-12-05T08:50:00Z".to_string(),
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    id: "monolith1-t9".to_string(),
+                    title: "GPU team chips".to_string(),
+                    state: "review".to_string(),
+                    priority: 1,
+                    owner: String::new(),
+                    claim_agent: "wall-ui".to_string(),
+                    claim_host: "IL-Air-M2".to_string(),
+                    source: "glyph3d-rs".to_string(),
+                    blocked_reason: "needs t31".to_string(),
+                    blocked_by_decision: true,
+                    updated_at: "2026-12-05T08:55:00Z".to_string(),
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    id: "monolith1-t7".to_string(),
+                    title: "Feed swap".to_string(),
+                    state: "landed".to_string(),
+                    priority: 2,
+                    owner: "m2-lead@IL-Air-M2".to_string(),
+                    source: "glyph3d-rs".to_string(),
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    id: "monolith1-t99".to_string(),
+                    title: "Unclaimed open task".to_string(),
+                    state: "open".to_string(),
+                    priority: 3,
+                    ..TaskRow::default()
+                },
+            ],
+            decisions: vec![
+                DecisionRow {
+                    id: "monolith1-d17".to_string(),
+                    item_id: "monolith1-t8".to_string(),
+                    kind: "design".to_string(),
+                    blocking: true,
+                    question: "Topbar badge stale rule?".to_string(),
+                    status: "open".to_string(),
+                    ..DecisionRow::default()
+                },
+                DecisionRow {
+                    id: "monolith1-d10".to_string(),
+                    item_id: String::new(),
+                    kind: "install".to_string(),
+                    blocking: false,
+                    question: "Install now?".to_string(),
+                    status: "answered".to_string(),
+                    ..DecisionRow::default()
+                },
+            ],
+            ..View::default()
+        };
+
+        let work = view_to_fleet_work(&view, true, false);
+        assert_eq!(work.tasks_host, "monolith1");
+        assert!(work.known);
+        assert!(!work.stale);
+        assert_eq!(work.tasks.len(), 4);
+        assert_eq!(work.tasks[1].owner, "wall-ui@IL-Air-M2");
+        assert!(work.tasks[1].blocked_by_decision);
+        assert_eq!(work.tasks[1].blocked_reason, "needs t31");
+        assert_eq!(work.tasks[3].owner, "");
+
+        let open_ids: Vec<&str> = work
+            .open_tasks()
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            open_ids,
+            vec!["monolith1-t31", "monolith1-t9", "monolith1-t99"]
+        );
+
+        let by_owner = work.open_tasks_by_owner();
+        assert_eq!(by_owner.len(), 2);
+        assert_eq!(
+            by_owner["m2-lead@IL-Air-M2"]
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["monolith1-t31"]
+        );
+        assert_eq!(
+            by_owner["wall-ui@IL-Air-M2"]
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["monolith1-t9"]
+        );
+
+        let open_dec = work.open_decisions();
+        assert_eq!(open_dec.len(), 1);
+        assert_eq!(open_dec[0].id, "monolith1-d17");
+        assert_eq!(open_dec[0].item_id, "monolith1-t8");
+        assert!(open_dec[0].blocking);
+    }
+
+    /// `tasks` and `decisions` slices are requested ONLY while the agent feed runs AND something
+    /// shows work (docked Tasks/Decisions tab, topbar badge, or team chip), and zero child
+    /// processes run while idle (preserving the last known work counts with `stale = true` per
+    /// `monolith1-d17` option A).
+    #[test]
+    fn work_slices_wanted_only_when_feed_runs_and_something_shows_work_and_idle_spawns_zero() {
+        let scratch = Scratch::new("work-slice-demand");
+        let stub = scratch.0.join("agent");
+        let view_agents = scratch.0.join("view-agents.json");
+        let view_work = scratch.0.join("view-work.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+
+        fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+        fs::write(
+            &view_work,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "laptop-2",
+                "tasks_host": "monolith1",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "coder",
+                        "backend": "claude",
+                        "session": "coder",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle"
+                    }]
+                }],
+                "tasks": [{
+                    "id": "monolith1-t31",
+                    "title": "Shared fleet work base",
+                    "state": "in_progress",
+                    "priority": 2,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs",
+                    "updated_at": "2026-12-05T08:50:00Z"
+                }],
+                "decisions": [{
+                    "id": "monolith1-d17",
+                    "item_id": "monolith1-t8",
+                    "kind": "design",
+                    "blocking": true,
+                    "question": "Topbar badge stale rule?",
+                    "status": "open"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 raw=\"$*\"\n\
+                 printf '%s\\n' \"$raw\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     case \"$raw\" in\n\
+                       *tasks*|*decisions*) cat '{vw}' ;;\n\
+                       *) cat '{va}' ;;\n\
+                     esac ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                vw = view_work.display(),
+                va = view_agents.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Idle wall with topbar badge shown: ZERO child processes may spawn!
+        agents.set_topbar_badge_shown(true);
+        let _ = agents.pump(&mut wall, 0.0);
+        thread::sleep(Duration::from_millis(80));
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(
+            agents.is_idle(),
+            "topbar badge alone must not wake an idle feed"
+        );
+        assert!(
+            fs::read_to_string(&argv_log).unwrap().trim().is_empty(),
+            "zero agent subprocesses may run while idle"
+        );
+
+        // 2. Open sidebar with badge off and fleet panel closed: feed runs `--only agents` ONLY,
+        //    never asking for `tasks` or `decisions`, and `work.known == false`.
+        agents.set_topbar_badge_shown(false);
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2").is_some()
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        let log_agents_only = fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            !log_agents_only.contains("tasks") && !log_agents_only.contains("decisions"),
+            "tasks/decisions slices must not be requested when nothing shows work:\n{log_agents_only}"
+        );
+        assert!(
+            !wall.fleet_work().expect("snapshot").known,
+            "work.known must be false before tasks/decisions slice is read"
+        );
+
+        // 3. Open docked Tasks tab (`wall.fleet.open tasks monolith1-t31`): `tasks` and
+        //    `decisions` slices are requested and projected onto `wall.fleet_work()`.
+        assert!(!wall.run("wall.fleet.open tasks monolith1-t31").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| {
+                w.known && !w.stale && w.open_tasks().len() == 1 && w.open_decisions().len() == 1
+            })
+        }));
+        let log_with_work = fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            log_with_work.lines().any(|l| l.contains("manage view")
+                && l.contains("tasks")
+                && l.contains("decisions")),
+            "expected manage view requesting tasks & decisions slices:\n{log_with_work}"
+        );
+
+        // 4. Switch to a non-work tab (`wall.fleet.open friction`): work slices drop and
+        //    last known work marks `stale = true`.
+        assert!(!wall.run("wall.fleet.open friction").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| w.known && w.stale)
+        }));
+
+        // 5. Enable topbar badge while feed runs: work slices come back and `stale` clears.
+        agents.set_topbar_badge_shown(true);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work()
+                .is_some_and(|w| w.known && !w.stale && w.open_decisions().len() == 1)
+        }));
+
+        // 6. Close sidebar & fleet panel (idle even with topbar badge shown): zero subprocesses
+        //    remain alive, and last known decision count is preserved with `stale = true` (d17 A).
+        assert!(wall.run("wall.sidebar close").text.starts_with("OK"));
+        wall.close_fleet_panel();
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+        let work_idle = wall.fleet_work().expect("last snapshot kept while idle");
+        assert!(work_idle.known, "d17 option A keeps known=true while idle");
+        assert!(
+            work_idle.stale,
+            "d17 option A dims badge via stale=true while idle"
+        );
+        assert_eq!(work_idle.open_decisions().len(), 1);
         agents.shutdown();
     }
 }

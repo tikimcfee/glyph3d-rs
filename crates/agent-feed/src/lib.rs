@@ -21,7 +21,9 @@ pub mod fleet;
 pub mod sessions;
 pub mod transcript;
 
-pub use agent_manage::{is_all_slices, AgentRow, HostView, MessageLine, SessionRow, Slice, View};
+pub use agent_manage::{
+    is_all_slices, AgentRow, DecisionRow, HostView, MessageLine, SessionRow, Slice, TaskRow, View,
+};
 pub use agent_manager_core::{
     follow::{BusLine, Follow, HostRead, StatusEvent, ViewRead},
     runner::{

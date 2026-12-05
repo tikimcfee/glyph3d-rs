@@ -155,8 +155,8 @@ pub struct AgentRecord {
     pub transcript_mtime: Option<u64>,
 }
 
-/// Snapshot of rmuxai agents across one or more hosts (folded from `Snapshot`
-/// in rmuxai's `crates/agent-export/src/export.rs`).
+/// Snapshot of rmuxai agents across one or more hosts, plus projected fleet work
+/// (`tasks` / `decisions` slices when wanted).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsSnapshot {
     #[serde(default)]
@@ -167,6 +167,8 @@ pub struct AgentsSnapshot {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,
+    #[serde(default)]
+    pub work: crate::fleet::FleetWork,
 }
 
 /// Format the target `agent attach` takes for `agent`: `name`, or `name@host` when `host` is
@@ -556,6 +558,7 @@ mod tests {
                     ..make_agent("d")
                 },
             ],
+            ..AgentsSnapshot::default()
         };
         let hosts = bus_hosts(Some(&snap));
         let host_names: Vec<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
@@ -584,6 +587,7 @@ mod tests {
                     ..make_agent("far")
                 },
             ],
+            ..AgentsSnapshot::default()
         };
         let named = bus_hosts(Some(&named_snap));
         let named_hosts: Vec<&str> = named.iter().map(|h| h.host.as_str()).collect();
@@ -949,6 +953,7 @@ mod tests {
                     ..make_agent("glyph3d-lead")
                 },
             ],
+            ..AgentsSnapshot::default()
         };
         assert_eq!(
             local_bus_name("wall-m2-agy", Some(&snap)),

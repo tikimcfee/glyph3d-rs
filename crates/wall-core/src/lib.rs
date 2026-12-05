@@ -23,6 +23,7 @@ pub mod clips;
 pub mod commands;
 pub mod config;
 pub mod dock;
+pub mod fleet;
 pub mod focus_publish;
 pub mod fullscreen;
 pub mod graph;

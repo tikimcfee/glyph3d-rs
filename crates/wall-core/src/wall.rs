@@ -744,6 +744,8 @@ struct WallCore {
     bus_reason: String,
     /// `Some` while the host's fleet feed is down: `bus` is the fleet as it last was.
     bus_stale: Option<crate::sidebar::BusStale>,
+    /// Docked Fleet panel state (`wall.fleet.open <tab> [id]`).
+    fleet_panel: crate::fleet::FleetPanelState,
     /// How the wall is running and a switch under way (`wall.mode`).
     run_mode: crate::run_mode::RunModeState,
     /// Who is related to whom: recorded messages and drawn links (`wall.graph`).
@@ -1586,6 +1588,7 @@ impl WallCore {
             bus_gen: 0,
             bus_reason: "no agent snapshot yet".to_owned(),
             bus_stale: None,
+            fleet_panel: crate::fleet::FleetPanelState::default(),
             run_mode: crate::run_mode::RunModeState::default(),
             graph: crate::graph::AgentGraph::default(),
             graph_gen: 0,
@@ -5203,6 +5206,27 @@ impl WallApi for WallCore {
         }
     }
 
+    fn fleet_open(
+        &mut self,
+        tab: crate::fleet::FleetTab,
+        selected: Option<&str>,
+    ) -> crate::fleet::FleetPanelState {
+        self.fleet_panel = crate::fleet::FleetPanelState {
+            open: true,
+            tab,
+            selected: selected.map(str::to_string),
+        };
+        self.model.notify_changed();
+        self.fleet_panel.clone()
+    }
+
+    fn fleet_work(&self) -> crate::fleet::FleetWork {
+        self.bus
+            .as_ref()
+            .map(|s| s.work.clone())
+            .unwrap_or_default()
+    }
+
     fn terminals_attached_to(&self, target: &str) -> Vec<String> {
         self.model.store().attached_to(target)
     }
@@ -8018,6 +8042,45 @@ impl Wall {
     /// Latest rmuxai agent bus snapshot set via [`Self::set_bus_snapshot`], if any.
     pub fn bus_snapshot(&self) -> Option<&AgentsSnapshot> {
         self.router.context.bus.as_ref()
+    }
+
+    /// Projected fleet work (`tasks` and `decisions`) from the latest bus snapshot, if any.
+    pub fn fleet_work(&self) -> Option<&crate::fleet::FleetWork> {
+        self.router.context.bus.as_ref().map(|s| &s.work)
+    }
+
+    /// Current docked Fleet panel state (`wall.fleet.open <tab> [id]`).
+    pub fn fleet_panel(&self) -> &crate::fleet::FleetPanelState {
+        &self.router.context.fleet_panel
+    }
+
+    /// Open the docked Fleet panel on `tab`, optionally selecting `selected`.
+    pub fn open_fleet_panel(&mut self, tab: crate::fleet::FleetTab, selected: Option<String>) {
+        self.router.context.fleet_panel = crate::fleet::FleetPanelState {
+            open: true,
+            tab,
+            selected,
+        };
+        self.router.context.model.notify_changed();
+    }
+
+    /// Close the docked Fleet panel (preserving its last tab and selection).
+    pub fn close_fleet_panel(&mut self) {
+        if self.router.context.fleet_panel.open {
+            self.router.context.fleet_panel.open = false;
+            self.router.context.model.notify_changed();
+        }
+    }
+
+    /// Whether any agent team group is currently on the wall (team chips show fleet work).
+    pub fn has_team_chips(&self) -> bool {
+        self.router
+            .context
+            .model
+            .store()
+            .groups()
+            .values()
+            .any(|g| g.team.is_some())
     }
 
     /// Diagnostic reason paired with [`Self::bus_snapshot`] when rmuxai is unavailable.

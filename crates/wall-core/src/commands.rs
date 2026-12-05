@@ -943,8 +943,22 @@ pub trait WallApi {
         None
     }
 
-    // ── rmuxai bus, Agent View & relay token ────────────────────────────
+    // ── rmuxai bus, fleet work, Agent View & relay token ────────────────
     fn bus_view(&self) -> BusView;
+    fn fleet_open(
+        &mut self,
+        tab: crate::fleet::FleetTab,
+        selected: Option<&str>,
+    ) -> crate::fleet::FleetPanelState {
+        crate::fleet::FleetPanelState {
+            open: true,
+            tab,
+            selected: selected.map(str::to_string),
+        }
+    }
+    fn fleet_work(&self) -> crate::fleet::FleetWork {
+        crate::fleet::FleetWork::default()
+    }
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String>;
 
@@ -2853,6 +2867,155 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.fleet.open",
+        "<tasks|decisions|sessions|friction|history|data|usage> [id]",
+        "Open the docked Fleet panel on a tab, optionally selecting an item id",
+        |args, wall| {
+            let Some(tab_raw) = args.first().filter(|s| !s.is_empty()) else {
+                return Err(
+                    "wall.fleet.open takes a tab (tasks|decisions|sessions|friction|history|data|usage) and optional id"
+                        .into(),
+                );
+            };
+            let Some(tab) = crate::fleet::FleetTab::parse(tab_raw) else {
+                return Err(format!(
+                    "wall.fleet.open takes tasks|decisions|sessions|friction|history|data|usage, not '{tab_raw}'"
+                ));
+            };
+            if args.len() > 2 {
+                return Err("wall.fleet.open takes at most two arguments: <tab> [id]".into());
+            }
+            let selected = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
+            let state = wall.fleet_open(tab, selected);
+            let text = match &state.selected {
+                Some(id) => format!("fleet: {} {id}", state.tab.as_str()),
+                None => format!("fleet: {}", state.tab.as_str()),
+            };
+            Ok(CommandReply {
+                text,
+                data: Some(json!({
+                    "open": state.open,
+                    "tab": state.tab.as_str(),
+                    "selected": state.selected,
+                })),
+            })
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.tasks",
+        "",
+        "List fleet tasks from the latest agent snapshot",
+        |args, wall| {
+            if !args.is_empty() {
+                return Err("wall.fleet.tasks takes no arguments".into());
+            }
+            let work = wall.fleet_work();
+            let text = if !work.known {
+                "(no tasks loaded yet)".to_string()
+            } else {
+                let mut lines = Vec::new();
+                if work.stale {
+                    lines.push("(stale: tasks feed is down or errored)".to_string());
+                }
+                if work.tasks.is_empty() {
+                    lines.push("(no tasks)".to_string());
+                } else {
+                    for t in &work.tasks {
+                        let owner = if t.owner.is_empty() {
+                            "-"
+                        } else {
+                            t.owner.as_str()
+                        };
+                        let mut suffix = Vec::new();
+                        if !t.source.is_empty() {
+                            suffix.push(t.source.as_str());
+                        }
+                        if t.blocked_by_decision {
+                            suffix.push("blocked-by-decision");
+                        }
+                        if !t.blocked_reason.is_empty() {
+                            suffix.push(t.blocked_reason.as_str());
+                        }
+                        let tail = if suffix.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", suffix.join(" · "))
+                        };
+                        lines.push(format!(
+                            "{}  [{}]  p{}  {}  {}{tail}",
+                            t.id, t.state, t.priority, owner, t.title
+                        ));
+                    }
+                }
+                lines.join("\n")
+            };
+            Ok(CommandReply {
+                text,
+                data: Some(json!({
+                    "tasksHost": work.tasks_host,
+                    "known": work.known,
+                    "stale": work.stale,
+                    "tasks": work.tasks,
+                })),
+            })
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.decisions",
+        "",
+        "List fleet decisions from the latest agent snapshot",
+        |args, wall| {
+            if !args.is_empty() {
+                return Err("wall.fleet.decisions takes no arguments".into());
+            }
+            let work = wall.fleet_work();
+            let text = if !work.known {
+                "(no decisions loaded yet)".to_string()
+            } else {
+                let mut lines = Vec::new();
+                if work.stale {
+                    lines.push("(stale: decisions feed is down or errored)".to_string());
+                }
+                if work.decisions.is_empty() {
+                    lines.push("(no decisions)".to_string());
+                } else {
+                    for d in &work.decisions {
+                        let task = if d.item_id.is_empty() {
+                            "-"
+                        } else {
+                            d.item_id.as_str()
+                        };
+                        let block = if d.blocking {
+                            "blocking"
+                        } else {
+                            "non-blocking"
+                        };
+                        lines.push(format!(
+                            "{}  [{}]  {}  {}  {}  {}",
+                            d.id, d.status, d.kind, block, task, d.question
+                        ));
+                    }
+                }
+                lines.join("\n")
+            };
+            Ok(CommandReply {
+                text,
+                data: Some(json!({
+                    "tasksHost": work.tasks_host,
+                    "known": work.known,
+                    "stale": work.stale,
+                    "decisions": work.decisions,
+                })),
+            })
+        },
+    );
+
+    reg(
+        router,
         "wall.attach",
         "<name[@host]> [view]",
         "Attach to an agent: reveal its terminal, else attach directly to its local termd session (or ssh on another host); `view` opens its Agent View too",
@@ -4399,8 +4562,9 @@ mod tests {
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
         // wall.group.nest and .unnest + wall.clips and the ten wall.clip
-        // verbs + call + help.
-        assert_eq!(cmds.len(), 85);
+        // verbs + the three wall.fleet verbs (wall.fleet.open, .tasks,
+        // .decisions) + call + help.
+        assert_eq!(cmds.len(), 88);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

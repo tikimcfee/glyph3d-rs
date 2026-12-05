@@ -2288,6 +2288,7 @@ mod tests {
                     attached: Some(true),
                     ..AgentRecord::default()
                 }],
+                ..AgentsSnapshot::default()
             }),
             "",
         );

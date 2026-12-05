@@ -3454,6 +3454,7 @@ fn accessors_expose_bus_snapshot_and_platform() {
             cwd: Some("/Users/user/localdev/glyph3d-rs".to_owned()),
             ..AgentRecord::default()
         }],
+        ..AgentsSnapshot::default()
     };
     mac.wall.set_bus_snapshot(Some(snap.clone()), "");
     assert_eq!(mac.wall.bus_snapshot(), Some(&snap));
@@ -5390,6 +5391,7 @@ fn attach_refuses_an_agent_the_fleet_holds_as_cleaned_up() {
                 agent("lead", "laptop-2", true),
                 agent("bench", "far-host", false),
             ],
+            ..AgentsSnapshot::default()
         }),
         "",
     );
@@ -5458,6 +5460,7 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
                     ..AgentRecord::default()
                 },
             ],
+            ..AgentsSnapshot::default()
         }),
         "",
     );
@@ -5500,6 +5503,7 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
                     ..AgentRecord::default()
                 },
             ],
+            ..AgentsSnapshot::default()
         }),
         "",
     );
@@ -5912,6 +5916,7 @@ fn a_rows_menu_opens_for_a_hidden_terminal_and_an_agents_attach_can_bring_its_vi
                 status: Some("idle".into()),
                 ..AgentRecord::default()
             }],
+            ..AgentsSnapshot::default()
         }),
         "",
     );
@@ -7476,6 +7481,7 @@ fn team_fleet(agents: &[(&str, &str)]) -> AgentsSnapshot {
         host: Some("host-a".to_owned()),
         dirs: Vec::new(),
         agents: agents.iter().map(|(n, p)| team_agent(n, p)).collect(),
+        ..AgentsSnapshot::default()
     }
 }
 
@@ -7623,5 +7629,148 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     assert_eq!(
         h.wall.groups().group(&boss_g).unwrap().members,
         ["gx-boss", "gx-k1", "gx-k2"]
+    );
+}
+
+#[test]
+fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
+    use wall_core::fleet::{FleetDecision, FleetPanelState, FleetTab, FleetTask, FleetWork};
+
+    let mut h = Harness::new();
+
+    // Initially closed, no work loaded yet.
+    assert_eq!(
+        h.wall.fleet_panel(),
+        &FleetPanelState {
+            open: false,
+            tab: FleetTab::Tasks,
+            selected: None,
+        }
+    );
+    let empty_tasks = h.wall.run("wall.fleet.tasks");
+    assert!(!empty_tasks.is_err(), "{}", empty_tasks.text);
+    assert!(
+        empty_tasks.text.contains("no tasks loaded yet"),
+        "{}",
+        empty_tasks.text
+    );
+    let empty_dec = h.wall.run("wall.fleet.decisions");
+    assert!(!empty_dec.is_err(), "{}", empty_dec.text);
+    assert!(
+        empty_dec.text.contains("no decisions loaded yet"),
+        "{}",
+        empty_dec.text
+    );
+
+    // `wall.fleet.open <tab> [id]` supports all 7 tabs with optional item id.
+    for tab in FleetTab::ALL {
+        let r = h.wall.run(["wall.fleet.open", tab.as_str()]);
+        assert!(!r.is_err(), "{}: {}", tab.as_str(), r.text);
+        assert_eq!(
+            h.wall.fleet_panel(),
+            &FleetPanelState {
+                open: true,
+                tab,
+                selected: None,
+            }
+        );
+    }
+    let with_id = h.wall.run("wall.fleet.open decisions monolith1-d17");
+    assert!(!with_id.is_err(), "{}", with_id.text);
+    assert_eq!(
+        h.wall.fleet_panel(),
+        &FleetPanelState {
+            open: true,
+            tab: FleetTab::Decisions,
+            selected: Some("monolith1-d17".to_string()),
+        }
+    );
+    assert_eq!(
+        with_id.data.as_ref().and_then(|d| d["selected"].as_str()),
+        Some("monolith1-d17")
+    );
+
+    // Invalid tabs / missing args / extra args are refused cleanly without mutating panel state.
+    assert!(h.wall.run("wall.fleet.open").is_err());
+    assert!(h.wall.run("wall.fleet.open agents").is_err());
+    assert!(h.wall.run("wall.fleet.open tasks a b").is_err());
+    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
+    assert_eq!(
+        h.wall.fleet_panel().selected.as_deref(),
+        Some("monolith1-d17")
+    );
+
+    // Populate `AgentsSnapshot.work` and verify `wall.fleet.tasks` + `wall.fleet.decisions` output.
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("IL-Air-M2".to_string()),
+            work: FleetWork {
+                tasks_host: "monolith1".to_string(),
+                tasks: vec![
+                    FleetTask {
+                        id: "monolith1-t31".to_string(),
+                        title: "Shared fleet work base".to_string(),
+                        state: "in_progress".to_string(),
+                        priority: 2,
+                        owner: "m2-lead@IL-Air-M2".to_string(),
+                        source: "glyph3d-rs".to_string(),
+                        blocked_reason: String::new(),
+                        blocked_by_decision: false,
+                        updated_at: "2026-12-05T08:47:56Z".to_string(),
+                    },
+                    FleetTask {
+                        id: "monolith1-t8".to_string(),
+                        title: "Docked Fleet panel".to_string(),
+                        state: "blocked".to_string(),
+                        priority: 1,
+                        owner: String::new(),
+                        source: "glyph3d-rs".to_string(),
+                        blocked_reason: "waiting on t31".to_string(),
+                        blocked_by_decision: true,
+                        updated_at: "2026-12-05T08:48:00Z".to_string(),
+                    },
+                ],
+                decisions: vec![FleetDecision {
+                    id: "monolith1-d17".to_string(),
+                    item_id: "monolith1-t8".to_string(),
+                    kind: "design".to_string(),
+                    blocking: true,
+                    question: "Topbar badge stale behaviour?".to_string(),
+                    status: "open".to_string(),
+                }],
+                known: true,
+                stale: true,
+            },
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+
+    let tasks_out = h.wall.run("wall.fleet.tasks");
+    assert!(!tasks_out.is_err(), "{}", tasks_out.text);
+    assert!(tasks_out.text.contains("stale"), "{}", tasks_out.text);
+    assert!(
+        tasks_out
+            .text
+            .contains("monolith1-t31  [in_progress]  p2  m2-lead@IL-Air-M2"),
+        "{}",
+        tasks_out.text
+    );
+    assert!(
+        tasks_out.text.contains("blocked-by-decision"),
+        "{}",
+        tasks_out.text
+    );
+
+    let dec_out = h.wall.run("wall.fleet.decisions");
+    assert!(!dec_out.is_err(), "{}", dec_out.text);
+    assert!(dec_out.text.contains("stale"), "{}", dec_out.text);
+    assert!(
+        dec_out
+            .text
+            .contains("monolith1-d17  [open]  design  blocking  monolith1-t8"),
+        "{}",
+        dec_out.text
     );
 }
