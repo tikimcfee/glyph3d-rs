@@ -2982,7 +2982,9 @@ impl MutationCaptureFile {
     }
 
     /// Read at most the first `max_bytes` from offset 0 without mutating the shared file offset
-    /// (`pread` on Unix), appending a truncation marker if more bytes were written.
+    /// (`pread` on Unix), trimming any split trailing UTF-8 sequence at the cut boundary so
+    /// truncation never leaves a synthetic `U+FFFD`, and appending a truncation marker if more
+    /// bytes were written.
     fn read_head_capped(&self, max_bytes: usize) -> String {
         #[cfg(unix)]
         let mut buf = read_at_up_to(&self.file, 0, max_bytes.saturating_add(1));
@@ -3006,7 +3008,12 @@ impl MutationCaptureFile {
         if truncated {
             buf.truncate(max_bytes);
         }
-        let mut text = String::from_utf8_lossy(&buf).into_owned();
+        let slice = if truncated {
+            trim_trailing_incomplete_utf8(&buf)
+        } else {
+            &buf
+        };
+        let mut text = String::from_utf8_lossy(slice).into_owned();
         if truncated {
             if !text.ends_with('\n') && !text.is_empty() {
                 text.push('\n');
@@ -3038,16 +3045,47 @@ impl MutationCaptureFile {
             let _ = f.take(max_bytes as u64).read_to_end(&mut b);
             b
         };
-        let text = String::from_utf8_lossy(&buf);
+        let slice = if truncated {
+            trim_leading_utf8_continuations(&buf)
+        } else {
+            &buf
+        };
+        let text = String::from_utf8_lossy(slice);
         if truncated {
-            format!(
-                "… (earlier stderr omitted)\n{}",
-                text.trim_start_matches('\u{FFFD}')
-            )
+            format!("… (earlier stderr omitted)\n{text}")
         } else {
             text.into_owned()
         }
     }
+}
+
+/// Drop a trailing incomplete UTF-8 sequence created by truncating raw bytes at an arbitrary byte
+/// boundary (at most 3 bytes), preserving any genuine invalid UTF-8 earlier in the slice.
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    let mut i = bytes.len();
+    let min_i = bytes.len().saturating_sub(3);
+    while i > min_i && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+    }
+    if i > 0 {
+        let lead = i - 1;
+        if let Err(e) = std::str::from_utf8(&bytes[lead..]) {
+            if e.valid_up_to() == 0 && e.error_len().is_none() {
+                return &bytes[..lead];
+            }
+        }
+    }
+    bytes
+}
+
+/// Drop leading UTF-8 continuation bytes (`10xxxxxx`, at most 3 bytes) created by slicing into the
+/// middle of a multi-byte character when reading a file tail.
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut skip = 0;
+    while skip < bytes.len().min(3) && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
+        skip += 1;
+    }
+    &bytes[skip..]
 }
 
 #[cfg(not(unix))]
@@ -4323,9 +4361,16 @@ fn other_live_in_process_group(pgid: u32) -> Option<bool> {
     let mut pids = [0 as libc::pid_t; 16];
     let buf_bytes = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
     // SAFETY: `pids` is a valid aligned writable buffer of `buf_bytes` bytes;
-    // `proc_listpgrppids` writes at most `buf_bytes` bytes and returns the byte count.
-    let nbytes = unsafe { proc_listpgrppids(pg, pids.as_mut_ptr().cast(), buf_bytes) };
-    if nbytes < 0 {
+    // `proc_listpgrppids` writes at most `buf_bytes` bytes and returns the byte count. On macOS,
+    // `libproc` returns `0` BOTH when no live processes remain in `pg` (zombies are omitted) AND
+    // when `__proc_info` fails (`errno != 0`). Clear `errno` first so `nbytes == 0 && err != 0`
+    // is treated as unknown (`None`) while `nbytes == 0 && err == 0` reports no live members.
+    let (nbytes, err) = unsafe {
+        *libc::__error() = 0;
+        let n = proc_listpgrppids(pg, pids.as_mut_ptr().cast(), buf_bytes);
+        (n, *libc::__error())
+    };
+    if nbytes < 0 || (nbytes == 0 && err != 0) {
         return None;
     }
     let count = (nbytes as usize) / std::mem::size_of::<libc::pid_t>();
@@ -4370,6 +4415,12 @@ fn other_live_in_process_group(_pgid: u32) -> Option<bool> {
     None
 }
 
+/// Minimum interval between process-group membership polls during the `SIGTERM` grace window once
+/// the leader has exited, keeping `/proc` walks on Linux at <= 10 Hz while still allowing an
+/// immediate first check when the leader exits.
+#[cfg(unix)]
+const MUTATION_GROUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Gracefully interrupt an in-flight mutating action that exceeded its safety ceiling (`A1`):
 /// verify the leader is still an un-reaped child via `WNOWAIT` (if `ECHILD`, fail without
 /// signalling `-pgid`), send `SIGTERM` to the entire process group first, wait up to `grace`
@@ -4391,18 +4442,28 @@ fn terminate_and_reap_mutation_child(
         }
         signal_process_group(pid, libc::SIGTERM);
         let deadline = Instant::now() + grace;
+        let mut last_group_poll: Option<Instant> = None;
         while Instant::now() < deadline {
             match child_exited_without_reaping(pid) {
                 Ok(true) => {
-                    if other_live_in_process_group(pid) == Some(false) {
-                        break;
+                    let due =
+                        last_group_poll.is_none_or(|t| t.elapsed() >= MUTATION_GROUP_POLL_INTERVAL);
+                    if due {
+                        last_group_poll = Some(Instant::now());
+                        if other_live_in_process_group(pid) == Some(false) {
+                            break;
+                        }
                     }
                 }
                 Ok(false) => {}
                 Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(e),
                 Err(_) => {}
             }
-            thread::sleep(Duration::from_millis(10));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
         // Always SIGKILL the whole process group while `child` is still un-reaped (`WNOWAIT`),
         // so lingering descendants (e.g. `ssh` children whose leader exited) cannot survive.
@@ -10791,12 +10852,14 @@ mod tests {
             }) && agents.feed_state.lock().unwrap().in_flight_reads == 0
         }));
 
-        // 2. Unwant work -> stale = true, counts survive.
+        // 2. Unwant work -> stale = true, counts survive; wait for the friction-tab slice read to
+        //    settle before gating the re-want work read in step 3.
         assert!(!wall.run("wall.fleet.open friction").is_err());
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
             wall.fleet_work()
                 .is_some_and(|w| w.known && w.stale && w.open_tasks().len() == 1)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
         }));
 
         // 3. Gate the next work read, update view_work to `review`, and re-want work.
@@ -11732,6 +11795,11 @@ mod tests {
                      case \" $* \" in\n\
                        *' --dry-run '*) sleep 0.45; echo 'dry-run too slow' ;;\n\
                        *' 8d '*)\n\
+                         i=0\n\
+                         while [ $i -lt 260 ]; do\n\
+                           echo 'early-ssh-debug-noise-line-0000-'$i >&2\n\
+                           i=$((i + 1))\n\
+                         done\n\
                          echo 'real ssh error: permission denied' >&2\n\
                          (echo 'late grandchild noise' >&2; sleep 0.35; echo 'very late noise' >&2) &\n\
                          exit 1\n\
@@ -11791,12 +11859,15 @@ mod tests {
         assert!(backup_reply.text.len() <= MAX_PRUNE_PREVIEW_BYTES + 256);
 
         // 3. `ssh ControlPersist`-style grandchild holding stderr open and writing AFTER leader
-        //    exits: `O_APPEND` + `pread` keeps the real error text intact and never blocks on EOF.
+        //    exits with > 8 KiB of stderr: `O_APPEND` + `pread` keeps the final error text intact
+        //    (last 8 KiB) and never blocks on EOF.
         let ssh_start = Instant::now();
         let ssh_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 8");
         assert!(
-            ssh_reply.is_err() && ssh_reply.text.contains("real ssh error: permission denied"),
-            "held-open grandchild writing to stderr must keep real error text intact, got: {ssh_reply:?}"
+            ssh_reply.is_err()
+                && ssh_reply.text.contains("earlier stderr omitted")
+                && ssh_reply.text.contains("real ssh error: permission denied"),
+            "held-open grandchild writing to >8K stderr must keep final error text intact, got: {ssh_reply:?}"
         );
         assert!(
             ssh_start.elapsed() < Duration::from_millis(350),
@@ -11804,23 +11875,43 @@ mod tests {
             ssh_start.elapsed()
         );
 
-        // 3b. Direct `MutationCaptureFile` invariant: `O_APPEND` + `pread` leaves the shared
-        //     offset untouched so late writes through a cloned child fd never overwrite byte 0,
-        //     and `read_tail_capped` keeps the LAST 8 KiB of stderr.
+        // 3b. Direct `MutationCaptureFile` invariant (genuinely RED without `O_APPEND`/`pread`):
+        //     write > 8 KiB + 1 bytes, call `read_head_capped` (which under seek+take would leave
+        //     the shared offset in the middle of the file at byte 8193), write again through the
+        //     cloned child fd, and verify the file grew (did not overwrite the middle), head is
+        //     untouched, and the late write landed at EOF.
         {
             use std::io::Write as _;
             let cap = MutationCaptureFile::create("pread-append").unwrap();
             let mut child_end = cap.file.try_clone().unwrap();
-            writeln!(child_end, "FIRST_ERROR_LINE").unwrap();
+            writeln!(child_end, "HEAD_SENTINEL").unwrap();
+            let pad = "a".repeat(MAX_PRUNE_PREVIEW_BYTES + 2048);
+            writeln!(child_end, "{pad}").unwrap();
+            writeln!(child_end, "TAIL_BEFORE_READ").unwrap();
+            let len_before = cap.file.metadata().unwrap().len();
+            assert!(len_before > (MAX_PRUNE_PREVIEW_BYTES + 1) as u64);
+
+            let head_before = cap.read_head_capped(MAX_PRUNE_PREVIEW_BYTES);
+            assert!(head_before.starts_with("HEAD_SENTINEL\n"));
+            assert!(head_before.contains("output truncated"));
+
+            let late = "LATE_APPEND_SENTINEL\n";
+            child_end.write_all(late.as_bytes()).unwrap();
+            let len_after = cap.file.metadata().unwrap().len();
             assert_eq!(
-                cap.read_tail_capped(MAX_PRUNE_PREVIEW_BYTES),
-                "FIRST_ERROR_LINE\n"
+                len_after,
+                len_before + late.len() as u64,
+                "late write after read_head_capped on >8K file must append at EOF, not overwrite middle"
             );
-            // Late write after a read MUST append at EOF, never overwrite byte 0!
-            writeln!(child_end, "LATE_GRANDCHILD_LINE").unwrap();
             assert_eq!(
                 cap.read_head_capped(MAX_PRUNE_PREVIEW_BYTES),
-                "FIRST_ERROR_LINE\nLATE_GRANDCHILD_LINE\n"
+                head_before,
+                "head must stay intact after late child write"
+            );
+            let tail_after = cap.read_tail_capped(MAX_PRUNE_PREVIEW_BYTES);
+            assert!(
+                tail_after.contains("TAIL_BEFORE_READ\nLATE_APPEND_SENTINEL\n"),
+                "late write must appear at EOF right after TAIL_BEFORE_READ, got: {tail_after}"
             );
 
             let big_err = MutationCaptureFile::create("tail-8k").unwrap();
@@ -11837,6 +11928,40 @@ mod tests {
                 !tail.contains("EARLY_STDERR_0"),
                 "tail should drop earliest bytes"
             );
+
+            // 3c. Multi-byte UTF-8 cut safety: cutting at every alignment (0..4) across 2/3/4-byte
+            //     UTF-8 characters must never emit a synthetic U+FFFD in either head or tail.
+            for sample in ["🎉", "漢字", "é"] {
+                for pad_len in 0..4 {
+                    let utf8_cap = MutationCaptureFile::create("utf8-cut").unwrap();
+                    let mut w = utf8_cap.file.try_clone().unwrap();
+                    let mut payload = "x".repeat(pad_len);
+                    for _ in 0..24 {
+                        payload.push_str(sample);
+                    }
+                    w.write_all(payload.as_bytes()).unwrap();
+                    let head = utf8_cap.read_head_capped(32);
+                    assert!(
+                        head.contains("output truncated") && !head.contains('\u{FFFD}'),
+                        "head cut split UTF-8 for {sample:?} (pad={pad_len}): {head:?}"
+                    );
+                    let tail = utf8_cap.read_tail_capped(32);
+                    assert!(
+                        tail.contains("earlier stderr omitted") && !tail.contains('\u{FFFD}'),
+                        "tail cut split UTF-8 for {sample:?} (pad={pad_len}): {tail:?}"
+                    );
+                }
+            }
+            // Genuine invalid UTF-8 (0xFF) is preserved as lossy rather than stripped.
+            assert_eq!(trim_trailing_incomplete_utf8(b"abc\xff"), b"abc\xff");
+        }
+
+        // 3d. macOS `proc_listpgrppids`: invalid pgid returns `None`; a nonexistent pgid with
+        //     `errno == 0` returns `Some(false)` (no live members).
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(other_live_in_process_group(0), None);
+            assert_eq!(other_live_in_process_group(u32::MAX), None);
         }
 
         // 4. Mutation exceeding `mutation_timeout` (450 ms safety ceiling):
