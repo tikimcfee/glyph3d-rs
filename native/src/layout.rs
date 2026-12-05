@@ -70,7 +70,7 @@
 //!   not separate contracts; all three construct the same `HyperLayout`.
 
 pub mod dispatch;
-pub mod types;
+pub use glyph_scene_data::layout_types as types;
 
 pub use dispatch::LayoutEngine;
 pub(crate) use types::compact_records_into;

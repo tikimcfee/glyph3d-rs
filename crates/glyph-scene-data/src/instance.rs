@@ -31,15 +31,15 @@ pub use glyph_field::{GlyphInstance, GroupRow};
 /// 0 everywhere today — nothing consumes it yet.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, encase::ShaderType)]
-pub(crate) struct FrameUniform {
-    pub(crate) view_proj: [f32; 16],
-    pub(crate) eye: [f32; 3],
-    pub(crate) _pad0: f32,
-    pub(crate) viewport: [f32; 2],
-    pub(crate) px_scale: f32,
-    pub(crate) time: f32,
-    pub(crate) flags: u32,
-    pub(crate) _pad1: u32,
+pub struct FrameUniform {
+    pub view_proj: [f32; 16],
+    pub eye: [f32; 3],
+    pub _pad0: f32,
+    pub viewport: [f32; 2],
+    pub px_scale: f32,
+    pub time: f32,
+    pub flags: u32,
+    pub _pad1: u32,
 }
 
 /// GlyphField.js GLYPH_LOD_DEFAULTS + group count, one uniform block (`Params`
@@ -49,8 +49,8 @@ pub(crate) struct FrameUniform {
 pub struct Params {
     pub max_groups: u32,
     pub greek_mode: u32, // 0 = disabled, 1 = smooth blend (default), 2 = pure hard bypass
-    pub(crate) _pad1: u32,
-    pub(crate) _pad2: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
     pub dilate_px: f32,
     pub soften: f32,
     pub min_lo: f32,
@@ -64,7 +64,7 @@ pub struct Params {
     pub emoji_rows: u32,
     pub emoji_layer: [f32; 2],
     pub greek_onset_px: f32,
-    pub(crate) _pad3: u32,
+    pub _pad3: u32,
 }
 
 // vec4s) are mirrored by hand in the repr(C) structs above — the Stage G

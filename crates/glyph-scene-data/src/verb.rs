@@ -1,6 +1,6 @@
 //! Scene manipulation verbs, library verb commands, and their text parser.
 
-use crate::config::{Form, Sort, Stack};
+use glyph_config::{Form, Sort, Stack};
 
 /// A paging request (`pageTo` / `scroll`: clamped at both ends, no wrap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

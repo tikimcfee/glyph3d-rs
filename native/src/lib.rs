@@ -20,11 +20,8 @@ pub mod relayout;
 pub mod repo;
 pub mod revision;
 pub mod scene;
-pub mod scene_data;
-pub mod seam;
 pub mod spatial_scene;
 pub mod text_scene;
-pub mod views;
 pub mod wall;
 #[cfg(feature = "windowed")]
 pub mod windowed;
@@ -33,6 +30,8 @@ pub use glyph_config as config;
 #[cfg(feature = "wgpu")]
 pub use glyph_gpu::gpu;
 pub use glyph_gpu::{budget, OFFSCREEN_HEIGHT, OFFSCREEN_WIDTH};
+pub use glyph_scene_data as scene_data;
+pub use glyph_scene_data::{seam, views};
 pub use glyph_text::{
     atlas, atlas_dir, default_emoji_sheet, default_trie, float_tables, fold, glyph_trie,
     repo_assets_dir, resolve_emoji_sheet, resolve_runtime_asset, resolve_runtime_asset_with,

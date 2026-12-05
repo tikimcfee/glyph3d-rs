@@ -7,9 +7,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use super::cull::BackdropInst;
-#[cfg(feature = "wgpu")]
-use super::instance::FrameUniform;
-use super::instance::{GroupRow, Params};
+use super::instance::{FrameUniform, GroupRow, Params};
 use super::mesh::MeshInstance;
 
 /// `struct Env` in environment.wgsl: two mat4 then eleven vec4, 304 B. Pinned
@@ -98,7 +96,7 @@ pub struct ChunkRanges {
 impl ChunkRanges {
     /// From (chunk, range) pairs in chunk-major order over `chunk_count`
     /// chunks (a pair past the last chunk is refused).
-    pub(crate) fn from_pairs(pairs: &[(u32, Range<u32>)], chunk_count: u32) -> Self {
+    pub fn from_pairs(pairs: &[(u32, Range<u32>)], chunk_count: u32) -> Self {
         let mut starts = Vec::with_capacity(chunk_count as usize + 1);
         let mut ranges = Vec::with_capacity(pairs.len());
         starts.push(0);
@@ -237,12 +235,11 @@ pub struct FrameData<'a> {
     /// The atlas the scene was staged against (glyph map, curves, advances,
     /// the emoji sheet's levels), fixed for the scene's life: a host
     /// renderer's static tables, held by the `Arc` as long as it needs them.
-    pub atlas: &'a std::sync::Arc<crate::atlas::Atlas>,
+    pub atlas: &'a std::sync::Arc<glyph_text::atlas::Atlas>,
     // ── for the wgpu half only ──
     pub costs: FrameCosts,
-    #[cfg(feature = "wgpu")]
     /// The frame uniform the stored fields' shaders read.
-    pub(crate) uniform: FrameUniform,
+    pub uniform: FrameUniform,
 }
 
 #[cfg(test)]

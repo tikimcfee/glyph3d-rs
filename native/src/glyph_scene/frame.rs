@@ -267,7 +267,6 @@ impl GlyphScene {
             item_table: &self.item_table,
             atlas: &self.atlas,
             costs,
-            #[cfg(feature = "wgpu")]
             uniform,
         }
     }

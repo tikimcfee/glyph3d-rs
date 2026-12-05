@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::layout::types::ItemParams;
+use crate::layout_types::ItemParams;
 
 /// Per-view pick record (`PickContext::files[view]`): everything needed to
 /// (a) hit-test the file's AABB under its group's LIVE TRS and (b) re-derive

@@ -77,10 +77,7 @@ pub struct FaceSpec {
 /// page size. For the library's sheets, which never rotate, every product
 /// is with 1 or 0 and every sum is with 0 except the offset's, so the
 /// instance comes out bit for bit as bevy's extraction made it.
-pub(crate) fn face_instance(
-    sheet: &glyph_scene_graph::Similarity,
-    spec: &FaceSpec,
-) -> MeshInstance {
+pub fn face_instance(sheet: &glyph_scene_graph::Similarity, spec: &FaceSpec) -> MeshInstance {
     let s = sheet.scale;
     let q = sheet.rotation;
     let off = [0.0, 0.0, -spec.gap];

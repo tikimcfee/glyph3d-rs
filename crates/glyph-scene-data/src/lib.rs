@@ -9,10 +9,13 @@
 pub mod cull;
 pub mod frame;
 pub mod instance;
+pub mod layout_types;
 pub mod mesh;
 pub mod pick;
+pub mod seam;
 pub mod tint;
 pub mod verb;
+pub mod views;
 
 pub use cull::{
     BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, GLYPH_CELL_AREA,
@@ -22,10 +25,8 @@ pub use frame::{
     ChunkRanges, EnvUniform, FrameCosts, FrameData, FrameSelection, RegionCost, RegionInstance,
     RegionParams, UploadCost,
 };
-pub(crate) use instance::FrameUniform;
-pub use instance::{GlyphInstance, GroupRow, Params};
-pub(crate) use mesh::face_instance;
-pub use mesh::{FaceSpec, MeshInstance, MeshVertex, UnitMesh};
+pub use instance::{FrameUniform, GlyphInstance, GroupRow, Params};
+pub use mesh::{face_instance, FaceSpec, MeshInstance, MeshVertex, UnitMesh};
 pub use pick::{PickCommand, PickContext, PickFileInfo, PickGlyph, PickHit};
 pub use tint::{seg_tint, srgb_to_linear_table, SegTintAccum};
 pub use verb::{parse_verb, FormCmd, LibraryVerb, Page, Verb, VERB_HEADS};

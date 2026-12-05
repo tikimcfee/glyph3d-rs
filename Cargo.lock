@@ -1886,6 +1886,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-scene-data"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "encase",
+ "glam",
+ "glyph-config",
+ "glyph-field",
+ "glyph-scene-graph",
+ "glyph-text",
+ "memchr",
+]
+
+[[package]]
 name = "glyph-scene-graph"
 version = "0.1.0"
 dependencies = [
@@ -1936,6 +1950,7 @@ dependencies = [
  "glyph-field-derived",
  "glyph-font",
  "glyph-gpu",
+ "glyph-scene-data",
  "glyph-scene-graph",
  "glyph-text",
  "glyph-vt",

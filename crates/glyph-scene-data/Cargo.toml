@@ -1,0 +1,18 @@
+[package]
+name = "glyph-scene-data"
+version = "0.1.0"
+edition = "2021"
+description = "Plain scene, layout, view, and seam data records shared across the glyph3d engine crates."
+
+[dependencies]
+glyph-text = { path = "../glyph-text", default-features = false }
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-field = { path = "../glyph-field", default-features = false }
+glyph-scene-graph = { path = "../glyph-scene-graph" }
+bytemuck = { version = "1", features = ["derive"] }
+encase = "0.12"
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+memchr = "2"
+
+[lints]
+workspace = true

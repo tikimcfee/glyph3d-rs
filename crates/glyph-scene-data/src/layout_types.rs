@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::scene_data::GlyphInstance;
+use crate::GlyphInstance;
 
 /// Stage-timing metrics for backend execution.
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,7 +143,7 @@ pub const LAYOUT_PAST_BUDGET: i32 = -2;
 // What goes in
 // ---------------------------------------------------------------------------
 
-/// Layout params for one item (one text file). Mirrors [`crate::fold::Item`].
+/// Layout params for one item (one text file). Mirrors [`glyph_text::fold::Item`].
 /// f64 fields keep the oracle's float discipline; page geometry is integer.
 ///
 /// These are the CONTRACT's params, not any one backend's: every backend takes
@@ -160,17 +160,17 @@ pub struct ItemParams {
     pub wrap_width: i32,
     /// How a wrap spends itself: down a row or back in depth (the default,
     /// here and in `RepoParams`).
-    /// ITEM-LEVEL, exactly like `wrap_width` — see [`crate::fold::WrapMode`].
-    pub wrap_mode: crate::fold::WrapMode,
+    /// ITEM-LEVEL, exactly like `wrap_width` — see [`glyph_text::fold::WrapMode`].
+    pub wrap_mode: glyph_text::fold::WrapMode,
     /// Whether the sequence pass resolves codepoint clusters to single glyphs.
-    /// ITEM-LEVEL, exactly like `wrap_mode` — see [`crate::fold::ClusterMode`].
-    pub cluster_mode: crate::fold::ClusterMode,
+    /// ITEM-LEVEL, exactly like `wrap_mode` — see [`glyph_text::fold::ClusterMode`].
+    pub cluster_mode: glyph_text::fold::ClusterMode,
     /// How far a tab advances: to the next multiple of this many display
-    /// cells along its line ([`crate::fold::TabWidth`], 2026-10-11). One cell
+    /// cells along its line ([`glyph_text::fold::TabWidth`], 2026-10-11). One cell
     /// here, the layout every engine had before stops; a repo load takes the
     /// `[layout] tab_width_cells` setting or `--tab-width` (`RepoParams`).
     /// ITEM-LEVEL, exactly like `wrap_mode`, so two views can differ.
-    pub tab_width: crate::fold::TabWidth,
+    pub tab_width: glyph_text::fold::TabWidth,
     pub has_page: bool,
     pub page_rows: i32,
     pub page_cols: i32,
@@ -193,9 +193,9 @@ impl Default for ItemParams {
             line_height: 1.0,
             z_step: 0.0,
             wrap_width: 0,
-            wrap_mode: crate::fold::WrapMode::Back,
-            cluster_mode: crate::fold::ClusterMode::default(),
-            tab_width: crate::fold::TabWidth::ONE_CELL,
+            wrap_mode: glyph_text::fold::WrapMode::Back,
+            cluster_mode: glyph_text::fold::ClusterMode::default(),
+            tab_width: glyph_text::fold::TabWidth::ONE_CELL,
             has_page: false,
             page_rows: 0,
             page_cols: 0,
@@ -474,7 +474,7 @@ pub struct EmittedSlots {
     /// Precomputed in-flight tint accumulators per item, avoiding 3 GB mapped memory readback.
     pub file_tints: Vec<FileTintAccum>,
     /// Precomputed in-flight local block bounds per item, avoiding 3 GB mapped memory readback in build_file_blocks.
-    pub file_blocks: Vec<Vec<crate::scene_data::BlockCull>>,
+    pub file_blocks: Vec<Vec<crate::BlockCull>>,
     /// Per item: `(glyph_id, color)` pairs captured at emission for items
     /// whose fast tint is not final (`has_emoji`), empty otherwise — so the
     /// tint fold never reads the slots back. Empty when not produced.
@@ -592,7 +592,7 @@ impl GlyphArena {
     /// Append one instance. `pub(crate)` on purpose: filling the arena is a
     /// BACKEND's job, and a caller that pushes its own instances is a caller
     /// that has smuggled a fourth layout implementation into the tree.
-    pub(crate) fn push(&mut self, instance: GlyphInstance) {
+    pub fn push(&mut self, instance: GlyphInstance) {
         assert!(
             self.emitted.is_none(),
             "push into an emitted arena: Pass 2 fills it"
@@ -603,7 +603,7 @@ impl GlyphArena {
     /// Hand a backend the arena's UNINITIALIZED tail so it can write instances
     /// where they will live, instead of building them somewhere else and
     /// copying. Returns the write pointer and how many slots are available.
-    pub(crate) fn uninit_tail(&mut self, want: usize) -> (*mut GlyphInstance, usize) {
+    pub fn uninit_tail(&mut self, want: usize) -> (*mut GlyphInstance, usize) {
         self.instances.reserve(want);
         let len = self.instances.len();
         // SAFETY: `reserve` guarantees capacity for `want` past `len`, and the
@@ -619,7 +619,7 @@ impl GlyphArena {
     /// `written` slots starting at the pointer from the matching
     /// [`GlyphArena::uninit_tail`] must have been fully initialized, and
     /// `written` must not exceed the capacity that call returned.
-    pub(crate) unsafe fn commit(&mut self, written: usize) {
+    pub unsafe fn commit(&mut self, written: usize) {
         let len = self.instances.len();
         assert!(
             written <= self.instances.capacity() - len,
@@ -721,7 +721,7 @@ pub trait VerifyLayout: LayoutGlyphs {
 /// Blank records (`glyph_id == 0` — missing or whitespace) emit no instance;
 /// their advance is already baked into the surviving records' X by the fold,
 /// so dropping them moves nothing.
-pub(crate) fn compact_records_into(
+pub fn compact_records_into(
     records: &[GlyphRecord],
     paint: Paint<'_>,
     group_id: u32,

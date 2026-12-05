@@ -20,6 +20,8 @@ glyph-text = { path = "../crates/glyph-text", default-features = false, features
 glyph-config = { path = "../crates/glyph-config", default-features = false, features = ["clap"] }
 # Shared wgpu device init, hardware profiles, memory budgets, depth targets, and test-device lock.
 glyph-gpu = { path = "../crates/glyph-gpu", default-features = false }
+# Plain scene, layout, view, and seam data records shared across the engine crates.
+glyph-scene-data = { path = "../crates/glyph-scene-data" }
 # The glyph field, split by render mode (2026-10): the mode-neutral contract
 # (GlyphField trait, field mode, shared records) and one crate per mode, each
 # owning its slot format, upload, WGSL and pipelines.
