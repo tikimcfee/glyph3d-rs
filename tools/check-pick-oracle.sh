@@ -181,8 +181,8 @@ OUT=$($BIN --load-repo "$REPO" --screenshot "$SCRATCH/js.png" \
   --pick-file lib.rs --pick-row 0 --pick-col 0 \
   --pick-file lib.rs --pick-row 13 --pick-col 7 \
   --pick-file launch_config.rs --pick-row 5 --pick-col 2 \
-  --pick-file glyph_scene.rs --pick-row 40 --pick-col 11 \
-  --pick-file offscreen.rs --pick-row 1 --pick-col 0 \
+  --pick-file windowed.rs --pick-row 40 --pick-col 11 \
+  --pick-file main.rs --pick-row 1 --pick-col 0 \
   2>&1)
 echo "$OUT" | grep -E "^pick: " | while read -r line; do echo "  $line"; done
 echo "$OUT" | grep -E "fold cross-check: FAIL" && FAIL=1
@@ -201,8 +201,8 @@ js_check() { # relfile row col
 js_check lib.rs 0 0
 js_check lib.rs 13 7
 js_check launch_config.rs 5 2
-js_check glyph_scene.rs 40 11
-js_check offscreen.rs 1 0
+js_check windowed.rs 40 11
+js_check main.rs 1 0
 
 echo "────────────────────────────────────────────────────────────────"
 echo

@@ -38,12 +38,15 @@ fn main() {
     // Filtering precedence:
     // 1. GLYPH_TRACE (tracing-specific filter, e.g. "glyph3d_native=info,chain=debug")
     // 2. RUST_LOG (standard environment logging filter)
-    // 3. Default: "glyph3d_native=info,wgpu=info,naga=warn"
+    // 3. Default: "glyph3d_native=info,glyph_engine=info,wgpu=info,naga=warn" (the engine
+    //    logs from its own crate since F6, 2026-12-05; its info lines stay on by default)
     // (wgpu info is retained for hardware initialization diagnostics across machines).
     let env_filter = tracing_subscriber::EnvFilter::try_from_env("GLYPH_TRACE")
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("RUST_LOG"))
         .unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new("glyph3d_native=info,wgpu=info,naga=warn")
+            tracing_subscriber::EnvFilter::new(
+                "glyph3d_native=info,glyph_engine=info,wgpu=info,naga=warn",
+            )
         });
 
     let default_hook = std::panic::take_hook();
