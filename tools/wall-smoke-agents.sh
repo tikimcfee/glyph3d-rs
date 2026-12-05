@@ -610,7 +610,10 @@ ctl wall.fit >/dev/null
 W="$(wait_settled)"
 maybe_shot "$SHOT_DIR/01-card-normal-zoom.png"
 
-if [[ "$PAIRED_EXP" -ge 4 ]] && grep -q "^sessions" "$INVOCATIONS_LOG" && grep -q "^transcript .* --follow" "$INVOCATIONS_LOG"; then
+# Pairing needs a read of the sessions: `agent sessions`, or (since the wall reads its fleet
+# through one view) `manage view ... --only <slices>` with `sessions` among the slices.
+SESSIONS_READ='^(-[^ ]+ )*(sessions( |$)|manage view .*--only ([^ ]*,)?sessions(,| |$))'
+if [[ "$PAIRED_EXP" -ge 4 ]] && grep -Eq "$SESSIONS_READ" "$INVOCATIONS_LOG" && grep -q "^transcript .* --follow" "$INVOCATIONS_LOG"; then
     record_pass "${CHORD}+a chord opens & pairs card" "paired sess-coder-1, hydrated $PAIRED_EXP expandable events, started --follow"
 else
     record_fail "${CHORD}+a chord opens & pairs card" "expanded=$PAIRED_EXP log=$(tr '\n' ';' <"$INVOCATIONS_LOG")"
