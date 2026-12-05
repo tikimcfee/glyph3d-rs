@@ -19,9 +19,8 @@ mod tests {
     };
 
     use wall_render::camera::WallCamera;
-    use wall_render::renderer::{
-        TerminalDraw, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT,
-    };
+    use wall_render::renderer::{TerminalDraw, WallRenderer, WallTarget, WALL_DEPTH_FORMAT};
+    use wall_render::style::WallStyle;
 
     use super::context_menu::{ContextMenuInput, ContextMenuState, OpenContextMenu};
     use super::help::{HelpPanelInput, HelpPanelState};

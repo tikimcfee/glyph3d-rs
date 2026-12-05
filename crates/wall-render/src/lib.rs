@@ -45,12 +45,13 @@ pub use renderer::render_replay_offscreen;
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
-    render_wall_to_png_with_overlay, TerminalDraw, UploadStats, WallFrame, WallRenderer, WallStyle,
+    render_wall_to_png_with_overlay, TerminalDraw, UploadStats, WallFrame, WallRenderer,
     WallTarget, WALL_DEPTH_FORMAT,
 };
 pub use shapes::{
     DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape,
 };
+pub use style::WallStyle;
 
 /// Convert a 24-bit `0xRRGGBB` sRGB hex colour and `alpha` into normalized sRGB RGBA (`0.0..=1.0`).
 pub const fn srgb_hex(hex: u32, alpha: f32) -> [f32; 4] {

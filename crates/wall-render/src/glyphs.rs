@@ -3,9 +3,9 @@
 //! Bridges `crates/glyph-font` and `assets/atlas/emoji-sheet.bin` into `native/src/wall/`
 //! without loading the engine's baked `Atlas` (`curves.bin`, `glyphmap.bin`, `codepoints.bin`,
 //! or the 361 MiB pre-decoded emoji mip cache):
-//! - [`EmojiSheetArchive`] and [`SparseEmojiSource`], the CPU half (the `G3ES` sheet's
-//!   tables and the dense on-demand emoji indices), live in [`super::glyph_assets`] and
-//!   are re-exported here.
+//! - [`super::glyph_assets::EmojiSheetArchive`] and [`super::glyph_assets::SparseEmojiSource`],
+//!   the CPU half (the `G3ES` sheet's tables and the dense on-demand emoji indices), live in
+//!   [`super::glyph_assets`].
 //! - Under the `wgpu` feature, `GlyphSource` owns the [`glyph_font::FontAtlas`], the
 //!   `Rgba32Uint` `glyphmap` and `curves` textures (`wall_cells.wgsl` bindings 1 & 2),
 //!   and the sparse growable `Rgba8UnormSrgb` `D2Array` emoji texture (binding 3, starting
@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "wgpu")]
 use std::sync::Arc;
 
-pub use super::glyph_assets::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
+#[cfg(feature = "wgpu")]
+use super::glyph_assets::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
 
 #[cfg(feature = "wgpu")]
 use glyph_font::EmojiSource;

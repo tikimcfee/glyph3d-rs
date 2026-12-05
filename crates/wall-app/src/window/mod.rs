@@ -41,7 +41,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon as WinitCursorIcon, Fullscreen, Window, WindowAttributes};
 
-use wall_render::renderer::WallStyle;
+use wall_render::style::WallStyle;
 
 mod placement;
 
@@ -619,7 +619,7 @@ mod tests {
     use wall_render::shapes::Shape;
 
     fn load_test_fonts() -> (CellMetrics, FontAtlas, FamilyId) {
-        let specs = glyph_font::default_font_chain(&wall_render::glyphs::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&wall_render::glyph_assets::default_fonts_dir());
         let atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)

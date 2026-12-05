@@ -799,7 +799,8 @@ impl App {
 mod render_id_tests {
     use super::*;
     use term_cells::Screen;
-    use wall_render::renderer::{WallFrame, WallStyle};
+    use wall_render::renderer::WallFrame;
+    use wall_render::style::WallStyle;
 
     #[test]
     fn render_ids_free_closed_and_reconnected_terminals_in_renderer() {

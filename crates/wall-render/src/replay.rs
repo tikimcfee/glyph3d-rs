@@ -3,14 +3,10 @@
 //! Feeds a recorded stream of raw terminal bytes (such as a `g3d-termd` subscriber
 //! capture containing `REPAINT` + `OUTPUT` frames) through [`glyph_vt::Vt`] at a fixed
 //! `(cols, rows)` grid size into the resulting [`term_cells::Screen`]; the CLI driver that
-//! renders it (`render_replay_offscreen`) lives with the other offscreen renders in
-//! the renderer and is re-exported here.
+//! renders it lives with the other offscreen renders in `renderer`.
 
 use glyph_vt::{Theme, Vt};
 use term_cells::Screen;
-
-#[cfg(feature = "wgpu")]
-pub use super::renderer::render_replay_offscreen;
 
 /// Feed `bytes` through a passive [`Vt`] emulator of `cols` × `rows` cells under the
 /// wall's default [`Theme`] and return the resolved [`Screen`].

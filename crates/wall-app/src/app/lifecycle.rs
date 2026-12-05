@@ -15,7 +15,8 @@ use wall_core::wall::{
 use winit::event_loop::ActiveEventLoop;
 
 use crate::session::Sessions;
-use wall_render::renderer::{WallRenderer, WallStyle, WALL_DEPTH_FORMAT};
+use wall_render::renderer::{WallRenderer, WALL_DEPTH_FORMAT};
+use wall_render::style::WallStyle;
 
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;

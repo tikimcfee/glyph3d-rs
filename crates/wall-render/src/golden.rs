@@ -40,11 +40,13 @@ use super::describe::{describe_frame_chrome_with_options, TerminalScrollback};
 #[cfg(feature = "wgpu")]
 use super::labels::Label;
 #[cfg(feature = "wgpu")]
-use super::renderer::{render_wall_to_png, TerminalDraw, WallFrame, WallRenderer, WallStyle};
+use super::renderer::{render_wall_to_png, TerminalDraw, WallFrame, WallRenderer};
 #[cfg(any(feature = "wgpu", test))]
 use super::replay::replay_screen;
 #[cfg(feature = "wgpu")]
 use super::shapes::Shape;
+#[cfg(feature = "wgpu")]
+use super::style::WallStyle;
 
 /// Cell height in world units, matching `crates/wall-app/src/app/mod.rs` (`WORLD_CELL_HEIGHT`).
 #[cfg(feature = "wgpu")]

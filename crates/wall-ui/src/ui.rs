@@ -1275,11 +1275,11 @@ pub fn winit_key_to_egui(physical: PhysicalKey, logical: &Key) -> Option<egui::K
 /// inside a macOS `.app` bundle, `<prefix>/share/glyph3d-wall/fonts` on Linux, else
 /// `<repo>/assets/fonts`).
 fn wall_fonts_dir() -> PathBuf {
-    wall_render::glyphs::default_fonts_dir()
+    wall_render::glyph_assets::default_fonts_dir()
 }
 
 /// Path to the bundled monospace UI font (`fonts/Cousine-Regular.ttf`), resolved
-/// through the same bundle -> repo lookup order as [`wall_render::glyphs::default_fonts_dir`].
+/// through the same bundle -> repo lookup order as [`wall_render::glyph_assets::default_fonts_dir`].
 pub fn wall_ui_font_path() -> PathBuf {
     wall_fonts_dir().join("Cousine-Regular.ttf")
 }
