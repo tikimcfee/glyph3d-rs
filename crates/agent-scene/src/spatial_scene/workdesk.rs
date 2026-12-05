@@ -27,7 +27,7 @@ impl FileActionKind {
     /// Visual plate accent color for the action kind [R, G, B, A]:
     /// `[agent_cards.workdesk]`.
     pub fn accent_color(&self) -> [f32; 4] {
-        let w = &crate::config::settings().agent_cards.workdesk;
+        let w = &glyph_config::settings().agent_cards.workdesk;
         match self {
             Self::Read => w.read,
             Self::Edit => w.edit,

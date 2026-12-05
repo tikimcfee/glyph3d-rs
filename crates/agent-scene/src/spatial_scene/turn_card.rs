@@ -52,7 +52,7 @@ impl SpatialScene {
         let half_w = page_size[0] * 0.5;
         let half_gap = spine_gap * 0.5;
 
-        let cards = &crate::config::settings().agent_cards;
+        let cards = &glyph_config::settings().agent_cards;
         let (left_banner_col, right_banner_col) =
             banner_colors.unwrap_or((cards.default_banners[0], cards.default_banners[1]));
 

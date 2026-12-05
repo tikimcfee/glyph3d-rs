@@ -14,14 +14,13 @@ pub mod library;
 pub mod offscreen;
 pub mod relayout;
 pub mod repo;
-pub mod revision;
 pub mod scene;
-pub mod spatial_scene;
 pub mod text_scene;
 pub mod wall;
 #[cfg(feature = "windowed")]
 pub mod windowed;
 
+pub use agent_scene::{revision, spatial_scene};
 pub use glyph_config as config;
 #[cfg(feature = "wgpu")]
 pub use glyph_gpu::gpu;

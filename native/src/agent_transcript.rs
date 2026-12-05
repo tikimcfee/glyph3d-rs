@@ -14,22 +14,14 @@
 //! browser and any other view call the same functions.
 
 pub mod agent_cli;
-pub mod events;
 pub mod staging;
-pub mod types;
 
-#[cfg(test)]
-pub(crate) mod test_stream;
 #[cfg(test)]
 mod tests;
 
 pub use agent_cli::AgentCli;
-pub use events::{AgentSession, HarnessKind, SessionInfo};
+pub use agent_scene::agent_transcript::*;
 pub use staging::{stage_agent_session, stage_agent_session_with_options};
-pub use types::{DiffHunkRecord, FileActionRecord, TranscriptEvent, TranscriptEventKind};
-
-/// A session read and its file revisions built: what an Agent Carrel shows.
-pub type LoadedSession = std::sync::Arc<(AgentSession, crate::revision::RevisionEngine)>;
 
 /// Read one session through `agent transcript` and build its revisions.
 pub fn load_session(agent: &AgentCli, session: &str) -> Result<LoadedSession, String> {

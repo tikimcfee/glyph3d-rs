@@ -82,6 +82,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-scene"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "bevy_transform",
+ "glam",
+ "glyph-config",
+ "glyph-scene-data",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-transcript"
 version = "0.2.0"
 source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
@@ -1961,6 +1975,7 @@ name = "glyph3d-native"
 version = "0.1.0"
 dependencies = [
  "agent-feed",
+ "agent-scene",
  "bevy_ecs",
  "bevy_transform",
  "bytemuck",
