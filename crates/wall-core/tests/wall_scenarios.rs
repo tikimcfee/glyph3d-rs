@@ -6311,8 +6311,10 @@ fn a_clip_routes_its_wires_through_it_and_keeps_them_across_a_restart_until_unli
     assert_eq!(h.wall.store().clips()["c-1"].strands.len(), 2);
     let f = h.frame();
     assert!(f.clips[0].bar.ghosted, "no wire runs through it yet");
-    // Clearing a graph with nothing in it takes nothing from the clip.
-    h.run_ok("wall.graph.clear");
+    // Clearing the graph (here one unrelated link) takes nothing from the
+    // clip: its pairs have no edge to remove.
+    h.run_ok(&format!("wall.graph.link {b} {c}"));
+    assert_eq!(h.wall.run("wall.graph.clear").text, "OK: cleared 1 edge");
     assert_eq!(h.wall.store().clips()["c-1"].strands.len(), 2);
     // One edge comes back, and is taken out again on purpose while the other
     // pair is still missing from the graph: only its own strand leaves.
@@ -6357,6 +6359,91 @@ fn a_clip_moves_with_a_group_only_when_every_wire_it_holds_is_inside() {
         (20.0, 20.0),
         "a wire leaves: it stays"
     );
+}
+
+#[test]
+fn stored_clips_that_cannot_be_read_are_left_out_one_by_one_and_said() {
+    let storage = SharedStorage::default();
+    let doc = serde_json::json!({
+        "clips": {
+            "c-1": { "x": 1.0, "y": 2.0, "angle": 90.0, "strands": [{ "a": "t1", "b": "t2" }] },
+            "c-2": { "x": 1.0, "y": 2.0, "angle": null },
+            "c-3": "junk",
+        }
+    });
+    storage
+        .save("bad-clips", &serde_json::to_vec(&doc).unwrap())
+        .unwrap();
+    let mut h = Harness::with_storage(storage, "bad-clips", WallOptions::default());
+    let clips = h.wall.store().clips();
+    assert_eq!(
+        clips.keys().collect::<Vec<_>>(),
+        ["c-1"],
+        "the readable one stays"
+    );
+    assert_eq!(clips["c-1"].angle, 90.0);
+    let notice = h.frame().notice.unwrap_or_default();
+    assert!(notice.contains("c-2") && notice.contains("c-3"), "{notice}");
+    // A non-finite angle is refused by every clip verb.
+    assert!(h.wall.run("wall.clip.add 0 0 NaN").is_err());
+    assert!(h.wall.run("wall.clip.add 0 0 inf").is_err());
+    assert!(h.wall.run("wall.clip.rotate c-1 NaN").is_err());
+    assert!(h.wall.run("wall.clip.move c-1 inf 0").is_err());
+    assert_eq!(h.wall.store().clips()["c-1"].angle, 90.0);
+    // Before the agent bus is read, an agent named without its host would be
+    // stored bare and never match its edges: refused.
+    let bare = h.wall.run("wall.clip.add 0 0 0 lead ui");
+    assert!(
+        bare.is_err() && bare.text.contains("name@host"),
+        "{}",
+        bare.text
+    );
+}
+
+#[test]
+fn a_refused_header_drop_puts_riding_clips_back_and_a_drag_saves_them_once() {
+    let storage = SharedStorage::default();
+    let mut h = Harness::with_storage(
+        storage.clone(),
+        "ride-scope",
+        WallOptions {
+            platform: Platform::Mac,
+            ..Default::default()
+        },
+    );
+    let (ids, g1, g2) = two_groups(&mut h, "split", None);
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("wall.graph.link {} {}", ids[0], ids[1]));
+    h.run_ok(&format!("wall.clip.add 5 5 0 {} {}", ids[0], ids[1]));
+    let stored_x = || -> f64 {
+        let bytes = storage.load("ride-scope").unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["clips"]["c-1"]["x"].as_f64().unwrap()
+    };
+    assert_eq!(stored_x(), 5.0);
+    let frames = h.frame().groups;
+    let header = frames.iter().find(|g| g.id == g1).unwrap().header_rect;
+    let target = frames.iter().find(|g| g.id == g2).unwrap().frame_rect;
+    let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
+    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(rect_center(target)));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
+    h.wall.pointer_move(&over, &h.screens);
+    // Mid-drag the clip rides along, and nothing is written yet.
+    assert!(h.wall.store().clips()["c-1"].x > 5.0 + 1.0);
+    assert_eq!(stored_x(), 5.0, "a drag saves at its end, not each step");
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    // The split refuses it: the group goes back, and its clip with it.
+    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't nest")));
+    let c = &h.wall.store().clips()["c-1"];
+    assert!(
+        (c.x - 5.0).abs() < 1e-9 && (c.y - 5.0).abs() < 1e-9,
+        "{c:?}"
+    );
+    assert!((stored_x() - 5.0).abs() < 1e-9);
 }
 
 #[test]

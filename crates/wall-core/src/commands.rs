@@ -3361,6 +3361,9 @@ fn register_clip_verbs<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
             let at = Point::new(num(args, 0, "x")?, num(args, 1, "y")?);
             let rest = &args[2.min(args.len())..];
             let (angle, rest) = match rest.first().and_then(|a| a.parse::<f64>().ok()) {
+                Some(a) if !a.is_finite() => {
+                    return Err(format!("the angle must be a finite number, not '{}'", rest[0]))
+                }
                 Some(a) if rest.len() % 2 == 1 => (a, &rest[1..]),
                 _ => (0.0, rest),
             };

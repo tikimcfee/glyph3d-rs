@@ -335,6 +335,8 @@ pub struct Wire<'a> {
     pub pair: crate::clips::Pair,
     pub ends: EdgeEnds<'a>,
     pub bow: Bow,
+    /// It runs from `pair.b` to `pair.a` (its `ends` the other way round).
+    pub reversed: bool,
 }
 
 /// Every wire's curve, the tie marks and the clip bars, for one frame.
@@ -362,9 +364,32 @@ impl Routing {
         let mut curves = Vec::with_capacity(wires.len());
         let mut routed: Vec<(crate::clips::Pair, crate::clips::ClipRoute)> = Vec::new();
         for w in wires {
-            match crate::clips::route(&w.ends, &w.pair, &clips, self.clip_spacing) {
+            // A held wire is routed once per pair, from its `a` end, so every
+            // kind and both directions between two nodes take the same path
+            // through their clips; a reversed wire runs it backwards.
+            let canonical = if w.reversed {
+                EdgeEnds {
+                    from: w.ends.to,
+                    to: w.ends.from,
+                    from_rect: w.ends.to_rect,
+                    to_rect: w.ends.from_rect,
+                }
+            } else {
+                w.ends
+            };
+            let known = routed
+                .iter()
+                .find(|(p, _)| *p == w.pair)
+                .map(|(_, r)| r.clone());
+            let route = known
+                .or_else(|| crate::clips::route(&canonical, &w.pair, &clips, self.clip_spacing));
+            match route {
                 Some(r) => {
-                    curves.push(r.points.clone());
+                    let mut points = r.points.clone();
+                    if w.reversed {
+                        points.reverse();
+                    }
+                    curves.push(points);
                     if !routed.iter().any(|(p, _)| *p == w.pair) {
                         routed.push((w.pair.clone(), r));
                     }
@@ -696,5 +721,49 @@ mod tests {
         );
         assert!(stretch(&pts, 0.5, 0.5).is_empty());
         assert!(along(&[], 0.5).is_none());
+    }
+
+    #[test]
+    fn both_ways_between_two_nodes_run_one_route_through_their_clips() {
+        use crate::clips::{Clip, Pair};
+        let (l, r) = (
+            Rect::new(0.0, 0.0, 40.0, 30.0),
+            Rect::new(400.0, 0.0, 440.0, 30.0),
+        );
+        let pair = Pair::new("a", "b");
+        // Three clips, placed so nearest-first from each end would visit them
+        // in different orders.
+        let clips: Vec<(String, Clip)> = [(150.0, 60.0), (220.0, -40.0), (300.0, 70.0)]
+            .iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                let mut c = Clip::new(Point::new(*x, *y), 0.0);
+                c.strands.push(pair.clone());
+                (format!("c-{}", i + 1), c)
+            })
+            .collect();
+        let routing = Routing {
+            clips,
+            ..Routing::default()
+        };
+        let wire = |from, to, fr, tr, reversed| Wire {
+            pair: pair.clone(),
+            ends: EdgeEnds {
+                from,
+                to,
+                from_rect: fr,
+                to_rect: tr,
+            },
+            bow: Bow(0.0),
+            reversed,
+        };
+        let out = routing.layout(&[wire("ta", "tb", l, r, false), wire("tb", "ta", r, l, true)]);
+        let mut back = out.curves[1].clone();
+        back.reverse();
+        assert_eq!(out.curves[0], back, "one path, run either way");
+        // And the same path when only the reversed one is drawn (the forward
+        // edge gone this frame): the route does not hang on which comes first.
+        let alone = routing.layout(&[wire("tb", "ta", r, l, true)]);
+        assert_eq!(alone.curves[0], out.curves[1]);
     }
 }

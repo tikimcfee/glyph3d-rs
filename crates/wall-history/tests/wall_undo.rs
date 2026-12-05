@@ -837,3 +837,34 @@ fn clip_ops_are_steps_undo_puts_a_clip_back_and_takes_one_away() {
         "a removed clip comes back with its strands"
     );
 }
+
+#[test]
+fn undo_after_an_unlink_does_not_bring_back_the_strand_that_left_with_it() {
+    let mut wall = wall_with(&["t1", "t2", "t3"]);
+    ok(&mut wall, "terminal.move t2 200 0");
+    ok(&mut wall, "terminal.move t3 200 -60");
+    ok(&mut wall, "wall.graph.link t1 t2");
+    ok(&mut wall, "wall.graph.link t1 t3");
+    ok(&mut wall, "wall.clip.add 100 0 0 t1 t2 t1 t3");
+    let start = at(&wall, "t1");
+    ok(&mut wall, "terminal.move t1 -20 0");
+    assert_ne!(at(&wall, "t1"), start);
+    // The unlink takes t1-t2's strand out with its edge: no one's step.
+    ok(&mut wall, "wall.graph.unlink t1 t2");
+    let held = |wall: &Wall| wall.store().clips().get("c-1").map(|c| c.strands.clone());
+    let only_t3 = Some(vec![wall_core::clips::Pair::new("t1", "t3")]);
+    assert_eq!(held(&wall), only_t3);
+    // Undo steps back over the move, and the strand stays out.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(at(&wall, "t1"), start, "the move undone");
+    assert_eq!(held(&wall), only_t3, "no strand without its edge");
+    // Undoing the clip and redoing it: the strand still stays out.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(held(&wall), None);
+    ok(&mut wall, "wall.redo");
+    assert_eq!(held(&wall), only_t3);
+    // The edge back, a strand can be tied again.
+    ok(&mut wall, "wall.graph.link t1 t2");
+    ok(&mut wall, "wall.clip.tie c-1 t1 t2");
+    assert_eq!(held(&wall).map(|s| s.len()), Some(2));
+}

@@ -769,8 +769,14 @@ struct WallCore {
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
     active_group_drag: Option<GroupDrag>,
-    /// The clips riding the group being dragged, and where each started.
+    /// The clips riding the group being dragged, where each started, and a
+    /// member of the group and where it started: the clips settle by how far
+    /// that member really went (a refused drop moves the group back).
     drag_clips: Vec<(String, Point)>,
+    drag_anchor: Option<(String, Point)>,
+    /// Pairs whose last edge was removed on purpose (an unlink, a clear): an
+    /// undo never puts their strands back while they still have no edge.
+    forgotten_pairs: BTreeSet<crate::clips::Pair>,
     /// How far the last finished header drag moved its group: a refused
     /// nest moves it back ([`Groups::drop_group`]).
     ended_group_drag: Option<Point>,
@@ -1525,7 +1531,23 @@ impl WallCore {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let camera = WallCamera::new(opts.initial_camera, opts.viewport.w, opts.viewport.h);
-        let model = WallModel::new(store, camera, opts.born_config, opts.geometry);
+        let mut model = WallModel::new(store, camera, opts.born_config, opts.geometry);
+        // A stored clip the store could not read was left out: say so.
+        let dropped: Vec<String> = model
+            .store()
+            .rejected_clips()
+            .iter()
+            .map(|(id, why)| format!("{id} ({why})"))
+            .collect();
+        if !dropped.is_empty() {
+            model.notify(
+                format!(
+                    "left out stored clips it could not read: {}",
+                    dropped.join(", ")
+                ),
+                0.0,
+            );
+        }
         let groups = Groups::from_map(initial_groups);
         Self {
             model,
@@ -1571,6 +1593,8 @@ impl WallCore {
             lasso_screen: None,
             active_group_drag: None,
             drag_clips: Vec::new(),
+            drag_anchor: None,
+            forgotten_pairs: BTreeSet::new(),
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
@@ -3776,6 +3800,8 @@ impl WallCore {
             self.graph_gen += 1;
         }
         if !self.graph.shown || self.fullscreen.active() {
+            // Nothing is drawn: a tie line has nothing to cross.
+            self.drawn_wires.0.clear();
             return GraphFrames::default();
         }
         let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
@@ -3804,6 +3830,7 @@ impl WallCore {
         };
         let clips = self.model.store().clips();
         if cache.edges.is_empty() && cache.flights.is_empty() && clips.is_empty() {
+            self.drawn_wires.0.clear();
             return GraphFrames::default();
         }
         let window = |id: &str| -> Option<(Rect, f64)> {
@@ -3874,8 +3901,10 @@ impl WallCore {
                         crate::graph::EdgeKind::Message,
                     ),
                 };
+                let pair = crate::clips::Pair::new(from, to);
                 crate::bundle::Wire {
-                    pair: crate::clips::Pair::new(from, to),
+                    reversed: pair.a != from,
+                    pair,
                     ends: crate::bundle::EdgeEnds {
                         from: ft,
                         to: tt,
@@ -4003,8 +4032,16 @@ impl WallCore {
             .collect()
     }
 
-    /// Put each clip of `riding` at where it was plus `(dx, dy)`.
+    /// Put each clip of `riding` at where it was plus `(dx, dy)`, and persist.
     fn place_clips(&mut self, riding: &[(String, Point)], dx: f64, dy: f64) {
+        if !riding.is_empty() {
+            self.place_clips_unsaved(riding, dx, dy);
+            self.model.store().save_clips();
+        }
+    }
+
+    /// [`Self::place_clips`] without persisting: a drag's each step.
+    fn place_clips_unsaved(&mut self, riding: &[(String, Point)], dx: f64, dy: f64) {
         if riding.is_empty() {
             return;
         }
@@ -4014,7 +4051,18 @@ impl WallCore {
                 (c.x, c.y) = (at.x + dx, at.y + dy);
             }
         }
-        self.model.store_mut().set_clips(clips);
+        self.model.store_mut().set_clips_unsaved(clips);
+    }
+
+    /// A group drag is over (ended, dropped, refused or cancelled): put its
+    /// riding clips where its anchor member really went, and persist.
+    fn settle_drag_clips(&mut self) {
+        let Some((anchor, start)) = self.drag_anchor.clone() else {
+            return;
+        };
+        let riding = self.drag_clips.clone();
+        let now = self.model.terminal(&anchor).map_or(start, |t| t.position);
+        self.place_clips(&riding, now.x - start.x, now.y - start.y);
     }
 
     /// Every pair of nodes the graph has an edge between, now.
@@ -4030,15 +4078,25 @@ impl WallCore {
     /// each pair of `before` with no edge left leaves every clip. Only here: a
     /// pair merely missing from the graph (the fleet not read yet after a
     /// restart, an agent gone from its feed) keeps its strands.
+    ///
+    /// The strand follows its edge, so it is no one's layout step: it is
+    /// recorded as the system's (never undone on its own), and the pair is
+    /// remembered so an undo of an earlier step does not put the strand back
+    /// while the pair still has no edge ([`Self::apply_layout`]).
     fn forget_removed_wires(&mut self, before: &BTreeSet<crate::clips::Pair>) {
         let now = self.graph_pairs();
         let mut clips = self.model.store().clips().clone();
         let mut any = false;
         for gone in before.difference(&now) {
+            self.forgotten_pairs.insert(gone.clone());
             any |= crate::clips::forget_wire(&mut clips, gone);
         }
         if any {
             self.model.store_mut().set_clips(clips);
+            self.record_layout(
+                "a wire left its clips with its edge",
+                Source::System("graph"),
+            );
         }
     }
 
@@ -5013,6 +5071,15 @@ impl WallApi for WallCore {
 
     fn graph_pair(&self, a: &str, b: &str) -> Result<crate::clips::Pair, String> {
         let (f, t) = self.graph_ends(a, b)?;
+        // An agent named without its host before the bus is read stays a bare
+        // name, which would never match the `name@host` its edges come with.
+        for (said, node) in [(a, &f), (b, &t)] {
+            if !node.contains('@') && self.model.terminal(node).is_none() {
+                return Err(format!(
+                    "'{said}' is no terminal, and the agent bus is not read yet to name its host: name it as name@host"
+                ));
+            }
+        }
         Ok(crate::clips::Pair::new(&f, &t))
     }
 
@@ -5890,9 +5957,10 @@ impl PointerHost for PointerBridge<'_, '_> {
             let view = self.router.context.read_groups_view();
             self.router.context.groups.drag_start(&view, group_id).ok()
         };
-        let riding = self.router.context.clips_riding(group_id);
-        self.router.context.drag_clips = riding;
-        self.router.context.active_group_drag = drag;
+        let core = &mut self.router.context;
+        core.drag_clips = core.clips_riding(group_id);
+        core.drag_anchor = drag.as_ref().and_then(|d| d.members.first().cloned());
+        core.active_group_drag = drag;
     }
 
     fn group_drag_to(&mut self, group_id: &str, dx: f64, dy: f64) {
@@ -5903,7 +5971,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         if drag.gid == group_id {
             core.with_groups(|g, host| g.drag_to(host, &mut drag, dx, dy));
             let riding = core.drag_clips.clone();
-            core.place_clips(&riding, dx, dy);
+            core.place_clips_unsaved(&riding, dx, dy);
         }
         core.active_group_drag = Some(drag);
     }
@@ -5914,6 +5982,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             if drag.gid == group_id {
                 core.ended_group_drag = drag.delta;
                 core.with_groups(|g, host| g.drag_end(host, &drag));
+                core.settle_drag_clips();
             }
         }
     }
@@ -5927,6 +5996,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             let _ = core.with_groups(|g, host| g.relayout(host, &gid));
             core.apply_z_order();
         }
+        core.settle_drag_clips();
     }
 
     fn drop_tiled_member(&mut self, id: &str) {
@@ -6050,6 +6120,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             core.notify(&format!("couldn't nest {gid}: {}", err.message()));
         }
         core.apply_z_order();
+        core.settle_drag_clips();
     }
 
     fn move_into_group(&mut self, id: &str, group_id: &str) -> bool {
@@ -6296,8 +6367,19 @@ impl WallCore {
         });
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
-        // Clips name graph nodes, not terminals: they go back whole.
-        self.model.store_mut().set_clips(to.clips.clone());
+        // Clips name graph nodes, not terminals: they go back whole, less the
+        // strands of pairs whose last edge was removed on purpose since and
+        // has not come back.
+        let mut clips = to.clips.clone();
+        if !self.forgotten_pairs.is_empty() {
+            let live = self.graph_pairs();
+            for c in clips.values_mut() {
+                c.strands
+                    .retain(|p| !self.forgotten_pairs.contains(p) || live.contains(p));
+            }
+            crate::clips::sweep(&mut clips);
+        }
+        self.model.store_mut().set_clips(clips);
 
         for (id, t) in &to.terminals {
             let Some(now) = self.model.terminal(id) else {
@@ -6871,6 +6953,9 @@ impl Wall {
         }
         self.sync_pointer_flags();
         self.router.context.model.notify_changed();
+        // A group drag's clips are settled by now.
+        self.router.context.drag_clips.clear();
+        self.router.context.drag_anchor = None;
         // A gesture that moved, resized or regrouped is one step.
         self.router
             .context

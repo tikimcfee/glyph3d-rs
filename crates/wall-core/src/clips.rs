@@ -76,6 +76,12 @@ impl Clip {
         Point::new(self.x, self.y)
     }
 
+    /// Whether its place and angle are finite numbers (a store may hold
+    /// anything).
+    pub fn is_sound(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.angle.is_finite()
+    }
+
     /// The unit vector the wires run along.
     pub fn along(&self) -> Point {
         let r = self.angle.to_radians();
@@ -335,8 +341,9 @@ pub struct TieMark {
 }
 
 /// The tie marks along every run two or more wires share between the same two
-/// clips: one every `every` world units of the run, none within `every / 2` of
-/// either clip, each reaching `spacing / 2` past the outermost wires.
+/// clips: as many as fit `every` world units apart, spaced evenly along the run
+/// (`count` marks cut it into `count + 1` equal stretches), each reaching
+/// `spacing / 2` past the outermost wires.
 pub fn tie_marks(routes: &[&ClipRoute], every: f64, spacing: f64) -> Vec<TieMark> {
     let mut runs: BTreeMap<(&str, &str), Vec<&[Point]>> = BTreeMap::new();
     for r in routes {
@@ -467,6 +474,86 @@ pub enum ClipOp {
         from: Point,
         to: Point,
     },
+    /// Tie into a clip the wires its bar lies across (a clip dropped on a
+    /// crossing of wires gathers them).
+    Gather {
+        id: String,
+    },
+}
+
+/// What a tie line would do if let go now ([`preview`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CutPreview {
+    /// It crosses this clip: the clip goes.
+    Remove(String),
+    /// It ends on this clip: the wires it crossed go into it.
+    Into(String, Vec<Pair>),
+    /// A clip is placed holding the wires it crossed, at `at`, wires running at `angle`.
+    Place {
+        wires: Vec<Pair>,
+        at: Point,
+        angle: f64,
+    },
+    /// It crosses no wire and no clip.
+    Nothing,
+}
+
+impl CutPreview {
+    /// The wires it would tie, lit while the line is drawn.
+    pub fn wires(&self) -> &[Pair] {
+        match self {
+            Self::Into(_, w) | Self::Place { wires: w, .. } => w,
+            Self::Remove(_) | Self::Nothing => &[],
+        }
+    }
+}
+
+/// What a tie line from `from` to `to` would do to `clips`, given the wires
+/// drawn ([`ClipContext`]).
+pub fn preview(
+    clips: &BTreeMap<String, Clip>,
+    cx: &ClipContext,
+    from: Point,
+    to: Point,
+) -> CutPreview {
+    let ends_on = clip_at(clips, to, cx.spacing);
+    let hit = clips.iter().find_map(|(id, c)| {
+        let (a, b) = bar_of(c, cx.spacing);
+        let (d, n) = (c.along(), cx.spacing * 1.5);
+        // The bar's whole footprint: a box around it, along the wires.
+        let corners = [
+            sub(a, scale(d, n)),
+            sub(b, scale(d, n)),
+            add(b, scale(d, n)),
+            add(a, scale(d, n)),
+        ];
+        let crosses =
+            (0..4).any(|i| crossing(from, to, corners[i], corners[(i + 1) % 4]).is_some());
+        (crosses && Some(id) != ends_on.as_ref()).then(|| id.clone())
+    });
+    if let Some(id) = hit {
+        return CutPreview::Remove(id);
+    }
+    let crossed = crossed(&cx.drawn, from, to);
+    if crossed.is_empty() {
+        return CutPreview::Nothing;
+    }
+    if let Some(id) = ends_on {
+        return CutPreview::Into(id, crossed.into_iter().map(|(w, _)| w).collect());
+    }
+    let at = scale(
+        crossed
+            .iter()
+            .fold(Point::new(0.0, 0.0), |acc, (_, p)| add(acc, *p)),
+        1.0 / crossed.len() as f64,
+    );
+    let line = sub(to, from);
+    CutPreview::Place {
+        wires: crossed.into_iter().map(|(w, _)| w).collect(),
+        at,
+        // The wires run across the line drawn over them.
+        angle: snap_angle(line.y.atan2(line.x).to_degrees() + 90.0, 15.0),
+    }
 }
 
 /// What a clip op reads of the wall: each wire's two ends (window centres),
@@ -583,8 +670,19 @@ pub fn apply(
             .find(|id| !clips.contains_key(id))
             .unwrap_or_default()
     };
+    let finite = |p: Point, what: &str| {
+        if p.x.is_finite() && p.y.is_finite() {
+            Ok(())
+        } else {
+            Err(format!("{what} must be finite numbers"))
+        }
+    };
     match op {
         ClipOp::Add { at, angle, wires } => {
+            finite(at, "a clip's place")?;
+            if !angle.is_finite() {
+                return Err("a clip's angle must be a finite number".to_string());
+            }
             let id = new_id(clips);
             let mut c = Clip::new(at, angle);
             for w in wires {
@@ -593,12 +691,19 @@ pub fn apply(
                 }
             }
             let n = c.strands.len();
+            // Placed holding nothing, it is pinned: an empty clip otherwise
+            // goes at the next sweep.
+            c.pinned = n == 0;
             clips.insert(id.clone(), c);
             reorder(clips, &id, &cx.ends);
-            Ok(format!(
-                "placed {id} holding {n} wire{}",
-                if n == 1 { "" } else { "s" }
-            ))
+            Ok(if n == 0 {
+                format!("placed {id} holding nothing, pinned so it stays")
+            } else {
+                format!(
+                    "placed {id} holding {n} wire{}",
+                    if n == 1 { "" } else { "s" }
+                )
+            })
         }
         ClipOp::Tie { id, wire } => {
             let c = get(clips, &id)?;
@@ -627,14 +732,21 @@ pub fn apply(
             ))
         }
         ClipOp::Move { id, at } => {
+            finite(at, "a clip's place")?;
             let c = get(clips, &id)?;
             (c.x, c.y) = (at.x, at.y);
+            reorder(clips, &id, &cx.ends);
             Ok(format!("moved {id} to {:.1} {:.1}", at.x, at.y))
         }
         ClipOp::Rotate { id, angle, by } => {
+            if !angle.is_finite() {
+                return Err("a clip's angle must be a finite number".to_string());
+            }
             let c = get(clips, &id)?;
             c.angle = snap_angle(if by { c.angle + angle } else { angle }, 0.0);
             let a = c.angle;
+            // Turned, its slots run the other way across: order them again.
+            reorder(clips, &id, &cx.ends);
             Ok(format!("turned {id} to {a} degrees"))
         }
         ClipOp::Pin { id, on } => {
@@ -648,64 +760,52 @@ pub fn apply(
             clips.remove(&id).ok_or_else(|| format!("no clip '{id}'"))?;
             Ok(format!("removed {id}"))
         }
-        ClipOp::Cut { from, to } => {
-            // Across a clip: that clip goes.
-            let hit = clips.iter().find_map(|(id, c)| {
-                let (a, b) = bar_of(c, cx.spacing);
-                let (d, n) = (c.along(), cx.spacing * 1.5);
-                // The bar's whole footprint: a box around it, along the wires.
-                let corners = [
-                    sub(a, scale(d, n)),
-                    sub(b, scale(d, n)),
-                    add(b, scale(d, n)),
-                    add(a, scale(d, n)),
-                ];
-                (0..4)
-                    .any(|i| crossing(from, to, corners[i], corners[(i + 1) % 4]).is_some())
-                    .then(|| id.clone())
-            });
-            let ends_on = clip_at(clips, to, cx.spacing);
-            if let Some(id) = hit.filter(|h| Some(h) != ends_on.as_ref()) {
+        ClipOp::Cut { from, to } => match preview(clips, cx, from, to) {
+            CutPreview::Remove(id) => {
                 clips.remove(&id);
-                return Ok(format!("removed {id}"));
+                Ok(format!("removed {id}"))
             }
-            let crossed = crossed(&cx.drawn, from, to);
-            if crossed.is_empty() {
-                return Err("the tie line crosses no wire".to_string());
-            }
-            if let Some(id) = ends_on {
+            CutPreview::Nothing => Err("the tie line crosses no wire".to_string()),
+            CutPreview::Into(id, wires) => {
                 let c = get(clips, &id)?;
                 let mut n = 0;
-                for (w, _) in crossed {
+                for w in wires {
                     if !c.holds(&w) {
                         c.strands.push(w);
                         n += 1;
                     }
                 }
                 reorder(clips, &id, &cx.ends);
-                return Ok(format!(
+                Ok(format!(
                     "tied {n} more wire{} into {id}",
                     if n == 1 { "" } else { "s" }
-                ));
+                ))
             }
-            let at = scale(
-                crossed
-                    .iter()
-                    .fold(Point::new(0.0, 0.0), |acc, (_, p)| add(acc, *p)),
-                1.0 / crossed.len() as f64,
-            );
-            let line = sub(to, from);
-            // The wires run across the line drawn over them.
-            let angle = snap_angle(line.y.atan2(line.x).to_degrees() + 90.0, 15.0);
-            apply(
-                clips,
-                ClipOp::Add {
-                    at,
-                    angle,
-                    wires: crossed.into_iter().map(|(w, _)| w).collect(),
-                },
-                cx,
-            )
+            CutPreview::Place { wires, at, angle } => {
+                apply(clips, ClipOp::Add { at, angle, wires }, cx)
+            }
+        },
+        ClipOp::Gather { id } => {
+            let c = clips.get(&id).ok_or_else(|| format!("no clip '{id}'"))?;
+            // Across the bar, reaching a slot past each end.
+            let (a, b) = bar_of(c, cx.spacing);
+            let n = c.across();
+            let (a, b) = (sub(a, scale(n, cx.spacing)), add(b, scale(n, cx.spacing)));
+            let new: Vec<Pair> = crossed(&cx.drawn, a, b)
+                .into_iter()
+                .map(|(w, _)| w)
+                .filter(|w| !c.holds(w))
+                .collect();
+            if new.is_empty() {
+                return Err(format!("{id} lies across no wire it does not hold"));
+            }
+            let k = new.len();
+            get(clips, &id)?.strands.extend(new);
+            reorder(clips, &id, &cx.ends);
+            Ok(format!(
+                "gathered {k} wire{} into {id}",
+                if k == 1 { "" } else { "s" }
+            ))
         }
     }
 }
@@ -1060,5 +1160,96 @@ mod tests {
         .unwrap();
         assert!(clips.is_empty(), "unpinned and empty: it goes");
         assert!(apply(&mut clips, ClipOp::Remove { id: "c-9".into() }, &cx).is_err());
+    }
+
+    #[test]
+    fn a_clip_dropped_across_wires_gathers_them_and_a_preview_says_what_a_line_would_do() {
+        let cx = ctx();
+        let mut clips = BTreeMap::new();
+        // Placed holding nothing, between two wires and reaching neither.
+        apply(
+            &mut clips,
+            ClipOp::Add {
+                at: Point::new(200.0, 65.0),
+                angle: 0.0,
+                wires: vec![],
+            },
+            &cx,
+        )
+        .unwrap();
+        assert!(
+            apply(&mut clips, ClipOp::Gather { id: "c-1".into() }, &cx).is_err(),
+            "too short to reach a wire"
+        );
+        apply(
+            &mut clips,
+            ClipOp::Move {
+                id: "c-1".into(),
+                at: Point::new(200.0, 115.0),
+            },
+            &cx,
+        )
+        .unwrap();
+        assert_eq!(
+            apply(&mut clips, ClipOp::Gather { id: "c-1".into() }, &cx).unwrap(),
+            "gathered 1 wire into c-1"
+        );
+        let p = preview(
+            &clips,
+            &cx,
+            Point::new(300.0, 240.0),
+            Point::new(300.0, 0.0),
+        );
+        assert!(
+            matches!(&p, CutPreview::Place { wires, .. } if wires.len() == 3),
+            "{p:?}"
+        );
+        assert_eq!(p.wires().len(), 3);
+        let p = preview(
+            &clips,
+            &cx,
+            Point::new(190.0, 100.0),
+            Point::new(210.0, 130.0),
+        );
+        assert_eq!(p, CutPreview::Remove("c-1".into()));
+        assert_eq!(
+            preview(
+                &clips,
+                &cx,
+                Point::new(300.0, 300.0),
+                Point::new(300.0, 260.0)
+            ),
+            CutPreview::Nothing
+        );
+    }
+
+    #[test]
+    fn a_clip_turned_round_orders_its_strands_again_so_its_ribbon_does_not_cross() {
+        let cx = ctx();
+        let mut clips = BTreeMap::new();
+        apply(
+            &mut clips,
+            ClipOp::Add {
+                at: Point::new(200.0, 115.0),
+                angle: 0.0,
+                wires: vec![Pair::new("l1", "r1"), Pair::new("l3", "r3")],
+            },
+            &cx,
+        )
+        .unwrap();
+        let before = clips["c-1"].strands.clone();
+        apply(
+            &mut clips,
+            ClipOp::Rotate {
+                id: "c-1".into(),
+                angle: 180.0,
+                by: true,
+            },
+            &cx,
+        )
+        .unwrap();
+        let mut flipped = before.clone();
+        flipped.reverse();
+        assert_eq!(clips["c-1"].strands, flipped);
     }
 }

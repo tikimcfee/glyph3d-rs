@@ -577,6 +577,8 @@ pub struct WallStore {
     teamed: BTreeSet<String>,
     /// The clips a person placed on the wires (`wall.clip.*`, 2026-12-04), by id.
     clips: BTreeMap<String, crate::clips::Clip>,
+    /// Stored clips that could not be read, and why: left out at load.
+    rejected_clips: Vec<(String, String)>,
 }
 
 impl WallStore {
@@ -671,11 +673,23 @@ impl WallStore {
             .map(|v| v.into_iter().filter(|id| !id.is_empty()).collect())
             .unwrap_or_default();
 
-        let clips: BTreeMap<String, crate::clips::Clip> = field("clips")
-            .and_then(|v| {
-                serde_json::from_value::<BTreeMap<String, crate::clips::Clip>>(v.clone()).ok()
-            })
-            .unwrap_or_default();
+        // Each clip on its own: one a store cannot read is left out and said
+        // ([`Self::rejected_clips`]), never the whole map with it.
+        let mut clips: BTreeMap<String, crate::clips::Clip> = BTreeMap::new();
+        let mut rejected_clips = Vec::new();
+        if let Some(map) = field("clips").and_then(|v| v.as_object()) {
+            for (id, raw) in map {
+                match serde_json::from_value::<crate::clips::Clip>(raw.clone()) {
+                    Ok(c) if c.is_sound() => {
+                        clips.insert(id.clone(), c);
+                    }
+                    Ok(_) => {
+                        rejected_clips.push((id.clone(), "a non-finite place or angle".to_string()))
+                    }
+                    Err(err) => rejected_clips.push((id.clone(), err.to_string())),
+                }
+            }
+        }
 
         WallStore {
             scope,
@@ -698,6 +712,7 @@ impl WallStore {
             palette,
             teamed,
             clips,
+            rejected_clips,
         }
     }
 
@@ -1011,12 +1026,9 @@ impl WallStore {
         &self.clips
     }
 
-    /// Mint the lowest unused clip id (`c-1`, `c-2`, …).
-    pub fn new_clip_id(&self) -> String {
-        (1u64..)
-            .map(|n| format!("c-{n}"))
-            .find(|id| !self.clips.contains_key(id))
-            .unwrap_or_default()
+    /// Stored clips left out at load because they could not be read, and why.
+    pub fn rejected_clips(&self) -> &[(String, String)] {
+        &self.rejected_clips
     }
 
     /// Write every clip at once (a verb's change, or an undo), and persist.
@@ -1025,6 +1037,17 @@ impl WallStore {
             self.clips = clips;
             self.persist();
         }
+    }
+
+    /// Write every clip without persisting (each step of a drag): the drag's
+    /// end persists ([`Self::save_clips`]).
+    pub fn set_clips_unsaved(&mut self, clips: BTreeMap<String, crate::clips::Clip>) {
+        self.clips = clips;
+    }
+
+    /// Persist the clips as they are (a drag that moved them has ended).
+    pub fn save_clips(&self) {
+        self.persist();
     }
 
     // ── groups ───────────────────────────────────────────────────────────────
