@@ -247,12 +247,12 @@ pub struct SceneLoad {
 
 impl SceneLoad {
     #[cfg(feature = "wgpu")]
-    /// A wgpu driver's: its adapter's memory, a device copy of the slots,
-    /// and whatever it prefetched.
+    /// A wgpu driver's: its adapter's memory and a device copy of the slots.
+    /// Attach background-prefetched loads with [`Self::with_prefetch`].
     pub fn of(ctx: &GpuContext) -> Self {
         Self {
             home: budget::SlotHome::of(ctx),
-            prefetch: ctx.prefetch.clone(),
+            prefetch: Prefetch::default(),
         }
     }
 
@@ -263,6 +263,12 @@ impl SceneLoad {
             home: budget::SlotHome::host(),
             prefetch: Prefetch::default(),
         }
+    }
+
+    /// Attach loads started before the scene is built.
+    pub fn with_prefetch(mut self, prefetch: Prefetch) -> Self {
+        self.prefetch = prefetch;
+        self
     }
 }
 

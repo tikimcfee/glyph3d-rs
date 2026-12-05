@@ -140,6 +140,7 @@ fn relayout(
 
 pub(super) struct App<'a> {
     pub(super) ctx: GpuContext,
+    pub(super) prefetch: crate::Prefetch,
     /// Owned, not borrowed: the relayout arm mutates the choice's params in
     /// place (Repo's z_wrap_spacing, Repo/Text cluster_mode) before rebuilding
     /// the scene.
@@ -362,18 +363,14 @@ impl App<'_> {
         // scene keeps its internal orbit; it ignores camera_mode).
         // Stage K (K3): with the UI on, install the debug-UI probe on the
         // concrete GlyphScene BEFORE type erasure (see build_scene_probed).
+        let scene_load = crate::SceneLoad::of(&self.ctx).with_prefetch(self.prefetch.clone());
         #[cfg(feature = "egui-ui")]
         let (mut scene, ui_probe) = if self.ui {
-            crate::build_scene_probed(
-                &crate::SceneLoad::of(&self.ctx),
-                &self.choice,
-                CameraMode::Fly,
-                self.cull_opts,
-            )
+            crate::build_scene_probed(&scene_load, &self.choice, CameraMode::Fly, self.cull_opts)
         } else {
             (
                 crate::build_scene_with_options(
-                    &crate::SceneLoad::of(&self.ctx),
+                    &scene_load,
                     &self.choice,
                     CameraMode::Fly,
                     self.cull_opts,
@@ -383,7 +380,7 @@ impl App<'_> {
         };
         #[cfg(not(feature = "egui-ui"))]
         let mut scene = crate::build_scene_with_options(
-            &crate::SceneLoad::of(&self.ctx),
+            &scene_load,
             &self.choice,
             CameraMode::Fly,
             self.cull_opts,

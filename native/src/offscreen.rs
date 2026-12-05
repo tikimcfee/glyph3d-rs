@@ -22,6 +22,32 @@ pub fn run(
     cull_opts: SceneCullOptions,
     ops: &[Op],
 ) {
+    run_with_prefetch(
+        ctx,
+        &crate::Prefetch::default(),
+        choice,
+        path,
+        frames,
+        zoom,
+        cull_opts,
+        ops,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the offscreen launch surface with caller-owned prefetch handles"
+)]
+pub fn run_with_prefetch(
+    ctx: &GpuContext,
+    prefetch: &crate::Prefetch,
+    choice: &SceneChoice,
+    path: &Path,
+    frames: u32,
+    zoom: f32,
+    cull_opts: SceneCullOptions,
+    ops: &[Op],
+) {
     let shader_composite = std::env::var_os("GLYPH_L3_SHADER_COMPOSITE").is_some();
     let format = if shader_composite {
         wgpu::TextureFormat::Bgra8UnormSrgb
@@ -29,7 +55,7 @@ pub fn run(
         wgpu::TextureFormat::Rgba8UnormSrgb
     };
     let scene = build_scene_with_options(
-        &crate::SceneLoad::of(ctx),
+        &crate::SceneLoad::of(ctx).with_prefetch(prefetch.clone()),
         choice,
         CameraMode::Front { zoom },
         cull_opts,

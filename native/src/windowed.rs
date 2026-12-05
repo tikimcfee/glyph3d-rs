@@ -141,6 +141,39 @@ pub fn run(
     live: Option<LiveSource>,
     frames: Option<u32>,
 ) {
+    run_with_prefetch(
+        ctx,
+        crate::Prefetch::default(),
+        choice,
+        cull_opts,
+        ops,
+        ui,
+        shot,
+        present_mode,
+        live,
+        frames,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the windowed launch surface with caller-owned prefetch handles"
+)]
+pub fn run_with_prefetch(
+    ctx: GpuContext,
+    prefetch: crate::Prefetch,
+    // Owned: the relayout arm mutates the choice's params (Repo's
+    // z_wrap_spacing, Repo/Text cluster_mode) before rebuilding the scene
+    // (windowed.rs's pending_relayout arm). Offscreen keeps borrowing its own.
+    choice: SceneChoice,
+    cull_opts: crate::SceneCullOptions,
+    ops: &[Op],
+    ui: bool,
+    shot: Option<(u64, std::path::PathBuf)>,
+    present_mode: wgpu::PresentMode,
+    live: Option<LiveSource>,
+    frames: Option<u32>,
+) {
     // Without the `egui-ui` feature the overlay is compiled out entirely;
     // the flag is accepted (and ignored) so the CLI is identical either way.
     #[cfg(not(feature = "egui-ui"))]
@@ -148,6 +181,7 @@ pub fn run(
     let event_loop = EventLoop::new().expect("event loop creation failed");
     let mut app = App {
         ctx,
+        prefetch,
         choice,
         cull_opts,
         ops,

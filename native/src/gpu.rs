@@ -395,8 +395,6 @@ pub struct GpuContext {
     /// Stage H: CPU-side scope times (e.g. the cull pass), merged into the
     /// profile summary. Written by scenes only when `profiler` is `Some`.
     pub cpu_scopes: RefCell<std::collections::BTreeMap<String, (f64, u64)>>,
-    /// Loads started before the scene is built (`crate::Prefetch`).
-    pub prefetch: crate::Prefetch,
 }
 
 /// Record one CPU scope sample (ms) — no-op semantics live at the call site
@@ -645,7 +643,6 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
         profile,
         profiler,
         cpu_scopes: RefCell::new(std::collections::BTreeMap::new()),
-        prefetch: crate::Prefetch::default(),
     }
 }
 

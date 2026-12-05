@@ -268,7 +268,8 @@ fn main() {
             };
 
             let ctx = pollster::block_on(gpu::init(None));
-            *ctx.prefetch.walk.lock().unwrap_or_else(|e| e.into_inner()) = prefetched_walk;
+            let prefetch = Prefetch::default();
+            *prefetch.walk.lock().unwrap_or_else(|e| e.into_inner()) = prefetched_walk;
 
             let emoji_sheet_path = match &plan.choice {
                 SceneChoice::Repo { emoji_sheet, .. } => Some(emoji_sheet.clone()),
@@ -283,13 +284,14 @@ fn main() {
                     log::info!("prefetched atlas loaded in {:?}", t.elapsed());
                     a
                 });
-                *ctx.prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(atlas_handle);
+                *prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(atlas_handle);
             }
 
             match plan.target {
                 RenderTarget::Offscreen { path, frames, zoom } => {
-                    offscreen::run(
+                    offscreen::run_with_prefetch(
                         &ctx,
+                        &prefetch,
                         &plan.choice,
                         &path,
                         frames,
@@ -305,8 +307,9 @@ fn main() {
                     present_mode,
                     frames,
                 } => {
-                    windowed::run(
+                    windowed::run_with_prefetch(
                         ctx,
+                        prefetch,
                         plan.choice,
                         plan.cull_opts,
                         &plan.ops,
