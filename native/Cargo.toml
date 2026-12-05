@@ -16,6 +16,8 @@ path = "src/lib.rs"
 wgpu = { version = "30", optional = true }
 # Foundation text metrics, fold, codepoint trie, Slug/emoji atlas, and float tables.
 glyph-text = { path = "../crates/glyph-text", default-features = false, features = ["clap"] }
+# Settings schema, defaults.toml, library enums, and runtime override hook.
+glyph-config = { path = "../crates/glyph-config", default-features = false, features = ["clap"] }
 # The glyph field, split by render mode (2026-10): the mode-neutral contract
 # (GlyphField trait, field mode, shared records) and one crate per mode, each
 # owning its slot format, upload, WGSL and pipelines.
@@ -138,7 +140,7 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # removed on 2026-12-04); the binary then
 # refuses to render. `--no-default-features` is that build, with no wgpu,
 # winit or egui in its tree.
-wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
+wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
 windowed = ["wgpu", "dep:winit", "dep:arboard", "dep:objc2-foundation", "dep:smithay-clipboard"]

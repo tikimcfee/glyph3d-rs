@@ -1,0 +1,23 @@
+[package]
+name = "glyph-config"
+version = "0.1.0"
+edition = "2021"
+description = "Renderer, layout, library, GPU, and wall settings schema, defaults.toml, and runtime override hook."
+
+[features]
+default = ["wgpu"]
+# Convert `[r, g, b, a]` colour settings to `wgpu::Color` (`wgpu_color`).
+# Off, the crate has no wgpu in its dependency tree.
+wgpu = ["dep:wgpu"]
+# Optional: `EnvironmentMode` as a clap `ValueEnum`.
+clap = ["dep:clap"]
+
+[dependencies]
+glyph-text = { path = "../glyph-text", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "1.1"
+wgpu = { version = "30", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+
+[lints]
+workspace = true

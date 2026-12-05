@@ -5,7 +5,6 @@ use std::path::PathBuf;
 pub mod agent_transcript;
 pub mod budget;
 pub mod cli;
-pub mod config;
 pub mod fixture;
 pub mod glyph_scene;
 #[cfg(feature = "wgpu")]
@@ -32,6 +31,7 @@ pub mod wall;
 #[cfg(feature = "windowed")]
 pub mod windowed;
 
+pub use glyph_config as config;
 pub use glyph_text::{
     atlas, atlas_dir, default_emoji_sheet, default_trie, float_tables, fold, glyph_trie,
     repo_assets_dir, resolve_emoji_sheet, resolve_runtime_asset, resolve_runtime_asset_with,

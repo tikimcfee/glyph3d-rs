@@ -1829,6 +1829,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-config"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "glyph-text",
+ "serde",
+ "toml 1.1.6+spec-1.1.0",
+ "wgpu",
+]
+
+[[package]]
 name = "glyph-field"
 version = "0.1.0"
 dependencies = [
@@ -1907,6 +1918,7 @@ dependencies = [
  "egui-winit",
  "encase",
  "glam",
+ "glyph-config",
  "glyph-field",
  "glyph-field-derived",
  "glyph-font",

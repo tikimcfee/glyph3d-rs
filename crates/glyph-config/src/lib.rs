@@ -21,7 +21,7 @@
 use std::sync::OnceLock;
 
 /// The compiled-in defaults, verbatim.
-pub const DEFAULTS_TOML: &str = include_str!("../../config/defaults.toml");
+pub const DEFAULTS_TOML: &str = include_str!("../../../config/defaults.toml");
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,15 +97,15 @@ pub struct LayoutSettings {
 impl LayoutSettings {
     /// [`Self::tab_width_cells`] as the layout's type (validated when the
     /// settings load).
-    pub fn tab_width(&self) -> crate::fold::TabWidth {
-        crate::fold::TabWidth::new(self.tab_width_cells)
+    pub fn tab_width(&self) -> glyph_text::fold::TabWidth {
+        glyph_text::fold::TabWidth::new(self.tab_width_cells)
             .expect("[layout] tab_width_cells is validated at load")
     }
 
     /// [`Self::render_file_tab_width_cells`] as the layout's type (validated
     /// when the settings load).
-    pub fn render_file_tab_width(&self) -> crate::fold::TabWidth {
-        crate::fold::TabWidth::new(self.render_file_tab_width_cells)
+    pub fn render_file_tab_width(&self) -> glyph_text::fold::TabWidth {
+        glyph_text::fold::TabWidth::new(self.render_file_tab_width_cells)
             .expect("[layout] render_file_tab_width_cells is validated at load")
     }
 }
@@ -284,9 +284,10 @@ pub struct VerbSettings {
 }
 
 /// Whether the glyph scene draws the ground/sky environment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
-#[value(rename_all = "lower")]
+#[cfg_attr(feature = "clap", value(rename_all = "lower"))]
 pub enum EnvironmentMode {
     /// No environment: the pass clears to `[glyph_scene] clear_color`.
     #[default]
@@ -575,9 +576,9 @@ impl Settings {
         if !(1..=86_400).contains(&s.gpu.wait_timeout_secs) {
             return Err("[gpu] wait_timeout_secs must be 1..=86400".into());
         }
-        crate::fold::TabWidth::new(s.layout.tab_width_cells)
+        glyph_text::fold::TabWidth::new(s.layout.tab_width_cells)
             .map_err(|e| format!("[layout] tab_width_cells: {e}"))?;
-        crate::fold::TabWidth::new(s.layout.render_file_tab_width_cells)
+        glyph_text::fold::TabWidth::new(s.layout.render_file_tab_width_cells)
             .map_err(|e| format!("[layout] render_file_tab_width_cells: {e}"))?;
         let l = &s.library;
         if !(l.page_w > 0.0
@@ -759,7 +760,7 @@ mod tests {
         assert_eq!(s.lod.backdrop_gain, 0.7f32);
         // Not a migrated literal but the same standing: one cell is the tab
         // every golden view and fixture was taken under (2026-10-11).
-        assert_eq!(s.layout.tab_width(), crate::fold::TabWidth::ONE_CELL);
+        assert_eq!(s.layout.tab_width(), glyph_text::fold::TabWidth::ONE_CELL);
         let c = &s.camera;
         assert_eq!(c.fov_y_deg, 40f32);
         assert_eq!((c.frame_margin, c.frame_pad), (1.08f32, 2.0f32));
