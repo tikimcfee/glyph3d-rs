@@ -7773,4 +7773,25 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
         "{}",
         dec_out.text
     );
+
+    // Flipping only `work` (e.g. stale bit) must not bump `bus_gen` or re-form teams.
+    let gen_before = h.wall.bus_gen();
+    let mut fresh_work = h.wall.fleet_work().expect("work present").clone();
+    fresh_work.stale = false;
+    assert!(h.wall.set_fleet_work(fresh_work.clone()));
+    assert_eq!(h.wall.bus_gen(), gen_before);
+    assert!(!h.wall.fleet_work().unwrap().stale);
+    let mut snap_work_only = h.wall.bus_snapshot().unwrap().clone();
+    snap_work_only.work.stale = true;
+    h.wall.set_bus_snapshot(Some(snap_work_only), "");
+    assert_eq!(h.wall.bus_gen(), gen_before);
+    assert!(h.wall.fleet_work().unwrap().stale);
+
+    // `wall.fleet.close` closes the panel and refuses extra arguments.
+    assert!(h.wall.run("wall.fleet.close extra").is_err());
+    assert!(h.wall.fleet_panel().open);
+    let closed = h.wall.run("wall.fleet.close");
+    assert!(!closed.is_err(), "{}", closed.text);
+    assert!(!h.wall.fleet_panel().open);
+    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
 }

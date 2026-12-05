@@ -5220,6 +5220,14 @@ impl WallApi for WallCore {
         self.fleet_panel.clone()
     }
 
+    fn fleet_close(&mut self) -> crate::fleet::FleetPanelState {
+        if self.fleet_panel.open {
+            self.fleet_panel.open = false;
+            self.model.notify_changed();
+        }
+        self.fleet_panel.clone()
+    }
+
     fn fleet_work(&self) -> crate::fleet::FleetWork {
         self.bus
             .as_ref()
@@ -7759,13 +7767,44 @@ impl Wall {
         snapshot: Option<AgentsSnapshot>,
         reason: impl Into<String>,
     ) {
+        let reason = reason.into();
+        // If only `work` changed (e.g. a tasks/decisions update or stale flip) and the
+        // agents/hosts/reason are identical, update `work` in place without re-forming
+        // teams or bumping `bus_gen`.
+        if let (Some(prev), Some(next)) = (&mut self.router.context.bus, &snapshot) {
+            if prev.host == next.host
+                && prev.agents == next.agents
+                && prev.dirs == next.dirs
+                && self.router.context.bus_reason == reason
+            {
+                if prev.work != next.work {
+                    prev.work = next.work.clone();
+                    self.router.context.model.notify_changed();
+                }
+                return;
+            }
+        }
         self.router.context.bus = snapshot;
         self.router.context.rebuild_bus_index();
         self.router.context.bus_gen += 1;
-        self.router.context.bus_reason = reason.into();
+        self.router.context.bus_reason = reason;
         self.router.context.model.notify_changed();
         self.router.context.teams_due = true;
         self.router.context.form_teams();
+    }
+
+    /// Update only the fleet work (`tasks` / `decisions`) on the current bus snapshot
+    /// without re-forming teams or bumping `bus_gen`. Returns `true` iff `work` changed.
+    pub fn set_fleet_work(&mut self, work: crate::fleet::FleetWork) -> bool {
+        let Some(bus) = self.router.context.bus.as_mut() else {
+            return false;
+        };
+        if bus.work == work {
+            return false;
+        }
+        bus.work = work;
+        self.router.context.model.notify_changed();
+        true
     }
 
     /// Monotonic counter bumped whenever the bus snapshot or stale state changes.
@@ -8073,6 +8112,10 @@ impl Wall {
     }
 
     /// Whether any agent team group is currently on the wall (team chips show fleet work).
+    ///
+    /// TODO(monolith1-t9): currently checks whether any team group exists in the store rather
+    /// than whether a team chip is actually visible on screen; `t9` will replace/narrow this
+    /// with real viewport/zoom chip visibility.
     pub fn has_team_chips(&self) -> bool {
         self.router
             .context

@@ -956,6 +956,13 @@ pub trait WallApi {
             selected: selected.map(str::to_string),
         }
     }
+    fn fleet_close(&mut self) -> crate::fleet::FleetPanelState {
+        crate::fleet::FleetPanelState {
+            open: false,
+            tab: crate::fleet::FleetTab::default(),
+            selected: None,
+        }
+    }
     fn fleet_work(&self) -> crate::fleet::FleetWork {
         crate::fleet::FleetWork::default()
     }
@@ -2904,6 +2911,27 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.fleet.close",
+        "",
+        "Close the docked Fleet panel",
+        |args, wall| {
+            if !args.is_empty() {
+                return Err("wall.fleet.close takes no arguments".into());
+            }
+            let state = wall.fleet_close();
+            Ok(CommandReply {
+                text: "fleet: closed".to_string(),
+                data: Some(json!({
+                    "open": state.open,
+                    "tab": state.tab.as_str(),
+                    "selected": state.selected,
+                })),
+            })
+        },
+    );
+
+    reg(
+        router,
         "wall.fleet.tasks",
         "",
         "List fleet tasks from the latest agent snapshot",
@@ -4562,9 +4590,9 @@ mod tests {
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
         // wall.group.nest and .unnest + wall.clips and the ten wall.clip
-        // verbs + the three wall.fleet verbs (wall.fleet.open, .tasks,
+        // verbs + the four wall.fleet verbs (wall.fleet.open, .close, .tasks,
         // .decisions) + call + help.
-        assert_eq!(cmds.len(), 88);
+        assert_eq!(cmds.len(), 89);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

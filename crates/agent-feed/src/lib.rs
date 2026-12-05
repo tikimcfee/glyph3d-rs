@@ -22,13 +22,15 @@ pub mod sessions;
 pub mod transcript;
 
 pub use agent_manage::{
-    is_all_slices, AgentRow, DecisionRow, HostView, MessageLine, SessionRow, Slice, TaskRow, View,
+    is_all_slices, AgentRow, DecisionDetail, DecisionRow, HostView, MessageLine, SessionRow, Slice,
+    TaskDetail, TaskRow, View,
 };
 pub use agent_manager_core::{
-    follow::{BusLine, Follow, HostRead, StatusEvent, ViewRead},
+    follow::{BusLine, Follow, HostRead, ItemKind, ItemRead, StatusEvent, ViewRead},
     runner::{
-        follow_args, read_host_view_for, read_view_for, read_view_slices, run_cli, view_args,
-        view_args_with, AgentCli as ManagerAgentCli, Ended, Follower as BusFollower,
+        follow_args, item_args, read_host_view_for, read_view_for, read_view_slices, run_cli,
+        view_args, view_args_with, AgentCli as ManagerAgentCli, Ended, Follower as BusFollower,
+        ItemAnswer,
     },
     state::{Effect as ModelEffect, Model as FleetModel},
 };

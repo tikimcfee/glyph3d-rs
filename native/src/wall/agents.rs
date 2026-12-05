@@ -43,12 +43,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
-    is_all_slices, local_host_of, local_sessions_from_view, message_matches_filter,
+    is_all_slices, item_args, local_host_of, local_sessions_from_view, message_matches_filter,
     read_host_view_for, read_transcript_window, read_view_for, resolve_session_in_list,
     session_shape, view_args_with, view_to_fleet_snapshot, AgentCli, AgentCliConfig, BusFollower,
-    BusLine, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow,
-    HostFilter, HostRead, LineFollower, ManagerAgentCli, ModelEffect, SessionInfo, Slice, TaskRow,
-    TranscriptWindow, Utc, View, ViewRead, WindowParams,
+    BusLine, DecisionDetail, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel,
+    FleetSnapshot, Follow, HostFilter, HostRead, ItemAnswer, ItemKind, ItemRead, LineFollower,
+    ManagerAgentCli, ModelEffect, SessionInfo, Slice, TaskDetail, TaskRow, TranscriptWindow, Utc,
+    View, ViewRead, WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -214,6 +215,7 @@ enum WorkerMsg {
     /// learn this machine's local host name before contacting remote peers.
     LocalProbeDone {
         session_gen: u64,
+        slices: Vec<Slice>,
         result: Result<View, String>,
     },
     FullReadDone {
@@ -225,6 +227,11 @@ enum WorkerMsg {
         session_gen: u64,
         read: HostRead,
         result: Result<View, String>,
+    },
+    ItemReadDone {
+        session_gen: u64,
+        read: ItemRead,
+        result: Result<ItemAnswer, String>,
     },
 }
 
@@ -256,6 +263,8 @@ struct FeedState {
     pending_messages: Vec<(FleetMessage, bool)>,
     in_flight_reads: usize,
     follower_pid: Option<u32>,
+    #[cfg(test)]
+    model_reads_busy: bool,
 }
 
 fn agent_side_str(side: AgentSide) -> &'static str {
@@ -303,7 +312,7 @@ pub(crate) fn task_row_to_fleet_task(row: &TaskRow) -> FleetTask {
     } else if !row.claim_agent.is_empty() && !row.claim_host.is_empty() {
         format!("{}@{}", row.claim_agent, row.claim_host)
     } else {
-        row.claim_agent.clone()
+        String::new()
     };
     FleetTask {
         id: row.id.clone(),
@@ -963,13 +972,10 @@ impl WallAgents {
             }
             // Per monolith1-d17 option A: while idle/unconfirmed, preserve the last known
             // work counts on the wall snapshot and mark them stale so badges dim.
+            // Update work in place without re-forming teams or bumping `bus_gen`.
             if self.last_work.known && !self.last_work.stale {
                 self.last_work.stale = true;
-                if let Some(prev) = &self.last_fleet {
-                    wall.set_bus_snapshot(
-                        Some(fleet_snapshot_to_bus(prev, self.last_work.clone())),
-                        self.last_bus_reason.clone(),
-                    );
+                if wall.set_fleet_work(self.last_work.clone()) {
                     bus_changed = true;
                 }
             }
@@ -1006,7 +1012,7 @@ impl WallAgents {
                     // last follower ended on and be taken for the fleet already shown.
                     let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
                     let work_changed = self.last_work != effective_work;
-                    if fleet_changed || work_changed || reason != self.last_bus_reason {
+                    if fleet_changed || reason != self.last_bus_reason {
                         let bus_snap = fleet_snapshot_to_bus(&snap, effective_work.clone());
                         wall.set_bus_snapshot(Some(bus_snap), reason.clone());
                         self.last_fleet = Some(snap);
@@ -1016,6 +1022,11 @@ impl WallAgents {
                         if fleet_changed {
                             self.rebind_open_views(wall);
                         }
+                    } else if work_changed {
+                        if wall.set_fleet_work(effective_work.clone()) {
+                            bus_changed = true;
+                        }
+                        self.last_work = effective_work;
                     }
                     // The feed down: the fleet above is as it last was, and the wall says
                     // since when instead of showing a frozen list as live.
@@ -1882,6 +1893,7 @@ enum InFlightReadKind {
     LocalProbe,
     Full(ViewRead),
     Host(HostRead),
+    Item(ItemRead),
 }
 
 struct InFlightRead {
@@ -2190,6 +2202,35 @@ fn run_view_bounded(
     serde_json::from_str(&stdout).map_err(|e| format!("agent {}: bad JSON: {e}", args.join(" ")))
 }
 
+fn run_item_bounded(
+    cli: &ManagerAgentCli,
+    read: &ItemRead,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    shutdown_cancel: &AtomicBool,
+) -> Result<ItemAnswer, String> {
+    let args = item_args(read);
+    let (ok, stdout, stderr) = run_view_process(cli, &args, timeout, cancel, shutdown_cancel)?;
+    if !ok {
+        let why = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "item show failed"
+        };
+        return Err(format!("agent {}: {why}", args.join(" ")));
+    }
+    match read.kind {
+        ItemKind::Task => serde_json::from_str::<TaskDetail>(&stdout)
+            .map(|d| ItemAnswer::Task(Box::new(d)))
+            .map_err(|e| format!("agent {}: bad JSON: {e}", args.join(" "))),
+        ItemKind::Decision => serde_json::from_str::<DecisionDetail>(&stdout)
+            .map(|d| ItemAnswer::Decision(Box::new(d)))
+            .map_err(|e| format!("agent {}: bad JSON: {e}", args.join(" "))),
+    }
+}
+
 struct WorkerState {
     opts: WallAgentsOptions,
     manager_cli: ManagerAgentCli,
@@ -2222,6 +2263,10 @@ struct WorkerState {
     active_want_sessions: bool,
     active_want_work: bool,
     work_known: bool,
+    /// `true` only after a work-slice read (`tasks`/`decisions`) has succeeded for the
+    /// current wanted span without error; cleared whenever work is unwanted/re-wanted or the
+    /// bus drops so `work.stale` never clears early before the refresh actually lands.
+    work_fresh: bool,
     session_gen: u64,
     snap_gen: u64,
     last_published_body: Option<(Option<String>, Vec<String>, Vec<FleetAgent>)>,
@@ -2271,6 +2316,7 @@ impl WorkerState {
             active_want_sessions: false,
             active_want_work: false,
             work_known: false,
+            work_fresh: false,
             session_gen: 0,
             snap_gen: 0,
             last_published_body: None,
@@ -2367,12 +2413,31 @@ impl WorkerState {
                         Utc::now(),
                     );
                 }
+                InFlightReadKind::Item(read) => {
+                    self.detached_read_seqs.insert(read.seq);
+                    let _ = self.model.item_read_done(
+                        &read,
+                        Err("item read detached".to_string()),
+                        Utc::now(),
+                    );
+                }
             }
         }
         self.feed_state
             .lock()
             .expect("feed state mutex poisoned")
             .in_flight_reads = 0;
+        self.sync_reads_busy();
+    }
+
+    fn sync_reads_busy(&self) {
+        #[cfg(test)]
+        {
+            self.feed_state
+                .lock()
+                .expect("feed state mutex poisoned")
+                .model_reads_busy = self.model.reads.busy();
+        }
     }
 
     fn stop_transcript_followers(&self) {
@@ -2436,6 +2501,7 @@ impl WorkerState {
             slices.push(Slice::Tasks);
             slices.push(Slice::Decisions);
         }
+        let slices_err = slices.clone();
         let spawned = thread::Builder::new()
             .name("wall-agents-local-probe".to_string())
             .spawn(move || {
@@ -2451,6 +2517,7 @@ impl WorkerState {
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     session_gen,
+                    slices,
                     result,
                 });
                 cvar.notify_one();
@@ -2472,6 +2539,7 @@ impl WorkerState {
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     session_gen,
+                    slices: slices_err,
                     result: Err(format!("could not spawn local probe thread: {err}")),
                 });
                 cvar.notify_one();
@@ -2588,6 +2656,54 @@ impl WorkerState {
         }
     }
 
+    fn spawn_item_read(&mut self, read: ItemRead) {
+        let cli = self.manager_cli.clone();
+        let control = Arc::clone(&self.control);
+        let session_gen = self.session_gen;
+        let timeout = self.view_read_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let shutdown_bg = Arc::clone(&self.shutdown_cancel);
+        let read_for_thread = read.clone();
+        let spawned = thread::Builder::new()
+            .name("wall-agents-item-read".to_string())
+            .spawn(move || {
+                let result =
+                    run_item_bounded(&cli, &read_for_thread, timeout, &cancel_bg, &shutdown_bg);
+                let (lock, cvar) = &*control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.internal.push_back(WorkerMsg::ItemReadDone {
+                    session_gen,
+                    read: read_for_thread,
+                    result,
+                });
+                cvar.notify_one();
+            });
+        match spawned {
+            Ok(handle) => {
+                self.in_flight_reads.push(InFlightRead {
+                    handle,
+                    cancel,
+                    kind: InFlightReadKind::Item(read),
+                });
+                self.feed_state
+                    .lock()
+                    .expect("feed state mutex poisoned")
+                    .in_flight_reads = self.in_flight_reads.len();
+            }
+            Err(err) => {
+                let (lock, cvar) = &*self.control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.internal.push_back(WorkerMsg::ItemReadDone {
+                    session_gen,
+                    read,
+                    result: Err(format!("could not spawn item read thread: {err}")),
+                });
+                cvar.notify_one();
+            }
+        }
+    }
+
     fn dispatch_effect(&mut self, effect: ModelEffect) {
         if !self.active_want_fleet {
             return;
@@ -2595,19 +2711,8 @@ impl WorkerState {
         match effect {
             ModelEffect::None | ModelEffect::Run(_) => {}
             ModelEffect::ReadItems(reads) => {
-                if self.active_want_work {
-                    let mut slices = Vec::new();
-                    for r in reads {
-                        let s = r.kind.slice();
-                        if !slices.contains(&s) {
-                            slices.push(s);
-                        }
-                    }
-                    if !slices.is_empty() {
-                        if let Some(read) = self.model.begin_refresh_with(&slices, true) {
-                            self.spawn_view_read(read);
-                        }
-                    }
+                for read in reads {
+                    self.spawn_item_read(read);
                 }
             }
             ModelEffect::Refresh { slices, fresh } => {
@@ -2742,7 +2847,8 @@ impl WorkerState {
             && self.model.load_error.is_none();
         let work_err =
             !self.model.view.tasks_error.is_empty() || !self.model.view.decisions_error.is_empty();
-        let work_stale = self.work_known && (!healthy || work_err || !self.active_want_work);
+        let work_stale =
+            self.work_known && (!healthy || work_err || !self.active_want_work || !self.work_fresh);
         let work = view_to_fleet_work(&self.model.view, self.work_known, work_stale);
         let work_changed = self.last_published_work.as_ref() != Some(&work);
         if work_changed {
@@ -2820,6 +2926,7 @@ impl WorkerState {
         self.active_want_sessions = false;
         self.active_want_work = false;
         self.work_known = false;
+        self.work_fresh = false;
         self.last_published_work = None;
         self.probing_local_host = false;
         self.local_only_view = false;
@@ -2856,12 +2963,18 @@ impl WorkerState {
                         let _ = self.model.host_read_done(&read, result, Utc::now());
                     }
                 }
+                WorkerMsg::ItemReadDone { read, result, .. } => {
+                    if !self.detached_read_seqs.remove(&read.seq) {
+                        let _ = self.model.item_read_done(&read, result, Utc::now());
+                    }
+                }
                 WorkerMsg::LocalProbeDone { .. }
                 | WorkerMsg::BusLine(_, _)
                 | WorkerMsg::BusEnded(_, _) => {}
             }
         }
         self.model.load_error = None;
+        self.sync_reads_busy();
         {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
             state.active = false;
@@ -2889,6 +3002,7 @@ impl WorkerState {
             self.active_want_fleet = true;
             self.active_want_sessions = want_sessions;
             self.active_want_work = want_work;
+            self.work_fresh = false;
             self.session_gen = self.session_gen.wrapping_add(1);
             self.snap_gen = 0;
             self.last_published_body = None;
@@ -2948,6 +3062,11 @@ impl WorkerState {
         if sessions_changed || work_changed {
             self.active_want_sessions = want_sessions;
             self.active_want_work = want_work;
+            if work_changed {
+                // Keep `stale = true` both when unwanting and while re-wanted work is still
+                // refreshing so an unrelated agents-only publish never clears `stale` early.
+                self.work_fresh = false;
+            }
             if sessions_changed {
                 self.sessions_loaded = false;
                 self.ever_delivered_sessions = false;
@@ -2964,6 +3083,7 @@ impl WorkerState {
             if !self.probing_local_host {
                 self.dispatch_effect(eff);
             }
+            self.sync_reads_busy();
         }
     }
 
@@ -3021,6 +3141,7 @@ impl WorkerState {
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
+                        self.work_fresh = false;
                         self.retry_read_at = None;
                         self.record_bus_outage("waiting for the agent bus".to_string());
                         should_wake = false; // already woke inside `record_bus_outage` if changed
@@ -3055,12 +3176,14 @@ impl WorkerState {
                     (self.wake)();
                 }
                 self.dispatch_effect(eff);
+                self.sync_reads_busy();
             }
             WorkerMsg::BusEnded(stream_gen, ended) => {
                 if !self.follower.on_ended(stream_gen) || !self.active_want_fleet {
                     return;
                 }
                 self.retry_read_at = None;
+                self.work_fresh = false;
                 self.feed_state
                     .lock()
                     .expect("feed state mutex poisoned")
@@ -3080,6 +3203,7 @@ impl WorkerState {
             }
             WorkerMsg::LocalProbeDone {
                 session_gen,
+                slices: probe_slices,
                 result,
             } => {
                 if !self.active_want_fleet
@@ -3109,30 +3233,52 @@ impl WorkerState {
                         let _ = self.model.set_hosts(cli_hosts);
                         let eff = self.model.start_follow();
                         if matches!(self.opts.host_filter, HostFilter::LocalOnly) {
-                            // The local-only probe already fetched the complete local view.
-                            let follow_eff = if let ModelEffect::Refresh { slices, fresh } = eff {
-                                if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
-                                    let had_work = is_all_slices(&read.slices)
-                                        || read.slices.contains(&Slice::Tasks)
-                                        || read.slices.contains(&Slice::Decisions);
-                                    let next =
-                                        self.model.full_read_done(&read, Ok(view), Utc::now());
-                                    if had_work
-                                        && (self.model.view.tasks_error.is_empty()
-                                            || self.model.view.decisions_error.is_empty())
+                            // The local-only probe fetched `probe_slices` (not whatever slices
+                            // were turned on while the probe was in flight). Apply it using the
+                            // exact issued `probe_slices`, then refresh any newly wanted slices
+                            // the probe did not carry.
+                            let had_work = is_all_slices(&probe_slices)
+                                || probe_slices.contains(&Slice::Tasks)
+                                || probe_slices.contains(&Slice::Decisions);
+                            let had_sessions = is_all_slices(&probe_slices)
+                                || probe_slices.contains(&Slice::Sessions);
+                            let mut follow_eff = if let Some(read) =
+                                self.model.begin_refresh_with(&probe_slices, false)
+                            {
+                                let next = self.model.full_read_done(&read, Ok(view), Utc::now());
+                                if had_work {
+                                    if self.model.view.tasks_error.is_empty()
+                                        || self.model.view.decisions_error.is_empty()
                                     {
                                         self.work_known = true;
                                     }
-                                    next
-                                } else {
-                                    ModelEffect::None
+                                    self.work_fresh = self.active_want_work
+                                        && self.model.view.tasks_error.is_empty()
+                                        && self.model.view.decisions_error.is_empty();
                                 }
+                                next
                             } else {
                                 eff
                             };
+                            let missing: Vec<Slice> = self
+                                .desired_slices()
+                                .into_iter()
+                                .filter(|s| {
+                                    !is_all_slices(&probe_slices) && !probe_slices.contains(s)
+                                })
+                                .collect();
+                            if !missing.is_empty() {
+                                follow_eff = ModelEffect::combine(
+                                    follow_eff,
+                                    ModelEffect::Refresh {
+                                        slices: missing,
+                                        fresh: false,
+                                    },
+                                );
+                            }
                             let mut should_wake = self.drain_model_messages();
                             should_wake |= self.publish_snapshot(true);
-                            if self.active_want_sessions {
+                            if had_sessions && self.active_want_sessions {
                                 self.sessions_loaded = true;
                                 should_wake |= self.maybe_emit_sessions(false);
                             }
@@ -3155,6 +3301,7 @@ impl WorkerState {
                             }
                             self.dispatch_effect(eff);
                         }
+                        self.sync_reads_busy();
                     }
                     Err(err) => {
                         if self.active_want_sessions && !self.ever_delivered_sessions {
@@ -3195,11 +3342,15 @@ impl WorkerState {
                     || read.slices.contains(&Slice::Decisions);
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
-                    if had_work
-                        && (self.model.view.tasks_error.is_empty()
-                            || self.model.view.decisions_error.is_empty())
-                    {
-                        self.work_known = true;
+                    if had_work {
+                        if self.model.view.tasks_error.is_empty()
+                            || self.model.view.decisions_error.is_empty()
+                        {
+                            self.work_known = true;
+                        }
+                        self.work_fresh = self.active_want_work
+                            && self.model.view.tasks_error.is_empty()
+                            && self.model.view.decisions_error.is_empty();
                     }
                     self.retry_read_at = None;
                     self.retry_read_delay = self.initial_backoff();
@@ -3213,6 +3364,9 @@ impl WorkerState {
                         (self.wake)();
                     }
                 } else {
+                    if had_work {
+                        self.work_fresh = false;
+                    }
                     let err = self
                         .model
                         .load_error
@@ -3236,6 +3390,7 @@ impl WorkerState {
                     }
                 }
                 self.dispatch_effect(eff);
+                self.sync_reads_busy();
             }
             WorkerMsg::HostReadDone {
                 session_gen,
@@ -3261,6 +3416,24 @@ impl WorkerState {
                     }
                 }
                 self.dispatch_effect(eff);
+                self.sync_reads_busy();
+            }
+            WorkerMsg::ItemReadDone {
+                session_gen,
+                read,
+                result,
+            } => {
+                if !self.active_want_fleet || session_gen != self.session_gen {
+                    self.detached_read_seqs.remove(&read.seq);
+                    return;
+                }
+                let ok = result.is_ok();
+                let eff = self.model.item_read_done(&read, result, Utc::now());
+                if ok && self.model.has_view && self.publish_snapshot(false) {
+                    (self.wake)();
+                }
+                self.dispatch_effect(eff);
+                self.sync_reads_busy();
             }
         }
     }
@@ -6972,6 +7145,8 @@ mod tests {
                     title: "Unclaimed open task".to_string(),
                     state: "open".to_string(),
                     priority: 3,
+                    claim_agent: "orphan-without-host".to_string(),
+                    claim_host: String::new(),
                     ..TaskRow::default()
                 },
             ],
@@ -7006,7 +7181,10 @@ mod tests {
         assert_eq!(work.tasks[1].owner, "wall-ui@IL-Air-M2");
         assert!(work.tasks[1].blocked_by_decision);
         assert_eq!(work.tasks[1].blocked_reason, "needs t31");
-        assert_eq!(work.tasks[3].owner, "");
+        assert_eq!(
+            work.tasks[3].owner, "",
+            "claim_agent without claim_host must yield \"\", never a bare name"
+        );
 
         let open_ids: Vec<&str> = work
             .open_tasks()
@@ -7178,11 +7356,13 @@ mod tests {
         );
 
         // 4. Switch to a non-work tab (`wall.fleet.open friction`): work slices drop and
-        //    last known work marks `stale = true`.
+        //    last known work marks `stale = true` while preserving last known counts.
         assert!(!wall.run("wall.fleet.open friction").is_err());
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
-            wall.fleet_work().is_some_and(|w| w.known && w.stale)
+            wall.fleet_work().is_some_and(|w| {
+                w.known && w.stale && w.open_tasks().len() == 1 && w.open_decisions().len() == 1
+            })
         }));
 
         // 5. Enable topbar badge while feed runs: work slices come back and `stale` clears.
@@ -7193,10 +7373,11 @@ mod tests {
                 .is_some_and(|w| w.known && !w.stale && w.open_decisions().len() == 1)
         }));
 
-        // 6. Close sidebar & fleet panel (idle even with topbar badge shown): zero subprocesses
-        //    remain alive, and last known decision count is preserved with `stale = true` (d17 A).
+        // 6. Close sidebar & Fleet panel via `wall.fleet.close` (idle even with topbar badge
+        //    shown): zero subprocesses remain alive, and last known decision count is preserved
+        //    with `stale = true` (d17 A).
         assert!(wall.run("wall.sidebar close").text.starts_with("OK"));
-        wall.close_fleet_panel();
+        assert!(!wall.run("wall.fleet.close").is_err());
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
             agents.is_idle()
@@ -7208,6 +7389,364 @@ mod tests {
             "d17 option A dims badge via stale=true while idle"
         );
         assert_eq!(work_idle.open_decisions().len(), 1);
+        assert_eq!(work_idle.open_tasks().len(), 1);
+        agents.shutdown();
+    }
+
+    /// `changed { what: "tasks" | "decisions", id }` triggers `ModelEffect::ReadItems`: each
+    /// item read must complete via `Model::item_read_done` so updates land on repeated events
+    /// for the SAME id and `model.reads.busy()` returns to `false` (regression for t31 HIGH #1).
+    #[test]
+    fn changed_task_and_decision_events_update_twice_and_clear_item_reads() {
+        let scratch = Scratch::new("changed-item-reads");
+        let stub = scratch.0.join("agent");
+        let view_work = scratch.0.join("view-work.json");
+        let task_file = scratch.0.join("task.json");
+        let dec_file = scratch.0.join("decision.json");
+        let events = scratch.0.join("events.jsonl");
+
+        fs::write(
+            &view_work,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "laptop-2",
+                "tasks_host": "monolith1",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "coder",
+                        "backend": "claude",
+                        "session": "coder",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle"
+                    }]
+                }],
+                "tasks": [{
+                    "id": "monolith1-t31",
+                    "title": "Shared base",
+                    "state": "in_progress",
+                    "priority": 2,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs"
+                }],
+                "decisions": [{
+                    "id": "monolith1-d17",
+                    "item_id": "monolith1-t8",
+                    "kind": "design",
+                    "blocking": true,
+                    "question": "Initial question?",
+                    "status": "open"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{vw}' ;;\n\
+                   task) cat '{tf}' ;;\n\
+                   decide) cat '{df}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                vw = view_work.display(),
+                tf = task_file.display(),
+                df = dec_file.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| {
+                w.known
+                    && !w.stale
+                    && w.tasks
+                        .iter()
+                        .any(|t| t.id == "monolith1-t31" && t.state == "in_progress")
+            }) && !agents.feed_state.lock().unwrap().model_reads_busy
+        }));
+
+        // First changed event for both task and decision.
+        fs::write(
+            &task_file,
+            serde_json::json!({
+                "id": "monolith1-t31",
+                "title": "Shared base",
+                "state": "review",
+                "priority": 2,
+                "owner": "coder@laptop-2",
+                "source": "glyph3d-rs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &dec_file,
+            serde_json::json!({
+                "id": "monolith1-d17",
+                "item_id": "monolith1-t8",
+                "kind": "design",
+                "blocking": true,
+                "question": "Answered once?",
+                "status": "answered"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"tasks\",\"id\":\"monolith1-t31\"}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"decisions\",\"id\":\"monolith1-d17\"}}"
+            )
+            .unwrap();
+        }
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall.fleet_work().is_some_and(|w| {
+                    w.tasks
+                        .iter()
+                        .any(|t| t.id == "monolith1-t31" && t.state == "review")
+                        && w.decisions
+                            .iter()
+                            .any(|d| d.id == "monolith1-d17" && d.status == "answered")
+                }) && !agents.feed_state.lock().unwrap().model_reads_busy
+            }),
+            "first changed events must update task/decision and clear model.reads.busy()"
+        );
+
+        // Second changed event for the SAME task and decision ids!
+        fs::write(
+            &task_file,
+            serde_json::json!({
+                "id": "monolith1-t31",
+                "title": "Shared base",
+                "state": "green",
+                "priority": 2,
+                "owner": "coder@laptop-2",
+                "source": "glyph3d-rs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &dec_file,
+            serde_json::json!({
+                "id": "monolith1-d17",
+                "item_id": "monolith1-t8",
+                "kind": "design",
+                "blocking": true,
+                "question": "Updated second time?",
+                "status": "open"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"tasks\",\"id\":\"monolith1-t31\"}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"kind\":\"changed\",\"host\":\"monolith1\",\"what\":\"decisions\",\"id\":\"monolith1-d17\"}}"
+            )
+            .unwrap();
+        }
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall.fleet_work().is_some_and(|w| {
+                    w.tasks
+                        .iter()
+                        .any(|t| t.id == "monolith1-t31" && t.state == "green")
+                        && w.decisions.iter().any(|d| {
+                            d.id == "monolith1-d17"
+                                && d.question == "Updated second time?"
+                                && d.status == "open"
+                        })
+                }) && !agents.feed_state.lock().unwrap().model_reads_busy
+            }),
+            "second changed events for the same ids must also land and clear model.reads.busy()"
+        );
+        agents.shutdown();
+    }
+
+    /// Re-wanting work after unwanting must keep `work.stale == true` across unrelated
+    /// agents-only publishes until the fresh work-slice read actually succeeds (regression
+    /// for t31 MEDIUM #3).
+    #[test]
+    fn rewanting_work_keeps_stale_until_fresh_work_read_lands() {
+        let scratch = Scratch::new("rewant-work-stale");
+        let stub = scratch.0.join("agent");
+        let view_agents = scratch.0.join("view-agents.json");
+        let view_work = scratch.0.join("view-work.json");
+        let gate = scratch.0.join("work.gate");
+        let events = scratch.0.join("events.jsonl");
+
+        fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+        let make_work = |state: &str| {
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "laptop-2",
+                "tasks_host": "monolith1",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "coder",
+                        "backend": "claude",
+                        "session": "coder",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle"
+                    }]
+                }],
+                "tasks": [{
+                    "id": "monolith1-t31",
+                    "title": "Shared base",
+                    "state": state,
+                    "priority": 2,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs"
+                }],
+                "decisions": []
+            })
+            .to_string()
+        };
+        fs::write(&view_work, make_work("in_progress")).unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 raw=\"$*\"\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     case \"$raw\" in\n\
+                       *tasks*|*decisions*)\n\
+                         while [ -f '{gate}' ]; do sleep 0.02; done\n\
+                         cat '{vw}' ;;\n\
+                       *) cat '{va}' ;;\n\
+                     esac ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                gate = gate.display(),
+                vw = view_work.display(),
+                va = view_agents.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Load initial work via Tasks tab.
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| {
+                w.known
+                    && !w.stale
+                    && w.tasks
+                        .iter()
+                        .any(|t| t.id == "monolith1-t31" && t.state == "in_progress")
+            }) && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+
+        // 2. Unwant work -> stale = true, counts survive.
+        assert!(!wall.run("wall.fleet.open friction").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work()
+                .is_some_and(|w| w.known && w.stale && w.open_tasks().len() == 1)
+        }));
+
+        // 3. Gate the next work read, update view_work to `review`, and re-want work.
+        fs::write(&gate, "").unwrap();
+        fs::write(&view_work, make_work("review")).unwrap();
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().in_flight_reads > 0
+        }));
+
+        // 4. Emit an agents-only status line while the work read is still blocked on `gate`:
+        //    the agent status publishes, and `work.stale` MUST remain `true` until the gated
+        //    work read actually lands!
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+            writeln!(
+                f,
+                "{{\"kind\":\"status\",\"host\":\"laptop-2\",\"agent\":\"coder\",\"status\":\"processing\",\"event\":\"UserPromptSubmit\",\"at\":\"2026-12-05T09:01:00Z\"}}"
+            )
+            .unwrap();
+        }
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2")
+                .is_some_and(|a| a.status.as_deref() == Some("processing"))
+        }));
+        let mid_work = wall.fleet_work().expect("work present");
+        assert!(
+            mid_work.stale,
+            "work.stale must stay true across unrelated publishes until the re-wanted work read finishes"
+        );
+        assert_eq!(mid_work.tasks[0].state, "in_progress");
+
+        // 5. Release the gate: fresh work lands and `stale` clears to `false`.
+        let _ = fs::remove_file(&gate);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| {
+                w.known
+                    && !w.stale
+                    && w.tasks
+                        .iter()
+                        .any(|t| t.id == "monolith1-t31" && t.state == "review")
+            })
+        }));
+
+        // 6. Close sidebar + fleet via `wall.fleet.close` -> zero subprocesses.
+        assert!(wall.run("wall.sidebar close").text.starts_with("OK"));
+        assert!(!wall.run("wall.fleet.close").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
         agents.shutdown();
     }
 }
