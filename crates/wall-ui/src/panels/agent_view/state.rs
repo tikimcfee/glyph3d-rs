@@ -38,7 +38,7 @@ pub struct AgentViewPanelInput {
     pub units: PlacementUnits,
 }
 
-/// Alias matching the uniform `<Panel>Input` naming across `native/src/wall/panels/`.
+/// Alias matching the uniform `<Panel>Input` naming across `crates/wall-ui/src/panels/`.
 pub type Input = AgentViewPanelInput;
 
 impl AgentViewPanelInput {
@@ -143,7 +143,7 @@ pub struct AgentViewPanelState {
     pub(super) hit_rects: BTreeMap<String, egui::Rect>,
 }
 
-/// Alias matching the uniform `<Panel>State` naming across `native/src/wall/panels/`.
+/// Alias matching the uniform `<Panel>State` naming across `crates/wall-ui/src/panels/`.
 pub type State = AgentViewPanelState;
 
 impl AgentViewPanelState {

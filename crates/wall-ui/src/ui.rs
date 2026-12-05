@@ -1,4 +1,4 @@
-//! egui host for the terminal wall's flat panels (`native/src/wall/panels/`).
+//! egui host for the terminal wall's flat panels (`crates/wall-ui/src/panels/`).
 //!
 //! Modelled on `native/src/windowed/{ui,app,state}.rs` and built for an
 //! on-demand window: when no panel draws anything, [`WallUi`] skips the GPU

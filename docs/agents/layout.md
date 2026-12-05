@@ -19,7 +19,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   opens the TUI launcher) opens **the terminal wall** (`native/src/wall/`): an
   infinite orthographic canvas of live `g3d-termd` terminals with no HTTP/WebSocket
   relay. Its render set (`camera`, `cell`, `chrome`, `describe`, `glyph_assets`,
-  `glyphs`, `golden`, `labels`, `metrics`, `paper`, `replay`, `shapes`,
+  `glyphs`, `golden`, `labels`, `locate`, `metrics`, `paper`, `replay`, `shapes`,
   `startup`, `style`, `test_pattern`, `renderer/` and
   `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05,
   re-exported by `native/src/wall.rs` so `crate::wall::*` keeps resolving; CPU
@@ -37,8 +37,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   it opens), `keys`, `perf` (`WallPerf` frame/pump/idle probe), `latency`
   (keypress-to-glyph timing and each frame's phases, `app.latency`,
   2026-11-28), `script/` (`app.*` synthetic input/clipboard/screenshot/state
-  verbs: `mod.rs` parses them, `chords` key chords and typed text, `locate`
-  `app.where`), and `session`; `egui-ui` adds `ui`
+  verbs: `mod.rs` parses them, `chords` key chords and typed text;
+  `app.where`'s report is `wall_render::locate`, re-exported here), and
+  `session`. The egui layer lives in `crates/wall-ui` (2026-12-05), which
+  `egui-ui` turns on and `native/src/wall.rs` re-exports as `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
   `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
@@ -159,7 +161,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji
     archive, `glyphs`'s CPU exports, `golden`'s `WallGoldenScene`, `labels`,
-    `metrics`, `paper`, `replay`, `shapes`, `startup` including `PendingTermd`
+    `locate` (`format_where`, `app.where`'s report, 2026-12-05), `metrics`, `paper`, `replay`, `shapes`, `startup` including `PendingTermd`
     over `term-session`, `style`, `test_pattern`, `srgb_hex`) build under
     `--no-default-features`; its `wgpu` feature adds `renderer/`
     (`WallRenderer` in `mod.rs`; `setup`, `pipelines`, `shader_watch`,
@@ -184,6 +186,22 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     the engine or native's launch config. The egui bridge (`WallAgentsPanel`,
     whose panel state `App` owns) and `options_from_launch_config` stay in
     `native/src/wall/agents/`.
+  - `crates/wall-ui` (2026-12-05) — the wall's egui layer, lifted out of
+    `native/src/wall/` and re-exported by `native/src/wall.rs` as `ui`,
+    `panels` and `mount` (only under native's `egui-ui`, which makes it an
+    optional dependency): `ui` (`WallUi`, the on-demand egui host over
+    egui-winit and egui-wgpu, the `F1` debug HUD, `headless_pass` for tests
+    that draw to no GPU, and the composite pass onto the wall's surface with
+    `crates/wall-ui/shaders/wall_ui_composite.wgsl`, validated by
+    `crates/wall-ui/tests/wgsl.rs`), `panels/` (the topbar, bar buttons,
+    palette, sidebar, docked panels, menus, Agent View cards, resize grips,
+    cards, and offscreen PNG helpers) and `mount` (`Panels`: the panels
+    mounted on a wall, their verbs and `format_where` lines). Depends on
+    `wall-render`, `wall-core`, `glyph-config`, `glyph-gpu`, `glyph-field`,
+    egui, winit and wgpu: must not depend on the shell (`app`, `window`,
+    `script`, `keys`, `session`, `perf`, `latency`), the engine or
+    `wall-agents`. The egui bridge for `WallAgents` (`WallAgentsPanel`) stays
+    in `native/src/wall/agents/`.
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
   UI-free (the note `definition-engine-root`): a definition-run is a passage,
   the words selected in it (a tap's byte resolves to its word), their

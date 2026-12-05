@@ -171,14 +171,18 @@ The full map, with each crate's history and contracts, is
   - `term-session`: per-terminal `Vt` worker threads and the coalescer. No
     winit, no wgpu.
   - `wall-render`: the wall's render set (`camera`, `cell`, `chrome`,
-    `describe`, `glyph_assets`, `glyphs`, `golden`, `labels`, `metrics`,
-    `paper`, `replay`, `shapes`, `startup`, `style`, `test_pattern`,
-    `renderer/`) and `wall_{cells,paper,shapes}.wgsl`. No winit, egui, engine,
+    `describe`, `glyph_assets`, `glyphs`, `golden`, `labels`, `locate`,
+    `metrics`, `paper`, `replay`, `shapes`, `startup`, `style`,
+    `test_pattern`, `renderer/`) and `wall_{cells,paper,shapes}.wgsl`. No winit, egui, engine,
     agents or panels; wgpu only behind its `wgpu` feature.
   - `wall-agents`: the wall's rmuxai integration (`WallAgents`, its feed
     worker, fleet projections, verbs and actions). `agent-feed`, `wall-core`,
     `term-session`: no window, GPU, egui or engine. The egui panel bridge and
     the launch-config options stay in `native/src/wall/agents/`.
+  - `wall-ui`: the wall's egui layer (`ui`: `WallUi`, the `F1` HUD and the
+    composite pass with `wall_ui_composite.wgsl`; `panels/`; `mount`). Built
+    only under native's `egui-ui`. No shell (`app`, `window`, `script`, keys,
+    sessions), no engine, no `wall-agents`.
 - `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
   `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets

@@ -90,15 +90,15 @@ and dispatches winit's events to the files beside it, one job each: `pointer`,
   requested only while an Agent View is open) using the same coalesced `Wake`
   gate.
 - **`wall_core::wall::WallFrame` → `describe.rs` → `chrome.rs` → `WallRenderer`
-  + `WallUi` / `mount.rs`**: `Wall::frame()` produces a device-free description;
+  + `WallUi` / `mount`**: `Wall::frame()` produces a device-free description;
   `describe::describe_frame_chrome_with_scrollback` delegates every canvas
   chrome element (title bars, group backdrops and headers, selection outlines,
   Shift-drag lasso, tile/pane drop preview, zoomed-out map labels and leader
   lines, disjoint fullscreen veil cutouts, notice banner, scrollback bar) to
   `chrome.rs`, building `PaperStyle` (`wall_paper.wgsl`), `Shape`s
   (`wall_shapes.wgsl`), and `Label`s drawn alongside `TerminalDraw`s
-  (`wall_cells.wgsl`). Under `egui-ui`, `WallUi` (`ui.rs`) and `Panels`
-  (`mount.rs`, `panels/`) then paint flat overlay chrome (`topbar`, hovered
+  (`wall_cells.wgsl`). Under `egui-ui`, `WallUi` (`crates/wall-ui`'s `ui`)
+  and `Panels` (its `mount` and `panels/`) then paint flat overlay chrome (`topbar`, hovered
   `bar_buttons`, `palette`, `sidebar`, docked/floating `settings`, `status`,
   `help`, `context_menu`, `agent_view`, and `F1` HUD) into the same encoder
   and return verb strings executed through `Wall::run_with_screens`.
