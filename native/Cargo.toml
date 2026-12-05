@@ -22,6 +22,8 @@ glyph-config = { path = "../crates/glyph-config", default-features = false, feat
 glyph-gpu = { path = "../crates/glyph-gpu", default-features = false }
 # Plain scene, layout, view, and seam data records shared across the engine crates.
 glyph-scene-data = { path = "../crates/glyph-scene-data" }
+# Parallel text layout engine (HyperLayout), dispatch, repo walk/params/rederive, and fixture/hyper oracles.
+glyph-layout = { path = "../crates/glyph-layout", features = ["clap"] }
 # 3D library layout scheme (books, shelves, rolodex volumes, animated easing).
 glyph-library = { path = "../crates/glyph-library" }
 # The glyph field, split by render mode (2026-10): the mode-neutral contract

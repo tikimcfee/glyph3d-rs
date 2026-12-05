@@ -79,8 +79,9 @@ pub struct RepoParams {
     pub field_mode: glyph_field::GlyphFieldMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-#[value(rename_all = "lower")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "clap", value(rename_all = "lower"))]
 pub enum RepoLayoutMode {
     /// Traditional height-classed shelf packing across the whole repo.
     #[default]
@@ -227,7 +228,7 @@ pub fn dir_tints() -> &'static [[f32; 3]] {
     &crate::config::settings().repo.dir_tints
 }
 
-pub(crate) fn dir_tint(dir: &str) -> [f32; 3] {
+pub fn dir_tint(dir: &str) -> [f32; 3] {
     // FNV-1a 32-bit over the directory path.
     let mut h: u32 = 0x811C9DC5;
     for b in dir.as_bytes() {
@@ -262,7 +263,7 @@ pub fn extension_tint(path: &str) -> [f32; 3] {
 /// skewed heights (1-page files next to 400-page lock files) that wastes
 /// 2-3× the field's height. Classing keeps shelf-mates similar in height,
 /// so the field's aspect actually approaches `grid_aspect`.
-pub(crate) fn layout_shelf(
+pub fn layout_shelf(
     views: &mut [FileView],
     params: &RepoParams,
 ) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {

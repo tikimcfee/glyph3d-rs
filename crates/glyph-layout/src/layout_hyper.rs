@@ -1539,7 +1539,12 @@ mod tests {
     fn with_window_corpus(f: impl FnOnce(&[LayoutItem<'_>])) {
         use crate::fold::WrapMode;
         let read = |p: &str| {
-            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).expect(p)
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../native")
+                    .join(p),
+            )
+            .expect(p)
         };
         let emoji = read("fixtures/emoji-view.txt");
         let cluster = read("fixtures/g-cluster-repo/main.rs");
@@ -2182,7 +2187,7 @@ mod tests {
         let trie = crate::default_trie();
         let em = trie.metrics.em_height_fu;
         let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em);
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut checked = 0usize;
         for mode in [ClusterMode::Cluster, ClusterMode::Leader] {
             for p in [

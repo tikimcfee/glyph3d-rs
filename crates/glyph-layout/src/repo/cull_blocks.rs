@@ -28,7 +28,7 @@ pub fn line_of_byte(byte: usize, line_starts: &[usize]) -> u32 {
     }
 }
 
-pub(super) fn build_file_blocks(
+pub fn build_file_blocks(
     v: &FileView,
     // The file's group scale (1 outside the library): `offset + local * s`,
     // the unscaled expression bit for bit at s = 1.

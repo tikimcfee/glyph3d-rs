@@ -1,5 +1,5 @@
 //! Tab stops in HyperLayout's walks (2026-10-11; the rule is
-//! [`crate::fold::TabWidth`]).
+//! [`glyph_text::fold::TabWidth`]).
 //!
 //! A tab spans `k = width - (line_cells % width)` cells, where `line_cells`
 //! is the display cells its logical line has reached. Every walk here keeps

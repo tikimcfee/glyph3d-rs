@@ -1,0 +1,28 @@
+[package]
+name = "glyph-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Parallel text layout engine (HyperLayout), layout dispatch, repo walk/params/rederive, and fixture/hyper oracles."
+
+[features]
+default = []
+# Optional: `Strategy` and `RepoLayoutMode` as clap `ValueEnum`s.
+clap = ["dep:clap"]
+
+[dependencies]
+glyph-text = { path = "../glyph-text", default-features = false }
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-gpu = { path = "../glyph-gpu", default-features = false }
+glyph-field = { path = "../glyph-field", default-features = false }
+glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
+glyph-scene-data = { path = "../glyph-scene-data" }
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
+log = "0.4"
+memchr = "2"
+rayon = "1.10"
+simdutf8 = "0.1"
+tracing = "0.1"
+
+[lints]
+workspace = true

@@ -4,14 +4,10 @@ use std::path::PathBuf;
 
 pub mod agent_transcript;
 pub mod cli;
-pub mod fixture;
 pub mod glyph_scene;
-pub mod hyper_oracle;
 pub mod launch_config;
 #[cfg(feature = "launcher")]
 pub mod launcher;
-pub mod layout;
-pub mod layout_hyper;
 pub mod layout_stack;
 pub mod library;
 #[cfg(feature = "wgpu")]
@@ -30,6 +26,7 @@ pub use glyph_config as config;
 #[cfg(feature = "wgpu")]
 pub use glyph_gpu::gpu;
 pub use glyph_gpu::{budget, OFFSCREEN_HEIGHT, OFFSCREEN_WIDTH};
+pub use glyph_layout::{fixture, hyper_oracle, layout, layout_hyper};
 pub use glyph_scene_data as scene_data;
 pub use glyph_scene_data::{seam, views};
 pub use glyph_text::{

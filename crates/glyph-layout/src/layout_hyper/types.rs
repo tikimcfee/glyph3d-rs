@@ -21,7 +21,7 @@ pub struct ItemPrepass {
     /// Whether this item contains any static zero characters or cluster sequence candidates.
     pub has_cluster: bool,
     /// Whether any of its glyphs draws from the emoji sheet
-    /// ([`crate::atlas::TrieTable::is_emoji_glyph`]): such an item's tint
+    /// ([`glyph_text::atlas::TrieTable::is_emoji_glyph`]): such an item's tint
     /// needs its `(glyph, colour)` pairs, which a staging path that writes
     /// write-combined memory must capture during emission (C22).
     pub has_emoji: bool,

@@ -1137,7 +1137,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixtures_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/fixtures")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/fixtures")
     }
 
     fn all_fixtures() -> Vec<PathBuf> {

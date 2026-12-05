@@ -1886,6 +1886,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-layout"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "clap",
+ "glyph-config",
+ "glyph-field",
+ "glyph-field-derived",
+ "glyph-gpu",
+ "glyph-scene-data",
+ "glyph-text",
+ "log",
+ "memchr",
+ "rayon",
+ "simdutf8",
+ "tracing",
+]
+
+[[package]]
 name = "glyph-library"
 version = "0.1.0"
 dependencies = [
@@ -1958,6 +1977,7 @@ dependencies = [
  "glyph-field-derived",
  "glyph-font",
  "glyph-gpu",
+ "glyph-layout",
  "glyph-library",
  "glyph-scene-data",
  "glyph-scene-graph",

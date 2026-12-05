@@ -36,7 +36,7 @@ impl LayoutEngine {
     }
 
     /// Sets prefetched inputs from the background prefetch thread for HyperLayout.
-    pub(crate) fn set_hyper_prefetched(&mut self, data: crate::layout_hyper::PrefetchedHyperData) {
+    pub fn set_hyper_prefetched(&mut self, data: crate::layout_hyper::PrefetchedHyperData) {
         let Self::Hyper(h) = self;
         h.set_prefetched(data);
     }
