@@ -1,0 +1,15 @@
+# cargo-nextest configuration (the recorded check runs `cargo nextest run --workspace`).
+#
+# glyph3d-native's integration tests (native/tests/*.rs) start the renderer as a
+# child process, and each child creates its own GPU device, emoji sheet and slot
+# buffers. At full parallelism they ask for more video memory at once than a GPU
+# shared with other work has free, and fail with wgpu OutOfMemory or a slot-budget
+# refusal that says nothing about the change under test (measured 2026-12-05: red
+# on main with 7 of 32 GiB free, green with two at a time). The rest of the suite
+# keeps full parallelism.
+[test-groups]
+gpu-child-processes = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(glyph3d-native) & kind(test)'
+test-group = 'gpu-child-processes'
