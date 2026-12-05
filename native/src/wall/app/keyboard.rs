@@ -78,7 +78,7 @@ impl App {
                         || self
                             .agents
                             .as_ref()
-                            .is_some_and(|a| a.panel_state().wants_keyboard)
+                            .is_some_and(|_| self.agent_panel_state.wants_keyboard)
                         || g.ui
                             .as_ref()
                             .is_some_and(|ui| ui.context().egui_wants_keyboard_input())

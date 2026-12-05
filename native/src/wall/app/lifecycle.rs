@@ -391,7 +391,7 @@ impl App {
             self.draw(true);
         }
         let launch_cfg = crate::launch_config::LaunchConfig::load_or_default();
-        let agent_opts = crate::wall::agents::WallAgentsOptions::from_launch_config(&launch_cfg)
+        let agent_opts = crate::wall::agents::options_from_launch_config(&launch_cfg)
             .unwrap_or_else(|e| {
                 log::warn!("{e}");
                 crate::wall::agents::WallAgentsOptions::default()

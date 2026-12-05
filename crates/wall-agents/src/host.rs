@@ -1,4 +1,6 @@
-//! [`WallHostAdapter`]: the wall as `AgentViews`' host.
+//! [`WallHostAdapter`]: the wall as `AgentViews`' host, and the two entry points a UI host's
+//! Agent View panel goes through: [`WallAgents::views_host`] and
+//! [`WallAgents::apply_stick_bottom_changes`].
 
 use std::collections::HashMap;
 
@@ -12,6 +14,7 @@ use wall_core::snap::GridSpec;
 use wall_core::wall::Wall;
 
 use super::options::LiveTerminalMeta;
+use super::WallAgents;
 
 /// Borrowed [`AgentViewsHost`] adapter over `Wall`, the latest [`FleetSnapshot`], and optional
 /// live [`term_session::Sessions`] metadata.
@@ -119,5 +122,53 @@ impl AgentViewsHost for WallHostAdapter<'_> {
 
     fn zoom(&self) -> f64 {
         self.wall.camera().zoom()
+    }
+}
+
+impl WallAgents {
+    /// The wall as [`AgentViewsHost`] for this feed: `wall` with the latest fleet snapshot and the
+    /// live per-terminal metadata, as a UI host needs it to build its Agent View panel input
+    /// beside [`WallAgents::views`].
+    pub fn views_host<'a>(&'a self, wall: &'a Wall) -> impl AgentViewsHost + 'a {
+        WallHostAdapter {
+            wall,
+            fleet: self.last_fleet.as_ref(),
+            live_meta: &self.live_meta,
+        }
+    }
+
+    /// Sync the panel's `(terminal_id, at_bottom)` stick-bottom changes into the views and the
+    /// wall: set each view's stick-bottom, run `wall.agent.follow <id> on|off` for every terminal
+    /// the wall still has, and remember the synced state. Returns `true` if the views changed.
+    pub fn apply_stick_bottom_changes(
+        &mut self,
+        wall: &mut Wall,
+        stick_changes: Vec<(String, bool)>,
+    ) -> bool {
+        let mut changed = false;
+        if !stick_changes.is_empty() {
+            let gen_before = self.views.generation();
+            {
+                let host = WallHostAdapter {
+                    wall,
+                    fleet: self.last_fleet.as_ref(),
+                    live_meta: &self.live_meta,
+                };
+                for (id, at_bottom) in &stick_changes {
+                    let _ = self.views.set_stick_bottom(&host, id, *at_bottom);
+                }
+            }
+            for (id, at_bottom) in stick_changes {
+                if wall.terminal(&id).is_some() {
+                    let mode = if at_bottom { "on" } else { "off" };
+                    let _ = wall.run(["wall.agent.follow", id.as_str(), mode]);
+                    self.synced_stick_bottom.insert(id, at_bottom);
+                }
+            }
+            if self.views.generation() != gen_before {
+                changed = true;
+            }
+        }
+        changed
     }
 }

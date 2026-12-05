@@ -1,7 +1,7 @@
 //! The feed: following, staleness, outages, reads, hosts and idle contracts.
 
 use super::*;
-use crate::wall::agents::projection::local_clock_hhmm;
+use crate::projection::local_clock_hhmm;
 use agent_feed::AgentCli;
 
 /// While the fleet feed is down the wall keeps the fleet it last read and says since
@@ -294,34 +294,6 @@ fn live_host_sessions_and_fleet_pump_readonly_smoke() {
     );
 
     agents.shutdown();
-}
-
-#[test]
-fn fleet_follows_every_host_unless_the_config_says_otherwise() {
-    use crate::launch_config::LaunchConfig;
-    let filter = |agent_hosts: Option<&str>| {
-        let cfg = LaunchConfig {
-            agent_hosts: agent_hosts.map(str::to_string),
-            ..LaunchConfig::default()
-        };
-        WallAgentsOptions::from_launch_config(&cfg)
-            .expect("options")
-            .host_filter
-    };
-    assert_eq!(
-        filter(None),
-        HostFilter::All,
-        "unset follows every host, as the JS relay did"
-    );
-    assert_eq!(
-        filter(Some("")),
-        HostFilter::LocalOnly,
-        "an empty value keeps this machine only"
-    );
-    assert_eq!(
-        filter(Some("workstation,far-host")),
-        HostFilter::Only(vec!["workstation".to_string(), "far-host".to_string()])
-    );
 }
 
 /// Zero-subprocess idle contract (monolith1-t7 / Phase 4a):

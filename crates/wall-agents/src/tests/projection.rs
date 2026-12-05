@@ -1,8 +1,8 @@
 //! Projections: the local clock, the export fold parity, and Fleet work rows.
 
 use super::*;
-use crate::wall::agents::projection::local_clock_hhmm;
-use crate::wall::agents::projection::view_to_fleet_work;
+use crate::projection::local_clock_hhmm;
+use crate::projection::view_to_fleet_work;
 use agent_feed::DecisionRow;
 use agent_feed::TaskRow;
 use wall_core::bus::AgentsSnapshot;
@@ -346,16 +346,13 @@ fn replay_parity_against_de85497e_export_fold_oracle() {
     // Feed the exact same `export_all_hosts.jsonl` through both unfiltered (`All`) and
     // filtered (`Only(["workstation"])`) modes to prove host filtering drops `ignored-host`
     // identically to `export_filtered_workstation.jsonl`.
-    let all_jsonl = include_str!(
-        "../../../../../crates/agent-feed/tests/fixtures/parity_de85497e/export_all_hosts.jsonl"
-    );
+    let all_jsonl =
+        include_str!("../../../agent-feed/tests/fixtures/parity_de85497e/export_all_hosts.jsonl");
     run_case(
         "parity-all",
         HostFilter::All,
         all_jsonl,
-        include_str!(
-            "../../../../../crates/agent-feed/tests/fixtures/parity_de85497e/expected_all_hosts.json"
-        ),
+        include_str!("../../../agent-feed/tests/fixtures/parity_de85497e/expected_all_hosts.json"),
         6,
     );
     run_case(
@@ -363,7 +360,7 @@ fn replay_parity_against_de85497e_export_fold_oracle() {
         HostFilter::Only(vec!["workstation".to_string()]),
         all_jsonl,
         include_str!(
-            "../../../../../crates/agent-feed/tests/fixtures/parity_de85497e/expected_filtered_workstation.json"
+            "../../../agent-feed/tests/fixtures/parity_de85497e/expected_filtered_workstation.json"
         ),
         5,
     );

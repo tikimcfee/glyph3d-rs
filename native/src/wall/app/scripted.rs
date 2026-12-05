@@ -192,7 +192,7 @@ impl App {
                     || self
                         .agents
                         .as_ref()
-                        .is_some_and(|a| a.panel_state().wants_keyboard)
+                        .is_some_and(|_| self.agent_panel_state.wants_keyboard)
                     || self
                         .gfx
                         .as_ref()

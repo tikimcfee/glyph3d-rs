@@ -12,6 +12,8 @@ use wall_core::status::TermdState;
 use wall_core::wall::screen_lookup;
 use wall_core::wall::WallFrame as Described;
 
+#[cfg(feature = "egui-ui")]
+use crate::wall::agents::WallAgentsPanel;
 use crate::wall::camera::WallCamera;
 use crate::wall::cell::{CellLinkHover, CellSelection};
 use crate::wall::labels::Label;
@@ -548,6 +550,7 @@ impl App {
                 let panels = &mut self.panels;
                 let wall_ref = self.wall.as_ref();
                 let mut agents_ref = self.agents.as_mut();
+                let agent_panel_state = &mut self.agent_panel_state;
                 let window_sf = self.win.scale_factor();
                 let window_arc = g.window.clone();
                 let ui = g.ensure_ui(&self.ctx.device);
@@ -555,7 +558,14 @@ impl App {
                 let mut ui_frame = ui.run(&window_arc, viewport, |ctx| {
                     agent_verbs.clear();
                     if let (Some(w), Some(ag)) = (wall_ref, agents_ref.as_deref_mut()) {
-                        ag.show_panel(ctx, w, viewport, window_sf, &mut agent_verbs);
+                        ag.show_panel(
+                            ctx,
+                            agent_panel_state,
+                            w,
+                            viewport,
+                            window_sf,
+                            &mut agent_verbs,
+                        );
                     }
                     if let Some(w) = wall_ref {
                         panel_verbs = panels.show(ctx, w, &described);
@@ -762,7 +772,8 @@ impl App {
                     changed = true;
                 }
                 if let Some(agents) = &mut self.agents {
-                    changed |= agents.apply_own_panel_outputs(wall, &agent_verbs);
+                    changed |=
+                        agents.apply_panel_outputs(wall, &mut self.agent_panel_state, &agent_verbs);
                     if let Some(msg) = agents.take_notice() {
                         wall.notify(&msg);
                     }

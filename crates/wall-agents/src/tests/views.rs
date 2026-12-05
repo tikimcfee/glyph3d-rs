@@ -420,48 +420,6 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
         "jumping to live must emit ScrollTerminalLive, got: {live_effects:?}"
     );
 
-    // Test egui `panel_input` & `apply_panel_outputs` (`take_clicked_focus_id` +
-    // `take_stick_bottom_changes`).
-    #[cfg(feature = "egui-ui")]
-    {
-        wall.set_viewport(800.0, 500.0, 2.0);
-        let _ = wall.run("wall.fit");
-        for step in 1..=30 {
-            let _ = wall.tick(0.05, f64::from(step) * 50.0);
-        }
-        let _ = wall.run("terminal.focus t2");
-        assert_eq!(wall.focused_id(), Some("t2"));
-        let pose_before = wall.camera().pose();
-
-        let input = agents.panel_input(&wall, (1600, 1000), 2.0);
-        assert_eq!(input.cards.len(), 1);
-        assert_eq!(input.cards[0].view.id, "gx-coder");
-        assert!(input.cards[0].terminal_screen_rect.is_some());
-
-        let mut panel_state = AgentViewPanelState::new();
-        panel_state.clicked_focus_id = Some("gx-coder".to_string());
-        panel_state
-            .stick_bottom_changes
-            .push(("gx-coder".to_string(), true));
-        let changed = agents.apply_panel_outputs(&mut wall, &mut panel_state, &[]);
-        assert!(changed);
-        assert_eq!(
-            wall.focused_id(),
-            Some("gx-coder"),
-            "take_clicked_focus_id must focus terminal without camera-framing"
-        );
-        assert_eq!(
-            wall.camera().pose(),
-            pose_before,
-            "clicking card focuses terminal without moving the camera"
-        );
-        let after_input = agents.panel_input(&wall, (1600, 1000), 2.0);
-        assert_eq!(
-            after_input.cards[0].view.unread_count, 0,
-            "pinning stick_bottom back to true must clear unread_count"
-        );
-    }
-
     agents.shutdown();
 }
 

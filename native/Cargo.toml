@@ -46,6 +46,8 @@ wall-control = { path = "../crates/wall-control" }
 term-session = { path = "../crates/term-session" }
 # The wall's live rmuxai fleet, session list, and transcript streams (`agent` CLI).
 agent-feed = { path = "../crates/agent-feed" }
+# The wall's rmuxai integration (WallAgents, its feed worker, fleet verbs); egui bridge stays here.
+wall-agents = { path = "../crates/wall-agents" }
 # The wall's runtime Slug font encoder, sprites, clusters, and growable atlas.
 glyph-font = { path = "../crates/glyph-font" }
 # The wall's CPU geometry/chrome/labels/replay and wgpu cell/paper/shape renderer.
@@ -124,11 +126,6 @@ objc2-foundation = { version = "0.2.2", optional = true, default-features = fals
 # matching the exact 0.7.3 crate `egui-winit` already links in `Cargo.lock`.
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = { version = "0.7", optional = true }
-
-# Non-reaping `waitid(..., WEXITED | WNOHANG | WNOWAIT)` and process-group `kill(-pgid, SIGKILL)`
-# for bounded `agent manage view` reads (version-unified with `libc 0.2` already in `Cargo.lock`).
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [features]
 default = ["wgpu", "windowed", "egui-ui", "launcher"]

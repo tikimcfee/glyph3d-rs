@@ -180,6 +180,10 @@ struct App {
     wall: Option<Wall>,
     terms: Option<Terminals>,
     agents: Option<super::agents::WallAgents>,
+    /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
+    /// through [`super::agents::WallAgentsPanel`].
+    #[cfg(feature = "egui-ui")]
+    agent_panel_state: super::panels::agent_view::AgentViewPanelState,
     /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
     focus_publisher: Option<super::focus_publish::FocusPublisher>,
     /// Keypress-to-glyph timing (`app.latency`).
@@ -413,7 +417,7 @@ impl ApplicationHandler<Wake> for App {
             || self
                 .agents
                 .as_ref()
-                .is_some_and(|a| a.panel_state().wants_keyboard);
+                .is_some_and(|_| self.agent_panel_state.wants_keyboard);
         #[cfg(feature = "egui-ui")]
         let egui_wants_keys = self
             .gfx
@@ -812,6 +816,8 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agents: None,
+        #[cfg(feature = "egui-ui")]
+        agent_panel_state: super::panels::agent_view::AgentViewPanelState::new(),
         focus_publisher: None,
         latency: super::latency::KeyLatency::default(),
         control: None,

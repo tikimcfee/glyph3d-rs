@@ -1940,7 +1940,6 @@ dependencies = [
  "glyph-text",
  "glyph-vt",
  "image",
- "libc",
  "log",
  "memchr",
  "memmap2",
@@ -1960,6 +1959,7 @@ dependencies = [
  "toml_edit 0.25.13+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "wall-agents",
  "wall-control",
  "wall-core",
  "wall-history",
@@ -4694,6 +4694,19 @@ checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wall-agents"
+version = "0.1.0"
+dependencies = [
+ "agent-feed",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "term-session",
+ "wall-core",
 ]
 
 [[package]]
