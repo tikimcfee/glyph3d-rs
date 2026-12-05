@@ -214,21 +214,25 @@ enum WorkerMsg {
     /// Initial `manage view --local` probe used only when a non-`All` [`HostFilter`] needs to
     /// learn this machine's local host name before contacting remote peers.
     LocalProbeDone {
+        read_id: u64,
         session_gen: u64,
         slices: Vec<Slice>,
         result: Result<View, String>,
     },
     FullReadDone {
+        read_id: u64,
         session_gen: u64,
         read: ViewRead,
         result: Result<View, String>,
     },
     HostReadDone {
+        read_id: u64,
         session_gen: u64,
         read: HostRead,
         result: Result<View, String>,
     },
     ItemReadDone {
+        read_id: u64,
         session_gen: u64,
         read: ItemRead,
         result: Result<ItemAnswer, String>,
@@ -1897,6 +1901,7 @@ enum InFlightReadKind {
 }
 
 struct InFlightRead {
+    id: u64,
     handle: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
     kind: InFlightReadKind,
@@ -2242,6 +2247,7 @@ struct WorkerState {
     wake: Arc<dyn Fn() + Send + Sync>,
     model: FleetModel,
     follower: BusFollower,
+    next_read_id: u64,
     in_flight_reads: Vec<InFlightRead>,
     /// Sequence numbers of detached in-flight reads whose markers were already cleared in
     /// `model` during `stop_all_feeds`, so their late completion messages are ignored without
@@ -2306,6 +2312,7 @@ impl WorkerState {
             wake,
             model: FleetModel::new(),
             follower: BusFollower::new(),
+            next_read_id: 0,
             in_flight_reads: Vec::new(),
             detached_read_seqs: HashSet::new(),
             last_known_model: HashMap::new(),
@@ -2344,6 +2351,26 @@ impl WorkerState {
 
     fn view_read_timeout(&self) -> Duration {
         self.opts.view_read_timeout.max(Duration::from_millis(50))
+    }
+
+    fn alloc_read_id(&mut self) -> u64 {
+        self.next_read_id = self.next_read_id.wrapping_add(1).max(1);
+        self.next_read_id
+    }
+
+    fn finish_in_flight_read(&mut self, read_id: u64) {
+        if let Some(pos) = self.in_flight_reads.iter().position(|r| r.id == read_id) {
+            let read = self.in_flight_reads.swap_remove(pos);
+            // The read thread pushed its completion message as its final action before returning,
+            // so joining here only waits out OS thread teardown and prevents `in_flight_reads`
+            // from staying stuck at >0 when `handle.is_finished()` is still false as the worker
+            // wakes and then sleeps on `cvar.wait()`.
+            let _ = read.handle.join();
+            self.feed_state
+                .lock()
+                .expect("feed state mutex poisoned")
+                .in_flight_reads = self.in_flight_reads.len();
+        }
     }
 
     fn reap_finished_reads(&mut self) {
@@ -2486,6 +2513,7 @@ impl WorkerState {
     }
 
     fn spawn_local_probe(&mut self) {
+        let read_id = self.alloc_read_id();
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
@@ -2516,15 +2544,18 @@ impl WorkerState {
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
+                    read_id,
                     session_gen,
                     slices,
                     result,
                 });
+                drop(ctrl);
                 cvar.notify_one();
             });
         match spawned {
             Ok(handle) => {
                 self.in_flight_reads.push(InFlightRead {
+                    id: read_id,
                     handle,
                     cancel,
                     kind: InFlightReadKind::LocalProbe,
@@ -2538,16 +2569,19 @@ impl WorkerState {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
+                    read_id,
                     session_gen,
                     slices: slices_err,
                     result: Err(format!("could not spawn local probe thread: {err}")),
                 });
+                drop(ctrl);
                 cvar.notify_one();
             }
         }
     }
 
     fn spawn_view_read(&mut self, read: ViewRead) {
+        let read_id = self.alloc_read_id();
         let cli = self.manager_cli.clone();
         let local_only = self.local_only_view;
         let control = Arc::clone(&self.control);
@@ -2571,15 +2605,18 @@ impl WorkerState {
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
+                    read_id,
                     session_gen,
                     read: read_for_thread,
                     result,
                 });
+                drop(ctrl);
                 cvar.notify_one();
             });
         match spawned {
             Ok(handle) => {
                 self.in_flight_reads.push(InFlightRead {
+                    id: read_id,
                     handle,
                     cancel,
                     kind: InFlightReadKind::Full(read),
@@ -2593,16 +2630,19 @@ impl WorkerState {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
+                    read_id,
                     session_gen,
                     read,
                     result: Err(format!("could not spawn view read thread: {err}")),
                 });
+                drop(ctrl);
                 cvar.notify_one();
             }
         }
     }
 
     fn spawn_host_read(&mut self, read: HostRead) {
+        let read_id = self.alloc_read_id();
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
@@ -2625,15 +2665,18 @@ impl WorkerState {
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::HostReadDone {
+                    read_id,
                     session_gen,
                     read: read_for_thread,
                     result,
                 });
+                drop(ctrl);
                 cvar.notify_one();
             });
         match spawned {
             Ok(handle) => {
                 self.in_flight_reads.push(InFlightRead {
+                    id: read_id,
                     handle,
                     cancel,
                     kind: InFlightReadKind::Host(read),
@@ -2647,16 +2690,19 @@ impl WorkerState {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::HostReadDone {
+                    read_id,
                     session_gen,
                     read,
                     result: Err(format!("could not spawn host read thread: {err}")),
                 });
+                drop(ctrl);
                 cvar.notify_one();
             }
         }
     }
 
     fn spawn_item_read(&mut self, read: ItemRead) {
+        let read_id = self.alloc_read_id();
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
@@ -2673,15 +2719,18 @@ impl WorkerState {
                 let (lock, cvar) = &*control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::ItemReadDone {
+                    read_id,
                     session_gen,
                     read: read_for_thread,
                     result,
                 });
+                drop(ctrl);
                 cvar.notify_one();
             });
         match spawned {
             Ok(handle) => {
                 self.in_flight_reads.push(InFlightRead {
+                    id: read_id,
                     handle,
                     cancel,
                     kind: InFlightReadKind::Item(read),
@@ -2695,10 +2744,12 @@ impl WorkerState {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.internal.push_back(WorkerMsg::ItemReadDone {
+                    read_id,
                     session_gen,
                     read,
                     result: Err(format!("could not spawn item read thread: {err}")),
                 });
+                drop(ctrl);
                 cvar.notify_one();
             }
         }
@@ -3202,10 +3253,12 @@ impl WorkerState {
                 }
             }
             WorkerMsg::LocalProbeDone {
+                read_id,
                 session_gen,
                 slices: probe_slices,
                 result,
             } => {
+                self.finish_in_flight_read(read_id);
                 if !self.active_want_fleet
                     || session_gen != self.session_gen
                     || !self.probing_local_host
@@ -3317,10 +3370,12 @@ impl WorkerState {
                 }
             }
             WorkerMsg::FullReadDone {
+                read_id,
                 session_gen,
                 read,
                 result,
             } => {
+                self.finish_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     // `stop_all_feeds` already cleared every joined and detached read's marker
                     // in `model.reads` before `session_gen` can advance; drop late arrivals
@@ -3393,10 +3448,12 @@ impl WorkerState {
                 self.sync_reads_busy();
             }
             WorkerMsg::HostReadDone {
+                read_id,
                 session_gen,
                 read,
                 result,
             } => {
+                self.finish_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     self.detached_read_seqs.remove(&read.seq);
                     return;
@@ -3419,10 +3476,12 @@ impl WorkerState {
                 self.sync_reads_busy();
             }
             WorkerMsg::ItemReadDone {
+                read_id,
                 session_gen,
                 read,
                 result,
             } => {
+                self.finish_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     self.detached_read_seqs.remove(&read.seq);
                     return;
