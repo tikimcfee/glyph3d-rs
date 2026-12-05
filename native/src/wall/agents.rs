@@ -354,6 +354,7 @@ struct WorkerControl {
     want_sessions: bool,
     want_work: bool,
     wanted_tab_slice: Option<Slice>,
+    visible_gen: u64,
     commands: VecDeque<WorkerCmd>,
     internal: VecDeque<WorkerMsg>,
 }
@@ -386,6 +387,8 @@ struct FeedState {
     follower_pid: Option<u32>,
     #[cfg(test)]
     model_reads_busy: bool,
+    #[cfg(test)]
+    observed_visible_gen: u64,
 }
 
 fn agent_side_str(side: AgentSide) -> &'static str {
@@ -1183,6 +1186,13 @@ pub struct WallAgents {
     /// Whether the topbar decision badge is currently visible on screen (only requests
     /// `tasks`/`decisions` slices while the agent feed is also running).
     topbar_badge_shown: bool,
+    /// Whether the host window is currently visible on screen (not occluded and not
+    /// minimised/zero-sized). Independent of key-window focus.
+    visible: bool,
+    /// Monotonic counter bumped on every `false -> true` visibility transition so the worker
+    /// performs one `fresh: true` read for the wanted slices without stacking reads on rapid
+    /// visibility flaps or waking on repeated pumps while visible.
+    visible_gen: u64,
     last_notice: Option<String>,
     #[cfg(test)]
     delivered_messages: Vec<(FleetMessage, bool)>,
@@ -1256,6 +1266,8 @@ impl WallAgents {
             feed_requested: false,
             bus_requested: false,
             topbar_badge_shown: false,
+            visible: true,
+            visible_gen: 0,
             last_notice: None,
             #[cfg(test)]
             delivered_messages: Vec::new(),
@@ -1340,6 +1352,28 @@ impl WallAgents {
     /// stays fresh, and while idle it dims the last known count.
     pub fn set_topbar_badge_shown(&mut self, shown: bool) {
         self.topbar_badge_shown = shown;
+    }
+
+    /// Record whether the host window is currently visible on screen (not occluded and not
+    /// minimised or zero-sized; independent of key-window focus).
+    ///
+    /// While hidden, pixel-only fleet demand drops so the existing stop path tears down idle
+    /// subprocesses; only non-visual demand (`bus_requested` and on-demand/running actions)
+    /// stays active. Transitions from hidden to visible arm one `fresh: true` read for the
+    /// wanted slices.
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.visible_gen = self.visible_gen.wrapping_add(1);
+        }
+    }
+
+    /// True when the host window is currently marked visible on screen.
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     /// Update the wall's `agent_hosts` filter at runtime (forwarding to `Model::set_hosts`,
@@ -1801,46 +1835,54 @@ impl WallAgents {
             }
         }
 
-        // 7. If at least one mounted terminal has an open Agent View and we have never requested
-        //    the initial session list, trigger `on_feed_up()` now so `ListSessions` runs at once.
+        // 7. If the window is visible and at least one mounted terminal has an open Agent View and
+        //    we have never requested the initial session list, trigger `on_feed_up()` now so
+        //    `ListSessions` runs at once.
         let any_open_view = self.any_mounted_open_view(wall);
-        if any_open_view && !self.feed_requested {
+        if self.visible && any_open_view && !self.feed_requested {
             self.feed_requested = true;
             self.views.on_feed_up();
-        } else if !any_open_view {
-            // Re-arm so reopening an Agent View after an idle spell immediately refreshes sessions.
+        } else if !self.visible || !any_open_view {
+            // Re-arm so becoming visible or reopening an Agent View after an idle spell
+            // immediately refreshes sessions.
             self.feed_requested = false;
         }
 
         // 8. Drain outbound AgentViewsEffects, forwarding IO commands to the worker and canvas/
-        //    scrollback effects to `wall`.
+        //    scrollback effects to `wall`. Skip pixel-only session/transcript IO while hidden.
         let mut outbound_cmds = Vec::new();
         for effect in self.views.drain_effects() {
             match effect {
                 AgentViewsEffect::ListSessions => {
-                    outbound_cmds.push(WorkerCmd::ListSessions {
-                        restart_follows: false,
-                    });
+                    if self.visible {
+                        outbound_cmds.push(WorkerCmd::ListSessions {
+                            restart_follows: false,
+                        });
+                    }
                 }
                 AgentViewsEffect::ReadSession {
                     session_id,
                     until,
                     tail_bytes,
                 } => {
-                    outbound_cmds.push(WorkerCmd::ReadSession {
-                        session_id,
-                        until,
-                        tail_bytes,
-                    });
+                    if self.visible {
+                        outbound_cmds.push(WorkerCmd::ReadSession {
+                            session_id,
+                            until,
+                            tail_bytes,
+                        });
+                    }
                 }
                 AgentViewsEffect::FollowSession {
                     session_id,
                     from_byte,
                 } => {
-                    outbound_cmds.push(WorkerCmd::FollowSession {
-                        session_id,
-                        from_byte,
-                    });
+                    if self.visible {
+                        outbound_cmds.push(WorkerCmd::FollowSession {
+                            session_id,
+                            from_byte,
+                        });
+                    }
                 }
                 AgentViewsEffect::UnfollowSession { session_id } => {
                     outbound_cmds.push(WorkerCmd::UnfollowSession { session_id });
@@ -1897,32 +1939,38 @@ impl WallAgents {
 
         // 9. Update worker demand flags (`want_fleet`, `want_sessions`, `want_work`,
         //    `wanted_tab_slice`) and wake the worker only when commands were queued or a demand
-        //    flag changed. `tasks`/`decisions` slices are wanted ONLY while the agent feed runs
-        //    AND something shows work (docked Tasks/Decisions tab, topbar badge, or a team chip
-        //    on screen). Non-work Fleet tabs (`sessions`, `friction`, `history`, `data`, `usage`)
-        //    request their backing slice ONLY while that tab is open.
+        //    flag changed. While the window is hidden (`!self.visible`), pixel-only demand drops
+        //    to false/`None` and only `bus_requested` keeps the feed alive. `tasks`/`decisions`
+        //    slices are wanted ONLY while visible, the agent feed runs, AND something shows work
+        //    (docked Tasks/Decisions tab, topbar badge, or a team chip on screen). Non-work Fleet
+        //    tabs (`sessions`, `friction`, `history`, `data`, `usage`) request their backing slice
+        //    ONLY while visible and that tab is open.
         let fleet_panel = wall.fleet_panel().clone();
         let fleet_panel_open = fleet_panel.open;
-        let want_fleet = any_open_view
-            || self.any_agent_terminal(wall)
-            || wall.store().sidebar().open
-            || wall.palette_open()
-            || fleet_panel_open
-            || self.bus_requested;
-        let want_sessions = any_open_view;
+        let want_fleet = if self.visible {
+            any_open_view
+                || self.any_agent_terminal(wall)
+                || wall.store().sidebar().open
+                || wall.palette_open()
+                || fleet_panel_open
+                || self.bus_requested
+        } else {
+            self.bus_requested
+        };
+        let want_sessions = self.visible && any_open_view;
         let shows_work = (fleet_panel_open && fleet_panel.tab.shows_work())
             || self.topbar_badge_shown
             || wall.has_team_chips();
-        let want_work = want_fleet && shows_work;
-        let wanted_tab_slice = if fleet_panel_open {
+        let want_work = self.visible && want_fleet && shows_work;
+        let wanted_tab_slice = if self.visible && fleet_panel_open {
             fleet_tab_slice(fleet_panel.tab)
         } else {
             None
         };
 
-        // When a task or decision is selected inside the open Fleet panel, request its full
-        // detail (`task show` / `decide show`) once so refs, notes, and decision notes populate.
-        let next_selected = if fleet_panel_open {
+        // When visible and a task or decision is selected inside the open Fleet panel, request its
+        // full detail (`task show` / `decide show`) once so refs, notes, and decision notes populate.
+        let next_selected = if self.visible && fleet_panel_open {
             match (fleet_panel.tab, fleet_panel.selected.as_deref()) {
                 (FleetTab::Tasks, Some(id)) if !id.is_empty() => {
                     Some((ItemKind::Task, id.to_string()))
@@ -1967,11 +2015,13 @@ impl WallAgents {
             let demand_changed = ctrl.want_fleet != want_fleet
                 || ctrl.want_sessions != want_sessions
                 || ctrl.want_work != want_work
-                || ctrl.wanted_tab_slice != wanted_tab_slice;
+                || ctrl.wanted_tab_slice != wanted_tab_slice
+                || ctrl.visible_gen != self.visible_gen;
             ctrl.want_fleet = want_fleet;
             ctrl.want_sessions = want_sessions;
             ctrl.want_work = want_work;
             ctrl.wanted_tab_slice = wanted_tab_slice;
+            ctrl.visible_gen = self.visible_gen;
             let has_cmds = !outbound_cmds.is_empty();
             ctrl.commands.extend(outbound_cmds);
             if demand_changed || has_cmds {
@@ -4292,6 +4342,7 @@ enum WorkItem {
         want_sessions: bool,
         want_work: bool,
         wanted_tab_slice: Option<Slice>,
+        visible_gen: u64,
     },
     Internal(Box<WorkerMsg>),
     Command(WorkerCmd),
@@ -4829,6 +4880,8 @@ struct WorkerState {
     active_want_sessions: bool,
     active_want_work: bool,
     active_tab_slice: Option<Slice>,
+    active_visible_gen: u64,
+    pending_visible_fresh: bool,
     loaded_slices: HashSet<Slice>,
     work_known: bool,
     /// Monotonic generation bumped whenever work demand resets/re-wants or the bus drops,
@@ -4896,6 +4949,8 @@ impl WorkerState {
             active_want_sessions: false,
             active_want_work: false,
             active_tab_slice: None,
+            active_visible_gen: 0,
+            pending_visible_fresh: false,
             loaded_slices: HashSet::new(),
             work_known: false,
             work_want_gen: 0,
@@ -5739,11 +5794,25 @@ impl WorkerState {
         }
     }
 
+    fn force_effect_fresh(effect: ModelEffect) -> ModelEffect {
+        match effect {
+            ModelEffect::Refresh { slices, .. } => ModelEffect::Refresh {
+                slices,
+                fresh: true,
+            },
+            ModelEffect::Batch(items) => {
+                ModelEffect::Batch(items.into_iter().map(Self::force_effect_fresh).collect())
+            }
+            other => other,
+        }
+    }
+
     fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
         self.active_want_work = false;
         self.active_tab_slice = None;
+        self.pending_visible_fresh = false;
         self.loaded_slices.clear();
         self.pending_detail_item = None;
         self.work_known = false;
@@ -5823,7 +5892,11 @@ impl WorkerState {
         want_sessions: bool,
         want_work: bool,
         wanted_tab_slice: Option<Slice>,
+        visible_gen: u64,
     ) {
+        let fresh_on_visible = visible_gen != self.active_visible_gen;
+        self.active_visible_gen = visible_gen;
+
         if !want_fleet {
             if self.active_want_fleet {
                 self.stop_all_feeds(true, false);
@@ -5849,6 +5922,7 @@ impl WorkerState {
             self.last_published_panel_data = None;
             self.probing_local_host = false;
             self.local_only_view = false;
+            self.pending_visible_fresh = false;
             self.awaiting_bus_connected = false;
             self.reconnect_at = None;
             self.reconnect_delay = self.initial_backoff();
@@ -5857,6 +5931,7 @@ impl WorkerState {
             self.sessions_loaded = false;
             self.ever_delivered_sessions = false;
             self.last_sessions_shape = None;
+            self.pending_restart_follows = fresh_on_visible && want_sessions;
 
             let slices = self.desired_slices();
             let _ = self.model.set_wanted_slices(slices);
@@ -5879,6 +5954,11 @@ impl WorkerState {
                 self.manager_cli.hosts.clone_from(&cli_hosts);
                 let _ = self.model.set_hosts(cli_hosts);
                 let eff = self.model.start_follow();
+                let eff = if fresh_on_visible {
+                    Self::force_effect_fresh(eff)
+                } else {
+                    eff
+                };
                 if let Err(why) = self.start_bus_stream() {
                     self.model.following = Follow::Ended(why.clone());
                     self.awaiting_bus_connected = true;
@@ -5892,6 +5972,7 @@ impl WorkerState {
                 // never contact unrequested remote peers.
                 self.probing_local_host = true;
                 self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
+                self.pending_visible_fresh = fresh_on_visible;
                 self.spawn_local_probe();
             }
             return;
@@ -5900,7 +5981,7 @@ impl WorkerState {
         let sessions_changed = want_sessions != self.active_want_sessions;
         let work_changed = want_work != self.active_want_work;
         let tab_changed = wanted_tab_slice != self.active_tab_slice;
-        if sessions_changed || work_changed || tab_changed {
+        if sessions_changed || work_changed || tab_changed || fresh_on_visible {
             let prev_tab = self.active_tab_slice;
             self.active_want_sessions = want_sessions;
             self.active_want_work = want_work;
@@ -5935,14 +6016,28 @@ impl WorkerState {
                     }
                 }
             }
-            let eff = self.model.set_wanted_slices(self.desired_slices());
+            if fresh_on_visible && want_sessions {
+                self.pending_restart_follows = true;
+            }
+            let desired = self.desired_slices();
+            let eff = if fresh_on_visible {
+                let _ = self.model.set_wanted_slices(desired.clone());
+                ModelEffect::Refresh {
+                    slices: desired,
+                    fresh: true,
+                }
+            } else {
+                self.model.set_wanted_slices(desired)
+            };
             if (work_changed && !want_work || tab_changed)
                 && self.model.has_view
                 && self.publish_snapshot(false)
             {
                 (self.wake)();
             }
-            if !self.probing_local_host {
+            if self.probing_local_host {
+                self.pending_visible_fresh |= fresh_on_visible;
+            } else {
                 self.dispatch_effect(eff);
             }
             self.sync_reads_busy();
@@ -6099,6 +6194,7 @@ impl WorkerState {
                         self.manager_cli.hosts.clone_from(&cli_hosts);
                         let _ = self.model.set_hosts(cli_hosts);
                         let eff = self.model.start_follow();
+                        let visible_fresh = std::mem::take(&mut self.pending_visible_fresh);
                         if matches!(self.opts.host_filter, HostFilter::LocalOnly) {
                             // The local-only probe fetched `probe_slices` (not whatever slices
                             // were turned on while the probe was in flight). Apply it using the
@@ -6140,6 +6236,9 @@ impl WorkerState {
                                 })
                                 .collect();
                             follow_eff = Self::merge_missing_refresh(follow_eff, missing);
+                            if visible_fresh {
+                                follow_eff = Self::force_effect_fresh(follow_eff);
+                            }
                             let mut should_wake = self.drain_model_messages();
                             should_wake |= self.publish_snapshot(true);
                             if had_sessions && self.active_want_sessions {
@@ -6158,6 +6257,11 @@ impl WorkerState {
                             self.dispatch_effect(follow_eff);
                             self.flush_pending_detail_item();
                         } else {
+                            let eff = if visible_fresh {
+                                Self::force_effect_fresh(eff)
+                            } else {
+                                eff
+                            };
                             if let Err(why) = self.start_bus_stream() {
                                 self.model.following = Follow::Ended(why.clone());
                                 self.awaiting_bus_connected = true;
@@ -6871,12 +6975,14 @@ impl WorkerState {
                 || ctrl.want_sessions != self.active_want_sessions
                 || ctrl.want_work != self.active_want_work
                 || ctrl.wanted_tab_slice != self.active_tab_slice
+                || ctrl.visible_gen != self.active_visible_gen
             {
                 return WorkItem::Demand {
                     want_fleet: ctrl.want_fleet,
                     want_sessions: ctrl.want_sessions,
                     want_work: ctrl.want_work,
                     wanted_tab_slice: ctrl.wanted_tab_slice,
+                    visible_gen: ctrl.visible_gen,
                 };
             }
             if let Some(msg) = ctrl.internal.pop_front() {
@@ -6954,7 +7060,24 @@ fn run_agents_worker(
                 want_sessions,
                 want_work,
                 wanted_tab_slice,
-            } => state.handle_demand(want_fleet, want_sessions, want_work, wanted_tab_slice),
+                visible_gen,
+            } => {
+                state.handle_demand(
+                    want_fleet,
+                    want_sessions,
+                    want_work,
+                    wanted_tab_slice,
+                    visible_gen,
+                );
+                #[cfg(test)]
+                {
+                    state
+                        .feed_state
+                        .lock()
+                        .expect("feed state mutex poisoned")
+                        .observed_visible_gen = visible_gen;
+                }
+            }
             WorkItem::Internal(msg) => state.handle_internal(*msg),
             WorkItem::Command(cmd) => state.handle_cmd(cmd),
             WorkItem::Reconnect => state.handle_reconnect(),
@@ -12445,6 +12568,570 @@ mod tests {
         assert!(work_after.known);
         assert!(work_after.stale);
         assert_eq!(work_after.open_decisions().len(), 1);
+        agents.shutdown();
+    }
+
+    /// Hiding the window (minimised or occluded) tears down pixel-only feeds (`want_fleet`,
+    /// `want_work`, `wanted_tab_slice`, `want_sessions`, `ReadItemDetail`) to zero processes,
+    /// and becoming visible again issues exactly ONE `fresh: true` read (`--fresh`) for the
+    /// wanted slices without re-reading on subsequent pumps or focus changes.
+    #[test]
+    fn visibility_hide_stops_feed_and_restore_does_one_fresh_read() {
+        let scratch = Scratch::new("vis-fresh");
+        let stub = scratch.0.join("agent");
+        let view_json = scratch.0.join("view.json");
+        let task_detail_json = scratch.0.join("task-detail.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+
+        fs::write(
+            &view_json,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "host-a",
+                "tasks_host": "host-a",
+                "hosts": [{
+                    "host": "host-a",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "worker",
+                        "backend": "claude",
+                        "session": "worker",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle"
+                    }]
+                }],
+                "tasks": [{
+                    "id": "task-1",
+                    "title": "First task",
+                    "state": "open",
+                    "priority": 1,
+                    "source": "repo",
+                    "updated_at": "2026-12-05T08:55:00Z"
+                }, {
+                    "id": "task-2",
+                    "title": "Second task",
+                    "state": "open",
+                    "priority": 2,
+                    "source": "repo",
+                    "updated_at": "2026-12-05T08:56:00Z"
+                }],
+                "decisions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &task_detail_json,
+            serde_json::json!({
+                "id": "task-1",
+                "title": "First task",
+                "state": "open",
+                "priority": 1,
+                "source": "repo",
+                "updated_at": "2026-12-05T08:55:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{vf}' ;;\n\
+                   task) cat '{td}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                vf = view_json.display(),
+                td = task_detail_json.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Visible with Fleet panel open on Tasks tab (and task-1 selected): wait for startup
+        //    reads (`start_follow` + `Connected` `full_again`) to settle cleanly.
+        assert!(!wall.run("wall.fleet.open tasks task-1").is_err());
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                let views = fs::read_to_string(&argv_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| l.contains("manage view"))
+                    .count();
+                views >= 2
+                    && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                    && agents.feed_state.lock().unwrap().in_flight_reads == 0
+            }),
+            "initial load timed out; argv=\n{}",
+            fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        assert!(!agents.is_idle());
+        assert_eq!(
+            agents.last_selected_item,
+            Some((ItemKind::Task, "task-1".to_string()))
+        );
+
+        // 2. Window becomes hidden (minimised or occluded): stops all child processes and
+        //    clears `last_selected_item` so `ReadItemDetail` does not fire while hidden.
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                agents.is_idle()
+            }),
+            "hiding the window must stop all pixel-only agent child processes"
+        );
+        assert!(wall.fleet_work().is_some_and(|w| w.known && w.stale));
+        assert_eq!(agents.last_selected_item, None);
+
+        let log_while_hidden = fs::read_to_string(&argv_log).unwrap();
+        // Selecting another task while hidden + pumping repeatedly must not spawn any read or
+        // arm `ReadItemDetail`.
+        assert!(!wall.run("wall.fleet.open tasks task-2").is_err());
+        for _ in 0..5 {
+            agents.set_visible(false);
+            let _ = agents.pump(&mut wall, 0.0);
+        }
+        assert!(agents.is_idle());
+        assert_eq!(agents.last_selected_item, None);
+        assert_eq!(
+            fs::read_to_string(&argv_log).unwrap(),
+            log_while_hidden,
+            "hidden window must not spawn manage view, events, or item detail reads"
+        );
+
+        // 3. Window becomes visible again: fresh restart (`start_follow` forced `--fresh` plus the
+        //    bus `Connected` handshake), and `last_selected_item` re-arms for `task-2`.
+        agents.set_visible(true);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                let cur = fs::read_to_string(&argv_log).unwrap_or_default();
+                let restore_views = cur[log_while_hidden.len()..]
+                    .lines()
+                    .filter(|l| l.contains("manage view"))
+                    .count();
+                restore_views >= 2
+                    && agents.feed_state.lock().unwrap().observed_visible_gen == 1
+                    && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                    && agents.feed_state.lock().unwrap().in_flight_reads == 0
+            }),
+            "restore timed out; argv=\n{}",
+            fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        assert_eq!(
+            agents.last_selected_item,
+            Some((ItemKind::Task, "task-2".to_string()))
+        );
+
+        let log_after_restore = fs::read_to_string(&argv_log).unwrap();
+        let delta = &log_after_restore[log_while_hidden.len()..];
+        let view_reads: Vec<&str> = delta
+            .lines()
+            .filter(|l| l.contains("manage view"))
+            .collect();
+        assert_eq!(
+            view_reads.len(),
+            2,
+            "restoring visibility must perform only the fresh restart + Connected read; delta:\n{delta}"
+        );
+        assert!(
+            view_reads[0].split_whitespace().any(|w| w == "--fresh"),
+            "visibility-restore read must pass --fresh; got: {}",
+            view_reads[0]
+        );
+
+        // 4. Subsequent pumps and redundant `set_visible(true)` calls (e.g. focus changes or
+        //    frame wakes while already visible) must NOT trigger additional reads.
+        for _ in 0..10 {
+            agents.set_visible(true);
+            let _ = agents.pump(&mut wall, 0.0);
+        }
+        let log_after_wakes = fs::read_to_string(&argv_log).unwrap();
+        let extra_views = log_after_wakes[log_after_restore.len()..]
+            .lines()
+            .filter(|l| l.contains("manage view"))
+            .count();
+        assert_eq!(
+            extra_views, 0,
+            "pumps while already visible must not issue extra manage view reads"
+        );
+        agents.shutdown();
+    }
+
+    /// Rapid visibility flapping never stacks concurrent reads or leaks `events` followers, and
+    /// closing the Fleet panel while hidden keeps the wall idle on restore with zero spawns.
+    #[test]
+    fn visibility_flapping_and_panel_close_while_hidden_never_stack_or_leak() {
+        let scratch = Scratch::new("vis-flap");
+        let stub = scratch.0.join("agent");
+        let view_json = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+        let events_pids = scratch.0.join("events.pids");
+        let view_gate = scratch.0.join("view.gate");
+        let view_entered = scratch.0.join("view.entered");
+
+        struct GateGuard(PathBuf);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _gate_guard = GateGuard(view_gate.clone());
+
+        fs::write(
+            &view_json,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "host-a",
+                "tasks_host": "host-a",
+                "hosts": [{
+                    "host": "host-a",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": []
+                }],
+                "tasks": [],
+                "decisions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+        fs::write(&events_pids, "").unwrap();
+        fs::write(&view_gate, "hold").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage)\n\
+                     printf '1\\n' >> '{entered}'\n\
+                     while [ -f '{gate}' ]; do sleep 0.01; done\n\
+                     cat '{vf}' ;;\n\
+                   events)\n\
+                     printf '%s\\n' \"$$\" >> '{pids}'\n\
+                     exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                entered = view_entered.display(),
+                gate = view_gate.display(),
+                vf = view_json.display(),
+                pids = events_pids.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Open Tasks tab while gated so the initial read is actively in flight.
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            view_entered.exists()
+        }));
+
+        // 2. Rapidly flap visibility `false -> true -> false -> true -> false -> true` while the
+        //    read is gated.
+        for _ in 0..3 {
+            agents.set_visible(false);
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.set_visible(true);
+            let _ = agents.pump(&mut wall, 0.0);
+        }
+        let expected_gen = agents.visible_gen;
+        assert_eq!(expected_gen, 3);
+
+        // Release the gate and wait for the worker to settle at the latest `visible_gen`.
+        let _ = fs::remove_file(&view_gate);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().observed_visible_gen == expected_gen
+                && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+
+        let log_after_flap = fs::read_to_string(&argv_log).unwrap();
+        let last_view = log_after_flap
+            .lines()
+            .rev()
+            .find(|l| l.contains("manage view"))
+            .expect("at least one manage view after flap");
+        assert!(
+            last_view.split_whitespace().any(|w| w == "--fresh"),
+            "final read after visibility flap must be --fresh; got: {last_view}"
+        );
+
+        // 3. Hide, wait for idle, verify EVERY prior `events` follower PID has exited (zero leaks).
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+        #[cfg(unix)]
+        {
+            let pids: Vec<i32> = fs::read_to_string(&events_pids)
+                .unwrap()
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .collect();
+            assert!(
+                !pids.is_empty(),
+                "expected at least one recorded events pid"
+            );
+            for pid in pids {
+                assert!(
+                    wait_until(STUB_WAIT, || {
+                        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+                        unsafe { libc::kill(pid, 0) != 0 }
+                    }),
+                    "events follower pid {pid} leaked after hiding"
+                );
+            }
+        }
+
+        // 4. Close the Fleet panel while hidden, then restore visibility: wall must stay idle
+        //    with ZERO new `manage view` or `events` spawns.
+        let log_before_close_restore = fs::read_to_string(&argv_log).unwrap();
+        assert!(!wall.run("wall.fleet.close").is_err());
+        let _ = agents.pump(&mut wall, 0.0);
+        agents.set_visible(true);
+        let next_gen = agents.visible_gen;
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().observed_visible_gen == next_gen
+        }));
+        assert!(agents.is_idle());
+        assert_eq!(
+            fs::read_to_string(&argv_log).unwrap(),
+            log_before_close_restore,
+            "restoring visibility after closing the panel while hidden must spawn zero processes"
+        );
+        agents.shutdown();
+    }
+
+    /// While the window is hidden:
+    /// - `wallctl` fleet action verbs still run on demand and return their real outcome, leaving
+    ///   zero background processes behind.
+    /// - A mutation already running when the window hides finishes undisturbed.
+    /// - `bus_requested` (`wall.bus`) keeps the bus follower alive while hidden, drops pixel-only
+    ///   slices (`tasks`/`decisions`), and re-reads all wanted slices with ONE `--fresh` read on
+    ///   becoming visible again.
+    #[test]
+    fn hidden_window_keeps_wallctl_actions_and_bus_requested_alive() {
+        let scratch = Scratch::new("vis-nonpixel");
+        let stub = scratch.0.join("agent");
+        let view_json = scratch.0.join("view.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+        let claim_gate = scratch.0.join("claim.gate");
+        let claim_entered = scratch.0.join("claim.entered");
+
+        struct GateGuard(PathBuf);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _gate_guard = GateGuard(claim_gate.clone());
+
+        fs::write(
+            &view_json,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "host-a",
+                "tasks_host": "host-a",
+                "hosts": [{
+                    "host": "host-a",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": []
+                }],
+                "tasks": [{
+                    "id": "task-open",
+                    "title": "Claimable task",
+                    "state": "open",
+                    "priority": 1,
+                    "source": "repo",
+                    "updated_at": "2026-12-05T08:55:00Z"
+                }],
+                "decisions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{vf}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                   task)\n\
+                     if [ -f '{gate}' ]; then\n\
+                       printf '1\\n' > '{entered}'\n\
+                       while [ -f '{gate}' ]; do sleep 0.01; done\n\
+                     fi\n\
+                     printf 'claimed task-open\\n' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                vf = view_json.display(),
+                events = events.display(),
+                gate = claim_gate.display(),
+                entered = claim_entered.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // 1. Open Tasks tab, hide, wait for idle, then run a `wallctl` action while hidden.
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+
+        let reply = agents.run_control_verb_blocking(&mut wall, "wall.task.claim task-open");
+        assert!(
+            !reply.is_err(),
+            "wallctl action while hidden must succeed; got: {reply:?}"
+        );
+        assert!(
+            agents.is_idle(),
+            "on-demand wallctl action while hidden must leave zero background processes"
+        );
+
+        // 2. Start a gated mutation while visible, hide while it is running, verify feed stops
+        //    and the mutation finishes cleanly once unblocked.
+        agents.set_visible(true);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        fs::write(&claim_gate, "hold").unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
+        let lookup = wall_core::wall::screen_lookup(|_| None);
+        agents.run_control_verb_with_screens(
+            &mut wall,
+            "wall.task.claim task-open",
+            &lookup,
+            move |r| {
+                let _ = tx.send(r);
+            },
+        );
+        assert!(wait_until(STUB_WAIT, || claim_entered.exists()));
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+        let _ = fs::remove_file(&claim_gate);
+        let inflight_reply = rx
+            .recv_timeout(STUB_WAIT)
+            .expect("in-flight mutation must deliver reply after hiding");
+        assert!(
+            !inflight_reply.is_err(),
+            "in-flight mutation must succeed across hide; got: {inflight_reply:?}"
+        );
+
+        // 3. `bus_requested` (`wall.bus`) keeps the bus follower alive while hidden, drops
+        //    pixel-only slices (`tasks`/`decisions`), and re-reads with ONE `--fresh` on restore.
+        agents.set_visible(true);
+        agents.request_bus();
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+
+        agents.set_visible(false);
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            let st = agents.feed_state.lock().unwrap();
+            st.active
+                && st.work_stale
+                && !st.loaded_slices.contains(&Slice::Tasks)
+                && !st.loaded_slices.contains(&Slice::Decisions)
+                && st.in_flight_reads == 0
+        }));
+        assert!(
+            !agents.is_idle(),
+            "bus_requested must keep the bus follower alive while hidden"
+        );
+
+        let log_before_bus_restore = fs::read_to_string(&argv_log).unwrap();
+        agents.set_visible(true);
+        let restore_gen = agents.visible_gen;
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.feed_state.lock().unwrap().observed_visible_gen == restore_gen
+                && wall.fleet_work().is_some_and(|w| w.known && !w.stale)
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+        }));
+        let log_after_bus_restore = fs::read_to_string(&argv_log).unwrap();
+        let delta = &log_after_bus_restore[log_before_bus_restore.len()..];
+        let view_reads: Vec<&str> = delta
+            .lines()
+            .filter(|l| l.contains("manage view"))
+            .collect();
+        assert_eq!(
+            view_reads.len(),
+            1,
+            "restoring visibility with bus_requested must issue ONE manage view read; delta:\n{delta}"
+        );
+        assert!(
+            view_reads[0].split_whitespace().any(|w| w == "--fresh"),
+            "visibility-restore read with bus_requested must pass --fresh; got: {}",
+            view_reads[0]
+        );
         agents.shutdown();
     }
 }
