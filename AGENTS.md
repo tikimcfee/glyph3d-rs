@@ -219,6 +219,11 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     PATH] <verb...>` reaches a running wall window on `wall-<ns>.sock` in the
     same directory as `termd-<ns>.sock` (`$G3D_TERMD_DIR`, else
     `/run/user/<uid>/g3d`, else `/tmp/g3d-<uid>`; default namespace `rs-wall`).
+    For fleet/agent action verbs (`wall.agent.*`, `wall.task.*`,
+    `wall.decision.answer`, `wall.friction.resolve`, `wall.fleet.*`),
+    `wallctl` waits for the action to finish (no client timeout) and returns
+    its real `OK`/`ERR` reply; closing the wall leaves a running action to
+    finish in its own process group, and `wallctl` sees the connection close.
     The smoke scripts start a daemon of their own in a short private
     `G3D_TERMD_DIR` under `/tmp`, because they spawn, resize and kill
     terminals and want an empty store (Unix socket paths cap at ~100 bytes on

@@ -3088,7 +3088,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.fleet.backup",
         "",
-        "Back up this host's agent store (`agent manage backup`)",
+        "Back up this host's agent store (`agent manage backup`; wallctl waits for the action with no client timeout; closing the wall leaves a running action to finish and wallctl sees the connection close)",
         |args, _wall| {
             if !args.is_empty() {
                 return Err("wall.fleet.backup takes no arguments".into());
@@ -3101,7 +3101,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.fleet.prune",
         "<days> [--dry-run]",
-        "Prune this host's agent data older than <days> days (CLI/wallctl runs directly; UI runs --dry-run and confirms first)",
+        "Prune this host's agent data older than <days> days (CLI/wallctl runs directly and waits for the action with no client timeout; closing the wall leaves a running action to finish and wallctl sees the connection close; UI runs --dry-run and confirms first)",
         |args, _wall| {
             let mut days: Option<u32> = None;
             let mut bad = false;
