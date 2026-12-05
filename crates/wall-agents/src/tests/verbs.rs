@@ -772,17 +772,17 @@ fn mutations_outlive_view_read_timeout_and_interrupt_with_sigterm_first() {
                      ;;\n\
                    *' 7d '*)\n\
                      trap 'echo got_sigterm > \"{term}\"; exit 0' TERM\n\
-                     echo $$ > '{lpid}'\n\
-                     sh -c 'trap \"\" TERM; echo $$ > \"{cpid}\"; sleep 10' &\n\
+                     sh -c 'trap \"\" TERM; echo $$ > \"{cpid}.tmp\" && mv \"{cpid}.tmp\" \"{cpid}\"; sleep 10' &\n\
                      sleep 10 &\n\
+                     echo $$ > '{lpid}.tmp' && mv '{lpid}.tmp' '{lpid}'\n\
                      wait\n\
                      ;;\n\
                    *' 9d '*)\n\
                      trap 'echo got_sigterm > \"{sterm}\"; exit 1' TERM\n\
-                     echo $$ > '{spid}'\n\
+                     echo $$ > '{spid}.tmp' && mv '{spid}.tmp' '{spid}'\n\
                      sleep 0.25\n\
                      echo 'progress after shutdown'\n\
-                     echo finished_after_shutdown > '{sdone}'\n\
+                     echo finished_after_shutdown > '{sdone}.tmp' && mv '{sdone}.tmp' '{sdone}'\n\
                      exit 0\n\
                      ;;\n\
                    *) echo 'ok' ;;\n\
@@ -935,7 +935,7 @@ fn mutations_outlive_view_read_timeout_and_interrupt_with_sigterm_first() {
         grp_cmd
             .arg("-c")
             .arg(format!(
-                "sh -c 'trap \"\" TERM; echo $$ > \"{cpid}\"; while [ ! -f \"{gate}\" ]; do sleep 0.01; done' &\n\
+                "sh -c 'trap \"\" TERM; echo $$ > \"{cpid}.tmp\" && mv \"{cpid}.tmp\" \"{cpid}\"; while [ ! -f \"{gate}\" ]; do sleep 0.01; done' &\n\
                  exit 0\n",
                 cpid = grp_child_pid_file.display(),
                 gate = grp_child_exit_gate.display(),
@@ -1131,7 +1131,7 @@ fn mutations_outlive_view_read_timeout_and_interrupt_with_sigterm_first() {
         clean_cmd
             .arg("-c")
             .arg(format!(
-                "trap 'exit 0' TERM; echo ready > '{}'; sleep 10 & wait $!",
+                "trap 'kill $pid 2>/dev/null; exit 0' TERM; sleep 10 & pid=$!; : > '{}'; wait \"$pid\"",
                 ready_file.display()
             ))
             .process_group(0);
