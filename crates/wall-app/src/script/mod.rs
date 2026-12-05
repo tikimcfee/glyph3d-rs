@@ -198,7 +198,20 @@ pub fn modifier_bit_of_physical(physical: PhysicalKey) -> Option<ModifiersState>
 /// Returns `None` if `line` is not one of these verbs (e.g. `app.shot`, `app.text`, `app.quit`,
 /// or any `wall.*` / `terminal.*` router verb).
 pub fn parse_script_line(line: &str) -> Option<Result<ScriptCommand, String>> {
-    let argv = CommandRouter::<()>::parse_line(line);
+    let argv = match CommandRouter::<()>::parse_line(line) {
+        Ok(argv) => argv,
+        Err(err) => {
+            let first = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
+            if first.starts_with("app.") {
+                return Some(Err(err));
+            }
+            return None;
+        }
+    };
     let verb = argv.first()?.as_str();
     let args = &argv[1..];
     match verb {

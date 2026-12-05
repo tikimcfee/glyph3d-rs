@@ -5605,4 +5605,61 @@ mod tests {
             refused.text
         );
     }
+
+    #[test]
+    fn wall_config_empty_quoted_value_clears_setting_instead_of_reading() {
+        let mut r = wall_router();
+
+        // Set a string knob to a non-empty value via a raw verb line.
+        let set_bot = r.execute("wall.config focusForBot helper-bot");
+        assert!(!set_bot.is_err(), "{}", set_bot.text);
+        assert_eq!(set_bot.data.unwrap()["focusForBot"], json!("helper-bot"));
+
+        // A typo with an unclosed quote fails loud and leaves the setting untouched.
+        let unclosed_cfg = r.execute("wall.config focusForBot \"");
+        assert_eq!(unclosed_cfg.text, "ERR: unclosed quote");
+        assert_eq!(
+            r.execute("wall.config focusForBot").data.unwrap()["focusForBot"],
+            json!("helper-bot")
+        );
+
+        // Clearing via `""` must WRITE an empty string rather than reading back `helper-bot`.
+        let clear_bot = r.execute("wall.config focusForBot \"\"");
+        assert!(!clear_bot.is_err(), "{}", clear_bot.text);
+        assert_eq!(clear_bot.data.unwrap()["focusForBot"], json!(""));
+        let read_bot = r.execute("wall.config focusForBot");
+        assert!(!read_bot.is_err(), "{}", read_bot.text);
+        assert_eq!(read_bot.data.unwrap()["focusForBot"], json!(""));
+
+        // A knob that refuses empty strings (`selectionForeground`) now rejects `""` instead of
+        // silently turning the edit into a read.
+        let set_fg = r.execute("wall.config selectionForeground #112233");
+        assert!(!set_fg.is_err(), "{}", set_fg.text);
+        let clear_fg = r.execute("wall.config selectionForeground \"\"");
+        assert!(
+            clear_fg.is_err() && clear_fg.text.contains("not ''"),
+            "expected validation refusal for empty selectionForeground, got: {}",
+            clear_fg.text
+        );
+        assert_eq!(
+            r.execute("wall.config selectionForeground").data.unwrap()["selectionForeground"],
+            json!("#112233")
+        );
+
+        // Non-empty quoted values (including UTF-8 and escaped quotes) still write verbatim, and
+        // `""` clears `selectionWordChars` to an empty string.
+        let set_wc = r.execute("wall.config selectionWordChars \"日本語\\\"_-\"");
+        assert!(!set_wc.is_err(), "{}", set_wc.text);
+        assert_eq!(
+            set_wc.data.unwrap()["selectionWordChars"],
+            json!("日本語\"_-")
+        );
+        let clear_wc = r.execute("wall.config selectionWordChars \"\"");
+        assert!(!clear_wc.is_err(), "{}", clear_wc.text);
+        assert_eq!(clear_wc.data.unwrap()["selectionWordChars"], json!(""));
+        assert_eq!(
+            r.execute("wall.config selectionWordChars").data.unwrap()["selectionWordChars"],
+            json!("")
+        );
+    }
 }

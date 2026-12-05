@@ -489,6 +489,21 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
         "friction\tresolve\t14\t--note=fixed  in  commit  abc"
     );
 
+    // Friction resolve without `--` still preserves a lone quote verbatim in the note.
+    let r_fric3 = agents.run_verb(&mut wall, r#"wall.friction.resolve 14 fixed the 5" pipe"#);
+    assert!(
+        !r_fric3.is_err(),
+        "`--`-less friction resolve with lone quote failed: {r_fric3:?}"
+    );
+    assert!(wait_until(STUB_WAIT, || {
+        let _ = agents.pump(&mut wall, 0.0);
+        logged_calls(&calls_file).len() >= 5
+    }));
+    assert_eq!(
+        logged_calls(&calls_file)[4],
+        "friction\tresolve\t14\t--note=fixed the 5\" pipe"
+    );
+
     // 5. LOW + V3: Plain `wall.fleet.prune 14 --dry-run` (e.g. from wallctl) MUST NOT pop UI
     //    confirm (`prune_preview` stays `None`), whereas `--dry-run --preview` sets
     //    `prune_preview`, caps oversized >8 KiB stdout, and expires after PRUNE_PREVIEW_TTL_MS.
@@ -499,7 +514,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     );
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 1_000.0);
-        logged_calls(&calls_file).len() >= 5
+        logged_calls(&calls_file).len() >= 6
     }));
     assert!(
         wall.fleet_data().prune_preview.is_none(),

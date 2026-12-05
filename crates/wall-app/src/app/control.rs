@@ -53,7 +53,21 @@ impl App {
             }
             // The window's own few verbs: what a script needs that the wall's
             // rules cannot give (pixels, a terminal's text, quitting).
-            let argv = wall_core::router::CommandRouter::<()>::parse_line(&line);
+            let argv = match wall_core::router::CommandRouter::<()>::parse_line(&line) {
+                Ok(argv) => argv,
+                Err(err) => {
+                    let first = line
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"');
+                    if first.starts_with("app.") || matches!(first, "wall.import" | "wall.hud") {
+                        responder.send(format!("ERR: {err}"));
+                        continue;
+                    }
+                    Vec::new()
+                }
+            };
             match argv.first().map(String::as_str) {
                 // Live event-loop gesture injection for FPS benchmarking: drives the
                 // exact OS trackpad/pointer path (`wheel`/`pinch`/`move_cursor` + `redraw`)

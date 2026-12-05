@@ -759,7 +759,7 @@ mod tests {
         let plain = vec!["wall.reveal".to_string(), "term-3".to_string()];
         assert_eq!(format_verb_line(&plain), "wall.reveal term-3");
         assert_eq!(
-            CommandRouter::<()>::parse_line(&format_verb_line(&plain)),
+            CommandRouter::<()>::parse_line(&format_verb_line(&plain)).unwrap(),
             plain
         );
 
@@ -769,7 +769,19 @@ mod tests {
             "api \"prod\" \\ worker".to_string(),
         ];
         let line = format_verb_line(&spaced);
-        assert_eq!(CommandRouter::<()>::parse_line(&line), spaced);
+        assert_eq!(CommandRouter::<()>::parse_line(&line).unwrap(), spaced);
+
+        let cleared = vec![
+            "wall.config".to_string(),
+            "focusForBot".to_string(),
+            String::new(),
+        ];
+        let cleared_line = format_verb_line(&cleared);
+        assert_eq!(cleared_line, "wall.config focusForBot \"\"");
+        assert_eq!(
+            CommandRouter::<()>::parse_line(&cleared_line).unwrap(),
+            cleared
+        );
     }
 
     #[test]
