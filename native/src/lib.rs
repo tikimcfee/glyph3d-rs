@@ -31,6 +31,7 @@ pub mod scene;
 pub mod seam;
 pub mod spatial_scene;
 pub mod text;
+pub mod text_scene;
 pub mod views;
 pub mod wall;
 #[cfg(feature = "windowed")]
