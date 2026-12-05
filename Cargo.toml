@@ -59,3 +59,14 @@ undocumented_unsafe_blocks = "warn"
 incremental = true
 debug = "line-tables-only"
 lto = "off"
+
+[profile.dev]
+# Test and debug builds (2026-12-05, measured on the Linux host for the t40
+# refactor plan): line tables for the workspace's own crates, none for
+# dependencies. The test build went 35.0 -> 30.8 s and target/ 17 GB -> 6.1 GB.
+# Backtraces still name files and lines in this tree; a debugger session wants
+# CARGO_PROFILE_DEV_DEBUG=true.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
