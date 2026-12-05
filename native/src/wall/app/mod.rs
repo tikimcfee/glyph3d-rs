@@ -89,9 +89,7 @@ fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
     }))
 }
 
-/// What a reader thread sends the event loop: something arrived, look.
-#[derive(Clone, Copy, Debug)]
-pub struct Wake;
+pub use super::wake::Wake;
 
 /// How the window is opened.
 pub struct WallOptions {

@@ -32,6 +32,8 @@ pub mod session;
 #[cfg(feature = "egui-ui")]
 pub mod ui;
 #[cfg(feature = "windowed")]
+pub mod wake;
+#[cfg(feature = "windowed")]
 pub mod window;
 
 #[cfg(feature = "wgpu")]

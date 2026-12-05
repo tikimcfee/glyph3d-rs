@@ -21,8 +21,8 @@ use winit::event_loop::{ControlFlow, EventLoopProxy};
 
 use crate::gpu::GpuContext;
 
-use super::app::Wake;
 use super::renderer::UploadStats;
+use super::wake::Wake;
 
 /// Default settle window before starting an untouched idle measurement so the
 /// opening `wall.fit` camera ease (`EASE_RATE = 14/s`) has snapped home.
