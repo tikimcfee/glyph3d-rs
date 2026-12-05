@@ -219,6 +219,8 @@ pub(super) struct FeedState {
     pub(super) model_reads_busy: bool,
     #[cfg(test)]
     pub(super) observed_visible_gen: u64,
+    #[cfg(test)]
+    pub(super) handled_commands: u64,
 }
 
 enum WorkItem {
@@ -949,7 +951,14 @@ pub(super) fn run_agents_worker(
                 }
             }
             WorkItem::Internal(msg) => state.handle_internal(*msg),
-            WorkItem::Command(cmd) => state.handle_cmd(cmd),
+            WorkItem::Command(cmd) => {
+                state.handle_cmd(cmd);
+                #[cfg(test)]
+                {
+                    let mut st = state.feed_state.lock().expect("feed state mutex poisoned");
+                    st.handled_commands = st.handled_commands.wrapping_add(1);
+                }
+            }
             WorkItem::Reconnect => state.handle_reconnect(),
             WorkItem::RetryRead => state.handle_retry_read(),
         }

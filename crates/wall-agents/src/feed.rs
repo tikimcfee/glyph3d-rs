@@ -390,7 +390,7 @@ impl WorkerState {
             self.sessions_loaded = false;
             self.ever_delivered_sessions = false;
             self.last_sessions_shape = None;
-            self.pending_restart_follows = fresh_on_visible && want_sessions;
+            self.pending_restart_follows = want_sessions;
 
             let slices = self.desired_slices();
             let _ = self.model.set_wanted_slices(slices);
@@ -463,8 +463,8 @@ impl WorkerState {
                     }
                 }
             }
+            let mut emit_cached_sessions = false;
             if sessions_changed {
-                self.sessions_loaded = false;
                 self.ever_delivered_sessions = false;
                 self.last_sessions_shape = None;
                 if !want_sessions {
@@ -472,6 +472,15 @@ impl WorkerState {
                     self.stop_transcript_followers();
                     if self.active_tab_slice != Some(Slice::Sessions) {
                         self.loaded_slices.remove(&Slice::Sessions);
+                        self.sessions_loaded = false;
+                    }
+                } else {
+                    self.pending_restart_follows = true;
+                    if !fresh_on_visible && self.loaded_slices.contains(&Slice::Sessions) {
+                        self.sessions_loaded = true;
+                        emit_cached_sessions = true;
+                    } else {
+                        self.sessions_loaded = false;
                     }
                 }
             }
@@ -492,6 +501,9 @@ impl WorkerState {
                 && self.model.has_view
                 && self.publish_snapshot(false)
             {
+                (self.wake)();
+            }
+            if emit_cached_sessions && self.maybe_emit_sessions(true) {
                 (self.wake)();
             }
             if self.probing_local_host {

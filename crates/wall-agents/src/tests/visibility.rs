@@ -1,5 +1,9 @@
 //! Window visibility gating (t42): hide, restore, flapping, and actions while hidden.
 
+use std::io::Write;
+
+use agent_feed::Slice;
+
 use super::*;
 use wall_core::router::CommandReply;
 
@@ -763,6 +767,7 @@ fn agent_view_opened_while_hidden_defers_read_and_clears_loading_on_restore() {
     // 3. LOW 5: Even if a `FollowSession` was queued just as the hide happened, the worker
     //    must drop it while `!active_want_sessions` instead of spawning a follower.
     let log_before_hidden_open = fs::read_to_string(&argv_log).unwrap();
+    let handled_before = agents.feed_state.lock().unwrap().handled_commands;
     {
         let (lock, cvar) = &*agents.control;
         let mut ctrl = lock.lock().unwrap();
@@ -773,7 +778,7 @@ fn agent_view_opened_while_hidden_defers_read_and_clears_loading_on_restore() {
         cvar.notify_one();
     }
     assert!(wait_until(STUB_WAIT, || {
-        agents.control.0.lock().unwrap().commands.is_empty()
+        agents.feed_state.lock().unwrap().handled_commands > handled_before
     }));
     assert!(
         agents.is_idle(),
@@ -854,5 +859,314 @@ fn agent_view_opened_while_hidden_defers_read_and_clears_loading_on_restore() {
         !closed_delta.contains("transcript"),
         "closing a view while hidden must drop its deferred ReadSession:\n{closed_delta}"
     );
+    agents.shutdown();
+}
+
+/// t65 follow-ups:
+/// 1. Closing one of two Agent Views opened while hidden prunes its deferred `ReadSession`
+///    immediately (even while hidden and even when the other view stays open).
+/// 2. Live transcript followers that stop while the window stays visible (`want_sessions`
+///    dropping and returning without any `hidden -> visible` transition, both with and without
+///    the Fleet Sessions tab holding `Slice::Sessions` loaded) must restart and deliver new
+///    live events even though `AgentViews` still considered the stream `following`.
+#[test]
+fn visibility_followups_prune_deferred_reads_and_restart_live_follows_while_visible() {
+    let scratch = Scratch::new("vis-t65-followups");
+    let stub = scratch.0.join("agent");
+    let view_json = scratch.0.join("view.json");
+    let page_1 = scratch.0.join("page1.jsonl");
+    let page_2 = scratch.0.join("page2.jsonl");
+    let follow_2 = scratch.0.join("follow2.jsonl");
+    let events = scratch.0.join("events.jsonl");
+
+    let transcript_1 = scratch.0.join("sess-1.jsonl");
+    let transcript_2 = scratch.0.join("sess-2.jsonl");
+    fs::write(&transcript_1, "").unwrap();
+    fs::write(&transcript_2, "").unwrap();
+    let path_1 = transcript_1.to_string_lossy().into_owned();
+    let path_2 = transcript_2.to_string_lossy().into_owned();
+
+    fs::write(
+        &view_json,
+        serde_json::json!({
+            "at": "2026-12-05T09:00:00Z",
+            "host": "host-a",
+            "tasks_host": "host-a",
+            "hosts": [{
+                "host": "host-a",
+                "local": true,
+                "reachable": true,
+                "slices": ["agents", "sessions"],
+                "agents": [
+                    {
+                        "name": "coder-a",
+                        "backend": "claude",
+                        "harness": "claude",
+                        "session": "coder-a",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle",
+                        "session_id": "sess-1",
+                        "transcript": path_1,
+                        "cwd": "/tmp/proj-a"
+                    },
+                    {
+                        "name": "coder-b",
+                        "backend": "claude",
+                        "harness": "claude",
+                        "session": "coder-b",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "idle",
+                        "session_id": "sess-2",
+                        "transcript": path_2,
+                        "cwd": "/tmp/proj-b"
+                    }
+                ],
+                "sessions": [
+                    {
+                        "session_id": "sess-1",
+                        "harness": "claude",
+                        "path": path_1,
+                        "size": 128,
+                        "mtime": "2026-12-05T08:59:00Z",
+                        "cwd": "/tmp/proj-a",
+                        "project": "repo-a",
+                        "title": "Session A",
+                        "status": "idle",
+                        "agent": "coder-a"
+                    },
+                    {
+                        "session_id": "sess-2",
+                        "harness": "claude",
+                        "path": path_2,
+                        "size": 128,
+                        "mtime": "2026-12-05T08:59:00Z",
+                        "cwd": "/tmp/proj-b",
+                        "project": "repo-b",
+                        "title": "Session B",
+                        "status": "idle",
+                        "agent": "coder-b"
+                    }
+                ]
+            }],
+            "tasks": [],
+            "decisions": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (page, sid, text) in [
+        (&page_1, "sess-1", "initial a"),
+        (&page_2, "sess-2", "initial b"),
+    ] {
+        fs::write(
+            page,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "session_id": sid,
+                    "harness": "claude",
+                    "cwd": "/tmp/proj",
+                    "title": sid,
+                    "status": "idle"
+                }),
+                serde_json::json!({
+                    "type": "event",
+                    "op": "add",
+                    "id": format!("ev-{sid}-1"),
+                    "seq": 1,
+                    "at": 100,
+                    "line": 1,
+                    "ts": "2026-12-05T08:59:00Z",
+                    "turn": { "id": "t1", "index": 1 },
+                    "kind": "prompt",
+                    "prompt": { "origin": "human", "text": text }
+                })
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(&follow_2, "").unwrap();
+    fs::write(&events, "").unwrap();
+
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{vf}' ;;\n\
+               events) exec tail -n +1 -f '{events}' ;;\n\
+               transcript)\n\
+                 target=\"${{2:-}}\"\n\
+                 mode=\"window\"\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --follow) mode=\"follow\" ;; esac; shift; done\n\
+                 if [ \"$mode\" = \"follow\" ]; then\n\
+                   exec tail -n +1 -f '{follow2}'\n\
+                 else\n\
+                   case \"$target\" in\n\
+                     *sess-1*) cat '{page1}' ;;\n\
+                     *) cat '{page2}' ;;\n\
+                   esac\n\
+                 fi ;;\n\
+             esac\n",
+            vf = view_json.display(),
+            events = events.display(),
+            follow2 = follow_2.display(),
+            page1 = page_1.display(),
+            page2 = page_2.display(),
+        ),
+    );
+
+    let mut wall = Wall::in_memory(RulesOptions::default());
+    wall.terminal_appeared(TerminalAppeared::new("gx-coder-a", 100, 30).with_title("claude"));
+    wall.terminal_appeared(TerminalAppeared::new("gx-coder-b", 100, 30).with_title("claude"));
+    let _ = wall.drain_effects();
+    let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+    // Seed AgentViews' session cache while visible, then close both views and hide.
+    assert!(!agents
+        .run_verb(&mut wall, "wall.agent gx-coder-a open")
+        .is_err());
+    assert!(wait_until(STUB_WAIT, || {
+        let _ = agents.pump(&mut wall, 0.0);
+        agents
+            .describe(&wall, "gx-coder-a")
+            .is_some_and(|d| !d.loading && !d.rows.is_empty())
+    }));
+    assert!(!agents
+        .run_verb(&mut wall, "wall.agent gx-coder-a close")
+        .is_err());
+    let _ = agents.pump(&mut wall, 0.0);
+    agents.set_visible(false);
+    let _ = agents.pump(&mut wall, 0.0);
+    assert!(wait_until(STUB_WAIT, || {
+        let _ = agents.pump(&mut wall, 0.0);
+        agents.is_idle()
+    }));
+
+    // 1. Open both views while hidden -> both reads are deferred. Closing `gx-coder-a` while
+    //    `gx-coder-b` stays open must prune `sess-1` immediately without waiting for restore.
+    assert!(!agents
+        .run_verb(&mut wall, "wall.agent gx-coder-a open")
+        .is_err());
+    assert!(!agents
+        .run_verb(&mut wall, "wall.agent gx-coder-b open")
+        .is_err());
+    let _ = agents.pump(&mut wall, 0.0);
+    assert_eq!(
+        agents.deferred_session_reads.len(),
+        2,
+        "both hidden opens should defer a ReadSession: {:?}",
+        agents.deferred_session_reads
+    );
+    assert!(!agents
+        .run_verb(&mut wall, "wall.agent gx-coder-a close")
+        .is_err());
+    let _ = agents.pump(&mut wall, 0.0);
+    assert_eq!(
+        agents
+            .deferred_session_reads
+            .iter()
+            .map(|(sid, _, _)| sid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sess-2"],
+        "closing gx-coder-a while hidden must immediately prune sess-1's deferred read"
+    );
+
+    // 2. Restore visibility so `gx-coder-b` finishes loading and starts following `sess-2`.
+    //    Keep the sidebar open so `want_fleet` stays true while `want_sessions` cycles.
+    assert!(!wall.run("wall.sidebar open").is_err());
+    agents.set_visible(true);
+    let _ = agents.pump(&mut wall, 0.0);
+    assert!(wait_until(STUB_WAIT, || {
+        let _ = agents.pump(&mut wall, 0.0);
+        agents
+            .describe(&wall, "gx-coder-b")
+            .is_some_and(|d| !d.loading && !d.rows.is_empty())
+            && agents.followers.lock().unwrap().contains_key("sess-2")
+    }));
+
+    // 3. Drop `want_sessions` and bring it back while STILL VISIBLE (`visible_gen` unchanged)
+    //    — first without the Fleet Sessions tab, then with the Fleet Sessions tab holding
+    //    `Slice::Sessions` already loaded. Both paths must restart the live follower and
+    //    deliver newly appended transcript lines.
+    for (idx, open_sessions_tab) in [(2usize, false), (3usize, true)] {
+        if open_sessions_tab {
+            assert!(!wall.run("wall.fleet.open sessions").is_err());
+            let _ = agents.pump(&mut wall, 0.0);
+            assert!(wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                agents
+                    .feed_state
+                    .lock()
+                    .unwrap()
+                    .loaded_slices
+                    .contains(&Slice::Sessions)
+            }));
+        }
+
+        let vis_gen_before = agents.visible_gen;
+        {
+            let (lock, cvar) = &*agents.control;
+            let mut ctrl = lock.lock().unwrap();
+            ctrl.want_sessions = false;
+            cvar.notify_one();
+        }
+        assert!(
+            wait_until(STUB_WAIT, || agents.followers.lock().unwrap().is_empty()),
+            "dropping want_sessions while visible must stop transcript followers"
+        );
+
+        // Next pump restores `want_sessions = true` while still visible (`visible_gen` unchanged).
+        let _ = agents.pump(&mut wall, 0.0);
+        assert_eq!(agents.visible_gen, vis_gen_before);
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                agents.followers.lock().unwrap().contains_key("sess-2")
+            }),
+            "live follower must restart when want_sessions returns while visible (tab={open_sessions_tab})"
+        );
+
+        let ev_id = format!("ev-sess-2-{idx}");
+        let live_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "event",
+                "op": "add",
+                "id": ev_id,
+                "seq": idx,
+                "at": 100 + (idx as u64) * 50,
+                "line": idx,
+                "ts": "2026-12-05T09:01:00Z",
+                "turn": { "id": format!("t{idx}"), "index": idx },
+                "kind": "prompt",
+                "prompt": { "origin": "human", "text": format!("after restart {idx}") }
+            })
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&follow_2)
+            .unwrap()
+            .write_all(live_line.as_bytes())
+            .unwrap();
+        assert!(
+            wait_until(STUB_WAIT, || {
+                let _ = agents.pump(&mut wall, 0.0);
+                agents
+                    .describe(&wall, "gx-coder-b")
+                    .is_some_and(|d| d.rows.len() >= idx)
+            }),
+            "restarted live follower must deliver new events (tab={open_sessions_tab})"
+        );
+    }
+
     agents.shutdown();
 }

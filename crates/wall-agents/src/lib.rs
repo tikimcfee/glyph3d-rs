@@ -912,24 +912,42 @@ impl WallAgents {
                 AgentViewsEffect::FootprintChanged { .. } | AgentViewsEffect::Redraw => {}
             }
         }
-        if !any_open_view {
-            self.deferred_session_reads.clear();
-        } else if self.visible && !self.deferred_session_reads.is_empty() {
-            let open_sids: HashSet<String> = wall
+        if !self.deferred_session_reads.is_empty() {
+            let open_marked_sids: HashSet<String> = wall
                 .model()
                 .order()
                 .iter()
                 .filter(|id| self.views.is_marked_open(id))
                 .filter_map(|id| self.views.resolved_session_of(id).map(str::to_owned))
                 .collect();
-            for (session_id, until, tail_bytes) in self.deferred_session_reads.drain(..) {
-                if open_sids.contains(&session_id) {
-                    outbound_cmds.push(WorkerCmd::ReadSession {
-                        session_id,
-                        until,
-                        tail_bytes,
-                    });
+            self.deferred_session_reads
+                .retain(|(sid, _, _)| open_marked_sids.contains(sid));
+            if self.visible && any_open_view {
+                let host = WallHostAdapter {
+                    wall,
+                    fleet: self.last_fleet.as_ref(),
+                    live_meta: &self.live_meta,
+                };
+                let open_mounted_sids: HashSet<String> = wall
+                    .model()
+                    .order()
+                    .iter()
+                    .filter(|id| self.views.is_open(&host, id))
+                    .filter_map(|id| self.views.resolved_session_of(id).map(str::to_owned))
+                    .collect();
+                let mut keep = Vec::new();
+                for entry in self.deferred_session_reads.drain(..) {
+                    if open_mounted_sids.contains(&entry.0) {
+                        outbound_cmds.push(WorkerCmd::ReadSession {
+                            session_id: entry.0,
+                            until: entry.1,
+                            tail_bytes: entry.2,
+                        });
+                    } else {
+                        keep.push(entry);
+                    }
                 }
+                self.deferred_session_reads = keep;
             }
         }
 
