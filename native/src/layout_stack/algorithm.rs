@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::glyph_scene::GroupRow;
-use crate::repo::{dir_tint, FileView, RepoLayoutMode, RepoParams};
+use crate::repo::params::{dir_tint, FileView, RepoLayoutMode, RepoParams};
 
 use super::{LayoutController, LayoutZone, MacroArrangement, SpatialLayoutStrategy};
 use crate::spatial_scene::SpatialScene;
@@ -16,7 +16,7 @@ impl LayoutController {
             && self.stack.zones.is_empty()
             && self.stack.file_to_zone.is_empty()
         {
-            let res = crate::repo::layout_shelf(views, &self.params);
+            let res = crate::repo::params::layout_shelf(views, &self.params);
             self.build_shelf_hierarchy(views);
             return res;
         }
