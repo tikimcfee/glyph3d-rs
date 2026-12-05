@@ -90,7 +90,7 @@ export G3D_TERMD_DIR="$D"
 LOG="$D/wall.log"
 
 # Generate dense ANSI-colored screen content and 50-agent / 150-message stub fleet.
-python3 - "$D" "$REPO_ROOT/native/src/wall/renderer.rs" <<'PY'
+python3 - "$D" "$REPO_ROOT/native/src/wall/renderer/mod.rs" <<'PY'
 import json, sys
 
 d, src_path = sys.argv[1], sys.argv[2]
