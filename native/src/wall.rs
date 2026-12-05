@@ -17,10 +17,6 @@ pub mod focus_publish;
 pub mod keys;
 #[cfg(feature = "windowed")]
 pub mod latency;
-#[cfg(feature = "egui-ui")]
-pub mod mount;
-#[cfg(feature = "egui-ui")]
-pub mod panels;
 #[cfg(feature = "windowed")]
 pub mod perf;
 #[cfg(feature = "windowed")]
@@ -29,8 +25,6 @@ pub mod run_mode;
 pub mod script;
 #[cfg(feature = "windowed")]
 pub mod session;
-#[cfg(feature = "egui-ui")]
-pub mod ui;
 #[cfg(feature = "windowed")]
 pub mod wake;
 #[cfg(feature = "windowed")]
@@ -42,6 +36,8 @@ pub use wall_render::{
     camera, cell, chrome, describe, glyph_assets, glyphs, golden, labels, metrics, paper, replay,
     shapes, srgb_hex, startup, style, test_pattern,
 };
+#[cfg(feature = "egui-ui")]
+pub use wall_ui::{mount, panels, ui};
 
 #[cfg(feature = "egui-ui")]
 pub use ui::{

@@ -624,11 +624,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::wall::ui::configure_wall_context;
+    use crate::ui::configure_wall_context;
 
     fn make_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         ctx
     }
 

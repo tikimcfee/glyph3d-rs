@@ -13,6 +13,7 @@ pub mod glyph_assets;
 pub mod glyphs;
 pub mod golden;
 pub mod labels;
+pub mod locate;
 pub mod metrics;
 pub mod paper;
 #[cfg(feature = "wgpu")]

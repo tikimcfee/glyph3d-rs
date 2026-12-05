@@ -111,6 +111,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 egui = { version = "0.36", optional = true }
 egui-winit = { version = "0.36", optional = true }
 egui-wgpu = { version = "0.36", optional = true }
+# The wall's egui layer (WallUi, the HUD, the composite pass, the panels), under `egui-ui`.
+wall-ui = { path = "../crates/wall-ui", optional = true }
 # C27 (2026-10-10): the terminal launcher (`--launcher`, `src/launcher/`),
 # moved here from the build tool. Same versions the tool used, so the
 # lockfile resolves nothing new.
@@ -149,7 +151,7 @@ windowed = ["wgpu", "dep:winit", "dep:arboard", "dep:objc2-foundation", "dep:smi
 launcher = ["windowed", "dep:ratatui", "dep:crossterm", "dep:toml_edit"]
 # Stage K: build the windowed egui overlay. With the feature off (or `--no-ui`
 # at runtime) windowed behavior is exactly pre-K.
-egui-ui = ["windowed", "dep:egui", "dep:egui-winit", "dep:egui-wgpu"]
+egui-ui = ["windowed", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:wall-ui"]
 
 [dev-dependencies]
 # Stage H: validate the hand-written WGSL in `cargo test` with the exact

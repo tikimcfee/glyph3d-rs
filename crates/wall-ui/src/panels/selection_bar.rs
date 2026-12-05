@@ -181,11 +181,11 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wall::ui::configure_wall_context;
+    use crate::ui::configure_wall_context;
 
     fn make_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         ctx
     }
 
@@ -213,9 +213,8 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let _ = crate::wall::ui::headless_pass(ctx, raw, |ui| {
-                show(ui.ctx(), state, input, &mut verbs)
-            });
+            let _ =
+                crate::ui::headless_pass(ctx, raw, |ui| show(ui.ctx(), state, input, &mut verbs));
         }
         verbs
     }
@@ -227,7 +226,7 @@ mod tests {
         let mut verbs = Vec::new();
 
         // Hidden when count == 0.
-        let _ = crate::wall::ui::headless_pass(
+        let _ = crate::ui::headless_pass(
             &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -256,7 +255,7 @@ mod tests {
             lassoing: true,
             platform: Platform::Mac,
         };
-        let _ = crate::wall::ui::headless_pass(
+        let _ = crate::ui::headless_pass(
             &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -277,7 +276,7 @@ mod tests {
             platform: Platform::Mac,
         };
         for _ in 0..2 {
-            let _ = crate::wall::ui::headless_pass(
+            let _ = crate::ui::headless_pass(
                 &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

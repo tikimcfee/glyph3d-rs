@@ -41,7 +41,7 @@ use winit::event::{MouseButton, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
-use crate::config::WallSettings;
+use glyph_config::WallSettings;
 
 /// Offscreen texture format used by `egui_wgpu::Renderer`: non-sRGB `Rgba8Unorm`
 /// so `egui-wgpu` uses `fs_main_gamma_framebuffer` (perceptual sRGB blending).
@@ -388,7 +388,7 @@ impl UiCompositor {
         let pipeline_with_depth = make_pipeline(
             "wall ui composite pipeline (depth)",
             Some(wgpu::DepthStencilState {
-                format: super::renderer::WALL_DEPTH_FORMAT,
+                format: wall_render::renderer::WALL_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
@@ -556,7 +556,7 @@ impl UiCompositor {
     }
 }
 
-use super::renderer::UploadStats;
+use wall_render::renderer::UploadStats;
 
 /// Threshold above which egui's `ViewportOutput::repaint_delay` means "idle, do not repaint".
 const IDLE_REPAINT_THRESHOLD: Duration = Duration::from_secs(60 * 60 * 24);
@@ -653,7 +653,7 @@ impl WallUi {
         surface_format: wgpu::TextureFormat,
     ) -> Self {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
 
         let state = egui_winit::State::new(
             ctx.clone(),
@@ -1129,8 +1129,7 @@ impl WallUi {
 /// run, compiles the assertion out, which is how it went unseen). So the deltas are cleared
 /// here, on purpose and in one place. A test that DOES paint (the offscreen panel proofs)
 /// calls `Context::run_ui` itself and drains them into its renderer.
-#[cfg(test)]
-pub(crate) fn headless_pass(
+pub fn headless_pass(
     ctx: &egui::Context,
     raw: egui::RawInput,
     run_ui: impl FnMut(&mut egui::Ui),
@@ -1276,11 +1275,11 @@ pub fn winit_key_to_egui(physical: PhysicalKey, logical: &Key) -> Option<egui::K
 /// inside a macOS `.app` bundle, `<prefix>/share/glyph3d-wall/fonts` on Linux, else
 /// `<repo>/assets/fonts`).
 fn wall_fonts_dir() -> PathBuf {
-    super::glyphs::default_fonts_dir()
+    wall_render::glyphs::default_fonts_dir()
 }
 
 /// Path to the bundled monospace UI font (`fonts/Cousine-Regular.ttf`), resolved
-/// through the same bundle -> repo lookup order as [`super::glyphs::default_fonts_dir`].
+/// through the same bundle -> repo lookup order as [`wall_render::glyphs::default_fonts_dir`].
 pub fn wall_ui_font_path() -> PathBuf {
     wall_fonts_dir().join("Cousine-Regular.ttf")
 }
@@ -1475,13 +1474,13 @@ pub struct DebugHudInput<'a> {
 
 /// Built-in wall debug HUD panel (`F1` toggles; `GLYPH_WALL_HUD=1` opens at startup).
 ///
-/// Lists camera zoom/viewport, this frame's [`UploadStats`] from [`super::WallRenderer`],
+/// Lists camera zoom/viewport, this frame's [`UploadStats`] from [`wall_render::WallRenderer`],
 /// and every placed terminal's id, size, scale, and title.
 pub fn show_debug_hud(ctx: &egui::Context, open: &mut bool, input: &DebugHudInput<'_>) {
     if !*open {
         return;
     }
-    let wall = &crate::config::settings().wall;
+    let wall = &glyph_config::settings().wall;
     let accent = color32_from_srgb([
         wall.border_focused_color[0],
         wall.border_focused_color[1],
@@ -1591,7 +1590,7 @@ mod tests {
     #[test]
     fn headless_debug_hud_lays_out_and_produces_zero_shapes_when_closed() {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
 
         let terms = [
             HudTerminalInfo {
@@ -1626,7 +1625,7 @@ mod tests {
 
         // Closed HUD emits zero shapes and surfaces no repaint request.
         let mut closed = false;
-        let out_closed = crate::wall::ui::headless_pass(&ctx, egui::RawInput::default(), |ui| {
+        let out_closed = crate::ui::headless_pass(&ctx, egui::RawInput::default(), |ui| {
             show_debug_hud(ui.ctx(), &mut closed, &input);
         });
         assert!(
@@ -1651,7 +1650,7 @@ mod tests {
         };
         let mut last_out = None;
         for step in 0..4 {
-            last_out = Some(crate::wall::ui::headless_pass(
+            last_out = Some(crate::ui::headless_pass(
                 &ctx,
                 make_raw(f64::from(step) * 0.5),
                 |ui| {
@@ -1669,7 +1668,7 @@ mod tests {
         );
 
         // A panel requesting a timed repaint (e.g. blinking caret) surfaces `Some(delay)`.
-        let out_blink = crate::wall::ui::headless_pass(&ctx, make_raw(2.5), |ui| {
+        let out_blink = crate::ui::headless_pass(&ctx, make_raw(2.5), |ui| {
             show_debug_hud(ui.ctx(), &mut open, &input);
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         });
@@ -1711,12 +1710,12 @@ mod tests {
     /// the wall's sRGB target (`Rgba8UnormSrgb`) without double-gamma washout.
     #[test]
     fn gpu_egui_srgb_target_preserves_dark_panel_color() {
-        let ctx = crate::gpu::test_device::context();
+        let ctx = glyph_gpu::gpu::test_device::context();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut egui_renderer =
             egui_wgpu::Renderer::new(&ctx.device, format, egui_wgpu::RendererOptions::default());
         let egui_ctx = egui::Context::default();
-        configure_wall_context(&egui_ctx, &crate::config::settings().wall);
+        configure_wall_context(&egui_ctx, &glyph_config::settings().wall);
 
         let w = 128u32;
         let h = 128u32;
@@ -1828,7 +1827,7 @@ mod tests {
         glyph_field::map_read(
             &ctx.device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "wall ui srgb readback",
         );
         let data = slice.get_mapped_range().expect("mapped");
@@ -1901,7 +1900,7 @@ mod tests {
     /// on a reused `composite()` pass without re-running `egui`.
     #[test]
     fn gpu_offscreen_ui_compositor_preserves_srgb_and_reuses_cached_texture() {
-        let ctx = crate::gpu::test_device::context();
+        let ctx = glyph_gpu::gpu::test_device::context();
         let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut egui_renderer = egui_wgpu::Renderer::new(
             &ctx.device,
@@ -1910,7 +1909,7 @@ mod tests {
         );
         let mut compositor = UiCompositor::new(&ctx.device, target_format);
         let egui_ctx = egui::Context::default();
-        configure_wall_context(&egui_ctx, &crate::config::settings().wall);
+        configure_wall_context(&egui_ctx, &glyph_config::settings().wall);
 
         let w = 128u32;
         let h = 128u32;
@@ -2061,7 +2060,7 @@ mod tests {
         glyph_field::map_read(
             &ctx.device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "test ui composite readback",
         );
         let data = slice.get_mapped_range().expect("mapped");

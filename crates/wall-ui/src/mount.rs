@@ -1432,7 +1432,7 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wall::ui::configure_wall_context;
+    use crate::ui::configure_wall_context;
     use wall_core::input::Mods;
     use wall_core::menu::Verdict;
     use wall_core::pointer::{Buttons, PointerEvent};
@@ -1465,7 +1465,7 @@ mod tests {
             ..Default::default()
         };
         let mut verbs = Vec::new();
-        let out = crate::wall::ui::headless_pass(ctx, raw, |ui| {
+        let out = crate::ui::headless_pass(ctx, raw, |ui| {
             verbs = panels.show(ui.ctx(), wall, &described);
         });
         let shapes = out.shapes.len();
@@ -1496,7 +1496,7 @@ mod tests {
     #[test]
     fn settled_canvas_with_topbar_and_hovered_terminal_requests_no_idle_repaint() {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
 
@@ -1540,7 +1540,7 @@ mod tests {
                 time: Some(1.0 + f64::from(step) * 0.1),
                 ..Default::default()
             };
-            let out = crate::wall::ui::headless_pass(&ctx, raw, |ui| {
+            let out = crate::ui::headless_pass(&ctx, raw, |ui| {
                 let _ = panels.show(ui.ctx(), &wall, &described);
             });
             last_delay = out
@@ -1557,7 +1557,7 @@ mod tests {
     #[test]
     fn mounts_topbar_bar_buttons_and_all_six_panels_and_closes_on_escape() {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
 
@@ -1733,7 +1733,7 @@ mod tests {
         use wall_core::bus::{AgentRecord, AgentsSnapshot};
 
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("zsh"));
         wall.terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("coder"));
@@ -1866,7 +1866,7 @@ mod tests {
         use wall_core::input::KeyEvent;
 
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
         wall.set_now_ms(5_000.0);
@@ -1898,7 +1898,7 @@ mod tests {
         );
 
         let want = egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(0xe5, 0x53, 0x4b));
-        let full = crate::wall::ui::headless_pass(
+        let full = crate::ui::headless_pass(
             &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1931,7 +1931,7 @@ mod tests {
     #[test]
     fn termd_outage_notice_dismiss_button_clears_red_banner() {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
 
@@ -1999,11 +1999,11 @@ mod tests {
 
     #[test]
     fn panels_are_drawn_at_their_stored_size_and_an_edge_drag_resizes_them() {
-        use crate::wall::panels::resize::Grip;
+        use crate::panels::resize::Grip;
         use wall_core::dock::DOCK_WIDTHS;
 
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
         let mut now = 1.0;
@@ -2208,7 +2208,7 @@ mod tests {
     #[test]
     fn the_settings_window_shows_the_section_the_wall_holds_and_a_click_changes_it() {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         let mut panels = Panels::new();
         let mut now = 1.0;
@@ -2280,7 +2280,7 @@ mod tests {
         // Until 2026-11-28 a choice row took its chips' clicks and ran the option
         // highlighted already (the first, `tile`), whichever chip was clicked.
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("logs"));
         let grouped = wall.run("wall.group t1 t2").text;
@@ -2333,7 +2333,7 @@ mod tests {
         use wall_core::menu::{MenuTarget, TerminalPart};
 
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         let mut wall = test_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("logs"));
         wall.set_bus_snapshot(
@@ -2493,7 +2493,7 @@ mod tests {
         // `app.where` names the menu's target as a row or an agent.
         let described = wall.frame();
         let report =
-            crate::wall::script::format_where(&described, Point::new(0.0, 0.0), wall.platform());
+            wall_render::locate::format_where(&described, Point::new(0.0, 0.0), wall.platform());
         assert!(
             report.contains(&format!("menu agent:{target} at=")),
             "{report}"

@@ -499,7 +499,7 @@ mod tests {
             };
             let mut out = Vec::new();
             let state = &mut self.state;
-            let _ = crate::wall::ui::headless_pass(
+            let _ = crate::ui::headless_pass(
                 &self.ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, VIEW)),

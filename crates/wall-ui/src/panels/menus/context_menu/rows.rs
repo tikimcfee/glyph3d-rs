@@ -18,7 +18,7 @@ pub(super) fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area
     let _ = ctx;
     egui::Area::new(egui::Id::new("wall_context_menu"))
         .fixed_pos(top_left)
-        .order(crate::wall::panels::layer::POPUP)
+        .order(crate::panels::layer::POPUP)
         .constrain(false)
         .interactable(true)
 }

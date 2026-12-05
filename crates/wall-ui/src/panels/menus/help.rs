@@ -12,7 +12,7 @@ use wall_core::geom::Point;
 use wall_core::input::Platform;
 use wall_core::keymap::{search_help, HelpGroup};
 
-use crate::wall::panels::resize::{self, ResizeSpec, ResizeState};
+use crate::panels::resize::{self, ResizeSpec, ResizeState};
 
 // Opaque #0e1118 on linear-blended sRGB targets so bright terminal borders behind
 // the panel do not ghost through (`config/defaults.toml` [wall] panel_opacity note).
@@ -828,7 +828,7 @@ mod tests {
     ) -> (bool, Vec<String>, egui::FullOutput) {
         let mut out = Vec::new();
         let mut wants_keys = false;
-        let full = crate::wall::ui::headless_pass(ctx, raw, |root_ui| {
+        let full = crate::ui::headless_pass(ctx, raw, |root_ui| {
             wants_keys = show(root_ui.ctx(), state, input, &mut out);
         });
         (wants_keys, out, full)

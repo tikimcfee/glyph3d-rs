@@ -453,7 +453,7 @@ pub(crate) fn dock_buttons(
 /// `clear` background and write the rendered RGBA8 image to `path` using
 /// `egui_wgpu::Renderer`.
 pub fn render_egui_offscreen_to_png(
-    ctx: &crate::gpu::GpuContext,
+    ctx: &glyph_gpu::gpu::GpuContext,
     width: u32,
     height: u32,
     pixels_per_point: f32,
@@ -579,7 +579,7 @@ pub fn render_egui_offscreen_to_png(
             glyph_field::map_read(
                 device,
                 &slice,
-                crate::config::settings().gpu.wait_limit(),
+                glyph_config::settings().gpu.wait_limit(),
                 "wall panel offscreen readback",
             );
             let mapped = slice
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn gpu_renders_palette_and_sidebar_panels_to_png() {
-        let gpu = crate::gpu::test_device::context();
+        let gpu = glyph_gpu::gpu::test_device::context();
         let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
 
         let bus = BusSnapshot {

@@ -1369,7 +1369,7 @@ mod tests {
             let mut out = Vec::new();
             let mut full = ctx.run_ui(raw, |ui| {
                 egui::Area::new(panel_id)
-                    .order(crate::wall::panels::layer::CHROME)
+                    .order(crate::panels::layer::CHROME)
                     .fixed_pos(egui::pos2(0.0, 0.0))
                     .show(ui.ctx(), |ui| {
                         ui.allocate_exact_size(egui::vec2(600.0, 900.0), egui::Sense::click());
@@ -1390,7 +1390,7 @@ mod tests {
             let card = ctx
                 .layer_id_at(on_card)
                 .expect("the card is hit where no panel is");
-            assert_eq!(card.order, crate::wall::panels::layer::WORLD);
+            assert_eq!(card.order, crate::panels::layer::WORLD);
             assert_eq!(
                 ctx.layer_id_at(under_panel).map(|l| l.id),
                 Some(panel_id),
@@ -1401,24 +1401,24 @@ mod tests {
 
     #[test]
     fn renders_agent_view_cards_and_badge_over_wall_offscreen_to_png() {
-        let gpu = crate::gpu::test_device::context();
+        let gpu = glyph_gpu::gpu::test_device::context();
 
         let (width, height) = (1360u32, 820u32);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut wall_renderer = crate::wall::WallRenderer::new(
+        let mut wall_renderer = wall_render::WallRenderer::new(
             &gpu.device,
             &gpu.queue,
-            &crate::default_emoji_sheet(),
+            &glyph_text::default_emoji_sheet(),
             format,
-            crate::wall::WallStyle::default(),
+            wall_render::WallStyle::default(),
         );
 
         let placed =
-            crate::wall::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
-        let draws: Vec<crate::wall::TerminalDraw<'_>> = placed
+            wall_render::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
+        let draws: Vec<wall_render::TerminalDraw<'_>> = placed
             .iter()
             .take(1)
-            .map(|t| crate::wall::TerminalDraw {
+            .map(|t| wall_render::TerminalDraw {
                 id: t.id,
                 screen: &t.screen,
                 position: glam::Vec2::new(-52.0, 12.0),
@@ -1433,14 +1433,14 @@ mod tests {
                 frame_size: None,
             })
             .collect();
-        let paper = crate::wall::PaperStyle::default();
-        let wall_frame = crate::wall::WallFrame {
+        let paper = wall_render::PaperStyle::default();
+        let wall_frame = wall_render::WallFrame {
             paper: Some(&paper),
             terminals: &draws,
             shapes: &[],
             labels: &[],
         };
-        let camera = crate::wall::WallCamera::new(glam::Vec2::new(14.0, 0.0), 11.0);
+        let camera = wall_render::WallCamera::new(glam::Vec2::new(14.0, 0.0), 11.0);
 
         // Build 4 Agent View placements showcasing:
         // (1) Full 1.0x card with expanded diff + unread follow bar,
@@ -1509,14 +1509,14 @@ mod tests {
         });
         let color_view = texture.create_view(&Default::default());
         let depth_view =
-            crate::scene::create_depth(&gpu.device, crate::wall::WALL_DEPTH_FORMAT, width, height);
+            glyph_gpu::create_depth(&gpu.device, wall_render::WALL_DEPTH_FORMAT, width, height);
 
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("agent view preview encoder"),
             });
-        let target = crate::wall::WallTarget {
+        let target = wall_render::WallTarget {
             color_view: &color_view,
             depth_view: &depth_view,
             width,
@@ -1624,7 +1624,7 @@ mod tests {
         glyph_field::map_read(
             &gpu.device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "agent view preview readback",
         );
         let data = slice.get_mapped_range().expect("preview mapped");

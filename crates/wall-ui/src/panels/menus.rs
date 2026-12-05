@@ -18,8 +18,8 @@ mod tests {
         GroupLayout, MenuConfig, MenuGroup, MenuState, MenuTarget, MenuTerminal, TerminalPart,
     };
 
-    use crate::wall::camera::WallCamera;
-    use crate::wall::renderer::{
+    use wall_render::camera::WallCamera;
+    use wall_render::renderer::{
         TerminalDraw, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT,
     };
 
@@ -31,12 +31,12 @@ mod tests {
     /// verifies panel pixels, and writes `target/glyph-scratch/wall-panels-preview.png`.
     #[test]
     fn renders_context_menu_and_help_panel_over_wall_to_png() {
-        let ctx = crate::gpu::test_device::context();
+        let ctx = glyph_gpu::gpu::test_device::context();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut wall_renderer = WallRenderer::new(
             &ctx.device,
             &ctx.queue,
-            &crate::default_emoji_sheet(),
+            &glyph_text::default_emoji_sheet(),
             format,
             WallStyle::default(),
         );
@@ -46,7 +46,7 @@ mod tests {
         let width = 1280u32;
         let height = 800u32;
         let placed =
-            crate::wall::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
+            wall_render::test_pattern::build_overlapping_test_pattern(wall_renderer.metrics());
         let draws: Vec<TerminalDraw<'_>> = placed
             .iter()
             .map(|t| TerminalDraw {
@@ -232,7 +232,7 @@ mod tests {
             view_formats: &[],
         });
         let color_view = texture.create_view(&Default::default());
-        let depth_view = crate::scene::create_depth(&ctx.device, WALL_DEPTH_FORMAT, width, height);
+        let depth_view = glyph_gpu::create_depth(&ctx.device, WALL_DEPTH_FORMAT, width, height);
 
         let unpadded_bpr = width * 4;
         let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -261,7 +261,7 @@ mod tests {
             &mut encoder,
             &target,
             &camera,
-            &crate::wall::renderer::WallFrame {
+            &wall_render::renderer::WallFrame {
                 terminals: &draws,
                 ..Default::default()
             },
@@ -331,7 +331,7 @@ mod tests {
         glyph_field::map_read(
             &ctx.device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "wall panels preview readback",
         );
         let data = slice.get_mapped_range().expect("mapped");

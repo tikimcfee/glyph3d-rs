@@ -14,10 +14,9 @@ use winit::event::{MouseButton, TouchPhase};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey, SmolStr};
 
 mod chords;
-mod locate;
 
 pub use chords::{keys_for_typed_text, parse_key_chord};
-pub use locate::format_where;
+pub use wall_render::locate::format_where;
 
 /// Default interpolation step count for `app.drag` when omitted.
 pub const DEFAULT_DRAG_STEPS: usize = 12;

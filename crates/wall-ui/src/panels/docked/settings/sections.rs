@@ -159,7 +159,7 @@ pub(super) fn draw_section_list(
                         );
                         w + 8.0
                     });
-                    let galley = crate::wall::panels::layout_elided(
+                    let galley = crate::panels::layout_elided(
                         ui.painter(),
                         &title,
                         egui::FontId::monospace(12.5),

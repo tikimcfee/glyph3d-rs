@@ -1138,7 +1138,7 @@ mod tests {
             egui::vec2(viewport.0, viewport.1),
         ));
         let had_no_events = events.is_empty();
-        let mut full = crate::wall::ui::headless_pass(
+        let mut full = crate::ui::headless_pass(
             ctx,
             egui::RawInput {
                 screen_rect,
@@ -1152,7 +1152,7 @@ mod tests {
         );
         // Settle newly created `egui::Area` sizing passes on zero-event inspection frames.
         if had_no_events {
-            full = crate::wall::ui::headless_pass(
+            full = crate::ui::headless_pass(
                 ctx,
                 egui::RawInput {
                     screen_rect,
@@ -1319,7 +1319,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let full = crate::wall::ui::headless_pass(&ctx, raw, |root_ui| {
+        let full = crate::ui::headless_pass(&ctx, raw, |root_ui| {
             let mut unused = Vec::new();
             show(root_ui.ctx(), &mut state, &input, &mut unused);
         });
@@ -1360,7 +1360,7 @@ mod tests {
         );
 
         // Locate the notice's text rect so we click its `×` dismiss button just to the right of the text.
-        let full_notice = crate::wall::ui::headless_pass(
+        let full_notice = crate::ui::headless_pass(
             &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

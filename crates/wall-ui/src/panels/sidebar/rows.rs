@@ -1109,7 +1109,7 @@ mod tests {
             events: vec![egui::Event::PointerMoved(approve_rect.center())],
             ..egui::RawInput::default()
         };
-        let _ = crate::wall::ui::headless_pass(&ctx, hover_raw, |ui| {
+        let _ = crate::ui::headless_pass(&ctx, hover_raw, |ui| {
             show(ui.ctx(), &mut state, &input, &mut out);
         });
         assert!(

@@ -429,7 +429,7 @@ pub(crate) fn marked_layout_job(
 /// Runs two egui passes so `Area` and `ScrollArea` bounds settle before tessellation, then composites
 /// through `egui_wgpu::Renderer` on a `Rgba8UnormSrgb` offscreen texture.
 pub fn render_panel_to_png(
-    gpu: &crate::gpu::GpuContext,
+    gpu: &glyph_gpu::gpu::GpuContext,
     viewport: (u32, u32),
     pixels_per_point: f32,
     path: &Path,
@@ -579,7 +579,7 @@ pub fn render_panel_to_png(
     glyph_field::map_read(
         device,
         &slice,
-        crate::config::settings().gpu.wait_limit(),
+        glyph_config::settings().gpu.wait_limit(),
         "wall panel offscreen readback",
     );
     let data = slice.get_mapped_range().expect("panel readback not mapped");
@@ -622,7 +622,7 @@ mod tests {
             ("fleet", fleet::fleet_panel_bg()),
             ("settings", settings_panel_bg()),
             ("status", status_panel_bg()),
-            ("sidebar", crate::wall::panels::sidebar::PANEL_BG),
+            ("sidebar", crate::panels::sidebar::PANEL_BG),
             ("notice", NOTICE_BG),
             ("field", FIELD_BG),
         ] {
@@ -751,7 +751,7 @@ mod tests {
             .wall_names
             .insert("t1".to_string(), "main shell".to_string());
 
-        let gpu = crate::gpu::test_device::context();
+        let gpu = glyph_gpu::gpu::test_device::context();
         render_panel_to_png(&gpu, (1280, 820), 1.0, &out_path, |ctx| {
             let mut verbs = Vec::new();
             status::show(ctx, &mut status_state, &status_input, &mut verbs);
@@ -775,7 +775,7 @@ mod tests {
         use super::fleet::{
             self, test_fixtures::sample_work_and_data, FleetPanelInput, FleetPanelState,
         };
-        use crate::wall::panels::topbar::{self, TopbarInput, TopbarState};
+        use crate::panels::topbar::{self, TopbarInput, TopbarState};
 
         let probe_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -794,7 +794,7 @@ mod tests {
             return;
         }
 
-        let gpu = crate::gpu::test_device::context();
+        let gpu = glyph_gpu::gpu::test_device::context();
         let (work, data) = sample_work_and_data();
         let dock = dock_layout(&DockState {
             fleet_panel: Some(DockPanel::new(true, DockSide::Right)),

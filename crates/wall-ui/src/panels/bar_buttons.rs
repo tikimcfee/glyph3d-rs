@@ -552,11 +552,11 @@ fn paint_bar_button(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wall::ui::configure_wall_context;
+    use crate::ui::configure_wall_context;
 
     fn make_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        configure_wall_context(&ctx, &crate::config::settings().wall);
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
         ctx
     }
 
@@ -1001,7 +1001,6 @@ mod tests {
         assert!(delay_k_done >= Duration::from_secs(3600));
     }
 
-    #[cfg(feature = "wgpu")]
     #[test]
     fn gpu_renders_topbar_and_bar_buttons_preview_to_png() {
         use std::path::PathBuf;
@@ -1009,18 +1008,18 @@ mod tests {
         use glam::Vec2;
         use term_cells::{rgb, Cell, Screen};
 
-        use crate::wall::panels::topbar::{self, TopbarInput, TopbarState};
-        use crate::wall::{
+        use crate::panels::topbar::{self, TopbarInput, TopbarState};
+        use wall_render::{
             render_wall_to_png_with_overlay, TerminalDraw, WallCamera, WallFrame, WallRenderer,
             WallStyle,
         };
 
-        let gpu = crate::gpu::test_device::context();
+        let gpu = glyph_gpu::gpu::test_device::context();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut wall_renderer = WallRenderer::new(
             &gpu.device,
             &gpu.queue,
-            &crate::default_emoji_sheet(),
+            &glyph_text::default_emoji_sheet(),
             format,
             WallStyle::default(),
         );

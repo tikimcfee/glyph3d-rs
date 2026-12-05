@@ -460,7 +460,7 @@ mod test_support {
     ) -> (bool, Vec<String>, egui::FullOutput) {
         let mut out = Vec::new();
         let mut wants_keys = false;
-        let full = crate::wall::ui::headless_pass(ctx, raw, |root_ui| {
+        let full = crate::ui::headless_pass(ctx, raw, |root_ui| {
             wants_keys = show(root_ui.ctx(), state, input, &mut out);
         });
         (wants_keys, out, full)
