@@ -1286,9 +1286,10 @@ pub fn wall_ui_font_path() -> PathBuf {
 }
 
 /// Apply the wall's dark visual theme (sourced from `config/defaults.toml [wall]`)
-/// and install the monospace UI font (`assets/fonts/Cousine-Regular.ttf`) plus
-/// the symbol-complete fallback faces (`MesloLGS-NF-Mono.ttf`, `DejaVuSans.ttf`)
-/// from `glyph_font::default_font_chain` once onto `ctx`.
+/// and install the UI fonts once onto `ctx`: monospace is Cousine
+/// (`assets/fonts/Cousine-Regular.ttf`) backed by the symbol-complete faces
+/// (`MesloLGS-NF-Mono.ttf`, `DejaVuSans.ttf`) of `glyph_font::default_font_chain`;
+/// proportional is DejaVu Sans first, then Meslo and Cousine.
 /// Also usable in headless panel tests (`egui::Context::default()`).
 pub fn configure_wall_context(ctx: &egui::Context, wall: &WallSettings) {
     install_wall_fonts(ctx);
@@ -1296,6 +1297,13 @@ pub fn configure_wall_context(ctx: &egui::Context, wall: &WallSettings) {
 }
 
 fn install_wall_fonts(ctx: &egui::Context) {
+    if let Some(fonts) = wall_font_definitions() {
+        ctx.set_fonts(fonts);
+    }
+}
+
+/// The wall's egui fonts, or `None` when no bundled face could be read.
+fn wall_font_definitions() -> Option<egui::FontDefinitions> {
     let dir = wall_fonts_dir();
     // Mirrors `glyph_font::default_font_chain`: Cousine primary for crisp ASCII
     // metrics, backed by MesloLGS NF Mono and DejaVu Sans so keycap/modifier
@@ -1324,15 +1332,31 @@ fn install_wall_fonts(ctx: &egui::Context) {
         }
     }
     if loaded.is_empty() {
-        return;
+        return None;
     }
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+    // Monospace: Cousine, then Meslo and DejaVu for the symbols it lacks.
+    // Proportional (every label that names no family): DejaVu Sans first, so
+    // panel prose reads as UI text rather than terminal text, then Meslo for
+    // the keycap glyphs and Cousine last. Ids, paths, numbers and code ask for
+    // monospace explicitly (`FontId::monospace`, `RichText::monospace`).
+    let orders: [(egui::FontFamily, [&str; 3]); 2] = [
+        (
+            egui::FontFamily::Monospace,
+            ["wall_mono", "wall_meslo", "wall_dejavu"],
+        ),
+        (
+            egui::FontFamily::Proportional,
+            ["wall_dejavu", "wall_meslo", "wall_mono"],
+        ),
+    ];
+    for (family, order) in orders {
         let list = fonts.families.entry(family).or_default();
-        for (idx, name) in loaded.iter().enumerate() {
-            list.insert(idx, name.clone());
+        let ours = order.iter().filter(|n| loaded.iter().any(|l| l == *n));
+        for (idx, name) in ours.enumerate() {
+            list.insert(idx, (*name).to_owned());
         }
     }
-    ctx.set_fonts(fonts);
+    Some(fonts)
 }
 
 fn apply_wall_style(ctx: &egui::Context, wall: &WallSettings) {
@@ -1477,31 +1501,39 @@ pub fn show_debug_hud(ctx: &egui::Context, open: &mut bool, input: &DebugHudInpu
                 ui.label(egui::RichText::new("zoom").color(muted));
                 ui.label(
                     egui::RichText::new(format!("{:.2} px/u", input.camera_zoom))
+                        .monospace()
                         .color(accent)
                         .strong(),
                 );
                 ui.separator();
                 ui.label(egui::RichText::new("center").color(muted));
-                ui.label(format!(
-                    "({:.1}, {:.1})",
-                    input.camera_center.x, input.camera_center.y
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "({:.1}, {:.1})",
+                        input.camera_center.x, input.camera_center.y
+                    ))
+                    .monospace(),
+                );
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!("{}x{}", input.viewport.0, input.viewport.1))
+                        .monospace()
                         .color(muted),
                 );
             });
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("uploads").color(muted));
-                ui.label(format!(
-                    "drawn {} | uploaded {} | rows {} | writes {}",
-                    input.stats.terminals_drawn,
-                    input.stats.terminals_uploaded,
-                    input.stats.rows_uploaded,
-                    input.stats.write_calls,
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "drawn {} | uploaded {} | rows {} | writes {}",
+                        input.stats.terminals_drawn,
+                        input.stats.terminals_uploaded,
+                        input.stats.rows_uploaded,
+                        input.stats.write_calls,
+                    ))
+                    .monospace(),
+                );
             });
 
             ui.separator();
@@ -1523,14 +1555,17 @@ pub fn show_debug_hud(ctx: &egui::Context, open: &mut bool, input: &DebugHudInpu
                         for t in input.terminals {
                             let id_label = if t.focused {
                                 egui::RichText::new(format!("*{}", t.id))
+                                    .monospace()
                                     .color(accent)
                                     .strong()
                             } else {
-                                egui::RichText::new(format!(" {}", t.id))
+                                egui::RichText::new(format!(" {}", t.id)).monospace()
                             };
                             ui.label(id_label);
-                            ui.label(format!("{}x{}", t.cols, t.rows));
-                            ui.label(format!("{:.2}x", t.scale));
+                            ui.label(
+                                egui::RichText::new(format!("{}x{}", t.cols, t.rows)).monospace(),
+                            );
+                            ui.label(egui::RichText::new(format!("{:.2}x", t.scale)).monospace());
                             let title = if t.title.is_empty() {
                                 egui::RichText::new("(untitled)").color(muted)
                             } else if t.focused {
@@ -1656,6 +1691,20 @@ mod tests {
         );
         let c = color32_from_srgb([0.431, 0.906, 0.627, 1.0]);
         assert_eq!(c, egui::Color32::from_rgb(110, 231, 160));
+    }
+
+    #[test]
+    fn panel_text_is_sans_and_code_stays_mono() {
+        let fonts = wall_font_definitions().expect("bundled wall fonts");
+        let first = |f: egui::FontFamily| fonts.families[&f][..3].to_vec();
+        assert_eq!(
+            first(egui::FontFamily::Proportional),
+            ["wall_dejavu", "wall_meslo", "wall_mono"]
+        );
+        assert_eq!(
+            first(egui::FontFamily::Monospace),
+            ["wall_mono", "wall_meslo", "wall_dejavu"]
+        );
     }
 
     /// Verifies egui-wgpu renders an opaque dark `egui::Color32` accurately onto
