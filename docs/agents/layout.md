@@ -119,6 +119,28 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     feature only the host-side budget and the offscreen size remain. The repo
     prefetch is no longer in `GpuContext`: `main.rs` owns it and hands it to
     `SceneLoad::with_prefetch`.
+  - `crates/glyph-scene-data` — the engine's plain data records, lifted out of
+    `native/src/` and re-exported as `crate::scene_data`, `crate::layout::types`,
+    `crate::views` and `crate::seam` (and re-exported at the original
+    `glyph_scene`, `cli` and `library` paths): `instance` (`GlyphInstance`,
+    `GroupRow`, `FrameUniform`, `Params`), `cull` (`BlockCull`, `SegCull`,
+    `BackdropInst`, cull padding constants), `tint` (`seg_tint`, `SegTintAccum`,
+    `srgb_to_linear_table`), `mesh` (`MeshVertex`, `MeshInstance`, `UnitMesh`,
+    `FaceSpec`, `face_instance`), `pick` (`PickFileInfo`, `PickContext`,
+    `PickCommand`, `PickGlyph`, `PickHit`), `verb` (`Page`, `FormCmd`,
+    `LibraryVerb`, `Verb`, `VERB_HEADS`, `parse_verb`), `frame` (`EnvUniform`,
+    `UploadCost`, `RegionInstance`, `RegionParams`, `RegionCost`, `ChunkRanges`,
+    `FrameSelection`, `FrameCosts`, `FrameData`), `layout_types` (`GlyphRecord`,
+    `ItemParams`, `GlyphArena`, `BackendOutput`, `BackendPhases`, `RepoFile`,
+    `EmittedSlots`, `LayoutGlyphs`, `VerifyLayout`, `compact_records_into`,
+    `diff_backends`), `views` (`Views`, `View`), and `seam` (provider envelopes,
+    fold normalization, content-hash versioning). Pure host data — no `wgpu`
+    feature; depends only on `glyph-text` (bare), `glyph-config` (bare),
+    `glyph-field` (bare), `glyph-scene-graph`, `bytemuck`, `encase`, `glam`,
+    and `memchr`. Must not depend on `wgpu`, `winit`, `egui`, `clap`, `bevy_*`,
+    `glyph_scene`, layout dispatch, `repo`, `library` or `agents`.
+    `text_scene::StagedText` stays in `native` because it carries
+    `LayoutController`.
   - `crates/wall-render` — the terminal wall's render set, lifted out of
     `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji

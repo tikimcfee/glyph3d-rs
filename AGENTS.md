@@ -138,6 +138,12 @@ The full map, with each crate's history and contracts, is
     `settings()`. `glyph-text` only (wgpu behind a feature).
   - `glyph-gpu`: `GpuContext`, the memory budget, `create_depth`, the test
     device. No scene, layout, window or egui; bare without its `wgpu` feature.
+  - `glyph-scene-data`: the engine's plain records (`GlyphInstance`, `GroupRow`,
+    `FrameUniform`, `Params`, `BlockCull`/`SegCull`, `SegTintAccum`,
+    `MeshInstance`/`FaceSpec`/`face_instance`, pick records, `Verb`/`parse_verb`,
+    `FrameData`, `layout_types`, `views`, `seam`). `glyph-text`, `glyph-config`,
+    `glyph-field` and `glyph-scene-graph` only: no wgpu, winit, egui, clap,
+    scene, layout engine, repo, library or agents.
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
     dependencies: no emulator, socket, window or GPU.
