@@ -26,9 +26,12 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
   `GlyphSource` and offscreen goldens). `WallAgents`, the background
   `agent-feed` coordinator, lives in `crates/wall-agents` (2026-12-05), which
-  `native/src/wall/agents/` re-exports beside the two parts that stay native:
-  the egui Agent View panel bridge (`WallAgentsPanel`, `egui-ui`) and
-  `options_from_launch_config`. In `native/src/wall/`, `windowed` adds `app/` (winit event loop joining `Wall`,
+  `native/src/wall/agents/` re-exports beside `options_from_launch_config`,
+  which stays native; its egui Agent View panel bridge (`WallAgentsPanel`) is
+  `wall-app`'s. The shell lives in `crates/wall-app` (2026-12-05), which
+  native's `windowed` turns on and `native/src/wall.rs` re-exports, so
+  `native/src/wall/` is left with `wall.rs`'s re-exports and `agents/`
+  (re-exports and `launch.rs`). It holds `app/` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`: `mod.rs` holds `App`
   and the event dispatch, and `pointer`, `keyboard`, `clipboard`, `lifecycle`,
   `effects`, `control`, `pump`, `frame` and `scripted` one job each,
@@ -38,8 +41,9 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   (keypress-to-glyph timing and each frame's phases, `app.latency`,
   2026-11-28), `script/` (`app.*` synthetic input/clipboard/screenshot/state
   verbs: `mod.rs` parses them, `chords` key chords and typed text;
-  `app.where`'s report is `wall_render::locate`, re-exported here), and
-  `session`. The egui layer lives in `crates/wall-ui` (2026-12-05), which
+  `app.where`'s report is `wall_render::locate`, re-exported here),
+  `session`, `run_mode`, `focus_publish`, and, under `egui-ui`,
+  `agents_panel`. The egui layer lives in `crates/wall-ui` (2026-12-05), which
   `egui-ui` turns on and `native/src/wall.rs` re-exports as `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
@@ -184,8 +188,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `agent` CLI. Depends on `agent-feed`, `wall-core`, `term-session`, `log`,
     `serde_json` and (unix) `libc`: must not depend on a window, GPU, egui,
     the engine or native's launch config. The egui bridge (`WallAgentsPanel`,
-    whose panel state `App` owns) and `options_from_launch_config` stay in
-    `native/src/wall/agents/`.
+    whose panel state `App` owns) is `crates/wall-app`'s `agents_panel`;
+    `options_from_launch_config` stays in `native/src/wall/agents/`.
   - `crates/wall-ui` (2026-12-05) — the wall's egui layer, lifted out of
     `native/src/wall/` and re-exported by `native/src/wall.rs` as `ui`,
     `panels` and `mount` (only under native's `egui-ui`, which makes it an
@@ -200,8 +204,25 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `wall-render`, `wall-core`, `glyph-config`, `glyph-gpu`, `glyph-field`,
     egui, winit and wgpu: must not depend on the shell (`app`, `window`,
     `script`, `keys`, `session`, `perf`, `latency`), the engine or
-    `wall-agents`. The egui bridge for `WallAgents` (`WallAgentsPanel`) stays
-    in `native/src/wall/agents/`.
+    `wall-agents`. The egui bridge for `WallAgents` (`WallAgentsPanel`) is
+    `crates/wall-app`'s.
+  - `crates/wall-app` (2026-12-05) — the wall's shell, lifted out of
+    `native/src/wall/` and re-exported by `native/src/wall.rs` (under
+    native's `windowed`, which makes it an optional dependency with default
+    features off; native's `egui-ui` turns on `wall-app/egui-ui`): `app/`
+    (`App`, the winit event loop and `run`; `mod.rs` the dispatch, then
+    `pointer`, `keyboard`, `clipboard`, `lifecycle`, `effects`, `control`,
+    `pump`, `frame`, `scripted`), `window/` (`mod.rs` and `placement`),
+    `script/` (`mod.rs` and `chords`), `keys`, `session`, `perf`, `latency`,
+    `run_mode`, `focus_publish`, `wake`, and `agents_panel`
+    (`WallAgentsPanel`). Its `egui-ui` feature (default) brings in `wall-ui`
+    and egui; off, the windowed rung holds `wall-app` without them. It never
+    reads the launch config: `WallOptions::agent_options`, a one-shot builder
+    `main.rs` supplies, gives `open` the agent feeds' options after the
+    first frame. Depends on `wall-render`, `wall-core`, `wall-agents`,
+    `wall-control`, `wall-history`, `term-session`, `term-cells`, the glyph
+    foundation crates, winit, wgpu and arboard: must not depend on the
+    engine or native's CLI or launch config.
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
   UI-free (the note `definition-engine-root`): a definition-run is a passage,
   the words selected in it (a tap's byte resolves to its word), their

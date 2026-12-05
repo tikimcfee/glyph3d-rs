@@ -53,7 +53,7 @@ agents read; open them when the work touches them:
 ## The terminal wall (`native/src/wall/`, 2026-11-26)
 
 A bare `glyph3d-native` run (or `--wall`) opens the terminal wall rather than a
-3D `GlyphScene`. Four seams meet in `native/src/wall/app/` (`mod.rs` holds `App`
+3D `GlyphScene`. Four seams meet in `crates/wall-app/src/app/` (`mod.rs` holds `App`
 and dispatches winit's events to the files beside it, one job each: `pointer`,
 `keyboard`, `clipboard`, `lifecycle`, `effects`, `control`, `pump`, `frame`,
 `scripted`), and none of them imports the others' internals:

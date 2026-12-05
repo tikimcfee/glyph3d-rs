@@ -177,12 +177,18 @@ The full map, with each crate's history and contracts, is
     agents or panels; wgpu only behind its `wgpu` feature.
   - `wall-agents`: the wall's rmuxai integration (`WallAgents`, its feed
     worker, fleet projections, verbs and actions). `agent-feed`, `wall-core`,
-    `term-session`: no window, GPU, egui or engine. The egui panel bridge and
-    the launch-config options stay in `native/src/wall/agents/`.
+    `term-session`: no window, GPU, egui or engine. Its egui panel bridge is
+    `wall-app`'s; the launch-config options stay in `native/src/wall/agents/`.
   - `wall-ui`: the wall's egui layer (`ui`: `WallUi`, the `F1` HUD and the
     composite pass with `wall_ui_composite.wgsl`; `panels/`; `mount`). Built
     only under native's `egui-ui`. No shell (`app`, `window`, `script`, keys,
     sessions), no engine, no `wall-agents`.
+  - `wall-app`: the wall's shell (`app/`: `App` and the winit event loop;
+    `window/`, `script/`, `keys`, `session`, `perf`, `latency`, `run_mode`,
+    `focus_publish`, `wake`; `agents_panel` under its `egui-ui` feature).
+    Built under native's `windowed`, with `wall-ui` and egui only under
+    `egui-ui`. No engine and no launch config: `main.rs` hands it the agent
+    options' builder (`WallOptions::agent_options`).
 - `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
   `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets

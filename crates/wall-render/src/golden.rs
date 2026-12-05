@@ -46,7 +46,7 @@ use super::replay::replay_screen;
 #[cfg(feature = "wgpu")]
 use super::shapes::Shape;
 
-/// Cell height in world units, matching `native/src/wall/app.rs` (`WORLD_CELL_HEIGHT`).
+/// Cell height in world units, matching `crates/wall-app/src/app/mod.rs` (`WORLD_CELL_HEIGHT`).
 #[cfg(feature = "wgpu")]
 const WORLD_CELL_HEIGHT: f32 = 2.4;
 

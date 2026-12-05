@@ -1,4 +1,4 @@
-//! Window-facing [`Sessions`] collection and [`News`] events matching `native/src/wall/app.rs`'s
+//! Window-facing [`Sessions`] collection and [`News`] events matching `crates/wall-app/src/app/`'s
 //! seam (`out/wall-port/briefs/S-term-session.md`).
 //!
 //! Each adopted or spawned terminal runs its [`glyph_vt::Vt`] emulator on its own background OS

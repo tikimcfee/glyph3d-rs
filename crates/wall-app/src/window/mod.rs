@@ -1,4 +1,4 @@
-//! Window lifecycle for the native wall (`native/src/wall/app/`).
+//! Window lifecycle for the native wall (`crates/wall-app/src/app/`).
 //!
 //! Keeps OS window citizenship out of `app.rs` so the main event bridge stays
 //! compact and pure lifecycle logic can be unit-tested without opening a real

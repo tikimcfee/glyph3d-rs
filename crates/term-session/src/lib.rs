@@ -4,7 +4,7 @@
 //! (pure-Rust Ghostty VT emulator producing [`term_cells::Screen`] grids), and [`wall_core`]'s
 //! input/mode types without any window or GPU dependency:
 //! - [`Sessions`] and [`News`] provide the exact window-facing seam consumed by
-//!   `native/src/wall/app.rs` (`open`, `list`, `ids`, `adopt`, `spawn`, `screen`, `text`, `pump`,
+//!   `crates/wall-app/src/app/` (`open`, `list`, `ids`, `adopt`, `spawn`, `screen`, `text`, `pump`,
 //!   `kill`, `resize`, `key`, `paste`, `mouse`, `scroll`, `repaint`), keeping a window-owned
 //!   `front_screen` per terminal swapped at `pump()` so `screen(id)` returns `&Screen` for the
 //!   duration of a frame with zero locking.

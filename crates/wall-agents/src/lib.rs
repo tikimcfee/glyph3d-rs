@@ -29,7 +29,7 @@
 //!    deduplicated message edges to [`Wall::set_bus_snapshot`] / [`Wall::note_message`], folds
 //!    queued session lists and transcript pages/lines into [`AgentViews`], dispatches outbound
 //!    effects to the worker or `Wall`, and returns `true` iff any bus or Agent View state changed.
-//! 4. **The egui frame bridge lives in the wall's host** (`native/src/wall/agents/egui.rs`, under
+//! 4. **The egui frame bridge lives in the wall's host** (`crates/wall-app/src/agents_panel.rs`, under
 //!    its `egui-ui` feature): it builds the Agent View panel's input from
 //!    [`WallAgents::views_host`] and [`WallAgents::views`] in egui logical points, and applies
 //!    the panel's side outputs (`take_clicked_focus_id` -> `terminal.focus`,
