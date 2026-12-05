@@ -2822,6 +2822,8 @@ struct UsageHost<'a> {
     note: &'a str,
     warn: bool,
     reachable: bool,
+    /// Made up for lines before any host header: it has no header row.
+    headless: bool,
     loose: Vec<&'a FleetUsageLine>,
     sources: Vec<UsageSource<'a>>,
 }
@@ -2835,7 +2837,7 @@ struct UsageSource<'a> {
 }
 
 /// The Usage tab's flat lines, grouped into hosts and their sources (a line
-/// before any host header goes to a nameless host).
+/// before any host header goes to a headless host).
 fn group_usage(lines: &[FleetUsageLine]) -> Vec<UsageHost<'_>> {
     let mut hosts: Vec<UsageHost<'_>> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -2852,6 +2854,7 @@ fn group_usage(lines: &[FleetUsageLine]) -> Vec<UsageHost<'_>> {
                 note,
                 warn: *warn,
                 reachable: *reachable,
+                headless: false,
                 loose: Vec::new(),
                 sources: Vec::new(),
             });
@@ -2864,6 +2867,7 @@ fn group_usage(lines: &[FleetUsageLine]) -> Vec<UsageHost<'_>> {
                 note: "",
                 warn: false,
                 reachable: true,
+                headless: true,
                 loose: Vec::new(),
                 sources: Vec::new(),
             });
@@ -2895,16 +2899,48 @@ fn usage_level_color(level: FleetUsageLevel) -> egui::Color32 {
 /// The narrowest a Usage card gets before the grid drops a column.
 const USAGE_CARD_MIN_W: f32 = 240.0;
 
+/// The title of the card for a host's lines before its first heading: "notes"
+/// when that is all they are, else "general".
+fn loose_card_title(lines: &[&FleetUsageLine]) -> &'static str {
+    if lines
+        .iter()
+        .all(|l| matches!(l, FleetUsageLine::Note { .. }))
+    {
+        "notes"
+    } else {
+        "general"
+    }
+}
+
 /// A card of usage lines: limits as rows with bars, items as rows, notes as
 /// prose. Lines the filter `needle` rejects are left out; `None` when the
-/// filter left nothing and the title does not match it either.
-fn usage_card(title: &str, summary: &str, lines: &[&FleetUsageLine], needle: &str) -> Option<Card> {
-    let mut card = Card::new(clean_single_line(title, 64));
+/// filter left nothing and the title does not match it either (a made-up
+/// title, `title_is_data` false, never matches). The status stripe is the
+/// worst of all its limits, filtered out or not.
+fn usage_card(
+    title: &str,
+    title_is_data: bool,
+    summary: &str,
+    lines: &[&FleetUsageLine],
+    needle: &str,
+) -> Option<Card> {
+    let mut card = Card::new(clean_single_line(title, 96));
     if !summary.is_empty() {
-        card = card.subtitle(clean_single_line(summary, 48));
+        card = card.subtitle(clean_single_line(summary, 96));
     }
-    let mut worst: Option<FleetUsageLevel> = None;
-    let mut matched = needle.is_empty() || title.to_ascii_lowercase().contains(needle);
+    let worst = lines
+        .iter()
+        .filter_map(|l| match l {
+            FleetUsageLine::Limit { level, .. } => Some(*level),
+            _ => None,
+        })
+        .max_by_key(|level| match level {
+            FleetUsageLevel::Ok => 0,
+            FleetUsageLevel::Warn => 1,
+            FleetUsageLevel::Over => 2,
+        });
+    let mut matched =
+        needle.is_empty() || (title_is_data && title.to_ascii_lowercase().contains(needle));
     for line in lines {
         match line {
             FleetUsageLine::Limit {
@@ -2919,15 +2955,6 @@ fn usage_card(title: &str, summary: &str, lines: &[&FleetUsageLine], needle: &st
                     continue;
                 }
                 matched = true;
-                worst = Some(match (worst, *level) {
-                    (Some(FleetUsageLevel::Over), _) | (_, FleetUsageLevel::Over) => {
-                        FleetUsageLevel::Over
-                    }
-                    (Some(FleetUsageLevel::Warn), _) | (_, FleetUsageLevel::Warn) => {
-                        FleetUsageLevel::Warn
-                    }
-                    _ => FleetUsageLevel::Ok,
-                });
                 let color = usage_level_color(*level);
                 let when = [resets.as_str(), resets_in.as_str()]
                     .into_iter()
@@ -2936,7 +2963,7 @@ fn usage_card(title: &str, summary: &str, lines: &[&FleetUsageLine], needle: &st
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let mut row = CardRow::new(clean_single_line(label, 64))
-                    .value(clean_single_line(value, 48))
+                    .value(clean_single_line(value, 96))
                     .value_color(color)
                     .bar(*share, color);
                 if !when.is_empty() {
@@ -2958,7 +2985,7 @@ fn usage_card(title: &str, summary: &str, lines: &[&FleetUsageLine], needle: &st
                 matched = true;
                 card = card.row(
                     CardRow::new(clean_single_line(name, 64))
-                        .value(clean_single_line(value, 48))
+                        .value(clean_single_line(value, 96))
                         .value_color(BLUE_ACCENT)
                         .detail(clean_single_line(detail, 96)),
                 );
@@ -3007,7 +3034,7 @@ fn show_usage_tab(
     for host in group_usage(&input.data.usage) {
         let key = format!("usage:{}", host.name);
         let collapsed = state.collapsed_hosts.contains(&key);
-        if !host.name.is_empty() {
+        if !host.headless {
             let arrow = if collapsed { "▸" } else { "▾" };
             let fg = if !host.reachable {
                 ERR_RED
@@ -3045,12 +3072,14 @@ fn show_usage_tab(
         }
         let mut cards = Vec::new();
         if !host.loose.is_empty() {
-            if let Some(c) = usage_card("notes", "", &host.loose, &needle) {
+            let title = loose_card_title(&host.loose);
+            if let Some(c) = usage_card(title, false, "", &host.loose, &needle) {
                 cards.push(c);
             }
         }
         for source in &host.sources {
-            if let Some(c) = usage_card(source.title, source.summary, &source.lines, &needle) {
+            if let Some(c) = usage_card(source.title, true, source.summary, &source.lines, &needle)
+            {
                 cards.push(c);
             }
         }
@@ -3393,7 +3422,7 @@ mod tests {
             limit("session", 0.37, FleetUsageLevel::Ok),
             limit("week · all models", 0.94, FleetUsageLevel::Warn),
             FleetUsageLine::Item {
-                name: "extra-usage credits".to_string(),
+                name: "extra-usage credits for the shared organisation pool".to_string(),
                 value: "$0.00 / $200.00".to_string(),
                 detail: "off".to_string(),
             },
@@ -3433,6 +3462,100 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_cards_stripe_counts_the_limits_the_filter_hides() {
+        let lines = usage_lines();
+        let hosts = group_usage(&lines);
+        let claude = &hosts[0].sources[0];
+        let card = |needle: &str| {
+            usage_card(claude.title, true, claude.summary, &claude.lines, needle)
+                .expect("a row matches")
+        };
+        assert_eq!(card("").status_color(), Some(AMBER));
+        // Only the Ok "session" row is left, but the hidden week limit is Warn.
+        assert_eq!(card("session").status_color(), Some(AMBER));
+    }
+
+    #[test]
+    fn a_hosts_loose_lines_card_is_named_for_them_and_its_name_is_no_match() {
+        let note = FleetUsageLine::Note {
+            text: "figures from llm-exp".to_string(),
+            bad: false,
+        };
+        let item = FleetUsageLine::Item {
+            name: "tokens".to_string(),
+            value: "1,204".to_string(),
+            detail: String::new(),
+        };
+        assert_eq!(loose_card_title(&[&note]), "notes");
+        let mixed = [&note, &item];
+        assert_eq!(loose_card_title(&mixed), "general");
+        let items = [&item];
+        assert!(usage_card("general", false, "", &items, "").is_some());
+        assert!(usage_card("general", false, "", &items, "tokens").is_some());
+        assert!(usage_card("general", false, "", &items, "general").is_none());
+        // A source's own title is data and matches.
+        assert!(usage_card("general", true, "", &items, "general").is_some());
+    }
+
+    #[test]
+    fn a_host_with_an_empty_name_keeps_its_header() {
+        let lines = vec![
+            FleetUsageLine::Note {
+                text: "before any host".to_string(),
+                bad: false,
+            },
+            FleetUsageLine::Host {
+                name: String::new(),
+                note: "unreachable: didn't answer".to_string(),
+                warn: false,
+                reachable: false,
+            },
+        ];
+        let hosts = group_usage(&lines);
+        assert_eq!(
+            hosts.iter().map(|h| h.headless).collect::<Vec<_>>(),
+            [true, false]
+        );
+
+        let ctx = make_ctx();
+        let (work, mut data) = sample_work_and_data();
+        data.usage = lines;
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Usage,
+            ..FleetPanelPlacement::default()
+        };
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: None,
+            platform: Platform::Mac,
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        let out = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+            let _ = show(ctx, &mut state, &input, &mut verbs);
+        });
+        let shown: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for want in ["▾ ", "unreachable: didn't answer", "before any host"] {
+            assert!(shown.iter().any(|t| t == want), "no {want:?} in {shown:?}");
+        }
+    }
+
+    #[test]
     fn the_usage_tab_shows_one_card_per_source_with_every_datum() {
         let ctx = make_ctx();
         let (work, mut data) = sample_work_and_data();
@@ -3457,7 +3580,8 @@ mod tests {
             )),
             platform: Platform::Mac,
         };
-        let texts = |state: &mut FleetPanelState| -> Vec<(String, egui::Rect)> {
+        // Each text drawn: its whole text, where its ink lands, and whether it was elided.
+        let texts = |state: &mut FleetPanelState| -> Vec<(String, egui::Rect, bool)> {
             let mut verbs = Vec::new();
             let out = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
                 let _ = show(ctx, state, &input, &mut verbs);
@@ -3465,16 +3589,19 @@ mod tests {
             out.shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::epaint::Shape::Text(t) => {
-                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
-                    }
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect(),
+                        t.galley.elided,
+                    )),
                     _ => None,
                 })
                 .collect()
         };
         let mut state = FleetPanelState::default();
         let shown = texts(&mut state);
-        let has = |t: &str| shown.iter().find(|(s, _)| s == t).map(|(_, r)| *r);
+        let has = |t: &str| shown.iter().find(|(s, _, _)| s == t).map(|(_, r, _)| *r);
+        let elided = |t: &str| shown.iter().any(|(s, _, e)| s == t && *e);
         for want in [
             "▾ hub",
             "llm-exp fetched 11:58am",
@@ -3486,7 +3613,7 @@ mod tests {
             "37%",
             "resets 2:13pm · in 2h 13m",
             "week · all models",
-            "extra-usage credits",
+            "extra-usage credits for the shared organisation pool",
             "$0.00 / $200.00",
             "off",
             "glm · pro",
@@ -3506,21 +3633,26 @@ mod tests {
             assert!((a.min.y - b.min.y).abs() < 3.0, "{a:?} {b:?}");
             assert!(b.min.x > a.max.x, "{a:?} {b:?}");
         }
-        // Every value is whole and right of its key, inside the panel.
+        // Every value and subtitle is whole, right of its key or title, and
+        // inside its card (left of the next card), even beside a long key.
         for (key, value) in [
+            ("claude · max", "peak 94%"),
             ("session", "37%"),
-            ("extra-usage credits", "$0.00 / $200.00"),
+            (
+                "extra-usage credits for the shared organisation pool",
+                "$0.00 / $200.00",
+            ),
         ] {
             let (k, v) = (has(key).unwrap(), has(value).unwrap());
+            assert!(!elided(value), "{value} elided beside {key}");
             assert!(v.min.x > k.max.x, "{key} {k:?} {value} {v:?}");
-            assert!(v.width() > 15.0, "{value} elided: {v:?}");
-            assert!(v.max.x <= 1280.0, "{value} {v:?}");
+            assert!(v.max.x < glm.min.x, "{value} {v:?} past its card");
         }
 
         // The filter keeps a card with a matching row and drops the rest.
         state.filter = "weekly".to_string();
         let shown = texts(&mut state);
-        let names: Vec<&str> = shown.iter().map(|(s, _)| s.as_str()).collect();
+        let names: Vec<&str> = shown.iter().map(|(s, _, _)| s.as_str()).collect();
         assert!(names.contains(&"glm · pro"), "{names:?}");
         assert!(!names.contains(&"claude · max"), "{names:?}");
         // The notes card keeps its prose, as the tab did before cards.

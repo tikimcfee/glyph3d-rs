@@ -153,6 +153,11 @@ impl Card {
         self
     }
 
+    /// The status stripe's colour, if any.
+    pub fn status_color(&self) -> Option<egui::Color32> {
+        self.status
+    }
+
     /// Whether the card has anything under its title.
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.actions.is_empty()
@@ -232,48 +237,45 @@ impl Card {
 }
 
 fn title_row(ui: &mut egui::Ui, title: &str, color: egui::Color32, subtitle: &str) {
+    let title = egui::RichText::new(title)
+        .font(egui::FontId::proportional(TITLE_PX))
+        .strong()
+        .color(color);
+    let subtitle = (!subtitle.is_empty()).then(|| {
+        egui::RichText::new(subtitle)
+            .font(egui::FontId::proportional(DETAIL_PX))
+            .color(MUTED)
+    });
+    pair_row(ui, title, subtitle);
+}
+
+/// A line with `left` at its start and `right` at its end. The right side is
+/// laid out first and wins: the left truncates into the width left over (the
+/// whole text shows on hover), so a long key never pushes its value out of
+/// the card.
+fn pair_row(ui: &mut egui::Ui, left: egui::RichText, right: Option<egui::RichText>) {
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .font(egui::FontId::proportional(TITLE_PX))
-                .strong()
-                .color(color),
-        );
-        if !subtitle.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(subtitle)
-                            .font(egui::FontId::proportional(DETAIL_PX))
-                            .color(MUTED),
-                    )
-                    .truncate(),
-                );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(right) = right {
+                ui.add(egui::Label::new(right).truncate());
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(left).truncate());
             });
-        }
+        });
     });
 }
 
 fn show_row(ui: &mut egui::Ui, row: &CardRow, inner_w: f32) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(&row.key)
-                .font(egui::FontId::proportional(KEY_PX))
-                .color(DESC_TEXT),
-        );
-        if !row.value.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&row.value)
-                            .font(egui::FontId::monospace(VALUE_PX))
-                            .color(row.value_color),
-                    )
-                    .truncate(),
-                );
-            });
-        }
+    let key = egui::RichText::new(&row.key)
+        .font(egui::FontId::proportional(KEY_PX))
+        .color(DESC_TEXT);
+    let value = (!row.value.is_empty()).then(|| {
+        egui::RichText::new(&row.value)
+            .font(egui::FontId::monospace(VALUE_PX))
+            .color(row.value_color)
     });
+    pair_row(ui, key, value);
     if let Some((fraction, color)) = row.bar {
         draw_bar(ui, inner_w, fraction, color);
     }
