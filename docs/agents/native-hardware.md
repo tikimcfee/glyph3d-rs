@@ -11,7 +11,7 @@ mode, indirect-draw support, the Metal `first_instance` workaround in
 those and is not used for any of them. (The one `#[cfg(target_os = "macos")]`
 axis in the tree is the unified-memory slot allocation below: it reaches the
 Metal HAL, which exists only there.) `--gpu-key` prints the golden-set key
-(`backend-vendor`), `--gpu-profile` the full record; root `AGENTS.md` § pixel-ab
+(`backend-vendor`), `--gpu-profile` the full record; `docs/agents/checks.md` § pixel-ab
 says how the build tool uses both. `--present-mode fifo|mailbox|immediate` is
 windowed-only and rides on the FPS line, because under Fifo that figure is the
 display's refresh (75 on the first Linux box) and not a fact about the renderer.

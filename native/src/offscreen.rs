@@ -57,7 +57,7 @@ pub fn run_scene(
     // copy) under the deterministic oracle driver — the live-display-free
     // proof of the shader path. The readback below swizzles BGRA→RGBA so the
     // PNG compares directly against the Rgba baselines. Default (unset)
-    // behavior is byte-identical to before; documented in AGENTS.md.
+    // behavior is byte-identical to before; documented in docs/agents/native-env-vars.md.
     let shader_composite = std::env::var_os("GLYPH_L3_SHADER_COMPOSITE").is_some();
     // sRGB target so the PNG bytes are display-ready sRGB values straight
     // out of readback (no manual gamma pass needed).

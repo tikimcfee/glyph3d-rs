@@ -21,14 +21,14 @@ the checks themselves (what each gate runs and cannot see) live in the root
 
 ## 4. Testing
 - `pixi run test` (`cargo nextest run --workspace`) is fine for a fast manual loop.
-- Green means `cargo glyph test`, never `cargo build`. `cargo glyph test rust` covers the compiler, lints, docs, orphan modules and tests but no pixels; `cargo glyph test render` is the golden check. The testing skill (`.agents/skills/glyph-engine-testing/SKILL.md`) has the procedure.
+- Green means the landing check root `AGENTS.md` names for the work (wall and UI work: the recorded `glyph3d-rs-check`, plus the gates it lists for a final round; anything else: `cargo glyph test`), never `cargo build`. `cargo glyph test rust` covers the compiler, lints, docs, orphan modules and tests but no pixels; `cargo glyph test render` is the golden check. The testing skill (`.agents/skills/glyph-engine-testing/SKILL.md`) has the procedure.
 
 ## 5. Tooling
 - `pixi.toml` is the one tool declaration (`docs/agents/build-and-tools.md` § Tools); Rust and rust-analyzer are per host. The entry point is `cargo glyph` (`build.toml` declares every gate); pixi tasks are thin doors onto it. Do not add new ad-hoc shell entry points or `wasm-pack` workflows: a new check is a gate in `build.toml` (several existing gates are `tools/*.sh` scripts the runner calls).
 
 ## 6. Style
-- **Format**: Do not mass-reformat existing code with `cargo fmt`. Match the local style of the file you're editing.
-- **Comments**: Comments must explain WHY (empirical findings, bug history, invariants), not what the code does. Do NOT add stage letters (`// Stage M: ...`): that convention is retired (root `AGENTS.md` § Vocabulary). Name the substance and date it ("since the layout seam", "C28, 2026-10-10"); existing stage tags are archaeology, replaced by the substance when you touch them.
+- **Format**: the tree is `cargo fmt`-clean, and `cargo fmt --all --check` is part of the landing check.
+- **Comments**: Comments must explain WHY (empirical findings, bug history, invariants), not what the code does. Do NOT add stage letters (`// Stage M: ...`): that convention is retired (`docs/agents/fences-and-vocabulary.md` § Vocabulary). Name the substance and date it ("since the layout seam", "C28, 2026-10-10"); existing stage tags are archaeology, replaced by the substance when you touch them.
 
 ## 7. Descriptive Naming over Terse Density
 - **No Cryptic Abbreviations**: Low-level systems and GPU programming is not an excuse for variable density. Use clear, self-documenting full names:

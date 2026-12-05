@@ -57,7 +57,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   always had. Step 2 (2026-10-11) made `--render-file` a one-item repo load
   (`repo::load_file`: HyperLayout, the shared colourisers, with `--copies
   N` as N views over the one buffer, tiled); it moved the pixels of `text`,
-  `emoji` and `emoji-cluster`, adopted on vulkan-nvidia (pixel-ab, below).
+  `emoji` and `emoji-cluster`, adopted on vulkan-nvidia (pixel-ab, `checks.md`).
   Step 3 (2026-10-31) deleted the crate, layout's device-direct slot
   emission and the `--field-mode instanced` golden equivalent, and turned
   the whole-load fall-back past the Derived lanes into a per-file drop (a
@@ -262,7 +262,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   (open the wall; arguments pass through; `--fg` stays in the shell;
   `--installed` names the build) and `wallctl` into `~/.local/bin`. The
   install is a copy and needs no checkout afterwards; it does not install
-  `g3d-termd`, which is glyph3d-js's `make`.
+  `g3d-termd`, which comes from its own repository, g3d-termd (glyph3d-js's
+  `make termd` refuses since that repository was archived).
 - `.agents/` — agent house rules (`rules/rust-engineering.md`), the operational testing skill
   (`skills/glyph-engine-testing/SKILL.md`), and the definition engine's
   answering skill (`skills/definition-engine/SKILL.md`, 2026-10-31).

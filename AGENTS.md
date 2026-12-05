@@ -34,22 +34,30 @@ sharing it.
   `cargo nextest run -p <crate> <filter>`. The wall's code is mostly
   `glyph3d-native` (`native/src/wall/`), `wall-core`, `agent-feed`,
   `term-session`, `termd-client`, `glyph-vt` and `glyph-font`.
-- Before handing work back: `cargo fmt --all --check` and
-  `cargo clippy --workspace --all-targets -- -D warnings`, both clean. Inner
-  rounds can skip `cargo doc` and the `--no-default-features` builds; the
-  landing check runs them.
-- New tests raise `build.toml [settings] test_floor`, a ratchet. A green run
-  whose count beats the floor prints a NOTE naming the value to raise it to.
+- Every round before handing work back: `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings`, both clean.
+- The final round also runs the two merge-tier gates nothing else in the
+  wall's landing path runs: `cargo glyph gate cargo-doc` (rustdoc warnings)
+  and `cargo glyph gate cargo-check-no-ui` (the `--no-default-features`
+  builds). Earlier rounds skip them (about 80 s on the M2).
+- New tests raise `build.toml [settings] test_floor`, a ratchet the
+  `cargo-test` gate holds; nextest can't count against it. Raise it by the
+  tests you add, in the same commit; `cargo glyph test rust` prints the exact
+  value in a NOTE.
 - **Wall and UI work lands through the recorded check** `glyph3d-rs-check`
   (fmt, clippy `-D warnings`, `cargo nextest run --workspace`,
-  `cargo test --workspace --doc`, and a clean tree afterwards). The lead runs it
-  once, after review, through rmuxai's task store
+  `cargo test --workspace --doc`, and a clean tree afterwards; nothing else).
+  The lead runs it once, after review, through rmuxai's task store
   (`agent run --task <id> --dir <checkout> glyph3d-rs-check`). Builders don't
   run it.
-- **Anything that can move a pixel** (layout, shaders, the atlas, fonts the
-  renderer draws, golden views) also needs a full `cargo glyph test`, the
-  battery with the golden pixel A/B. `--inner` is for iterating and is never a
-  landing run. A golden baseline changes only on purpose, with a note
+- **Anything that can move a pixel** needs `cargo glyph test render` before the
+  final handback, which `glyph3d-rs-check` can't see: layout, shaders, the
+  atlas, fonts the renderer draws, and the wall's canvas (`chrome.rs`,
+  `describe.rs`, `WallRenderer`, `wall_*.wgsl`; eight golden views:
+  `wall-split`, `-tile`, `-fullscreen`, `-mixed`, `-labels`, `-edges`,
+  `-clips`, `-chips`). egui panels reach no golden view. Work outside the wall
+  lands on a full `cargo glyph test`. `--inner` is for iterating and is never
+  a landing run. A golden baseline changes only on purpose, with a note
   (`docs/agents/checks.md`, pixel-ab).
 
 **Before review, check your own change for** the defects reviews here most often
@@ -82,7 +90,11 @@ cost several review rounds.
   edits saved in that tree patch into the running wall; an edit relax can't patch
   (a changed closure or signature, startup code) is "held for a restart". The
   new wall takes the namespace over with its terminals and layout once it has
-  booted.
+  booted (`GLYPH_WALL_TAKEOVER=1`, set by the script). `GLYPH_WALL_SHADER_DIR`
+  reloads the wall's WGSL live; every wall variable is in
+  `docs/agents/native-env-vars.md`.
+- `g3d-termd` and `g3d` come from their own repository, g3d-termd, not from this
+  tree or glyph3d-js; `tools/wall-install.sh` installs the wall, not termd.
 
 **Commits.** One logical change per commit, with what you ran in the message
 (§ Where work lands). No machine host names or home-directory paths in tracked
@@ -206,12 +218,9 @@ by a report are committed; scratch renders are not. The battery writes to
 `out/tooling-ab/sweep/` (untracked).
 
 Multi-part work that moves the pixel baseline or a dependency deserves a written
-note in `out/` saying what changed and what you ran. The lettered-stage report
-convention (`out/history/STAGE_<LETTER>_REPORT.md`, C through L) is retired
-since 2026-09-03: don't start a new letter. The 2026-09 integration notes
-(`out/history/integration/notes/`) are history: where one tells you to file a
-stage report or calls a stage "PLANNED", that stage executed and this file
-supersedes it.
+note in `out/` saying what changed and what you ran. Lettered stage reports and
+the 2026-09 integration notes are history (`out/history/`): don't start a new
+letter, and where one calls a stage "PLANNED", it executed.
 
 ## Reference
 

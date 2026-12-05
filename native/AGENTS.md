@@ -1,25 +1,13 @@
 # AGENTS.md — house rules for the `native/` crate
 
 **Read the root `AGENTS.md` first.** It is canonical for everything repo-wide:
-what each check compares and what it cannot see, what is fenced
-and why, and what the stage/gate vocabulary means.
+how to work in a worktree, which checks to run and which one a change lands
+through, what is fenced and why, and the vocabulary (with `docs/agents/`).
 
-This file is the Rust crate: the layout seam, style discipline, debug env vars,
-and the module contracts.
-
-```bash
-cargo glyph test        # runs the entire verification battery; exit 0 = all green
-```
-
-**Run in a WORKTREE if anyone else is working in this repo.** `cargo glyph test` reads
-the WORKING TREE, not HEAD, so another thread's uncommitted edits fail your
-checks and tell you nothing about your own change. That has already happened:
-
-```bash
-git worktree add .claude/worktrees/<name> -b worktree-<name>
-cd .claude/worktrees/<name>
-cargo glyph test
-```
+This file is the Rust crate: the determinism chain, the terminal wall's seams,
+and style discipline. The layout seam, the hardware profile and the debug env
+vars are in `docs/agents/` (§ Reference below); the module headers in
+`native/src` carry the module contracts.
 
 
 ## The determinism chain (why the checks can be this strict)
@@ -83,7 +71,7 @@ imports the others' internals:
   clipboard (`arboard`, or `WallUi`'s Wayland clipboard on Linux), cursor icon,
   and redraw requests, and never copies `Screen`s into `Wall` — gestures and
   verbs that inspect terminal text borrow screens through `ScreenLookup`.
-- **`term_session::{Sessions, News}`**: owns the `g3d-termd` protocol 1.5
+- **`term_session::{Sessions, News}`**: owns the `g3d-termd` protocol 1.6
   connection and one background `Vt` worker thread per terminal (16 ms / 16 KiB
   leading-edge coalescer, DECSET 2026 synchronized-output hold, and 16 ms
   outbound resize coalescing). `Sessions::pump()` swaps dirty screens into
@@ -165,8 +153,8 @@ imports the others' internals:
 
 ## Commit cadence
 
-One logical change per commit; run `cargo glyph test` before each lands and
-put what you ran in the message. Untracked scratch (`out/tooling-ab/sweep/`,
+One logical change per commit, landed through the check root `AGENTS.md`
+names for its kind of work, with what you ran in the message. Untracked scratch (`out/tooling-ab/sweep/`,
 proof PNGs) is fine to regenerate; tracked artifacts change only on purpose.
 
 The `out/history/STAGE_<X>_REPORT.md` convention is **retired** — see root `AGENTS.md`
