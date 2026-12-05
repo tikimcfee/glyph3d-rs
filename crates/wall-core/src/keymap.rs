@@ -722,6 +722,21 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
         ),
         g(
             SectionId::Canvas,
+            "⌥⇧-drag across wires".into(),
+            "tie them with a clip (ending on a clip: into it; across a clip: remove it)".into(),
+        ),
+        g(
+            SectionId::Canvas,
+            "drag a clip".into(),
+            "move it; dropped across wires, it gathers them".into(),
+        ),
+        g(
+            SectionId::Canvas,
+            "⇧-drag a clip".into(),
+            "turn it in 15° steps (⌥⇧ freely)".into(),
+        ),
+        g(
+            SectionId::Canvas,
             format!("{zoom_label}+wheel · pinch"),
             "zoom about the pointer".into(),
         ),

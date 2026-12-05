@@ -14,10 +14,10 @@ use super::camera::WallCamera;
 use super::chrome::{
     push_clip, push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame,
     push_lasso, push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
-    push_selection_outline, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView,
-    ClipDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc,
-    LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind,
-    ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
+    push_selection_outline, push_tie_line, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle,
+    ChromeView, ClipDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle,
+    GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc,
+    NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -416,7 +416,19 @@ pub fn describe_frame_chrome_with_options(
                     wall_core::graph::EdgeKind::Link => GraphEdgeStyle::Link,
                 },
                 count: edge.count,
+                lit: edge.lit,
             },
+        );
+    }
+    // The tie line being drawn, over everything on the canvas.
+    if let Some(t) = &described.tie_line {
+        push_tie_line(
+            shapes,
+            view,
+            to_vec2(t.from),
+            to_vec2(t.to),
+            matches!(t.would, wall_core::clips::CutPreview::Remove(_)),
+            Z_OVERLAY + 1.0,
         );
     }
     // Tie marks along the runs clips share, then the clips themselves.

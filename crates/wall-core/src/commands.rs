@@ -930,6 +930,8 @@ pub trait WallApi {
     fn clip_op(&mut self, _op: crate::clips::ClipOp) -> Result<String, String> {
         Err("this wall keeps no clips".to_string())
     }
+    /// Make the next drag on the empty canvas draw a tie line (`wall.clip.draw`).
+    fn arm_tie_line(&mut self) {}
     /// The wire between two agents or terminals, named as `wall.graph` names them.
     fn graph_pair(&self, _a: &str, _b: &str) -> Result<crate::clips::Pair, String> {
         Err("this wall keeps no graph".to_string())
@@ -3485,6 +3487,20 @@ fn register_clip_verbs<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
 
     reg(
         router,
+        "wall.clip.draw",
+        "",
+        "Tie wires: the next drag on the empty canvas draws a tie line, as an Option-Shift drag does (across wires it places a clip, across a clip it removes it)",
+        |_args, wall| {
+            wall.arm_tie_line();
+            Ok(CommandReply::ok(
+                "drag across wires on the empty canvas to tie them",
+                None,
+            ))
+        },
+    );
+
+    reg(
+        router,
         "wall.clip.cut",
         "<x1> <y1> <x2> <y2>",
         "A tie line from one world point to another (what an Option-Shift drag on the empty canvas draws): across a clip it removes it; ending on a clip it ties the wires it crossed into that one; otherwise it places a clip where it crossed them",
@@ -4382,9 +4398,9 @@ mod tests {
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
-        // wall.group.nest and .unnest + wall.clips and the nine wall.clip
+        // wall.group.nest and .unnest + wall.clips and the ten wall.clip
         // verbs + call + help.
-        assert_eq!(cmds.len(), 84);
+        assert_eq!(cmds.len(), 85);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

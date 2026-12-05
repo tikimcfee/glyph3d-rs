@@ -1616,6 +1616,7 @@ mod tests {
                 members: vec!["t2".to_owned()],
             }],
             agents: Vec::new(),
+            clip_here: None,
         }
     }
 

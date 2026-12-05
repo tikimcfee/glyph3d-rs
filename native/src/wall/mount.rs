@@ -1312,7 +1312,12 @@ fn build_core_sidebar_input(
 
 fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> MenuState {
     let store = wall.store();
+    let clip_here = described.menu.as_ref().and_then(|m| match m.target {
+        wall_core::menu::MenuTarget::Canvas { .. } => wall.clip_menu_at(m.world),
+        _ => None,
+    });
     MenuState {
+        clip_here,
         focused_id: snap.focused_id.clone(),
         selection: snap.selection.clone(),
         fullscreen: snap.fullscreen.clone(),

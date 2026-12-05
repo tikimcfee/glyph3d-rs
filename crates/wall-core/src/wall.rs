@@ -579,6 +579,17 @@ pub struct GraphEdgeFrame {
     pub points: Vec<Point>,
     /// Drawn faint: the history of messages sent (`messageHistory`).
     pub faint: bool,
+    /// A tie line being drawn crosses it: drawn lit.
+    pub lit: bool,
+}
+
+/// The tie line being drawn across wires (an Option-Shift drag), and what
+/// letting go would do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TieLineFrame {
+    pub from: Point,
+    pub to: Point,
+    pub would: crate::clips::CutPreview,
 }
 
 /// A clip on the graph's wires, as drawn this frame (`wall.clip.*`).
@@ -659,6 +670,8 @@ pub struct WallFrame {
     /// The clips on the wires, and the tie marks along the runs they share.
     pub clips: Vec<ClipFrame>,
     pub tie_marks: Vec<TieMarkFrame>,
+    /// The tie line being drawn, if one is.
+    pub tie_line: Option<TieLineFrame>,
 }
 
 /// The graph as drawn this frame ([`WallFrame::graph_edges`] and the rest).
@@ -779,6 +792,10 @@ struct WallCore {
     forgotten_pairs: BTreeSet<crate::clips::Pair>,
     /// A notice for the first tick (stored clips left out at load).
     start_notice: Option<String>,
+    /// The tie line being drawn (world units), and whether the next drag on
+    /// the empty canvas draws one (`wall.clip.draw`).
+    tie_line: Option<(Point, Point)>,
+    tie_armed: bool,
     /// How far the last finished header drag moved its group: a refused
     /// nest moves it back ([`Groups::drop_group`]).
     ended_group_drag: Option<Point>,
@@ -1597,6 +1614,8 @@ impl WallCore {
             drag_anchor: Vec::new(),
             forgotten_pairs: BTreeSet::new(),
             start_notice,
+            tie_line: None,
+            tie_armed: false,
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
@@ -3569,6 +3588,23 @@ impl WallCore {
             clips,
             ties: tie_marks,
         } = self.graph_edge_frames(&terminals, &title_bars, &group_frames);
+        let tie_line = self.tie_line.map(|(from, to)| TieLineFrame {
+            from,
+            to,
+            would: crate::clips::preview(
+                self.model.store().clips(),
+                &self.clip_context(),
+                from,
+                to,
+            ),
+        });
+        let mut graph_edges = graph_edges;
+        if let Some(t) = &tie_line {
+            let lit = t.would.wires();
+            for e in &mut graph_edges {
+                e.lit = lit.contains(&crate::clips::Pair::new(&e.from, &e.to));
+            }
+        }
         let animating = self.model.camera().moving()
             || pointer_gliding
             || self.fullscreen.settling()
@@ -3599,6 +3635,7 @@ impl WallCore {
             message_flights,
             clips,
             tie_marks,
+            tie_line,
         }
     }
 
@@ -3954,6 +3991,7 @@ impl WallCore {
                     label: e.label.clone(),
                     points,
                     faint: e.kind == crate::graph::EdgeKind::Message,
+                    lit: false,
                 }),
                 Item::Flight(f, state) => {
                     let Some(head) = crate::bundle::along(&points, state.progress) else {
@@ -5091,6 +5129,10 @@ impl WallApi for WallCore {
         Ok(said)
     }
 
+    fn arm_tie_line(&mut self) {
+        self.tie_armed = true;
+    }
+
     fn graph_pair(&self, a: &str, b: &str) -> Result<crate::clips::Pair, String> {
         let (f, t) = self.graph_ends(a, b)?;
         // An agent named without its host before the bus is read stays a bare
@@ -5973,6 +6015,44 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn set_lasso(&mut self, points: Option<&[Point]>) {
         self.router.context.lasso_screen = points.map(|pts| pts.to_vec());
         self.router.context.model.notify_changed();
+    }
+
+    fn clip_at(&self, at: Point) -> Option<String> {
+        let core = &self.router.context;
+        crate::clips::clip_at(core.model.store().clips(), at, core.drawn_wires.1)
+    }
+
+    fn clip_pose(&self, id: &str) -> Option<(Point, f64)> {
+        let c = self.router.context.model.store().clips().get(id)?;
+        Some((c.at(), c.angle))
+    }
+
+    fn set_clip_pose(&mut self, id: &str, at: Point, angle: f64) {
+        let core = &mut self.router.context;
+        let mut clips = core.model.store().clips().clone();
+        if let Some(c) = clips.get_mut(id) {
+            (c.x, c.y, c.angle) = (at.x, at.y, angle);
+            core.model.store_mut().set_clips_unsaved(clips);
+            core.model.notify_changed();
+        }
+    }
+
+    fn end_clip_drag(&mut self, id: &str, gather: bool) {
+        let core = &mut self.router.context;
+        if gather {
+            // Dropped across no new wire: it simply stays where it was put.
+            let _ = core.clip_op(crate::clips::ClipOp::Gather { id: id.to_string() });
+        }
+        core.model.store().save_clips();
+    }
+
+    fn set_tie_line(&mut self, line: Option<(Point, Point)>) {
+        self.router.context.tie_line = line;
+        self.router.context.model.notify_changed();
+    }
+
+    fn take_tie_armed(&mut self) -> bool {
+        std::mem::take(&mut self.router.context.tie_armed)
     }
 
     fn send_mouse(&mut self, id: &str, event: TerminalMouseEvent) {
@@ -7700,6 +7780,22 @@ impl Wall {
     /// Say what the host last published of the focus and how it went (`wall.focus.publish`).
     pub fn set_focus_report(&mut self, report: Option<String>) {
         self.router.context.focus_report = report;
+    }
+
+    /// The clip under world point `at`, as a canvas menu lists it.
+    pub fn clip_menu_at(&self, at: Point) -> Option<crate::menu::MenuClip> {
+        let c = &self.router.context;
+        let id = crate::clips::clip_at(c.model.store().clips(), at, c.drawn_wires.1)?;
+        let clip = c.model.store().clips().get(&id)?;
+        Some(crate::menu::MenuClip {
+            id,
+            pinned: clip.pinned,
+            wires: clip
+                .strands
+                .iter()
+                .map(|p| (p.a.clone(), p.b.clone()))
+                .collect(),
+        })
     }
 
     /// Whether the wall draws the graph's edges (`wall.graph show|hide`).

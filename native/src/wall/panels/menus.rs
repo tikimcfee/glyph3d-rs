@@ -102,6 +102,7 @@ mod tests {
                 members: vec![],
             }],
             agents: Vec::new(),
+            clip_here: None,
         };
         let menu_input = ContextMenuInput {
             open: Some(OpenContextMenu::from_wall(

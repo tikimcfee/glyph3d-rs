@@ -391,6 +391,12 @@ fn build_actions(
             effect: run_cmd(["wall.fit"], true),
         },
         RawAction {
+            id: "tie-wires".to_string(),
+            label: "tie wires with a clip…".to_string(),
+            detail: "⌥⇧-drag".to_string(),
+            effect: run_cmd(["wall.clip.draw"], true),
+        },
+        RawAction {
             id: "sidebar".to_string(),
             label: if snap.sidebar_open {
                 "close the sidebar"

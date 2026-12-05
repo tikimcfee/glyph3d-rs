@@ -947,6 +947,8 @@ pub struct GraphEdgeDesc<'a> {
     pub style: GraphEdgeStyle,
     /// Messages sent (1 for spawn and link).
     pub count: u32,
+    /// A tie line being drawn crosses it: drawn bright.
+    pub lit: bool,
 }
 
 /// Append a graph edge: its curve and a dot where it arrives.
@@ -966,6 +968,11 @@ pub fn push_graph_edge(shapes: &mut Vec<Shape>, view: ChromeView, desc: &GraphEd
     };
     let Some(&end) = desc.points.last() else {
         return;
+    };
+    let (color, width) = if desc.lit {
+        ([0.95, 0.97, 1.0, 0.95], width + 1.5)
+    } else {
+        (color, width)
     };
     shapes.push(Shape::Path(PathShape {
         points: desc.points.to_vec(),
@@ -1065,6 +1072,29 @@ pub fn push_clip(shapes: &mut Vec<Shape>, view: ChromeView, desc: &ClipDesc) {
             radius_px: view.phys_px(3.0),
         }));
     }
+}
+
+/// Append the tie line being drawn: dashed white, or red when letting go
+/// would remove a clip.
+pub fn push_tie_line(
+    shapes: &mut Vec<Shape>,
+    view: ChromeView,
+    a: Vec2,
+    b: Vec2,
+    removes: bool,
+    z: f32,
+) {
+    shapes.push(Shape::Path(PathShape {
+        points: vec![a, b],
+        z,
+        color: if removes {
+            [0.96, 0.36, 0.36, 0.95]
+        } else {
+            [0.95, 0.97, 1.0, 0.9]
+        },
+        width_px: view.phys_px(2.0),
+        dash: DashStyle::new(view.phys_px(5.0), view.phys_px(4.0)),
+    }));
 }
 
 /// Append a tie mark across the wires sharing a run between two clips.
@@ -2588,6 +2618,7 @@ mod tests {
             z: 3.0,
             style,
             count,
+            lit: false,
         };
         let mut shapes = Vec::new();
         push_graph_edge(&mut shapes, view, &desc(GraphEdgeStyle::Spawn, 1));
@@ -2617,6 +2648,7 @@ mod tests {
                 z: 0.0,
                 style: GraphEdgeStyle::Link,
                 count: 1,
+                lit: false,
             },
         );
         assert!(none.is_empty());
@@ -2674,6 +2706,20 @@ mod tests {
         let mut tie = Vec::new();
         push_tie_mark(&mut tie, view, Vec2::ZERO, Vec2::new(1.0, 0.0), 1.0);
         assert!(matches!(&tie[0], Shape::Path(p) if p.points.len() == 2));
+    }
+
+    #[test]
+    fn a_tie_line_is_white_and_red_when_it_would_remove_a_clip() {
+        let view = ChromeView::new(10.0, 2.0);
+        let (a, b) = (Vec2::ZERO, Vec2::new(0.0, 5.0));
+        let mut ties = Vec::new();
+        push_tie_line(&mut ties, view, a, b, false, 9.0);
+        push_tie_line(&mut ties, view, a, b, true, 9.0);
+        let (Shape::Path(tie), Shape::Path(cut)) = (&ties[0], &ties[1]) else {
+            panic!("{ties:?}")
+        };
+        assert!(tie.dash.is_dashed() && tie.points == vec![a, b]);
+        assert!(tie.color[1] > 0.9 && cut.color[1] < 0.5, "white, then red");
     }
 
     #[test]

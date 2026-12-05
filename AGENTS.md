@@ -156,7 +156,8 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     `edgeBundling` knob its strength, 2026-12-04), `clips` (clips a person
     places on the wires, `wall.clip.*`: the wires a clip holds run through it
     as a ribbon with tie marks between clips, routed instead of bundled; kept
-    in the store and the layout history, 2026-12-04), `focus_publish` (the focused agent or
+    in the store and the layout history; placed by a ⌥⇧-drag across wires
+    (a tie line), dragged, turned with ⇧, 2026-12-04), `focus_publish` (the focused agent or
     terminal as `agent focus --client wall ...` for a voice bot, off by
     default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
     tinybot's `docs/research/wall-focus-voice-contract.md`),

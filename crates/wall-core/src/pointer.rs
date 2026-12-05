@@ -533,6 +533,10 @@ pub enum GestureKind {
     Pane,
     Divider,
     SplitResize,
+    /// An Option-Shift drag across wires on the empty canvas: a tie line.
+    TieLine,
+    /// A clip dragged (moved, or turned with Shift).
+    Clip,
 }
 
 /// Everything [`WallPointer`] asks of or does to the wall, camera, terminals, groups, and
@@ -726,6 +730,33 @@ pub trait PointerHost {
 
     /// Update or clear the screen-space lasso polygon overlay (`None` clears).
     fn set_lasso(&mut self, _points: Option<&[Point]>) {}
+
+    /// The clip at world point `at`, if any (`wall.clip.*`).
+    fn clip_at(&self, _at: Point) -> Option<String> {
+        None
+    }
+
+    /// Where clip `id` is and which way its wires run (degrees).
+    fn clip_pose(&self, _id: &str) -> Option<(Point, f64)> {
+        None
+    }
+
+    /// Put clip `id` at `at`, turned to `angle`: a drag's step, not yet saved.
+    fn set_clip_pose(&mut self, _id: &str, _at: Point, _angle: f64) {}
+
+    /// A drag of clip `id` is over: save it, and when `gather`, tie in the
+    /// wires it was dropped across.
+    fn end_clip_drag(&mut self, _id: &str, _gather: bool) {}
+
+    /// The tie line being drawn, world units (`None` when it is over).
+    fn set_tie_line(&mut self, _line: Option<(Point, Point)>) {}
+
+    /// Whether the next drag on the empty canvas draws a tie line (armed by
+    /// `wall.clip.draw`: the palette's and the canvas menu's "tie wires");
+    /// asking disarms it.
+    fn take_tie_armed(&mut self) -> bool {
+        false
+    }
 
     /// Deliver a mouse event to terminal `id`'s running program.
     fn send_mouse(&mut self, _id: &str, _event: TerminalMouseEvent) {}
@@ -1135,6 +1166,16 @@ enum DragPayload {
         edges: Edges,
         start_rect: Rect,
     },
+    /// A tie line across wires (`wall.clip.cut` at release), from a world point.
+    TieLine {
+        from: Point,
+    },
+    /// A clip being moved (or, with Shift, turned): grabbed at `grab`, from `start`.
+    Clip {
+        id: String,
+        grab: Point,
+        start: Point,
+    },
 }
 
 impl DragPayload {
@@ -1152,6 +1193,8 @@ impl DragPayload {
             DragPayload::Pane { .. } => GestureKind::Pane,
             DragPayload::Divider { .. } => GestureKind::Divider,
             DragPayload::SplitResize { .. } => GestureKind::SplitResize,
+            DragPayload::TieLine { .. } => GestureKind::TieLine,
+            DragPayload::Clip { .. } => GestureKind::Clip,
         }
     }
 
@@ -1168,7 +1211,9 @@ impl DragPayload {
             | DragPayload::Lasso { .. }
             | DragPayload::Group { .. }
             | DragPayload::Divider { .. }
-            | DragPayload::SplitResize { .. } => None,
+            | DragPayload::SplitResize { .. }
+            | DragPayload::TieLine { .. }
+            | DragPayload::Clip { .. } => None,
         }
     }
 }
@@ -1367,6 +1412,34 @@ impl WallPointer {
         } else {
             None
         };
+
+        // On the empty canvas: a clip is grabbed, and an Option-Shift drag
+        // (or any drag once "tie wires" armed it) draws a tie line.
+        if event.button == Some(Button::Left) && left_hit.is_none() {
+            let world = host.to_world(event.x, event.y);
+            if let Some((id, start)) = host
+                .clip_at(world)
+                .and_then(|id| host.clip_pose(&id).map(|(at, _)| (id, at)))
+            {
+                self.start_drag(
+                    host,
+                    event,
+                    None,
+                    DragPayload::Clip {
+                        id,
+                        grab: world,
+                        start,
+                    },
+                );
+                self.capture_current(host);
+                return;
+            }
+            if (event.mods.shift && event.mods.alt) || host.take_tie_armed() {
+                self.start_drag(host, event, None, DragPayload::TieLine { from: world });
+                self.capture_current(host);
+                return;
+            }
+        }
 
         if event.button == Some(Button::Left) && event.mods.shift {
             if let Some(CanvasHit::Terminal { id, part }) = left_hit {
@@ -1799,6 +1872,39 @@ impl WallPointer {
             return;
         }
 
+        // A tie line follows the pointer; a clip moves with it, or with Shift
+        // turns to face it (15 degree steps; Option-Shift freely).
+        if let Some(drag) = self.drag.as_ref() {
+            match &drag.payload {
+                DragPayload::TieLine { from } => {
+                    if drag.moved {
+                        let to = host.to_world(event.x, event.y);
+                        host.set_tie_line(Some((*from, to)));
+                    }
+                    return;
+                }
+                DragPayload::Clip { id, grab, start } => {
+                    if drag.moved {
+                        let (id, grab, start) = (id.clone(), *grab, *start);
+                        let w = host.to_world(event.x, event.y);
+                        let Some((at, angle)) = host.clip_pose(&id) else {
+                            return;
+                        };
+                        if event.mods.shift {
+                            let a = (w.y - at.y).atan2(w.x - at.x).to_degrees();
+                            let step = if event.mods.alt { 0.0 } else { 15.0 };
+                            host.set_clip_pose(&id, at, crate::clips::snap_angle(a, step));
+                        } else {
+                            let to = Point::new(start.x + w.x - grab.x, start.y + w.y - grab.y);
+                            host.set_clip_pose(&id, to, angle);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Freeform lasso drag.
         if let Some(drag) = self.drag.as_mut() {
             if let DragPayload::Lasso { points } = &mut drag.payload {
@@ -2133,6 +2239,23 @@ impl WallPointer {
                 if drag.moved {
                     self.lasso_select(host, &points);
                 }
+            }
+            DragPayload::TieLine { from } => {
+                host.set_tie_line(None);
+                if drag.moved {
+                    let to = host.to_world(event.x, event.y);
+                    host.run_command(&[
+                        "wall.clip.cut".to_owned(),
+                        format!("{}", from.x),
+                        format!("{}", from.y),
+                        format!("{}", to.x),
+                        format!("{}", to.y),
+                    ]);
+                }
+            }
+            DragPayload::Clip { id, .. } => {
+                // Moved (not turned) and dropped: it gathers the wires under it.
+                host.end_clip_drag(&id, drag.moved && !event.mods.shift);
             }
             DragPayload::Divider { .. } | DragPayload::SplitResize { .. } => {}
             DragPayload::Group { group, pane, .. } => {

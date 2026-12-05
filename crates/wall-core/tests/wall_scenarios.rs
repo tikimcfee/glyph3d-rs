@@ -6461,6 +6461,129 @@ fn a_refused_header_drop_puts_riding_clips_back_and_a_drag_saves_them_once() {
     assert!((stored_x() - 5.0).abs() < 1e-9);
 }
 
+/// Three terminals, `a` linked to `b` and to `c`, the two wires crossing
+/// empty canvas: where each wire's middle is.
+fn two_wires(h: &mut Harness) -> (String, String, String, Point, Point) {
+    let (a, b, c) = (h.spawn(), h.spawn(), h.spawn());
+    h.run_ok("wall.snap off");
+    h.run_ok(&format!("terminal.move {b} 300 0"));
+    h.run_ok(&format!("terminal.move {c} 300 -80"));
+    h.run_ok(&format!("wall.graph.link {a} {b}"));
+    h.run_ok(&format!("wall.graph.link {a} {c}"));
+    h.settle();
+    let f = h.frame();
+    let mid = |to: &str| {
+        let e = f.graph_edges.iter().find(|e| e.to_terminal == to).unwrap();
+        e.points[e.points.len() / 2]
+    };
+    let (mb, mc) = (mid(&b), mid(&c));
+    (a, b, c, mb, mc)
+}
+
+const MODS_TIE: Mods = Mods {
+    shift: true,
+    alt: true,
+    ..MODS_NONE
+};
+
+#[test]
+fn an_option_shift_drag_across_wires_previews_then_ties_them_with_a_clip() {
+    let mut h = Harness::new();
+    let (_, _, _, mb, mc) = two_wires(&mut h);
+    let x = (mb.x + mc.x) * 0.5;
+    let (top, bottom) = (
+        Point::new(x, mb.y.max(mc.y) + 15.0),
+        Point::new(x, mb.y.min(mc.y) - 15.0),
+    );
+    assert!(
+        h.wall.hit(top).is_none() && h.wall.hit(bottom).is_none(),
+        "empty canvas"
+    );
+    let (s0, s1) = (h.screen_pt(top), h.screen_pt(bottom));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_TIE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_TIE);
+    h.wall.pointer_move(&over, &h.screens);
+    // While drawn: the line, what letting go would do, and the wires it crosses lit.
+    let f = h.frame();
+    let line = f.tie_line.as_ref().expect("a tie line is drawn");
+    assert!(
+        matches!(&line.would, wall_core::clips::CutPreview::Place { wires, .. } if wires.len() == 2),
+        "{:?}",
+        line.would
+    );
+    assert_eq!(f.graph_edges.iter().filter(|e| e.lit).count(), 2);
+    assert!(f.lasso.is_none(), "not a lasso");
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_TIE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    let f = h.frame();
+    assert!(f.tie_line.is_none());
+    assert!(f.graph_edges.iter().all(|e| !e.lit));
+    let clips = h.wall.store().clips();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips["c-1"].strands.len(), 2);
+    // The same line again, across the clip now: it goes.
+    h.drag_world(top, bottom, MODS_TIE);
+    assert!(
+        h.wall.store().clips().is_empty(),
+        "a line across a clip removes it"
+    );
+}
+
+#[test]
+fn a_clip_drags_turns_with_shift_and_dropped_across_a_wire_gathers_it() {
+    let mut h = Harness::new();
+    let (a, b, _, mb, mc) = two_wires(&mut h);
+    // Holding a-b only, placed on its wire.
+    h.run_ok(&format!("wall.clip.add {} {} 90 {a} {b}", mb.x, mb.y));
+    let at = |h: &Harness| {
+        let c = &h.wall.store().clips()["c-1"];
+        (Point::new(c.x, c.y), c.angle)
+    };
+    let start = at(&h).0;
+    // Dragged: it follows the pointer.
+    h.drag_world(start, Point::new(start.x + 10.0, start.y + 5.0), MODS_NONE);
+    let (moved, _) = at(&h);
+    assert!((moved.x - start.x - 10.0).abs() < 1e-6 && (moved.y - start.y - 5.0).abs() < 1e-6);
+    // Shift-dragged: it turns to face the pointer, in 15 degree steps.
+    let toward = Point::new(moved.x + 10.0, moved.y + 4.0);
+    h.drag_world(moved, toward, MODS_SHIFT);
+    let (still, angle) = at(&h);
+    assert_eq!(still, moved, "turning does not move it");
+    assert_eq!(angle, 15.0, "atan2(4, 10) = 21.8 degrees snaps to 15");
+    // Dropped across the a-c wire: it gathers it.
+    h.run_ok("wall.clip.rotate c-1 90");
+    h.drag_world(moved, mc, MODS_NONE);
+    assert_eq!(
+        h.wall.store().clips()["c-1"].strands.len(),
+        2,
+        "{:?}",
+        h.wall.store().clips()
+    );
+}
+
+#[test]
+fn tie_wires_from_the_palette_arms_the_next_plain_drag_on_the_canvas() {
+    let mut h = Harness::new();
+    let (_, _, _, mb, mc) = two_wires(&mut h);
+    let x = (mb.x + mc.x) * 0.5;
+    let (top, bottom) = (
+        Point::new(x, mb.y.max(mc.y) + 15.0),
+        Point::new(x, mb.y.min(mc.y) - 15.0),
+    );
+    h.run_ok("wall.clip.draw");
+    h.drag_world(top, bottom, MODS_NONE);
+    assert_eq!(h.wall.store().clips().len(), 1, "the armed drag tied them");
+    // Disarmed after one: a plain drag pans again.
+    h.drag_world(
+        Point::new(x + 5.0, top.y),
+        Point::new(x + 5.0, bottom.y),
+        MODS_NONE,
+    );
+    assert_eq!(h.wall.store().clips().len(), 1);
+}
+
 #[test]
 fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
     use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};

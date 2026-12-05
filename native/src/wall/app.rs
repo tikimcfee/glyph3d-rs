@@ -5435,6 +5435,7 @@ mod pointer_fidelity_tests {
             label: Some("hi".to_string()),
             points: vec![wall_core::geom::Point::new(0.0, 0.0)],
             faint: true,
+            lit: false,
         });
         let p = wall_core::geom::Point::new(1.0, 1.0);
         pulsed

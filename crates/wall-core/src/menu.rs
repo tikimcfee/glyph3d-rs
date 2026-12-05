@@ -331,6 +331,15 @@ impl Default for MenuConfig {
     }
 }
 
+/// The clip under a canvas menu's point, as the menu lists it (`wall.clip.*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuClip {
+    pub id: String,
+    pub pinned: bool,
+    /// The wires it holds, each as its two nodes.
+    pub wires: Vec<(String, String)>,
+}
+
 /// What the menu of an agent's row reads about the agent
 /// ([`crate::sidebar::menu_agents`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -362,6 +371,8 @@ pub struct MenuState {
     pub groups: Vec<MenuGroup>,
     /// The agents the sidebar lists, for the menu of an agent's row.
     pub agents: Vec<MenuAgent>,
+    /// The clip under the canvas menu's point, if any.
+    pub clip_here: Option<MenuClip>,
 }
 
 /// One option chip inside a [`MenuItem::Choice`] row.
@@ -1067,6 +1078,40 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
 fn canvas_items(world: Point, state: &MenuState) -> Vec<MenuItem> {
     let any_shown = state.terminals.iter().any(|t| !t.hidden);
     let mut items = Vec::new();
+    // Over a clip: what it holds, each to untie, and the clip itself.
+    if let Some(c) = &state.clip_here {
+        for (a, b) in &c.wires {
+            items.push(action(
+                &format!("untie:{a}:{b}"),
+                format!("untie {a} — {b}"),
+                verb(["wall.clip.untie", &c.id, a, b]),
+                Some(c.id.clone()),
+            ));
+        }
+        items.push(action(
+            "clip-pin",
+            if c.pinned {
+                "unpin the clip"
+            } else {
+                "pin the clip"
+            },
+            verb(["wall.clip.pin", &c.id, if c.pinned { "off" } else { "on" }]),
+            Some("a pinned clip stays when its last wire goes".to_owned()),
+        ));
+        items.push(action(
+            "clip-turn",
+            "turn the clip 15°",
+            verb(["wall.clip.rotate", &c.id, "+15"]),
+            None,
+        ));
+        items.push(action(
+            "clip-remove",
+            "remove the clip",
+            verb(["wall.clip.remove", &c.id]),
+            Some("its wires go back to being bundled".to_owned()),
+        ));
+        items.push(sep("s-clip"));
+    }
     items.push(action(
         "spawn",
         "new terminal here",
@@ -1086,6 +1131,12 @@ fn canvas_items(world: Point, state: &MenuState) -> Vec<MenuItem> {
             None,
         ));
     }
+    items.push(action(
+        "tie-wires",
+        "tie wires…",
+        verb(["wall.clip.draw"]),
+        Some("then drag across them (or ⌥⇧-drag)".to_owned()),
+    ));
     items.push(sep("s1"));
     items.push(MenuItem::Choice {
         id: "snap".to_owned(),
@@ -1358,6 +1409,7 @@ mod tests {
                     status: "ended".to_owned(),
                 },
             ],
+            clip_here: None,
         }
     }
 
@@ -2240,6 +2292,44 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_menu_over_a_clip_lists_its_wires_to_untie_and_the_clip_itself() {
+        let mut snap = snap_fixture();
+        snap.clip_here = Some(MenuClip {
+            id: "c-2".to_owned(),
+            pinned: false,
+            wires: vec![("lead@m2".to_owned(), "ui@m2".to_owned())],
+        });
+        let raw = menu_items(
+            &MenuTarget::Canvas {
+                world: Some(Point::new(0.0, 0.0)),
+            },
+            &snap,
+            &MenuConfig::default(),
+            Platform::Mac,
+        );
+        let ids = non_sep_ids(&raw);
+        assert_eq!(
+            &ids[..4],
+            [
+                "untie:lead@m2:ui@m2",
+                "clip-pin",
+                "clip-turn",
+                "clip-remove"
+            ]
+        );
+        assert_eq!(
+            verb_of(&raw, "untie:lead@m2:ui@m2"),
+            ["wall.clip.untie", "c-2", "lead@m2", "ui@m2"]
+        );
+        assert_eq!(verb_of(&raw, "clip-pin"), ["wall.clip.pin", "c-2", "on"]);
+        assert_eq!(
+            verb_of(&raw, "clip-turn"),
+            ["wall.clip.rotate", "c-2", "+15"]
+        );
+        assert_eq!(verb_of(&raw, "clip-remove"), ["wall.clip.remove", "c-2"]);
+    }
+
+    #[test]
     fn canvas_menu_lists_spawn_fit_select_all_snap_grid_and_panels() {
         let snap = snap_fixture();
         let cfg = MenuConfig::default();
@@ -2257,6 +2347,7 @@ mod tests {
                 "spawn",
                 "fit",
                 "select-all",
+                "tie-wires",
                 "snap",
                 "grid",
                 "sidebar",
@@ -2264,6 +2355,7 @@ mod tests {
                 "settings"
             ]
         );
+        assert_eq!(verb_of(&raw, "tie-wires"), ["wall.clip.draw"]);
         let items = by_id(&raw);
 
         let MenuItem::Choice {
@@ -2364,7 +2456,15 @@ mod tests {
         );
         assert_eq!(
             non_sep_ids(&empty_raw),
-            vec!["spawn", "snap", "grid", "sidebar", "status", "settings"]
+            vec![
+                "spawn",
+                "tie-wires",
+                "snap",
+                "grid",
+                "sidebar",
+                "status",
+                "settings"
+            ]
         );
     }
 
