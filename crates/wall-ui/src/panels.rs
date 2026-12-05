@@ -124,16 +124,38 @@ pub(crate) fn layout_elided(
     painter.layout_no_wrap(truncated, font, color)
 }
 
-/// Parse a `#rrggbb` hex colour string into [`egui::Color32`].
-pub(crate) fn parse_hex_color(hex: &str) -> Option<egui::Color32> {
-    let raw = hex.strip_prefix('#')?;
-    if raw.len() != 6 {
+/// Parse a `#rrggbb` hex colour string into RGB bytes.
+///
+/// Trims surrounding whitespace and requires a leading `'#'` followed by
+/// exactly 6 ASCII hex digits (case-insensitive); returns `None` otherwise
+/// (no 3-digit shorthand, no alpha, no leading `'+'`, never panics on
+/// multi-byte UTF-8).
+pub(crate) fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let raw = s.trim().strip_prefix('#')?;
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
-    Some(egui::Color32::from_rgb(r, g, b))
+    let val = u32::from_str_radix(raw, 16).ok()?;
+    Some([
+        ((val >> 16) & 0xFF) as u8,
+        ((val >> 8) & 0xFF) as u8,
+        (val & 0xFF) as u8,
+    ])
+}
+
+/// Parse a `#rrggbb` hex colour string into an opaque [`egui::Color32`].
+pub(crate) fn parse_hex_color(s: &str) -> Option<egui::Color32> {
+    parse_hex_rgb(s).map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+}
+
+/// Construct an opaque [`egui::Color32`] from a `0xRRGGBB` integer literal
+/// (top 8 bits ignored).
+pub(crate) const fn rgb_hex(hex: u32) -> egui::Color32 {
+    egui::Color32::from_rgb(
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
 }
 
 /// Finite viewport rectangle in logical points, falling back to `1280x800` when
@@ -613,6 +635,72 @@ mod tests {
         ];
         let line = format_verb_line(&spaced);
         assert_eq!(CommandRouter::<()>::parse_line(&line), spaced);
+    }
+
+    #[test]
+    fn hex_color_parsing_and_rgb_hex_table() {
+        // 23-row parser table covering all 3 previously-duplicated copies
+        // (A: panels::parse_hex_color, B: settings::logic::parse_hex_rgb,
+        //  C: agent_view::state::parse_css_hex). Divergent old outputs are
+        // noted inline on each row where behaviour intentionally changed.
+        let parse_cases: &[(&str, Option<[u8; 3]>)] = &[
+            ("#000000", Some([0, 0, 0])),
+            ("#ffffff", Some([255, 255, 255])),
+            ("#FFFFFF", Some([255, 255, 255])),
+            ("#6eE7a0", Some([0x6e, 0xe7, 0xa0])),
+            // Old copies: A=None (did not trim), B=Some, C=Some.
+            (" #123456 ", Some([0x12, 0x34, 0x56])),
+            // Old copies: A=None (did not trim), B=Some, C=Some.
+            ("\t#abcdef\n", Some([0xab, 0xcd, 0xef])),
+            ("", None),
+            ("#", None),
+            ("123456", None),
+            ("##123456", None),
+            ("#abc", None),
+            ("#12345", None),
+            ("#1234567", None),
+            ("#12345678", None),
+            ("#12345g", None),
+            ("# 12345", None),
+            ("#-12345", None),
+            // Old copies: A/B/C all accepted '+' and returned Some([1, 0x23, 0x45]).
+            ("#+12345", None),
+            // Old copies: A/B returned Some([10, 11, 12]), C=None.
+            ("#+a+b+c", None),
+            // Old copies: A/B returned Some([0x12, 3, 0x45]), C=None.
+            ("#12+345", None),
+            // 6 UTF-8 bytes, char-aligned; all old copies returned None.
+            ("#ééé", None),
+            // Old copies: A/B PANICKED slicing mid-codepoint at byte 2, C=None.
+            ("#🦀ab", None),
+            // Old copies: A/B PANICKED slicing mid-codepoint at bytes 2 & 4, C=None.
+            ("#a🦀b", None),
+        ];
+        assert_eq!(parse_cases.len(), 23);
+        for &(input, expected) in parse_cases {
+            assert_eq!(parse_hex_rgb(input), expected, "parse_hex_rgb({input:?})");
+            let expected_color = expected.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+            assert_eq!(
+                parse_hex_color(input),
+                expected_color,
+                "parse_hex_color({input:?})"
+            );
+        }
+
+        // 3-row rgb_hex table (26 rows total); also proves const-eval.
+        const RGB_CASES: &[(egui::Color32, egui::Color32)] = &[
+            (rgb_hex(0x000000), egui::Color32::from_rgb(0, 0, 0)),
+            (rgb_hex(0x6ee7a0), egui::Color32::from_rgb(0x6e, 0xe7, 0xa0)),
+            // Top 8 bits ignored.
+            (
+                rgb_hex(0xff_112233),
+                egui::Color32::from_rgb(0x11, 0x22, 0x33),
+            ),
+        ];
+        assert_eq!(RGB_CASES.len(), 3);
+        for &(actual, expected) in RGB_CASES {
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

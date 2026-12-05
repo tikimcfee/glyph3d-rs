@@ -9,6 +9,8 @@ use wall_core::camera::WallCamera as CoreWallCamera;
 use wall_core::config::AgentSide;
 use wall_core::geom::Rect as CoreRect;
 
+use crate::panels::rgb_hex;
+
 use super::logic::{
     pick_side_for_screen_box, placement_rect_dims, status_spec, CardMetrics, CardUiState,
     PlacementUnits, EDGE_GRIP_PX,
@@ -191,23 +193,6 @@ pub(super) fn status_dot(view: &AgentViewDescriptor) -> StatusDot {
         glyph: spec.glyph,
         label: spec.label,
     }
-}
-
-pub(super) const fn rgb_hex(hex: u32) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        ((hex >> 16) & 0xFF) as u8,
-        ((hex >> 8) & 0xFF) as u8,
-        (hex & 0xFF) as u8,
-    )
-}
-
-pub(super) fn parse_css_hex(s: &str) -> Option<egui::Color32> {
-    let hex = s.trim().strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let val = u32::from_str_radix(hex, 16).ok()?;
-    Some(rgb_hex(val))
 }
 
 pub(super) fn with_alpha(c: egui::Color32, alpha: f32) -> egui::Color32 {

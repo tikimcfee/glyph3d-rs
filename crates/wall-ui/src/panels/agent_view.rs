@@ -33,6 +33,8 @@ pub use state::{
     State,
 };
 
+use crate::panels::rgb_hex;
+
 use chrome::{
     card_edge_grip, render_badge, render_category_chips, render_follow_tail_bar, render_header,
     render_toolbar,
@@ -41,7 +43,6 @@ use filter_menu::render_category_menu_drawer;
 use logic::CardMetrics;
 use state::{
     apply_scaled_card_style, draw_dashed_rect, placement_in_points, preview_ghost_screen_rect,
-    rgb_hex,
 };
 use stream::{render_empty_or_status_states, render_event_row, render_load_earlier_btn};
 

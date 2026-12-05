@@ -64,14 +64,3 @@ pub(super) fn section_lines(view: &SettingsView<'_>) -> Vec<SectionLine> {
     }
     lines
 }
-
-pub(super) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
-    let body = hex.trim().strip_prefix('#')?;
-    if body.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&body[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&body[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&body[4..6], 16).ok()?;
-    Some([r, g, b])
-}

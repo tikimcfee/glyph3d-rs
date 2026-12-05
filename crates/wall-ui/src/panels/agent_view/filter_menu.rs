@@ -8,10 +8,10 @@ use wall_core::agent_view::{
 };
 use wall_core::agent_views::AgentViewDescriptor;
 
+use crate::panels::{parse_hex_color, rgb_hex};
+
 use super::logic::{sum_counts, CardMetrics};
-use super::state::{
-    mini_button, parse_css_hex, rgb_hex, truncate_to_width, AgentViewPanelState, BtnColors,
-};
+use super::state::{mini_button, truncate_to_width, AgentViewPanelState, BtnColors};
 
 pub(super) fn render_category_menu_drawer(
     ui: &mut egui::Ui,
@@ -410,7 +410,7 @@ fn render_menu_category_row(
         );
         hits.insert(format!("{}:menu-cat-{cat_id}", view.id), hit_rect);
         let checked = view.filters.get(cat_id).copied().unwrap_or(false);
-        let hue = parse_css_hex(&category_hue(cat_id)).unwrap_or(rgb_hex(0x8b95a7));
+        let hue = parse_hex_color(&category_hue(cat_id)).unwrap_or(rgb_hex(0x8b95a7));
         let count = view.category_counts.get(cat_id).copied().unwrap_or(0);
         draw_checkbox_and_label(
             &painter,

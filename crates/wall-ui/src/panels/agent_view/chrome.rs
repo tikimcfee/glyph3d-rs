@@ -8,11 +8,12 @@ use wall_core::agent_view::{
 use wall_core::agent_views::{dial_from_edge_drag, edge_knob, AgentViewDescriptor};
 use wall_core::config::AgentSide;
 
+use crate::panels::{parse_hex_color, rgb_hex};
+
 use super::logic::{CardMetrics, EDGE_GRIP_PX};
 use super::state::{
-    brighten, mini_button, parse_css_hex, rgb_hex, scroll_card_to_tail, status_dot,
-    truncate_to_width, with_alpha, AgentViewCardInput, AgentViewPanelState, BtnColors, EdgeResize,
-    HeaderDragState,
+    brighten, mini_button, scroll_card_to_tail, status_dot, truncate_to_width, with_alpha,
+    AgentViewCardInput, AgentViewPanelState, BtnColors, EdgeResize, HeaderDragState,
 };
 
 /// The card's resize grip (2026-11-27): a strip along its outer edge, the
@@ -785,7 +786,7 @@ pub(super) fn render_category_chips(
                         continue;
                     }
 
-                    let hue = parse_css_hex(&category_hue(cid)).unwrap_or(rgb_hex(0x8b95a7));
+                    let hue = parse_hex_color(&category_hue(cid)).unwrap_or(rgb_hex(0x8b95a7));
                     let cat_meta = category_by_id(cid);
                     let label_word = cat_meta.map_or(cid, |c| c.label);
                     let text = if count > 0 {

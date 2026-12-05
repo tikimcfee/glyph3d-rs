@@ -3,11 +3,13 @@
 use wall_core::config::{default_knob_value, WallConfig};
 use wall_core::settings::{KnobDef, KnobKind, KnobValue, SettingRow, SettingsView};
 
+use crate::panels::parse_hex_rgb;
+
 use super::super::{
     icon_btn, marked_layout_job, ChromeIcon, ACTIVE_ROW_BG, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT,
     ERR_RED, FIELD_BG, HEAD_BORDER, HOVER_ROW_BG, MUTED, OK_GREEN,
 };
-use super::logic::{parse_hex_rgb, SectionPick};
+use super::logic::SectionPick;
 use super::sections::draw_results_heading;
 use super::state::{
     emit_config_edit, knob_field_id, search_input_id, SettingsInput, SettingsState,

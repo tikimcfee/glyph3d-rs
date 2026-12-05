@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use wall_core::agent_views::{AgentEventRow, AgentViewDescriptor};
 
+use crate::panels::{parse_hex_color, rgb_hex};
+
 use super::logic::CardMetrics;
-use super::state::{
-    brighten, mini_button, parse_css_hex, rgb_hex, truncate_to_width, with_alpha, BtnColors,
-};
+use super::state::{brighten, mini_button, truncate_to_width, with_alpha, BtnColors};
 
 pub(super) fn render_load_earlier_btn(
     ui: &mut egui::Ui,
@@ -179,7 +179,10 @@ pub(super) fn render_event_row(
     let s = m.s;
     let sum = &row.summary;
     let alpha = if sum.abandoned { 0.48 } else { 1.0 };
-    let hue = with_alpha(parse_css_hex(&sum.hue).unwrap_or(rgb_hex(0x8b95a7)), alpha);
+    let hue = with_alpha(
+        parse_hex_color(&sum.hue).unwrap_or(rgb_hex(0x8b95a7)),
+        alpha,
+    );
 
     let (line_rect, _) = ui.allocate_exact_size(egui::vec2(width, m.row_h), egui::Sense::hover());
     let row_bg = if row.jumped {
