@@ -33,7 +33,7 @@ pub(crate) const AMBER: egui::Color32 = egui::Color32::from_rgb(0xe3, 0xb3, 0x41
 pub(crate) const ERR_RED: egui::Color32 = egui::Color32::from_rgb(0xe5, 0x53, 0x4b);
 pub(crate) const ACTIVE_ROW_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x20, 0x2d);
 pub(crate) const HOVER_ROW_BG: egui::Color32 = egui::Color32::from_rgb(0x1b, 0x21, 0x30);
-pub(crate) use super::theme::{BTN_ON_BG, FIELD_BG};
+use super::theme::BTN_ON_BG;
 pub(crate) const NOTICE_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x18, 0x21);
 /// A bar's unfilled track (the Fleet panel's bars, a card's).
 pub(crate) const BAR_TRACK_BG: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x20, 0x2c);
@@ -569,7 +569,7 @@ mod tests {
             ("status", status_panel_bg()),
             ("sidebar", crate::panels::sidebar::PANEL_BG),
             ("notice", NOTICE_BG),
-            ("field", FIELD_BG),
+            ("field", crate::panels::theme::FIELD_BG),
         ] {
             assert!(fill.is_opaque(), "the {name} fill is see-through: {fill:?}");
         }

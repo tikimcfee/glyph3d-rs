@@ -26,12 +26,13 @@ use wall_core::dock::{PanelKind, DOCK_WIDTHS};
 use wall_core::fleet::{FleetTab, PRUNE_PREVIEW_TTL_MS};
 use wall_core::store::PanelSide;
 
+use crate::panels::theme::{BTN_ON_BG, FIELD_BG};
 use crate::panels::{handle_head_drag, HeadDragSpec};
 
 use super::super::resize::{self, ResizeSpec, ResizeState};
 use super::{
     dock_buttons_rtl, panel_viewport_rect, resolve_panel_box, HeadDragState, ACTIVE_ROW_BG, AMBER,
-    BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER, MUTED, OK_GREEN,
+    BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, MUTED, OK_GREEN,
 };
 use data::show_data_tab;
 use decisions::show_decisions_tab;
@@ -806,7 +807,7 @@ pub(crate) mod test_fixtures {
 
 #[cfg(test)]
 mod test_support {
-    pub(super) use crate::test_support::run_headless;
+    use crate::test_support::run_headless;
 
     use super::{show, FleetPanelInput, FleetPanelState};
 
@@ -859,9 +860,11 @@ mod tests {
     use wall_core::input::Platform;
     use wall_core::store::{FleetPanelPlacement, PanelSide};
 
+    use crate::test_support::run_headless;
+
     use super::logic::ALL_TABS;
     use super::test_fixtures::sample_work_and_data;
-    use super::test_support::{click_point, make_ctx, raw_viewport, run_headless};
+    use super::test_support::{click_point, make_ctx, raw_viewport};
     use super::{show, FleetPanelInput, FleetPanelState};
 
     #[test]

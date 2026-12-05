@@ -2,9 +2,10 @@
 
 use wall_core::fleet::FleetTab;
 
+use crate::panels::theme::FIELD_BG;
+
 use super::super::{
-    AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER, MUTED, NOTICE_BG, OK_GREEN,
-    TEXT,
+    AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, MUTED, NOTICE_BG, OK_GREEN, TEXT,
 };
 use super::logic::{
     clean_single_line, clean_text, mono_char_budget, quote_verb_arg, ConfirmItemKey,

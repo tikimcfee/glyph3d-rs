@@ -4,13 +4,15 @@ use std::time::Duration;
 
 use wall_core::menu::{ChoiceOption, MenuItem, SizeEdit};
 
+use crate::panels::theme::BORDER_COLOR;
+
 use super::logic::{
     emit_verb, fit_font_size, MARK_BOX_SIZE, MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
 };
 use super::state::{
     pick_choice_option, set_active_row, ContextMenuState, HoldProgress, HoldSource, ACTIVE_ROW_BG,
-    BORDER_COLOR, BOX_BG, CAPTION_COLOR, CHIP_ACTIVE_BORDER, CHIP_ON_BG, CHIP_ON_TEXT,
-    CHIP_TEXT_COLOR, DETAIL_COLOR, MARK_COLOR, REFUSED_COLOR, SEP_COLOR, TEXT_COLOR,
+    BOX_BG, CAPTION_COLOR, CHIP_ACTIVE_BORDER, CHIP_ON_BG, CHIP_ON_TEXT, CHIP_TEXT_COLOR,
+    DETAIL_COLOR, MARK_COLOR, REFUSED_COLOR, SEP_COLOR, TEXT_COLOR,
 };
 
 pub(super) fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area {

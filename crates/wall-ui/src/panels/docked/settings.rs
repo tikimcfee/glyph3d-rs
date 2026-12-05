@@ -24,10 +24,11 @@ use wall_core::dock::PanelKind;
 use wall_core::settings::step_section;
 use wall_core::store::PanelSide;
 
+use crate::panels::theme::FIELD_BG;
+
 use super::super::resize::{self, ResizeSpec};
 use super::{
-    panel_viewport_rect, resolve_panel_box, settings_panel_bg, BORDER, BRIGHT, FIELD_BG,
-    HEAD_BORDER, MUTED,
+    panel_viewport_rect, resolve_panel_box, settings_panel_bg, BORDER, BRIGHT, HEAD_BORDER, MUTED,
 };
 use controls::draw_settings;
 use logic::{SectionPick, SECTION_LIST_W, TWO_PANE_MIN_W};

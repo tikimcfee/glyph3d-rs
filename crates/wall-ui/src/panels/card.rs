@@ -8,9 +8,8 @@
 //!
 //! Colours come from the docked panels' theme (`super::docked`).
 
-use super::docked::{
-    BAR_TRACK_BG, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, LABEL, MUTED, NOTICE_BG, TEXT,
-};
+use super::docked::{BAR_TRACK_BG, BORDER, BRIGHT, DESC_TEXT, LABEL, MUTED, NOTICE_BG, TEXT};
+use super::theme::BTN_ON_BG;
 
 /// Title text size (sans).
 const TITLE_PX: f32 = 13.0;

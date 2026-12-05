@@ -3,11 +3,12 @@
 use wall_core::settings::{SettingRow, SettingsView};
 use wall_core::store::PanelSide;
 
+use crate::panels::theme::BTN_ON_BG;
 use crate::panels::{handle_head_drag, HeadDragSpec};
 
 use super::super::{
-    dock_buttons_rtl, ACTIVE_ROW_BG, BRIGHT, BTN_ON_BG, DESC_TEXT, HEAD_BORDER, HOVER_ROW_BG,
-    KEY_TEXT, LABEL, MUTED, OK_GREEN,
+    dock_buttons_rtl, ACTIVE_ROW_BG, BRIGHT, DESC_TEXT, HEAD_BORDER, HOVER_ROW_BG, KEY_TEXT, LABEL,
+    MUTED, OK_GREEN,
 };
 use super::logic::{section_lines, SectionLine, SectionPick, SECTION_ROW_H};
 use super::state::SettingsState;

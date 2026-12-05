@@ -2,10 +2,12 @@
 
 use wall_core::menu::{check_size, SizeEdit};
 
+use crate::panels::theme::{BORDER_COLOR, FIELD_BG};
+
 use super::logic::{emit_close, emit_verb, SizeField, MARK_BOX_SIZE, MENU_MIN_WIDTH};
 use super::state::{
-    ContextMenuState, ACTIVE_ROW_BG, BORDER_COLOR, CHIP_ON_TEXT, DETAIL_COLOR, FIELD_BG,
-    FIELD_FOCUS_BORDER, REFUSED_COLOR, TEXT_COLOR,
+    ContextMenuState, ACTIVE_ROW_BG, CHIP_ON_TEXT, DETAIL_COLOR, FIELD_FOCUS_BORDER, REFUSED_COLOR,
+    TEXT_COLOR,
 };
 
 #[expect(

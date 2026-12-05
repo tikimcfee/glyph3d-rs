@@ -2,7 +2,9 @@
 
 use wall_core::fleet::OfferState;
 
-use super::super::{AMBER, BORDER, BRIGHT, BTN_ON_BG, ERR_RED, MUTED, NOTICE_BG, TEXT};
+use crate::panels::theme::BTN_ON_BG;
+
+use super::super::{AMBER, BORDER, BRIGHT, ERR_RED, MUTED, NOTICE_BG, TEXT};
 use super::logic::{clean_single_line, clean_text, PendingConfirm};
 use super::state::{AMBER_BG, RED_BG};
 

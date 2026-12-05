@@ -5,9 +5,11 @@ use wall_core::settings::{KnobDef, KnobKind, KnobValue, SettingRow, SettingsView
 
 use crate::panels::parse_hex_rgb;
 
+use crate::panels::theme::{BTN_ON_BG, FIELD_BG};
+
 use super::super::{
-    icon_btn, marked_layout_job, ChromeIcon, ACTIVE_ROW_BG, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT,
-    ERR_RED, FIELD_BG, HEAD_BORDER, HOVER_ROW_BG, MUTED, OK_GREEN,
+    icon_btn, marked_layout_job, ChromeIcon, ACTIVE_ROW_BG, BORDER, BRIGHT, DESC_TEXT, ERR_RED,
+    HEAD_BORDER, HOVER_ROW_BG, MUTED, OK_GREEN,
 };
 use super::logic::SectionPick;
 use super::sections::draw_results_heading;

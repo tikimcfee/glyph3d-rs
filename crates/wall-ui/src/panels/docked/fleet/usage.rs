@@ -3,7 +3,9 @@
 use wall_core::fleet::{FleetTab, FleetUsageLevel, FleetUsageLine};
 
 use super::super::super::card::{self, Card, CardRow};
-use super::super::{AMBER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, MUTED};
+use crate::panels::theme::BTN_ON_BG;
+
+use super::super::{AMBER, BRIGHT, DESC_TEXT, ERR_RED, MUTED};
 use super::logic::{
     clean_single_line, clean_text, group_usage, loose_card_title, usage_fold_key, USAGE_CARD_MIN_W,
 };
@@ -201,7 +203,9 @@ mod tests {
     use super::super::super::AMBER;
     use super::super::logic::{group_usage, loose_card_title, usage_fold_key};
     use super::super::test_fixtures::sample_work_and_data;
-    use super::super::test_support::{make_ctx, raw_viewport, run_headless};
+    use crate::test_support::run_headless;
+
+    use super::super::test_support::{make_ctx, raw_viewport};
     use super::super::{show, FleetPanelInput, FleetPanelState};
     use super::usage_card;
 

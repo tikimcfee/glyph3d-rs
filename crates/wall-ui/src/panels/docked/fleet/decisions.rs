@@ -2,9 +2,11 @@
 
 use wall_core::fleet::{FleetDecision, FleetDecisionDetail, FleetTab};
 
+use crate::panels::theme::FIELD_BG;
+
 use super::super::{
-    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER, LABEL, MUTED,
-    NOTICE_BG, OK_GREEN, TEXT,
+    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, LABEL, MUTED, NOTICE_BG,
+    OK_GREEN, TEXT,
 };
 use super::logic::{
     clean_single_line, clean_text, mono_char_budget, quote_verb_arg, ConfirmItemKey,
@@ -489,7 +491,9 @@ mod tests {
     use wall_core::store::{FleetPanelPlacement, PanelSide};
 
     use super::super::test_fixtures::sample_work_and_data;
-    use super::super::test_support::{click_point, make_ctx, raw_viewport, run_headless};
+    use crate::test_support::run_headless;
+
+    use super::super::test_support::{click_point, make_ctx, raw_viewport};
     use super::super::{
         block_reason_input_id, decision_answer_input_id, filter_input_id, friction_note_input_id,
         prune_days_input_id, show, ConfirmItemKey, FleetPanelInput, FleetPanelState,

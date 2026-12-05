@@ -3,10 +3,9 @@
 use wall_core::fleet::{FleetDataLine, FleetTab};
 
 use crate::panels::card::draw_bar;
+use crate::panels::theme::{BTN_ON_BG, FIELD_BG};
 
-use super::super::{
-    AMBER, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, LABEL, MUTED, OK_GREEN, TEXT,
-};
+use super::super::{AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, LABEL, MUTED, OK_GREEN, TEXT};
 use super::logic::{clean_single_line, clean_text};
 use super::state::{
     prune_days_input_id, FleetPanelInput, FleetPanelState, BLUE_ACCENT, GREEN_BG, RED_BG,
@@ -219,8 +218,10 @@ mod tests {
     use wall_core::input::Platform;
     use wall_core::store::{FleetPanelPlacement, PanelSide};
 
+    use crate::test_support::run_headless;
+
     use super::super::test_fixtures::sample_work_and_data;
-    use super::super::test_support::{click_point, make_ctx, raw_viewport, run_headless};
+    use super::super::test_support::{click_point, make_ctx, raw_viewport};
     use super::super::{show, FleetPanelInput, FleetPanelState};
 
     /// F2 + V3 (Data tab): clicking Prune emits `wall.fleet.prune <days> --dry-run --preview`
