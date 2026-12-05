@@ -1,0 +1,903 @@
+//! The wall's window: winit, the wall's rules, the terminals and the renderer,
+//! joined.
+//!
+//! Three things meet here and none of them knows the others:
+//!
+//! - `wall_core::wall::Wall` holds every rule of the wall (where terminals
+//!   sit, focus, groups, splits, gestures, chords, verbs). It takes input as
+//!   plain data and answers with effects to carry out and a description of
+//!   the frame to draw.
+//! - [`Sessions`] holds the terminals: one connection to `g3d-termd` and an
+//!   emulator per terminal, giving a screen each.
+//! - [`WallRenderer`] draws terminals, shapes and labels.
+//!
+//! This file translates between them. A winit event becomes a pointer, wheel
+//! or key event in logical pixels for the wall; each effect the wall emits
+//! becomes a termd request, a clipboard call or a cursor change; each frame
+//! the wall describes becomes draw lists. It draws on demand: the event loop
+//! sleeps until input arrives, a terminal's reader thread sends [`Wake`], or
+//! the wall says something is still moving.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use term_cells::Screen;
+#[cfg(feature = "egui-ui")]
+use wall_core::config::OptionAsAlt;
+use wall_core::geom::Point;
+use wall_core::input::Mods;
+#[cfg(feature = "egui-ui")]
+use wall_core::input::Platform;
+use wall_core::pointer::Buttons;
+#[cfg(feature = "egui-ui")]
+use wall_core::wall::WallFrame as Described;
+use wall_core::wall::{screen_lookup, Wall};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+
+use crate::gpu::GpuContext;
+
+use super::renderer::WallRenderer;
+use super::session::Sessions;
+#[cfg(feature = "egui-ui")]
+use super::ui::{UiEventOutcome, WallUi};
+
+mod clipboard;
+mod control;
+mod effects;
+mod frame;
+mod keyboard;
+mod lifecycle;
+mod pointer;
+mod pump;
+mod scripted;
+
+#[cfg(target_os = "linux")]
+use clipboard::LinuxPrimaryClipboard;
+use frame::RenderIds;
+#[cfg(feature = "egui-ui")]
+use keyboard::chord_bypasses_panel_input;
+use pointer::button_of;
+#[cfg(feature = "egui-ui")]
+use pointer::pointer_target;
+#[cfg(feature = "egui-ui")]
+use pointer::PointerTarget;
+
+/// A cell's height in world units. The JS wall's terminals are drawn at
+/// scale 2 of a 1.2-unit line, and every gap, pad and grid spacing in the
+/// wall's rules is tuned to that, so the native wall keeps the same world.
+const WORLD_CELL_HEIGHT: f32 = 2.4;
+
+/// The panel's padding round its cells, in world units (the JS wall's 0.3).
+/// A terminal's text inset in world units (the `terminalInset` knob, px at the
+/// terminal's own size: a default cell is `FONT_SIZE_DEFAULT` px tall at line
+/// height 1, and `WORLD_CELL_HEIGHT` world). It was a fixed 0.3 (~1.75 px)
+/// until 2026-11-28.
+fn panel_pad(inset_px: f64) -> f32 {
+    (inset_px.max(0.0) * f64::from(WORLD_CELL_HEIGHT) / wall_core::config::FONT_SIZE_DEFAULT) as f32
+}
+
+/// [`panel_pad`] of `wall`'s knob, or of its default before a wall is open.
+fn wall_panel_pad(wall: Option<&Wall>) -> f32 {
+    panel_pad(wall.map_or(wall_core::config::TERMINAL_INSET_DEFAULT, |w| {
+        w.config().terminal_inset
+    }))
+}
+
+/// What a reader thread sends the event loop: something arrived, look.
+#[derive(Clone, Copy, Debug)]
+pub struct Wake;
+
+/// How the window is opened.
+pub struct WallOptions {
+    pub emoji_sheet: PathBuf,
+    /// The termd namespace whose terminals the wall shows. None: no daemon,
+    /// one fixed test screen instead.
+    pub namespace: Option<String>,
+    /// Extra termd namespaces to attach alongside `namespace` (off by default).
+    pub extra_namespaces: Vec<String>,
+    /// Draw this many frames, one after another, then exit (`--frames`): how
+    /// a script checks the window came up and drew.
+    pub exit_after: Option<u64>,
+}
+
+/// Where the wall's terminals come from.
+enum Terminals {
+    /// Connecting/spawning `g3d-termd` off the window thread.
+    Connecting,
+    Live(Box<Sessions>),
+    /// Screens that never change (the test pattern), by id.
+    Fixed(BTreeMap<String, Screen>),
+}
+
+impl Terminals {
+    fn screen(&self, id: &str) -> Option<&Screen> {
+        match self {
+            Terminals::Connecting => None,
+            Terminals::Live(s) => s.screen(id),
+            Terminals::Fixed(m) => m.get(id),
+        }
+    }
+
+    fn scrollback(&self, id: &str) -> Option<super::describe::TerminalScrollback> {
+        match self {
+            Terminals::Connecting | Terminals::Fixed(_) => None,
+            Terminals::Live(s) => s
+                .scrollback(id)
+                .map(|sb| super::describe::TerminalScrollback {
+                    offset: sb.offset,
+                    max: sb.max,
+                    viewing: sb.viewing,
+                }),
+        }
+    }
+}
+
+/// What exists once there is a window.
+///
+/// Field order is drop order, and it matters on Wayland: the egui layer
+/// and `linux_primary` (whose clipboard workers borrow `wl_display`) and the
+/// surface must go before the window (found on workstation, 2026-11-26: a
+/// segfault in `wl_proxy_destroy` at every exit).
+struct Gfx {
+    #[cfg(feature = "egui-ui")]
+    ui: Option<WallUi>,
+    #[cfg(target_os = "linux")]
+    linux_primary: LinuxPrimaryClipboard,
+    renderer: WallRenderer,
+    depth: wgpu::TextureView,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    window: Arc<Window>,
+    /// Renderer scale that makes a cell [`WORLD_CELL_HEIGHT`] tall.
+    cell_scale: f32,
+}
+
+#[cfg(feature = "egui-ui")]
+impl Gfx {
+    fn ensure_ui(&mut self, device: &wgpu::Device) -> &mut WallUi {
+        self.ui.get_or_insert_with(|| {
+            let _s = super::startup::span("egui_init");
+            WallUi::new(device, &self.window, self.config.format)
+        })
+    }
+}
+
+struct App {
+    /// Before `ctx`: dropped first, and cleared in `exiting` while the event
+    /// loop's display connection is still open.
+    gfx: Option<Gfx>,
+    ctx: GpuContext,
+    opts: Option<WallOptions>,
+    persistent_ns: Option<String>,
+    /// How this process was started (`wall.mode`), for a namespace-backed window;
+    /// `None` for a test pattern or a counted run, which offer no switch.
+    run_mode_info: Option<wall_core::run_mode::RunModeInfo>,
+    proxy: EventLoopProxy<Wake>,
+    wall: Option<Wall>,
+    terms: Option<Terminals>,
+    agents: Option<super::agents::WallAgents>,
+    /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
+    focus_publisher: Option<super::focus_publish::FocusPublisher>,
+    /// Keypress-to-glyph timing (`app.latency`).
+    latency: super::latency::KeyLatency,
+    /// The socket `wallctl` reaches this wall by; None if it could not bind
+    /// (another wall holds the namespace) or the wall has no namespace.
+    control: Option<wall_control::Server>,
+    /// A frame `wallctl app.shot PATH` asked to keep, answered once it is written.
+    pending_shot: Option<(PathBuf, wall_control::Responder)>,
+    quit: bool,
+    modifiers: ModifiersState,
+    /// The pointer in logical pixels from the window's top-left.
+    cursor: Point,
+    /// Buttons held, as the web's `buttons` bitmask.
+    buttons: u8,
+    /// The last left release: when and where (for double clicks).
+    last_release: Option<(f64, Point)>,
+    /// The renderer keys a terminal's GPU buffers by a monotonic number.
+    render_ids: RenderIds,
+    start: Instant,
+    last_tick: Instant,
+    /// The wall said something is still moving: draw again without waiting.
+    animating: bool,
+    frames: u64,
+    exit_after: Option<u64>,
+    #[cfg(feature = "egui-ui")]
+    hud_open: bool,
+    #[cfg(feature = "egui-ui")]
+    panels: super::mount::Panels,
+    #[cfg(feature = "egui-ui")]
+    ui_repaint_at: Option<Instant>,
+    blink_repaint_at: Option<Instant>,
+    /// A key went to a terminal and nothing else changed: its echo draws the
+    /// frame (`pump`), and this redraws if none came by then (`KEY_ECHO_FALLBACK`).
+    key_echo_at: Option<Instant>,
+    /// Bumped by whatever can change what the egui panels show other than the
+    /// wall's own frame and model: input, control commands, the agent feed.
+    ui_epoch: u64,
+    /// What the kept egui frame was laid out from: the model's generation,
+    /// preview generation (when palette is open), `ui_epoch`, whether canvas
+    /// motion suppressed bar buttons, and the wall's frame then (`WallUi::reuse`).
+    #[cfg(feature = "egui-ui")]
+    ui_kept_for: Option<(u64, u64, u64, bool, Box<Described>)>,
+    /// When egui asked to run again (an animation, a hold's ring, a timer):
+    /// from then on the kept frame is stale. Cleared only by a run.
+    #[cfg(feature = "egui-ui")]
+    ui_rerun_at: Option<Instant>,
+    /// Active until shortly after the last trackpad wheel/pinch pan/zoom so
+    /// title-bar hover buttons stay hidden mid-gesture (matching mouse drags)
+    /// and never bust the offscreen UI cache during smooth panning.
+    camera_gesture_until: Option<Instant>,
+    /// True when the previous `CursorMoved` event landed over an `egui` panel,
+    /// so leaving a panel schedules one redraw to clear hover highlights while
+    /// moving across empty canvas does not redraw on every pixel.
+    #[cfg(feature = "egui-ui")]
+    was_over_ui: bool,
+    /// Last drawn scrolled-back jump-to-live pills (back-to-front by Z), for hover/click.
+    scrollback_pills: Vec<super::describe::ScrollbackPillHit>,
+    /// Terminal whose scrolled-back pill is currently under the pointer.
+    hovered_scrollback_pill: Option<String>,
+    /// Terminal whose scrolled-back pill received a primary press (released click runs jump-live).
+    pressed_scrollback_pill: Option<String>,
+    /// Last seen scrollback state per live terminal so async `ViewReply` / `status_follow`
+    /// metadata updates trigger a redraw even when `screen.generation` did not change.
+    scrollback_snapshot: HashMap<String, super::describe::TerminalScrollback>,
+    win: super::window::WindowLifecycle,
+    /// Next wake deadline while `termd` is in a restarting/unreachable trouble state
+    /// so the rules' notice grace timers advance even while the window is idle.
+    termd_tick_at: Option<Instant>,
+    /// Background `g3d-termd` connect/spawn/list/adopt in flight at startup.
+    pending_termd: Option<super::startup::PendingTermd>,
+    /// True while waiting for initial `g3d-termd` startup (shows `"starting termd..."` notice).
+    starting_termd: bool,
+    occluded: bool,
+    /// OS window occlusion reported exclusively by `WindowEvent::Occluded` (supported on macOS,
+    /// iOS, and Web in winit 0.30; unsupported on Wayland/X11/Windows). Kept separate from
+    /// [`Self::occluded`] (which also reacts to swapchain `Cst::Timeout`/`Cst::Occluded` for
+    /// animation throttling) so a transient surface timeout never tears down the Fleet feed and
+    /// an idle Wayland/X11 wall can never get stuck hidden waiting for a redraw.
+    window_occluded: bool,
+    wakes: Arc<WakeGate>,
+    perf: super::perf::WallPerf,
+    /// Active OS dead-key or IME preedit composition string (`WindowEvent::Ime(Ime::Preedit)`).
+    ime_preedit: Option<String>,
+    /// Active `wallctl app.ime preedit` composition string; kept separate from [`Self::ime_preedit`]
+    /// because Wayland `zwp_text_input_v3.done` replies to earlier `set_ime_cursor_area` commits
+    /// make winit emit `Ime::Preedit("", None)` asynchronously.
+    script_ime_preedit: Option<String>,
+    /// Last quantized logical `(x, y, w, h)` sent to `Window::set_ime_cursor_area`.
+    last_ime_area: Option<(i32, i32, u32, u32)>,
+    #[cfg(target_os = "macos")]
+    macos_option_as_alt: Option<winit::platform::macos::OptionAsAlt>,
+    /// Monotonic synthetic clock advance (`ms`) applied by timed scripted sequences (`app.wheel_seq`).
+    clock_offset_ms: f64,
+    /// Last text written by `WallEffect::WriteClipboard` (inspected via `app.clipboard`).
+    last_copied: Option<String>,
+    /// Process-local clipboard used when `GLYPH_WALL_CLIPBOARD=memory` is set so automated
+    /// smoke tests never read or overwrite a user's live OS clipboard.
+    memory_clipboard: Option<String>,
+    /// Process-local stand-in for Linux's `PRIMARY` selection when `GLYPH_WALL_CLIPBOARD=memory`.
+    memory_primary: Option<String>,
+    /// Last `wall.model().selection_clipboard()` value synced out to `PRIMARY`.
+    last_synced_selection_clip: String,
+    /// Where the middle mouse button went down, and whether it travelled past `DRAG_SLOP_PX`.
+    middle_press_pos: Option<Point>,
+    middle_dragged: bool,
+    /// External files currently hovering over the window (`WindowEvent::HoveredFile`).
+    hovered_files: Vec<PathBuf>,
+    /// External files dropped in the current event batch (`WindowEvent::DroppedFile`),
+    /// coalesced into one shell-quoted paste before `about_to_wait` sleeps.
+    pending_dropped_files: Vec<PathBuf>,
+    use_memory_clipboard: bool,
+}
+
+#[derive(Default)]
+struct WakeGate {
+    pending: std::sync::atomic::AtomicBool,
+    redraw_armed: std::sync::atomic::AtomicBool,
+}
+
+fn epoch_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A screen as text, a line a row, trailing blanks and blank rows dropped.
+fn screen_text(s: &Screen) -> String {
+    let mut out = String::new();
+    for r in 0..s.rows {
+        let line: String = s
+            .row(r)
+            .iter()
+            .map(|c| {
+                if c.content == 0 {
+                    " ".into()
+                } else {
+                    s.content_str(c).into_owned()
+                }
+            })
+            .collect();
+        let line = line.trim_end();
+        if !line.is_empty() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+impl App {
+    fn scale_factor(&self) -> f64 {
+        self.win.scale_factor()
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0 + self.clock_offset_ms
+    }
+
+    fn mods(&self) -> Mods {
+        super::keys::mods(self.modifiers)
+    }
+
+    fn redraw(&self) {
+        if let Some(g) = &self.gfx {
+            if !self.occluded {
+                self.wakes
+                    .redraw_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            g.window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_none() {
+            self.open(event_loop);
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _wake: Wake) {
+        self.wakes
+            .pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.perf.record_wake();
+        if self.perf.should_exit_on_wake(self.quit) {
+            event_loop.exit();
+            return;
+        }
+        self.poll_pending_termd();
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_ready_pipelines())
+        {
+            self.redraw();
+        }
+        self.serve_control();
+        self.pump(true);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            let sf = self.scale_factor();
+            self.cursor = Point::new(position.x / sf, position.y / sf);
+        }
+        #[cfg(feature = "egui-ui")]
+        let wall_chord_bypass = match &event {
+            WindowEvent::KeyboardInput {
+                event: kev,
+                is_synthetic: false,
+                ..
+            } => {
+                let menu_open = self.wall.as_ref().is_some_and(|w| w.menu().is_some());
+                let opt_alt = self
+                    .wall
+                    .as_ref()
+                    .map_or(OptionAsAlt::Auto, |w| w.config().option_as_alt);
+                let mapped = super::keys::key_event(kev, self.modifiers, opt_alt);
+                !menu_open && chord_bypasses_panel_input(Platform::host(), &mapped)
+            }
+            _ => false,
+        };
+        #[cfg(feature = "egui-ui")]
+        let panels_want_keys = self
+            .wall
+            .as_ref()
+            .is_some_and(|w| self.panels.wants_keyboard(w))
+            || self
+                .agents
+                .as_ref()
+                .is_some_and(|a| a.panel_state().wants_keyboard);
+        #[cfg(feature = "egui-ui")]
+        let egui_wants_keys = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| ui.context().egui_wants_keyboard_input());
+        // Pointer motion, the wheel, a pinch, and keystrokes going strictly to
+        // a terminal (not any panel) cannot change what an egui panel displays;
+        // if a chord mutates wall state, `generation` / `ui_frame_matches` catches it.
+        #[cfg(feature = "egui-ui")]
+        let terminal_only_key = matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::Ime(_)
+        ) && !panels_want_keys
+            && !egui_wants_keys;
+        #[cfg(not(feature = "egui-ui"))]
+        let terminal_only_key = false;
+        if !terminal_only_key
+            && !matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::PinchGesture { .. }
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::Moved(_)
+            )
+        {
+            self.ui_epoch += 1;
+        }
+        #[cfg(feature = "egui-ui")]
+        let pointer_over_ui = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| {
+                pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
+                    == PointerTarget::Ui
+            });
+        #[cfg(feature = "egui-ui")]
+        let egui_dragging = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.ui.as_ref())
+            .is_some_and(|ui| ui.context().dragged_id().is_some());
+        #[cfg(feature = "egui-ui")]
+        // The wheel and a pinch over the canvas move the canvas: egui is not
+        // told, or it smooths a scroll nothing of its own takes and asks to
+        // repaint every frame while it does. Canvas drags likewise stay out of
+        // egui so a canvas press/drag never holds egui's pointer state open.
+        let canvas_gesture = matches!(
+            event,
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+        ) && !pointer_over_ui;
+        #[cfg(feature = "egui-ui")]
+        let canvas_drag_move =
+            self.buttons != 0 && matches!(event, WindowEvent::CursorMoved { .. });
+        #[cfg(feature = "egui-ui")]
+        let canvas_mouse_event = match event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => !pointer_over_ui,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } => self.buttons != 0 && !egui_dragging,
+            _ => false,
+        };
+        #[cfg(feature = "egui-ui")]
+        let feed_ui = !wall_chord_bypass
+            && !canvas_gesture
+            && !canvas_drag_move
+            && !canvas_mouse_event
+            && !matches!(event, WindowEvent::RedrawRequested)
+            && (!matches!(
+                event,
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+            ) || panels_want_keys
+                || egui_wants_keys);
+        #[cfg(feature = "egui-ui")]
+        let ui_outcome = match (&mut self.gfx, feed_ui) {
+            (Some(g), true) => g.ui.as_mut().map_or_else(UiEventOutcome::default, |ui| {
+                ui.on_window_event(&g.window, &event)
+            }),
+            _ => UiEventOutcome::default(),
+        };
+        #[cfg(feature = "egui-ui")]
+        let (ui_pointer, ui_keys) = (
+            self.pointer_goes_to_ui(&ui_outcome),
+            !wall_chord_bypass
+                && (ui_outcome.consumed || ui_outcome.wants_keyboard || panels_want_keys),
+        );
+        #[cfg(feature = "egui-ui")]
+        {
+            let is_cursor_move = matches!(event, WindowEvent::CursorMoved { .. });
+            // `egui_winit` unconditionally returns `repaint: true` on `CursorMoved`;
+            // only redraw for UI when the pointer is over a panel or just left one.
+            if ui_outcome.repaint && (!is_cursor_move || ui_pointer || self.was_over_ui) {
+                self.redraw();
+            }
+            if is_cursor_move {
+                self.was_over_ui = ui_pointer;
+            }
+        }
+        #[cfg(not(feature = "egui-ui"))]
+        let (ui_pointer, ui_keys) = (false, false);
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Moved(_) => {
+                if let Some(g) = &self.gfx {
+                    self.win.on_moved(&g.window);
+                }
+            }
+            WindowEvent::Focused(focused) => self.focused(focused),
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.window_occluded = occluded;
+                self.sync_agents_visibility();
+                if occluded {
+                    self.wakes
+                        .redraw_armed
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    self.redraw();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                self.resize(size.width, size.height);
+                #[cfg(target_os = "macos")]
+                if !self.win.is_minimized_or_zero() {
+                    self.draw(true);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.win.set_scale_factor(scale_factor);
+                if let Some(g) = &self.gfx {
+                    let size = g.window.inner_size();
+                    self.resize(size.width, size.height);
+                    #[cfg(target_os = "macos")]
+                    if !self.win.is_minimized_or_zero() {
+                        self.draw(true);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => self.draw(true),
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                let mods = self.mods();
+                if let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) {
+                    let lookup = screen_lookup(|id| terms.screen(id));
+                    wall.modifiers_changed(mods, &lookup);
+                }
+                self.apply_effects();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let sf = self.scale_factor();
+                let (x, y) = (position.x / sf, position.y / sf);
+                if ui_pointer {
+                    return;
+                }
+                self.move_cursor(x, y);
+            }
+            WindowEvent::CursorLeft { .. } => self.cursor_left(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    if ui_pointer {
+                        return;
+                    }
+                    self.mouse(state, button);
+                } else if button_of(button)
+                    .is_some_and(|b| (self.buttons & Buttons::from_button(b).0) != 0)
+                {
+                    // Only releases matching an active wall press reach the wall,
+                    // keeping wall drags whole without leaking UI button clicks.
+                    self.mouse(state, button);
+                }
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } if !ui_pointer => self.wheel(delta, phase),
+            WindowEvent::PinchGesture { delta, phase, .. } if !ui_pointer => {
+                self.pinch(delta, phase)
+            }
+            WindowEvent::DoubleTapGesture { .. } if !ui_pointer => self.smart_zoom(),
+            // Terminals on the wall sit strictly axis-aligned; two-finger rotation is a no-op.
+            WindowEvent::RotationGesture { .. } => {}
+            WindowEvent::HoveredFile(path) if !ui_pointer => {
+                self.hovered_files.push(path);
+                self.redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if !self.hovered_files.is_empty() {
+                    self.hovered_files.clear();
+                    self.redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) if !ui_pointer => {
+                self.hovered_files.clear();
+                self.pending_dropped_files.push(path);
+                self.redraw();
+            }
+            WindowEvent::Ime(ime) if !ui_keys => self.ime(&ime),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                if self.win.handle_os_fullscreen_key(
+                    &event,
+                    self.modifiers,
+                    self.gfx.as_ref().map(|g| g.window.as_ref()),
+                ) {
+                    return;
+                }
+                if !ui_keys {
+                    self.key(&event, event_loop);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(g) = &self.gfx {
+            self.win.record_window_state(&g.window);
+        }
+        self.win.flush_save_now();
+        fn timed(what: &str, step: impl FnOnce()) {
+            let started = Instant::now();
+            step();
+            let took = started.elapsed();
+            if took > std::time::Duration::from_millis(500) {
+                log::warn!("wall exit: {what} took {:.1} s", took.as_secs_f64());
+            }
+        }
+        // The published focus is cleared while this wall still holds the
+        // namespace (capped at 1 s): a successor shares it, and a clear after
+        // the handover would erase the successor's focus.
+        timed("clearing the published focus", || {
+            if let Some(fp) = &mut self.focus_publisher {
+                fp.shutdown();
+            }
+            self.focus_publisher = None;
+        });
+        // Then the control socket, before anything else: a wall taking the
+        // namespace over waits for it, and gave up once (2026-12-03, 30 s)
+        // while the steps below were still running. Each later step that is
+        // slow says so.
+        self.control = None;
+        // The egui layer, the surface and the window go while the event
+        // loop's display connection is still alive (see `Gfx`).
+        timed("clearing the GPU probes", || self.perf.clear_gpu());
+        timed("stopping the agent feeds", || self.agents = None);
+        timed("dropping the window and renderer", || self.gfx = None);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        const COVERED_TICK: std::time::Duration = std::time::Duration::from_millis(32);
+        self.poll_pending_termd();
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_ready_pipelines())
+        {
+            self.redraw();
+        }
+        self.serve_control();
+        self.flush_dropped_files();
+        self.win.flush_save_if_due();
+        if self.quit || self.perf.should_exit_on_wake(false) {
+            event_loop.exit();
+            return;
+        }
+        let (shader_dirty, shader_repaint_at) = match self.gfx.as_mut() {
+            Some(g) => g.renderer.poll_shaders(&self.ctx.device, Instant::now()),
+            None => (false, None),
+        };
+        if shader_dirty {
+            self.redraw();
+        }
+        // Something is still moving (an eased camera, a glide), a counted run
+        // is advancing, or an offscreen shot is pending: ask for a redraw, and
+        // when covered tick at a low rate (~31 Hz) instead of spinning.
+        if self.pending_shot.is_some() {
+            self.draw(false);
+        }
+        if self.exit_after.is_some_and(|n| self.frames >= n) {
+            event_loop.exit();
+            return;
+        }
+        if self.win.is_minimized_or_zero() && self.exit_after.is_none() && !self.perf.is_enabled() {
+            self.blink_repaint_at = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let counted = self.exit_after.is_some();
+        if counted || self.animating {
+            if self.occluded && !self.perf.is_enabled() {
+                if self.last_tick.elapsed() >= COVERED_TICK {
+                    self.draw(false);
+                    if self.exit_after.is_some_and(|n| self.frames >= n) {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.redraw();
+                }
+                if self.exit_after.is_some() || self.animating {
+                    let wait = COVERED_TICK.saturating_sub(self.last_tick.elapsed());
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+                    return;
+                }
+            } else {
+                self.redraw();
+                if self.animating || counted {
+                    let (perf_exit, cf) = self.perf.control_flow(self.frames, self.animating, None);
+                    if perf_exit {
+                        event_loop.exit();
+                    } else {
+                        event_loop.set_control_flow(cf);
+                    }
+                    return;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut next_repaint: Option<Instant> = shader_repaint_at;
+        if let Some(deadline) = self.camera_gesture_until {
+            if now >= deadline {
+                self.camera_gesture_until = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        #[cfg(feature = "egui-ui")]
+        if let Some(deadline) = self.ui_repaint_at {
+            if now >= deadline {
+                self.ui_repaint_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.key_echo_at {
+            if now >= deadline {
+                self.key_echo_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.blink_repaint_at {
+            if now >= deadline {
+                self.blink_repaint_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.termd_tick_at {
+            if now >= deadline {
+                self.termd_tick_at = None;
+                self.redraw();
+                if self.last_tick.elapsed() >= std::time::Duration::from_millis(180) {
+                    self.draw(false);
+                }
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        let (perf_exit, cf) = self
+            .perf
+            .control_flow(self.frames, self.animating, next_repaint);
+        if perf_exit {
+            event_loop.exit();
+        } else {
+            event_loop.set_control_flow(cf);
+        }
+    }
+}
+
+/// Open the wall and run until its window closes.
+pub fn run(ctx: GpuContext, opts: WallOptions) {
+    let event_loop = EventLoop::<Wake>::with_user_event()
+        .build()
+        .expect("event loop creation failed");
+    let now = Instant::now();
+    let mut app = App {
+        gfx: None,
+        ctx,
+        opts: Some(opts),
+        persistent_ns: None,
+        run_mode_info: None,
+        proxy: event_loop.create_proxy(),
+        wall: None,
+        terms: None,
+        agents: None,
+        focus_publisher: None,
+        latency: super::latency::KeyLatency::default(),
+        control: None,
+        pending_shot: None,
+        quit: false,
+        modifiers: ModifiersState::empty(),
+        cursor: Point::new(0.0, 0.0),
+        buttons: 0,
+        last_release: None,
+        render_ids: RenderIds::default(),
+        start: now,
+        last_tick: now,
+        animating: false,
+        frames: 0,
+        exit_after: None,
+        #[cfg(feature = "egui-ui")]
+        hud_open: std::env::var("GLYPH_WALL_HUD").is_ok_and(|v| !v.is_empty() && v != "0"),
+        #[cfg(feature = "egui-ui")]
+        panels: super::mount::Panels::new(),
+        #[cfg(feature = "egui-ui")]
+        ui_repaint_at: None,
+        blink_repaint_at: None,
+        key_echo_at: None,
+        ui_epoch: 0,
+        #[cfg(feature = "egui-ui")]
+        ui_kept_for: None,
+        #[cfg(feature = "egui-ui")]
+        ui_rerun_at: None,
+        camera_gesture_until: None,
+        #[cfg(feature = "egui-ui")]
+        was_over_ui: false,
+        scrollback_pills: Vec::new(),
+        hovered_scrollback_pill: None,
+        pressed_scrollback_pill: None,
+        scrollback_snapshot: HashMap::new(),
+        win: super::window::WindowLifecycle::new(),
+        termd_tick_at: None,
+        pending_termd: None,
+        starting_termd: false,
+        occluded: false,
+        window_occluded: false,
+        wakes: Arc::new(WakeGate::default()),
+        perf: super::perf::WallPerf::from_env(),
+        ime_preedit: None,
+        script_ime_preedit: None,
+        last_ime_area: None,
+        #[cfg(target_os = "macos")]
+        macos_option_as_alt: None,
+        clock_offset_ms: 0.0,
+        last_copied: None,
+        memory_clipboard: None,
+        memory_primary: None,
+        last_synced_selection_clip: String::new(),
+        middle_press_pos: None,
+        middle_dragged: false,
+        hovered_files: Vec::new(),
+        pending_dropped_files: Vec::new(),
+        use_memory_clipboard: std::env::var("GLYPH_WALL_CLIPBOARD")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("memory")),
+    };
+    event_loop.run_app(&mut app).expect("event loop error");
+    println!("the wall drew {} frames", app.frames);
+    app.perf.print_summary(app.frames);
+    if app.exit_after.is_some() {
+        // A counted run says what its terminals showed, as text, and where
+        // the wall put them.
+        if let (Some(wall), Some(terms)) = (&mut app.wall, &app.terms) {
+            let described = wall.frame();
+            for t in &described.terminals {
+                let Some(s) = terms.screen(&t.id) else {
+                    continue;
+                };
+                println!(
+                    "--- terminal {} ({}x{}) at ({:.1}, {:.1}) z {:.1}{}",
+                    t.id,
+                    s.cols,
+                    s.rows,
+                    t.cell_origin.x,
+                    t.cell_origin.y,
+                    t.z,
+                    if t.focused { " focused" } else { "" }
+                );
+                print!("{}", screen_text(s));
+            }
+        }
+    }
+}

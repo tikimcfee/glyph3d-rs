@@ -1,0 +1,235 @@
+//! Carrying out the wall's effects: termd requests, clipboard, cursor, URLs.
+
+use std::time::Instant;
+
+use wall_core::model::WallEffect;
+use wall_core::wall::TerminalAppeared;
+
+use super::{lifecycle::revive_gone_termd, App, Terminals};
+
+/// Launch a scheme-checked external URL (`http`, `https`, `mailto`) via the OS handler
+/// (`open` on macOS, `xdg-open` on other Unix platforms) without blocking the event loop.
+fn open_external_url(url: &str) {
+    if !wall_core::links::is_allowed_url_scheme(url) {
+        log::warn!("refused to open URL with disallowed scheme: {url:?}");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+    match std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => log::debug!("opened external URL via {program}: {url}"),
+        Err(err) => log::warn!("could not launch {program} for {url}: {err}"),
+    }
+}
+
+impl App {
+    /// Carry out what the wall asked for, until it asks for nothing more.
+    pub(super) fn apply_effects(&mut self) {
+        // An effect's result can make the wall ask again (a spawned terminal
+        // lands and is framed); a handful of rounds settles it.
+        for _ in 0..8 {
+            let Some(wall) = &mut self.wall else { return };
+            let effects = wall.drain_effects();
+            if effects.is_empty() {
+                return;
+            }
+            for effect in effects {
+                self.apply(effect);
+            }
+        }
+        log::warn!("the wall kept asking for more after eight rounds of effects; leaving the rest for the next event");
+    }
+
+    fn apply(&mut self, effect: WallEffect) {
+        let effect = match effect {
+            WallEffect::WriteClipboard { text } => {
+                self.write_clipboard(text);
+                return;
+            }
+            WallEffect::ReadClipboard { target } => {
+                let now_ms = self.now_ms();
+                if let (Some(text), Some(wall)) = (self.read_clipboard(), &mut self.wall) {
+                    wall.set_now_ms(now_ms);
+                    wall.deliver_clipboard(&target, &text);
+                }
+                return;
+            }
+            WallEffect::OpenUrl { url } => {
+                open_external_url(&url);
+                return;
+            }
+            WallEffect::SwitchMode { to, tree } => {
+                let ns = self.persistent_ns.clone().unwrap_or_default();
+                let started = crate::wall::run_mode::start_switch(to, &tree, &ns);
+                if let Some(wall) = &mut self.wall {
+                    let line = match started {
+                        // The script's own first word, when it beat this, says more.
+                        Ok(id) => wall
+                            .run_mode()
+                            .switching
+                            .as_ref()
+                            .is_some_and(|s| s.progress.is_none())
+                            .then(|| {
+                                format!(
+                                    "wall.mode report started in g3d --ns {} terminal {id}",
+                                    crate::wall::run_mode::HOST_NS
+                                )
+                            }),
+                        Err(e) => Some(format!("wall.mode failed {e}")),
+                    };
+                    if let Some(line) = line {
+                        let reply = wall.run(line);
+                        log::info!("wall.mode {}: {}", to.as_str(), reply.text);
+                    }
+                }
+                self.redraw();
+                return;
+            }
+            WallEffect::ConfigKnobChanged { key, value } => {
+                log::debug!("wall knob {key} is now {value:?}");
+                if key == "optionAsAlt" {
+                    self.sync_macos_option_as_alt();
+                }
+                if key == "boldIsBright" {
+                    if let (Some(wall), Some(Terminals::Live(sessions))) =
+                        (&self.wall, &mut self.terms)
+                    {
+                        sessions.set_bold_is_bright(wall.config().bold_is_bright);
+                    }
+                }
+                self.sync_font_and_text_knobs(Some(&key));
+                self.redraw();
+                return;
+            }
+            other => other,
+        };
+        let (Some(wall), Some(terms)) = (&mut self.wall, &mut self.terms) else {
+            return;
+        };
+        match effect {
+            WallEffect::Redraw => {
+                self.redraw();
+            }
+            WallEffect::SetCursor { cursor } => {
+                self.win
+                    .set_cursor(self.gfx.as_ref().map(|g| g.window.as_ref()), cursor);
+            }
+            other => {
+                let Terminals::Live(sessions) = terms else {
+                    return;
+                };
+                match other {
+                    WallEffect::SpawnTerminal {
+                        argv, cols, rows, ..
+                    } => {
+                        revive_gone_termd(
+                            wall,
+                            sessions,
+                            &mut self.render_ids,
+                            self.gfx.as_mut().map(|g| &mut g.renderer),
+                        );
+                        match sessions.spawn(
+                            argv,
+                            cols.min(u32::from(u16::MAX)) as u16,
+                            rows.min(u32::from(u16::MAX)) as u16,
+                        ) {
+                            Ok((id, cols, rows)) => {
+                                wall.terminal_appeared(TerminalAppeared::new(
+                                    id,
+                                    u32::from(cols),
+                                    u32::from(rows),
+                                ));
+                            }
+                            Err(e) => {
+                                log::error!("the wall could not start a terminal: {e}");
+                                wall.notify(&format!("could not start a terminal: {e}"));
+                            }
+                        }
+                        self.refresh_termd_status();
+                    }
+                    WallEffect::ReattachTerminal {
+                        id,
+                        fallback_argv,
+                        cols,
+                        rows,
+                    } => {
+                        match sessions.reattach(&id) {
+                            Ok((c, r)) => {
+                                let mut appeared =
+                                    TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r));
+                                if let Some(title) = sessions.default_title_for(&id) {
+                                    appeared = appeared.with_title(title);
+                                }
+                                wall.terminal_appeared(appeared);
+                            }
+                            Err(e) => {
+                                log::info!("local reattach of {id} unavailable ({e}); falling back to attach shell wrapper");
+                                // Only here: a reattach that works is in the agents' own
+                                // namespace and needs no daemon in the wall's.
+                                revive_gone_termd(
+                                    wall,
+                                    sessions,
+                                    &mut self.render_ids,
+                                    self.gfx.as_mut().map(|g| &mut g.renderer),
+                                );
+                                match sessions.spawn(
+                                    Some(fallback_argv),
+                                    cols.min(u32::from(u16::MAX)) as u16,
+                                    rows.min(u32::from(u16::MAX)) as u16,
+                                ) {
+                                    Ok((spawn_id, c, r)) => {
+                                        wall.terminal_appeared(TerminalAppeared::new(
+                                            spawn_id,
+                                            u32::from(c),
+                                            u32::from(r),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        log::error!("the wall could not attach terminal: {err}");
+                                        wall.notify(&format!("could not start a terminal: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        self.refresh_termd_status();
+                    }
+                    WallEffect::KillTerminal { id } => {
+                        sessions.kill(&id);
+                        self.refresh_termd_status();
+                    }
+                    WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(
+                        &id,
+                        cols.min(u32::from(u16::MAX)) as u16,
+                        rows.min(u32::from(u16::MAX)) as u16,
+                    ),
+                    WallEffect::SendKey { id, key } => {
+                        if key.action != wall_core::keymap::TerminalKeyAction::Release {
+                            if let Some(screen) = sessions.screen(&id) {
+                                self.latency
+                                    .key_sent(&id, screen.generation, Instant::now());
+                            }
+                        }
+                        sessions.key(&id, &key);
+                    }
+                    WallEffect::PasteTerminal { id, text } => sessions.paste(&id, &text),
+                    WallEffect::SendMouse { id, event } => sessions.mouse(&id, &event),
+                    // wall-core emits +lines for up-into-history; Sessions::scroll takes negative for up.
+                    WallEffect::ScrollTerminal { id, lines, cell } => {
+                        sessions.scroll(&id, lines.saturating_neg(), cell.x, cell.y)
+                    }
+                    WallEffect::ScrollTerminalLive { id } => sessions.scroll_live(&id),
+                    WallEffect::RefreshTerminal { id } => sessions.repaint(&id),
+                    _ => {}
+                }
+            }
+        }
+    }
+}

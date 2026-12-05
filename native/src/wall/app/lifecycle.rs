@@ -1,0 +1,609 @@
+//! Opening the wall: the window and renderer, termd connect, adopt and revive,
+//! fonts and text knobs, and resizing.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use wall_core::geom::Point;
+use wall_core::input::Platform;
+use wall_core::layout::Size;
+use wall_core::model::CellGeometry;
+use wall_core::wall::{
+    screen_lookup, CharWidths, TerminalAppeared, Wall, WallOptions as RulesOptions,
+};
+use winit::event_loop::ActiveEventLoop;
+
+use crate::wall::renderer::{WallRenderer, WallStyle, WALL_DEPTH_FORMAT};
+use crate::wall::session::Sessions;
+
+#[cfg(target_os = "linux")]
+use super::clipboard::LinuxPrimaryClipboard;
+use super::{
+    epoch_now_ms, frame::RenderIds, panel_pad, App, Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
+};
+
+/// A daemon answers on the wall's namespace again (one the passive watcher found, or the
+/// fresh one a new terminal started): swap it in, tell the wall, and adopt what it holds.
+/// `false` when no daemon was waiting to be handed over.
+pub(super) fn adopt_returned_termd(
+    wall: &mut Wall,
+    sessions: &mut Sessions,
+    render_ids: &mut RenderIds,
+    renderer: Option<&mut WallRenderer>,
+) -> bool {
+    let Some(live_ids) = sessions.take_reconnected() else {
+        return false;
+    };
+    log::info!("termd came back ({} terminal(s))", live_ids.len());
+    let welcome = sessions.hub().welcome();
+    wall.on_termd_welcome(
+        welcome.instance.as_deref().unwrap_or(""),
+        &welcome.features,
+        epoch_now_ms(),
+    );
+    wall.dismiss_termd_lost();
+    if !live_ids.is_empty() {
+        wall.set_live_terminals(&live_ids);
+    }
+    render_ids.retain_live(&live_ids, renderer);
+    for id in &live_ids {
+        match sessions.adopt(id) {
+            Ok((cols, rows)) => {
+                let mut appeared =
+                    TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
+                if let Some(title) = sessions.default_title_for(id) {
+                    appeared = appeared.with_title(title);
+                }
+                wall.terminal_appeared(appeared);
+            }
+            Err(e) => log::error!("{e}"),
+        }
+    }
+    wall.set_connected(true);
+    true
+}
+
+/// A person asked for a terminal and the wall's namespace is gone (it was stopped, or
+/// lost): start a fresh termd for it, as the outage notice says a new terminal does, and
+/// take it over as any daemon that comes back. Does nothing while a daemon answers. Until
+/// 2026-11-27 the spawn that follows just failed on the dead connection, into the log.
+pub(super) fn revive_gone_termd(
+    wall: &mut Wall,
+    sessions: &mut Sessions,
+    render_ids: &mut RenderIds,
+    renderer: Option<&mut WallRenderer>,
+) {
+    if !sessions.primary_gone() {
+        return;
+    }
+    match sessions.revive() {
+        Ok(_) => {
+            adopt_returned_termd(wall, sessions, render_ids, renderer);
+        }
+        // The spawn after this fails too, and says so on the wall.
+        Err(e) => log::error!("{e}"),
+    }
+}
+
+/// Where the wall keeps its state between runs (`wall_core::store::default_store_dir`).
+pub(super) fn store_dir() -> PathBuf {
+    wall_core::store::default_store_dir()
+}
+
+impl App {
+    /// Pull the connected daemon's live `status` document (or `WELCOME` metadata
+    /// on first connect if `status` is unavailable) into [`Wall::on_termd_status`].
+    pub(super) fn refresh_termd_status(&mut self) {
+        let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &self.terms) else {
+            return;
+        };
+        sessions.set_live_status_updates(wall.store().status_window().open);
+        if !wall.model().connected() {
+            return;
+        }
+        let now_ms = epoch_now_ms();
+        let doc = match sessions.hub().status() {
+            Ok(val) => val,
+            Err(_) => {
+                // Never overwrite a real status document (or `had_terminals`) with an empty
+                // synthetic doc when the daemon is disconnecting or shutting down.
+                if wall.termd().doc().is_some() {
+                    return;
+                }
+                let welcome = sessions.hub().welcome();
+                let terms: Vec<serde_json::Value> = sessions
+                    .ids()
+                    .map(|id| {
+                        let (cols, rows) = sessions.screen(id).map_or((0, 0), |s| (s.cols, s.rows));
+                        serde_json::json!({ "id": id, "cols": cols, "rows": rows })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "daemon": {
+                        "version": welcome.daemon,
+                        "engine": welcome.engine,
+                        "ns": welcome.ns,
+                        "pid": welcome.pid,
+                    },
+                    "terminals": terms,
+                })
+            }
+        };
+        let _ = wall.on_termd_status(doc, now_ms);
+    }
+
+    pub(super) fn open(&mut self, event_loop: &ActiveEventLoop) {
+        let opts = self.opts.take().expect("the window opens once");
+        self.exit_after = opts.exit_after;
+        self.persistent_ns.clone_from(&opts.namespace);
+        self.run_mode_info = (opts.namespace.is_some() && opts.exit_after.is_none())
+            .then(crate::wall::run_mode::detect);
+
+        let proxy_ctl = self.proxy.clone();
+        let gate_ctl = self.wakes.clone();
+        let control_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !gate_ctl
+                .pending
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = proxy_ctl.send_event(Wake);
+            }
+        });
+        // Single-owner gate per namespace: refuse before creating a second GPU
+        // window, opening a second `WallStore` writer, or stealing `Role::Own`
+        // size ownership from the running wall window.
+        if let Some(ns) = &opts.namespace {
+            let _s = crate::wall::startup::span("control_socket_bind");
+            match wall_control::Server::bind(&wall_control::Target::namespace(ns.clone()), control_wake.clone()) {
+                Ok(server) => self.control = Some(server),
+                // Started by a mode switch: the wall holding the namespace is the one
+                // this replaces. It is asked to quit only now, with this one booted.
+                Err(wall_control::Error::AlreadyRunning { .. }) if crate::wall::run_mode::takeover_requested() => {
+                    let target = wall_control::Target::namespace(ns.clone());
+                    match crate::wall::run_mode::take_over(&target, control_wake.clone()) {
+                        Ok(server) => self.control = Some(server),
+                        Err(e) => {
+                            eprintln!("error: could not take namespace `{ns}` over: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(wall_control::Error::AlreadyRunning { path, .. }) => {
+                    eprintln!(
+                        "error: another wall window is already open on namespace `{ns}` ({}); close it first or choose another namespace with --wall-ns",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+                // Without the lock this wall could not tell a live wall on its
+                // namespace from none, and would open beside it.
+                Err(e @ wall_control::Error::Lock { .. }) => {
+                    eprintln!("error: namespace `{ns}`: {e}");
+                    std::process::exit(1);
+                }
+                Err(e) => log::warn!("the wall's control socket is not open, so wallctl cannot reach this window: {e}"),
+            }
+        }
+
+        // The terminals: coalesce duplicate queued `Wake`s and suppress wakes
+        // while a surface redraw is already armed (`draw` pumps before building).
+        let proxy_sess = self.proxy.clone();
+        let gate_sess = self.wakes.clone();
+        let session_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !gate_sess
+                .redraw_armed
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !gate_sess
+                    .pending
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = proxy_sess.send_event(Wake);
+            }
+        });
+        // Start `g3d-termd` connect/spawn/list/adopt off the window thread right away so it
+        // overlaps macOS AppKit window creation and never blocks Frame 1.
+        let pending_termd = opts.namespace.as_ref().map(|ns| {
+            crate::wall::startup::PendingTermd::spawn_with_extra(
+                ns.clone(),
+                opts.extra_namespaces.clone(),
+                session_wake.clone(),
+            )
+        });
+
+        let store = store_dir();
+        let window = {
+            let _s = crate::wall::startup::span("window_create");
+            let (win_attrs, restore_fullscreen) =
+                self.win
+                    .prepare_open(event_loop, &store, opts.namespace.as_deref());
+            let w = Arc::new(
+                event_loop
+                    .create_window(win_attrs)
+                    .expect("window creation failed"),
+            );
+            if restore_fullscreen {
+                w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+            w.set_ime_allowed(true);
+            w
+        };
+        let (surface, format, config, depth) = {
+            let _s = crate::wall::startup::span("surface_configure");
+            let surface = self
+                .ctx
+                .instance
+                .create_surface(window.clone())
+                .expect("surface creation failed");
+            let caps = surface.get_capabilities(&self.ctx.adapter);
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.is_srgb())
+                .unwrap_or(caps.formats[0]);
+            let size = window.inner_size();
+            let present_mode = {
+                let want = std::env::var("GLYPH_WALL_PRESENT_MODE").ok();
+                let pick = match want.as_deref().map(str::trim) {
+                    Some(s) if s.eq_ignore_ascii_case("immediate") => wgpu::PresentMode::Immediate,
+                    Some(s) if s.eq_ignore_ascii_case("mailbox") => wgpu::PresentMode::Mailbox,
+                    Some(s) if s.eq_ignore_ascii_case("fifo") => wgpu::PresentMode::Fifo,
+                    _ => {
+                        // Prefer Mailbox when the driver offers it (Linux Vulkan: tear-free,
+                        // non-blocking latest-frame replacement); Metal exposes Fifo + Immediate
+                        // so it stays tear-free Fifo with triple-buffered drawables below.
+                        if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                            wgpu::PresentMode::Mailbox
+                        } else {
+                            wgpu::PresentMode::Fifo
+                        }
+                    }
+                };
+                if caps.present_modes.contains(&pick) {
+                    pick
+                } else {
+                    wgpu::PresentMode::Fifo
+                }
+            };
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width: size.width.max(1),
+                height: size.height.max(1),
+                present_mode,
+                // Triple buffering (2 queued / 3 drawables on Metal, matching `windowed/app.rs`):
+                // on an on-demand wall the swapchain has 0 queued frames when typing, so idle
+                // echo latency is unaffected while continuous panning/zooming absorbs single-frame
+                // jitter instead of stalling for two vsyncs (30 FPS cliff).
+                desired_maximum_frame_latency: 2,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+            };
+            surface.configure(&self.ctx.device, &config);
+            let depth = crate::scene::create_depth(
+                &self.ctx.device,
+                WALL_DEPTH_FORMAT,
+                config.width,
+                config.height,
+            );
+            (surface, format, config, depth)
+        };
+
+        let mut renderer = if self.exit_after.is_some() {
+            WallRenderer::new(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &opts.emoji_sheet,
+                format,
+                WallStyle::default(),
+            )
+        } else {
+            WallRenderer::new_fast(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &self.ctx.adapter,
+                &opts.emoji_sheet,
+                format,
+                WallStyle::default(),
+                control_wake,
+            )
+        };
+        let metrics = renderer.metrics();
+        let cell_scale = WORLD_CELL_HEIGHT / metrics.cell_height;
+        let pad = panel_pad(wall_core::config::TERMINAL_INSET_DEFAULT);
+        renderer.style_mut().panel_padding = pad / cell_scale;
+        #[cfg(target_os = "linux")]
+        let linux_primary = LinuxPrimaryClipboard::new(&window);
+        let sf = self
+            .win
+            .finish_open(&window, WallStyle::default(), renderer.style_mut());
+
+        // The rules, at the renderer's cell size and the window's viewport.
+        let namespace = opts
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "pattern".to_string());
+        let rules = RulesOptions {
+            geometry: CellGeometry::with_padding(
+                f64::from(metrics.cell_width * cell_scale),
+                f64::from(metrics.cell_height * cell_scale),
+                f64::from(pad),
+                f64::from(pad),
+            ),
+            char_widths: CharWidths::from_unit_width(f64::from(
+                metrics.cell_width / metrics.cell_height,
+            )),
+            platform: Platform::host(),
+            viewport: Size::new(f64::from(config.width) / sf, f64::from(config.height) / sf),
+            scale_factor: sf,
+            namespace: namespace.clone(),
+            ..RulesOptions::default()
+        };
+        let mut wall = {
+            let _s = crate::wall::startup::span("wall_store_load");
+            if opts.namespace.is_some() {
+                Wall::open(store, namespace.clone(), rules)
+            } else {
+                Wall::in_memory(rules)
+            }
+        };
+        wall.set_history(Box::new(wall_history::LinearHistory::new()));
+        if let Some(info) = &self.run_mode_info {
+            wall.set_run_mode(info.clone());
+        }
+
+        let terms = if opts.namespace.is_some() {
+            Terminals::Connecting
+        } else {
+            let screen = crate::wall::test_pattern::build_primary_screen();
+            wall.terminal_appeared(
+                TerminalAppeared::new("pattern", u32::from(screen.cols), u32::from(screen.rows))
+                    .with_title(screen.title.clone()),
+            );
+            wall.run("wall.fit");
+            Terminals::Fixed(BTreeMap::from([("pattern".to_string(), screen)]))
+        };
+
+        self.gfx = Some(Gfx {
+            #[cfg(feature = "egui-ui")]
+            ui: None,
+            #[cfg(target_os = "linux")]
+            linux_primary,
+            renderer,
+            depth,
+            surface,
+            config,
+            window,
+            cell_scale,
+        });
+        self.wall = Some(wall);
+        self.terms = Some(terms);
+        self.starting_termd = pending_termd.is_some();
+        self.pending_termd = pending_termd;
+        self.sync_font_and_text_knobs(None);
+        self.apply_effects();
+        self.serve_control();
+        // Paint and present Frame 1 (drafting paper) immediately — before waiting on any
+        // `termd` spawn/adopt/status RPC, egui init, or background shapes/cells pipelines.
+        if self.exit_after.is_none() {
+            self.draw(true);
+        }
+        let launch_cfg = crate::launch_config::LaunchConfig::load_or_default();
+        let agent_opts = crate::wall::agents::WallAgentsOptions::from_launch_config(&launch_cfg)
+            .unwrap_or_else(|e| {
+                log::warn!("{e}");
+                crate::wall::agents::WallAgentsOptions::default()
+            });
+        // An attach terminal runs the `agent` this wall's own feed runs, when that is a
+        // binary the wall found: one CLI and one store for what is listed and what is
+        // attached (a configured `agent_binary` included), and a test's stub CLI the only
+        // one its terminals can reach. A bare name (nothing found) is left to the terminal.
+        if let Some(wall) = &mut self.wall {
+            let program = &agent_opts.cli.program;
+            wall.set_agent_program(
+                program
+                    .is_absolute()
+                    .then(|| program.to_string_lossy().into_owned()),
+            );
+        }
+        // The focus goes out through the same `agent` (`wall.focus.publish`; off by default).
+        if let (Some(ns), None) = (&opts.namespace, opts.exit_after) {
+            self.focus_publisher = Some(crate::wall::focus_publish::FocusPublisher::start(
+                agent_opts.cli.program.clone(),
+                ns.clone(),
+                Arc::clone(&session_wake),
+            ));
+        }
+        self.agents = Some(crate::wall::agents::WallAgents::with_options(
+            agent_opts,
+            session_wake,
+        ));
+        self.poll_pending_termd();
+        self.sync_macos_option_as_alt();
+        self.perf.mark_opened(&self.proxy);
+        self.redraw();
+    }
+
+    /// Attach `g3d-termd` sessions once the background connect/spawn/list/adopt thread completes.
+    pub(super) fn poll_pending_termd(&mut self) -> bool {
+        let Some(res) = self.pending_termd.as_ref().and_then(|p| p.try_take()) else {
+            return false;
+        };
+        self.pending_termd = None;
+        self.starting_termd = false;
+        match res {
+            Ok(mut ready) => {
+                let welcome = ready.sessions.hub().welcome().clone();
+                if let Some(wall) = &self.wall {
+                    ready
+                        .sessions
+                        .set_bold_is_bright(wall.config().bold_is_bright);
+                }
+                let agents_extra = ready.sessions.is_extra_connected("agents");
+                let mut appeared_list = Vec::with_capacity(ready.adopted.len());
+                for (id, cols, rows) in ready.adopted {
+                    let mut appeared =
+                        TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
+                    if let Some(title) = ready.sessions.default_title_for(&id) {
+                        appeared = appeared.with_title(title);
+                    }
+                    appeared_list.push(appeared);
+                }
+                self.terms = Some(Terminals::Live(Box::new(ready.sessions)));
+                if let Some(wall) = &mut self.wall {
+                    wall.set_agents_extra_connected(agents_extra);
+                    wall.on_termd_welcome(
+                        welcome.instance.as_deref().unwrap_or(""),
+                        &welcome.features,
+                        epoch_now_ms(),
+                    );
+                    wall.set_live_terminals(&ready.live_ids);
+                    for appeared in appeared_list {
+                        wall.terminal_appeared(appeared);
+                    }
+                    wall.set_connected(true);
+                    if ready.live_ids.is_empty() {
+                        wall.run("wall.spawn");
+                    }
+                }
+                self.apply_effects();
+                if let Some(wall) = &mut self.wall {
+                    wall.run("wall.fit");
+                }
+                self.apply_effects();
+                self.refresh_termd_status();
+                self.pump(false);
+                if let Ok(hover_id) = std::env::var("GLYPH_WALL_HOVER") {
+                    let hover_pt = self.wall.as_mut().and_then(|wall| {
+                        let f = wall.frame();
+                        let bar = f.title_bars.iter().find(|b| b.terminal_id == hover_id)?;
+                        let sb = f.camera.to_screen_box(bar.rect, f.viewport.w, f.viewport.h);
+                        Some(Point::new(
+                            0.5 * (sb.left + sb.right),
+                            0.5 * (sb.top + sb.bottom),
+                        ))
+                    });
+                    if let Some(pt) = hover_pt {
+                        self.cursor = pt;
+                        let ev = self.pointer(None);
+                        if let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) {
+                            wall.pointer_move(&ev, &screen_lookup(|id| terms.screen(id)));
+                        }
+                        self.apply_effects();
+                    }
+                }
+                self.redraw();
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                if let Some(wall) = &mut self.wall {
+                    wall.notify(&msg);
+                }
+                self.quit = true;
+            }
+        }
+        self.sync_macos_option_as_alt();
+        true
+    }
+
+    /// Apply font family, size, line-height, and text-style knobs from `wall.config()` to the
+    /// renderer and cell geometry, re-wrapping terminals to preserve panel footprints.
+    pub(super) fn sync_font_and_text_knobs(&mut self, changed_key: Option<&str>) {
+        let now_ms = self.now_ms();
+        let (Some(g), Some(wall)) = (&mut self.gfx, &mut self.wall) else {
+            return;
+        };
+        wall.set_now_ms(now_ms);
+        let cfg = wall.config();
+        let family = cfg.font_family.clone();
+        let font_size = cfg.font_size;
+        let line_height = cfg.line_height;
+        let sf = self.win.scale_factor() as f32;
+        let greek_px = cfg.greek_px as f32;
+        self.win.set_base_greek_px(greek_px);
+        let style = g.renderer.style_mut();
+        style.panel_opacity = cfg.panel_opacity as f32;
+        style.greek_px = greek_px * sf;
+        style.cursor_blink_ms = cfg.cursor_blink_ms.clamp(0.0, f64::from(u32::MAX)).round() as u32;
+        style.line_thickness_scale = cfg.line_thickness as f32;
+        style.underline_raise = cfg.underline_raise as f32;
+        style.curly_amplitude = cfg.curly_amplitude as f32;
+        style.dim_alpha = cfg.dim_alpha as f32;
+
+        // The inset is geometry too: the panels keep their size and refit.
+        let font_changed = matches!(
+            changed_key,
+            None | Some("fontFamily" | "fontSize" | "lineHeight" | "terminalInset")
+        );
+        if !font_changed {
+            return;
+        }
+        if matches!(changed_key, None | Some("fontFamily")) {
+            if let Err(err) =
+                g.renderer
+                    .reload_font(&self.ctx.device, &self.ctx.queue, &family, line_height)
+            {
+                let kept = g.renderer.glyphs().active_family_name().to_string();
+                log::warn!("wall font '{family}': {err}; keeping '{kept}'");
+                wall.notify(&format!(
+                    "font '{family}' is not installed — keeping {kept}"
+                ));
+                return;
+            }
+        } else if changed_key == Some("lineHeight") {
+            let active = g.renderer.glyphs().active_family_name().to_string();
+            if let Err(err) =
+                g.renderer
+                    .reload_font(&self.ctx.device, &self.ctx.queue, &active, line_height)
+            {
+                log::warn!("wall lineHeight {line_height} reload failed: {err}");
+                return;
+            }
+        }
+        let metrics = g.renderer.metrics();
+        let size_factor = (font_size / wall_core::config::FONT_SIZE_DEFAULT).max(0.1) as f32;
+        let active_lh = g.renderer.glyphs().line_height_scale() as f32;
+        let base_cell_h = (metrics.cell_height / active_lh.max(0.1)).max(1e-4);
+        g.cell_scale = (WORLD_CELL_HEIGHT * size_factor) / base_cell_h;
+        let pad = panel_pad(wall.config().terminal_inset);
+        g.renderer.style_mut().panel_padding = pad / g.cell_scale;
+        let geom = CellGeometry::with_padding(
+            f64::from(metrics.cell_width * g.cell_scale),
+            f64::from(metrics.cell_height * g.cell_scale),
+            f64::from(pad),
+            f64::from(pad),
+        );
+        wall.set_geometry_preserving_panels(geom);
+        wall.set_char_widths(CharWidths::from_unit_width(f64::from(
+            metrics.cell_width / metrics.cell_height.max(1e-6),
+        )));
+    }
+
+    pub(super) fn resize(&mut self, width: u32, height: u32) {
+        let Some(g) = &mut self.gfx else { return };
+        let Some(sync) = self.win.on_resize(
+            &g.window,
+            width,
+            height,
+            g.renderer.style_mut(),
+            self.wall.as_mut(),
+        ) else {
+            self.sync_agents_visibility();
+            return;
+        };
+        g.config.width = sync.physical_width;
+        g.config.height = sync.physical_height;
+        g.surface.configure(&self.ctx.device, &g.config);
+        g.depth = crate::scene::create_depth(
+            &self.ctx.device,
+            WALL_DEPTH_FORMAT,
+            sync.physical_width,
+            sync.physical_height,
+        );
+        self.sync_agents_visibility();
+        self.apply_effects();
+        self.redraw();
+    }
+}
