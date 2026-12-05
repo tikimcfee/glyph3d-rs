@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn pack_label_glyphs_clips_partially_and_drops_outside_glyphs() {
-        let specs = glyph_font::default_font_chain(&crate::wall::glyphs::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&crate::wall::glyph_assets::default_fonts_dir());
         let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)

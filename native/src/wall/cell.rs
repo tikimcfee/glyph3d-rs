@@ -600,7 +600,7 @@ mod tests {
     use term_cells::{rgb, CLUSTER_BASE};
 
     use super::*;
-    use crate::wall::glyphs::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
+    use crate::wall::glyph_assets::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
 
     fn test_font_atlas() -> (FontAtlas, FamilyId) {
         let specs = default_font_chain(&default_fonts_dir());

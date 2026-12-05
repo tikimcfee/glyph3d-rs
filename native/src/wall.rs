@@ -17,6 +17,7 @@ pub mod chrome;
 pub mod describe;
 #[cfg(feature = "windowed")]
 pub mod focus_publish;
+pub mod glyph_assets;
 pub mod glyphs;
 pub mod golden;
 #[cfg(feature = "windowed")]
@@ -57,7 +58,7 @@ pub use cell::{
     pack_cell_style, resolve_cell_glyph, resolve_str_glyphs, snap_row_span_to_wide, CellGpu,
     CellLinkHover, CellSelection,
 };
-pub use glyphs::{EmojiSheetArchive, SparseEmojiSource};
+pub use glyph_assets::{EmojiSheetArchive, SparseEmojiSource};
 #[cfg(feature = "wgpu")]
 pub use glyphs::{GlyphSource, GlyphSyncStats, SparseEmojiLayout};
 #[cfg(feature = "wgpu")]

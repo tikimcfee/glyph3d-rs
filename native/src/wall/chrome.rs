@@ -2715,7 +2715,7 @@ mod tests {
     use super::*;
 
     fn load_test_atlas() -> (CellMetrics, FontAtlas, FamilyId) {
-        let specs = glyph_font::default_font_chain(&crate::wall::glyphs::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&crate::wall::glyph_assets::default_fonts_dir());
         let atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)
