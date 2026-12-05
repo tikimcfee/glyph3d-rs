@@ -1027,6 +1027,57 @@ pub fn push_message_flight(
     }));
 }
 
+/// A clip on the graph's wires (`wall.clip.*`), as chrome draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipDesc {
+    /// The bar's two ends, across its wires.
+    pub a: Vec2,
+    pub b: Vec2,
+    pub z: f32,
+    pub pinned: bool,
+    /// No wire runs through it this frame.
+    pub ghosted: bool,
+}
+
+/// Append a clip: a thick bar across its wires (faint and dashed when no wire
+/// runs through it), with a dot at its middle when it is pinned.
+pub fn push_clip(shapes: &mut Vec<Shape>, view: ChromeView, desc: &ClipDesc) {
+    let (color, dash) = if desc.ghosted {
+        (
+            [0.82, 0.86, 0.94, 0.35],
+            DashStyle::new(view.phys_px(3.0), view.phys_px(3.0)),
+        )
+    } else {
+        ([0.86, 0.90, 0.97, 0.95], DashStyle::SOLID)
+    };
+    shapes.push(Shape::Path(PathShape {
+        points: vec![desc.a, desc.b],
+        z: desc.z,
+        color,
+        width_px: view.phys_px(5.0),
+        dash,
+    }));
+    if desc.pinned {
+        shapes.push(Shape::Dot(DotShape {
+            center: (desc.a + desc.b) * 0.5,
+            z: desc.z + 0.005,
+            color: [0.96, 0.76, 0.36, color[3]],
+            radius_px: view.phys_px(3.0),
+        }));
+    }
+}
+
+/// Append a tie mark across the wires sharing a run between two clips.
+pub fn push_tie_mark(shapes: &mut Vec<Shape>, view: ChromeView, a: Vec2, b: Vec2, z: f32) {
+    shapes.push(Shape::Path(PathShape {
+        points: vec![a, b],
+        z,
+        color: [0.86, 0.90, 0.97, 0.7],
+        width_px: view.phys_px(2.0),
+        dash: DashStyle::SOLID,
+    }));
+}
+
 // ── 6. Map Label with Pill and Leader (`wall/MapLabels.js` + `wall_core::labels`) ──
 
 /// Measure the logical CSS-pixel `(width, height)` of a map-label pill for `text`,
@@ -2594,6 +2645,35 @@ mod tests {
         let mut gone = Vec::new();
         push_message_flight(&mut gone, view, &desc(0.0));
         assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn a_clip_draws_a_bar_ghosted_when_empty_and_a_pin_dot_when_pinned() {
+        let view = ChromeView::new(10.0, 2.0);
+        let desc = |ghosted, pinned| ClipDesc {
+            a: Vec2::new(0.0, -1.0),
+            b: Vec2::new(0.0, 1.0),
+            z: 2.0,
+            pinned,
+            ghosted,
+        };
+        let mut live = Vec::new();
+        push_clip(&mut live, view, &desc(false, false));
+        assert_eq!(live.len(), 1);
+        let Shape::Path(bar) = &live[0] else {
+            panic!("{:?}", live[0])
+        };
+        assert!(!bar.dash.is_dashed() && bar.points.len() == 2);
+        let mut ghost = Vec::new();
+        push_clip(&mut ghost, view, &desc(true, true));
+        assert_eq!(ghost.len(), 2, "bar and pin dot");
+        let Shape::Path(faint) = &ghost[0] else {
+            panic!("{:?}", ghost[0])
+        };
+        assert!(faint.dash.is_dashed() && faint.color[3] < bar.color[3]);
+        let mut tie = Vec::new();
+        push_tie_mark(&mut tie, view, Vec2::ZERO, Vec2::new(1.0, 0.0), 1.0);
+        assert!(matches!(&tie[0], Shape::Path(p) if p.points.len() == 2));
     }
 
     #[test]

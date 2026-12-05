@@ -109,7 +109,7 @@
 # 1192 -> 1193 (2026-11-27): the sidebar's row names (1).
 # 1193 -> 1194 (2026-11-27): the count a green run printed; the floor was
 # already one behind at d76a4bf (1175 ran against 1174).
-test_floor = 1419
+test_floor = 1431
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
@@ -291,6 +291,7 @@ outputs = [
   "out/tooling-ab/baseline/{gpu}/wall-mixed.png",
   "out/tooling-ab/baseline/{gpu}/wall-labels.png",
   "out/tooling-ab/baseline/{gpu}/wall-edges.png",
+  "out/tooling-ab/baseline/{gpu}/wall-clips.png",
 ]
 inputs = ["target/release/glyph3d-native", "native/fixtures/baseline-view.txt", "native/fixtures/emoji-view.txt", "native/fixtures/emoji-cluster-view.txt", "native/fixtures/g-pick-repo/**/*", "native/fixtures/g-cluster-repo/**/*", "native/fixtures/highlight-alpha.tsv", "native/fixtures/wall-replay/*.vt", "assets/atlas/emoji-sheet.bin", "assets/fonts/**/*"]
 note = "Blind to everything outside these frames, and cannot distinguish a regression from an intentional change. One set per rasterizer ({gpu}); a set only ever proves the renderer on the hardware that made it. empty.rs in g-pick-repo is zero bytes ON PURPOSE (the only input reaching the page-extent origin seed)."
@@ -393,6 +394,9 @@ cmd = "--wall-golden labels --frames 2"
 [[golden_view]]
 name = "wall-edges"
 cmd = "--wall-golden edges --frames 2"
+[[golden_view]]
+name = "wall-clips"
+cmd = "--wall-golden clips --frames 2"
 
 # ── Gates ────────────────────────────────────────────────────────────────
 # `scope` answers "I changed X, what should I run" — the question the CLI is

@@ -1031,6 +1031,40 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "clipSpacing",
+        KnobDef {
+            section: "agent",
+            label: "Clip spacing",
+            summary: "Room between the wires a clip holds side by side.",
+            kind: KnobKind::Number {
+                min: Some(2.0),
+                above: None,
+                max: Some(24.0),
+                step: Some(1.0),
+                whole: false,
+                unit: Some("px"),
+            },
+            description: "How far apart, in screen px, the wires a clip holds run through it and between clips, as a ribbon. A clip is placed by an Option-Shift drag across wires on the empty canvas, or wall.clip.add.",
+        },
+    ),
+    (
+        "clipTieEvery",
+        KnobDef {
+            section: "agent",
+            label: "Tie marks every",
+            summary: "How often a tie is drawn along wires two clips share.",
+            kind: KnobKind::Number {
+                min: Some(20.0),
+                above: None,
+                max: Some(1000.0),
+                step: Some(10.0),
+                whole: false,
+                unit: Some("px"),
+            },
+            description: "The screen distance between tie marks drawn across the wires that run together from one clip to the next.",
+        },
+    ),
+    (
         "noticeMs",
         KnobDef {
             section: "status",
@@ -2088,6 +2122,8 @@ mod tests {
                     "agentTeams",
                     "edgeBundling",
                     "messageHistory",
+                    "clipSpacing",
+                    "clipTieEvery",
                 ],
             ),
             (
@@ -2108,7 +2144,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 61);
+        assert_eq!(all.len(), 63);
     }
 
     #[test]
@@ -2136,7 +2172,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 58);
+        assert_eq!(v.matched, 60);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2148,7 +2184,7 @@ mod tests {
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 9),
+                ("agent", 11),
                 ("status", 3),
             ]
         );

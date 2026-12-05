@@ -67,10 +67,13 @@ pub enum WallGoldenScene {
     /// a loose terminal's link into a group, a link inside a group, a faint
     /// message history line and a message caught half way in flight.
     Edges,
+    /// Clips (`wall.clip.*`): three crossing wires gathered by two clips into
+    /// a ribbon with tie marks along it, and a pinned clip holding nothing.
+    Clips,
 }
 
 impl WallGoldenScene {
-    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`, `edges`).
+    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`, `edges`, `clips`).
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
             "split" => Ok(Self::Split),
@@ -79,8 +82,9 @@ impl WallGoldenScene {
             "mixed" => Ok(Self::Mixed),
             "labels" => Ok(Self::Labels),
             "edges" => Ok(Self::Edges),
+            "clips" => Ok(Self::Clips),
             other => Err(format!(
-                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels, edges)"
+                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels, edges, clips)"
             )),
         }
     }
@@ -94,6 +98,7 @@ impl WallGoldenScene {
             Self::Mixed => "mixed",
             Self::Labels => "labels",
             Self::Edges => "edges",
+            Self::Clips => "clips",
         }
     }
 }
@@ -290,6 +295,14 @@ fn build_scene(
             TermFixture::load("t5", "prompt", "zsh-prompt.vt", 44, 12),
             TermFixture::load("t6", "shell", "zsh-prompt.vt", 44, 12),
         ],
+        WallGoldenScene::Clips => vec![
+            TermFixture::load("t1", "files", "ls-color.vt", 40, 10),
+            TermFixture::load("t2", "graph", "git-log-graph.vt", 40, 10),
+            TermFixture::load("t3", "diff", "git-diff.vt", 40, 10),
+            TermFixture::load("t4", "rust", "vim-rust.vt", 40, 10),
+            TermFixture::load("t5", "prompt", "zsh-prompt.vt", 40, 10),
+            TermFixture::load("t6", "shell", "zsh-prompt.vt", 40, 10),
+        ],
         WallGoldenScene::Labels => vec![
             TermFixture::load("t1", "files", "ls-color.vt", 50, 16),
             TermFixture::load("t2", "graph", "git-log-graph.vt", 50, 16),
@@ -396,6 +409,48 @@ fn build_scene(
             }
             run_ok(&mut wall, "wall.config messageHistory true");
             run_ok(&mut wall, "wall.focus t6");
+            run_ok(&mut wall, "wall.fit");
+        }
+        WallGoldenScene::Clips => {
+            // Three on the left, three on the right, each wire crossing the others.
+            let first = wall.model().terminal_rect("t1").expect("placed");
+            let (w, h) = (first.width(), first.height() + 4.0);
+            for (i, id) in ["t1", "t2", "t3"].into_iter().enumerate() {
+                run_ok(
+                    &mut wall,
+                    &format!("terminal.move {id} 0 {}", -h * i as f64),
+                );
+            }
+            for (i, id) in ["t4", "t5", "t6"].into_iter().enumerate() {
+                run_ok(
+                    &mut wall,
+                    &format!("terminal.move {id} {} {}", w * 1.6, -h * i as f64),
+                );
+            }
+            settle_resizes(&mut wall, &mut fixtures);
+            for link in ["t1 t6", "t2 t5", "t3 t4"] {
+                run_ok(&mut wall, &format!("wall.graph.link {link}"));
+            }
+            let rect = |wall: &Wall, id: &str| wall.model().terminal_rect(id).expect("placed");
+            let (l, r) = (rect(&wall, "t2"), rect(&wall, "t5"));
+            let low = rect(&wall, "t3").centre().y;
+            let mid_x = (l.max_x + r.min_x) * 0.5;
+            let gap = r.min_x - l.max_x;
+            let y = l.centre().y;
+            let wires = "t1 t6 t2 t5 t3 t4";
+            run_ok(
+                &mut wall,
+                &format!("wall.clip.add {} {y} 0 {wires}", mid_x - gap * 0.3),
+            );
+            run_ok(
+                &mut wall,
+                &format!("wall.clip.add {} {y} 0 {wires}", mid_x + gap * 0.3),
+            );
+            // A pinned clip holding nothing, between the lower windows: ghosted.
+            run_ok(&mut wall, &format!("wall.clip.add {mid_x} {low} 90"));
+            run_ok(&mut wall, "wall.clip.pin c-3 on");
+            run_ok(&mut wall, "wall.config clipTieEvery 50");
+            run_ok(&mut wall, "wall.focus t2");
             run_ok(&mut wall, "wall.fit");
         }
         WallGoldenScene::Labels => {
@@ -621,6 +676,7 @@ mod tests {
             ("mixed", WallGoldenScene::Mixed),
             ("labels", WallGoldenScene::Labels),
             ("edges", WallGoldenScene::Edges),
+            ("clips", WallGoldenScene::Clips),
         ] {
             assert_eq!(WallGoldenScene::parse(name), Ok(want));
             assert_eq!(want.as_str(), name);
@@ -639,6 +695,7 @@ mod tests {
             WallGoldenScene::Mixed,
             WallGoldenScene::Labels,
             WallGoldenScene::Edges,
+            WallGoldenScene::Clips,
         ] {
             let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
             let frame = wall.frame();
@@ -711,8 +768,8 @@ mod tests {
                 );
                 // Unbundled, the same two would cross the gap far apart.
                 let loose = wall_core::bundle::Routing {
-                    tree: wall_core::bundle::GroupTree::new(),
                     strength: 0.0,
+                    ..Default::default()
                 };
                 let straight = |e: &wall_core::wall::GraphEdgeFrame| {
                     loose.curve(
@@ -728,6 +785,41 @@ mod tests {
                 };
                 let unbundled = (y_at(&straight(top)) - y_at(&straight(bottom))).abs();
                 assert!(trunk < 0.25 * unbundled, "{trunk} bundled vs {unbundled}");
+            }
+            if scene == WallGoldenScene::Clips {
+                let live: Vec<_> = frame.clips.iter().filter(|c| !c.bar.ghosted).collect();
+                let ghost: Vec<_> = frame.clips.iter().filter(|c| c.bar.ghosted).collect();
+                assert_eq!((live.len(), ghost.len()), (2, 1), "{:?}", frame.clips);
+                assert!(ghost[0].bar.pinned);
+                assert!(
+                    !frame.tie_marks.is_empty(),
+                    "the run between the clips is tied"
+                );
+                // Between the clips the three wires run parallel: a slot apart.
+                let spacing = wall.config().clip_spacing / frame.camera.zoom;
+                let (c1, c2) = (&wall.store().clips()["c-1"], &wall.store().clips()["c-2"]);
+                let x = (c1.x + c2.x) * 0.5;
+                let mut ys: Vec<f64> = frame
+                    .graph_edges
+                    .iter()
+                    .filter_map(|e| {
+                        e.points
+                            .windows(2)
+                            .find(|w| (w[0].x - x) * (w[1].x - x) <= 0.0)
+                            .map(|w| {
+                                let t = (x - w[0].x) / (w[1].x - w[0].x);
+                                w[0].y + (w[1].y - w[0].y) * t
+                            })
+                    })
+                    .collect();
+                ys.sort_by(f64::total_cmp);
+                assert_eq!(ys.len(), 3, "{ys:?}");
+                for g in ys.windows(2) {
+                    assert!(
+                        ((g[1] - g[0]) - spacing).abs() < spacing * 0.05,
+                        "{ys:?} vs {spacing}"
+                    );
+                }
             }
             if scene == WallGoldenScene::Labels {
                 assert_eq!(

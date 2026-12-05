@@ -29,7 +29,7 @@
 //!    text take a [`ScreenLookup`] reference and never copy [`term_cells::Screen`]
 //!    into [`Wall`].
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -581,6 +581,21 @@ pub struct GraphEdgeFrame {
     pub faint: bool,
 }
 
+/// A clip on the graph's wires, as drawn this frame (`wall.clip.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipFrame {
+    pub bar: crate::clips::ClipBar,
+    /// Just over the wires it holds.
+    pub z: f64,
+}
+
+/// A tie mark along a run two clips share, as drawn this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TieMarkFrame {
+    pub mark: crate::clips::TieMark,
+    pub z: f64,
+}
+
 /// One message travelling from the terminal that sent it to the one it was
 /// sent to (edges v2): where it is this frame, as data.
 #[derive(Clone, Debug, PartialEq)]
@@ -641,6 +656,18 @@ pub struct WallFrame {
     pub graph_edges: Vec<GraphEdgeFrame>,
     /// The messages in flight between terminals; empty when the graph is hidden.
     pub message_flights: Vec<MessageFlightFrame>,
+    /// The clips on the wires, and the tie marks along the runs they share.
+    pub clips: Vec<ClipFrame>,
+    pub tie_marks: Vec<TieMarkFrame>,
+}
+
+/// The graph as drawn this frame ([`WallFrame::graph_edges`] and the rest).
+#[derive(Clone, Debug, Default)]
+struct GraphFrames {
+    edges: Vec<GraphEdgeFrame>,
+    flights: Vec<MessageFlightFrame>,
+    clips: Vec<ClipFrame>,
+    ties: Vec<TieMarkFrame>,
 }
 
 /// How much of its route a message's trail covers behind it.
@@ -713,6 +740,9 @@ struct WallCore {
     /// Cached surviving wall-to-wall graph edges and flights keyed by `(model_gen, bus_gen,
     /// graph_gen)` so camera pan/zoom frames skip rebuilding `AgentGraph::view()`.
     cached_graph_edges: Option<GraphCache>,
+    /// The wires drawn last frame, and the strand spacing then (world units):
+    /// what a tie line crosses (`wall.clip.cut`).
+    drawn_wires: (Vec<(crate::clips::Pair, Vec<Point>)>, f64),
     /// What the host last published of the focus, and how it went (`wall.focus.publish`).
     focus_report: Option<String>,
     /// Bumped whenever `focusPublish` or `focusForBot` is set, from anywhere: the host
@@ -739,6 +769,8 @@ struct WallCore {
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
     active_group_drag: Option<GroupDrag>,
+    /// The clips riding the group being dragged, and where each started.
+    drag_clips: Vec<(String, Point)>,
     /// How far the last finished header drag moved its group: a refused
     /// nest moves it back ([`Groups::drop_group`]).
     ended_group_drag: Option<Point>,
@@ -1518,6 +1550,7 @@ impl WallCore {
             graph: crate::graph::AgentGraph::default(),
             graph_gen: 0,
             cached_graph_edges: None,
+            drawn_wires: (Vec::new(), 6.0),
             focus_report: None,
             focus_epoch: 0,
             agents_extra_connected: false,
@@ -1537,6 +1570,7 @@ impl WallCore {
             last_map_labels: Vec::new(),
             lasso_screen: None,
             active_group_drag: None,
+            drag_clips: Vec::new(),
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
@@ -3503,8 +3537,12 @@ impl WallCore {
             palette: self.model.store().palette_size(),
         };
 
-        let (graph_edges, message_flights) =
-            self.graph_edge_frames(&terminals, &title_bars, &group_frames);
+        let GraphFrames {
+            edges: graph_edges,
+            flights: message_flights,
+            clips,
+            ties: tie_marks,
+        } = self.graph_edge_frames(&terminals, &title_bars, &group_frames);
         let animating = self.model.camera().moving()
             || pointer_gliding
             || self.fullscreen.settling()
@@ -3533,6 +3571,8 @@ impl WallCore {
             panels,
             graph_edges,
             message_flights,
+            clips,
+            tie_marks,
         }
     }
 
@@ -3731,12 +3771,12 @@ impl WallCore {
         terminals: &[TerminalFrame],
         title_bars: &[TitleBarFrame],
         group_frames: &[GroupFrame],
-    ) -> (Vec<GraphEdgeFrame>, Vec<MessageFlightFrame>) {
+    ) -> GraphFrames {
         if self.graph.land_flights(self.now_ms) > 0 {
             self.graph_gen += 1;
         }
         if !self.graph.shown || self.fullscreen.active() {
-            return (Vec::new(), Vec::new());
+            return GraphFrames::default();
         }
         let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
         if self.cached_graph_edges.as_ref().map(|c| c.key) != Some(cache_key) {
@@ -3760,10 +3800,11 @@ impl WallCore {
             });
         }
         let Some(cache) = &self.cached_graph_edges else {
-            return (Vec::new(), Vec::new());
+            return GraphFrames::default();
         };
-        if cache.edges.is_empty() && cache.flights.is_empty() {
-            return (Vec::new(), Vec::new());
+        let clips = self.model.store().clips();
+        if cache.edges.is_empty() && cache.flights.is_empty() && clips.is_empty() {
+            return GraphFrames::default();
         }
         let window = |id: &str| -> Option<(Rect, f64)> {
             let t = terminals.iter().find(|t| t.id == id)?;
@@ -3776,12 +3817,28 @@ impl WallCore {
             }
             Some((r, t.z))
         };
+        let cfg = self.model.config();
+        let zoom = self.model.camera().zoom().max(1e-9);
         let routing = crate::bundle::Routing {
             tree: self.group_tree(group_frames),
-            strength: self.model.config().edge_bundling,
+            strength: cfg.edge_bundling,
+            clips: clips
+                .iter()
+                .map(|(id, c)| (id.clone(), c.clone()))
+                .collect(),
+            clip_spacing: cfg.clip_spacing / zoom,
+            tie_every: cfg.clip_tie_every / zoom,
         };
-        let history = self.model.config().message_history;
-        let mut edges = Vec::with_capacity(cache.edges.len());
+        let history = cfg.message_history;
+
+        // Every wire to route this frame, edges then flights, with what each needs:
+        // the item, each end's window and z, and each end's terminal.
+        enum Item<'c> {
+            Edge(&'c crate::graph::GraphEdge),
+            Flight(&'c crate::graph::Flight, crate::graph::FlightState),
+        }
+        type Window = (Rect, f64);
+        let mut items: Vec<(Item<'_>, Window, Window, &str, &str)> = Vec::new();
         for e in &cache.edges {
             if e.kind == crate::graph::EdgeKind::Message && !history {
                 continue;
@@ -3790,73 +3847,224 @@ impl WallCore {
             else {
                 continue;
             };
-            let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
-                continue;
-            };
-            let ends = crate::bundle::EdgeEnds {
-                from: ft,
-                to: tt,
-                from_rect: fr,
-                to_rect: tr,
-            };
-            edges.push(GraphEdgeFrame {
-                kind: e.kind,
-                from: e.from.clone(),
-                to: e.to.clone(),
-                from_terminal: ft.to_string(),
-                to_terminal: tt.to_string(),
-                from_rect: fr,
-                to_rect: tr,
-                z: fz.min(tz) - 0.05,
-                count: e.count,
-                label: e.label.clone(),
-                points: routing.curve(&ends, e.kind.bow(), crate::bundle::SAMPLES),
-                faint: e.kind == crate::graph::EdgeKind::Message,
-            });
+            if let (Some(f), Some(t)) = (window(ft), window(tt)) {
+                items.push((Item::Edge(e), f, t, ft, tt));
+            }
         }
-        let mut flights = Vec::new();
-        for f in &cache.flights {
-            let Some(state) = crate::graph::flight_state(f.sent_ms, self.now_ms) else {
+        for fl in &cache.flights {
+            let Some(state) = crate::graph::flight_state(fl.sent_ms, self.now_ms) else {
                 continue;
             };
-            let (Some(ft), Some(tt)) = (f.from_terminal.as_deref(), f.to_terminal.as_deref())
+            let (Some(ft), Some(tt)) = (fl.from_terminal.as_deref(), fl.to_terminal.as_deref())
             else {
                 continue;
             };
-            let (Some((fr, fz)), Some((tr, tz))) = (window(ft), window(tt)) else {
-                continue;
-            };
-            let ends = crate::bundle::EdgeEnds {
-                from: ft,
-                to: tt,
-                from_rect: fr,
-                to_rect: tr,
-            };
-            let points = routing.curve(
-                &ends,
-                crate::graph::EdgeKind::Message.bow(),
-                crate::bundle::SAMPLES,
-            );
-            let Some(head) = crate::bundle::along(&points, state.progress) else {
-                continue;
-            };
-            let trail =
-                crate::bundle::stretch(&points, state.progress - FLIGHT_TRAIL, state.progress);
-            flights.push(MessageFlightFrame {
-                from: f.from.clone(),
-                to: f.to.clone(),
-                from_terminal: ft.to_string(),
-                to_terminal: tt.to_string(),
-                points,
-                progress: state.progress,
-                alpha: state.alpha,
-                head,
-                trail,
-                z: fz.min(tz) - 0.04,
-                preview: f.preview.clone(),
-            });
+            if let (Some(f), Some(t)) = (window(ft), window(tt)) {
+                items.push((Item::Flight(fl, state), f, t, ft, tt));
+            }
         }
-        (edges, flights)
+        let wires: Vec<crate::bundle::Wire<'_>> = items
+            .iter()
+            .map(|(item, (fr, _), (tr, _), ft, tt)| {
+                let (from, to, kind) = match item {
+                    Item::Edge(e) => (e.from.as_str(), e.to.as_str(), e.kind),
+                    Item::Flight(f, _) => (
+                        f.from.as_str(),
+                        f.to.as_str(),
+                        crate::graph::EdgeKind::Message,
+                    ),
+                };
+                crate::bundle::Wire {
+                    pair: crate::clips::Pair::new(from, to),
+                    ends: crate::bundle::EdgeEnds {
+                        from: ft,
+                        to: tt,
+                        from_rect: *fr,
+                        to_rect: *tr,
+                    },
+                    bow: kind.bow(),
+                }
+            })
+            .collect();
+        let layout = routing.layout(&wires);
+        self.drawn_wires = (
+            wires
+                .iter()
+                .zip(&layout.curves)
+                .map(|(w, c)| (w.pair.clone(), c.clone()))
+                .collect(),
+            routing.clip_spacing,
+        );
+
+        let mut out = GraphFrames::default();
+        // How high each clip draws: just over the highest wire it holds.
+        let mut clip_z: HashMap<&str, f64> = HashMap::new();
+        for ((item, (fr, fz), (tr, tz), ft, tt), (wire, points)) in
+            items.iter().zip(wires.iter().zip(layout.curves))
+        {
+            let z = fz.min(*tz) - 0.05;
+            for (id, c) in &routing.clips {
+                if c.holds(&wire.pair) {
+                    let at = clip_z.entry(id.as_str()).or_insert(f64::MIN);
+                    *at = at.max(z + 0.02);
+                }
+            }
+            match item {
+                Item::Edge(e) => out.edges.push(GraphEdgeFrame {
+                    kind: e.kind,
+                    from: e.from.clone(),
+                    to: e.to.clone(),
+                    from_terminal: (*ft).to_string(),
+                    to_terminal: (*tt).to_string(),
+                    from_rect: *fr,
+                    to_rect: *tr,
+                    z,
+                    count: e.count,
+                    label: e.label.clone(),
+                    points,
+                    faint: e.kind == crate::graph::EdgeKind::Message,
+                }),
+                Item::Flight(f, state) => {
+                    let Some(head) = crate::bundle::along(&points, state.progress) else {
+                        continue;
+                    };
+                    let trail = crate::bundle::stretch(
+                        &points,
+                        state.progress - FLIGHT_TRAIL,
+                        state.progress,
+                    );
+                    out.flights.push(MessageFlightFrame {
+                        from: f.from.clone(),
+                        to: f.to.clone(),
+                        from_terminal: (*ft).to_string(),
+                        to_terminal: (*tt).to_string(),
+                        points,
+                        progress: state.progress,
+                        alpha: state.alpha,
+                        head,
+                        trail,
+                        z: z + 0.01,
+                        preview: f.preview.clone(),
+                    });
+                }
+            }
+        }
+        // A clip no wire runs through sits on the canvas under every window.
+        let floor = terminals.iter().map(|t| t.z).fold(f64::MAX, f64::min) - 0.05;
+        let floor = if floor.is_finite() { floor } else { 0.0 };
+        let z_of = |id: &str| clip_z.get(id).copied().unwrap_or(floor);
+        out.ties = layout
+            .ties
+            .into_iter()
+            .map(|mark| TieMarkFrame {
+                z: z_of(&mark.from).min(z_of(&mark.to)),
+                mark,
+            })
+            .collect();
+        out.clips = layout
+            .bars
+            .into_iter()
+            .map(|bar| ClipFrame {
+                z: z_of(&bar.id),
+                bar,
+            })
+            .collect();
+        out
+    }
+
+    /// The clips that move with group `gid`, and where each is: those whose
+    /// every wire has both ends on terminals in it (nested groups included).
+    /// A clip holding a wire that leaves the group stays where it was put.
+    fn clips_riding(&self, gid: &str) -> Vec<(String, Point)> {
+        let clips = self.model.store().clips();
+        if clips.is_empty() {
+            return Vec::new();
+        }
+        let mut inside: HashSet<String> = HashSet::new();
+        let mut todo = vec![gid.to_string()];
+        while let Some(g) = todo.pop() {
+            if let Some(group) = self.groups.group(&g) {
+                inside.extend(group.members.iter().cloned());
+            }
+            todo.extend(self.groups.children(&g));
+        }
+        let view = self.graph_view();
+        let in_group = |node: &str| {
+            view.node(node)
+                .and_then(|n| n.terminal.as_deref())
+                .is_some_and(|t| inside.contains(t))
+        };
+        clips
+            .iter()
+            .filter(|(_, c)| {
+                !c.strands.is_empty() && c.strands.iter().all(|p| in_group(&p.a) && in_group(&p.b))
+            })
+            .map(|(id, c)| (id.clone(), c.at()))
+            .collect()
+    }
+
+    /// Put each clip of `riding` at where it was plus `(dx, dy)`.
+    fn place_clips(&mut self, riding: &[(String, Point)], dx: f64, dy: f64) {
+        if riding.is_empty() {
+            return;
+        }
+        let mut clips = self.model.store().clips().clone();
+        for (id, at) in riding {
+            if let Some(c) = clips.get_mut(id) {
+                (c.x, c.y) = (at.x + dx, at.y + dy);
+            }
+        }
+        self.model.store_mut().set_clips(clips);
+    }
+
+    /// Every pair of nodes the graph has an edge between, now.
+    fn graph_pairs(&self) -> BTreeSet<crate::clips::Pair> {
+        self.graph_view()
+            .edges
+            .iter()
+            .map(|e| crate::clips::Pair::new(&e.from, &e.to))
+            .collect()
+    }
+
+    /// After an edge was removed on purpose (an unlink, `wall.graph.clear`):
+    /// each pair of `before` with no edge left leaves every clip. Only here: a
+    /// pair merely missing from the graph (the fleet not read yet after a
+    /// restart, an agent gone from its feed) keeps its strands.
+    fn forget_removed_wires(&mut self, before: &BTreeSet<crate::clips::Pair>) {
+        let now = self.graph_pairs();
+        let mut clips = self.model.store().clips().clone();
+        let mut any = false;
+        for gone in before.difference(&now) {
+            any |= crate::clips::forget_wire(&mut clips, gone);
+        }
+        if any {
+            self.model.store_mut().set_clips(clips);
+        }
+    }
+
+    /// What a clip op reads of the wall: each wire's two windows' centres,
+    /// the wires drawn last frame, and the strand spacing then.
+    fn clip_context(&self) -> crate::clips::ClipContext {
+        let view = self.graph_view();
+        let centre = |node: &str| -> Option<Point> {
+            let t = view.node(node)?.terminal.as_deref()?;
+            Some(self.model.terminal_rect(t)?.centre())
+        };
+        let ends = view
+            .edges
+            .iter()
+            .filter_map(|e| {
+                Some((
+                    crate::clips::Pair::new(&e.from, &e.to),
+                    (centre(&e.from)?, centre(&e.to)?),
+                ))
+            })
+            .collect();
+        crate::clips::ClipContext {
+            ends,
+            drawn: self.drawn_wires.0.clone(),
+            spacing: self.drawn_wires.1,
+        }
     }
 
     /// The wall's group tree as edge routing reads it: every group and its
@@ -4379,8 +4587,10 @@ impl WallApi for WallCore {
     }
 
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {
+        let riding = self.clips_riding(gid);
         self.with_groups(|g, host| g.move_group(host, gid, dx, dy))
             .map_err(|e| e.to_string())?;
+        self.place_clips(&riding, dx, dy);
         self.model.notify_changed();
         Ok(())
     }
@@ -4733,6 +4943,10 @@ impl WallApi for WallCore {
         Ok(())
     }
 
+    /// `wall.graph.message`: a live message, stamped with the wall's own clock.
+    /// That is safe only because every host path that runs a verb (keys, the
+    /// control socket, the palette) calls `set_now_ms` before it; the fleet
+    /// feed gives its clock to [`Wall::note_message`] instead.
     fn graph_message(
         &mut self,
         from: &str,
@@ -4763,21 +4977,43 @@ impl WallApi for WallCore {
 
     fn graph_unlink(&mut self, from: &str, to: &str) -> Result<bool, String> {
         let (f, t) = self.graph_ends(from, to)?;
+        let pairs = self.graph_pairs();
         let had = self.graph.unlink(&f, &t);
         if had {
             self.graph_gen += 1;
+            self.forget_removed_wires(&pairs);
             self.model.notify_changed();
         }
         Ok(had)
     }
 
     fn graph_clear(&mut self, messages: bool, links: bool) -> usize {
+        let pairs = self.graph_pairs();
         let n = self.graph.clear(messages, links);
         if n > 0 {
             self.graph_gen += 1;
+            self.forget_removed_wires(&pairs);
             self.model.notify_changed();
         }
         n
+    }
+
+    fn clips(&self) -> BTreeMap<String, crate::clips::Clip> {
+        self.model.store().clips().clone()
+    }
+
+    fn clip_op(&mut self, op: crate::clips::ClipOp) -> Result<String, String> {
+        let mut clips = self.model.store().clips().clone();
+        let cx = self.clip_context();
+        let said = crate::clips::apply(&mut clips, op, &cx)?;
+        self.model.store_mut().set_clips(clips);
+        self.model.notify_changed();
+        Ok(said)
+    }
+
+    fn graph_pair(&self, a: &str, b: &str) -> Result<crate::clips::Pair, String> {
+        let (f, t) = self.graph_ends(a, b)?;
+        Ok(crate::clips::Pair::new(&f, &t))
     }
 
     fn bus_view(&self) -> BusView {
@@ -5654,6 +5890,8 @@ impl PointerHost for PointerBridge<'_, '_> {
             let view = self.router.context.read_groups_view();
             self.router.context.groups.drag_start(&view, group_id).ok()
         };
+        let riding = self.router.context.clips_riding(group_id);
+        self.router.context.drag_clips = riding;
         self.router.context.active_group_drag = drag;
     }
 
@@ -5664,6 +5902,8 @@ impl PointerHost for PointerBridge<'_, '_> {
         };
         if drag.gid == group_id {
             core.with_groups(|g, host| g.drag_to(host, &mut drag, dx, dy));
+            let riding = core.drag_clips.clone();
+            core.place_clips(&riding, dx, dy);
         }
         core.active_group_drag = Some(drag);
     }
@@ -5872,7 +6112,11 @@ impl WallCore {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        LayoutProjection { terminals, groups }
+        LayoutProjection {
+            terminals,
+            groups,
+            clips: store.clips().clone(),
+        }
     }
 
     /// The pre-fullscreen canvas geometry saved for `id` while `id` is
@@ -6052,6 +6296,8 @@ impl WallCore {
         });
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
+        // Clips name graph nodes, not terminals: they go back whole.
+        self.model.store_mut().set_clips(to.clips.clone());
 
         for (id, t) in &to.terminals {
             let Some(now) = self.model.terminal(id) else {
@@ -6148,7 +6394,11 @@ impl WallCore {
     /// and the groups holding them (those [`Self::apply_layout`] keeps).
     fn known_part(now: &LayoutProjection, step: &LayoutProjection) -> LayoutProjection {
         let (terminals, groups) = Self::known_split(now, step);
-        LayoutProjection { terminals, groups }
+        LayoutProjection {
+            terminals,
+            groups,
+            clips: now.clips.clone(),
+        }
     }
 
     /// The step's view of what it can change: its terminals still here, its
@@ -6233,7 +6483,11 @@ impl WallCore {
                 (!g.members.is_empty()).then(|| (gid.clone(), g))
             })
             .collect();
-        LayoutProjection { terminals, groups }
+        LayoutProjection {
+            terminals,
+            groups,
+            clips: layout.clips.clone(),
+        }
     }
 }
 
@@ -6252,6 +6506,9 @@ fn names_only(t: &TermLayout) -> TermLayout {
 /// Whether `layout` changed surviving terminals or surviving groups beyond the
 /// automatic group cleanup/relayout triggered by closing terminal(s).
 fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) -> bool {
+    if before.clips != after.clips {
+        return true;
+    }
     let mut auto_relayout_members: HashSet<&str> = HashSet::new();
 
     for (gid, g_before) in &before.groups {

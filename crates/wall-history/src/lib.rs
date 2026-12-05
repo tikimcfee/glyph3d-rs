@@ -238,7 +238,8 @@ impl LinearHistory {
             .terminals
             .iter()
             .any(|(id, t)| from.terminals.get(id).is_some_and(|was| was != t));
-        if (moved || from.groups != to.groups) && !(terminals_changed && by == sys_terminals) {
+        let rearranged = moved || from.groups != to.groups || from.clips != to.clips;
+        if rearranged && !(terminals_changed && by == sys_terminals) {
             self.note_as(by, what);
         }
     }
@@ -270,7 +271,11 @@ fn project_to_live(target: &LayoutProjection, live: &LayoutProjection) -> Layout
             (!g.members.is_empty()).then(|| (gid.clone(), g))
         })
         .collect();
-    LayoutProjection { terminals, groups }
+    LayoutProjection {
+        terminals,
+        groups,
+        clips: target.clips.clone(),
+    }
 }
 
 impl LayoutHistory for LinearHistory {

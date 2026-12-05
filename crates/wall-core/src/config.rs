@@ -306,6 +306,8 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "agentTeams",
     "edgeBundling",
     "messageHistory",
+    "clipSpacing",
+    "clipTieEvery",
     "groupLayout",
     "groupColumns",
     "groupGap",
@@ -395,6 +397,10 @@ pub struct WallConfig {
     /// Draw the messages agents have sent each other as faint lines, not only
     /// each message as it travels (`wall.graph`, edges v2). Off until turned on.
     pub message_history: bool,
+    /// Screen px between two wires held side by side in a clip (`wall.clip.*`).
+    pub clip_spacing: f64,
+    /// Screen px between tie marks along a run two clips share.
+    pub clip_tie_every: f64,
     /// Layout mode a newly created group starts with.
     pub group_layout: GroupLayout,
     /// Column count for a new tiled group (`0` picks `ceil(sqrt(len))`).
@@ -507,6 +513,8 @@ impl Default for WallConfig {
             agent_teams: false,
             edge_bundling: crate::bundle::STRENGTH_DEFAULT,
             message_history: false,
+            clip_spacing: 6.0,
+            clip_tie_every: 120.0,
             group_layout: GroupLayout::Tile,
             group_columns: 0.0,
             group_gap: 2.0,
@@ -601,6 +609,8 @@ impl WallConfig {
             "agentTeams" => KnobValue::Bool(self.agent_teams),
             "edgeBundling" => KnobValue::Number(self.edge_bundling),
             "messageHistory" => KnobValue::Bool(self.message_history),
+            "clipSpacing" => KnobValue::Number(self.clip_spacing),
+            "clipTieEvery" => KnobValue::Number(self.clip_tie_every),
             "groupLayout" => KnobValue::Text(self.group_layout.as_str().to_string()),
             "groupColumns" => KnobValue::Number(self.group_columns),
             "groupGap" => KnobValue::Number(self.group_gap),
@@ -716,6 +726,8 @@ impl WallConfig {
             "agentTeams" => self.agent_teams = flag(checked),
             "edgeBundling" => self.edge_bundling = num(checked),
             "messageHistory" => self.message_history = flag(checked),
+            "clipSpacing" => self.clip_spacing = num(checked),
+            "clipTieEvery" => self.clip_tie_every = num(checked),
             "groupLayout" => {
                 self.group_layout =
                     GroupLayout::parse(text(checked)).expect("checked groupLayout option")
@@ -825,8 +837,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 61);
-        assert_eq!(KNOBS.len(), 61);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 63);
+        assert_eq!(KNOBS.len(), 63);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

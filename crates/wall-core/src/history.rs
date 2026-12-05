@@ -41,6 +41,9 @@ pub struct TermLayout {
 pub struct LayoutProjection {
     pub terminals: BTreeMap<String, TermLayout>,
     pub groups: BTreeMap<String, WallGroup>,
+    /// The clips on the graph's wires (`wall.clip.*`, 2026-12-04).
+    #[serde(default)]
+    pub clips: BTreeMap<String, crate::clips::Clip>,
 }
 
 /// Who made a step: a person (and, when named, where), an agent, or the system

@@ -812,3 +812,28 @@ fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
         "t3 returned to its pre-drag position"
     );
 }
+
+#[test]
+fn clip_ops_are_steps_undo_puts_a_clip_back_and_takes_one_away() {
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "terminal.move t2 200 0");
+    ok(&mut wall, "wall.graph.link t1 t2");
+    ok(&mut wall, "wall.clip.add 100 0 0 t1 t2");
+    ok(&mut wall, "wall.clip.rotate c-1 +15");
+    assert_eq!(wall.store().clips()["c-1"].angle, 15.0);
+
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().clips()["c-1"].angle, 0.0, "the turn undone");
+    ok(&mut wall, "wall.undo");
+    assert!(wall.store().clips().is_empty(), "the clip undone");
+    ok(&mut wall, "wall.redo");
+    assert_eq!(wall.store().clips()["c-1"].strands.len(), 1);
+    ok(&mut wall, "wall.clip.remove c-1");
+    assert!(wall.store().clips().is_empty());
+    ok(&mut wall, "wall.undo");
+    assert_eq!(
+        wall.store().clips()["c-1"].strands[0],
+        wall_core::clips::Pair::new("t1", "t2"),
+        "a removed clip comes back with its strands"
+    );
+}

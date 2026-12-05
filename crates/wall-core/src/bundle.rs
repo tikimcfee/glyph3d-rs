@@ -300,13 +300,20 @@ fn de_boor(control: &[Point], knots: &[f64], k: usize, u: f64) -> Point {
     d[k]
 }
 
-/// What routes the wall's edges: the group tree and how strongly edges bundle
-/// through it. (Clips a person places, when they come, are the next input.)
+/// What routes the wall's edges: the group tree, how strongly edges bundle
+/// through it, and the clips a person placed ([`crate::clips`]), which route
+/// the wires they hold instead.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Routing {
     pub tree: GroupTree,
     /// Holten's beta (`edgeBundling`): `0` straight, `1` through every port.
     pub strength: f64,
+    /// The clips by id.
+    pub clips: Vec<(String, crate::clips::Clip)>,
+    /// World units between two strands in a clip (`clipSpacing` at this zoom).
+    pub clip_spacing: f64,
+    /// World units between tie marks along a shared run (`clipTieEvery` at this zoom).
+    pub tie_every: f64,
 }
 
 impl Default for Routing {
@@ -314,14 +321,68 @@ impl Default for Routing {
         Self {
             tree: GroupTree::new(),
             strength: STRENGTH_DEFAULT,
+            clips: Vec::new(),
+            clip_spacing: 6.0,
+            tie_every: 120.0,
         }
     }
 }
 
+/// One wire to draw: the pair of graph nodes it joins, its windows, and how it
+/// bows when nothing routes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wire<'a> {
+    pub pair: crate::clips::Pair,
+    pub ends: EdgeEnds<'a>,
+    pub bow: Bow,
+}
+
+/// Every wire's curve, the tie marks and the clip bars, for one frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// One per wire, in the order given.
+    pub curves: Vec<Vec<Point>>,
+    pub ties: Vec<crate::clips::TieMark>,
+    pub bars: Vec<crate::clips::ClipBar>,
+}
+
 impl Routing {
-    /// The edge's curve, `samples + 1` points from the source window to the target's.
+    /// The edge's curve, `samples + 1` points from the source window to the
+    /// target's (bundled; clips are [`Self::layout`]'s).
     pub fn curve(&self, edge: &EdgeEnds<'_>, bow: Bow, samples: usize) -> Vec<Point> {
         curve(&self.tree, edge, bow, self.strength, samples)
+    }
+
+    /// Route every wire: through its clips when a clip holds its pair, else
+    /// bundled through the group tree. Several wires of one pair (a spawn and
+    /// a link, say) ride the same strand, and count once for the tie marks.
+    pub fn layout(&self, wires: &[Wire<'_>]) -> Layout {
+        let clips: Vec<(&str, &crate::clips::Clip)> =
+            self.clips.iter().map(|(id, c)| (id.as_str(), c)).collect();
+        let mut curves = Vec::with_capacity(wires.len());
+        let mut routed: Vec<(crate::clips::Pair, crate::clips::ClipRoute)> = Vec::new();
+        for w in wires {
+            match crate::clips::route(&w.ends, &w.pair, &clips, self.clip_spacing) {
+                Some(r) => {
+                    curves.push(r.points.clone());
+                    if !routed.iter().any(|(p, _)| *p == w.pair) {
+                        routed.push((w.pair.clone(), r));
+                    }
+                }
+                None => curves.push(self.curve(&w.ends, w.bow, SAMPLES)),
+            }
+        }
+        let drawn: Vec<&str> = clips
+            .iter()
+            .filter(|(_, c)| routed.iter().any(|(p, _)| c.holds(p)))
+            .map(|(id, _)| *id)
+            .collect();
+        let refs: Vec<&crate::clips::ClipRoute> = routed.iter().map(|(_, r)| r).collect();
+        Layout {
+            curves,
+            ties: crate::clips::tie_marks(&refs, self.tie_every, self.clip_spacing),
+            bars: crate::clips::bars(&clips, &drawn, self.clip_spacing),
+        }
     }
 }
 

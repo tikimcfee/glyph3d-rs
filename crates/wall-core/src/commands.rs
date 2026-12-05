@@ -8,7 +8,7 @@
 //! knob-schema helper standing in while `config.rs` and `settings.rs` are still
 //! unbuilt stubs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -921,6 +921,18 @@ pub trait WallApi {
     /// Forget recorded messages and/or links; how many edges went.
     fn graph_clear(&mut self, _messages: bool, _links: bool) -> usize {
         0
+    }
+    /// The clips on the graph's wires, by id ([`crate::clips`]).
+    fn clips(&self) -> BTreeMap<String, crate::clips::Clip> {
+        BTreeMap::new()
+    }
+    /// Apply a clip op, saying what it did.
+    fn clip_op(&mut self, _op: crate::clips::ClipOp) -> Result<String, String> {
+        Err("this wall keeps no clips".to_string())
+    }
+    /// The wire between two agents or terminals, named as `wall.graph` names them.
+    fn graph_pair(&self, _a: &str, _b: &str) -> Result<crate::clips::Pair, String> {
+        Err("this wall keeps no graph".to_string())
     }
 
     /// What the host last published of the wall's focus, and how it went
@@ -2741,6 +2753,8 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
+    register_clip_verbs(router);
+
     reg(
         router,
         "wall.bus",
@@ -3286,6 +3300,184 @@ fn register_history_commands<W: WallApi + 'static>(router: &mut CommandRouter<W>
             };
             wall.history_end(actor)?;
             Ok(CommandReply::ok("history group closed", None))
+        },
+    );
+}
+
+/// `wall.clip.*` and `wall.clips` (edges v2, 2026-12-04): clips a person places
+/// on the graph's wires ([`crate::clips`]).
+fn register_clip_verbs<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
+    use crate::clips::ClipOp;
+    fn num(args: &[String], i: usize, what: &str) -> Result<f64, String> {
+        let raw = args.get(i).ok_or_else(|| format!("missing {what}"))?;
+        raw.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{what} must be a number, not '{raw}'"))
+    }
+    fn id(args: &[String], usage: &str) -> Result<String, String> {
+        args.first()
+            .cloned()
+            .ok_or_else(|| format!("usage: {usage}"))
+    }
+    fn done(said: String) -> Result<CommandReply, String> {
+        Ok(CommandReply::ok(said, None))
+    }
+
+    reg(
+        router,
+        "wall.clips",
+        "",
+        "The clips on the graph's wires: where each is, which way its wires run, whether it is pinned, and the wires it holds, in slot order",
+        |_args, wall| {
+            let clips = wall.clips();
+            let mut out = vec![format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" })];
+            for (id, c) in &clips {
+                let wires: Vec<String> = c.strands.iter().map(|p| p.label()).collect();
+                out.push(format!(
+                    "clip {id} at {:.1} {:.1} angle {}{}: {}",
+                    c.x,
+                    c.y,
+                    c.angle,
+                    if c.pinned { " pinned" } else { "" },
+                    if wires.is_empty() { "(empty)".to_string() } else { wires.join(", ") },
+                ));
+            }
+            let data = json!(clips.iter().map(|(id, c)| json!({
+                "id": id, "x": c.x, "y": c.y, "angle": c.angle, "pinned": c.pinned,
+                "wires": c.strands.iter().map(|p| [p.a.clone(), p.b.clone()]).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>());
+            Ok(CommandReply::ok(out.join("\n"), Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.add",
+        "<x> <y> [angle] [<a> <b>]…",
+        "Place a clip at world x y, its wires running at angle degrees (default 0, along x), holding the wires between each pair of agents or terminals named",
+        |args, wall| {
+            let usage = "wall.clip.add <x> <y> [angle] [<a> <b>]…";
+            let at = Point::new(num(args, 0, "x")?, num(args, 1, "y")?);
+            let rest = &args[2.min(args.len())..];
+            let (angle, rest) = match rest.first().and_then(|a| a.parse::<f64>().ok()) {
+                Some(a) if rest.len() % 2 == 1 => (a, &rest[1..]),
+                _ => (0.0, rest),
+            };
+            if rest.len() % 2 == 1 {
+                return Err(format!("usage: {usage} (wires come in pairs)"));
+            }
+            let wires = rest
+                .chunks(2)
+                .map(|c| wall.graph_pair(&c[0], &c[1]))
+                .collect::<Result<Vec<_>, _>>()?;
+            done(wall.clip_op(ClipOp::Add { at, angle, wires })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.tie",
+        "<clip> <a> <b>",
+        "Put the wire between two agents or terminals into a clip: it runs through it with the clip's other wires, side by side",
+        |args, wall| {
+            let usage = "wall.clip.tie <clip> <a> <b>";
+            let (Some(a), Some(b)) = (args.get(1), args.get(2)) else {
+                return Err(format!("usage: {usage}"));
+            };
+            let wire = wall.graph_pair(a, b)?;
+            done(wall.clip_op(ClipOp::Tie { id: id(args, usage)?, wire })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.untie",
+        "<clip> <a> <b>",
+        "Take a wire out of a clip; a clip left holding nothing goes, unless it is pinned",
+        |args, wall| {
+            let usage = "wall.clip.untie <clip> <a> <b>";
+            let (Some(a), Some(b)) = (args.get(1), args.get(2)) else {
+                return Err(format!("usage: {usage}"));
+            };
+            let wire = wall.graph_pair(a, b)?;
+            done(wall.clip_op(ClipOp::Untie {
+                id: id(args, usage)?,
+                wire,
+            })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.move",
+        "<clip> <x> <y>",
+        "Move a clip to world x y; its wires follow",
+        |args, wall| {
+            let usage = "wall.clip.move <clip> <x> <y>";
+            let at = Point::new(num(args, 1, "x")?, num(args, 2, "y")?);
+            done(wall.clip_op(ClipOp::Move {
+                id: id(args, usage)?,
+                at,
+            })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.rotate",
+        "<clip> <degrees>|+<degrees>|-<degrees>",
+        "Turn a clip: to an angle, or by one with a sign (+15, -15); its wires run through it that way",
+        |args, wall| {
+            let usage = "wall.clip.rotate <clip> <degrees>|+<degrees>|-<degrees>";
+            let raw = args.get(1).ok_or_else(|| format!("usage: {usage}"))?;
+            let by = raw.starts_with('+') || raw.starts_with('-');
+            let angle = num(args, 1, "the angle")?;
+            done(wall.clip_op(ClipOp::Rotate { id: id(args, usage)?, angle, by })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.pin",
+        "<clip> [on|off]",
+        "Pin a clip so it stays, ghosted, when its last wire goes (off: an empty clip goes)",
+        |args, wall| {
+            let usage = "wall.clip.pin <clip> [on|off]";
+            let on = match args.get(1).map(String::as_str) {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(w) => return Err(format!("wall.clip.pin takes on or off, not '{w}'")),
+            };
+            done(wall.clip_op(ClipOp::Pin {
+                id: id(args, usage)?,
+                on,
+            })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.remove",
+        "<clip>",
+        "Remove a clip; its wires go back to being bundled",
+        |args, wall| {
+            let usage = "wall.clip.remove <clip>";
+            done(wall.clip_op(ClipOp::Remove {
+                id: id(args, usage)?,
+            })?)
+        },
+    );
+
+    reg(
+        router,
+        "wall.clip.cut",
+        "<x1> <y1> <x2> <y2>",
+        "A tie line from one world point to another (what an Option-Shift drag on the empty canvas draws): across a clip it removes it; ending on a clip it ties the wires it crossed into that one; otherwise it places a clip where it crossed them",
+        |args, wall| {
+            let from = Point::new(num(args, 0, "x1")?, num(args, 1, "y1")?);
+            let to = Point::new(num(args, 2, "x2")?, num(args, 3, "y2")?);
+            done(wall.clip_op(ClipOp::Cut { from, to })?)
         },
     );
 }
@@ -4176,8 +4368,9 @@ mod tests {
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
-        // wall.group.nest and .unnest + call + help.
-        assert_eq!(cmds.len(), 74);
+        // wall.group.nest and .unnest + wall.clips and the eight wall.clip
+        // verbs + call + help.
+        assert_eq!(cmds.len(), 83);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

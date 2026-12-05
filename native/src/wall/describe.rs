@@ -12,12 +12,12 @@ use wall_core::wall::{TerminalFrame, WallFrame as DescribedFrame};
 
 use super::camera::WallCamera;
 use super::chrome::{
-    push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame, push_lasso,
-    push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
-    push_selection_outline, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, DropPreviewDesc,
-    FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc,
-    MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc,
-    SelectionOutlineDesc, TitleBarDesc,
+    push_clip, push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame,
+    push_lasso, push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
+    push_selection_outline, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView,
+    ClipDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc,
+    LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind,
+    ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -416,6 +416,31 @@ pub fn describe_frame_chrome_with_options(
                     wall_core::graph::EdgeKind::Link => GraphEdgeStyle::Link,
                 },
                 count: edge.count,
+            },
+        );
+    }
+    // Tie marks along the runs clips share, then the clips themselves.
+    for tie in &described.tie_marks {
+        let (a, b) = (to_vec2(tie.mark.a), to_vec2(tie.mark.b));
+        if !WorldRect::new(a.min(b), a.max(b)).intersects(visible) {
+            continue;
+        }
+        push_tie_mark(shapes, view, a, b, tie.z as f32);
+    }
+    for clip in &described.clips {
+        let (a, b) = (to_vec2(clip.bar.a), to_vec2(clip.bar.b));
+        if !WorldRect::new(a.min(b), a.max(b)).intersects(visible) {
+            continue;
+        }
+        push_clip(
+            shapes,
+            view,
+            &ClipDesc {
+                a,
+                b,
+                z: clip.z as f32,
+                pinned: clip.bar.pinned,
+                ghosted: clip.bar.ghosted,
             },
         );
     }

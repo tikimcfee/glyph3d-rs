@@ -19,6 +19,7 @@ pub mod bundle;
 pub mod bus;
 pub mod camera;
 pub mod chord;
+pub mod clips;
 pub mod commands;
 pub mod config;
 pub mod dock;

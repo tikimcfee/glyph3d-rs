@@ -21,6 +21,7 @@ fn layout(terms: &[(&str, TermLayout)]) -> LayoutProjection {
             .map(|(id, t)| (id.to_string(), t.clone()))
             .collect(),
         groups: Default::default(),
+        clips: Default::default(),
     }
 }
 
@@ -355,6 +356,7 @@ fn the_steps_kept_are_capped_by_their_snapshots_memory() {
         LayoutProjection {
             terminals: terms.into_iter().collect(),
             groups: Default::default(),
+            clips: Default::default(),
         }
     };
     h.record(&big(0.0), "start", &Actor::System("start".into()));

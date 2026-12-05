@@ -523,8 +523,9 @@ pub struct AgentViewState {
 }
 
 /// On-disk JSON document: the 13 section keys and shapes of `WallStore.js`, and
-/// `palette`, the command palette's size (native only, 2026-11-27), and
-/// `teamed`, what agent teams have placed (native only, 2026-12-04).
+/// `palette`, the command palette's size (native only, 2026-11-27),
+/// `teamed`, what agent teams have placed, and `clips`, the clips on the
+/// graph's wires (both native only, 2026-12-04).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoreDocumentRef<'a> {
@@ -545,6 +546,8 @@ struct StoreDocumentRef<'a> {
     palette: &'a PanelSize,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     teamed: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    clips: &'a BTreeMap<String, crate::clips::Clip>,
 }
 
 /// Durable wall state scoped by name and persisted atomically through [`Storage`].
@@ -572,6 +575,8 @@ pub struct WallStore {
     /// parent's. A team never places them again, so a person's move out of a
     /// team sticks.
     teamed: BTreeSet<String>,
+    /// The clips a person placed on the wires (`wall.clip.*`, 2026-12-04), by id.
+    clips: BTreeMap<String, crate::clips::Clip>,
 }
 
 impl WallStore {
@@ -666,6 +671,12 @@ impl WallStore {
             .map(|v| v.into_iter().filter(|id| !id.is_empty()).collect())
             .unwrap_or_default();
 
+        let clips: BTreeMap<String, crate::clips::Clip> = field("clips")
+            .and_then(|v| {
+                serde_json::from_value::<BTreeMap<String, crate::clips::Clip>>(v.clone()).ok()
+            })
+            .unwrap_or_default();
+
         WallStore {
             scope,
             keys,
@@ -686,6 +697,7 @@ impl WallStore {
             agent_views,
             palette,
             teamed,
+            clips,
         }
     }
 
@@ -733,6 +745,7 @@ impl WallStore {
             agent_views: &self.agent_views,
             palette: &self.palette,
             teamed: &self.teamed,
+            clips: &self.clips,
         };
         let mut bytes =
             serde_json::to_vec_pretty(&doc).expect("WallStore document always serializes");
@@ -758,6 +771,7 @@ impl WallStore {
         self.agent_views.clear();
         self.palette = PanelSize::default();
         self.teamed.clear();
+        self.clips.clear();
     }
 
     // ── terminals ────────────────────────────────────────────────────────────
@@ -988,6 +1002,29 @@ impl WallStore {
             self.persist();
         }
         gone
+    }
+
+    // ── clips ────────────────────────────────────────────────────────────────
+
+    /// Every clip by id (`wall.clip.*`).
+    pub fn clips(&self) -> &BTreeMap<String, crate::clips::Clip> {
+        &self.clips
+    }
+
+    /// Mint the lowest unused clip id (`c-1`, `c-2`, …).
+    pub fn new_clip_id(&self) -> String {
+        (1u64..)
+            .map(|n| format!("c-{n}"))
+            .find(|id| !self.clips.contains_key(id))
+            .unwrap_or_default()
+    }
+
+    /// Write every clip at once (a verb's change, or an undo), and persist.
+    pub fn set_clips(&mut self, clips: BTreeMap<String, crate::clips::Clip>) {
+        if self.clips != clips {
+            self.clips = clips;
+            self.persist();
+        }
     }
 
     // ── groups ───────────────────────────────────────────────────────────────

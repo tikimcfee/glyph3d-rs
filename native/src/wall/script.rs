@@ -1586,6 +1586,18 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
             e.label.as_deref().unwrap_or(""),
         ));
     }
+    for c in &described.clips {
+        lines.push(format!(
+            "clip {}{}{} z={:.2}",
+            c.bar.id,
+            if c.bar.pinned { " pinned" } else { "" },
+            if c.bar.ghosted { " ghosted" } else { "" },
+            c.z,
+        ));
+    }
+    if !described.tie_marks.is_empty() {
+        lines.push(format!("tie_marks {}", described.tie_marks.len()));
+    }
     for f in &described.message_flights {
         lines.push(format!(
             "message_flight {}->{} terminals={}->{} progress={:.2} alpha={:.2} preview={:?}",

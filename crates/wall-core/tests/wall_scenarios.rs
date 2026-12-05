@@ -6247,6 +6247,119 @@ fn a_live_message_after_a_long_idle_starts_its_flight_at_the_sender() {
 }
 
 #[test]
+fn a_clip_routes_its_wires_through_it_and_keeps_them_across_a_restart_until_unlinked() {
+    let storage = SharedStorage::default();
+    let opts = WallOptions {
+        platform: Platform::Mac,
+        geometry: CellGeometry {
+            stride: Point::new(0.6, 1.2),
+            padding: Point::new(0.4, 0.4),
+            scale_z: 1.0,
+        },
+        ..Default::default()
+    };
+    let (a, b, c) = {
+        let mut h = Harness::with_storage(storage.clone(), "clip-scope", opts.clone());
+        let (a, b, c) = (h.spawn(), h.spawn(), h.spawn());
+        h.run_ok(&format!("terminal.move {b} 300 0"));
+        h.run_ok(&format!("terminal.move {c} 300 -80"));
+        h.run_ok(&format!("wall.graph.link {a} {b}"));
+        h.run_ok(&format!("wall.graph.link {a} {c}"));
+        h.settle();
+        assert!(h.frame().clips.is_empty());
+        // A tie line down across both wires, half way: one clip holding both.
+        let f = h.frame();
+        let mid = |e: &wall_core::wall::GraphEdgeFrame| e.points[e.points.len() / 2];
+        let (m1, m2) = (mid(&f.graph_edges[0]), mid(&f.graph_edges[1]));
+        let x = (m1.x + m2.x) * 0.5;
+        let (top, bottom) = (m1.y.max(m2.y) + 20.0, m1.y.min(m2.y) - 20.0);
+        let said = h.wall.run(format!("wall.clip.cut {x} {top} {x} {bottom}"));
+        assert_eq!(said.text, "OK: placed c-1 holding 2 wires");
+        let f = h.frame();
+        assert_eq!(f.clips.len(), 1);
+        assert!(!f.clips[0].bar.ghosted);
+        // Both wires now pass through the clip, in their slots across it.
+        let clip = &h.wall.store().clips()["c-1"];
+        let near_clip = |e: &wall_core::wall::GraphEdgeFrame| {
+            e.points
+                .iter()
+                .map(|p| (p.x - clip.x).hypot(p.y - clip.y))
+                .fold(f64::MAX, f64::min)
+        };
+        let spacing = h.wall.config().clip_spacing / h.wall.camera().zoom();
+        for e in &f.graph_edges {
+            // Its entry and exit points: a slot across, a clip's half depth along.
+            assert!(
+                near_clip(e) <= 2.0 * spacing,
+                "{} passes the clip: {} vs {spacing}",
+                e.to_terminal,
+                near_clip(e)
+            );
+        }
+        assert!(h.wall.run("wall.clips").text.contains("clip c-1 at"));
+        (a, b, c)
+    };
+
+    // A restart: the graph starts empty (links are not kept, the fleet not yet
+    // read), and the clip keeps its strands.
+    let mut h = Harness::with_storage(storage, "clip-scope", opts);
+    for id in [&a, &b, &c] {
+        h.wall
+            .terminal_appeared(TerminalAppeared::adopted(id, 80, 24));
+    }
+    assert!(h.wall.graph_view().edges.is_empty());
+    assert_eq!(h.wall.store().clips()["c-1"].strands.len(), 2);
+    let f = h.frame();
+    assert!(f.clips[0].bar.ghosted, "no wire runs through it yet");
+    // Clearing a graph with nothing in it takes nothing from the clip.
+    h.run_ok("wall.graph.clear");
+    assert_eq!(h.wall.store().clips()["c-1"].strands.len(), 2);
+    // One edge comes back, and is taken out again on purpose while the other
+    // pair is still missing from the graph: only its own strand leaves.
+    h.run_ok(&format!("wall.graph.link {a} {c}"));
+    assert!(!h.frame().clips[0].bar.ghosted, "a wire runs through it");
+    h.run_ok(&format!("wall.graph.unlink {a} {c}"));
+    assert_eq!(
+        h.wall.store().clips()["c-1"].strands,
+        vec![wall_core::clips::Pair::new(&a, &b)],
+        "the pair not yet back keeps its strand"
+    );
+    // That one comes back through the clip, and unlinking its last edge, on
+    // purpose, takes its strand out: the clip, unpinned and empty, goes.
+    h.run_ok(&format!("wall.graph.link {a} {b}"));
+    assert!(!h.frame().clips[0].bar.ghosted);
+    h.run_ok(&format!("wall.graph.unlink {a} {b}"));
+    assert!(
+        h.wall.store().clips().is_empty(),
+        "unpinned and empty: gone"
+    );
+}
+
+#[test]
+fn a_clip_moves_with_a_group_only_when_every_wire_it_holds_is_inside() {
+    let mut h = Harness::new();
+    let (a, b, c) = (h.spawn(), h.spawn(), h.spawn());
+    h.run_ok(&format!("terminal.move {c} 400 0"));
+    h.run_ok(&format!("wall.graph.link {a} {b}"));
+    h.run_ok(&format!("wall.graph.link {a} {c}"));
+    h.run_ok(&format!("wall.group {a} {b}"));
+    h.run_ok(&format!("wall.clip.add 10 10 0 {a} {b}"));
+    h.run_ok(&format!("wall.clip.add 20 20 0 {a} {b} {a} {c}"));
+    h.run_ok("wall.group.move g-1 5 -3");
+    let clips = h.wall.store().clips();
+    assert_eq!(
+        (clips["c-1"].x, clips["c-1"].y),
+        (15.0, 7.0),
+        "both ends inside: it rides"
+    );
+    assert_eq!(
+        (clips["c-2"].x, clips["c-2"].y),
+        (20.0, 20.0),
+        "a wire leaves: it stays"
+    );
+}
+
+#[test]
 fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
     use wall_core::run_mode::{ModeSwitch, RunMode, RunModeInfo};
     let mut h = Harness::new();
