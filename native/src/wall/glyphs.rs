@@ -36,7 +36,7 @@ use crate::text::CELL_HEIGHT_WORLD;
 #[cfg(feature = "wgpu")]
 use super::metrics::CellMetrics;
 #[cfg(feature = "wgpu")]
-use super::renderer::WallStyle;
+use super::style::WallStyle;
 
 /// `emoji-sheet.bin` (`G3ES` v1) binary constants (`assets/atlas/FORMAT.md`).
 const SHEET_MAGIC: &[u8; 4] = b"G3ES";

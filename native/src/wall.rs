@@ -43,6 +43,7 @@ pub mod script;
 pub mod session;
 pub mod shapes;
 pub mod startup;
+pub mod style;
 pub mod test_pattern;
 #[cfg(feature = "egui-ui")]
 pub mod ui;
