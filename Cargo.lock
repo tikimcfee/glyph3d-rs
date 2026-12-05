@@ -1872,6 +1872,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-gpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "glyph-config",
+ "glyph-field",
+ "log",
+ "pollster",
+ "wgpu",
+ "wgpu-profiler",
+]
+
+[[package]]
 name = "glyph-scene-graph"
 version = "0.1.0"
 dependencies = [
@@ -1906,7 +1920,6 @@ version = "0.1.0"
 dependencies = [
  "agent-feed",
  "arboard",
- "ash",
  "bevy_ecs",
  "bevy_transform",
  "bytemuck",
@@ -1922,6 +1935,7 @@ dependencies = [
  "glyph-field",
  "glyph-field-derived",
  "glyph-font",
+ "glyph-gpu",
  "glyph-scene-graph",
  "glyph-text",
  "glyph-vt",

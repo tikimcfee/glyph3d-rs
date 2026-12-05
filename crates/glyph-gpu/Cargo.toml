@@ -1,0 +1,39 @@
+[package]
+name = "glyph-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "Shared wgpu device initialization, hardware profiles, GPU/host memory budgets, depth targets, and serialized test-device lock."
+
+[features]
+default = ["wgpu"]
+# wgpu device context, hardware profile, profiling, depth texture helper,
+# test device, and Vulkan device-memory query. Off, the crate exposes only
+# host-side budget checks and offscreen dimensions (no wgpu in its tree).
+wgpu = [
+    "dep:wgpu",
+    "dep:wgpu-profiler",
+    "dep:pollster",
+    "dep:log",
+    "dep:glyph-field",
+    "glyph-field/wgpu",
+    "dep:ash",
+]
+
+[dependencies]
+wgpu = { version = "30", optional = true }
+wgpu-profiler = { version = "0.28", optional = true }
+pollster = { version = "0.4", optional = true }
+log = { version = "0.4", optional = true }
+glyph-field = { path = "../glyph-field", default-features = false, optional = true }
+
+# The device's memory budget (`budget.rs`, 2026-10-26): VK_EXT_memory_budget,
+# read through wgpu-hal's Vulkan adapter. The version wgpu-hal itself links.
+[target.'cfg(not(any(target_vendor = "apple", target_family = "wasm")))'.dependencies]
+ash = { version = "0.38", optional = true }
+
+[dev-dependencies]
+bytemuck = "1"
+glyph-config = { path = "../glyph-config", default-features = false }
+
+[lints]
+workspace = true

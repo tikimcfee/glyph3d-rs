@@ -662,8 +662,7 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
 ///
 /// Not the integration tests: none makes a device in its own process (each
 /// that draws runs the renderer binary, a process of its own).
-#[cfg(test)]
-pub(crate) mod test_device {
+pub mod test_device {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -677,18 +676,18 @@ pub(crate) mod test_device {
     }
 
     /// Whether this thread holds the lock: what `init` asks.
-    pub(crate) fn held_here() -> bool {
+    pub fn held_here() -> bool {
         HELD_HERE.with(Cell::get)
     }
 
     /// The lock, held until dropped. A test that panicked holding it
     /// poisons it, and the next one takes it regardless: the panic is that
     /// test's failure, not the next one's.
-    pub(crate) struct Section {
+    pub struct Section {
         _guard: MutexGuard<'static, ()>,
     }
 
-    pub(crate) fn section() -> Section {
+    pub fn section() -> Section {
         let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let others = HOLDERS.fetch_add(1, Ordering::SeqCst);
         if others != 0 {
@@ -708,7 +707,7 @@ pub(crate) mod test_device {
     }
 
     /// A unit test's device, behind the lock: derefs to the `GpuContext`.
-    pub(crate) struct TestGpu {
+    pub struct TestGpu {
         ctx: Option<super::GpuContext>,
         _section: Section,
     }
@@ -730,7 +729,7 @@ pub(crate) mod test_device {
 
     /// The device for one unit test, made and dropped under the lock. Bind
     /// it before anything made on it, so all of that drops first.
-    pub(crate) fn context() -> TestGpu {
+    pub fn context() -> TestGpu {
         let section = section();
         TestGpu {
             ctx: Some(pollster::block_on(super::init(None))),
@@ -1161,7 +1160,7 @@ fn main() {
         glyph_field::wait_for(
             device,
             Some(busy),
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "the busy test dispatch, settling",
         );
         let message = match short {

@@ -3,12 +3,9 @@
 use std::path::PathBuf;
 
 pub mod agent_transcript;
-pub mod budget;
 pub mod cli;
 pub mod fixture;
 pub mod glyph_scene;
-#[cfg(feature = "wgpu")]
-pub mod gpu;
 pub mod hyper_oracle;
 pub mod launch_config;
 #[cfg(feature = "launcher")]
@@ -32,6 +29,9 @@ pub mod wall;
 pub mod windowed;
 
 pub use glyph_config as config;
+#[cfg(feature = "wgpu")]
+pub use glyph_gpu::gpu;
+pub use glyph_gpu::{budget, OFFSCREEN_HEIGHT, OFFSCREEN_WIDTH};
 pub use glyph_text::{
     atlas, atlas_dir, default_emoji_sheet, default_trie, float_tables, fold, glyph_trie,
     repo_assets_dir, resolve_emoji_sheet, resolve_runtime_asset, resolve_runtime_asset_with,
@@ -50,9 +50,6 @@ pub use layout::{LayoutEngine, LayoutGlyphs, VerifyLayout};
 #[cfg(feature = "wgpu")]
 pub use scene::SceneRenderer;
 pub use scene::{DemoScene, SceneLike};
-
-pub const OFFSCREEN_WIDTH: u32 = 1600;
-pub const OFFSCREEN_HEIGHT: u32 = 1000;
 
 /// An Agent Carrel's session once read: a rebuild (a deck dial moved)
 /// restages it without running `agent transcript` again.
