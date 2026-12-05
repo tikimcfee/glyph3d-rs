@@ -15,14 +15,17 @@
 set -euo pipefail
 name=${1:?usage: tools/wt-start.sh NAME [BASE]}; base=${2:-origin/main}
 [[ $name =~ ^[a-z0-9]{4}$ ]] && [ "$name" != seed ] || { echo "wt-start: NAME must be exactly 4 of [a-z0-9], not 'seed'"; exit 2; }
-here=$(cd "$(dirname "$0")" && pwd)
-source "$here/worktree/common.sh"
+# Find tools/ from the checkout this runs in (a runner may execute a copy of the script elsewhere,
+# e.g. `agent run`), falling back to the script's own directory.
+TOOLS="$(git rev-parse --show-toplevel 2>/dev/null)/tools"
+[ -f "$TOOLS/worktree/common.sh" ] || TOOLS=$(cd "$(dirname "$0")" && pwd)
+source "$TOOLS/worktree/common.sh"
 wt="$BASE/$REPO-$name"; tgt="$wt/target"
 [ ! -e "$wt" ] || { echo "wt-start: $wt exists"; exit 2; }
 git -C "$MAIN" fetch -q origin
 if [ ! -f "$SEED_REV_FILE" ] || [ "$(cat "$SEED_REV_FILE")" != "$(git -C "$MAIN" rev-parse origin/main)" ]; then
   echo "wt-start: the seed lags origin/main; refreshing it first"
-  "$here/seed-refresh.sh"
+  "$TOOLS/seed-refresh.sh"
 fi
 seedrev=$(cat "$SEED_REV_FILE")
 git -C "$MAIN" worktree add -q -b "wt/$name" "$wt" "$base"
