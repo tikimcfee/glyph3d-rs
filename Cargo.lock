@@ -1963,6 +1963,7 @@ dependencies = [
  "wall-control",
  "wall-core",
  "wall-history",
+ "wall-render",
  "wgpu",
  "wgpu-profiler",
  "winit",
@@ -4718,6 +4719,28 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "wall-core",
+]
+
+[[package]]
+name = "wall-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "glyph-config",
+ "glyph-field",
+ "glyph-font",
+ "glyph-gpu",
+ "glyph-text",
+ "glyph-vt",
+ "image",
+ "log",
+ "naga",
+ "pollster",
+ "term-cells",
+ "term-session",
+ "wall-core",
+ "wgpu",
 ]
 
 [[package]]

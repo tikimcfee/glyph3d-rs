@@ -1,6 +1,6 @@
 use super::*;
-use crate::gpu::GpuContext;
-use crate::wall::camera::WallCamera;
+use crate::camera::WallCamera;
+use glyph_gpu::gpu::GpuContext;
 use term_cells::rgb;
 
 mod cells;
@@ -34,7 +34,7 @@ fn render_rgba_bytes(
         view_formats: &[],
     });
     let color_view = texture.create_view(&Default::default());
-    let depth_view = crate::scene::create_depth(device, WALL_DEPTH_FORMAT, width, height);
+    let depth_view = glyph_gpu::create_depth(device, WALL_DEPTH_FORMAT, width, height);
 
     let unpadded_bpr = width * 4;
     let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -79,7 +79,7 @@ fn render_rgba_bytes(
     glyph_field::map_read(
         device,
         &slice,
-        crate::config::settings().gpu.wait_limit(),
+        glyph_config::settings().gpu.wait_limit(),
         "wall test readback",
     );
     let data = slice.get_mapped_range().expect("wall test readback mapped");

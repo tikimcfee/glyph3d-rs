@@ -8,11 +8,11 @@ use term_cells::CursorShape;
 /// uploads 3 rows in 2 coalesced writes, and GPU pixels reflect the edit.
 #[test]
 fn gpu_dirty_row_uploads_and_cursor_shapes() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -223,7 +223,7 @@ fn gpu_dirty_row_uploads_and_cursor_shapes() {
 /// Verifies `TerminalDraw::scale` scales panel, fills, ink, and cursor together.
 #[test]
 fn gpu_terminal_scale_scales_panel_fills_ink_and_cursor() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let style = WallStyle {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         ..WallStyle::default()
@@ -231,7 +231,7 @@ fn gpu_terminal_scale_scales_panel_fills_ink_and_cursor() {
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         style,
     );
@@ -319,7 +319,7 @@ fn gpu_runtime_faces_and_family_switching() {
     use glyph_font::{DEFAULT_FONT_FAMILY, MONASPACE_ARGON_FAMILY, MONASPACE_NEON_FAMILY};
     use term_cells::attrs;
 
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let style = WallStyle {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         ..WallStyle::default()
@@ -327,7 +327,7 @@ fn gpu_runtime_faces_and_family_switching() {
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         style,
     );
@@ -437,7 +437,7 @@ fn gpu_runtime_faces_and_family_switching() {
     assert!(renderer.set_font_family(DEFAULT_FONT_FAMILY));
     assert_eq!(
         renderer.metrics(),
-        CellMetrics::from_primary(crate::atlas::default_trie().metrics)
+        CellMetrics::from_primary(glyph_text::atlas::default_trie().metrics)
     );
     assert_ne!(renderer.metrics().cell_width, neon_metrics.cell_width);
 
@@ -479,11 +479,11 @@ fn gpu_runtime_faces_and_family_switching() {
 /// mode (`foreground: None`), and minimal dirty-row uploads on selection edits.
 #[test]
 fn gpu_text_selection_linear_block_keep_fg_and_dirty_uploads() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -783,11 +783,11 @@ fn gpu_text_selection_linear_block_keep_fg_and_dirty_uploads() {
 /// on an `Rgba8UnormSrgb` target so both dark-panel dim and dim-inverse match WebGL.
 #[test]
 fn js_wall_theme_and_srgb_dim_match_browser_wall() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -800,7 +800,7 @@ fn js_wall_theme_and_srgb_dim_match_browser_wall() {
     // Col 5: empty panel cell (#0a0a1e)
     // Col 6: cursor cell 'M' (focused solid block #6ee7a0 with #0a0a1e glyph ink)
     let stream = "\x1b[H\x1b[2J█\x1b[2m█\x1b[0;2;7mM\x1b[0;34m█\x1b[0;1;31m█\x1b[0m M\x1b[1;7H";
-    let screen = crate::wall::replay::replay_screen(stream.as_bytes(), 8, 1);
+    let screen = crate::replay::replay_screen(stream.as_bytes(), 8, 1);
     assert_eq!(screen.default_fg, term_cells::rgb(0xcc, 0xcc, 0xcc));
     assert_eq!(screen.default_bg, term_cells::rgb(0x0a, 0x0a, 0x1e));
     assert_eq!(screen.cursor_color, term_cells::rgb(0x6e, 0xe7, 0xa0));
@@ -949,11 +949,11 @@ fn js_wall_theme_and_srgb_dim_match_browser_wall() {
 ///    spans both columns, drawing inverted dark ink over both halves.
 #[test]
 fn gpu_wide_and_combining_right_margin_split_selection_and_trailing_cursor() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -1269,11 +1269,11 @@ fn gpu_wide_and_combining_right_margin_split_selection_and_trailing_cursor() {
 /// - Uploads ONLY the row(s) whose hover-link span changed (0 rows steady, 1–2 rows on hover/clear)
 #[test]
 fn gpu_hover_link_underline_single_multi_row_wide_and_dirty_uploads() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -1287,47 +1287,47 @@ fn gpu_hover_link_underline_single_multi_row_wide_and_dirty_uploads() {
     let green = rgb(0x6e, 0xe7, 0xa0);
     let fg = screen.default_fg;
 
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         0,
         1,
         "see ",
-        crate::wall::test_pattern::RunStyle::fg(fg),
+        crate::test_pattern::RunStyle::fg(fg),
     );
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         0,
         5,
         "https://glyph3d.dev/wall",
-        crate::wall::test_pattern::RunStyle::fg(cyan),
+        crate::test_pattern::RunStyle::fg(cyan),
     );
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         1,
         1,
         "wrapped link: ",
-        crate::wall::test_pattern::RunStyle::fg(fg),
+        crate::test_pattern::RunStyle::fg(fg),
     );
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         1,
         15,
         "https://example.o",
-        crate::wall::test_pattern::RunStyle::fg(green),
+        crate::test_pattern::RunStyle::fg(green),
     );
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         2,
         0,
         "rg/docs/rendering",
-        crate::wall::test_pattern::RunStyle::fg(green),
+        crate::test_pattern::RunStyle::fg(green),
     );
-    crate::wall::test_pattern::write_run(
+    crate::test_pattern::write_run(
         &mut screen,
         3,
         1,
         "plain text row (no link)",
-        crate::wall::test_pattern::RunStyle::fg(fg),
+        crate::test_pattern::RunStyle::fg(fg),
     );
 
     let m = renderer.metrics();
@@ -1575,11 +1575,11 @@ fn gpu_hover_link_underline_single_multi_row_wide_and_dirty_uploads() {
 ///    breathing room inside a cell fill (matching `EmojiRasterWorker.js`).
 #[test]
 fn gpu_shade_sprites_srgb_ramp_and_emoji_aspect_vertical_centering() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );

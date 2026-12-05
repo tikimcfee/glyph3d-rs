@@ -5,10 +5,10 @@ use std::path::Path;
 
 use glam::Vec2;
 
-use crate::gpu::GpuContext;
+use glyph_gpu::gpu::GpuContext;
 
-use crate::wall::camera::WallCamera;
-use crate::wall::replay::replay_screen;
+use crate::camera::WallCamera;
+use crate::replay::replay_screen;
 
 use super::{TerminalDraw, WallFrame, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT};
 
@@ -69,7 +69,7 @@ pub fn render_wall_to_png_with_overlay(
         view_formats: &[],
     });
     let color_view = texture.create_view(&Default::default());
-    let depth_view = crate::scene::create_depth(device, WALL_DEPTH_FORMAT, width, height);
+    let depth_view = glyph_gpu::create_depth(device, WALL_DEPTH_FORMAT, width, height);
 
     let unpadded_bpr = width * 4;
     let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -121,7 +121,7 @@ pub fn render_wall_to_png_with_overlay(
     glyph_field::map_read(
         device,
         &slice,
-        crate::config::settings().gpu.wait_limit(),
+        glyph_config::settings().gpu.wait_limit(),
         "wall offscreen readback",
     );
     let data = slice.get_mapped_range().expect("wall readback not mapped");
@@ -167,7 +167,7 @@ pub fn render_test_pattern_offscreen(
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
-    let placed = crate::wall::test_pattern::build_overlapping_test_pattern(renderer.metrics());
+    let placed = crate::test_pattern::build_overlapping_test_pattern(renderer.metrics());
     let draws: Vec<TerminalDraw<'_>> = placed
         .iter()
         .map(|t| TerminalDraw {
@@ -188,9 +188,9 @@ pub fn render_test_pattern_offscreen(
 
     let pad = renderer.style().panel_padding;
     let metrics = renderer.metrics();
-    let infos: Vec<crate::wall::test_pattern::ChromeTerminalInfo<'_>> = placed
+    let infos: Vec<crate::test_pattern::ChromeTerminalInfo<'_>> = placed
         .iter()
-        .map(|t| crate::wall::test_pattern::ChromeTerminalInfo {
+        .map(|t| crate::test_pattern::ChromeTerminalInfo {
             id: t.id,
             title: &t.title,
             cols: t.screen.cols,
@@ -202,11 +202,11 @@ pub fn render_test_pattern_offscreen(
         })
         .collect();
 
-    let vp = (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT);
+    let vp = (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT);
     let family = renderer.font_family();
     // Two-pass framing: first estimate zoom from rough bounds, then build chrome at that
     // zoom and frame the exact union of terminals + group header + lasso + drop + map label.
-    let probe = crate::wall::test_pattern::build_test_pattern_chrome(
+    let probe = crate::test_pattern::build_test_pattern_chrome(
         metrics,
         renderer.glyphs_mut().atlas_mut(),
         family,
@@ -215,7 +215,7 @@ pub fn render_test_pattern_offscreen(
         &infos,
     );
     let mut camera = WallCamera::frame_rect(probe.chrome_bounds, vp, 1.08);
-    let fitted = crate::wall::test_pattern::build_test_pattern_chrome(
+    let fitted = crate::test_pattern::build_test_pattern_chrome(
         metrics,
         renderer.glyphs_mut().atlas_mut(),
         family,
@@ -227,7 +227,7 @@ pub fn render_test_pattern_offscreen(
     if zoom_multiplier > 0.0 && zoom_multiplier.is_finite() {
         camera.zoom *= zoom_multiplier;
     }
-    let chrome = crate::wall::test_pattern::build_test_pattern_chrome(
+    let chrome = crate::test_pattern::build_test_pattern_chrome(
         metrics,
         renderer.glyphs_mut().atlas_mut(),
         family,
@@ -245,7 +245,7 @@ pub fn render_test_pattern_offscreen(
 }
 
 /// CLI driver for `--wall-chrome-pattern --screenshot OUT.png` (exercises every
-/// builder and state in [`crate::wall::chrome`]).
+/// builder and state in [`crate::chrome`]).
 pub fn render_chrome_pattern_offscreen(
     ctx: &GpuContext,
     emoji_sheet: &Path,
@@ -260,7 +260,7 @@ pub fn render_chrome_pattern_offscreen(
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
-    let placed = crate::wall::chrome::build_chrome_pattern_terminals(renderer.metrics());
+    let placed = crate::chrome::build_chrome_pattern_terminals(renderer.metrics());
     let draws: Vec<TerminalDraw<'_>> = placed
         .iter()
         .map(|t| TerminalDraw {
@@ -281,41 +281,30 @@ pub fn render_chrome_pattern_offscreen(
 
     let pad = renderer.style().panel_padding;
     let metrics = renderer.metrics();
-    let vp = (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT);
+    let vp = (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT);
     let family = renderer.font_family();
 
     let probe_cam = WallCamera::new(Vec2::ZERO, 20.0);
     let probe = {
-        let mut fonts = crate::wall::chrome::ChromeFonts::new(
-            metrics,
-            renderer.glyphs_mut().atlas_mut(),
-            family,
-        );
-        crate::wall::chrome::build_chrome_pattern_scene(
-            &mut fonts, pad, probe_cam, vp, 1.0, &placed,
-        )
+        let mut fonts =
+            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, probe_cam, vp, 1.0, &placed)
     };
     let mut camera = WallCamera::frame_rect(probe.chrome_bounds, vp, 1.06);
     let fitted = {
-        let mut fonts = crate::wall::chrome::ChromeFonts::new(
-            metrics,
-            renderer.glyphs_mut().atlas_mut(),
-            family,
-        );
-        crate::wall::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
+        let mut fonts =
+            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
     };
     camera = WallCamera::frame_rect(fitted.chrome_bounds, vp, 1.06);
     if zoom_multiplier > 0.0 && zoom_multiplier.is_finite() {
-        camera.zoom = (camera.zoom * zoom_multiplier)
-            .clamp(crate::wall::camera::MIN_ZOOM, crate::wall::camera::MAX_ZOOM);
+        camera.zoom =
+            (camera.zoom * zoom_multiplier).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
     }
     let chrome = {
-        let mut fonts = crate::wall::chrome::ChromeFonts::new(
-            metrics,
-            renderer.glyphs_mut().atlas_mut(),
-            family,
-        );
-        crate::wall::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
+        let mut fonts =
+            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
     };
     let frame = WallFrame {
         paper: Some(&chrome.paper),
@@ -372,7 +361,7 @@ pub fn render_replay_offscreen(
         .panel_rect(position, screen.cols, screen.rows, pad);
     let mut camera = WallCamera::frame_rect(
         bounds,
-        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
+        (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT),
         1.06,
     );
     if zoom_multiplier > 0.0 && zoom_multiplier.is_finite() {
@@ -387,7 +376,7 @@ pub fn render_replay_offscreen(
             terminals: &draws,
             ..Default::default()
         },
-        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
+        (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT),
         frames,
         path,
     );

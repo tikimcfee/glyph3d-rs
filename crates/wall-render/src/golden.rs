@@ -27,7 +27,7 @@ use wall_core::model::{CellGeometry, WallEffect};
 use wall_core::wall::{CharWidths, TerminalAppeared, Wall, WallOptions};
 
 #[cfg(feature = "wgpu")]
-use crate::gpu::GpuContext;
+use glyph_gpu::gpu::GpuContext;
 
 #[cfg(feature = "wgpu")]
 use super::camera::WallCamera;
@@ -127,7 +127,7 @@ fn resolve_replay_fixture(filename: &str) -> PathBuf {
         return rel_root;
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/wall-replay")
+        .join("../../native/fixtures/wall-replay")
         .join(filename)
 }
 
@@ -621,7 +621,7 @@ pub fn render_wall_golden_offscreen(
     path: &Path,
     frames: u32,
 ) {
-    let vp = (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT);
+    let vp = (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT);
     let style = WallStyle {
         cursor_blink_ms: 0,
         ..WallStyle::default()

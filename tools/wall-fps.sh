@@ -274,7 +274,7 @@ if [[ "$MODE" == "release" ]]; then
     WALL_PID=$!
 else
     echo "[wall-fps] starting relax JIT wall (ns=$NS dir=$D)..." >&2
-    export GLYPH_WALL_SHADER_DIR="$REPO_ROOT/native/src/shaders"
+    export GLYPH_WALL_SHADER_DIR="$REPO_ROOT/crates/wall-render/shaders"
     export GLYPH_WALL_MODE=live
     export GLYPH_WALL_TREE="$REPO_ROOT"
     export RELAX_BG_TYPECK=0

@@ -7,20 +7,20 @@ use std::ops::Range;
 /// grid crossings and hard-switches minor lines off below `min_px`.
 #[test]
 fn gpu_paper_draws_exact_minor_and_major_lines_and_hard_switches() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
 
     let paper = PaperStyle {
         show: true,
-        background: crate::wall::srgb_hex(0x07080b, 1.0),
-        minor_color: crate::wall::srgb_hex(0x204080, 1.0),
-        major_color: crate::wall::srgb_hex(0x90b0d0, 1.0),
+        background: crate::srgb_hex(0x07080b, 1.0),
+        minor_color: crate::srgb_hex(0x204080, 1.0),
+        major_color: crate::srgb_hex(0x90b0d0, 1.0),
         minor_spacing: 4.0,
         major_every: 5,
         line_px: 2.0,
@@ -105,14 +105,14 @@ fn gpu_paper_draws_exact_minor_and_major_lines_and_hard_switches() {
 /// and strokes cleanly, and leader draws both its line and anchor dot.
 #[test]
 fn gpu_shapes_rect_dashed_polygon_leader_and_z_order() {
-    use crate::wall::metrics::WorldRect;
-    use crate::wall::shapes::{DashStyle, LeaderShape, PolygonShape, RectShape};
+    use crate::metrics::WorldRect;
+    use crate::shapes::{DashStyle, LeaderShape, PolygonShape, RectShape};
 
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -144,7 +144,7 @@ fn gpu_shapes_rect_dashed_polygon_leader_and_z_order() {
             stroke_px: 0.0,
             dash: DashStyle::SOLID,
             corner_radius_px: 0.0,
-            corners: crate::wall::shapes::Corners::ALL,
+            corners: crate::shapes::Corners::ALL,
         }),
         // Translucent dashed red rect IN FRONT of terminal (z = 5.0).
         Shape::Rect(RectShape {
@@ -155,7 +155,7 @@ fn gpu_shapes_rect_dashed_polygon_leader_and_z_order() {
             stroke_px: 4.0,
             dash: DashStyle::new(16.0, 16.0),
             corner_radius_px: 0.0,
-            corners: crate::wall::shapes::Corners::ALL,
+            corners: crate::shapes::Corners::ALL,
         }),
         // Leader line + dot on the right side (z = 5.0).
         Shape::Leader(LeaderShape {
@@ -263,9 +263,9 @@ fn gpu_shapes_rect_dashed_polygon_leader_and_z_order() {
 /// pixel height under ScreenPx across zoom changes, and clip cleanly to a world rect.
 #[test]
 fn gpu_labels_world_screen_px_and_clip_rect() {
-    use crate::wall::metrics::WorldRect;
+    use crate::metrics::WorldRect;
 
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let style = WallStyle {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         ..WallStyle::default()
@@ -273,7 +273,7 @@ fn gpu_labels_world_screen_px_and_clip_rect() {
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         style,
     );
@@ -376,12 +376,12 @@ fn gpu_labels_world_screen_px_and_clip_rect() {
 ///   JS `AgentViewOverlay` `liveChip` palette (`#1a3026` / `#356b4f` / `#8ef0b8`).
 #[test]
 fn gpu_scrolled_back_hides_cursor_and_draws_chrome_indicator() {
-    use crate::wall::metrics::WorldRect;
-    let ctx = crate::gpu::test_device::context();
+    use crate::metrics::WorldRect;
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -397,7 +397,7 @@ fn gpu_scrolled_back_hides_cursor_and_draws_chrome_indicator() {
         }
     }
     vt_stream.push_str("\x1b[5;12H\x1b[0m\x1b[?25l");
-    let screen = crate::wall::replay::replay_screen(vt_stream.as_bytes(), 60, 10);
+    let screen = crate::replay::replay_screen(vt_stream.as_bytes(), 60, 10);
     assert!(
         !screen.cursor.visible,
         "termd scrollback view must hide the cursor via DECTCEM"
@@ -415,13 +415,13 @@ fn gpu_scrolled_back_hides_cursor_and_draws_chrome_indicator() {
     let family = renderer.font_family();
     let pill_rect = {
         let mut fonts =
-            crate::wall::chrome::ChromeFonts::new(m, renderer.glyphs_mut().atlas_mut(), family);
-        crate::wall::chrome::push_scrollback_indicator(
+            crate::chrome::ChromeFonts::new(m, renderer.glyphs_mut().atlas_mut(), family);
+        crate::chrome::push_scrollback_indicator(
             &mut shapes,
             &mut labels,
             &mut fonts,
-            crate::wall::chrome::ChromeView::new(cam.zoom, 1.0),
-            &crate::wall::chrome::ScrollbackIndicatorDesc {
+            crate::chrome::ChromeView::new(cam.zoom, 1.0),
+            &crate::chrome::ScrollbackIndicatorDesc {
                 body_rect,
                 z: 2.0,
                 offset: 42,

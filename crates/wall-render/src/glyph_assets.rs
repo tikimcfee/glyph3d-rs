@@ -24,7 +24,7 @@ const SHEET_CELL_STRIDE: usize = 6;
 /// Default directory holding the wall's runtime font files: bundle `Contents/Resources/fonts`
 /// (or `<prefix>/share/glyph3d-wall/fonts`) when installed, else `<repo>/assets/fonts`.
 pub fn default_fonts_dir() -> PathBuf {
-    crate::resolve_runtime_asset(None, "fonts/Cousine-Regular.ttf")
+    glyph_text::resolve_runtime_asset(None, "fonts/Cousine-Regular.ttf")
         .parent()
         .expect("fonts/Cousine-Regular.ttf has a parent directory")
         .to_path_buf()
@@ -542,9 +542,9 @@ mod archive_tests {
     /// codepoint and every single multi-codepoint sequence in `emoji-sheet.bin`.
     #[test]
     fn archive_matches_baked_atlas_codepoints_and_sequences() {
-        let sheet_path = crate::default_emoji_sheet();
+        let sheet_path = glyph_text::default_emoji_sheet();
         let archive = EmojiSheetArchive::load(&sheet_path);
-        let baked = crate::atlas::Atlas::load(&sheet_path);
+        let baked = glyph_text::atlas::Atlas::load(&sheet_path);
 
         assert_eq!(
             archive.cell_size(),

@@ -2715,15 +2715,15 @@ mod tests {
     use super::*;
 
     fn load_test_atlas() -> (CellMetrics, FontAtlas, FamilyId) {
-        let specs = glyph_font::default_font_chain(&crate::wall::glyph_assets::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&crate::glyph_assets::default_fonts_dir());
         let atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)
             .unwrap_or_else(|| atlas.default_family());
         let fm = atlas.family_metrics(family);
-        let raw_w = (f64::from(fm.advance_fu) * f64::from(crate::text::CELL_HEIGHT_WORLD)
+        let raw_w = (f64::from(fm.advance_fu) * f64::from(glyph_text::text::CELL_HEIGHT_WORLD)
             / fm.extents.em_height()) as f32;
-        let metrics = CellMetrics::snapped(raw_w, crate::text::CELL_HEIGHT_WORLD);
+        let metrics = CellMetrics::snapped(raw_w, glyph_text::text::CELL_HEIGHT_WORLD);
         (metrics, atlas, family)
     }
 

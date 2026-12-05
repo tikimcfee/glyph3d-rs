@@ -600,12 +600,12 @@ mod tests {
     use term_cells::{rgb, CLUSTER_BASE};
 
     use super::*;
-    use crate::wall::glyph_assets::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
+    use crate::glyph_assets::{default_fonts_dir, EmojiSheetArchive, SparseEmojiSource};
 
     fn test_font_atlas() -> (FontAtlas, FamilyId) {
         let specs = default_font_chain(&default_fonts_dir());
         let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
-        let archive = Arc::new(EmojiSheetArchive::load(&crate::default_emoji_sheet()));
+        let archive = Arc::new(EmojiSheetArchive::load(&glyph_text::default_emoji_sheet()));
         atlas.set_emoji_source(Some(Arc::new(SparseEmojiSource::new(archive))));
         let family = atlas
             .family_id(MONASPACE_NEON_FAMILY)

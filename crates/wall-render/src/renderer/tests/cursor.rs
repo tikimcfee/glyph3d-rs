@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use term_cells::CursorShape;
 
-use crate::wall::renderer::cursor::CursorBlinkState;
+use crate::renderer::cursor::CursorBlinkState;
 
 #[test]
 fn cursor_blink_state_phases_reset_and_idle() {
@@ -99,7 +99,7 @@ fn cursor_blink_state_phases_reset_and_idle() {
 /// leaves bar/underline/hollow glyphs untouched, and suppresses cursor on blink-off.
 #[test]
 fn gpu_block_cursor_solid_text_inversion_color_and_blink() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let style = WallStyle {
         cursor_color: [0.431, 0.906, 0.627, 1.0], // #6ee7a0 -> ~(110, 231, 160)
         cursor_blink_ms: 500,
@@ -108,7 +108,7 @@ fn gpu_block_cursor_solid_text_inversion_color_and_blink() {
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         style,
     );

@@ -32,7 +32,7 @@ use glyph_font::{
 use term_cells::{Cell, Screen};
 
 #[cfg(feature = "wgpu")]
-use crate::text::CELL_HEIGHT_WORLD;
+use glyph_text::text::CELL_HEIGHT_WORLD;
 
 #[cfg(feature = "wgpu")]
 use super::metrics::CellMetrics;
@@ -1310,7 +1310,7 @@ mod tests {
         glyph_field::map_read(
             device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "glyphs test uint readback",
         );
         let mapped = slice.get_mapped_range().expect("uint readback mapped");
@@ -1386,7 +1386,7 @@ mod tests {
         glyph_field::map_read(
             device,
             &slice,
-            crate::config::settings().gpu.wait_limit(),
+            glyph_config::settings().gpu.wait_limit(),
             "glyphs test emoji readback",
         );
         let mapped = slice.get_mapped_range().expect("emoji readback mapped");
@@ -1461,8 +1461,9 @@ mod tests {
 
     #[test]
     fn gpu_screenful_upload_matches_font_atlas_and_idle_frame_uploads_nothing() {
-        let ctx = crate::gpu::test_device::context();
-        let mut glyphs = GlyphSource::new(&ctx.device, &ctx.queue, &crate::default_emoji_sheet());
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let mut glyphs =
+            GlyphSource::new(&ctx.device, &ctx.queue, &glyph_text::default_emoji_sheet());
 
         // Starts with a 4-byte placeholder emoji texture and zero decoded emoji.
         assert_eq!(glyphs.emoji_layout().allocated_cells, 0);
@@ -1478,7 +1479,7 @@ mod tests {
         assert_ne!(neon_metrics.cell_width, cousine_metrics.cell_width);
         assert_eq!(
             cousine_metrics,
-            CellMetrics::from_primary(crate::atlas::default_trie().metrics)
+            CellMetrics::from_primary(glyph_text::atlas::default_trie().metrics)
         );
 
         let mut style = WallStyle::default();
@@ -1629,8 +1630,8 @@ mod tests {
 
     #[test]
     fn gpu_texture_growth_recreates_textures_and_matches_font_atlas() {
-        let ctx = crate::gpu::test_device::context();
-        let archive = Arc::new(EmojiSheetArchive::load(&crate::default_emoji_sheet()));
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let archive = Arc::new(EmojiSheetArchive::load(&glyph_text::default_emoji_sheet()));
 
         // Start at 1 curve row (512 curves) and 1 map row (1024 slots) so both double on GPU.
         let mut glyphs = GlyphSource::load_with_capacities(
@@ -1712,8 +1713,8 @@ mod tests {
 
     #[test]
     fn gpu_sparse_emoji_growth_preserves_existing_cells_across_row_and_layer_growth() {
-        let ctx = crate::gpu::test_device::context();
-        let archive = Arc::new(EmojiSheetArchive::load(&crate::default_emoji_sheet()));
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let archive = Arc::new(EmojiSheetArchive::load(&glyph_text::default_emoji_sheet()));
 
         // Tiny emoji grid: 4 cols, 1 initial row (4 cells), max 2 rows/layer (8 cells/layer),
         // so 3 -> 6 -> 11 emoji exercise placeholder -> 4x1 -> 4x2 (row growth) -> 4x2x2 (layer growth).
@@ -1798,8 +1799,9 @@ mod tests {
 
     #[test]
     fn gpu_reload_family_swaps_atlas_without_leak_scales_line_height_and_keeps_old_on_missing() {
-        let ctx = crate::gpu::test_device::context();
-        let mut glyphs = GlyphSource::new(&ctx.device, &ctx.queue, &crate::default_emoji_sheet());
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let mut glyphs =
+            GlyphSource::new(&ctx.device, &ctx.queue, &glyph_text::default_emoji_sheet());
         let base_metrics = glyphs.cell_metrics();
         assert_eq!(glyphs.active_family_name(), MONASPACE_NEON_FAMILY);
 
@@ -1901,8 +1903,9 @@ mod tests {
 
     #[test]
     fn gpu_lazy_startup_skips_fallbacks_and_emoji_until_first_use() {
-        let ctx = crate::gpu::test_device::context();
-        let mut glyphs = GlyphSource::new(&ctx.device, &ctx.queue, &crate::default_emoji_sheet());
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let mut glyphs =
+            GlyphSource::new(&ctx.device, &ctx.queue, &glyph_text::default_emoji_sheet());
 
         // Startup loads only Monaspace Neon (4 faces) and does NOT read emoji-sheet.bin.
         assert_eq!(glyphs.atlas().loaded_font_count(), 4);

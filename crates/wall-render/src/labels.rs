@@ -246,15 +246,15 @@ mod tests {
 
     #[test]
     fn pack_label_glyphs_clips_partially_and_drops_outside_glyphs() {
-        let specs = glyph_font::default_font_chain(&crate::wall::glyph_assets::default_fonts_dir());
+        let specs = glyph_font::default_font_chain(&crate::glyph_assets::default_fonts_dir());
         let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
         let family = atlas
             .family_id(glyph_font::MONASPACE_NEON_FAMILY)
             .unwrap_or_else(|| atlas.default_family());
         let fm = atlas.family_metrics(family);
-        let raw_w = (f64::from(fm.advance_fu) * f64::from(crate::text::CELL_HEIGHT_WORLD)
+        let raw_w = (f64::from(fm.advance_fu) * f64::from(glyph_text::text::CELL_HEIGHT_WORLD)
             / fm.extents.em_height()) as f32;
-        let metrics = CellMetrics::snapped(raw_w, crate::text::CELL_HEIGHT_WORLD);
+        let metrics = CellMetrics::snapped(raw_w, glyph_text::text::CELL_HEIGHT_WORLD);
         let cw = metrics.cell_width;
         // 4 characters "ABCD" at height 1.0 -> x spans [0, 4*cw], y spans [-1, 0].
         // Clip at x = [0.5*cw, 2.5*cw]: A is right-half clipped [0.5, 1.0], B is full [0, 1],

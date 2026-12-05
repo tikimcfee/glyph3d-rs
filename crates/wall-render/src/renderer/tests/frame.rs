@@ -1,9 +1,9 @@
 //! Frame tests: clipping, uniform layout, depth, culling, far LOD and pipeline landing.
 
 use super::*;
-use crate::wall::metrics::WorldRect;
-use crate::wall::renderer::cells::TerminalUniform;
-use crate::wall::renderer::frame::{fold_line_uniforms, screen_clip, WallFrameUniform};
+use crate::metrics::WorldRect;
+use crate::renderer::cells::TerminalUniform;
+use crate::renderer::frame::{fold_line_uniforms, screen_clip, WallFrameUniform};
 
 #[test]
 fn a_terminal_s_text_is_clipped_to_its_panel_on_screen() {
@@ -29,11 +29,11 @@ fn uniform_sizes_match_wgsl() {
 /// farther terminal regardless of input slice order).
 #[test]
 fn gpu_dark_srgb_round_trip_and_depth_occlusion() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -144,14 +144,14 @@ fn fold_line_uniforms_matches_js_rules() {
 
 #[test]
 fn gpu_new_fast_renders_paper_immediately_and_fills_terminals_when_pipelines_land() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wakes_c = Arc::clone(&wakes);
     let mut renderer = WallRenderer::new_fast(
         &ctx.device,
         &ctx.queue,
         &ctx.adapter,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
         Arc::new(move || {
@@ -240,11 +240,11 @@ fn gpu_new_fast_renders_paper_immediately_and_fills_terminals_when_pipelines_lan
 
 #[test]
 fn gpu_culls_offscreen_terminals_while_keeping_gpu_buffers_cached() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );
@@ -320,7 +320,7 @@ fn gpu_culls_offscreen_terminals_while_keeping_gpu_buffers_cached() {
 
 #[test]
 fn gpu_far_lod_skips_cell_passes_and_tints_panel_below_show_glyphs_px() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let style = WallStyle {
         show_glyphs_px: 1.0,
         far_backdrop_gain: 0.7,
@@ -330,7 +330,7 @@ fn gpu_far_lod_skips_cell_passes_and_tints_panel_below_show_glyphs_px() {
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         style,
     );

@@ -9,9 +9,7 @@
 use std::collections::HashSet;
 #[cfg(feature = "wgpu")]
 use std::path::{Path, PathBuf};
-#[cfg(feature = "windowed")]
 use std::sync::mpsc;
-#[cfg(any(feature = "wgpu", feature = "windowed"))]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -158,7 +156,6 @@ pub fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &Path) {
 
 /// Result of connecting to `g3d-termd` and adopting any already-live terminals off the
 /// window thread so the window never blocks Frame 1 on daemon startup.
-#[cfg(feature = "windowed")]
 pub struct TermdReady {
     pub sessions: term_session::Sessions,
     pub live_ids: Vec<String>,
@@ -166,12 +163,10 @@ pub struct TermdReady {
 }
 
 /// Handle for a background `g3d-termd` startup thread.
-#[cfg(feature = "windowed")]
 pub struct PendingTermd {
     rx: mpsc::Receiver<Result<TermdReady, String>>,
 }
 
-#[cfg(feature = "windowed")]
 impl PendingTermd {
     /// Start connecting (or spawning `g3d-termd` if absent), listing, and adopting existing
     /// terminals on a background thread; calls `wake()` when ready.
@@ -202,7 +197,6 @@ impl PendingTermd {
     }
 }
 
-#[cfg(feature = "windowed")]
 fn connect_and_adopt(
     ns: &str,
     extra_namespaces: &[String],

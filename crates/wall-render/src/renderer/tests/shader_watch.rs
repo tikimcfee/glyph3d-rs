@@ -3,15 +3,15 @@
 use super::*;
 use std::time::Instant;
 
-use crate::wall::renderer::shader_watch::SHADER_POLL_INTERVAL;
+use crate::renderer::shader_watch::SHADER_POLL_INTERVAL;
 
 #[test]
 fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
-    let ctx = crate::gpu::test_device::context();
+    let ctx = glyph_gpu::gpu::test_device::context();
     let mut renderer = WallRenderer::new(
         &ctx.device,
         &ctx.queue,
-        &crate::default_emoji_sheet(),
+        &glyph_text::default_emoji_sheet(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
         WallStyle::default(),
     );

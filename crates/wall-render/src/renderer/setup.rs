@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 
-use crate::wall::glyphs::GlyphSource;
-use crate::wall::labels::LabelGlyphGpu;
-use crate::wall::paper::WallPaperUniform;
-use crate::wall::shapes::{ShapeFrameUniform, ShapeGpu};
+use crate::glyphs::GlyphSource;
+use crate::labels::LabelGlyphGpu;
+use crate::paper::WallPaperUniform;
+use crate::shapes::{ShapeFrameUniform, ShapeGpu};
 
 use super::cursor::CursorBlinkState;
 use super::frame::WallFrameUniform;
@@ -69,8 +69,7 @@ impl WallRenderer {
         let metrics = glyphs.cell_metrics();
         glyphs.apply_line_metrics(&mut style);
 
-        let pipeline_cache =
-            adapter.and_then(|a| crate::wall::startup::open_pipeline_cache(device, a));
+        let pipeline_cache = adapter.and_then(|a| crate::startup::open_pipeline_cache(device, a));
         let cache_ref = pipeline_cache.as_ref().map(|(c, _)| c.as_ref());
 
         let paper_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -101,7 +100,7 @@ impl WallRenderer {
             }],
         });
         let (paper_pl, paper_pipeline) = {
-            let _s = crate::wall::startup::span("pipeline_paper");
+            let _s = crate::startup::span("pipeline_paper");
             let paper_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("wall_paper.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(load_wall_wgsl(
@@ -330,7 +329,7 @@ impl WallRenderer {
                     let _ = std::thread::Builder::new()
                         .name("wall-pipe-shapes".to_string())
                         .spawn(move || {
-                            let _s = crate::wall::startup::span("pipeline_shapes");
+                            let _s = crate::startup::span("pipeline_shapes");
                             let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
                                 label: Some("wall_shapes.wgsl"),
                                 source: wgpu::ShaderSource::Wgsl(load_wall_wgsl(
@@ -359,7 +358,7 @@ impl WallRenderer {
                     let _ = std::thread::Builder::new()
                         .name("wall-pipe-cells".to_string())
                         .spawn(move || {
-                            let _s = crate::wall::startup::span("pipeline_cells");
+                            let _s = crate::startup::span("pipeline_cells");
                             let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
                                 label: Some("wall_cells.wgsl"),
                                 source: wgpu::ShaderSource::Wgsl(load_wall_wgsl(
@@ -376,7 +375,7 @@ impl WallRenderer {
                                 cache.as_ref().map(|(c, _)| c.as_ref()),
                             );
                             if let Some((c, path)) = &cache {
-                                crate::wall::startup::save_pipeline_cache(c, path);
+                                crate::startup::save_pipeline_cache(c, path);
                             }
                             let _ = ctx.send(pipes);
                             wake_c();
@@ -385,7 +384,7 @@ impl WallRenderer {
                 (None, Some(srx), None, Some(crx))
             } else {
                 let shape_pipes = {
-                    let _s = crate::wall::startup::span("pipeline_shapes");
+                    let _s = crate::startup::span("pipeline_shapes");
                     let shape_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("wall_shapes.wgsl"),
                         source: wgpu::ShaderSource::Wgsl(load_wall_wgsl(
@@ -396,7 +395,7 @@ impl WallRenderer {
                     build_shape_pipelines(device, &shape_pl, &shape_shader, color_format, cache_ref)
                 };
                 let cell_pipes = {
-                    let _s = crate::wall::startup::span("pipeline_cells");
+                    let _s = crate::startup::span("pipeline_cells");
                     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("wall_cells.wgsl"),
                         source: wgpu::ShaderSource::Wgsl(load_wall_wgsl(
@@ -414,7 +413,7 @@ impl WallRenderer {
                     )
                 };
                 if let Some((c, path)) = &pipeline_cache {
-                    crate::wall::startup::save_pipeline_cache(c, path);
+                    crate::startup::save_pipeline_cache(c, path);
                 }
                 (Some(shape_pipes), None, Some(cell_pipes), None)
             };

@@ -1,7 +1,7 @@
 //! The wall's visual style knobs (`WallStyle`), seeded from `[wall]` and `[lod]` in
 //! `config/defaults.toml`: plain data the renderer and the glyph source both read.
 
-use crate::config::WallSettings;
+use glyph_config::WallSettings;
 
 /// Visual style knobs for the wall canvas and terminals (seeded from `[wall]` in `config/defaults.toml`).
 #[derive(Clone, Debug, PartialEq)]
@@ -37,7 +37,7 @@ pub struct WallStyle {
 
 impl From<&WallSettings> for WallStyle {
     fn from(s: &WallSettings) -> Self {
-        let lod = &crate::config::settings().lod;
+        let lod = &glyph_config::settings().lod;
         Self {
             clear_color: s.clear_color,
             panel_opacity: s.panel_opacity,
@@ -67,6 +67,6 @@ impl From<&WallSettings> for WallStyle {
 
 impl Default for WallStyle {
     fn default() -> Self {
-        Self::from(&crate::config::settings().wall)
+        Self::from(&glyph_config::settings().wall)
     }
 }

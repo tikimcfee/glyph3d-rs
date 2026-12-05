@@ -3,15 +3,15 @@
 
 use std::ops::Range;
 
-use crate::wall::WorldRect;
+use crate::WorldRect;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 
-use crate::wall::camera::WallCamera;
-use crate::wall::labels::{pack_label_glyphs, LabelGlyphGpu};
-use crate::wall::metrics::sanitize_scale;
-use crate::wall::paper::build_paper_uniform;
-use crate::wall::shapes::{expand_shape, ShapeFrameUniform, ShapeGpu};
+use crate::camera::WallCamera;
+use crate::labels::{pack_label_glyphs, LabelGlyphGpu};
+use crate::metrics::sanitize_scale;
+use crate::paper::build_paper_uniform;
+use crate::shapes::{expand_shape, ShapeFrameUniform, ShapeGpu};
 
 use super::cursor::{cursor_drawn_now, cursor_is_solid_block};
 use super::setup::make_shared_bg;

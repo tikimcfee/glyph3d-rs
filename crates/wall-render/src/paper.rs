@@ -7,7 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 use wall_core::snap::{grid_levels, GridLevels, GridSpec};
 
-use crate::config::WallSettings;
+use glyph_config::WallSettings;
 
 use super::camera::WallCamera;
 
@@ -49,7 +49,7 @@ impl From<&WallSettings> for PaperStyle {
 
 impl Default for PaperStyle {
     fn default() -> Self {
-        Self::from(&crate::config::settings().wall)
+        Self::from(&glyph_config::settings().wall)
     }
 }
 

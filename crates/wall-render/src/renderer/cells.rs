@@ -1,15 +1,15 @@
 //! Per-terminal GPU state: cell buffers and uniforms, dirty-row uploads, far-LOD tint.
 
-use crate::wall::WorldRect;
+use crate::WorldRect;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use term_cells::Screen;
 
-use crate::wall::cell::{
+use crate::cell::{
     apply_hover_link_to_cell, apply_selection_to_cell, dirty_row_ranges_with_overlays,
     pack_cell_resolved, snap_row_span_to_wide, CellGpu, CellLinkHover, CellSelection,
 };
-use crate::wall::metrics::sanitize_scale;
+use crate::metrics::sanitize_scale;
 
 use super::cursor::{pack_cursor_flags, resolved_cursor_cell};
 use super::{TerminalDraw, UploadStats, WallRenderer};

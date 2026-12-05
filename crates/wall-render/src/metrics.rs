@@ -7,8 +7,8 @@
 
 use glam::Vec2;
 
-use crate::atlas::PrimaryMetrics;
-use crate::text::CELL_HEIGHT_WORLD;
+use glyph_text::atlas::PrimaryMetrics;
+use glyph_text::text::CELL_HEIGHT_WORLD;
 
 /// Axis-aligned rectangle in world coordinates (+X right, +Y up).
 #[derive(Clone, Copy, Debug, PartialEq)]

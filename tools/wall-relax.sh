@@ -15,7 +15,7 @@
 #   GLYPH_RELAX           Path to relax binary (default: makepad/target/release/relax in the makepad
 #                         checkout beside this repository's main checkout; never `relax` on PATH;
 #                         tools/lib/relax.sh)
-#   GLYPH_WALL_SHADER_DIR Directory for disk-loaded WGSL shaders (default: <repo>/native/src/shaders)
+#   GLYPH_WALL_SHADER_DIR Directory for disk-loaded WGSL shaders (default: <repo>/crates/wall-render/shaders)
 #   G3D_BIN               Path to g3d CLI for scratch daemon teardown (default: ~/.local/bin/g3d, else `g3d`)
 #   RELAX_BG_TYPECK       Background typecheck toggle (default: 0; set to 1 to re-enable). It was
 #                         set to 0 as the workaround for a host SIGSEGV in relax's const_drain; it
@@ -94,7 +94,7 @@ if [[ "$SCRATCH" -eq 1 ]]; then
     export G3D_TERMD_DIR="$SCRATCH_DIR"
 fi
 
-export GLYPH_WALL_SHADER_DIR="${GLYPH_WALL_SHADER_DIR:-$REPO_ROOT/native/src/shaders}"
+export GLYPH_WALL_SHADER_DIR="${GLYPH_WALL_SHADER_DIR:-$REPO_ROOT/crates/wall-render/shaders}"
 # The wall says it runs live, from this tree (`wall.mode`; its topbar offers
 # `live · finish`, tools/wall-mode.sh).
 export GLYPH_WALL_MODE=live

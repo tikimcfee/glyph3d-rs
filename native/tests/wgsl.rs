@@ -49,9 +49,6 @@ fn all_wgsl_shaders_parse_and_validate() {
             "library_regions.wgsl",
             "mesh.wgsl",
             "quad_field.wgsl",
-            "wall_cells.wgsl",
-            "wall_paper.wgsl",
-            "wall_shapes.wgsl",
             "wall_ui_composite.wgsl"
         ],
         "shader file set changed — update the test's expected list"
@@ -86,33 +83,6 @@ fn all_wgsl_shaders_parse_and_validate() {
                     }
                     if name == "RegionParams" {
                         assert_eq!(span, 32, "RegionParams WGSL struct size must match regions.rs RegionParamsGpu (32 B)");
-                    }
-                    if name == "WallFrameUniform" {
-                        assert_eq!(span, 224, "WallFrameUniform WGSL struct size must match wall::renderer WallFrameUniform (224 B)");
-                    }
-                    if name == "TerminalUniform" {
-                        assert_eq!(span, 80, "TerminalUniform WGSL struct size must match wall::renderer TerminalUniform (80 B)");
-                    }
-                    if name == "CellGpu" {
-                        assert_eq!(
-                            span, 16,
-                            "CellGpu WGSL struct size must match wall::cell CellGpu (16 B)"
-                        );
-                    }
-                    if name == "LabelGlyphGpu" {
-                        assert_eq!(span, 48, "LabelGlyphGpu WGSL struct size must match wall::labels LabelGlyphGpu (48 B)");
-                    }
-                    if name == "WallPaperUniform" {
-                        assert_eq!(span, 80, "WallPaperUniform WGSL struct size must match wall::paper WallPaperUniform (80 B)");
-                    }
-                    if name == "ShapeFrameUniform" {
-                        assert_eq!(span, 80, "ShapeFrameUniform WGSL struct size must match wall::shapes ShapeFrameUniform (80 B)");
-                    }
-                    if name == "ShapeGpu" {
-                        assert_eq!(
-                            span, 80,
-                            "ShapeGpu WGSL struct size must match wall::shapes ShapeGpu (80 B)"
-                        );
                     }
                 }
             }
