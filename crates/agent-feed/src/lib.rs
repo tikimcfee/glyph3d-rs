@@ -22,19 +22,31 @@ pub mod sessions;
 pub mod transcript;
 
 pub use agent_manage::{
-    is_all_slices, AgentRow, DecisionDetail, DecisionRow, HostView, MessageLine, SessionRow, Slice,
-    TaskDetail, TaskRow, View,
+    human_age, human_bytes, human_tokens, is_all_slices, validate_stage_text, AgentRow,
+    DecisionDetail, DecisionRow, HostView, MessageLine, SessionRow, Slice, TaskDetail, TaskRow,
+    View,
 };
 pub use agent_manager_core::{
+    commands::{
+        agent_offers as manager_agent_offers, cleanup_confirm as manager_cleanup_confirm,
+        decide_answer_command as manager_decide_answer_command, task_cancel_confirm,
+        task_offers as manager_task_offers, Command as ManagerCommand, Offer as ManagerOffer,
+        DECIDE_ANSWER_CLI_PERSON_NOTE,
+    },
+    data as manager_data,
+    decisions::DecisionLine,
     follow::{BusLine, Follow, HostRead, ItemKind, ItemRead, StatusEvent, ViewRead},
+    history as manager_history,
     runner::{
         follow_args, item_args, read_host_view_for, read_view_for, read_view_slices, run_cli,
         view_args, view_args_with, AgentCli as ManagerAgentCli, Ended, Follower as BusFollower,
         ItemAnswer,
     },
     state::{Effect as ModelEffect, Model as FleetModel},
+    tasks::TaskLine,
+    usage as manager_usage,
 };
-pub use chrono::Utc;
+pub use chrono::{Local, Utc};
 pub use cli::{
     describe_dirs, expand_home, find_agent_binary, home_dir, parse_rfc3339, parse_rfc3339_ms,
     parse_rfc3339_nanos, AgentCli, AgentCliConfig, SessionDir,

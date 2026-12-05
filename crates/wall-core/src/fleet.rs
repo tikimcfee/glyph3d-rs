@@ -174,6 +174,480 @@ impl FleetWork {
     }
 }
 
+// ── Offers & rich per-tab Fleet panel data (plain data, zero rmuxai types) ──
+
+/// Whether an action offered for an agent, task, or decision is ready to run or disabled with why.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferState {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why_off: String,
+}
+
+impl OfferState {
+    pub fn ready() -> Self {
+        Self {
+            ready: true,
+            why_off: String::new(),
+        }
+    }
+
+    pub fn off(why: impl Into<String>) -> Self {
+        Self {
+            ready: false,
+            why_off: why.into(),
+        }
+    }
+}
+
+/// Manager-computed action offers for one agent row (projected from
+/// `agent_manager_core::commands::agent_offers` and `cleanup_confirm`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOffers {
+    pub resume: OfferState,
+    pub revive: OfferState,
+    pub cleanup: OfferState,
+    pub logs: OfferState,
+    pub approve: OfferState,
+    pub deny: OfferState,
+    /// Exact confirmation body for `wall.agent.cleanup` (running warning, session kill, helpers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cleanup_confirm: String,
+}
+
+/// Action offers for one task row (projected from `agent_manager_core::commands::task_offers`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskOffers {
+    pub claim: OfferState,
+    pub release: OfferState,
+    pub unblock: OfferState,
+    pub to_review: OfferState,
+    pub done: OfferState,
+    pub cancel: OfferState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cancel_confirm: String,
+}
+
+/// One selectable option on a decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDecisionOption {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// One non-closing note on a decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDecisionNote {
+    pub author: String,
+    pub host: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// Extended detail & provenance for one [`FleetDecision`] (carried on [`FleetPanelData`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDecisionDetail {
+    #[serde(default)]
+    pub options: Vec<FleetDecisionOption>,
+    #[serde(default)]
+    pub recommendation: String,
+    /// Required trust level (`relay`, `person`, `signed`).
+    #[serde(default)]
+    pub needs: String,
+    #[serde(default)]
+    pub asked_by: String,
+    #[serde(default)]
+    pub asked_at: String,
+    #[serde(default)]
+    pub answer_verbatim: String,
+    /// `verbatim` or `summary`.
+    #[serde(default)]
+    pub answer_kind: String,
+    #[serde(default)]
+    pub chosen_option: String,
+    #[serde(default)]
+    pub answered_by: String,
+    #[serde(default)]
+    pub answered_host: String,
+    #[serde(default)]
+    pub answered_at: String,
+    /// `cli_unverified_person`, `ui_direct`, `relayed`, `signed_presence`, or `""`.
+    #[serde(default)]
+    pub proof_kind: String,
+    #[serde(default)]
+    pub relayed_from_host: String,
+    #[serde(default)]
+    pub relayed_msg_ref: String,
+    #[serde(default)]
+    pub recorded_after_fact: bool,
+    #[serde(default)]
+    pub relayed_msg_at: String,
+    #[serde(default)]
+    pub note_count: i64,
+    #[serde(default)]
+    pub notes: Vec<FleetDecisionNote>,
+    #[serde(default)]
+    pub shared_msg_decisions: Vec<String>,
+}
+
+/// One verified revision ref on a task detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTaskRef {
+    pub source: String,
+    pub line: String,
+    pub revision: String,
+    pub subject: String,
+    pub verified_on: String,
+    pub published: bool,
+    pub is_head: bool,
+}
+
+/// One timeline note on a task detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTaskNote {
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// One tracked cleanup artifact on a task detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTaskArtifact {
+    pub id: i64,
+    pub kind: String,
+    pub host: String,
+    pub ref_value: String,
+    pub cleaned_at: String,
+}
+
+/// Extended metadata, offers, and optional full `task show` detail for one [`FleetTask`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTaskDetail {
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub prev_state: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub target_hosts: Vec<String>,
+    #[serde(default)]
+    pub installed_hosts: Vec<String>,
+    #[serde(default)]
+    pub green_revision: String,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub closed_at: String,
+    #[serde(default)]
+    pub offers: TaskOffers,
+    #[serde(default)]
+    pub refs: Vec<FleetTaskRef>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<FleetTaskNote>,
+    #[serde(default)]
+    pub artifacts: Vec<FleetTaskArtifact>,
+}
+
+/// One harness session row for the Fleet panel's Sessions tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetSessionRow {
+    pub host: String,
+    pub local: bool,
+    pub session_id: String,
+    pub harness: String,
+    pub state: String,
+    pub status: String,
+    pub end_reason: String,
+    pub agent: String,
+    pub project: String,
+    pub title: String,
+    pub model: String,
+    pub mtime: String,
+    pub age: String,
+    pub size_display: String,
+    pub tokens_display: String,
+    pub stale: bool,
+    pub untracked: bool,
+    pub parent_session: String,
+}
+
+impl FleetSessionRow {
+    /// Canonical `harness:session_id` key accepted by `wall.fleet.untrack` / `track`.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.harness, self.session_id)
+    }
+}
+
+/// One friction entry for the Fleet panel's Friction tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetFrictionRow {
+    pub id: i64,
+    pub kind: String,
+    pub status: String,
+    pub summary: String,
+    pub detail: String,
+    pub filed_by: String,
+    pub created_at: String,
+    pub age: String,
+    pub votes: i64,
+    pub links: Vec<String>,
+    pub resolution: String,
+}
+
+impl FleetFrictionRow {
+    pub fn is_open(&self) -> bool {
+        self.status != "resolved"
+    }
+}
+
+/// One host's friction section for the Fleet panel's Friction tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetFrictionHost {
+    pub host: String,
+    pub local: bool,
+    pub reachable: bool,
+    pub error: String,
+    pub entries: Vec<FleetFrictionRow>,
+}
+
+/// One recent `agent` command entry for the Fleet panel's History tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetHistoryRow {
+    pub host: String,
+    pub at: String,
+    pub age: String,
+    pub agent: String,
+    pub command_line: String,
+    pub exit_code: i64,
+    pub duration: String,
+    pub error: String,
+}
+
+/// One display line of the Fleet panel's Data tab (mirroring `agent_manager_core::data::DataLine`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FleetDataLine {
+    Host {
+        name: String,
+        note: String,
+        reachable: bool,
+        local: bool,
+    },
+    Heading {
+        title: String,
+        summary: String,
+    },
+    Item {
+        name: String,
+        value: String,
+        detail: String,
+        share: Option<f32>,
+        top: bool,
+    },
+    Note {
+        text: String,
+    },
+}
+
+/// Quota fill level for a Usage bar (`Ok`, `Warn` > 90%, `Over` > 100%).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FleetUsageLevel {
+    #[default]
+    Ok,
+    Warn,
+    Over,
+}
+
+/// One display line of the Fleet panel's Usage tab (mirroring `agent_manager_core::usage::UsageLine`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FleetUsageLine {
+    Host {
+        name: String,
+        note: String,
+        warn: bool,
+        reachable: bool,
+    },
+    Heading {
+        title: String,
+        summary: String,
+    },
+    Limit {
+        label: String,
+        value: String,
+        share: f32,
+        level: FleetUsageLevel,
+        resets: String,
+        resets_in: String,
+    },
+    Item {
+        name: String,
+        value: String,
+        detail: String,
+    },
+    Note {
+        text: String,
+        bad: bool,
+    },
+}
+
+/// Plain-data per-tab contents for the docked Fleet panel (`Wall::fleet_data`).
+///
+/// Kept separate from [`FleetWork`] on [`crate::bus::AgentsSnapshot`] so routine status
+/// ticks never clone sessions, friction, history, data, or usage rows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPanelData {
+    #[serde(default)]
+    pub task_details: BTreeMap<String, FleetTaskDetail>,
+    #[serde(default)]
+    pub decision_details: BTreeMap<String, FleetDecisionDetail>,
+    #[serde(default)]
+    pub tasks_error: String,
+    #[serde(default)]
+    pub decisions_error: String,
+    #[serde(default)]
+    pub stage_display: Option<bool>,
+    #[serde(default)]
+    pub sessions: Vec<FleetSessionRow>,
+    #[serde(default)]
+    pub sessions_omitted: i64,
+    #[serde(default)]
+    pub friction: Vec<FleetFrictionHost>,
+    #[serde(default)]
+    pub history: Vec<FleetHistoryRow>,
+    #[serde(default)]
+    pub data: Vec<FleetDataLine>,
+    #[serde(default)]
+    pub data_local_host: String,
+    #[serde(default)]
+    pub usage: Vec<FleetUsageLine>,
+    /// Tabs whose backing slice has finished at least one read in the current session.
+    #[serde(default)]
+    pub loaded_tabs: Vec<FleetTab>,
+    #[serde(default)]
+    pub read_at: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub last_action_output: Option<String>,
+}
+
+impl FleetPanelData {
+    /// Whether `tab`'s backing slice has completed at least one read.
+    pub fn is_tab_loaded(&self, tab: FleetTab) -> bool {
+        self.loaded_tabs.contains(&tab)
+    }
+
+    /// Fallback pure-data [`TaskOffers`] computation when `task_details` does not carry
+    /// manager-projected offers (used by headless panel tests without `rmuxai`).
+    pub fn fallback_task_offers(task: &FleetTask, decisions: &[FleetDecision]) -> TaskOffers {
+        let blocking: Vec<&str> = decisions
+            .iter()
+            .filter(|d| d.item_id == task.id && d.blocking && d.is_open())
+            .map(|d| d.id.as_str())
+            .collect();
+        let terminal = matches!(task.state.as_str(), "done" | "cancelled");
+        let claim = if task.state != "open" {
+            OfferState::off(format!(
+                "{} is {}: only open tasks can be claimed",
+                task.id, task.state
+            ))
+        } else if !blocking.is_empty() {
+            OfferState::off(format!(
+                "blocked by open decision(s): {}",
+                blocking.join(", ")
+            ))
+        } else {
+            OfferState::ready()
+        };
+        let release = if terminal {
+            OfferState::off(format!("{} is already {}", task.id, task.state))
+        } else if task.owner.is_empty() {
+            OfferState::off(format!("{} has no owner to release", task.id))
+        } else {
+            OfferState::ready()
+        };
+        let unblock = if task.state != "blocked" {
+            OfferState::off(format!("{} is {}, not blocked", task.id, task.state))
+        } else if !blocking.is_empty() {
+            OfferState::off(format!(
+                "still blocked by open decision(s): {}",
+                blocking.join(", ")
+            ))
+        } else {
+            OfferState::ready()
+        };
+        let to_review = if task.state == "in_progress" || task.state == "green" {
+            OfferState::ready()
+        } else {
+            OfferState::off(format!(
+                "cannot move {} from {} to review",
+                task.id, task.state
+            ))
+        };
+        let done = if matches!(
+            task.state.as_str(),
+            "in_progress" | "review" | "green" | "landed" | "installed"
+        ) {
+            OfferState::ready()
+        } else {
+            OfferState::off(format!(
+                "cannot move {} from {} to done",
+                task.id, task.state
+            ))
+        };
+        let cancel = if matches!(
+            task.state.as_str(),
+            "open" | "in_progress" | "review" | "green" | "blocked"
+        ) {
+            OfferState::ready()
+        } else {
+            OfferState::off(format!(
+                "{} cannot be cancelled from {}",
+                task.id, task.state
+            ))
+        };
+        let cancel_confirm = if cancel.ready {
+            format!("Cancels {} ({}): {}", task.id, task.state, task.title)
+        } else {
+            String::new()
+        };
+        TaskOffers {
+            claim,
+            release,
+            unblock,
+            to_review,
+            done,
+            cancel,
+            cancel_confirm,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

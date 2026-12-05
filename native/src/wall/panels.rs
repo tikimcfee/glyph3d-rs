@@ -21,7 +21,7 @@ pub mod resize;
 pub mod selection_bar;
 pub mod sidebar;
 pub mod topbar;
-pub use docked::{settings, status};
+pub use docked::{fleet, settings, status};
 pub use menus::{context_menu, help};
 
 use std::path::Path;

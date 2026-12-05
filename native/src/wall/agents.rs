@@ -34,7 +34,7 @@
 //!    applies [`AgentViewPanelState`]'s side outputs (`take_clicked_focus_id` -> `terminal.focus`,
 //!    `take_stick_bottom_changes` -> `AgentViews::set_stick_bottom`) plus emitted `wall.*` verbs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,13 +43,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
-    is_all_slices, item_args, local_host_of, local_sessions_from_view, message_matches_filter,
+    human_age, human_bytes, human_tokens, is_all_slices, item_args, local_host_of,
+    local_sessions_from_view, manager_agent_offers, manager_cleanup_confirm, manager_data,
+    manager_history, manager_task_offers, manager_usage, message_matches_filter,
     read_host_view_for, read_transcript_window, read_view_for, resolve_session_in_list,
-    session_shape, view_args_with, view_to_fleet_snapshot, AgentCli, AgentCliConfig, BusFollower,
-    BusLine, DecisionDetail, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel,
-    FleetSnapshot, Follow, HostFilter, HostRead, ItemAnswer, ItemKind, ItemRead, LineFollower,
-    ManagerAgentCli, ModelEffect, SessionInfo, Slice, TaskDetail, TaskRow, TranscriptWindow, Utc,
-    View, ViewRead, WindowParams,
+    session_shape, task_cancel_confirm, validate_stage_text, view_args_with,
+    view_to_fleet_snapshot, AgentCli, AgentCliConfig, BusFollower, BusLine, DecisionDetail,
+    DecisionLine, DecisionRow, Ended, FleetAgent, FleetMessage, FleetModel, FleetSnapshot, Follow,
+    HostFilter, HostRead, ItemAnswer, ItemKind, ItemRead, LineFollower, Local, ManagerAgentCli,
+    ManagerCommand, ManagerOffer, ModelEffect, SessionInfo, Slice, TaskDetail, TaskLine, TaskRow,
+    TranscriptWindow, Utc, View, ViewRead, WindowParams,
 };
 use serde_json::json;
 use wall_core::agent_view::{AgentSession, AgentViewDims};
@@ -57,12 +60,17 @@ use wall_core::agent_views::{
     AgentTerminalSnapshot, AgentViews, AgentViewsConfig, AgentViewsEffect, AgentViewsHost,
     BusAgentHint, ScrollTarget, TermdTerminalStatus,
 };
-use wall_core::bus::{AgentRecord, AgentsSnapshot};
+use wall_core::bus::{is_bus_target, AgentRecord, AgentsSnapshot};
 use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
 };
 use wall_core::config::AgentSide;
-use wall_core::fleet::{FleetDecision, FleetTask, FleetWork};
+use wall_core::fleet::{
+    AgentOffers, FleetDataLine, FleetDecision, FleetDecisionDetail, FleetDecisionNote,
+    FleetDecisionOption, FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetPanelData,
+    FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote,
+    FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
+};
 use wall_core::layout::BAR_ROOM;
 use wall_core::router::{redact_relay_secrets, CommandReply};
 use wall_core::sidebar::BusStale;
@@ -105,6 +113,11 @@ pub struct WallAgentsOptions {
     pub max_backoff: Duration,
     /// Timeout for a single `agent manage view` subprocess (defaults to [`VIEW_READ_TIMEOUT`]).
     pub view_read_timeout: Duration,
+    /// Test-only delay injected after a read thread pushes its `*Done` message and calls
+    /// `cvar.notify_one()`, right before returning from the thread closure, so regression tests
+    /// can deterministically force the worker to wake while `handle.is_finished()` is still false.
+    #[cfg(test)]
+    pub post_read_notify_delay: Duration,
 }
 
 impl Default for WallAgentsOptions {
@@ -115,6 +128,8 @@ impl Default for WallAgentsOptions {
             initial_backoff: FLEET_INITIAL_BACKOFF,
             max_backoff: FLEET_MAX_BACKOFF,
             view_read_timeout: VIEW_READ_TIMEOUT,
+            #[cfg(test)]
+            post_read_notify_delay: Duration::ZERO,
         }
     }
 }
@@ -170,19 +185,23 @@ enum WorkerCmd {
     UnfollowSession {
         session_id: String,
     },
-    /// `agent <action> <target>` for the menu's management rows
-    /// (`wall.agent.manage`), run on a thread of its own: a revive takes seconds.
-    Manage {
-        action: String,
-        target: String,
+    /// Run an `agent` action command (`wall.agent.*`, `wall.task.*`, `wall.decision.*`,
+    /// `wall.friction.*`, `wall.fleet.*`) on a thread of its own so slow actions never block
+    /// the worker or window thread, then refresh `refresh_slices` when active.
+    RunAction {
+        label: String,
+        args: Vec<String>,
+        refresh_slices: Vec<Slice>,
+    },
+    /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
+    ReadItemDetail {
+        kind: ItemKind,
+        id: String,
     },
     /// Update the active host filter (`agent_hosts` change), calling `Model::set_hosts`,
     /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view`.
     SetHostFilter(HostFilter),
 }
-
-/// What `wall.agent.manage` runs: the `agent` subcommands the menu offers.
-const MANAGE_ACTIONS: [&str; 5] = ["approve", "deny", "revive", "resume", "cleanup"];
 
 #[derive(Debug)]
 enum WorkerEvent {
@@ -200,10 +219,9 @@ enum WorkerEvent {
         session_id: String,
         error: String,
     },
-    /// A `WorkerCmd::Manage` finished: `agent`'s own words, or its error.
-    Managed {
-        action: String,
-        target: String,
+    /// A `WorkerCmd::RunAction` finished: `agent`'s own words, or its error.
+    ActionFinished {
+        label: String,
         result: Result<String, String>,
     },
 }
@@ -216,12 +234,14 @@ enum WorkerMsg {
     LocalProbeDone {
         read_id: u64,
         session_gen: u64,
+        work_want_gen: u64,
         slices: Vec<Slice>,
         result: Result<View, String>,
     },
     FullReadDone {
         read_id: u64,
         session_gen: u64,
+        work_want_gen: u64,
         read: ViewRead,
         result: Result<View, String>,
     },
@@ -237,6 +257,9 @@ enum WorkerMsg {
         read: ItemRead,
         result: Result<ItemAnswer, String>,
     },
+    ActionDone {
+        refresh_slices: Vec<Slice>,
+    },
 }
 
 #[derive(Default)]
@@ -245,6 +268,7 @@ struct WorkerControl {
     want_fleet: bool,
     want_sessions: bool,
     want_work: bool,
+    wanted_tab_slice: Option<Slice>,
     commands: VecDeque<WorkerCmd>,
     internal: VecDeque<WorkerMsg>,
 }
@@ -261,7 +285,9 @@ struct FeedState {
     session_gen: u64,
     has_fresh_snapshot: bool,
     snapshot: Option<FleetSnapshot>,
+    agent_offers: HashMap<(String, String), AgentOffers>,
     work: FleetWork,
+    panel_data: FleetPanelData,
     error: Option<String>,
     down_since: Option<SystemTime>,
     pending_messages: Vec<(FleetMessage, bool)>,
@@ -280,7 +306,13 @@ fn agent_side_str(side: AgentSide) -> &'static str {
     }
 }
 
-fn fleet_agent_to_bus(a: &FleetAgent) -> AgentRecord {
+fn fleet_agent_to_bus(
+    a: &FleetAgent,
+    offers_map: &HashMap<(String, String), AgentOffers>,
+) -> AgentRecord {
+    let offers = offers_map
+        .get(&(a.host.clone().unwrap_or_default(), a.name.clone()))
+        .cloned();
     AgentRecord {
         name: a.name.clone(),
         host: a.host.clone(),
@@ -306,6 +338,428 @@ fn fleet_agent_to_bus(a: &FleetAgent) -> AgentRecord {
         harness: a.harness.clone(),
         transcript_size: a.transcript_size,
         transcript_mtime: a.transcript_mtime,
+        offers,
+    }
+}
+
+fn offer_to_state(offer: &ManagerOffer) -> OfferState {
+    match offer {
+        ManagerOffer::Ready(_) => OfferState::ready(),
+        ManagerOffer::Off(why) => OfferState::off(why.clone()),
+    }
+}
+
+/// Project `agent_manager_core::commands::agent_offers` and `cleanup_confirm` for every
+/// agent in `view` onto plain-data [`AgentOffers`] keyed by `(host, name)`.
+pub(crate) fn project_agent_offers(view: &View) -> HashMap<(String, String), AgentOffers> {
+    let mut out = HashMap::new();
+    for (hi, hv) in view.hosts.iter().enumerate() {
+        for (ai, row) in hv.agents.iter().enumerate() {
+            let o = manager_agent_offers(view, hi, ai);
+            let cleanup_confirm = manager_cleanup_confirm(view, hi, ai)
+                .map(|c| c.body)
+                .unwrap_or_default();
+            let waiting_prompt = if !hv.reachable {
+                OfferState::off(format!("{} didn't answer", hv.host))
+            } else if !row.live {
+                OfferState::off("departed: cleaned up")
+            } else if row.status == "waiting" {
+                OfferState::ready()
+            } else {
+                OfferState::off(format!("not waiting on a prompt ({})", row.status))
+            };
+            out.insert(
+                (hv.host.clone(), row.name.clone()),
+                AgentOffers {
+                    resume: offer_to_state(&o.resume),
+                    revive: offer_to_state(&o.revive),
+                    cleanup: offer_to_state(&o.cleanup),
+                    logs: offer_to_state(&o.logs),
+                    approve: waiting_prompt.clone(),
+                    deny: waiting_prompt,
+                    cleanup_confirm,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Project `agent_manager_core::Model`'s view slices and loaded item details onto plain-data
+/// [`FleetPanelData`] for the docked Fleet panel (never borrowing `&Model` into egui).
+pub(crate) fn project_fleet_panel_data(
+    view: &View,
+    task_details: &BTreeMap<String, TaskDetail>,
+    decision_details: &BTreeMap<String, DecisionDetail>,
+    loaded_slices: &HashSet<Slice>,
+    load_error: Option<&str>,
+) -> FleetPanelData {
+    let now = Utc::now();
+    let local_host = local_host_of(view).to_string();
+
+    let mut td_map = BTreeMap::new();
+    for (i, row) in view.tasks.iter().enumerate() {
+        let mo = manager_task_offers(view, i);
+        let cancel_confirm = task_cancel_confirm(view, i, "")
+            .map(|c| c.body)
+            .unwrap_or_default();
+        let offers = TaskOffers {
+            claim: offer_to_state(&mo.claim),
+            release: offer_to_state(&mo.release),
+            unblock: offer_to_state(&mo.unblock),
+            to_review: offer_to_state(&mo.to_review),
+            done: offer_to_state(&mo.done),
+            cancel: offer_to_state(&mo.cancel),
+            cancel_confirm,
+        };
+        let detail_opt = task_details.get(&row.id);
+        let src = detail_opt.map(|d| &d.item).unwrap_or(row);
+        td_map.insert(
+            row.id.clone(),
+            FleetTaskDetail {
+                body: src.body.clone(),
+                prev_state: src.prev_state.clone(),
+                parent_id: src.parent_id.clone(),
+                target_hosts: src.target_hosts.clone(),
+                installed_hosts: src.installed_hosts.clone(),
+                green_revision: src.green_revision.clone(),
+                created_by: src.created_by.clone(),
+                created_at: src.created_at.clone(),
+                closed_at: src.closed_at.clone(),
+                offers,
+                refs: detail_opt
+                    .map(|d| {
+                        d.refs
+                            .iter()
+                            .map(|r| FleetTaskRef {
+                                source: r.source.clone(),
+                                line: r.line.clone(),
+                                revision: r.revision.clone(),
+                                subject: r.subject.clone(),
+                                verified_on: r.verified_on.clone(),
+                                published: r.published,
+                                is_head: r.is_head,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                deps: detail_opt
+                    .map(|d| d.deps.iter().map(|dep| dep.depends_on.clone()).collect())
+                    .unwrap_or_default(),
+                notes: detail_opt
+                    .map(|d| {
+                        d.notes
+                            .iter()
+                            .map(|n| FleetTaskNote {
+                                kind: n.kind.clone(),
+                                author: n.author.clone(),
+                                body: n.body.clone(),
+                                created_at: n.created_at.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                artifacts: detail_opt
+                    .map(|d| {
+                        d.artifacts
+                            .iter()
+                            .map(|a| FleetTaskArtifact {
+                                id: a.id,
+                                kind: a.kind.clone(),
+                                host: a.host.clone(),
+                                ref_value: a.ref_value.clone(),
+                                cleaned_at: a.cleaned_at.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+        );
+    }
+
+    let mut dd_map = BTreeMap::new();
+    for row in &view.decisions {
+        let detail_opt = decision_details.get(&row.id);
+        let src = detail_opt.map(|d| &d.decision).unwrap_or(row);
+        dd_map.insert(
+            row.id.clone(),
+            FleetDecisionDetail {
+                options: src
+                    .options
+                    .iter()
+                    .map(|o| FleetDecisionOption {
+                        key: o.key.clone(),
+                        label: o.label.clone(),
+                        detail: o.detail.clone(),
+                    })
+                    .collect(),
+                recommendation: src.recommendation.clone(),
+                needs: src.needs.clone(),
+                asked_by: src.asked_by.clone(),
+                asked_at: src.asked_at.clone(),
+                answer_verbatim: src.answer_verbatim.clone(),
+                answer_kind: src.answer_kind.clone(),
+                chosen_option: src.chosen_option.clone(),
+                answered_by: src.answered_by.clone(),
+                answered_host: src.answered_host.clone(),
+                answered_at: src.answered_at.clone(),
+                proof_kind: src.proof_kind.clone(),
+                relayed_from_host: src.relayed_from_host.clone(),
+                relayed_msg_ref: src.relayed_msg_ref.clone(),
+                recorded_after_fact: src.recorded_after_fact,
+                relayed_msg_at: src.relayed_msg_at.clone(),
+                note_count: src.note_count,
+                notes: detail_opt
+                    .map(|d| {
+                        d.notes
+                            .iter()
+                            .map(|n| FleetDecisionNote {
+                                author: n.author.clone(),
+                                host: n.host.clone(),
+                                body: n.body.clone(),
+                                created_at: n.created_at.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                shared_msg_decisions: detail_opt
+                    .map(|d| d.shared_msg_decisions.clone())
+                    .unwrap_or_default(),
+            },
+        );
+    }
+
+    let mut sessions = Vec::new();
+    let mut sessions_omitted = 0;
+    if loaded_slices.contains(&Slice::Sessions) {
+        for hv in &view.hosts {
+            let local = hv.host == local_host;
+            sessions_omitted += hv.sessions_omitted;
+            for s in &hv.sessions {
+                let tokens_display = s
+                    .usage_with_subagents
+                    .as_ref()
+                    .map(|t| human_tokens(t.total()))
+                    .or_else(|| s.usage.as_ref().map(|u| human_tokens(u.tokens.total())))
+                    .unwrap_or_default();
+                sessions.push(FleetSessionRow {
+                    host: hv.host.clone(),
+                    local,
+                    session_id: s.session_id.clone(),
+                    harness: s.harness.clone(),
+                    state: s.state.as_str().to_string(),
+                    status: s.status.clone(),
+                    end_reason: s.end_reason.clone(),
+                    agent: s.agent.clone(),
+                    project: s.project.clone(),
+                    title: s.title.clone(),
+                    model: s.model.clone(),
+                    mtime: s.mtime.clone(),
+                    age: human_age(&s.mtime, now),
+                    size_display: human_bytes(s.size),
+                    tokens_display,
+                    stale: s.stale,
+                    untracked: s.untracked,
+                    parent_session: s.parent_session.clone(),
+                });
+            }
+        }
+    }
+
+    let mut friction = Vec::new();
+    if loaded_slices.contains(&Slice::Friction) {
+        for hv in &view.hosts {
+            let local = hv.host == local_host;
+            let mut entries: Vec<FleetFrictionRow> = hv
+                .friction
+                .iter()
+                .map(|f| FleetFrictionRow {
+                    id: f.id,
+                    kind: f.kind.clone(),
+                    status: f.status.clone(),
+                    summary: f.summary.clone(),
+                    detail: f.detail.clone(),
+                    filed_by: f.filed_by.clone(),
+                    created_at: f.created_at.clone(),
+                    age: human_age(&f.created_at, now),
+                    votes: f.votes,
+                    links: f.links.clone(),
+                    resolution: f.resolution.clone(),
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                a.is_open()
+                    .cmp(&b.is_open())
+                    .reverse()
+                    .then_with(|| b.votes.cmp(&a.votes))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            friction.push(FleetFrictionHost {
+                host: hv.host.clone(),
+                local,
+                reachable: hv.reachable,
+                error: hv.error.clone(),
+                entries,
+            });
+        }
+    }
+
+    let mut history = Vec::new();
+    if loaded_slices.contains(&Slice::History) {
+        for hv in &view.hosts {
+            for r in &hv.history {
+                history.push(FleetHistoryRow {
+                    host: hv.host.clone(),
+                    at: r.at.clone(),
+                    age: human_age(&r.at, now),
+                    agent: r.agent.clone(),
+                    command_line: manager_history::command_line(&r.args),
+                    exit_code: r.exit_code,
+                    duration: manager_history::duration_text(r.duration_ms),
+                    error: r.error.clone(),
+                });
+            }
+        }
+        history.sort_by(|a, b| b.at.cmp(&a.at));
+    }
+
+    let data = if loaded_slices.contains(&Slice::Data) {
+        manager_data::lines(view, now, &BTreeSet::new())
+            .into_iter()
+            .map(|line| match line {
+                manager_data::DataLine::Host {
+                    name,
+                    note,
+                    reachable,
+                    local,
+                    ..
+                } => FleetDataLine::Host {
+                    name,
+                    note,
+                    reachable,
+                    local,
+                },
+                manager_data::DataLine::Heading { title, summary } => {
+                    FleetDataLine::Heading { title, summary }
+                }
+                manager_data::DataLine::Item {
+                    name,
+                    value,
+                    detail,
+                    share,
+                    top,
+                } => FleetDataLine::Item {
+                    name,
+                    value,
+                    detail,
+                    share,
+                    top,
+                },
+                manager_data::DataLine::Note { text } => FleetDataLine::Note { text },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let usage = if loaded_slices.contains(&Slice::Usage) {
+        manager_usage::lines(view, now, &Local, &BTreeSet::new())
+            .into_iter()
+            .map(|line| match line {
+                manager_usage::UsageLine::Host {
+                    name,
+                    note,
+                    warn,
+                    reachable,
+                    ..
+                } => FleetUsageLine::Host {
+                    name,
+                    note,
+                    warn,
+                    reachable,
+                },
+                manager_usage::UsageLine::Heading { title, summary } => {
+                    FleetUsageLine::Heading { title, summary }
+                }
+                manager_usage::UsageLine::Limit {
+                    label,
+                    value,
+                    share,
+                    level,
+                    resets,
+                    resets_in,
+                } => FleetUsageLine::Limit {
+                    label,
+                    value,
+                    share,
+                    level: match level {
+                        manager_usage::Level::Ok => FleetUsageLevel::Ok,
+                        manager_usage::Level::Warn => FleetUsageLevel::Warn,
+                        manager_usage::Level::Over => FleetUsageLevel::Over,
+                    },
+                    resets,
+                    resets_in,
+                },
+                manager_usage::UsageLine::Item {
+                    name,
+                    value,
+                    detail,
+                } => FleetUsageLine::Item {
+                    name,
+                    value,
+                    detail,
+                },
+                manager_usage::UsageLine::Note { text, bad } => FleetUsageLine::Note { text, bad },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut loaded_tabs = Vec::new();
+    for tab in FleetTab::ALL {
+        let ready = match tab {
+            FleetTab::Tasks => loaded_slices.contains(&Slice::Tasks),
+            FleetTab::Decisions => loaded_slices.contains(&Slice::Decisions),
+            FleetTab::Sessions => loaded_slices.contains(&Slice::Sessions),
+            FleetTab::Friction => loaded_slices.contains(&Slice::Friction),
+            FleetTab::History => loaded_slices.contains(&Slice::History),
+            FleetTab::Data => loaded_slices.contains(&Slice::Data),
+            FleetTab::Usage => loaded_slices.contains(&Slice::Usage),
+        };
+        if ready {
+            loaded_tabs.push(tab);
+        }
+    }
+
+    FleetPanelData {
+        task_details: td_map,
+        decision_details: dd_map,
+        tasks_error: view.tasks_error.clone(),
+        decisions_error: view.decisions_error.clone(),
+        stage_display: view.stage_display,
+        sessions,
+        sessions_omitted,
+        friction,
+        history,
+        data,
+        data_local_host: local_host,
+        usage,
+        loaded_tabs,
+        read_at: view.at.clone(),
+        error: load_error.unwrap_or("").to_string(),
+        last_action_output: None,
+    }
+}
+
+fn fleet_tab_slice(tab: FleetTab) -> Option<Slice> {
+    match tab {
+        FleetTab::Tasks | FleetTab::Decisions => None,
+        FleetTab::Sessions => Some(Slice::Sessions),
+        FleetTab::Friction => Some(Slice::Friction),
+        FleetTab::History => Some(Slice::History),
+        FleetTab::Data => Some(Slice::Data),
+        FleetTab::Usage => Some(Slice::Usage),
     }
 }
 
@@ -358,12 +812,20 @@ pub(crate) fn view_to_fleet_work(view: &View, known: bool, stale: bool) -> Fleet
     }
 }
 
-fn fleet_snapshot_to_bus(snap: &FleetSnapshot, work: FleetWork) -> AgentsSnapshot {
+fn fleet_snapshot_to_bus(
+    snap: &FleetSnapshot,
+    offers: &HashMap<(String, String), AgentOffers>,
+    work: FleetWork,
+) -> AgentsSnapshot {
     AgentsSnapshot {
         gen: snap.gen,
         host: snap.host.clone(),
         dirs: snap.dirs.clone(),
-        agents: snap.agents.iter().map(fleet_agent_to_bus).collect(),
+        agents: snap
+            .agents
+            .iter()
+            .map(|a| fleet_agent_to_bus(a, offers))
+            .collect(),
         work,
     }
 }
@@ -612,9 +1074,11 @@ pub struct WallAgents {
     scrolled_rows: HashMap<String, u64>,
     live_meta: HashMap<String, LiveTerminalMeta>,
     last_fleet: Option<FleetSnapshot>,
+    last_agent_offers: HashMap<(String, String), AgentOffers>,
     /// Last projected fleet work (`tasks` / `decisions`), preserved across idle/outage transitions
     /// (with `stale = true`) so the topbar badge keeps the last known count per monolith1-d17 A.
     last_work: FleetWork,
+    last_selected_item: Option<(ItemKind, String)>,
     /// `(session_gen, change_seq)` of the last snapshot/error pulled from `feed_state`,
     /// avoiding per-frame full `FleetSnapshot` clones while unchanged.
     last_feed_key: Option<(u64, u64)>,
@@ -691,7 +1155,9 @@ impl WallAgents {
             scrolled_rows: HashMap::new(),
             live_meta: HashMap::new(),
             last_fleet: None,
+            last_agent_offers: HashMap::new(),
             last_work: FleetWork::default(),
+            last_selected_item: None,
             last_feed_key: None,
             fleet_seen_at: None,
             last_bus_reason: String::new(),
@@ -918,18 +1384,19 @@ impl WallAgents {
 
         // 4. Pull the latest fleet snapshot / error from `FeedState` (driven by
         //    `agent_manager_core::Model` + `Follower` on `wall-agents-worker`).
+        struct FeedUpdate {
+            has_fresh_snapshot: bool,
+            snapshot: Option<FleetSnapshot>,
+            agent_offers: HashMap<(String, String), AgentOffers>,
+            work: FleetWork,
+            panel_data: FleetPanelData,
+            error: Option<String>,
+            down_since: Option<SystemTime>,
+        }
         enum FeedPoll {
             Idle,
-            Unchanged {
-                has_fresh_snapshot: bool,
-            },
-            Updated {
-                has_fresh_snapshot: bool,
-                snapshot: Option<FleetSnapshot>,
-                work: FleetWork,
-                error: Option<String>,
-                down_since: Option<SystemTime>,
-            },
+            Unchanged { has_fresh_snapshot: bool },
+            Updated(Box<FeedUpdate>),
         }
         let feed_poll = {
             let state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -944,13 +1411,15 @@ impl WallAgents {
                     }
                 } else {
                     self.last_feed_key = Some(key);
-                    FeedPoll::Updated {
+                    FeedPoll::Updated(Box::new(FeedUpdate {
                         has_fresh_snapshot: state.has_fresh_snapshot,
                         snapshot: state.snapshot.clone(),
+                        agent_offers: state.agent_offers.clone(),
                         work: state.work.clone(),
+                        panel_data: state.panel_data.clone(),
                         error: state.error.clone(),
                         down_since: state.down_since,
-                    }
+                    }))
                 }
             }
         };
@@ -962,10 +1431,8 @@ impl WallAgents {
         // marked keeps its own moment.
         let unconfirmed = match &feed_poll {
             FeedPoll::Idle => true,
-            FeedPoll::Unchanged { has_fresh_snapshot }
-            | FeedPoll::Updated {
-                has_fresh_snapshot, ..
-            } => !has_fresh_snapshot,
+            FeedPoll::Unchanged { has_fresh_snapshot } => !has_fresh_snapshot,
+            FeedPoll::Updated(upd) => !upd.has_fresh_snapshot,
         };
         if unconfirmed && self.last_fleet.is_some() {
             if wall.bus_stale().is_none() {
@@ -985,14 +1452,16 @@ impl WallAgents {
             }
         }
 
-        if let FeedPoll::Updated {
-            has_fresh_snapshot,
-            snapshot,
-            work,
-            error,
-            down_since,
-        } = feed_poll
-        {
+        if let FeedPoll::Updated(upd) = feed_poll {
+            let FeedUpdate {
+                has_fresh_snapshot,
+                snapshot,
+                agent_offers,
+                work,
+                panel_data,
+                error,
+                down_since,
+            } = *upd;
             let reason = error.unwrap_or_default();
             if has_fresh_snapshot {
                 if let Some(snap) = snapshot {
@@ -1014,12 +1483,15 @@ impl WallAgents {
                     // anew (the sidebar closed and opened again) counts from 1 again, so
                     // until 2026-11-27 its first snapshot could carry the generation the
                     // last follower ended on and be taken for the fleet already shown.
-                    let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
+                    let fleet_changed = self.last_fleet.as_ref() != Some(&snap)
+                        || self.last_agent_offers != agent_offers;
                     let work_changed = self.last_work != effective_work;
                     if fleet_changed || reason != self.last_bus_reason {
-                        let bus_snap = fleet_snapshot_to_bus(&snap, effective_work.clone());
+                        let bus_snap =
+                            fleet_snapshot_to_bus(&snap, &agent_offers, effective_work.clone());
                         wall.set_bus_snapshot(Some(bus_snap), reason.clone());
                         self.last_fleet = Some(snap);
+                        self.last_agent_offers = agent_offers;
                         self.last_work = effective_work;
                         self.last_bus_reason = reason;
                         bus_changed = true;
@@ -1031,6 +1503,9 @@ impl WallAgents {
                             bus_changed = true;
                         }
                         self.last_work = effective_work;
+                    }
+                    if wall.set_fleet_data(panel_data) {
+                        bus_changed = true;
                     }
                     // The feed down: the fleet above is as it last was, and the wall says
                     // since when instead of showing a frozen list as live.
@@ -1047,7 +1522,11 @@ impl WallAgents {
                     }
                     self.last_work = stale_work.clone();
                     wall.set_bus_snapshot(
-                        Some(fleet_snapshot_to_bus(prev, stale_work)),
+                        Some(fleet_snapshot_to_bus(
+                            prev,
+                            &self.last_agent_offers,
+                            stale_work,
+                        )),
                         reason.clone(),
                     );
                 } else {
@@ -1085,21 +1564,18 @@ impl WallAgents {
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
                 }
-                WorkerEvent::Managed {
-                    action,
-                    target,
-                    result,
-                } => {
+                WorkerEvent::ActionFinished { label, result } => {
                     let said = match result {
                         Ok(out) => {
                             let first =
                                 out.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
-                            format!("agent {action} {target}: {}", first.trim())
+                            format!("{label}: {}", first.trim())
                         }
-                        Err(err) => format!("agent {action} {target} failed: {}", err.trim()),
+                        Err(err) => format!("{label} failed: {}", err.trim()),
                     };
                     log::info!("{said}");
                     wall.notify(&said);
+                    wall.set_fleet_action_output(Some(said));
                     wall_mutated = true;
                 }
                 WorkerEvent::ReadResult {
@@ -1274,11 +1750,14 @@ impl WallAgents {
             }
         }
 
-        // 9. Update worker demand flags (`want_fleet`, `want_sessions`, `want_work`) and wake the
-        //    worker only when commands were queued or a demand flag changed.
-        //    `tasks`/`decisions` slices are wanted ONLY while the agent feed runs AND something
-        //    shows work (docked Tasks/Decisions tab, topbar badge, or a team chip on screen).
-        let fleet_panel_open = wall.fleet_panel().open;
+        // 9. Update worker demand flags (`want_fleet`, `want_sessions`, `want_work`,
+        //    `wanted_tab_slice`) and wake the worker only when commands were queued or a demand
+        //    flag changed. `tasks`/`decisions` slices are wanted ONLY while the agent feed runs
+        //    AND something shows work (docked Tasks/Decisions tab, topbar badge, or a team chip
+        //    on screen). Non-work Fleet tabs (`sessions`, `friction`, `history`, `data`, `usage`)
+        //    request their backing slice ONLY while that tab is open.
+        let fleet_panel = wall.fleet_panel().clone();
+        let fleet_panel_open = fleet_panel.open;
         let want_fleet = any_open_view
             || self.any_agent_terminal(wall)
             || wall.store().sidebar().open
@@ -1286,10 +1765,37 @@ impl WallAgents {
             || fleet_panel_open
             || self.bus_requested;
         let want_sessions = any_open_view;
-        let shows_work = (fleet_panel_open && wall.fleet_panel().tab.shows_work())
+        let shows_work = (fleet_panel_open && fleet_panel.tab.shows_work())
             || self.topbar_badge_shown
             || wall.has_team_chips();
         let want_work = want_fleet && shows_work;
+        let wanted_tab_slice = if fleet_panel_open {
+            fleet_tab_slice(fleet_panel.tab)
+        } else {
+            None
+        };
+
+        // When a task or decision is selected inside the open Fleet panel, request its full
+        // detail (`task show` / `decide show`) once so refs, notes, and decision notes populate.
+        let next_selected = if fleet_panel_open {
+            match (fleet_panel.tab, fleet_panel.selected.as_deref()) {
+                (FleetTab::Tasks, Some(id)) if !id.is_empty() => {
+                    Some((ItemKind::Task, id.to_string()))
+                }
+                (FleetTab::Decisions, Some(id)) if !id.is_empty() => {
+                    Some((ItemKind::Decision, id.to_string()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if next_selected != self.last_selected_item {
+            self.last_selected_item = next_selected.clone();
+            if let Some((kind, id)) = next_selected {
+                outbound_cmds.push(WorkerCmd::ReadItemDetail { kind, id });
+            }
+        }
 
         // 10. Who sent whom a message: the shared fleet model's deduplicated backlog (newest
         //     50 per host) merged with live `message` events, filtered by `host_filter`.
@@ -1315,10 +1821,12 @@ impl WallAgents {
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
             let demand_changed = ctrl.want_fleet != want_fleet
                 || ctrl.want_sessions != want_sessions
-                || ctrl.want_work != want_work;
+                || ctrl.want_work != want_work
+                || ctrl.wanted_tab_slice != wanted_tab_slice;
             ctrl.want_fleet = want_fleet;
             ctrl.want_sessions = want_sessions;
             ctrl.want_work = want_work;
+            ctrl.wanted_tab_slice = wanted_tab_slice;
             let has_cmds = !outbound_cmds.is_empty();
             ctrl.commands.extend(outbound_cmds);
             if demand_changed || has_cmds {
@@ -1329,11 +1837,13 @@ impl WallAgents {
         self.views.generation() != gen_before || bus_changed || wall_mutated
     }
 
-    /// Execute a verb line, handling stream-backed `wall.agent.*` verbs (`expand`, `collapse`,
-    /// `show`, `jump`, `earlier`) against [`AgentViews`] and forwarding all other verbs to `wall`,
-    /// then pumping any resulting state/effect transitions immediately.
+    /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
+    /// `wall.task.{claim,update,done}`, `wall.decision.answer`, `wall.friction.resolve`,
+    /// `wall.fleet.{backup,prune,untrack,track}`), stream-backed `wall.agent.*` verbs (`expand`,
+    /// `collapse`, `show`, `jump`, `earlier`) against [`AgentViews`], and forwarding all other
+    /// verbs to `wall`, then pumping any resulting state/effect transitions immediately.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
-        if let Some(reply) = self.try_run_manage_verb(line) {
+        if let Some(reply) = self.try_run_fleet_action_verb(line) {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -1356,7 +1866,7 @@ impl WallAgents {
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
-        if let Some(reply) = self.try_run_manage_verb(line) {
+        if let Some(reply) = self.try_run_fleet_action_verb(line) {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -1706,50 +2216,70 @@ impl WallAgents {
         }
     }
 
-    /// `wall.agent.manage <approve|deny|revive|resume|cleanup> <name[@host]>`:
-    /// the menu's agent management rows. It hands `agent <action> <target>`
-    /// to the worker and answers at once; what `agent` said comes back as a
-    /// notice when it is done, and the fleet feed shows the change.
-    fn try_run_manage_verb(&mut self, line: &str) -> Option<CommandReply> {
+    /// First-class `wall.*` fleet/agent/task/decision/friction action verbs (replacing the
+    /// retired `wall.agent.manage` and `MANAGE_ACTIONS` — zero aliases).
+    ///
+    /// Hands the built `agent` argv to the worker on a dedicated thread and answers immediately;
+    /// when `agent` finishes, its output lands in `wall.notify` and `wall.set_fleet_action_output`
+    /// and any affected slices refresh.
+    fn try_run_fleet_action_verb(&mut self, line: &str) -> Option<CommandReply> {
         let words = split_verb_words(line);
-        let args: &[String] = match words.first().map(String::as_str) {
-            Some("wall.agent.manage") => &words[1..],
-            Some("wall")
-                if words.get(1).map(String::as_str) == Some("agent")
-                    && words.get(2).map(String::as_str) == Some("manage") =>
-            {
-                &words[3..]
-            }
+        let first = words.first()?.as_str();
+        let (canonical, args): (&str, &[String]) = match first {
+            "wall.agent.approve"
+            | "wall.agent.deny"
+            | "wall.agent.resume"
+            | "wall.agent.revive"
+            | "wall.agent.cleanup"
+            | "wall.task.claim"
+            | "wall.task.update"
+            | "wall.task.done"
+            | "wall.decision.answer"
+            | "wall.friction.resolve"
+            | "wall.fleet.backup"
+            | "wall.fleet.prune"
+            | "wall.fleet.untrack"
+            | "wall.fleet.track" => (first, &words[1..]),
+            "wall" => match (
+                words.get(1).map(String::as_str),
+                words.get(2).map(String::as_str),
+            ) {
+                (Some("agent"), Some("approve")) => ("wall.agent.approve", &words[3..]),
+                (Some("agent"), Some("deny")) => ("wall.agent.deny", &words[3..]),
+                (Some("agent"), Some("resume")) => ("wall.agent.resume", &words[3..]),
+                (Some("agent"), Some("revive")) => ("wall.agent.revive", &words[3..]),
+                (Some("agent"), Some("cleanup")) => ("wall.agent.cleanup", &words[3..]),
+                (Some("task"), Some("claim")) => ("wall.task.claim", &words[3..]),
+                (Some("task"), Some("update")) => ("wall.task.update", &words[3..]),
+                (Some("task"), Some("done")) => ("wall.task.done", &words[3..]),
+                (Some("decision"), Some("answer")) => ("wall.decision.answer", &words[3..]),
+                (Some("friction"), Some("resolve")) => ("wall.friction.resolve", &words[3..]),
+                (Some("fleet"), Some("backup")) => ("wall.fleet.backup", &words[3..]),
+                (Some("fleet"), Some("prune")) => ("wall.fleet.prune", &words[3..]),
+                (Some("fleet"), Some("untrack")) => ("wall.fleet.untrack", &words[3..]),
+                (Some("fleet"), Some("track")) => ("wall.fleet.track", &words[3..]),
+                _ => return None,
+            },
             _ => return None,
         };
-        let usage = || {
-            format!(
-                "usage: wall.agent.manage <{}> <name[@host]>",
-                MANAGE_ACTIONS.join("|")
-            )
+
+        let parsed = parse_fleet_action_args(canonical, args);
+        let (label, cli_args, refresh_slices) = match parsed {
+            Ok(v) => v,
+            Err(err) => return Some(CommandReply::err(err)),
         };
-        let (Some(action), Some(target)) = (args.first(), args.get(1)) else {
-            return Some(CommandReply::err(usage()));
-        };
-        if !MANAGE_ACTIONS.contains(&action.as_str())
-            || target.is_empty()
-            || target.starts_with('-')
-        {
-            return Some(CommandReply::err(usage()));
-        }
+
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-            ctrl.commands.push_back(WorkerCmd::Manage {
-                action: action.clone(),
-                target: target.clone(),
+            ctrl.commands.push_back(WorkerCmd::RunAction {
+                label: label.clone(),
+                args: cli_args,
+                refresh_slices,
             });
             cvar.notify_one();
         }
-        Some(CommandReply::ok(
-            format!("agent {action} {target}: asked"),
-            None,
-        ))
+        Some(CommandReply::ok(format!("{label}: asked"), None))
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
@@ -1878,6 +2408,388 @@ impl Drop for WallAgents {
     }
 }
 
+/// Parse and validate a first-class fleet/agent/task/decision/friction action verb into
+/// `(human_label, agent_cli_args, refresh_slices)`.
+pub(crate) fn parse_fleet_action_args(
+    verb: &str,
+    args: &[String],
+) -> Result<(String, Vec<String>, Vec<Slice>), String> {
+    match verb {
+        "wall.agent.approve" | "wall.agent.deny" | "wall.agent.resume" | "wall.agent.revive"
+        | "wall.agent.cleanup" => {
+            let sub = verb.strip_prefix("wall.agent.").unwrap_or(verb);
+            let Some(target) = args.first().filter(|s| args.len() == 1 && is_bus_target(s)) else {
+                return Err(format!("usage: {verb} <name[@host]>"));
+            };
+            Ok((
+                format!("agent {sub} {target}"),
+                vec![sub.to_string(), target.clone()],
+                vec![Slice::Agents],
+            ))
+        }
+        "wall.task.claim" => {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err("usage: wall.task.claim <id> [--as <owner>]".to_string());
+            };
+            let mut as_owner: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--as" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.claim: --as requires an owner".to_string());
+                    };
+                    as_owner = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--as=") {
+                    if val.is_empty() {
+                        return Err("wall.task.claim: --as requires an owner".to_string());
+                    }
+                    as_owner = Some(val.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "wall.task.claim: unexpected argument '{}'",
+                        args[i]
+                    ));
+                }
+            }
+            let mut cli_args = vec!["task".to_string(), "claim".to_string()];
+            if let Some(owner) = as_owner {
+                cli_args.push(format!("--as={owner}"));
+            }
+            cli_args.push("--".to_string());
+            cli_args.push(id.clone());
+            Ok((
+                format!("task claim {id}"),
+                cli_args,
+                vec![Slice::Tasks, Slice::Decisions],
+            ))
+        }
+        "wall.task.update" => {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err(
+                    "usage: wall.task.update <id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]"
+                        .to_string(),
+                );
+            };
+            let mut state: Option<String> = None;
+            let mut release = false;
+            let mut unblock = false;
+            let mut block_reason: Option<String> = None;
+            let mut note: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--release" {
+                    release = true;
+                    i += 1;
+                } else if a == "--unblock" {
+                    unblock = true;
+                    i += 1;
+                } else if a == "--state" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.update: --state requires a value".to_string());
+                    };
+                    state = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--state=") {
+                    if val.is_empty() {
+                        return Err("wall.task.update: --state requires a value".to_string());
+                    }
+                    state = Some(val.to_string());
+                    i += 1;
+                } else if a == "--block" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.update: --block requires a reason".to_string());
+                    };
+                    block_reason = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--block=") {
+                    if val.is_empty() {
+                        return Err("wall.task.update: --block requires a reason".to_string());
+                    }
+                    block_reason = Some(val.to_string());
+                    i += 1;
+                } else if a == "--note" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.update: --note requires text".to_string());
+                    };
+                    note = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--note=") {
+                    if val.is_empty() {
+                        return Err("wall.task.update: --note requires text".to_string());
+                    }
+                    note = Some(val.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("wall.task.update: unexpected argument '{a}'"));
+                }
+            }
+            let modes = usize::from(state.is_some())
+                + usize::from(release)
+                + usize::from(unblock)
+                + usize::from(block_reason.is_some());
+            if modes == 0 && note.is_none() {
+                return Err(
+                    "wall.task.update requires one of --state, --release, --unblock, --block, or --note"
+                        .to_string(),
+                );
+            }
+            if modes > 1 {
+                return Err(
+                    "wall.task.update takes at most one of --state, --release, --unblock, --block"
+                        .to_string(),
+                );
+            }
+            if let Some(reason) = block_reason {
+                return Ok((
+                    format!("task block {id}"),
+                    vec![
+                        "task".to_string(),
+                        "block".to_string(),
+                        format!("--reason={reason}"),
+                        "--".to_string(),
+                        id.clone(),
+                    ],
+                    vec![Slice::Tasks, Slice::Decisions],
+                ));
+            }
+            let mut cli_args = vec!["task".to_string(), "update".to_string()];
+            if release {
+                cli_args.push("--release".to_string());
+            } else if unblock {
+                cli_args.push("--unblock".to_string());
+            } else if let Some(st) = state {
+                match st.as_str() {
+                    "open" | "in_progress" | "review" | "cancelled" => {
+                        cli_args.push(format!("--state={st}"));
+                    }
+                    "done" => {
+                        cli_args = vec!["task".to_string(), "done".to_string()];
+                    }
+                    "green" | "landed" | "installed" | "blocked" => {
+                        return Err(format!(
+                            "wall.task.update: '{st}' cannot be set as a raw state flip"
+                        ));
+                    }
+                    other => {
+                        return Err(format!("wall.task.update: unknown state '{other}'"));
+                    }
+                }
+            }
+            if let Some(n) = note {
+                cli_args.push(format!("--note={n}"));
+            }
+            cli_args.push("--".to_string());
+            cli_args.push(id.clone());
+            Ok((
+                format!("task update {id}"),
+                cli_args,
+                vec![Slice::Tasks, Slice::Decisions],
+            ))
+        }
+        "wall.task.done" => {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err("usage: wall.task.done <id> [--note <note>]".to_string());
+            };
+            let mut note: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--note" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.done: --note requires text".to_string());
+                    };
+                    note = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--note=") {
+                    if val.is_empty() {
+                        return Err("wall.task.done: --note requires text".to_string());
+                    }
+                    note = Some(val.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("wall.task.done: unexpected argument '{}'", args[i]));
+                }
+            }
+            let mut cli_args = vec!["task".to_string(), "done".to_string()];
+            if let Some(n) = note {
+                cli_args.push(format!("--note={n}"));
+            }
+            cli_args.push("--".to_string());
+            cli_args.push(id.clone());
+            Ok((
+                format!("task done {id}"),
+                cli_args,
+                vec![Slice::Tasks, Slice::Decisions],
+            ))
+        }
+        "wall.decision.answer" => {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err(
+                    "usage: wall.decision.answer <id> [--option <key>] <verbatim text...>"
+                        .to_string(),
+                );
+            };
+            let mut option = String::new();
+            let mut text_parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--option" && text_parts.is_empty() {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.decision.answer: --option requires a key".to_string());
+                    };
+                    option = val.clone();
+                    i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--option=") {
+                    if val.is_empty() {
+                        return Err("wall.decision.answer: --option requires a key".to_string());
+                    }
+                    option = val.to_string();
+                    i += 1;
+                } else {
+                    text_parts.push(args[i].as_str());
+                    i += 1;
+                }
+            }
+            let text = text_parts.join(" ");
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("wall.decision.answer: enter verbatim answer text".to_string());
+            }
+            let mut inner_args = vec!["decide".to_string(), "answer".to_string()];
+            if !option.is_empty() {
+                inner_args.push(format!("--option={option}"));
+            }
+            inner_args.push("--".to_string());
+            inner_args.push(id.clone());
+            inner_args.push(text.to_string());
+            let inner_line = ManagerCommand { args: inner_args }.line();
+            if let Err(err) = validate_stage_text(&inner_line) {
+                return Err(format!(
+                    "cannot stage in a terminal ({err}); run in a terminal: {inner_line}"
+                ));
+            }
+            Ok((
+                format!("stage decision answer {id}"),
+                vec!["stage".to_string(), "--".to_string(), inner_line],
+                vec![Slice::Decisions, Slice::Tasks],
+            ))
+        }
+        "wall.friction.resolve" => {
+            let Some(id) = args.first().filter(|s| s.parse::<i64>().is_ok()) else {
+                return Err("usage: wall.friction.resolve <id> <note...>".to_string());
+            };
+            let note = args[1..].join(" ");
+            let note = note.trim();
+            if note.is_empty() {
+                return Err(
+                    "wall.friction.resolve: write a note saying how it was resolved".to_string(),
+                );
+            }
+            Ok((
+                format!("friction resolve #{id}"),
+                vec![
+                    "friction".to_string(),
+                    "resolve".to_string(),
+                    id.clone(),
+                    "--note".to_string(),
+                    note.to_string(),
+                ],
+                vec![Slice::Friction],
+            ))
+        }
+        "wall.fleet.backup" => {
+            if !args.is_empty() {
+                return Err("wall.fleet.backup takes no arguments".to_string());
+            }
+            Ok((
+                "manage backup".to_string(),
+                vec!["manage".to_string(), "backup".to_string()],
+                vec![Slice::Data],
+            ))
+        }
+        "wall.fleet.prune" => {
+            let Some(days) = args
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&d| args.len() == 1 && d > 0)
+            else {
+                return Err("usage: wall.fleet.prune <days>".to_string());
+            };
+            Ok((
+                format!("manage prune >{days}d"),
+                vec![
+                    "manage".to_string(),
+                    "prune".to_string(),
+                    "--older-than".to_string(),
+                    format!("{days}d"),
+                ],
+                vec![Slice::Data],
+            ))
+        }
+        "wall.fleet.untrack" => {
+            if args.is_empty() {
+                return Err(
+                    "usage: wall.fleet.untrack [--force] <harness:session_id...>".to_string(),
+                );
+            }
+            let mut cli_args = vec!["manage".to_string(), "untrack".to_string()];
+            let mut count = 0usize;
+            for a in args {
+                if a == "--force" {
+                    cli_args.push("--force".to_string());
+                } else if !a.starts_with('-') && a.contains(':') {
+                    cli_args.push(a.clone());
+                    count += 1;
+                } else {
+                    return Err(format!("wall.fleet.untrack: invalid session key '{a}'"));
+                }
+            }
+            if count == 0 {
+                return Err(
+                    "wall.fleet.untrack: expected at least one harness:session_id".to_string(),
+                );
+            }
+            Ok((
+                format!("untrack {count} session(s)"),
+                cli_args,
+                vec![Slice::Sessions],
+            ))
+        }
+        "wall.fleet.track" => {
+            if args.is_empty() {
+                return Err("usage: wall.fleet.track <harness:session_id...>".to_string());
+            }
+            let mut cli_args = vec!["manage".to_string(), "track".to_string()];
+            for a in args {
+                if a.starts_with('-') || !a.contains(':') {
+                    return Err(format!("wall.fleet.track: invalid session key '{a}'"));
+                }
+                cli_args.push(a.clone());
+            }
+            Ok((
+                format!("track {} session(s)", args.len()),
+                cli_args,
+                vec![Slice::Sessions],
+            ))
+        }
+        _ => Err(format!("unknown fleet action verb '{verb}'")),
+    }
+}
+
 // ── Background worker loop (`wall-agents-worker`) ────────────────────────────
 
 enum WorkItem {
@@ -1886,6 +2798,7 @@ enum WorkItem {
         want_fleet: bool,
         want_sessions: bool,
         want_work: bool,
+        wanted_tab_slice: Option<Slice>,
     },
     Internal(Box<WorkerMsg>),
     Command(WorkerCmd),
@@ -2002,6 +2915,7 @@ fn recv_pipe_bounded(
 fn run_view_process(
     cli: &ManagerAgentCli,
     args: &[String],
+    label: &str,
     timeout: Duration,
     cancel: &AtomicBool,
     shutdown_cancel: &AtomicBool,
@@ -2045,14 +2959,14 @@ fn run_view_process(
     loop {
         if cancel.load(Ordering::Relaxed) || shutdown_cancel.load(Ordering::Relaxed) {
             kill_and_reap_view_child(&mut child, child_pid);
-            return Err("manage view cancelled".to_string());
+            return Err(format!("{label} cancelled"));
         }
         #[cfg(unix)]
         let exited = match child_exited_without_reaping(child_pid) {
             Ok(done) => done,
             Err(e) => {
                 kill_and_reap_view_child(&mut child, child_pid);
-                return Err(format!("manage view wait failed: {e}"));
+                return Err(format!("{label} wait failed: {e}"));
             }
         };
         #[cfg(not(unix))]
@@ -2066,7 +2980,7 @@ fn run_view_process(
             Ok(None) => false,
             Err(e) => {
                 kill_and_reap_view_child(&mut child, child_pid);
-                return Err(format!("manage view wait failed: {e}"));
+                return Err(format!("{label} wait failed: {e}"));
             }
         };
         if exited {
@@ -2076,14 +2990,14 @@ fn run_view_process(
                 Ok(s) => s,
                 Err(RecvBoundedError::Cancelled) => {
                     kill_and_reap_view_child(&mut child, child_pid);
-                    return Err("manage view cancelled".to_string());
+                    return Err(format!("{label} cancelled"));
                 }
                 Err(RecvBoundedError::TimedOut) => {
                     kill_and_reap_view_child(&mut child, child_pid);
                     let _ = out_rx.recv_timeout(Duration::from_millis(50));
                     let _ = err_rx.recv_timeout(Duration::from_millis(50));
                     return Err(format!(
-                        "manage view timed out after {}ms (stdout held open)",
+                        "{label} timed out after {}ms (stdout held open)",
                         timeout.as_millis()
                     ));
                 }
@@ -2092,13 +3006,13 @@ fn run_view_process(
                 Ok(s) => s,
                 Err(RecvBoundedError::Cancelled) => {
                     kill_and_reap_view_child(&mut child, child_pid);
-                    return Err("manage view cancelled".to_string());
+                    return Err(format!("{label} cancelled"));
                 }
                 Err(RecvBoundedError::TimedOut) => {
                     kill_and_reap_view_child(&mut child, child_pid);
                     let _ = err_rx.recv_timeout(Duration::from_millis(50));
                     return Err(format!(
-                        "manage view timed out after {}ms (stderr held open)",
+                        "{label} timed out after {}ms (stderr held open)",
                         timeout.as_millis()
                     ));
                 }
@@ -2106,17 +3020,14 @@ fn run_view_process(
             #[cfg(unix)]
             let status = child
                 .wait()
-                .map_err(|e| format!("manage view wait failed: {e}"))?;
+                .map_err(|e| format!("{label} wait failed: {e}"))?;
             #[cfg(not(unix))]
             let status = reaped_status.expect("non-unix exited status");
             return Ok((status.success(), stdout, stderr));
         }
         if start.elapsed() >= timeout {
             kill_and_reap_view_child(&mut child, child_pid);
-            return Err(format!(
-                "manage view timed out after {}ms",
-                timeout.as_millis()
-            ));
+            return Err(format!("{label} timed out after {}ms", timeout.as_millis()));
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -2179,7 +3090,7 @@ fn run_view_bounded(
     }
     let args = build_view_args(cli, spec);
     let (mut ok, mut stdout, mut stderr) =
-        run_view_process(cli, &args, timeout, cancel, shutdown_cancel)?;
+        run_view_process(cli, &args, "manage view", timeout, cancel, shutdown_cancel)?;
     let unknown_flag = (stderr.contains("unknown flag") || stdout.contains("unknown flag"))
         && !stderr.contains("--hosts")
         && !stdout.contains("--hosts");
@@ -2192,7 +3103,14 @@ fn run_view_bounded(
             local_only: spec.local_only,
         };
         let fallback = build_view_args(cli, &fallback_spec);
-        (ok, stdout, stderr) = run_view_process(cli, &fallback, timeout, cancel, shutdown_cancel)?;
+        (ok, stdout, stderr) = run_view_process(
+            cli,
+            &fallback,
+            "manage view",
+            timeout,
+            cancel,
+            shutdown_cancel,
+        )?;
     }
     if !ok {
         let why = if !stderr.trim().is_empty() {
@@ -2215,7 +3133,12 @@ fn run_item_bounded(
     shutdown_cancel: &AtomicBool,
 ) -> Result<ItemAnswer, String> {
     let args = item_args(read);
-    let (ok, stdout, stderr) = run_view_process(cli, &args, timeout, cancel, shutdown_cancel)?;
+    let label = match read.kind {
+        ItemKind::Task => "task item read",
+        ItemKind::Decision => "decision item read",
+    };
+    let (ok, stdout, stderr) =
+        run_view_process(cli, &args, label, timeout, cancel, shutdown_cancel)?;
     if !ok {
         let why = if !stderr.trim().is_empty() {
             stderr.trim()
@@ -2249,6 +3172,7 @@ struct WorkerState {
     follower: BusFollower,
     next_read_id: u64,
     in_flight_reads: Vec<InFlightRead>,
+    pending_detail_item: Option<(ItemKind, String)>,
     /// Sequence numbers of detached in-flight reads whose markers were already cleared in
     /// `model` during `stop_all_feeds`, so their late completion messages are ignored without
     /// clobbering a later session's `load_error`.
@@ -2268,15 +3192,21 @@ struct WorkerState {
     active_want_fleet: bool,
     active_want_sessions: bool,
     active_want_work: bool,
+    active_tab_slice: Option<Slice>,
+    loaded_slices: HashSet<Slice>,
     work_known: bool,
-    /// `true` only after a work-slice read (`tasks`/`decisions`) has succeeded for the
-    /// current wanted span without error; cleared whenever work is unwanted/re-wanted or the
-    /// bus drops so `work.stale` never clears early before the refresh actually lands.
+    /// Monotonic generation bumped whenever work demand resets/re-wants or the bus drops,
+    /// so a late pre-unwant read or partial refresh can never clear `work.stale` prematurely.
+    work_want_gen: u64,
+    /// `true` only after a full `tasks+decisions` read issued at the current `work_want_gen`
+    /// has succeeded without error.
     work_fresh: bool,
     session_gen: u64,
     snap_gen: u64,
     last_published_body: Option<(Option<String>, Vec<String>, Vec<FleetAgent>)>,
+    last_published_offers: Option<HashMap<(String, String), AgentOffers>>,
     last_published_work: Option<FleetWork>,
+    last_published_panel_data: Option<FleetPanelData>,
     awaiting_bus_connected: bool,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
@@ -2301,6 +3231,12 @@ impl WorkerState {
     ) -> Self {
         let manager_cli = opts.cli.to_manager_cli().with_departed(true);
         let initial_backoff = opts.initial_backoff.max(Duration::from_millis(10));
+        let mut model = FleetModel::new();
+        // Keep closed tasks and answered decisions in `model.task_lines`/`decision_lines` so
+        // `select_task_line`/`select_decision_line` can fetch full item details for any item id
+        // regardless of the Fleet panel's local show-closed/show-answered UI toggles.
+        model.set_task_show_closed(true);
+        model.set_decisions_show_answered(true);
         Self {
             opts,
             manager_cli,
@@ -2310,10 +3246,11 @@ impl WorkerState {
             followers,
             shutdown_cancel,
             wake,
-            model: FleetModel::new(),
+            model,
             follower: BusFollower::new(),
             next_read_id: 0,
             in_flight_reads: Vec::new(),
+            pending_detail_item: None,
             detached_read_seqs: HashSet::new(),
             last_known_model: HashMap::new(),
             local_host: None,
@@ -2322,12 +3259,17 @@ impl WorkerState {
             active_want_fleet: false,
             active_want_sessions: false,
             active_want_work: false,
+            active_tab_slice: None,
+            loaded_slices: HashSet::new(),
             work_known: false,
+            work_want_gen: 0,
             work_fresh: false,
             session_gen: 0,
             snap_gen: 0,
             last_published_body: None,
+            last_published_offers: None,
             last_published_work: None,
+            last_published_panel_data: None,
             awaiting_bus_connected: false,
             reconnect_at: None,
             reconnect_delay: initial_backoff,
@@ -2370,6 +3312,53 @@ impl WorkerState {
                 .lock()
                 .expect("feed state mutex poisoned")
                 .in_flight_reads = self.in_flight_reads.len();
+        }
+    }
+
+    fn request_item_detail(&mut self, kind: ItemKind, id: &str) {
+        if !self.active_want_fleet || self.probing_local_host {
+            self.pending_detail_item = Some((kind, id.to_string()));
+            return;
+        }
+        let eff = match kind {
+            ItemKind::Task => {
+                if self.model.task_details.contains_key(id) {
+                    self.pending_detail_item = None;
+                    return;
+                }
+                let line_idx = self.model.task_lines.iter().position(|line| {
+                    matches!(line, TaskLine::Item { index } if self.model.view.tasks.get(*index).is_some_and(|t| t.id == id))
+                });
+                let Some(i) = line_idx else {
+                    self.pending_detail_item = Some((kind, id.to_string()));
+                    return;
+                };
+                self.pending_detail_item = None;
+                self.model.select_task_line(i)
+            }
+            ItemKind::Decision => {
+                if self.model.decision_details.contains_key(id) {
+                    self.pending_detail_item = None;
+                    return;
+                }
+                let line_idx = self.model.decision_lines.iter().position(|line| {
+                    matches!(line, DecisionLine::Item { index } if self.model.view.decisions.get(*index).is_some_and(|d| d.id == id))
+                });
+                let Some(i) = line_idx else {
+                    self.pending_detail_item = Some((kind, id.to_string()));
+                    return;
+                };
+                self.pending_detail_item = None;
+                self.model.select_decision_line(i)
+            }
+        };
+        self.dispatch_effect(eff);
+        self.sync_reads_busy();
+    }
+
+    fn flush_pending_detail_item(&mut self) {
+        if let Some((kind, id)) = self.pending_detail_item.clone() {
+            self.request_item_detail(kind, &id);
         }
     }
 
@@ -2517,17 +3506,25 @@ impl WorkerState {
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let work_want_gen = self.work_want_gen;
         let timeout = self.view_read_timeout();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let shutdown_bg = Arc::clone(&self.shutdown_cancel);
         let mut slices = vec![Slice::Agents];
-        if self.active_want_sessions {
+        if self.active_want_sessions || self.active_tab_slice == Some(Slice::Sessions) {
             slices.push(Slice::Sessions);
         }
-        if self.active_want_work && matches!(self.opts.host_filter, HostFilter::LocalOnly) {
-            slices.push(Slice::Tasks);
-            slices.push(Slice::Decisions);
+        if matches!(self.opts.host_filter, HostFilter::LocalOnly) {
+            if self.active_want_work {
+                slices.push(Slice::Tasks);
+                slices.push(Slice::Decisions);
+            }
+            if let Some(tab_slice) = self.active_tab_slice {
+                if !slices.contains(&tab_slice) {
+                    slices.push(tab_slice);
+                }
+            }
         }
         let slices_err = slices.clone();
         let spawned = thread::Builder::new()
@@ -2546,6 +3543,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     read_id,
                     session_gen,
+                    work_want_gen,
                     slices,
                     result,
                 });
@@ -2571,6 +3569,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     read_id,
                     session_gen,
+                    work_want_gen,
                     slices: slices_err,
                     result: Err(format!("could not spawn local probe thread: {err}")),
                 });
@@ -2586,11 +3585,14 @@ impl WorkerState {
         let local_only = self.local_only_view;
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let work_want_gen = self.work_want_gen;
         let timeout = self.view_read_timeout();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let shutdown_bg = Arc::clone(&self.shutdown_cancel);
         let read_for_thread = read.clone();
+        #[cfg(test)]
+        let post_notify_delay = self.opts.post_read_notify_delay;
         let spawned = thread::Builder::new()
             .name("wall-agents-view-read".to_string())
             .spawn(move || {
@@ -2607,11 +3609,16 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
                     read_id,
                     session_gen,
+                    work_want_gen,
                     read: read_for_thread,
                     result,
                 });
                 drop(ctrl);
                 cvar.notify_one();
+                #[cfg(test)]
+                if !post_notify_delay.is_zero() {
+                    thread::sleep(post_notify_delay);
+                }
             });
         match spawned {
             Ok(handle) => {
@@ -2632,6 +3639,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
                     read_id,
                     session_gen,
+                    work_want_gen,
                     read,
                     result: Err(format!("could not spawn view read thread: {err}")),
                 });
@@ -2893,6 +3901,11 @@ impl WorkerState {
     /// redundant wakes on no-op bus lines).
     fn publish_snapshot(&mut self, mark_confirmed: bool) -> bool {
         let (snap, body_changed) = self.project_snapshot();
+        let offers = project_agent_offers(&self.model.view);
+        let offers_changed = self.last_published_offers.as_ref() != Some(&offers);
+        if offers_changed {
+            self.last_published_offers = Some(offers.clone());
+        }
         let healthy = matches!(self.model.following, Follow::On)
             && !self.awaiting_bus_connected
             && self.model.load_error.is_none();
@@ -2904,6 +3917,17 @@ impl WorkerState {
         let work_changed = self.last_published_work.as_ref() != Some(&work);
         if work_changed {
             self.last_published_work = Some(work.clone());
+        }
+        let panel_data = project_fleet_panel_data(
+            &self.model.view,
+            &self.model.task_details,
+            &self.model.decision_details,
+            &self.loaded_slices,
+            self.model.load_error.as_deref(),
+        );
+        let panel_changed = self.last_published_panel_data.as_ref() != Some(&panel_data);
+        if panel_changed {
+            self.last_published_panel_data = Some(panel_data.clone());
         }
         let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -2918,9 +3942,17 @@ impl WorkerState {
                 state.down_since = None;
                 state.error = None;
             }
-            if body_changed || work_changed || newly_confirmed || cleared_outage {
+            if body_changed
+                || offers_changed
+                || work_changed
+                || panel_changed
+                || newly_confirmed
+                || cleared_outage
+            {
                 state.snapshot = Some(snap);
+                state.agent_offers = offers;
                 state.work = work;
+                state.panel_data = panel_data;
                 state.change_seq = state.change_seq.wrapping_add(1);
                 true
             } else {
@@ -2962,23 +3994,98 @@ impl WorkerState {
 
     fn desired_slices(&self) -> Vec<Slice> {
         let mut slices = vec![Slice::Agents];
-        if self.active_want_sessions {
+        if self.active_want_sessions || self.active_tab_slice == Some(Slice::Sessions) {
             slices.push(Slice::Sessions);
         }
         if self.active_want_work {
             slices.push(Slice::Tasks);
             slices.push(Slice::Decisions);
         }
+        if let Some(tab_slice) = self.active_tab_slice {
+            if !slices.contains(&tab_slice) {
+                slices.push(tab_slice);
+            }
+        }
         slices
+    }
+
+    fn record_loaded_slices(&mut self, slices: &[Slice]) {
+        if is_all_slices(slices) {
+            for s in Slice::ALL {
+                self.loaded_slices.insert(s);
+            }
+        } else {
+            for &s in slices {
+                self.loaded_slices.insert(s);
+            }
+        }
+    }
+
+    fn merge_missing_refresh(effect: ModelEffect, missing: Vec<Slice>) -> ModelEffect {
+        if missing.is_empty() {
+            return effect;
+        }
+        match effect {
+            ModelEffect::None => ModelEffect::Refresh {
+                slices: missing,
+                fresh: false,
+            },
+            ModelEffect::Refresh { mut slices, fresh } => {
+                if !is_all_slices(&slices) {
+                    for s in missing {
+                        if !slices.contains(&s) {
+                            slices.push(s);
+                        }
+                    }
+                }
+                ModelEffect::Refresh { slices, fresh }
+            }
+            ModelEffect::Batch(mut items) => {
+                let mut merged = false;
+                for item in &mut items {
+                    if let ModelEffect::Refresh { slices, .. } = item {
+                        if !is_all_slices(slices) {
+                            for &s in &missing {
+                                if !slices.contains(&s) {
+                                    slices.push(s);
+                                }
+                            }
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    items.push(ModelEffect::Refresh {
+                        slices: missing,
+                        fresh: false,
+                    });
+                }
+                ModelEffect::Batch(items)
+            }
+            other => ModelEffect::combine(
+                other,
+                ModelEffect::Refresh {
+                    slices: missing,
+                    fresh: false,
+                },
+            ),
+        }
     }
 
     fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
         self.active_want_work = false;
+        self.active_tab_slice = None;
+        self.loaded_slices.clear();
+        self.pending_detail_item = None;
         self.work_known = false;
+        self.work_want_gen = self.work_want_gen.wrapping_add(1);
         self.work_fresh = false;
+        self.last_published_offers = None;
         self.last_published_work = None;
+        self.last_published_panel_data = None;
         self.probing_local_host = false;
         self.local_only_view = false;
         self.awaiting_bus_connected = false;
@@ -3020,6 +4127,7 @@ impl WorkerState {
                     }
                 }
                 WorkerMsg::LocalProbeDone { .. }
+                | WorkerMsg::ActionDone { .. }
                 | WorkerMsg::BusLine(_, _)
                 | WorkerMsg::BusEnded(_, _) => {}
             }
@@ -3039,7 +4147,13 @@ impl WorkerState {
         }
     }
 
-    fn handle_demand(&mut self, want_fleet: bool, want_sessions: bool, want_work: bool) {
+    fn handle_demand(
+        &mut self,
+        want_fleet: bool,
+        want_sessions: bool,
+        want_work: bool,
+        wanted_tab_slice: Option<Slice>,
+    ) {
         if !want_fleet {
             if self.active_want_fleet {
                 self.stop_all_feeds(true, false);
@@ -3053,11 +4167,16 @@ impl WorkerState {
             self.active_want_fleet = true;
             self.active_want_sessions = want_sessions;
             self.active_want_work = want_work;
+            self.active_tab_slice = wanted_tab_slice;
+            self.loaded_slices.clear();
+            self.work_want_gen = self.work_want_gen.wrapping_add(1);
             self.work_fresh = false;
             self.session_gen = self.session_gen.wrapping_add(1);
             self.snap_gen = 0;
             self.last_published_body = None;
+            self.last_published_offers = None;
             self.last_published_work = None;
+            self.last_published_panel_data = None;
             self.probing_local_host = false;
             self.local_only_view = false;
             self.awaiting_bus_connected = false;
@@ -3110,13 +4229,29 @@ impl WorkerState {
 
         let sessions_changed = want_sessions != self.active_want_sessions;
         let work_changed = want_work != self.active_want_work;
-        if sessions_changed || work_changed {
+        let tab_changed = wanted_tab_slice != self.active_tab_slice;
+        if sessions_changed || work_changed || tab_changed {
+            let prev_tab = self.active_tab_slice;
             self.active_want_sessions = want_sessions;
             self.active_want_work = want_work;
+            self.active_tab_slice = wanted_tab_slice;
             if work_changed {
-                // Keep `stale = true` both when unwanting and while re-wanted work is still
-                // refreshing so an unrelated agents-only publish never clears `stale` early.
+                // Bump `work_want_gen` and clear `work_fresh` both when unwanting and while
+                // re-wanted work is still refreshing so a late pre-unwant read or an unrelated
+                // agents-only publish never clears `stale` early.
+                self.work_want_gen = self.work_want_gen.wrapping_add(1);
                 self.work_fresh = false;
+                if !want_work {
+                    self.loaded_slices.remove(&Slice::Tasks);
+                    self.loaded_slices.remove(&Slice::Decisions);
+                }
+            }
+            if tab_changed {
+                if let Some(old_slice) = prev_tab {
+                    if old_slice != Slice::Sessions || !want_sessions {
+                        self.loaded_slices.remove(&old_slice);
+                    }
+                }
             }
             if sessions_changed {
                 self.sessions_loaded = false;
@@ -3125,10 +4260,16 @@ impl WorkerState {
                 if !want_sessions {
                     self.pending_restart_follows = false;
                     self.stop_transcript_followers();
+                    if self.active_tab_slice != Some(Slice::Sessions) {
+                        self.loaded_slices.remove(&Slice::Sessions);
+                    }
                 }
             }
             let eff = self.model.set_wanted_slices(self.desired_slices());
-            if work_changed && !want_work && self.model.has_view && self.publish_snapshot(false) {
+            if (work_changed && !want_work || tab_changed)
+                && self.model.has_view
+                && self.publish_snapshot(false)
+            {
                 (self.wake)();
             }
             if !self.probing_local_host {
@@ -3192,6 +4333,7 @@ impl WorkerState {
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
+                        self.work_want_gen = self.work_want_gen.wrapping_add(1);
                         self.work_fresh = false;
                         self.retry_read_at = None;
                         self.record_bus_outage("waiting for the agent bus".to_string());
@@ -3234,6 +4376,7 @@ impl WorkerState {
                     return;
                 }
                 self.retry_read_at = None;
+                self.work_want_gen = self.work_want_gen.wrapping_add(1);
                 self.work_fresh = false;
                 self.feed_state
                     .lock()
@@ -3255,6 +4398,7 @@ impl WorkerState {
             WorkerMsg::LocalProbeDone {
                 read_id,
                 session_gen,
+                work_want_gen,
                 slices: probe_slices,
                 result,
             } => {
@@ -3288,23 +4432,28 @@ impl WorkerState {
                         if matches!(self.opts.host_filter, HostFilter::LocalOnly) {
                             // The local-only probe fetched `probe_slices` (not whatever slices
                             // were turned on while the probe was in flight). Apply it using the
-                            // exact issued `probe_slices`, then refresh any newly wanted slices
-                            // the probe did not carry.
+                            // exact issued `probe_slices`, then merge any newly wanted slices
+                            // into a single Refresh effect so none are dropped.
                             let had_work = is_all_slices(&probe_slices)
                                 || probe_slices.contains(&Slice::Tasks)
                                 || probe_slices.contains(&Slice::Decisions);
+                            let had_both_work = is_all_slices(&probe_slices)
+                                || (probe_slices.contains(&Slice::Tasks)
+                                    && probe_slices.contains(&Slice::Decisions));
                             let had_sessions = is_all_slices(&probe_slices)
                                 || probe_slices.contains(&Slice::Sessions);
                             let mut follow_eff = if let Some(read) =
                                 self.model.begin_refresh_with(&probe_slices, false)
                             {
                                 let next = self.model.full_read_done(&read, Ok(view), Utc::now());
-                                if had_work {
-                                    if self.model.view.tasks_error.is_empty()
-                                        || self.model.view.decisions_error.is_empty()
-                                    {
-                                        self.work_known = true;
-                                    }
+                                self.record_loaded_slices(&probe_slices);
+                                if had_work
+                                    && (self.model.view.tasks_error.is_empty()
+                                        || self.model.view.decisions_error.is_empty())
+                                {
+                                    self.work_known = true;
+                                }
+                                if had_both_work && work_want_gen == self.work_want_gen {
                                     self.work_fresh = self.active_want_work
                                         && self.model.view.tasks_error.is_empty()
                                         && self.model.view.decisions_error.is_empty();
@@ -3320,15 +4469,7 @@ impl WorkerState {
                                     !is_all_slices(&probe_slices) && !probe_slices.contains(s)
                                 })
                                 .collect();
-                            if !missing.is_empty() {
-                                follow_eff = ModelEffect::combine(
-                                    follow_eff,
-                                    ModelEffect::Refresh {
-                                        slices: missing,
-                                        fresh: false,
-                                    },
-                                );
-                            }
+                            follow_eff = Self::merge_missing_refresh(follow_eff, missing);
                             let mut should_wake = self.drain_model_messages();
                             should_wake |= self.publish_snapshot(true);
                             if had_sessions && self.active_want_sessions {
@@ -3345,6 +4486,7 @@ impl WorkerState {
                                 self.schedule_reconnect();
                             }
                             self.dispatch_effect(follow_eff);
+                            self.flush_pending_detail_item();
                         } else {
                             if let Err(why) = self.start_bus_stream() {
                                 self.model.following = Follow::Ended(why.clone());
@@ -3372,6 +4514,7 @@ impl WorkerState {
             WorkerMsg::FullReadDone {
                 read_id,
                 session_gen,
+                work_want_gen,
                 read,
                 result,
             } => {
@@ -3395,17 +4538,27 @@ impl WorkerState {
                 let had_work = is_all_slices(&read.slices)
                     || read.slices.contains(&Slice::Tasks)
                     || read.slices.contains(&Slice::Decisions);
+                let had_both_work = is_all_slices(&read.slices)
+                    || (read.slices.contains(&Slice::Tasks)
+                        && read.slices.contains(&Slice::Decisions));
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
-                    if had_work {
-                        if self.model.view.tasks_error.is_empty()
-                            || self.model.view.decisions_error.is_empty()
-                        {
-                            self.work_known = true;
-                        }
+                    self.record_loaded_slices(&read.slices);
+                    if had_work
+                        && (self.model.view.tasks_error.is_empty()
+                            || self.model.view.decisions_error.is_empty())
+                    {
+                        self.work_known = true;
+                    }
+                    if had_both_work && work_want_gen == self.work_want_gen {
                         self.work_fresh = self.active_want_work
                             && self.model.view.tasks_error.is_empty()
                             && self.model.view.decisions_error.is_empty();
+                    } else if had_work
+                        && (!self.model.view.tasks_error.is_empty()
+                            || !self.model.view.decisions_error.is_empty())
+                    {
+                        self.work_fresh = false;
                     }
                     self.retry_read_at = None;
                     self.retry_read_delay = self.initial_backoff();
@@ -3418,6 +4571,7 @@ impl WorkerState {
                     if should_wake {
                         (self.wake)();
                     }
+                    self.flush_pending_detail_item();
                 } else {
                     if had_work {
                         self.work_fresh = false;
@@ -3493,6 +4647,23 @@ impl WorkerState {
                 }
                 self.dispatch_effect(eff);
                 self.sync_reads_busy();
+            }
+            WorkerMsg::ActionDone { refresh_slices } => {
+                if !self.active_want_fleet || self.probing_local_host || refresh_slices.is_empty() {
+                    return;
+                }
+                let wanted = self.desired_slices();
+                let to_refresh: Vec<Slice> = refresh_slices
+                    .into_iter()
+                    .filter(|s| wanted.contains(s))
+                    .collect();
+                if !to_refresh.is_empty() {
+                    self.dispatch_effect(ModelEffect::Refresh {
+                        slices: to_refresh,
+                        fresh: true,
+                    });
+                    self.sync_reads_busy();
+                }
             }
         }
     }
@@ -3690,30 +4861,44 @@ impl WorkerState {
                     old.stop();
                 }
             }
-            WorkerCmd::Manage { action, target } => {
+            WorkerCmd::RunAction {
+                label,
+                args,
+                refresh_slices,
+            } => {
                 let cli = self.opts.cli.clone();
                 let inbox = Arc::clone(&self.inbox);
+                let control = Arc::clone(&self.control);
                 let wake = Arc::clone(&self.wake);
                 let spawned = thread::Builder::new()
-                    .name("wall-agent-manage".to_string())
+                    .name("wall-fleet-action".to_string())
                     .spawn(move || {
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                         let result = cli
-                            .run(&[action.as_str(), target.as_str()])
+                            .run(&arg_refs)
                             .map(|out| String::from_utf8_lossy(&out).into_owned());
+                        let ok = result.is_ok();
                         inbox
                             .lock()
                             .expect("agents inbox mutex poisoned")
                             .events
-                            .push_back(WorkerEvent::Managed {
-                                action,
-                                target,
-                                result,
-                            });
+                            .push_back(WorkerEvent::ActionFinished { label, result });
+                        if ok && !refresh_slices.is_empty() {
+                            let (lock, cvar) = &*control;
+                            let mut ctrl =
+                                lock.lock().expect("agents worker control mutex poisoned");
+                            ctrl.internal
+                                .push_back(WorkerMsg::ActionDone { refresh_slices });
+                            cvar.notify_one();
+                        }
                         wake();
                     });
                 if let Err(err) = spawned {
-                    log::warn!("wall.agent.manage: no thread to run agent on: {err}");
+                    log::warn!("fleet action: no thread to run agent on: {err}");
                 }
+            }
+            WorkerCmd::ReadItemDetail { kind, id } => {
+                self.request_item_detail(kind, &id);
             }
             WorkerCmd::SetHostFilter(filter) => {
                 if self.opts.host_filter == filter {
@@ -3798,11 +4983,13 @@ impl WorkerState {
             if ctrl.want_fleet != self.active_want_fleet
                 || ctrl.want_sessions != self.active_want_sessions
                 || ctrl.want_work != self.active_want_work
+                || ctrl.wanted_tab_slice != self.active_tab_slice
             {
                 return WorkItem::Demand {
                     want_fleet: ctrl.want_fleet,
                     want_sessions: ctrl.want_sessions,
                     want_work: ctrl.want_work,
+                    wanted_tab_slice: ctrl.wanted_tab_slice,
                 };
             }
             if let Some(msg) = ctrl.internal.pop_front() {
@@ -3879,7 +5066,8 @@ fn run_agents_worker(
                 want_fleet,
                 want_sessions,
                 want_work,
-            } => state.handle_demand(want_fleet, want_sessions, want_work),
+                wanted_tab_slice,
+            } => state.handle_demand(want_fleet, want_sessions, want_work, wanted_tab_slice),
             WorkItem::Internal(msg) => state.handle_internal(*msg),
             WorkItem::Command(cmd) => state.handle_cmd(cmd),
             WorkItem::Reconnect => state.handle_reconnect(),
@@ -4001,6 +5189,7 @@ mod tests {
             initial_backoff: Duration::from_millis(40),
             max_backoff: Duration::from_millis(80),
             view_read_timeout: VIEW_READ_TIMEOUT,
+            ..WallAgentsOptions::default()
         }
     }
 
@@ -4242,12 +5431,13 @@ mod tests {
 
         for bad in [
             "wall.agent.manage",
-            "wall.agent.manage shutdown lead",
-            "wall.agent.manage cleanup --all",
+            "wall.agent.manage cleanup lead@laptop-2",
+            "wall.agent.cleanup --all",
+            "wall.agent.revive",
         ] {
             assert!(agents.run_verb(&mut wall, bad).is_err(), "{bad}");
         }
-        let asked = agents.run_verb(&mut wall, "wall.agent.manage cleanup lead@laptop-2");
+        let asked = agents.run_verb(&mut wall, "wall.agent.cleanup lead@laptop-2");
         assert!(!asked.is_err(), "{asked:?}");
         assert!(
             wait_until(STUB_WAIT, || {
@@ -4257,7 +5447,7 @@ mod tests {
             "notice: {:?}",
             wall.notice()
         );
-        let _ = agents.run_verb(&mut wall, "wall agent manage revive old-helper");
+        let _ = agents.run_verb(&mut wall, "wall agent revive old-helper");
         assert!(
             wait_until(STUB_WAIT, || {
                 let _ = agents.pump(&mut wall, 0.0);
@@ -5451,6 +6641,11 @@ mod tests {
             }
             let mut actual_snap = wall_new.bus_snapshot().cloned().expect("bus snapshot");
             actual_snap.gen = expected_snap.gen;
+            // `offers` is projected from `agent-manager-core::commands::agent_offers` (added in
+            // monolith1-t8, absent in the historical `de85497e` export-fold oracle).
+            for a in &mut actual_snap.agents {
+                a.offers = None;
+            }
             assert_eq!(actual_snap.host, expected_snap.host, "{label}: host");
             assert_eq!(actual_snap.agents, expected_snap.agents, "{label}: agents");
             assert_eq!(
@@ -7806,6 +9001,365 @@ mod tests {
             let _ = agents.pump(&mut wall, 0.0);
             agents.is_idle()
         }));
+        agents.shutdown();
+    }
+
+    /// Deterministic regression test for the `in_flight_reads` thread-teardown race: holding the
+    /// read thread alive for 80ms AFTER it calls `cvar.notify_one()` forces `handle.is_finished()`
+    /// to be `false` when the worker wakes. `finish_in_flight_read(read_id)` must still join that
+    /// thread and clear `in_flight_reads` to 0 before the worker sleeps on `cvar.wait()`.
+    #[test]
+    fn completing_read_joins_thread_deterministically_even_when_teardown_lags_notify() {
+        let scratch = Scratch::new("read-join-race");
+        let stub = scratch.0.join("agent");
+        let view_agents = scratch.0.join("view-agents.json");
+        let events = scratch.0.join("events.jsonl");
+
+        fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{}' ;;\n\
+                   events) exec tail -n +1 -f '{}' ;;\n\
+                 esac\n",
+                view_agents.display(),
+                events.display(),
+            ),
+        );
+
+        let mut opts = fast_fleet_options(&stub);
+        opts.post_read_notify_delay = Duration::from_millis(80);
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+
+        assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2").is_some()
+                    && agents.feed_state.lock().unwrap().in_flight_reads == 0
+            }),
+            "in_flight_reads must deterministically return to 0 even when thread exit lags notify_one"
+        );
+        agents.shutdown();
+    }
+
+    /// Every first-class fleet/agent/task/decision/friction verb runs the expected `agent` CLI
+    /// arguments, `wall.decision.answer` stages `agent decide answer` through `agent stage -- ...`
+    /// (never directly), and retired `wall.agent.manage` is refused (zero aliases).
+    #[test]
+    fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
+        let scratch = Scratch::new("fleet-verbs");
+        let calls_file = scratch.0.join("calls.log");
+        let stub = scratch.0.join("agent");
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho \"ok: $*\"\n",
+                calls_file.display()
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(
+            WallAgentsOptions {
+                cli: AgentCli::shell_script(&stub),
+                ..WallAgentsOptions::default()
+            },
+            Arc::new(|| {}),
+        );
+
+        // Retired alias and malformed forms must fail without invoking the CLI.
+        for bad in [
+            "wall.agent.manage approve lead@laptop-2",
+            "wall.agent.approve",
+            "wall.agent.deny --all",
+            "wall.task.claim",
+            "wall.task.update monolith1-t8",
+            "wall.decision.answer monolith1-d17",
+            "wall.friction.resolve 14",
+            "wall.fleet.prune 0",
+            "wall.fleet.untrack",
+            "wall.fleet.track",
+        ] {
+            assert!(
+                agents.run_verb(&mut wall, bad).is_err(),
+                "should fail: {bad}"
+            );
+        }
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "wall.agent.approve coder@laptop-2",
+                "approve coder@laptop-2",
+            ),
+            ("wall.agent.deny coder@laptop-2", "deny coder@laptop-2"),
+            ("wall.agent.resume coder@laptop-2", "resume coder@laptop-2"),
+            ("wall.agent.revive coder@laptop-2", "revive coder@laptop-2"),
+            (
+                "wall.agent.cleanup coder@laptop-2",
+                "cleanup coder@laptop-2",
+            ),
+            ("wall.task.claim monolith1-t8", "task claim -- monolith1-t8"),
+            (
+                "wall.task.update monolith1-t8 --state review --note \"ready\"",
+                "task update --state=review --note=ready -- monolith1-t8",
+            ),
+            (
+                "wall.task.done monolith1-t8 --note \"landed\"",
+                "task done --note=landed -- monolith1-t8",
+            ),
+            (
+                "wall.decision.answer monolith1-d17 --option A \"Option A stands\"",
+                "stage -- agent decide answer --option=A -- monolith1-d17 'Option A stands'",
+            ),
+            (
+                "wall.friction.resolve 14 \"joined read thread\"",
+                "friction resolve 14 --note joined read thread",
+            ),
+            ("wall.fleet.backup", "manage backup"),
+            ("wall.fleet.prune 14", "manage prune --older-than 14d"),
+            ("wall.fleet.untrack agy:sess-1", "manage untrack agy:sess-1"),
+            ("wall.fleet.track agy:sess-1", "manage track agy:sess-1"),
+        ];
+
+        for (i, (verb, expected_argv)) in cases.iter().enumerate() {
+            let reply = agents.run_verb(&mut wall, verb);
+            assert!(!reply.is_err(), "verb {verb} failed: {reply:?}");
+            let expected_count = i + 1;
+            assert!(
+                wait_until(STUB_WAIT, || {
+                    let _ = agents.pump(&mut wall, 0.0);
+                    fs::read_to_string(&calls_file)
+                        .unwrap_or_default()
+                        .lines()
+                        .count()
+                        >= expected_count
+                }),
+                "verb {verb} never ran stub"
+            );
+            let logged = fs::read_to_string(&calls_file).unwrap_or_default();
+            let last_line = logged.lines().last().unwrap_or_default();
+            assert!(
+                last_line.contains(expected_argv),
+                "verb {verb}: expected argv containing `{expected_argv}`, got `{last_line}`"
+            );
+            assert!(
+                !last_line.starts_with("decide answer"),
+                "wall.decision.answer must stage via `agent stage -- ...`, never run directly"
+            );
+        }
+        assert!(
+            wall.fleet_data().last_action_output.is_some(),
+            "last action output should be surfaced on wall.fleet_data()"
+        );
+        agents.shutdown();
+    }
+
+    /// Per-tab slices (`sessions`, `friction`, `history`, `data`, `usage`) are requested ONLY
+    /// while that tab is open in the docked Fleet panel, and closing the panel (`wall.fleet.close`)
+    /// returns the wall to zero child processes even while the topbar badge is visible.
+    #[test]
+    fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
+        let scratch = Scratch::new("fleet-tab-slices");
+        let stub = scratch.0.join("agent");
+        let view_full = scratch.0.join("view-full.json");
+        let events = scratch.0.join("events.jsonl");
+        let argv_log = scratch.0.join("argv.log");
+
+        fs::write(
+            &view_full,
+            serde_json::json!({
+                "at": "2026-12-05T09:00:00Z",
+                "host": "laptop-2",
+                "tasks_host": "monolith1",
+                "hosts": [{
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents", "sessions", "friction", "history", "data", "usage"],
+                    "agents": [{
+                        "name": "coder",
+                        "backend": "claude",
+                        "session": "coder",
+                        "namespace": "agents",
+                        "created_at": "2026-12-05T08:00:00Z",
+                        "live": true,
+                        "attached": true,
+                        "status": "waiting",
+                        "tool": "Bash"
+                    }],
+                    "sessions": [{
+                        "session_id": "sess-99",
+                        "harness": "agy",
+                        "state": "running",
+                        "agent": "coder",
+                        "project": "glyph3d-rs",
+                        "title": "Fleet test",
+                        "mtime": "2026-12-05T08:59:00Z",
+                        "size": 2048
+                    }],
+                    "friction": [{
+                        "id": 7,
+                        "kind": "bug",
+                        "status": "open",
+                        "summary": "Tab slice test",
+                        "votes": 2,
+                        "created_at": "2026-12-05T08:50:00Z"
+                    }],
+                    "history": [{
+                        "at": "2026-12-05T08:55:00Z",
+                        "agent": "coder",
+                        "command": ["agent", "list"],
+                        "exit_code": 0,
+                        "duration_ms": 12
+                    }],
+                    "data": {
+                        "total_bytes": 1024,
+                        "sessions_bytes": 1024
+                    },
+                    "usage": {
+                        "fresh": true
+                    }
+                }],
+                "tasks": [{
+                    "id": "monolith1-t8",
+                    "title": "Docked Fleet panel",
+                    "state": "in_progress",
+                    "priority": 1,
+                    "owner": "coder@laptop-2",
+                    "source": "glyph3d-rs",
+                    "updated_at": "2026-12-05T08:55:00Z"
+                }],
+                "decisions": [{
+                    "id": "monolith1-d17",
+                    "item_id": "monolith1-t8",
+                    "kind": "design",
+                    "blocking": true,
+                    "question": "Badge rule?",
+                    "status": "open"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&events, "{\"kind\":\"connected\"}\n").unwrap();
+        fs::write(&argv_log, "").unwrap();
+
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}}\" in\n\
+                   manage) cat '{vf}' ;;\n\
+                   events) exec tail -n +1 -f '{events}' ;;\n\
+                 esac\n",
+                log = argv_log.display(),
+                vf = view_full.display(),
+                events = events.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // Topbar badge visible while idle: ZERO child processes.
+        agents.set_topbar_badge_shown(true);
+        let _ = agents.pump(&mut wall, 0.0);
+        thread::sleep(Duration::from_millis(60));
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(agents.is_idle());
+        assert!(fs::read_to_string(&argv_log).unwrap().trim().is_empty());
+
+        // Open Tasks tab: requests tasks+decisions+agents, NOT sessions/friction/history/data/usage.
+        assert!(!wall.run("wall.fleet.open tasks").is_err());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let _ = agents.pump(&mut wall, 0.0);
+                wall.fleet_work()
+                    .is_some_and(|w| w.known && !w.stale && w.open_decisions().len() == 1)
+                    && agents.feed_state.lock().unwrap().in_flight_reads == 0
+            }),
+            "work={:?} feed_err={:?} argv={:?}",
+            wall.fleet_work(),
+            agents.feed_state.lock().unwrap().error,
+            fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        let log_has_only_slice = |log: &str, name: &str| -> bool {
+            log.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                while let Some(w) = words.next() {
+                    if w == "--only" {
+                        if let Some(csv) = words.next() {
+                            if csv.split(',').any(|s| s == name) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            })
+        };
+
+        let log_tasks = fs::read_to_string(&argv_log).unwrap();
+        for excluded in ["sessions", "friction", "history", "data", "usage"] {
+            assert!(
+                !log_has_only_slice(&log_tasks, excluded),
+                "slice `{excluded}` must not be requested while only Tasks tab is open:\n{log_tasks}"
+            );
+        }
+        // Projected AgentOffers should be present on the waiting agent in `wall.bus_snapshot()`.
+        let waiting_agent = wall_core::bus::find_bus_agent(wall.bus_snapshot(), "coder@laptop-2")
+            .expect("waiting agent present");
+        let offers = waiting_agent
+            .offers
+            .as_ref()
+            .expect("AgentOffers projected onto AgentRecord");
+        assert!(offers.approve.ready);
+        assert!(offers.deny.ready);
+
+        // Open each non-work tab in turn and verify its slice is requested ONLY once opened.
+        for (tab, slice_name) in [
+            ("sessions", "sessions"),
+            ("friction", "friction"),
+            ("history", "history"),
+            ("data", "data"),
+            ("usage", "usage"),
+        ] {
+            let before = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                !log_has_only_slice(&before, slice_name),
+                "slice `{slice_name}` requested before opening tab `{tab}`:\n{before}"
+            );
+            assert!(!wall.run(format!("wall.fleet.open {tab}")).is_err());
+            assert!(
+                wait_until(STUB_WAIT, || {
+                    let _ = agents.pump(&mut wall, 0.0);
+                    let cur = fs::read_to_string(&argv_log).unwrap_or_default();
+                    log_has_only_slice(&cur, slice_name)
+                        && agents.feed_state.lock().unwrap().in_flight_reads == 0
+                }),
+                "tab `{tab}` should request slice `{slice_name}`"
+            );
+        }
+
+        // Close Fleet panel while topbar badge stays visible: zero child processes, last known
+        // decision count preserved with `stale = true` (monolith1-d17 option A).
+        assert!(!wall.run("wall.fleet.close").is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            agents.is_idle()
+        }));
+        let work_after = wall.fleet_work().expect("last work preserved");
+        assert!(work_after.known);
+        assert!(work_after.stale);
+        assert_eq!(work_after.open_decisions().len(), 1);
         agents.shutdown();
     }
 }

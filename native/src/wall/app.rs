@@ -2371,6 +2371,7 @@ impl App {
                     agents.sync_sessions(sessions);
                 }
             }
+            agents.set_topbar_badge_shown(!wall.fullscreen().active());
             agents_changed = agents.pump(wall, now_ms);
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
@@ -2378,6 +2379,8 @@ impl App {
             if agents_changed {
                 agents_ui_relevant = wall.store().sidebar().open
                     || wall.palette_open()
+                    || wall.fleet_panel().open
+                    || !wall.fullscreen().active()
                     || agents.has_open_views(wall);
             }
         }

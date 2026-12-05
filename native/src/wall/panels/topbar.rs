@@ -44,6 +44,11 @@ const BTN_BG_LIVE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x26, 0x10);
 const BTN_BORDER_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xb4, 0x5a);
 const BTN_FG_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf6, 0xcf, 0x8f);
 
+/// Dimmed amber for a stale open-decision badge (`monolith1-d17` option A).
+const BTN_BG_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x1a, 0x12);
+const BTN_BORDER_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x56, 0x32);
+const BTN_FG_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0xa6, 0x8c, 0x5c);
+
 const NAME_BG: egui::Color32 = egui::Color32::from_rgb(0x0f, 0x13, 0x1b);
 const NAME_BORDER: egui::Color32 = egui::Color32::from_rgb(0x22, 0x28, 0x34);
 const NAME_FG: egui::Color32 = egui::Color32::from_rgb(0x9a, 0xa3, 0xb2);
@@ -80,6 +85,12 @@ pub struct TopbarInput<'a> {
     pub palette_open: bool,
     /// True while the sidebar panel is open.
     pub sidebar_open: bool,
+    /// True while the docked Fleet panel is open.
+    pub fleet_open: bool,
+    /// Last known open-decision count (`None` before the first work read; `monolith1-d17` A).
+    pub open_decisions: Option<usize>,
+    /// True when `open_decisions` is stale (for example while the agent feed is idle or down).
+    pub decisions_stale: bool,
     /// True while the `termd` status window is open.
     pub status_open: bool,
     /// True while the settings panel is open.
@@ -108,6 +119,9 @@ impl Default for TopbarInput<'static> {
             notice_width: 0.0,
             palette_open: false,
             sidebar_open: false,
+            fleet_open: false,
+            open_decisions: None,
+            decisions_stale: false,
             status_open: false,
             settings_open: false,
             help_open: false,
@@ -200,6 +214,10 @@ pub fn show(
 
     let find_label = format!("find {find_chord}");
     let list_label = format!("list {list_chord}");
+    let fleet_label = match input.open_decisions {
+        Some(n) if n > 0 => format!("decisions {n}"),
+        _ => "fleet".to_string(),
+    };
     let status_label = format!("status {status_chord}");
     let palette_verb = if input.palette_verb.trim().is_empty() {
         DEFAULT_PALETTE_VERB
@@ -218,6 +236,7 @@ pub fn show(
         "fit all",
         &find_label,
         &list_label,
+        &fleet_label,
         &status_label,
         "settings",
         "?",
@@ -321,6 +340,36 @@ pub fn show(
                 state.button_rects.insert("sidebar", sb_r);
                 if sb_clicked {
                     out.push("wall.sidebar toggle".to_owned());
+                }
+
+                let has_open_decisions = input.open_decisions.is_some_and(|n| n > 0);
+                let fleet_style = if input.fleet_open {
+                    ButtonStyle::Open
+                } else if has_open_decisions {
+                    if input.decisions_stale {
+                        ButtonStyle::WarnStale
+                    } else {
+                        ButtonStyle::Live
+                    }
+                } else {
+                    ButtonStyle::Idle
+                };
+                let fleet_tip = if has_open_decisions && input.decisions_stale {
+                    "Open decisions (last known count, dimmed while stale; click to open Fleet Decisions)"
+                } else if has_open_decisions {
+                    "Open decisions — click to open Fleet Decisions"
+                } else {
+                    "Fleet tasks, decisions, sessions, friction, history, data, usage"
+                };
+                let (fleet_clicked, fleet_r) =
+                    draw_topbar_button_styled(ui, &fleet_label, fleet_style, fleet_tip);
+                state.button_rects.insert("fleet", fleet_r);
+                if fleet_clicked {
+                    if has_open_decisions {
+                        out.push("wall.fleet.open decisions".to_owned());
+                    } else {
+                        out.push("wall.fleet toggle".to_owned());
+                    }
                 }
 
                 let (st_clicked, st_r) = draw_topbar_button_with_rect(
@@ -486,8 +535,10 @@ enum ButtonStyle {
     Idle,
     /// Its panel is open.
     Open,
-    /// The wall runs live (the mode button).
+    /// The wall runs live (the mode button) or fresh open-decision badge.
     Live,
+    /// Dimmed amber for a stale open-decision badge (`monolith1-d17` option A).
+    WarnStale,
 }
 
 fn draw_topbar_button_with_rect(
@@ -529,6 +580,16 @@ fn draw_topbar_button_styled(
                 BTN_BG_LIVE,
                 BTN_BORDER_LIVE,
                 if hovered { BTN_FG_HOVER } else { BTN_FG_LIVE },
+            )
+        } else if style == ButtonStyle::WarnStale {
+            (
+                BTN_BG_WARN_STALE,
+                BTN_BORDER_WARN_STALE,
+                if hovered {
+                    BTN_FG_HOVER
+                } else {
+                    BTN_FG_WARN_STALE
+                },
             )
         } else if style == ButtonStyle::Open {
             (BTN_BG_ACTIVE, BTN_BORDER_ACTIVE, BTN_FG_ACTIVE)
@@ -763,11 +824,59 @@ mod tests {
                 "wall.fit",
                 "wall.palette toggle",
                 "wall.sidebar toggle",
+                "wall.fleet toggle",
                 "wall.status toggle",
                 "wall.settings toggle",
                 "wall.help toggle",
             ]
         );
+    }
+
+    #[test]
+    fn open_decision_badge_emits_fleet_open_decisions_and_hides_in_fullscreen() {
+        let ctx = make_ctx();
+        let mut state = TopbarState::default();
+        let fresh_input = TopbarInput {
+            wall_name: "agents-wall",
+            open_decisions: Some(2),
+            decisions_stale: false,
+            ..TopbarInput::default()
+        };
+        let mut verbs = Vec::new();
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &fresh_input, &mut verbs);
+        });
+        let badge_rect = *state
+            .button_rects
+            .get("fleet")
+            .expect("fleet/decisions badge rect");
+        let clicked = click_at(&ctx, &mut state, &fresh_input, badge_rect);
+        assert_eq!(clicked, vec!["wall.fleet.open decisions"]);
+
+        // Stale count still renders the badge and opens decisions on click (d17 option A).
+        let stale_input = TopbarInput {
+            decisions_stale: true,
+            ..fresh_input
+        };
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let _ = show(ctx, &mut state, &stale_input, &mut verbs);
+        });
+        let stale_rect = *state.button_rects.get("fleet").expect("stale badge rect");
+        assert_eq!(
+            click_at(&ctx, &mut state, &stale_input, stale_rect),
+            vec!["wall.fleet.open decisions"]
+        );
+
+        // Fullscreen hides the topbar and its badge completely.
+        let fs_input = TopbarInput {
+            fullscreen: true,
+            ..stale_input
+        };
+        let _ = run_headless(&ctx, raw_with_viewport(1600.0, 900.0), |ctx| {
+            let out = show(ctx, &mut state, &fs_input, &mut verbs);
+            assert!(out.bar_rect.is_none());
+        });
+        assert!(state.button_rects.is_empty());
     }
 
     /// Click the centre of `rect`: press, then release.

@@ -354,6 +354,8 @@ pub struct MenuAgent {
     /// Its status word (`idle`, `processing`, `waiting`, `ended`, ...): what
     /// its management rows offer ([`agent_manage_items`]).
     pub status: String,
+    /// Manager-computed action offers (when present, governs which actions are offered).
+    pub offers: Option<crate::fleet::AgentOffers>,
 }
 
 /// Wall snapshot state read by [`menu_items`].
@@ -553,25 +555,52 @@ fn agent_on<'a>(id: &str, state: &'a MenuState) -> Option<&'a MenuAgent> {
         .find(|a| a.on_wall.as_deref() == Some(id))
 }
 
-/// What managing an agent offers, by its status, each run through `agent`
-/// (`wall.agent.manage <action> <target>`): a prompt it waits on answered
-/// yes or no, an ended one revived (on its conversation, re-briefed) or
-/// resumed, and any one cleaned up (stopped, its record deleted), held
-/// like a close.
+/// What managing an agent offers, by its manager offers (falling back to status
+/// when offers were not projected), each run as a first-class `wall.agent.<action> <target>`
+/// verb: a prompt it waits on answered yes or no, an ended one revived (on its
+/// conversation, re-briefed) or resumed, and any eligible one cleaned up (stopped,
+/// its record deleted), held like a close.
 pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
-    let manage = |what: &str| verb(["wall.agent.manage", what, &agent.target]);
+    let action_verb = |what: &str| vec![format!("wall.agent.{what}"), agent.target.clone()];
     let chip = |what: &str, label: &str| ChoiceOption {
         id: what.to_owned(),
         label: label.to_owned(),
-        verb: Some(manage(what)),
+        verb: Some(action_verb(what)),
         on: false,
         custom: false,
     };
     let mut items = Vec::new();
-    let options = match agent.status.as_str() {
-        "waiting" => vec![chip("approve", "approve"), chip("deny", "deny")],
-        "ended" => vec![chip("revive", "revive"), chip("resume", "resume")],
-        _ => Vec::new(),
+    let mut options = Vec::new();
+    let cleanup_ready = match &agent.offers {
+        Some(offers) => {
+            if offers.approve.ready {
+                options.push(chip("approve", "approve"));
+            }
+            if offers.deny.ready {
+                options.push(chip("deny", "deny"));
+            }
+            if offers.revive.ready {
+                options.push(chip("revive", "revive"));
+            }
+            if offers.resume.ready {
+                options.push(chip("resume", "resume"));
+            }
+            offers.cleanup.ready
+        }
+        None => {
+            match agent.status.as_str() {
+                "waiting" => {
+                    options.push(chip("approve", "approve"));
+                    options.push(chip("deny", "deny"));
+                }
+                "ended" => {
+                    options.push(chip("revive", "revive"));
+                    options.push(chip("resume", "resume"));
+                }
+                _ => {}
+            }
+            true
+        }
     };
     if !options.is_empty() {
         items.push(MenuItem::Choice {
@@ -582,16 +611,18 @@ pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
             edit: None,
         });
     }
-    items.push(MenuItem::Hold {
-        id: "agent-cleanup".to_owned(),
-        label: format!("clean up {}", curly_quote(&agent.name)),
-        verb: manage("cleanup"),
-        detail: Some(if agent.status == "ended" {
-            "hold · deletes its record".to_owned()
-        } else {
-            "hold · stops it, deletes its record".to_owned()
-        }),
-    });
+    if cleanup_ready {
+        items.push(MenuItem::Hold {
+            id: "agent-cleanup".to_owned(),
+            label: format!("clean up {}", curly_quote(&agent.name)),
+            verb: action_verb("cleanup"),
+            detail: Some(if agent.status == "ended" {
+                "hold · deletes its record".to_owned()
+            } else {
+                "hold · stops it, deletes its record".to_owned()
+            }),
+        });
+    }
     items
 }
 
@@ -1393,6 +1424,7 @@ mod tests {
                     attachable: true,
                     on_wall: None,
                     status: "idle".to_owned(),
+                    offers: None,
                 },
                 MenuAgent {
                     target: "lead@laptop-2".to_owned(),
@@ -1400,6 +1432,7 @@ mod tests {
                     attachable: true,
                     on_wall: Some("t4".to_owned()),
                     status: "waiting".to_owned(),
+                    offers: None,
                 },
                 MenuAgent {
                     target: "reviewer@laptop-2".to_owned(),
@@ -1407,6 +1440,7 @@ mod tests {
                     attachable: false,
                     on_wall: None,
                     status: "ended".to_owned(),
+                    offers: None,
                 },
             ],
             clip_here: None,
@@ -1578,9 +1612,9 @@ mod tests {
         assert!(agent("nobody@nowhere").is_empty());
     }
 
-    /// Managing an agent offers what its status allows, each through
-    /// `wall.agent.manage`: a waiting one's prompt answered, an ended one
-    /// revived or resumed, and any one cleaned up, held like a close; a
+    /// Managing an agent offers what its status / manager offers allow, each through
+    /// first-class `wall.agent.<action>` verbs: a waiting one's prompt answered, an ended
+    /// one revived or resumed, and any eligible one cleaned up, held like a close; a
     /// terminal showing an agent offers the same in its own menu.
     #[test]
     fn an_agent_is_managed_by_what_its_status_allows() {
@@ -1608,16 +1642,16 @@ mod tests {
         assert_eq!(
             chips(&lead),
             [
-                strs(["wall.agent.manage", "approve", "lead@laptop-2"]),
-                strs(["wall.agent.manage", "deny", "lead@laptop-2"]),
+                strs(["wall.agent.approve", "lead@laptop-2"]),
+                strs(["wall.agent.deny", "lead@laptop-2"]),
             ]
         );
         let reviewer = of("reviewer@laptop-2");
         assert_eq!(
             chips(&reviewer),
             [
-                strs(["wall.agent.manage", "revive", "reviewer@laptop-2"]),
-                strs(["wall.agent.manage", "resume", "reviewer@laptop-2"]),
+                strs(["wall.agent.revive", "reviewer@laptop-2"]),
+                strs(["wall.agent.resume", "reviewer@laptop-2"]),
             ]
         );
         assert!(
@@ -1627,7 +1661,7 @@ mod tests {
         for items in [&lead, &reviewer] {
             assert!(matches!(
                 items.last(),
-                Some(MenuItem::Hold { verb, .. }) if verb[..2] == ["wall.agent.manage", "cleanup"]
+                Some(MenuItem::Hold { verb, .. }) if verb[0] == "wall.agent.cleanup"
             ));
         }
 
@@ -1645,7 +1679,7 @@ mod tests {
         );
         assert_eq!(
             verb_of(&t1, "agent-cleanup"),
-            ["wall.agent.manage", "cleanup", "lead@laptop-2"]
+            ["wall.agent.cleanup", "lead@laptop-2"]
         );
         assert_eq!(chips(&t1).len(), 2);
         // One that shows no agent offers none.

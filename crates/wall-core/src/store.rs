@@ -463,6 +463,59 @@ impl From<HelpPanelState> for HelpPanelPatch {
     }
 }
 
+/// Persisted placement and active tab of the docked Fleet panel (`wall.fleet`, `wall.fleet.open`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetPanelPlacement {
+    pub open: bool,
+    pub side: PanelSide,
+    #[serde(default, with = "serde_opt_point")]
+    pub float: Option<Point>,
+    #[serde(default, skip_serializing_if = "PanelSize::is_default")]
+    pub size: PanelSize,
+    #[serde(default)]
+    pub tab: crate::fleet::FleetTab,
+}
+
+impl Default for FleetPanelPlacement {
+    fn default() -> Self {
+        FleetPanelPlacement {
+            open: false,
+            side: PanelSide::Right,
+            float: None,
+            size: PanelSize::default(),
+            tab: crate::fleet::FleetTab::Tasks,
+        }
+    }
+}
+
+impl FleetPanelPlacement {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Partial update to [`FleetPanelPlacement`] (`WallStore::set_fleet_panel`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FleetPanelPlacementPatch {
+    pub open: Option<bool>,
+    pub side: Option<PanelSide>,
+    pub float: Option<Option<Point>>,
+    pub size: Option<PanelSize>,
+    pub tab: Option<crate::fleet::FleetTab>,
+}
+
+impl From<FleetPanelPlacement> for FleetPanelPlacementPatch {
+    fn from(s: FleetPanelPlacement) -> Self {
+        FleetPanelPlacementPatch {
+            open: Some(s.open),
+            side: Some(s.side),
+            float: Some(s.float),
+            size: Some(s.size),
+            tab: Some(s.tab),
+        }
+    }
+}
+
 /// Saved pre-fullscreen canvas geometry of one terminal (`WallFullscreen.SavedCanvasPane`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedCanvasPane {
@@ -539,6 +592,8 @@ struct StoreDocumentRef<'a> {
     config: &'a BTreeMap<String, serde_json::Value>,
     settings: &'a SettingsPanelState,
     help: &'a HelpPanelState,
+    #[serde(skip_serializing_if = "FleetPanelPlacement::is_default")]
+    fleet: &'a FleetPanelPlacement,
     fullscreen: &'a Option<FullscreenState>,
     fullscreen_text: &'a BTreeMap<String, f64>,
     agent_views: &'a BTreeMap<String, AgentViewState>,
@@ -566,6 +621,7 @@ pub struct WallStore {
     config: BTreeMap<String, serde_json::Value>,
     settings: SettingsPanelState,
     help: HelpPanelState,
+    fleet: FleetPanelPlacement,
     fullscreen: Option<FullscreenState>,
     fullscreen_text: BTreeMap<String, f64>,
     agent_views: BTreeMap<String, AgentViewState>,
@@ -648,6 +704,7 @@ impl WallStore {
 
         let settings = parse_settings_panel(field("settings"));
         let help = parse_help_panel(field("help"));
+        let fleet = parse_fleet_panel(field("fleet"));
 
         let fullscreen: Option<FullscreenState> = field("fullscreen")
             .and_then(|v| serde_json::from_value::<Option<FullscreenState>>(v.clone()).ok())
@@ -710,6 +767,7 @@ impl WallStore {
             config,
             settings,
             help,
+            fleet,
             fullscreen,
             fullscreen_text,
             agent_views,
@@ -759,6 +817,7 @@ impl WallStore {
             config: &self.config,
             settings: &self.settings,
             help: &self.help,
+            fleet: &self.fleet,
             fullscreen: &self.fullscreen,
             fullscreen_text: &self.fullscreen_text,
             agent_views: &self.agent_views,
@@ -785,6 +844,7 @@ impl WallStore {
         self.config.clear();
         self.settings = SettingsPanelState::default();
         self.help = HelpPanelState::default();
+        self.fleet = FleetPanelPlacement::default();
         self.fullscreen = None;
         self.fullscreen_text.clear();
         self.agent_views.clear();
@@ -1177,6 +1237,7 @@ impl WallStore {
     pub fn panel_size(&self, kind: PanelKind) -> PanelSize {
         match kind {
             PanelKind::Sidebar => self.sidebar.size,
+            PanelKind::Fleet => self.fleet.size,
             PanelKind::Status => self.status.size,
             PanelKind::Settings => self.settings.size,
             PanelKind::Help => self.help.size,
@@ -1300,6 +1361,32 @@ impl WallStore {
         }
         if let Some(size) = p.size {
             self.help.size = size;
+        }
+        self.persist();
+    }
+
+    // ── the fleet panel ──────────────────────────────────────────────────────
+
+    pub fn fleet_panel(&self) -> &FleetPanelPlacement {
+        &self.fleet
+    }
+
+    pub fn set_fleet_panel(&mut self, patch: impl Into<FleetPanelPlacementPatch>) {
+        let p = patch.into();
+        if let Some(open) = p.open {
+            self.fleet.open = open;
+        }
+        if let Some(side) = p.side {
+            self.fleet.side = side;
+        }
+        if let Some(float) = p.float {
+            self.fleet.float = float;
+        }
+        if let Some(size) = p.size {
+            self.fleet.size = size;
+        }
+        if let Some(tab) = p.tab {
+            self.fleet.tab = tab;
         }
         self.persist();
     }
@@ -1488,6 +1575,36 @@ fn parse_help_panel(raw: Option<&serde_json::Value>) -> HelpPanelState {
         }
     }
     out.size = parse_panel_size(obj, PanelKind::Help);
+    out
+}
+
+fn parse_fleet_panel(raw: Option<&serde_json::Value>) -> FleetPanelPlacement {
+    let mut out = FleetPanelPlacement::default();
+    let Some(obj) = raw.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    if let Some(open) = obj.get("open").and_then(|v| v.as_bool()) {
+        out.open = open;
+    }
+    if let Some(side) = obj
+        .get("side")
+        .and_then(|v| serde_json::from_value::<PanelSide>(v.clone()).ok())
+    {
+        out.side = side;
+    }
+    if let Some(float_val) = obj.get("float") {
+        if let Ok(opt) = serde_json::from_value::<Option<StoredPoint>>(float_val.clone()) {
+            out.float = opt.map(Point::from);
+        }
+    }
+    if let Some(tab) = obj
+        .get("tab")
+        .and_then(|v| v.as_str())
+        .and_then(crate::fleet::FleetTab::parse)
+    {
+        out.tab = tab;
+    }
+    out.size = parse_panel_size(obj, PanelKind::Fleet);
     out
 }
 

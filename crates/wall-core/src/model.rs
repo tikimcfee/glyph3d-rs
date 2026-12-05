@@ -3134,6 +3134,11 @@ impl WallModel {
         self.emit_change();
     }
 
+    pub fn set_fleet_panel(&mut self, patch: impl Into<crate::store::FleetPanelPlacementPatch>) {
+        self.store.set_fleet_panel(patch);
+        self.emit_change();
+    }
+
     /// Open the right-click context menu on `target` at viewport-local pixel coordinates `at` (`wall.menu`).
     pub fn open_menu(&mut self, target: MenuTarget, at: Point) -> Result<(), String> {
         match &target {

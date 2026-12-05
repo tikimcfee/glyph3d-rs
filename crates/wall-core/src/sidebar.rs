@@ -183,6 +183,8 @@ pub struct BusAgentInput {
     pub backend: String,
     /// Model running inside this agent (e.g. `"claude-opus-5-5"`, `"gemini-4-neon-xhigh"`), when known.
     pub model: String,
+    /// Manager-computed action offers for this agent (`resume`, `revive`, `cleanup`, ...).
+    pub offers: Option<crate::fleet::AgentOffers>,
 }
 
 /// The fleet feed is down: the agents listed are the fleet as it was when the feed was
@@ -235,6 +237,8 @@ pub struct BusAgent {
     pub backend: String,
     /// Model running inside this agent (e.g. `"claude-opus-5-5"`, `"gemini-4-neon-xhigh"`), when known.
     pub model: String,
+    /// Manager-computed action offers for this agent (`resume`, `revive`, `cleanup`, ...).
+    pub offers: Option<crate::fleet::AgentOffers>,
 }
 
 /// Live agents on one host, sorted by urgency rank then name (`busHosts` in
@@ -268,6 +272,7 @@ pub fn bus_hosts(snap: &BusSnapshot) -> Vec<BusHost> {
             cwd: a.cwd.clone(),
             backend: a.backend.clone(),
             model: a.model.clone(),
+            offers: a.offers.clone(),
         });
     }
 
@@ -591,6 +596,8 @@ pub struct AgentPart {
     pub backend: String,
     /// Model running inside this agent (`"claude-opus-5-5"`, ...), when known.
     pub model: String,
+    /// Manager-computed action offers for this agent (`resume`, `revive`, `cleanup`, ...).
+    pub offers: Option<crate::fleet::AgentOffers>,
 }
 
 impl AgentPart {
@@ -675,6 +682,7 @@ pub fn menu_agents(model: &SidebarModel) -> Vec<crate::menu::MenuAgent> {
             attachable: a.attachable,
             on_wall: a.on_wall.clone(),
             status: a.status.word().to_owned(),
+            offers: a.offers.clone(),
         })
         .collect()
 }
@@ -900,6 +908,7 @@ fn build_agent_part(a: &BusAgent, on_wall: Option<&str>) -> AgentPart {
         on_wall: on_wall.map(str::to_string),
         backend: a.backend.clone(),
         model: a.model.clone(),
+        offers: a.offers.clone(),
     }
 }
 

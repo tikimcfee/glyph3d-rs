@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockWidths {
     pub sidebar: f64,
+    pub fleet: f64,
     pub status: f64,
     pub settings: f64,
     pub help: f64,
@@ -26,6 +27,7 @@ pub struct DockWidths {
 /// what each panel is until someone drags its edge.
 pub const DOCK_WIDTHS: DockWidths = DockWidths {
     sidebar: 248.0,
+    fleet: 520.0,
     status: 440.0,
     settings: 380.0,
     help: 400.0,
@@ -42,6 +44,7 @@ impl DockWidths {
     pub const fn get(&self, kind: PanelKind) -> f64 {
         match kind {
             PanelKind::Sidebar => self.sidebar,
+            PanelKind::Fleet => self.fleet,
             PanelKind::Status => self.status,
             PanelKind::Settings => self.settings,
             PanelKind::Help => self.help,
@@ -52,6 +55,7 @@ impl DockWidths {
     pub fn set(&mut self, kind: PanelKind, width: f64) {
         match kind {
             PanelKind::Sidebar => self.sidebar = width,
+            PanelKind::Fleet => self.fleet = width,
             PanelKind::Status => self.status = width,
             PanelKind::Settings => self.settings = width,
             PanelKind::Help => self.help = width,
@@ -59,10 +63,11 @@ impl DockWidths {
     }
 }
 
-/// The four panels that dock to an edge or float.
+/// The five panels that dock to an edge or float.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelKind {
     Sidebar,
+    Fleet,
     Status,
     Settings,
     Help,
@@ -70,8 +75,9 @@ pub enum PanelKind {
 
 impl PanelKind {
     /// Every dockable panel, in the order they stack from an edge inward.
-    pub const ALL: [PanelKind; 4] = [
+    pub const ALL: [PanelKind; 5] = [
         PanelKind::Sidebar,
+        PanelKind::Fleet,
         PanelKind::Status,
         PanelKind::Settings,
         PanelKind::Help,
@@ -81,6 +87,7 @@ impl PanelKind {
     pub const fn name(self) -> &'static str {
         match self {
             PanelKind::Sidebar => "sidebar",
+            PanelKind::Fleet => "fleet panel",
             PanelKind::Status => "status window",
             PanelKind::Settings => "settings panel",
             PanelKind::Help => "help",
@@ -95,6 +102,15 @@ impl PanelKind {
                 dock_min: 180.0,
                 float_default_width: DOCK_WIDTHS.sidebar,
                 float_min_width: 180.0,
+                ..PanelLimits::COMMON
+            },
+            PanelKind::Fleet => PanelLimits {
+                dock_default: DOCK_WIDTHS.fleet,
+                dock_min: 320.0,
+                float_default_width: 680.0,
+                float_min_width: 360.0,
+                float_default_height: Some(560.0),
+                float_min_height: 260.0,
                 ..PanelLimits::COMMON
             },
             // Floating, the status window is as wide as its table until a
@@ -305,12 +321,13 @@ impl DockPanel {
     }
 }
 
-/// Open and side state for all four dockable panels (`settings_panel` and
-/// `help_panel` default to `None`, treated as closed just as in JS), and how
-/// wide each is when docked.
+/// Open and side state for all five dockable panels (`fleet_panel`,
+/// `settings_panel`, and `help_panel` default to `None`, treated as closed),
+/// and how wide each is when docked.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DockState {
     pub sidebar: DockPanel,
+    pub fleet_panel: Option<DockPanel>,
     pub status_window: DockPanel,
     pub settings_panel: Option<DockPanel>,
     pub help_panel: Option<DockPanel>,
@@ -348,6 +365,7 @@ impl EdgeWidths {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DockLayout {
     pub sidebar: f64,
+    pub fleet: f64,
     pub status: f64,
     pub settings: f64,
     pub help: f64,
@@ -362,6 +380,7 @@ impl DockLayout {
     pub const fn offset(&self, kind: PanelKind) -> f64 {
         match kind {
             PanelKind::Sidebar => self.sidebar,
+            PanelKind::Fleet => self.fleet,
             PanelKind::Status => self.status,
             PanelKind::Settings => self.settings,
             PanelKind::Help => self.help,
@@ -374,6 +393,7 @@ impl DockLayout {
 pub fn dock_layout(state: &DockState) -> DockLayout {
     let mut used = EdgeWidths::default();
     let mut sidebar = 0.0;
+    let mut fleet = 0.0;
     let mut status = 0.0;
     let mut settings = 0.0;
     let mut help = 0.0;
@@ -381,6 +401,11 @@ pub fn dock_layout(state: &DockState) -> DockLayout {
     let widths = state.widths;
     if state.sidebar.is_docked() {
         sidebar = used.add_on(state.sidebar.side, widths.sidebar);
+    }
+    if let Some(panel) = state.fleet_panel {
+        if panel.is_docked() {
+            fleet = used.add_on(panel.side, widths.fleet);
+        }
     }
     if state.status_window.is_docked() {
         status = used.add_on(state.status_window.side, widths.status);
@@ -398,6 +423,7 @@ pub fn dock_layout(state: &DockState) -> DockLayout {
 
     DockLayout {
         sidebar,
+        fleet,
         status,
         settings,
         help,
@@ -527,6 +553,7 @@ mod tests {
         widths.set(PanelKind::Settings, 500.0);
         let layout = dock_layout(&DockState {
             sidebar: panel(true, DockSide::Right),
+            fleet_panel: None,
             status_window: panel(true, DockSide::Left),
             settings_panel: Some(panel(true, DockSide::Right)),
             help_panel: None,

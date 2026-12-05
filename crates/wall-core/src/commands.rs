@@ -2535,6 +2535,22 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.fleet",
+        "[toggle|open|close|left|right|float [x y]|width <px>|size <w> [h]]",
+        "Open, close, place or size the docked Fleet panel (Tasks, Decisions, Sessions, Friction, History, Data, Usage)",
+        |args, wall| {
+            place_panel(wall, PanelKind::Fleet, "fleet panel", args)?;
+            let now = wall.panel(PanelKind::Fleet);
+            let state = placement_words(&now);
+            Ok(CommandReply::ok(
+                format!("fleet {state}"),
+                Some(json!({ "panel": now })),
+            ))
+        },
+    );
+
+    reg(
+        router,
         "wall.settings.collapse",
         "<section> [toggle|on|off]",
         "Mark a settings section folded (kept from the folding panel; the window shows one section at a time)",
@@ -2927,6 +2943,195 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     "selected": state.selected,
                 })),
             })
+        },
+    );
+
+    for (verb_name, desc) in [
+        (
+            "wall.agent.approve",
+            "Approve an agent's waiting permission prompt",
+        ),
+        (
+            "wall.agent.deny",
+            "Deny an agent's waiting permission prompt",
+        ),
+        (
+            "wall.agent.resume",
+            "Resume an ended claude/agy agent in place",
+        ),
+        (
+            "wall.agent.revive",
+            "Revive a local ended claude/agy agent on its conversation",
+        ),
+        (
+            "wall.agent.cleanup",
+            "Stop and clean up a local agent (deletes its record)",
+        ),
+    ] {
+        reg(
+            router,
+            verb_name,
+            "<name[@host]>",
+            desc,
+            move |args, _wall| {
+                let Some(target) = args
+                    .first()
+                    .filter(|s| args.len() == 1 && crate::bus::is_bus_target(s))
+                else {
+                    return Err(format!("usage: {verb_name} <name[@host]>"));
+                };
+                Err(format!(
+                    "{verb_name} {target}: requires the wall's live agent host"
+                ))
+            },
+        );
+    }
+
+    reg(
+        router,
+        "wall.task.claim",
+        "<id> [--as <owner>]",
+        "Claim an open fleet task (optionally as another owner)",
+        |args, _wall| {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err("usage: wall.task.claim <id> [--as <owner>]".into());
+            };
+            Err(format!(
+                "wall.task.claim {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.task.update",
+        "<id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]",
+        "Update a fleet task's state, ownership, or block reason",
+        |args, _wall| {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err(
+                    "usage: wall.task.update <id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]"
+                        .into(),
+                );
+            };
+            Err(format!(
+                "wall.task.update {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.task.done",
+        "<id> [--note <note>]",
+        "Mark a fleet task done",
+        |args, _wall| {
+            let Some(id) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err("usage: wall.task.done <id> [--note <note>]".into());
+            };
+            Err(format!(
+                "wall.task.done {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.decision.answer",
+        "<id> [--option <key>] <verbatim text...>",
+        "Stage an exact `agent decide answer` command in a clean display terminal for direct person proof",
+        |args, _wall| {
+            let Some(id) = args.first().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                return Err("usage: wall.decision.answer <id> [--option <key>] <text...>".into());
+            };
+            Err(format!(
+                "wall.decision.answer {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.friction.resolve",
+        "<id> <note...>",
+        "Resolve an open friction item on this host with a note",
+        |args, _wall| {
+            let Some(id) = args.first().filter(|s| s.parse::<i64>().is_ok()) else {
+                return Err("usage: wall.friction.resolve <id> <note...>".into());
+            };
+            if args.len() < 2 {
+                return Err("usage: wall.friction.resolve <id> <note...>".into());
+            }
+            Err(format!(
+                "wall.friction.resolve {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.backup",
+        "",
+        "Back up this host's agent store (`agent manage backup`)",
+        |args, _wall| {
+            if !args.is_empty() {
+                return Err("wall.fleet.backup takes no arguments".into());
+            }
+            Err("wall.fleet.backup: requires the wall's live agent host".into())
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.prune",
+        "<days>",
+        "Prune this host's agent data older than <days> days",
+        |args, _wall| {
+            let Some(days) = args
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&d| args.len() == 1 && d > 0)
+            else {
+                return Err("usage: wall.fleet.prune <days>".into());
+            };
+            Err(format!(
+                "wall.fleet.prune {days}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.untrack",
+        "[--force] <harness:session_id...>",
+        "Stop tracking one or more local harness sessions",
+        |args, _wall| {
+            if args.is_empty() {
+                return Err("usage: wall.fleet.untrack [--force] <harness:session_id...>".into());
+            }
+            Err("wall.fleet.untrack: requires the wall's live agent host".into())
+        },
+    );
+
+    reg(
+        router,
+        "wall.fleet.track",
+        "<harness:session_id...>",
+        "Resume tracking one or more untracked local harness sessions",
+        |args, _wall| {
+            if args.is_empty() {
+                return Err("usage: wall.fleet.track <harness:session_id...>".into());
+            }
+            Err("wall.fleet.track: requires the wall's live agent host".into())
         },
     );
 
@@ -3821,6 +4026,7 @@ mod tests {
         fn panel_key(kind: PanelKind) -> &'static str {
             match kind {
                 PanelKind::Sidebar => "sidebar",
+                PanelKind::Fleet => "fleet",
                 PanelKind::Status => "status",
                 PanelKind::Settings => "settings",
                 PanelKind::Help => "help",
@@ -4590,9 +4796,11 @@ mod tests {
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
         // wall.group.nest and .unnest + wall.clips and the ten wall.clip
-        // verbs + the four wall.fleet verbs (wall.fleet.open, .close, .tasks,
-        // .decisions) + call + help.
-        assert_eq!(cmds.len(), 89);
+        // verbs + wall.fleet + wall.fleet.{open,close,tasks,decisions,backup,
+        // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
+        // + wall.task.{claim,update,done} + wall.decision.answer +
+        // wall.friction.resolve + call + help.
+        assert_eq!(cmds.len(), 104);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

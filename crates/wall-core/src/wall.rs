@@ -551,6 +551,7 @@ pub struct FullscreenBackdrop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelsFrame {
     pub sidebar: SidebarState,
+    pub fleet_panel: crate::store::FleetPanelPlacement,
     pub status_window: StatusWindowState,
     pub settings_panel: SettingsPanelState,
     pub help_panel: HelpPanelState,
@@ -768,6 +769,11 @@ struct WallCore {
     bus_stale: Option<crate::sidebar::BusStale>,
     /// Docked Fleet panel state (`wall.fleet.open <tab> [id]`).
     fleet_panel: crate::fleet::FleetPanelState,
+    /// Plain-data per-tab contents for the docked Fleet panel (`sessions`, `friction`,
+    /// `history`, `data`, `usage`, plus task/decision detail maps).
+    fleet_data: crate::fleet::FleetPanelData,
+    /// Monotonic counter bumped whenever `fleet_data` changes.
+    fleet_data_gen: u64,
     /// How the wall is running and a switch under way (`wall.mode`).
     run_mode: crate::run_mode::RunModeState,
     /// Who is related to whom: recorded messages and drawn links (`wall.graph`).
@@ -1601,6 +1607,12 @@ impl WallCore {
                 dropped.join(", ")
             )
         });
+        let initial_fleet = model.store().fleet_panel().clone();
+        let fleet_panel = crate::fleet::FleetPanelState {
+            open: initial_fleet.open,
+            tab: initial_fleet.tab,
+            selected: None,
+        };
         let groups = Groups::from_map(initial_groups);
         Self {
             model,
@@ -1621,7 +1633,9 @@ impl WallCore {
             bus_gen: 0,
             bus_reason: "no agent snapshot yet".to_owned(),
             bus_stale: None,
-            fleet_panel: crate::fleet::FleetPanelState::default(),
+            fleet_panel,
+            fleet_data: crate::fleet::FleetPanelData::default(),
+            fleet_data_gen: 0,
             run_mode: crate::run_mode::RunModeState::default(),
             graph: crate::graph::AgentGraph::default(),
             graph_gen: 0,
@@ -3698,6 +3712,7 @@ impl WallCore {
         let dock_state = dock_state_from_store(self.model.store());
         let panels = PanelsFrame {
             sidebar: self.model.store().sidebar().clone(),
+            fleet_panel: self.model.store().fleet_panel().clone(),
             status_window: self.model.store().status_window().clone(),
             settings_panel: self.model.store().settings_panel().clone(),
             help_panel: self.model.store().help_panel().clone(),
@@ -5035,6 +5050,18 @@ impl WallApi for WallCore {
                     section: None,
                 }
             }
+            PanelKind::Fleet => {
+                let s = store.fleet_panel();
+                PanelPlacement {
+                    open: s.open,
+                    side: s.side.as_str().to_owned(),
+                    float: s.float.map(PointPayload::from),
+                    collapsed: Vec::new(),
+                    mode: None,
+                    size: s.size,
+                    section: Some(s.tab.as_str().to_owned()),
+                }
+            }
         }
     }
 
@@ -5069,6 +5096,23 @@ impl WallApi for WallCore {
                 float: patch.float.map(Some),
                 size: patch.size,
             }),
+            PanelKind::Fleet => {
+                let tab = patch
+                    .section
+                    .as_deref()
+                    .and_then(crate::fleet::FleetTab::parse);
+                self.model
+                    .set_fleet_panel(crate::store::FleetPanelPlacementPatch {
+                        open: patch.open,
+                        side,
+                        float: patch.float.map(Some),
+                        size: patch.size,
+                        tab,
+                    });
+                let stored = self.model.store().fleet_panel();
+                self.fleet_panel.open = stored.open;
+                self.fleet_panel.tab = stored.tab;
+            }
         }
         if self.fullscreen.active() {
             self.with_fullscreen(|fs, host| {
@@ -5429,15 +5473,22 @@ impl WallApi for WallCore {
             tab,
             selected: selected.map(str::to_string),
         };
-        self.model.notify_changed();
+        self.model
+            .set_fleet_panel(crate::store::FleetPanelPlacementPatch {
+                open: Some(true),
+                tab: Some(tab),
+                ..crate::store::FleetPanelPlacementPatch::default()
+            });
         self.fleet_panel.clone()
     }
 
     fn fleet_close(&mut self) -> crate::fleet::FleetPanelState {
-        if self.fleet_panel.open {
-            self.fleet_panel.open = false;
-            self.model.notify_changed();
-        }
+        self.fleet_panel.open = false;
+        self.model
+            .set_fleet_panel(crate::store::FleetPanelPlacementPatch {
+                open: Some(false),
+                ..crate::store::FleetPanelPlacementPatch::default()
+            });
         self.fleet_panel.clone()
     }
 
@@ -8003,6 +8054,7 @@ impl Wall {
                 && prev.dirs == next.dirs
                 && self.router.context.bus_reason == reason
             {
+                prev.gen = next.gen;
                 if prev.work != next.work {
                     prev.work = next.work.clone();
                     self.router.context.model.notify_changed();
@@ -8326,13 +8378,47 @@ impl Wall {
             tab,
             selected,
         };
-        self.router.context.model.notify_changed();
+        self.router
+            .context
+            .model
+            .set_fleet_panel(crate::store::FleetPanelPlacementPatch {
+                open: Some(true),
+                tab: Some(tab),
+                ..crate::store::FleetPanelPlacementPatch::default()
+            });
     }
 
-    /// Close the docked Fleet panel (preserving its last tab and selection).
-    pub fn close_fleet_panel(&mut self) {
-        if self.router.context.fleet_panel.open {
-            self.router.context.fleet_panel.open = false;
+    /// Latest plain-data per-tab contents for the docked Fleet panel.
+    pub fn fleet_data(&self) -> &crate::fleet::FleetPanelData {
+        &self.router.context.fleet_data
+    }
+
+    /// Monotonic counter bumped whenever [`Self::fleet_data`] changes.
+    pub fn fleet_data_gen(&self) -> u64 {
+        self.router.context.fleet_data_gen
+    }
+
+    /// Replace the docked Fleet panel's per-tab plain data (preserving any transient
+    /// `last_action_output` unless the incoming data sets one). Returns `true` iff changed.
+    pub fn set_fleet_data(&mut self, mut data: crate::fleet::FleetPanelData) -> bool {
+        if data.last_action_output.is_none() {
+            data.last_action_output = self.router.context.fleet_data.last_action_output.clone();
+        }
+        if self.router.context.fleet_data == data {
+            return false;
+        }
+        self.router.context.fleet_data = data;
+        self.router.context.fleet_data_gen = self.router.context.fleet_data_gen.wrapping_add(1);
+        self.router.context.model.notify_changed();
+        true
+    }
+
+    /// Record concise output from the latest Fleet action verb (`wall.agent.*`, `wall.task.*`,
+    /// `wall.decision.*`, `wall.friction.*`) so the docked Fleet panel can display it.
+    pub fn set_fleet_action_output(&mut self, output: Option<String>) {
+        if self.router.context.fleet_data.last_action_output != output {
+            self.router.context.fleet_data.last_action_output = output;
+            self.router.context.fleet_data_gen = self.router.context.fleet_data_gen.wrapping_add(1);
             self.router.context.model.notify_changed();
         }
     }
@@ -8377,6 +8463,7 @@ impl Wall {
                     cwd: a.cwd.clone().unwrap_or_default(),
                     backend: a.backend.clone(),
                     model: a.model.clone().unwrap_or_default(),
+                    offers: a.offers.clone(),
                 })
                 .collect(),
         }

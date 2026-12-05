@@ -166,6 +166,8 @@ pub struct SidebarState {
     pub term_row_rects: HashMap<String, egui::Rect>,
     /// Click rectangles of the agents with no terminal on the wall, keyed by target.
     pub agent_row_rects: HashMap<String, egui::Rect>,
+    /// Inline manager offer button rectangles (`(target, action)`).
+    pub agent_offer_rects: HashMap<(String, &'static str), egui::Rect>,
     /// The header's mode switch halves `[group, host]`.
     pub mode_btn_rects: [Option<egui::Rect>; 2],
     /// Whether the header had room for its title beside the switch.
@@ -206,6 +208,7 @@ impl SidebarState {
             group_fold_rects: HashMap::new(),
             term_row_rects: HashMap::new(),
             agent_row_rects: HashMap::new(),
+            agent_offer_rects: HashMap::new(),
             mode_btn_rects: [None; 2],
             title_shown: false,
             rows_drawn: Vec::new(),
@@ -886,6 +889,62 @@ fn draw_entry_row(
         None => 0.0,
     };
     let tools_shown = e.terminal.is_some() && pointer_in_row;
+    let inline_offers: Vec<(&'static str, egui::Color32, egui::Color32, String)> = if !tools_shown {
+        if let Some(a) = &e.agent {
+            if let Some(offers) = &a.offers {
+                let mut pills = Vec::new();
+                if offers.approve.ready {
+                    pills.push((
+                        "approve",
+                        egui::Color32::from_rgb(0x6e, 0xe7, 0xa0),
+                        egui::Color32::from_rgb(0x14, 0x33, 0x24),
+                        format!("wall.agent.approve {}", a.target),
+                    ));
+                }
+                if offers.deny.ready {
+                    pills.push((
+                        "deny",
+                        egui::Color32::from_rgb(0xe5, 0x53, 0x4b),
+                        egui::Color32::from_rgb(0x36, 0x18, 0x1a),
+                        format!("wall.agent.deny {}", a.target),
+                    ));
+                }
+                if pills.is_empty() && pointer_in_row {
+                    if offers.revive.ready {
+                        pills.push((
+                            "revive",
+                            egui::Color32::from_rgb(0x74, 0xb9, 0xff),
+                            egui::Color32::from_rgb(0x18, 0x24, 0x36),
+                            format!("wall.agent.revive {}", a.target),
+                        ));
+                    } else if offers.resume.ready {
+                        pills.push((
+                            "resume",
+                            egui::Color32::from_rgb(0x74, 0xb9, 0xff),
+                            egui::Color32::from_rgb(0x18, 0x24, 0x36),
+                            format!("wall.agent.resume {}", a.target),
+                        ));
+                    }
+                }
+                pills
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let offers_hit_w: f32 = if inline_offers.is_empty() {
+        0.0
+    } else {
+        inline_offers
+            .iter()
+            .map(|(lbl, _, _, _)| lbl.len() as f32 * 6.2 + 14.0)
+            .sum::<f32>()
+            + 8.0
+    };
 
     if ui.is_rect_visible(row_rect) {
         if e.focused {
@@ -955,8 +1014,15 @@ fn draw_entry_row(
         let name_need = (e.name.chars().count() as f32 * 7.5).min(NAME_MIN_W);
 
         // Primary line (top): name on the left; `hidden` and agent status on the
-        // right (yielding to hover tools while the pointer is on the row).
-        let right_edge = row_rect.right() - if tools_shown { tools_hit_w } else { 8.0 };
+        // right (yielding to hover tools or inline manager offer buttons).
+        let right_edge = row_rect.right()
+            - if tools_shown {
+                tools_hit_w
+            } else if offers_hit_w > 0.0 {
+                offers_hit_w
+            } else {
+                8.0
+            };
         let mut room = right_edge - name_x;
         let mut take = |galley: &std::sync::Arc<egui::Galley>, pad: f32| -> bool {
             let w = galley.size().x + pad + 6.0;
@@ -1103,6 +1169,42 @@ fn draw_entry_row(
     }
 
     let mut tool_interacted = false;
+    if !inline_offers.is_empty() {
+        if let Some(a) = &e.agent {
+            let offers_rect = egui::Rect::from_min_max(
+                egui::pos2(row_rect.left(), row_rect.top() + 3.0),
+                egui::pos2(row_rect.right(), row_rect.top() + 22.0),
+            );
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(offers_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+            row_ui.add_space(6.0);
+            for (action, fg, bg, verb) in inline_offers.iter().rev() {
+                let btn = egui::Button::new(
+                    egui::RichText::new(*action)
+                        .font(egui::FontId::monospace(9.5))
+                        .color(*fg),
+                )
+                .fill(*bg)
+                .stroke(egui::Stroke::new(1.0, *fg))
+                .corner_radius(egui::CornerRadius::same(3));
+                let resp = row_ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(verb.as_str());
+                state
+                    .agent_offer_rects
+                    .insert((a.target.clone(), *action), resp.rect);
+                if resp.clicked() {
+                    tool_interacted = true;
+                    out.push(verb.clone());
+                }
+            }
+        }
+    }
     if let Some(t) = &e.terminal {
         let tools_rect = egui::Rect::from_min_max(
             egui::pos2(row_rect.left(), row_rect.top() + 4.0),
@@ -1180,7 +1282,8 @@ fn draw_entry_row(
     }
 
     // The row outside its tools: a terminal's reveals it, an agent's attaches.
-    let click_right = (row_rect.right() - tools_hit_w).max(row_rect.left() + 20.0);
+    let click_right =
+        (row_rect.right() - tools_hit_w.max(offers_hit_w)).max(row_rect.left() + 20.0);
     let row_id = match (&e.terminal, &e.agent) {
         (Some(t), _) => ui.make_persistent_id(("wall_sb_term_row", &t.id)),
         (None, Some(a)) => ui.make_persistent_id(("wall_sb_agent_row", &a.target)),
@@ -1203,10 +1306,36 @@ fn draw_entry_row(
     if e.interactive && row_hit.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let row_hit = if e.tooltip.is_empty() {
+    let tooltip = {
+        let mut tip = e.tooltip.clone();
+        if let Some(offers) = e.agent.as_ref().and_then(|a| a.offers.as_ref()) {
+            let mut notes = Vec::new();
+            for (name, o) in [
+                ("approve", &offers.approve),
+                ("deny", &offers.deny),
+                ("resume", &offers.resume),
+                ("revive", &offers.revive),
+                ("cleanup", &offers.cleanup),
+            ] {
+                if o.ready {
+                    notes.push(format!("{name}: ready"));
+                } else if !o.why_off.is_empty() {
+                    notes.push(format!("{name}: {}", o.why_off));
+                }
+            }
+            if !notes.is_empty() {
+                if !tip.is_empty() {
+                    tip.push('\n');
+                }
+                tip.push_str(&notes.join(" · "));
+            }
+        }
+        tip
+    };
+    let row_hit = if tooltip.is_empty() {
         row_hit
     } else {
-        row_hit.on_hover_text(sanitize_egui_text(&e.tooltip))
+        row_hit.on_hover_text(sanitize_egui_text(&tooltip))
     };
     // A right-click anywhere on the row (its tools too) opens its menu
     // where the pointer is: a terminal's own menu, as on the canvas, or an
@@ -1312,6 +1441,7 @@ pub fn show(
     state.group_fold_rects.clear();
     state.term_row_rects.clear();
     state.agent_row_rects.clear();
+    state.agent_offer_rects.clear();
     state.rows_drawn.clear();
     state.stale_drawn = None;
     state.stale_rows_dimmed = 0;
@@ -2369,5 +2499,84 @@ mod tests {
             &ctx, vp_size, group_btn, 0.5, &mut state, &by_host, &mut out,
         );
         assert_eq!(out, vec!["wall.sidebar mode group"]);
+    }
+
+    #[test]
+    fn sidebar_agent_offer_pills_emit_first_class_approve_and_deny_verbs() {
+        use wall_core::fleet::{AgentOffers, OfferState};
+
+        let ctx = egui::Context::default();
+        let vp_size = egui::vec2(1280.0, 800.0);
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, vp_size);
+        let mut state = SidebarState::new(true, DockSide::Left);
+
+        let model = build_sidebar(&CoreSidebarInput {
+            terminals: Vec::new(),
+            groups: Vec::new(),
+            collapsed_groups: std::collections::BTreeSet::new(),
+            focused_id: None,
+            bus: BusSnapshot {
+                host: "mac".into(),
+                agents: vec![BusAgentInput {
+                    name: "gate".into(),
+                    host: "linux".into(),
+                    status: "waiting".into(),
+                    live: true,
+                    offers: Some(AgentOffers {
+                        approve: OfferState::ready(),
+                        deny: OfferState::ready(),
+                        cleanup: OfferState::ready(),
+                        ..AgentOffers::default()
+                    }),
+                    ..BusAgentInput::default()
+                }],
+                ..BusSnapshot::default()
+            },
+            mode: SidebarMode::Host,
+        });
+        let dock = dock_layout(&DockState {
+            sidebar: DockPanel::new(true, DockSide::Left),
+            ..DockState::default()
+        });
+        let input = SidebarInput {
+            model,
+            dock_rect: sidebar_dock_rect(vp, DockSide::Left, &dock),
+            platform: Platform::Mac,
+            close_hold_ms: 800,
+        };
+
+        let mut out = Vec::new();
+        settle(&ctx, vp, 0.1, &mut state, &input, &mut out);
+        let approve_rect = *state
+            .agent_offer_rects
+            .get(&("gate@linux".to_string(), "approve"))
+            .expect("approve offer pill rendered for waiting agent");
+        let deny_rect = *state
+            .agent_offer_rects
+            .get(&("gate@linux".to_string(), "deny"))
+            .expect("deny offer pill rendered for waiting agent");
+
+        click_at(
+            &ctx,
+            vp_size,
+            approve_rect.center(),
+            0.2,
+            &mut state,
+            &input,
+            &mut out,
+        );
+        assert_eq!(out, vec!["wall.agent.approve gate@linux"]);
+
+        out.clear();
+        click_at(
+            &ctx,
+            vp_size,
+            deny_rect.center(),
+            0.3,
+            &mut state,
+            &input,
+            &mut out,
+        );
+        assert_eq!(out, vec!["wall.agent.deny gate@linux"]);
     }
 }

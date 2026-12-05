@@ -14,6 +14,7 @@ use wall_core::settings::HitRange;
 use wall_core::status::StatusTone;
 use wall_core::store::PanelSide;
 
+pub mod fleet;
 pub mod settings;
 pub mod status;
 
@@ -616,6 +617,7 @@ mod tests {
         // On the wall's linear-blended target a few percent of alpha lets a
         // bright terminal behind a dark panel ghost through its text.
         for (name, fill) in [
+            ("fleet", fleet::fleet_panel_bg()),
             ("settings", settings_panel_bg()),
             ("status", status_panel_bg()),
             ("sidebar", crate::wall::panels::sidebar::PANEL_BG),
@@ -759,6 +761,180 @@ mod tests {
             meta.len() > 4_096,
             "rendered PNG unexpectedly small: {} B",
             meta.len()
+        );
+    }
+
+    #[test]
+    fn renders_fleet_panel_and_topbar_decision_badge_offscreen_to_png() {
+        use wall_core::dock::{dock_layout, DockPanel, DockSide, DockState};
+        use wall_core::fleet::FleetTab;
+        use wall_core::store::FleetPanelPlacement;
+
+        use super::fleet::{
+            self, test_fixtures::sample_work_and_data, FleetPanelInput, FleetPanelState,
+        };
+        use crate::wall::panels::topbar::{self, TopbarInput, TopbarState};
+
+        let probe_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let has_adapter = pollster::block_on(probe_instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            },
+        ))
+        .is_ok();
+        if !has_adapter {
+            return;
+        }
+
+        let gpu = crate::gpu::test_device::context();
+        let (work, data) = sample_work_and_data();
+        let dock = dock_layout(&DockState {
+            fleet_panel: Some(DockPanel::new(true, DockSide::Right)),
+            ..DockState::default()
+        });
+        let dock_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(1280.0 - dock.widths.fleet as f32, 0.0),
+            egui::vec2(dock.widths.fleet as f32, 820.0),
+        ));
+
+        // 1. Fresh topbar decision badge (amber) + docked Fleet panel on Tasks tab.
+        let fresh_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/glyph-scratch/wall-fleet-panel-proof.png");
+        let mut fleet_state = FleetPanelState::default();
+        let mut topbar_state_fresh = TopbarState::default();
+        let tasks_place = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        render_panel_to_png(&gpu, (1280, 820), 1.0, &fresh_path, |ctx| {
+            let mut verbs = Vec::new();
+            let _ = topbar::show(
+                ctx,
+                &mut topbar_state_fresh,
+                &TopbarInput {
+                    wall_name: "rs-wall",
+                    platform: Platform::Mac,
+                    inset: dock.inset,
+                    fleet_open: false,
+                    open_decisions: Some(work.open_decisions().len()),
+                    decisions_stale: false,
+                    ..TopbarInput::default()
+                },
+                &mut verbs,
+            );
+            let _ = fleet::show(
+                ctx,
+                &mut fleet_state,
+                &FleetPanelInput {
+                    placement: &tasks_place,
+                    work: &work,
+                    data: &data,
+                    selected: Some("monolith1-t8"),
+                    dock_rect,
+                    platform: Platform::Mac,
+                },
+                &mut verbs,
+            );
+        });
+
+        // 2. Stale topbar decision badge (dimmed amber, monolith1-d17 A) + Decisions tab.
+        let stale_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/glyph-scratch/wall-fleet-decisions-stale-proof.png");
+        let mut stale_work = work.clone();
+        stale_work.stale = true;
+        let mut fleet_state_dec = FleetPanelState::default();
+        fleet_state_dec.show_answered_decisions = true;
+        let mut topbar_state_stale = TopbarState::default();
+        let dec_place = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Decisions,
+            ..FleetPanelPlacement::default()
+        };
+        render_panel_to_png(&gpu, (1280, 820), 1.0, &stale_path, |ctx| {
+            let mut verbs = Vec::new();
+            let _ = topbar::show(
+                ctx,
+                &mut topbar_state_stale,
+                &TopbarInput {
+                    wall_name: "rs-wall",
+                    platform: Platform::Mac,
+                    inset: dock.inset,
+                    fleet_open: false,
+                    open_decisions: Some(stale_work.open_decisions().len()),
+                    decisions_stale: true,
+                    ..TopbarInput::default()
+                },
+                &mut verbs,
+            );
+            let _ = fleet::show(
+                ctx,
+                &mut fleet_state_dec,
+                &FleetPanelInput {
+                    placement: &dec_place,
+                    work: &stale_work,
+                    data: &data,
+                    selected: Some("monolith1-d17"),
+                    dock_rect,
+                    platform: Platform::Mac,
+                },
+                &mut verbs,
+            );
+        });
+
+        for p in [&fresh_path, &stale_path] {
+            let meta = std::fs::metadata(p).expect("rendered Fleet proof PNG must exist");
+            assert!(
+                meta.len() > 4_096,
+                "PNG {} unexpectedly small: {} B",
+                p.display(),
+                meta.len()
+            );
+        }
+
+        // Compare badge luminance: fresh amber badge must be noticeably brighter than stale dimmed badge.
+        let fresh_img = image::open(&fresh_path).expect("open fresh PNG").to_rgba8();
+        let stale_img = image::open(&stale_path).expect("open stale PNG").to_rgba8();
+        let mean_red = |img: &image::RgbaImage, r: egui::Rect| -> f64 {
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            let x0 = (r.min.x.max(0.0) as u32).min(img.width());
+            let x1 = (r.max.x.ceil() as u32).min(img.width());
+            let y0 = (r.min.y.max(0.0) as u32).min(img.height());
+            let y1 = (r.max.y.ceil() as u32).min(img.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += u64::from(img.get_pixel(x, y)[0]);
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                0.0
+            } else {
+                sum as f64 / n as f64
+            }
+        };
+        let fresh_badge_r = *topbar_state_fresh
+            .button_rects
+            .get("fleet")
+            .expect("fresh badge rect");
+        let stale_badge_r = *topbar_state_stale
+            .button_rects
+            .get("fleet")
+            .expect("stale badge rect");
+        let fresh_luma = mean_red(&fresh_img, fresh_badge_r);
+        let stale_luma = mean_red(&stale_img, stale_badge_r);
+        assert!(
+            fresh_luma > stale_luma + 10.0,
+            "fresh amber decision badge ({fresh_luma:.1}) must be brighter than dimmed stale badge ({stale_luma:.1})"
         );
     }
 }

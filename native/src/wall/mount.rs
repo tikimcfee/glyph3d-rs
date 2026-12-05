@@ -39,7 +39,7 @@ use wall_core::status::{chip_look, TermdStatus};
 use wall_core::wall::{help_sections, Wall, WallFrame};
 
 use super::panels::{
-    self, bar_buttons, context_menu, help, palette, selection_bar, settings, status, topbar,
+    self, bar_buttons, context_menu, fleet, help, palette, selection_bar, settings, status, topbar,
 };
 
 const PALETTE_INPUT_ID: &str = "wall_palette_query_input";
@@ -53,6 +53,7 @@ pub struct Panels {
     pub selection_bar: selection_bar::SelectionBarState,
     pub palette: palette::PaletteState,
     pub sidebar: panels::sidebar::SidebarState,
+    pub fleet: fleet::FleetPanelState,
     pub settings: settings::SettingsState,
     pub status: status::StatusState,
     pub context_menu: context_menu::ContextMenuState,
@@ -62,6 +63,7 @@ pub struct Panels {
     pending_palette_open: Option<bool>,
     palette_search_had_focus: bool,
     last_sidebar_float: Option<Point>,
+    fleet_was_open: bool,
     settings_was_open: bool,
     settings_search_had_focus: bool,
     status_was_active: bool,
@@ -134,6 +136,8 @@ impl Panels {
             || self.was_palette_open
             || described.menu.is_some()
             || described.panels.sidebar.open
+            || described.panels.fleet_panel.open
+            || self.fleet_was_open
             || described.panels.settings_panel.open
             || self.settings_was_open
             || described.panels.status_window.open
@@ -149,6 +153,7 @@ impl Panels {
         wall.menu().is_some()
             || wall.palette_open()
             || self.palette.open
+            || (wall.store().fleet_panel().open && self.fleet.wants_keyboard())
             || (wall.store().settings_panel().open
                 && (!self.settings_was_open || self.settings.wants_keyboard()))
             || (wall.store().help_panel().open && (!self.help_was_open || self.help_wants_keys))
@@ -157,6 +162,7 @@ impl Panels {
     /// Surrender keyboard focus from docked/floating Settings and Help search boxes
     /// when the user clicks on the wall canvas or a global nav chord blurs them.
     pub fn blur_docked_inputs(&mut self) {
+        self.fleet.blur();
         self.settings.blur();
         self.help.blur();
         self.help_wants_keys = false;
@@ -171,6 +177,7 @@ impl Panels {
         let mut widths = p.dock.widths;
         let dragged = [
             (PanelKind::Sidebar, p.sidebar.side, &self.sidebar.resize),
+            (PanelKind::Fleet, p.fleet_panel.side, &self.fleet.resize),
             (PanelKind::Status, p.status_window.side, &self.status.resize),
             (
                 PanelKind::Settings,
@@ -194,6 +201,7 @@ impl Panels {
         }
         dock_layout(&DockState {
             sidebar: DockPanel::new(p.sidebar.open, p.sidebar.side),
+            fleet_panel: Some(DockPanel::new(p.fleet_panel.open, p.fleet_panel.side)),
             status_window: DockPanel::new(p.status_window.open, p.status_window.side),
             settings_panel: Some(DockPanel::new(p.settings_panel.open, p.settings_panel.side)),
             help_panel: Some(DockPanel::new(p.help_panel.open, p.help_panel.side)),
@@ -447,6 +455,10 @@ impl Panels {
         } else {
             measure_termd_chip_width(ctx, wall.termd())
         };
+        let (open_decisions, decisions_stale) = match wall.fleet_work() {
+            Some(work) if work.known => (Some(work.open_decisions().len()), work.stale),
+            _ => (None, false),
+        };
         let topbar_out = topbar::show(
             ctx,
             &mut self.topbar,
@@ -459,6 +471,9 @@ impl Panels {
                 notice_width: 0.0,
                 palette_open: described.palette_open || self.palette.open,
                 sidebar_open: described.panels.sidebar.open,
+                fleet_open: described.panels.fleet_panel.open,
+                open_decisions,
+                decisions_stale,
                 status_open: described.panels.status_window.open,
                 settings_open: described.panels.settings_panel.open,
                 help_open: described.panels.help_panel.open,
@@ -535,6 +550,24 @@ impl Panels {
         // keeping the exact JS `{ right: 12, top: 46 }` spot when opened alone.
         let (default_status_float, default_settings_float, default_help_float) =
             compute_default_float_spots(viewport, described, &dock, &self.status);
+
+        // 1b. Fleet panel (`wall.fleet`, `wall.fleet.open <tab> [id]`).
+        let fleet_open = described.panels.fleet_panel.open;
+        if fleet_open || self.fleet_was_open {
+            let fp = &described.panels.fleet_panel;
+            let default_work = wall_core::fleet::FleetWork::default();
+            let work = wall.fleet_work().unwrap_or(&default_work);
+            let input = fleet::FleetPanelInput {
+                placement: fp,
+                work,
+                data: wall.fleet_data(),
+                selected: wall.fleet_panel().selected.as_deref(),
+                dock_rect: dock_rect(viewport, fp.side, dock.fleet, dock.widths.fleet),
+                platform,
+            };
+            fleet::show(ctx, &mut self.fleet, &input, &mut out);
+        }
+        self.fleet_was_open = fleet_open;
 
         // 2. `termd` status chip, window & trouble notice (`wall.status`).
         if chip_pos.is_some() || status_window_or_notice || self.status_was_active {
@@ -793,6 +826,18 @@ impl Panels {
             let _ = wall.run("wall.settings close");
             return true;
         }
+        if wall.store().fleet_panel().open {
+            if self.fleet.pending_confirm.is_some() {
+                self.fleet.pending_confirm = None;
+                return true;
+            }
+            if !self.fleet.filter.is_empty() {
+                self.fleet.filter.clear();
+                return true;
+            }
+            let _ = wall.run("wall.fleet.close");
+            return true;
+        }
         if wall.store().status_window().open {
             let _ = wall.run("wall.status close");
             return true;
@@ -810,12 +855,13 @@ impl Panels {
         if let Some(bar_rect) = self.topbar.last_bar_rect {
             let btn = |k: &str| fmt_opt_rect(self.topbar.button_rects.get(k).copied());
             lines.push(format!(
-                "topbar rect={} spawn={} fit={} find={} sidebar={} status={} settings={} help={} chip={} mode={} mode_label={} restart={}",
+                "topbar rect={} spawn={} fit={} find={} sidebar={} fleet={} status={} settings={} help={} chip={} mode={} mode_label={} restart={}",
                 fmt_rect(bar_rect),
                 btn("spawn"),
                 btn("fit"),
                 btn("find"),
                 btn("sidebar"),
+                btn("fleet"),
                 btn("status"),
                 btn("settings"),
                 btn("help"),
@@ -955,6 +1001,18 @@ impl Panels {
             } else {
                 self.sidebar.rows_drawn.join(";")
             },
+        ));
+
+        let fp = &described.panels.fleet_panel;
+        lines.push(format!(
+            "panel fleet open={} side={} tab={} rect={} header={} size={} grips={}",
+            fp.open,
+            dock_side_name(fp.side),
+            fp.tab.as_str(),
+            fmt_opt_rect(self.fleet.last_rect),
+            fmt_opt_rect(self.fleet.header_drag_rect),
+            fmt_size(&fp.size),
+            self.fleet.resize.report(),
         ));
 
         let st = &described.panels.status_window;

@@ -145,14 +145,16 @@ impl TextStep {
     }
 }
 
-/// Convert [`WallStore`]'s four panel states into a [`DockState`] for [`dock_layout`].
+/// Convert [`WallStore`]'s five panel states into a [`DockState`] for [`dock_layout`].
 pub fn dock_state_from_store(store: &WallStore) -> DockState {
     let sb = store.sidebar();
+    let fl = store.fleet_panel();
     let st = store.status_window();
     let se = store.settings_panel();
     let he = store.help_panel();
     DockState {
         sidebar: DockPanel::new(sb.open, sb.side),
+        fleet_panel: Some(DockPanel::new(fl.open, fl.side)),
         status_window: DockPanel::new(st.open, st.side),
         settings_panel: Some(DockPanel::new(se.open, se.side)),
         help_panel: Some(DockPanel::new(he.open, he.side)),
