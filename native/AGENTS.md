@@ -81,7 +81,7 @@ and dispatches winit's events to the files beside it, one job each: `pointer`,
   window-owned `front_screen` buffers without locking the emulator and yields
   `News` (`Filled`, `Resized`, `Title`, `Modes`, `Ended`, `Disconnected`),
   waking the event loop through `EventLoopProxy<Wake>`. `WallAgents`
-  (`crates/wall-agents`, re-exported by `native/src/wall/agents/`; its worker
+  (`crates/wall-agents`; its worker
   thread in `worker.rs`, `reads.rs`, `feed.rs` and `slices.rs`) drives `agent-manager-core`'s `Model` + `Follower` (through
   `agent-feed`'s `AgentCli` and projections, plus `LineFollower` for open
   transcripts) into `wall_core::bus` and `wall_core::agent_views::AgentViews`

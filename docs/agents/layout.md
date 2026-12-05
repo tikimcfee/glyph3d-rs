@@ -5,7 +5,13 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
 - `native/` — the pure-Rust renderer and layout engine binary (`glyph3d-native`).
   The engine itself (the scene, layout stacks, repo loads, relayout, staging,
   the op stream, the scene builders, the offscreen driver) lives in
-  `crates/glyph-engine` (2026-12-05), which `native/src/lib.rs` re-exports.
+  `crates/glyph-engine` (2026-12-05). `native/src/` imports the workspace crates
+  directly; the old move re-exports are gone, and `native/src/lib.rs` keeps
+  only the documented external facade linked by `experiments/` (`fieldzed` and
+  `gpu-direction/jit-text`: `glyph_scene`, `offscreen`, `build_scene_from_staged`,
+  `Op`, `SceneChoice`, `SceneCullOptions`, `gpu`, `layout`, `seam`, `atlas`,
+  `default_emoji_sheet`, `fold`, and minimal `repo::{load_items, RepoLayoutMode,
+  RepoParams, Strategy, WalkResult, RepoFile}`, beside native's own `windowed`).
   Features sub-200ms repo loading (`HyperLayout`) and modularized Slug WGSL rendering.
   The wgpu renderer is the `wgpu` cargo feature (2026-10-31) and the window
   (`native/src/windowed/`, winit) the `windowed` one (2026-10-26), which
@@ -24,17 +30,15 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   relay. Its render set (`camera`, `cell`, `chrome`, `describe`, `glyph_assets`,
   `glyphs`, `golden`, `labels`, `locate`, `metrics`, `paper`, `replay`, `shapes`,
   `startup`, `style`, `test_pattern`, `renderer/` and
-  `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05,
-  re-exported by `native/src/wall.rs` so `crate::wall::*` keeps resolving; CPU
+  `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05; CPU
   modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
   `GlyphSource` and offscreen goldens). `WallAgents`, the background
-  `agent-feed` coordinator, lives in `crates/wall-agents` (2026-12-05), which
-  `native/src/wall/agents/` re-exports beside `options_from_launch_config`,
-  which stays native; its egui Agent View panel bridge (`WallAgentsPanel`) is
-  `wall-app`'s. The shell lives in `crates/wall-app` (2026-12-05), which
-  native's `windowed` turns on and `native/src/wall.rs` re-exports, so
-  `native/src/wall/` is left with `wall.rs`'s re-exports and `agents/`
-  (re-exports and `launch.rs`). It holds `app/` (winit event loop joining `Wall`,
+  `agent-feed` coordinator, lives in `crates/wall-agents` (2026-12-05);
+  `options_from_launch_config` stays in `native/src/wall/agents/`, and the egui
+  Agent View panel bridge (`WallAgentsPanel`) is `wall-app`'s. The shell lives
+  in `crates/wall-app` (2026-12-05), turned on by native's `windowed`, so
+  `native/src/wall/` holds only `agents/launch.rs` (`options_from_launch_config`).
+  `wall-app` holds `app/` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`: `mod.rs` holds `App`
   and the event dispatch, and `pointer`, `keyboard`, `clipboard`, `lifecycle`,
   `effects`, `control`, `pump`, `frame` and `scripted` one job each,
@@ -44,10 +48,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   (keypress-to-glyph timing and each frame's phases, `app.latency`,
   2026-11-28), `script/` (`app.*` synthetic input/clipboard/screenshot/state
   verbs: `mod.rs` parses them, `chords` key chords and typed text;
-  `app.where`'s report is `wall_render::locate`, re-exported here),
-  `session`, `run_mode`, `focus_publish`, and, under `egui-ui`,
-  `agents_panel`. The egui layer lives in `crates/wall-ui` (2026-12-05), which
-  `egui-ui` turns on and `native/src/wall.rs` re-exports as `ui`
+  `app.where`'s report is `wall_render::locate::format_where`),
+  `run_mode`, `focus_publish`, and, under `egui-ui`,
+  `agents_panel`. The egui layer lives in `crates/wall-ui` (2026-12-05), turned
+  on by `egui-ui`: `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
   `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
@@ -104,11 +108,11 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   where rmuxai looks is the launch config's `claude_projects_dir`,
   `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config
   (`launch_config.example.toml`).
-- **The foundation crates** (2026-12-05, the refactor pass t40): what the
-  engine and the wall both read, lifted out of `native/` so neither builds the
-  other's code to get it. `native` re-exports each under its old path
-  (`crate::fold`, `crate::atlas`, `crate::text`, `crate::config`,
-  `crate::gpu`, `crate::budget`, ...), so callers did not move.
+- **The foundation crates** (2026-12-05): what the engine and the wall both
+  read, lifted out of `native/` so neither builds the other's code to get it.
+  The temporary move re-exports are gone; every crate and `native` imports
+  each crate at its canonical path (aside from `native/src/lib.rs`'s
+  documented `experiments/` facade).
   - `crates/glyph-text` — `fold` (the serial layout fold and its wrap, page and
     tab-stop rules), `glyph_trie`, `atlas` (the baked Slug and colour-emoji
     atlas loaders, `default_trie`, `MAX_SEQ_KEY`), `float_tables`, `text`
@@ -116,7 +120,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     paths (`resolve_runtime_asset`, `default_emoji_sheet`, `atlas_dir`). Its
     `wgpu` feature gates the atlas's upload types. Must not depend on the
     scene, layout, a window or egui. `text_scene::StagedText` (what a producer
-    hands `GlyphScene::new`) stayed in `native`.
+    hands `GlyphScene::new`) lives in `crates/glyph-engine`.
   - `crates/glyph-config` — `Settings`, the compiled-in `config/defaults.toml`,
     the `settings()` singleton and its runtime override (`install`), and the
     library's `Stack`, `Sort`, `Form`, `DepthAlign`. Depends on `glyph-text`
@@ -129,9 +133,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     prefetch is no longer in `GpuContext`: `main.rs` owns it and hands it to
     `SceneLoad::with_prefetch`.
   - `crates/glyph-scene-data` — the engine's plain data records, lifted out of
-    `native/src/` and re-exported as `crate::scene_data`, `crate::layout::types`,
-    `crate::views` and `crate::seam` (and re-exported at the original
-    `glyph_scene`, `cli` and `library` paths): `instance` (`GlyphInstance`,
+    `native/src/` (all old move re-exports removed; callers import
+    `glyph_scene_data` directly): `instance` (`GlyphInstance`,
     `GroupRow`, `FrameUniform`, `Params`), `cull` (`BlockCull`, `SegCull`,
     `BackdropInst`, cull padding constants), `tint` (`seg_tint`, `SegTintAccum`,
     `srgb_to_linear_table`), `mesh` (`MeshVertex`, `MeshInstance`, `UnitMesh`,
@@ -148,27 +151,27 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `glyph-field` (bare), `glyph-scene-graph`, `bytemuck`, `encase`, `glam`,
     and `memchr`. Must not depend on `wgpu`, `winit`, `egui`, `clap`, `bevy_*`,
     `glyph_scene`, layout dispatch, `repo`, `library` or `agents`.
-    `text_scene::StagedText` stays in `native` because it carries
+    `text_scene::StagedText` lives in `crates/glyph-engine` because it carries
     `LayoutController`.
   - `crates/glyph-layout` — the parallel layout engine (`layout_hyper/`:
     Pass 1 prepass, Pass 2 host & Derived device-slot emission into host
     blocks, chunking, pagination, tab stops, cluster resolution, rederivation),
-    `layout` (`LayoutEngine` dispatch + `types` re-export), the self-contained
-    `repo` modules (`walk`, `params`, `cull_blocks`, `rederive`, `Strategy`,
-    `LoadStats`, `PrefetchedRepo`, `prefetch_repo`, `tile_views`,
+    `layout` (`LayoutEngine` dispatch and layout contract surface), the
+    self-contained `repo` modules (`walk`, `params`, `cull_blocks`, `rederive`,
+    `Strategy`, `LoadStats`, `PrefetchedRepo`, `prefetch_repo`, `tile_views`,
     `place_views`), `hyper_oracle` and `fixture` (the oracle tooling the
     `reference-port` and `hyper-oracle` gates invoke through `native`'s CLI).
-    Re-exported by `native` as `crate::layout`, `crate::layout_hyper`,
-    `crate::hyper_oracle`, `crate::fixture`, and through `glyph-engine`'s `repo.rs`
-    (which keeps the `RepoLoad`/`load_repo*`/`into_staged` orchestration
-    alongside `LayoutController` and `StagedText`). Pure host crate — no `wgpu`
+    Callers import `glyph_layout` directly (while `glyph-engine`'s `repo.rs`
+    holds the `RepoLoad`/`load_repo*`/`into_staged` orchestration alongside
+    `LayoutController` and `StagedText`, and `native/src/lib.rs` re-exports
+    `layout` and the minimal `repo` facade for `experiments/`). Pure host crate — no `wgpu`
     feature (`glyph-gpu` is bare host-side `budget` only); `clap` `ValueEnum`
     derives on `Strategy`/`RepoLayoutMode` sit behind its optional `clap`
     feature. Must not depend on `wgpu`, `winit`, `egui`, `glyph_scene`,
     `library`, `layout_stack`, `spatial_scene` or `agents`.
   - `crates/glyph-library` — the 3D library layout scheme (`--layout-mode
-    library`), lifted out of `native/src/library*` and re-exported by
-    `native/src/library.rs`: `book` (deck/splay slot laws, splay grid,
+    library`), lifted out of `native/src/library*` (the `native/src/library.rs`
+    shim is gone; callers import `glyph_library` directly): `book` (deck/splay slot laws, splay grid,
     contain-fit, frame-rate-independent easing), `plan` (directory tree, sort,
     stack extents, serpentine child tiers), `runtime` (`Library`, `LibNodes`,
     `LibraryTick`, `attach`, `insert_nodes`, `tick`, `page`, `form`,
@@ -176,13 +179,12 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     no `wgpu` feature; depends only on `glyph-scene-data`, `glyph-config`
     (bare), and `glyph-scene-graph`. Must not depend on `wgpu`, `winit`,
     `egui`, `clap`, `bevy_*`, `glyph_scene`, `spatial_scene`, `layout`, `repo`
-    or `agents`. The cross-subsystem bevy witness test
-    (`the_tree_resolves_the_rows_bevy_composed`) stays in
-    `native/src/library.rs` beside the shim, and the GPU offscreen region
-    integration test stays in `native/tests/library_regions.rs`.
+    or `agents`. The cross-subsystem witness test (`library_witness`) lives in
+    `crates/glyph-engine`, and the GPU offscreen region integration test stays
+    in `native/tests/library_regions.rs`.
   - `crates/agent-scene` — the Agent Carrel and 3D spatial scene subsystem,
-    lifted out of `native/src/` and re-exported by `native/src/lib.rs`
-    (`revision`, `spatial_scene`) and `native/src/agent_transcript.rs`:
+    lifted out of `native/src/` (old re-exports removed; callers import
+    `agent_scene` directly):
     `revision` ($R(n)$ multi-edit file revision engine and patch algebra:
     `engine`, `patch`, `types`), `spatial_scene` (Bevy ECS 3D spatial scene
     graph: `agent_carrel`, `alignment`, `deck`, `query`, `spawner`, `sync`,
@@ -199,14 +201,15 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `agent_transcript/staging.rs` (builds `LayoutController` + `StagedText`)
     and the 8 tests over it and `agent_cli` are `glyph-engine`'s.
   - `crates/glyph-engine` (2026-12-05) — the glyph engine, lifted out of
-    `native/src/` and re-exported by `native/src/lib.rs`: `glyph_scene/`
+    `native/src/` (old move re-exports removed; `native/src/lib.rs` keeps only
+    the documented `experiments/` facade): `glyph_scene/`
     (the 3D glyph scene: setup, pipelines, render, frame, cull, picks,
     nodes, faces, regions, library, environment, interaction), `scene`
     (`SceneLike`, `DemoScene`, `SceneRenderer` under `wgpu`), `layout_stack/`
     (`LayoutController`), `repo` (load orchestration), `relayout`,
     `text_scene` (`StagedText`), `staging` (agent sessions staged as an
     Agent Carrel), `ops` (`Op`, `apply_op`: the scripted op stream, which
-    native's `cli` parses and re-exports), the scene builders (`SceneChoice`,
+    native's `cli` parses), the scene builders (`SceneChoice`,
     `SceneLoad`, `Prefetch`, `SceneCullOptions`, `build_scene*`,
     `build_text_scene`) and, under its `wgpu` feature, `offscreen`. Its
     shaders are `crates/glyph-engine/shaders/{composite,cull,environment,
@@ -220,9 +223,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     engine's host side. Must not depend on native (`cli`, `launch_config`,
     `windowed`, `launcher`), the wall crates, winit or egui.
   - `crates/wall-render` — the terminal wall's render set, lifted out of
-    `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
+    `native/src/wall/` (old re-exports removed; callers import `wall_render`
+    directly): CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji
-    archive, `glyphs`'s CPU exports, `golden`'s `WallGoldenScene`, `labels`,
+    archive, `golden`'s `WallGoldenScene`, `labels`,
     `locate` (`format_where`, `app.where`'s report, 2026-12-05), `metrics`, `paper`, `replay`, `shapes`, `startup` including `PendingTermd`
     over `term-session`, `style`, `test_pattern`, `srgb_hex`) build under
     `--no-default-features`; its `wgpu` feature adds `renderer/`
@@ -235,7 +239,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     engine (`glyph_scene`, `layout`, `repo`), `agents`, `panels`, `ui`,
     `mount` or `app`.
   - `crates/wall-agents` (2026-12-05) — the wall's `rmuxai` integration,
-    lifted out of `native/src/wall/agents/` and re-exported there:
+    lifted out of `native/src/wall/agents/` (old re-exports removed; callers
+    import `wall_agents` directly):
     `WallAgents` (`lib.rs`: state, `pump`, `set_visible`, the store and termd
     sync; `views_host` and `apply_stick_bottom_changes` for a UI host's
     panel), its `wall-agents-worker` thread (`worker`, `reads`, `feed`,
@@ -249,9 +254,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     whose panel state `App` owns) is `crates/wall-app`'s `agents_panel`;
     `options_from_launch_config` stays in `native/src/wall/agents/`.
   - `crates/wall-ui` (2026-12-05) — the wall's egui layer, lifted out of
-    `native/src/wall/` and re-exported by `native/src/wall.rs` as `ui`,
-    `panels` and `mount` (only under native's `egui-ui`, which makes it an
-    optional dependency): `ui` (`WallUi`, the on-demand egui host over
+    `native/src/wall/` (old re-exports removed; turned on under native's
+    `egui-ui` optional dependency): `ui` (`WallUi`, the on-demand egui host over
     egui-winit and egui-wgpu, the `F1` debug HUD, `headless_pass` for tests
     that draw to no GPU, and the composite pass onto the wall's surface with
     `crates/wall-ui/shaders/wall_ui_composite.wgsl`, validated by
@@ -261,17 +265,17 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     mounted on a wall, their verbs and `format_where` lines). Depends on
     `wall-render`, `wall-core`, `glyph-config`, `glyph-gpu`, `glyph-field`,
     egui, winit and wgpu: must not depend on the shell (`app`, `window`,
-    `script`, `keys`, `session`, `perf`, `latency`), the engine or
+    `script`, `keys`, `perf`, `latency`), the engine or
     `wall-agents`. The egui bridge for `WallAgents` (`WallAgentsPanel`) is
     `crates/wall-app`'s.
   - `crates/wall-app` (2026-12-05) — the wall's shell, lifted out of
-    `native/src/wall/` and re-exported by `native/src/wall.rs` (under
-    native's `windowed`, which makes it an optional dependency with default
-    features off; native's `egui-ui` turns on `wall-app/egui-ui`): `app/`
+    `native/src/wall/` (old re-exports removed; turned on under native's
+    `windowed` optional dependency with default features off; native's
+    `egui-ui` turns on `wall-app/egui-ui`): `app/`
     (`App`, the winit event loop and `run`; `mod.rs` the dispatch, then
     `pointer`, `keyboard`, `clipboard`, `lifecycle`, `effects`, `control`,
     `pump`, `frame`, `scripted`), `window/` (`mod.rs` and `placement`),
-    `script/` (`mod.rs` and `chords`), `keys`, `session`, `perf`, `latency`,
+    `script/` (`mod.rs` and `chords`), `keys`, `perf`, `latency`,
     `run_mode`, `focus_publish`, `wake`, and `agents_panel`
     (`WallAgentsPanel`). Its `egui-ui` feature (default) brings in `wall-ui`
     and egui; off, the windowed rung holds `wall-app` without them. It never
