@@ -1,5 +1,5 @@
 //! World-space 2D chrome shapes drawn by the wall's instanced shape pass
-//! (`native/src/shaders/wall_shapes.wgsl`).
+//! (`crates/wall-render/shaders/wall_shapes.wgsl`).
 //!
 //! Primitives only — the app and `wall-core` decide what is selected, where a
 //! group frame sits, or where a map label's leader runs.
@@ -9,7 +9,7 @@ use glam::Vec2;
 
 use super::metrics::WorldRect;
 
-/// GPU primitive kind tags matching `native/src/shaders/wall_shapes.wgsl`.
+/// GPU primitive kind tags matching `crates/wall-render/shaders/wall_shapes.wgsl`.
 pub const SHAPE_KIND_RECT: u32 = 0;
 pub const SHAPE_KIND_LINE: u32 = 1;
 pub const SHAPE_KIND_DOT: u32 = 2;
@@ -160,7 +160,7 @@ impl Shape {
     }
 }
 
-/// Per-frame uniform for `native/src/shaders/wall_shapes.wgsl` (80 B).
+/// Per-frame uniform for `crates/wall-render/shaders/wall_shapes.wgsl` (80 B).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ShapeFrameUniform {
@@ -170,7 +170,7 @@ pub struct ShapeFrameUniform {
     pub _pad0: u32,
 }
 
-/// One instanced GPU shape record read by `native/src/shaders/wall_shapes.wgsl` (80 B).
+/// One instanced GPU shape record read by `crates/wall-render/shaders/wall_shapes.wgsl` (80 B).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ShapeGpu {

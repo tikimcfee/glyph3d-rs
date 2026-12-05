@@ -18,14 +18,15 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   A bare `glyph3d-native` invocation (or `--wall`, 2026-11-26; `--launcher`
   opens the TUI launcher) opens **the terminal wall** (`native/src/wall/`): an
   infinite orthographic canvas of live `g3d-termd` terminals with no HTTP/WebSocket
-  relay. Its CPU/host modules (`agents` background `agent-feed` coordinator,
-  `camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji archive,
-  `glyphs` (its `GlyphSource` atlas textures under `wgpu`), `labels`, `metrics`,
-  `paper`, `replay`, `shapes`, `startup`, `style` (`WallStyle`), `test_pattern`)
-  compile under `--no-default-features`; `wgpu` adds `renderer/` (`WallRenderer`
-  in `mod.rs`; `setup`, `pipelines`, `shader_watch`, `cursor`, `cells`, `frame`
-  and `offscreen` PNG capture, split by job on 2026-12-05;
-  `wall_{cells,paper,shapes}.wgsl`); `windowed` adds `app` (winit event loop joining `Wall`,
+  relay. Its render set (`camera`, `cell`, `chrome`, `describe`, `glyph_assets`,
+  `glyphs`, `golden`, `labels`, `metrics`, `paper`, `replay`, `shapes`,
+  `startup`, `style`, `test_pattern`, `renderer/` and
+  `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05,
+  re-exported by `native/src/wall.rs` so `crate::wall::*` keeps resolving; CPU
+  modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
+  `GlyphSource` and offscreen goldens). What stays in `native/src/wall/` is
+  `agents` (background `agent-feed` coordinator, compiled under
+  `--no-default-features`); `windowed` adds `app` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
   (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing and each
   frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic
@@ -110,6 +111,21 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     feature only the host-side budget and the offscreen size remain. The repo
     prefetch is no longer in `GpuContext`: `main.rs` owns it and hands it to
     `SceneLoad::with_prefetch`.
+  - `crates/wall-render` — the terminal wall's render set, lifted out of
+    `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
+    (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji
+    archive, `glyphs`'s CPU exports, `golden`'s `WallGoldenScene`, `labels`,
+    `metrics`, `paper`, `replay`, `shapes`, `startup` including `PendingTermd`
+    over `term-session`, `style`, `test_pattern`, `srgb_hex`) build under
+    `--no-default-features`; its `wgpu` feature adds `renderer/`
+    (`WallRenderer` in `mod.rs`; `setup`, `pipelines`, `shader_watch`,
+    `cursor`, `cells`, `frame`, `offscreen`), `glyphs::GlyphSource`,
+    `golden::render_wall_golden_offscreen`, and the three shaders in
+    `crates/wall-render/shaders/wall_{cells,paper,shapes}.wgsl` (validated by
+    `crates/wall-render/tests/wgsl.rs`; default `GLYPH_WALL_SHADER_DIR` in
+    `tools/wall-{relax,fps}.sh`). Must not depend on `winit`, `egui`, the
+    engine (`glyph_scene`, `layout`, `repo`), `agents`, `panels`, `ui`,
+    `mount` or `app`.
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
   UI-free (the note `definition-engine-root`): a definition-run is a passage,
   the words selected in it (a tap's byte resolves to its word), their
@@ -265,7 +281,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `wall.graph` verbs), `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
   scratch-daemon + window + `wallctl` gesture and selection-lifetime smoke
   checks), `tools/wall-relax.sh` (runs the wall under Makepad's `relax` JIT
-  against a scratch daemon with `GLYPH_WALL_SHADER_DIR=native/src/shaders` live
+  against a scratch daemon with `GLYPH_WALL_SHADER_DIR=crates/wall-render/shaders` live
   shader reload), `tools/vt-diff.sh` (differential VT corpus check comparing
   `glyph-vt` against reference emulators), `tools/wall-perf.sh` (flood
   throughput, wake-rate, and zero-frame idle CPU harness against scratch

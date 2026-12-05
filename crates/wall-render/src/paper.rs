@@ -2,7 +2,7 @@
 //!
 //! Computes discrete minor/major grid visibility through [`wall_core::snap::grid_levels`]
 //! (hard switch at `min_px`, never a fade) and packs the camera-reduced uniform
-//! consumed by `native/src/shaders/wall_paper.wgsl`.
+//! consumed by `crates/wall-render/shaders/wall_paper.wgsl`.
 
 use bytemuck::{Pod, Zeroable};
 use wall_core::snap::{grid_levels, GridLevels, GridSpec};
@@ -70,7 +70,7 @@ impl PaperStyle {
     }
 }
 
-/// GPU uniform block for `native/src/shaders/wall_paper.wgsl` (80 B).
+/// GPU uniform block for `crates/wall-render/shaders/wall_paper.wgsl` (80 B).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WallPaperUniform {

@@ -1,7 +1,7 @@
 //! World-space and screen-pixel text labels drawn through the cell pass's Slug shader.
 //!
 //! Used for terminal title bars, group headers, and map labels. All glyph quads
-//! share the exact `fs_ink` fragment shader in `native/src/shaders/wall_cells.wgsl`
+//! share the exact `fs_ink` fragment shader in `crates/wall-render/shaders/wall_cells.wgsl`
 //! via `vs_label`, preserving Slug vector coverage, colour emoji sampling, and
 //! exact world-rect clipping with zero duplicated outline code.
 
