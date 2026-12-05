@@ -68,13 +68,13 @@ pub use labels::{measure_label_width, pack_label_glyphs, Label, LabelGlyphGpu, L
 pub use metrics::{snap_cell_dimension, CellMetrics, WorldRect};
 pub use paper::PaperStyle;
 #[cfg(feature = "wgpu")]
+pub use renderer::render_replay_offscreen;
+#[cfg(feature = "wgpu")]
 pub use renderer::{
     render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
     render_wall_to_png_with_overlay, TerminalDraw, UploadStats, WallFrame, WallRenderer, WallStyle,
     WallTarget, WALL_DEPTH_FORMAT,
 };
-#[cfg(feature = "wgpu")]
-pub use replay::render_replay_offscreen;
 pub use shapes::{
     DashStyle, DotShape, LeaderShape, LineShape, PathShape, PolygonShape, RectShape, Shape,
 };

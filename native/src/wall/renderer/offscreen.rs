@@ -1,4 +1,5 @@
-//! Offscreen renders to PNG: the wall, the test pattern and the chrome pattern.
+//! Offscreen renders to PNG: the wall, the test pattern, the chrome pattern and a
+//! replayed terminal byte stream.
 
 use std::path::Path;
 
@@ -7,6 +8,7 @@ use glam::Vec2;
 use crate::gpu::GpuContext;
 
 use crate::wall::camera::WallCamera;
+use crate::wall::replay::replay_screen;
 
 use super::{TerminalDraw, WallFrame, WallRenderer, WallStyle, WallTarget, WALL_DEPTH_FORMAT};
 
@@ -322,4 +324,71 @@ pub fn render_chrome_pattern_offscreen(
         labels: &chrome.labels,
     };
     render_wall_to_png(ctx, &mut renderer, &camera, &frame, vp, frames, path);
+}
+
+/// CLI driver for `--wall-replay FILE [--wall-size COLSxROWS] --screenshot OUT.png`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI entry point forwarding decoded replay parameters directly to the wall renderer"
+)]
+pub fn render_replay_offscreen(
+    ctx: &GpuContext,
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    emoji_sheet: &Path,
+    path: &Path,
+    frames: u32,
+    zoom_multiplier: f32,
+) {
+    let screen = replay_screen(bytes, cols, rows);
+    let mut renderer = WallRenderer::new(
+        &ctx.device,
+        &ctx.queue,
+        emoji_sheet,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        WallStyle::default(),
+    );
+
+    let position = Vec2::ZERO;
+    let draws = [TerminalDraw {
+        id: 1,
+        screen: &screen,
+        position,
+        z: 2.0,
+        scale: 1.0,
+        focused: true,
+        panel_opacity: None,
+        border_color: None,
+        selection: None,
+        hover_link: None,
+        square_top: false,
+        frame_size: None,
+    }];
+
+    let pad = renderer.style().panel_padding;
+    let bounds = renderer
+        .metrics()
+        .panel_rect(position, screen.cols, screen.rows, pad);
+    let mut camera = WallCamera::frame_rect(
+        bounds,
+        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
+        1.06,
+    );
+    if zoom_multiplier > 0.0 && zoom_multiplier.is_finite() {
+        camera.zoom *= zoom_multiplier;
+    }
+
+    render_wall_to_png(
+        ctx,
+        &mut renderer,
+        &camera,
+        &WallFrame {
+            terminals: &draws,
+            ..Default::default()
+        },
+        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
+        frames,
+        path,
+    );
 }

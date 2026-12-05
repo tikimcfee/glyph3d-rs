@@ -2,24 +2,15 @@
 //!
 //! Feeds a recorded stream of raw terminal bytes (such as a `g3d-termd` subscriber
 //! capture containing `REPAINT` + `OUTPUT` frames) through [`glyph_vt::Vt`] at a fixed
-//! `(cols, rows)` grid size and renders the resulting [`term_cells::Screen`] through
-//! `super::renderer::render_wall_to_png`.
+//! `(cols, rows)` grid size into the resulting [`term_cells::Screen`]; the CLI driver that
+//! renders it (`render_replay_offscreen`) lives with the other offscreen renders in
+//! the renderer and is re-exported here.
 
-#[cfg(feature = "wgpu")]
-use std::path::Path;
-
-#[cfg(feature = "wgpu")]
-use glam::Vec2;
 use glyph_vt::{Theme, Vt};
 use term_cells::Screen;
 
 #[cfg(feature = "wgpu")]
-use crate::gpu::GpuContext;
-
-#[cfg(feature = "wgpu")]
-use super::camera::WallCamera;
-#[cfg(feature = "wgpu")]
-use super::renderer::{render_wall_to_png, TerminalDraw, WallRenderer, WallStyle};
+pub use super::renderer::render_replay_offscreen;
 
 /// Feed `bytes` through a passive [`Vt`] emulator of `cols` × `rows` cells under the
 /// wall's default [`Theme`] and return the resolved [`Screen`].
@@ -30,74 +21,6 @@ pub fn replay_screen(bytes: &[u8], cols: u16, rows: u16) -> Screen {
     let mut screen = Screen::new(cols, rows);
     vt.fill(&mut screen);
     screen
-}
-
-/// CLI driver for `--wall-replay FILE [--wall-size COLSxROWS] --screenshot OUT.png`.
-#[cfg(feature = "wgpu")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI entry point forwarding decoded replay parameters directly to the wall renderer"
-)]
-pub fn render_replay_offscreen(
-    ctx: &GpuContext,
-    bytes: &[u8],
-    cols: u16,
-    rows: u16,
-    emoji_sheet: &Path,
-    path: &Path,
-    frames: u32,
-    zoom_multiplier: f32,
-) {
-    let screen = replay_screen(bytes, cols, rows);
-    let mut renderer = WallRenderer::new(
-        &ctx.device,
-        &ctx.queue,
-        emoji_sheet,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        WallStyle::default(),
-    );
-
-    let position = Vec2::ZERO;
-    let draws = [TerminalDraw {
-        id: 1,
-        screen: &screen,
-        position,
-        z: 2.0,
-        scale: 1.0,
-        focused: true,
-        panel_opacity: None,
-        border_color: None,
-        selection: None,
-        hover_link: None,
-        square_top: false,
-        frame_size: None,
-    }];
-
-    let pad = renderer.style().panel_padding;
-    let bounds = renderer
-        .metrics()
-        .panel_rect(position, screen.cols, screen.rows, pad);
-    let mut camera = WallCamera::frame_rect(
-        bounds,
-        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
-        1.06,
-    );
-    if zoom_multiplier > 0.0 && zoom_multiplier.is_finite() {
-        camera.zoom *= zoom_multiplier;
-    }
-
-    render_wall_to_png(
-        ctx,
-        &mut renderer,
-        &camera,
-        &super::renderer::WallFrame {
-            terminals: &draws,
-            ..Default::default()
-        },
-        (crate::OFFSCREEN_WIDTH, crate::OFFSCREEN_HEIGHT),
-        frames,
-        path,
-    );
 }
 
 #[cfg(test)]

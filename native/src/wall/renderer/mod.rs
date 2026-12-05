@@ -32,8 +32,8 @@ mod tests;
 
 pub use super::style::WallStyle;
 pub use offscreen::{
-    render_chrome_pattern_offscreen, render_test_pattern_offscreen, render_wall_to_png,
-    render_wall_to_png_with_overlay,
+    render_chrome_pattern_offscreen, render_replay_offscreen, render_test_pattern_offscreen,
+    render_wall_to_png, render_wall_to_png_with_overlay,
 };
 
 use cells::TerminalGpu;
