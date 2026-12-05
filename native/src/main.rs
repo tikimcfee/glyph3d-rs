@@ -29,6 +29,26 @@ use glyph3d_native::cli::{parse_cli_from, Cli, CliCommand, FixtureTask};
 use glyph3d_native::cli::{GpuInfoMode, RenderTarget};
 use glyph3d_native::*;
 
+/// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set: this binary's info
+/// lines, wgpu's (hardware initialization diagnostics across machines) and naga's
+/// warnings. A record's target is its crate's module path, so every crate the t40
+/// refactor (2026-12-05) lifted out of `glyph3d-native` is named here, or its info lines,
+/// on by default while they were `glyph3d_native::*`, would be dropped:
+/// - `glyph_text` (A2): the atlas and emoji sheet lines (`atlas:`, `emoji sheet:`);
+/// - `glyph_config` (A3) and `glyph_gpu` (A4): config, and the adapter and profile lines;
+/// - `glyph_scene_data` (F2), `glyph_layout` (F3): records, `HyperLayout` and repo walks;
+/// - `glyph_library` (F4), `agent_scene` (F5), `glyph_engine` (F6): the library, the
+///   Agent Carrel, and the scene, repo loads (`focus:`) and offscreen driver;
+/// - `wall_render` (C2), `wall_agents` (B2), `wall_ui` (E2), `wall_app` (G1): the wall.
+///
+/// Crates that never lived in `glyph3d-native` (`term_session` and the like) keep the
+/// default they always had: not named, so off.
+const DEFAULT_LOG_FILTER: &str = "glyph3d_native=info,\
+glyph_text=info,glyph_config=info,glyph_gpu=info,\
+glyph_scene_data=info,glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,\
+wall_render=info,wall_agents=info,wall_ui=info,wall_app=info,\
+wgpu=info,naga=warn";
+
 /// Parse the CLI and dispatch one run mode: a render (windowed or offscreen),
 /// a repo scan, or one of the exit-driver instruments (fixture, GPU info).
 fn main() {
@@ -38,16 +58,11 @@ fn main() {
     // Filtering precedence:
     // 1. GLYPH_TRACE (tracing-specific filter, e.g. "glyph3d_native=info,chain=debug")
     // 2. RUST_LOG (standard environment logging filter)
-    // 3. Default: "glyph3d_native=info,glyph_engine=info,wgpu=info,naga=warn" (the engine
-    //    logs from its own crate since F6, 2026-12-05; its info lines stay on by default)
+    // 3. Default: [`DEFAULT_LOG_FILTER`]
     // (wgpu info is retained for hardware initialization diagnostics across machines).
     let env_filter = tracing_subscriber::EnvFilter::try_from_env("GLYPH_TRACE")
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("RUST_LOG"))
-        .unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new(
-                "glyph3d_native=info,glyph_engine=info,wgpu=info,naga=warn",
-            )
-        });
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

@@ -42,7 +42,9 @@ def run_once(bin_path, repo_path, extra_args):
 
     import os
     env = os.environ.copy()
-    env["RUST_LOG"] = "glyph3d_native=info"
+    # The hyper.pass1/pass2 spans are glyph-layout's since F3 and repo.* glyph-engine's
+    # since F6 (2026-12-05); their targets are those crates.
+    env["RUST_LOG"] = "glyph3d_native=info,glyph_layout=info,glyph_engine=info"
     env["NO_COLOR"] = "1"
     env["RUST_LOG_STYLE"] = "never"
 
