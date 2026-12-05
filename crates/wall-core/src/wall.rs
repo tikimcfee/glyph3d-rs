@@ -3809,14 +3809,6 @@ impl WallCore {
         let cache_key = (self.model.generation(), self.bus_gen, self.graph_gen);
         if self.cached_graph_edges.as_ref().map(|c| c.key) != Some(cache_key) {
             let view = self.graph_view();
-            // A pair with an edge again (the fleet read, a spawn back) is no
-            // longer one removed on purpose.
-            if !self.forgotten_pairs.is_empty() {
-                for e in &view.edges {
-                    self.forgotten_pairs
-                        .remove(&crate::clips::Pair::new(&e.from, &e.to));
-                }
-            }
             let on_wall =
                 |f: Option<&str>, t: Option<&str>| matches!((f, t), (Some(f), Some(t)) if f != t);
             let edges = view
@@ -5079,21 +5071,19 @@ impl WallApi for WallCore {
     }
 
     fn clip_op(&mut self, op: crate::clips::ClipOp) -> Result<String, String> {
-        // A wire tied on purpose is no longer one whose edge was removed on purpose.
-        match &op {
-            crate::clips::ClipOp::Add { wires, .. } => {
-                for w in wires {
-                    self.forgotten_pairs.remove(w);
-                }
-            }
-            crate::clips::ClipOp::Tie { wire, .. } => {
-                self.forgotten_pairs.remove(wire);
-            }
-            _ => {}
-        }
+        // A wire tied on purpose is no longer one whose edge was removed on
+        // purpose: once the op has done it.
+        let tied: Vec<crate::clips::Pair> = match &op {
+            crate::clips::ClipOp::Add { wires, .. } => wires.clone(),
+            crate::clips::ClipOp::Tie { wire, .. } => vec![wire.clone()],
+            _ => Vec::new(),
+        };
         let mut clips = self.model.store().clips().clone();
         let cx = self.clip_context();
         let said = crate::clips::apply(&mut clips, op, &cx)?;
+        for w in &tied {
+            self.forgotten_pairs.remove(w);
+        }
         self.model.store_mut().set_clips(clips);
         self.model.notify_changed();
         Ok(said)

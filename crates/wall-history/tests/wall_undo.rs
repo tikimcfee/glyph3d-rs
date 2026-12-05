@@ -896,19 +896,32 @@ fn a_pair_removed_on_purpose_then_back_keeps_its_strand_through_a_feed_gap_and_a
     ok(&mut wall, "wall.graph.link t1 t2");
     ok(&mut wall, "wall.graph.link lead@m2 ui@m2");
     ok(&mut wall, "wall.clip.add 100 0 0 t1 t2 lead@m2 ui@m2");
-    // Removed on purpose: its strand leaves.
+    // A step whose layout holds the strand, then the pair removed on purpose.
+    ok(&mut wall, "terminal.move t2 30 0");
     ok(&mut wall, "wall.graph.unlink lead@m2 ui@m2");
     let pair = wall_core::clips::Pair::new("lead@m2", "ui@m2");
     let holds = |wall: &Wall| wall.store().clips()["c-1"].holds(&pair);
     assert!(!holds(&wall));
-    // Back as a spawn from the fleet, and tied in again on purpose.
+    // The fleet shows the pair a moment (drawn) and drops it, nobody tying
+    // it: undoing the older step does not bring the strand back.
     fleet(&mut wall, 2, "lead");
     let _ = wall.frame();
+    fleet(&mut wall, 3, "");
+    ok(&mut wall, "wall.undo");
+    assert!(!holds(&wall), "seen drawn is not tied again");
+    ok(&mut wall, "wall.redo");
+    // A refused tie (no such clip) un-forgets nothing either.
+    assert!(wall.run("wall.clip.tie c-9 lead@m2 ui@m2").is_err());
+    ok(&mut wall, "wall.undo");
+    assert!(!holds(&wall), "a refused tie is no tie");
+    ok(&mut wall, "wall.redo");
+    // Back as a spawn, and tied in again on purpose.
+    fleet(&mut wall, 4, "lead");
     ok(&mut wall, "wall.clip.tie c-1 lead ui");
     assert!(holds(&wall));
-    // The fleet's feed drops it a moment (a gap, a respawn): no edge, and an
-    // unrelated undo must not take the strand.
-    fleet(&mut wall, 3, "");
+    // The feed drops it a moment: no edge, and an unrelated undo must not
+    // take the strand.
+    fleet(&mut wall, 5, "");
     ok(&mut wall, "terminal.move t1 -20 0");
     ok(&mut wall, "wall.undo");
     assert!(holds(&wall), "absence alone never takes a strand");
