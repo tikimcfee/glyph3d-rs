@@ -70,13 +70,14 @@ use std::sync::Arc;
 use crate::atlas::TrieTable;
 use crate::fold::{self, ClusterMode, F_LEADER};
 use crate::layout::{
-    compact_records_into, diff_backends, BackendOutput, GlyphArena, GlyphRecord, ItemParams,
-    ItemPlacement, LayoutGlyphs, LayoutItem, Paint, DEFAULT_COLOR_PACKED,
+    diff_backends, BackendOutput, GlyphArena, GlyphRecord, ItemParams, ItemPlacement, LayoutGlyphs,
+    LayoutItem, Paint, DEFAULT_COLOR_PACKED,
 };
 use crate::layout_hyper::{device_pass2_derived_on_host, rederive_item_records, HyperLayout};
 use crate::scene_data::GlyphInstance;
 use crate::text::ResolveGlyph;
 use glyph_field_derived::DerivedSlot;
+use glyph_scene_data::layout_types::compact_records_into;
 
 /// One item: its own byte buffer, its params, and a name to report it by.
 pub struct CorpusItem {

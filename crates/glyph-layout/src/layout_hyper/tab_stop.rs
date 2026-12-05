@@ -14,7 +14,7 @@
 //! walk did before tab stops, bit for bit.
 
 use crate::fold::TabWidth;
-use crate::layout::types::ItemParams;
+use glyph_scene_data::layout_types::ItemParams;
 
 /// An item's tab stops and the cell they count in.
 #[derive(Clone, Copy, Debug)]

@@ -1,8 +1,8 @@
 //! Repository layout parameters, view metadata, directory/extension tints, and shelf packing.
 
-use crate::layout::types::ItemParams;
 use crate::scene_data::GroupRow;
 use crate::text;
+use glyph_scene_data::layout_types::ItemParams;
 
 /// All layout dials for the repo field in one struct.
 #[derive(Clone, Copy, Debug)]
@@ -206,7 +206,7 @@ pub struct FileView {
     /// Render-arena range (instances; blanks/missing are dropped from it).
     pub slot_base: usize,
     pub slot_count: usize,
-    pub ink: crate::layout::types::InkExtent,
+    pub ink: glyph_scene_data::layout_types::InkExtent,
     /// Exact ink size in world units (derived from `ink.max - ink.min`).
     pub width: f32,
     pub height: f32,

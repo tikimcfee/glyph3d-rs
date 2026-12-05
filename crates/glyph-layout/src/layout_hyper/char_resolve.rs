@@ -25,12 +25,12 @@
 
 use crate::atlas::{AsciiFastEntry, TrieTable};
 use crate::fold::ClusterMode;
-use crate::layout::types::ItemParams;
 use crate::text::fu_to_world;
+use glyph_scene_data::layout_types::ItemParams;
 
 type ResolvedChar = AsciiFastEntry;
 
-pub(crate) use crate::atlas::MAX_SEQ_KEY;
+use crate::atlas::MAX_SEQ_KEY;
 
 /// Whether an item's layout runs the sequence pass. Read once per item.
 #[inline(always)]

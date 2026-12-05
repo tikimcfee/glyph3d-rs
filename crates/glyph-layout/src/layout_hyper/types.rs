@@ -1,4 +1,4 @@
-use crate::layout::types::{FileTintAccum, ItemPlacement};
+use glyph_scene_data::layout_types::{FileTintAccum, ItemPlacement};
 
 pub struct Pass2DeviceOutput {
     pub placements: Vec<ItemPlacement>,

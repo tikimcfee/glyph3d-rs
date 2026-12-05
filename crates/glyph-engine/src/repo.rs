@@ -31,15 +31,16 @@ pub use crate::layout_stack::{LayoutController, LayoutStack, LayoutZone, Spatial
 use glyph_layout::repo::{build_file_blocks, place_views, tile_views};
 pub use glyph_layout::repo::{
     compact_folds, cull_blocks, dir_tints, extension_tint, file_item_params, line_of_byte,
-    line_starts_of, params, prefetch_repo, rederive, rederive_cached, walk, walk_repo,
-    BackendPhases, FileView, Folded, LoadStats, PrefetchedRepo, RepoFile, RepoLayoutMode,
-    RepoParams, Strategy, WalkResult, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS,
+    line_starts_of, params, prefetch_repo, rederive, rederive_cached, walk, walk_repo, FileView,
+    Folded, LoadStats, PrefetchedRepo, RepoLayoutMode, RepoParams, Strategy, WalkResult,
+    MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS,
 };
 #[expect(
     unused_imports,
     reason = "re-export shim preserving crate::repo::{dir_tint, layout_shelf} while callers use repo::params"
 )]
 pub(crate) use glyph_layout::repo::{dir_tint, layout_shelf};
+pub use glyph_scene_data::layout_types::{BackendPhases, RepoFile};
 
 pub struct RepoLoad {
     pub arena: GlyphArena,

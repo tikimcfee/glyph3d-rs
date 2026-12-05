@@ -70,11 +70,9 @@
 //!   not separate contracts; all three construct the same `HyperLayout`.
 
 pub mod dispatch;
-pub use glyph_scene_data::layout_types as types;
 
 pub use dispatch::LayoutEngine;
-pub(crate) use types::compact_records_into;
-pub use types::{
+pub use glyph_scene_data::layout_types::{
     diff_backends, BackendOutput, BackendPhases, ByteSpan, EmittedSlots, FileTintAccum, GlyphArena,
     GlyphRecord, InkExtent, ItemParams, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
     PageExtent, Paint, RepoFile, VerifyLayout, VerifyReport, DEFAULT_COLOR_PACKED,

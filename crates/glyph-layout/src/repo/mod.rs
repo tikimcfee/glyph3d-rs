@@ -55,10 +55,10 @@ impl Strategy {
     }
 }
 
-pub use crate::layout::types::BackendPhases;
+use glyph_scene_data::layout_types::BackendPhases;
 
 pub mod walk;
-pub use walk::{walk_repo, RepoFile, WalkResult, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};
+pub use walk::{walk_repo, WalkResult, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};
 
 pub mod params;
 pub use params::{

@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use crate::atlas::TrieTable;
 use crate::fold::rows_for_line;
-use crate::layout::types::{
-    EmittedSlots, GlyphArena, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
-};
 use crate::text::fu_to_world;
 use glyph_field::GlyphFieldMode;
+use glyph_scene_data::layout_types::{
+    EmittedSlots, GlyphArena, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
+};
 
 mod types;
 pub use types::{ChunkPrepass, ItemPrepass, Pass2DeviceOutput, SendPtr};
@@ -160,7 +160,7 @@ impl HyperLayout {
         // emits carry absolute positions and no lane (hyper-oracle's host
         // tier lays out items past every lane on purpose).
         if allow_device && self.home.is_some() && self.field_mode == GlyphFieldMode::Derived {
-            let params: Vec<crate::layout::types::ItemParams> =
+            let params: Vec<glyph_scene_data::layout_types::ItemParams> =
                 items.iter().map(|it| it.params).collect();
             let over = derived_lane_overflow(&agg.prepasses, &params);
             if !over.is_empty() {
@@ -216,7 +216,7 @@ impl HyperLayout {
                 Err(why) => {
                     return Err(LayoutError {
                         backend: "hyper",
-                        status: crate::layout::types::LAYOUT_PAST_BUDGET,
+                        status: glyph_scene_data::layout_types::LAYOUT_PAST_BUDGET,
                         what: why,
                     });
                 }
@@ -292,7 +292,7 @@ impl HyperLayout {
 /// `ITEM_MAX` that has a glyph to place (one with none packs no lane).
 pub fn derived_lane_overflow(
     prepasses: &[ItemPrepass],
-    params: &[crate::layout::types::ItemParams],
+    params: &[glyph_scene_data::layout_types::ItemParams],
 ) -> Vec<(usize, String)> {
     use glyph_field_derived::{ITEM_MAX, ROW_MAX, X_PAGE_MAX};
     let mut over = Vec::new();
@@ -422,7 +422,7 @@ fn ascii_line_max_x(
 #[inline(never)]
 pub(crate) fn pass1_prepass_chunk_bytes(
     bytes: &[u8],
-    p: &crate::layout::types::ItemParams,
+    p: &glyph_scene_data::layout_types::ItemParams,
     trie: &TrieTable,
     bitmap_adv: f32,
     em_height_fu: u32,
@@ -692,7 +692,7 @@ pub(crate) fn pass1_prepass_chunks(
     em_height_fu: u32,
 ) -> PrepassAggregate {
     let item_bytes: Vec<&[u8]> = items.iter().map(|it| it.bytes).collect();
-    let file_params: Vec<crate::layout::types::ItemParams> =
+    let file_params: Vec<glyph_scene_data::layout_types::ItemParams> =
         items.iter().map(|it| it.params).collect();
     pass1_over_chunks(
         chunks,
@@ -718,7 +718,7 @@ pub(crate) fn pass1_over_chunks(
     chunks: &[chunk::LayoutChunk<'_>],
     item_chunk_ranges: &[std::ops::Range<usize>],
     item_bytes: &[&[u8]],
-    file_params: &[crate::layout::types::ItemParams],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
     trie: &TrieTable,
     bitmap_adv: f32,
     em_height_fu: u32,
@@ -884,7 +884,7 @@ pub(crate) fn aggregate_chunk_prepasses(
     chunk_prepasses: &[ChunkPrepass],
     item_chunk_ranges: &[std::ops::Range<usize>],
     chunks: &[chunk::LayoutChunk<'_>],
-    file_params: &[crate::layout::types::ItemParams],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
     trie: &TrieTable,
     bitmap_adv: f32,
     em_height_fu: u32,
@@ -1055,7 +1055,7 @@ pub(crate) fn aggregate_chunk_prepasses(
 /// and there is more than one page column. When it cannot, every emitter adds
 /// `0 * stride` (an exact zero, the stride being finite) whatever
 /// `max_row_extent` holds.
-fn stride_reaches_output(p: &crate::layout::types::ItemParams, row_count: u32) -> bool {
+fn stride_reaches_output(p: &glyph_scene_data::layout_types::ItemParams, row_count: u32) -> bool {
     p.has_page
         && p.page_rows > 0
         && p.pages_wide > 1
@@ -1074,7 +1074,7 @@ fn measure_continued_lines(
     agg: &mut PrepassAggregate,
     chunks: &[chunk::LayoutChunk<'_>],
     item_bytes: &[&[u8]],
-    file_params: &[crate::layout::types::ItemParams],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
     trie: &TrieTable,
     bitmap_adv: f32,
     em_height_fu: u32,
@@ -1156,8 +1156,8 @@ fn measure_continued_lines(
 
 /// Computes Pass 1 chunk prepasses ahead of time during repository prefetching.
 pub fn prefetch_hyper(
-    files: &[crate::layout::types::RepoFile],
-    file_params: &[crate::layout::types::ItemParams],
+    files: &[glyph_scene_data::layout_types::RepoFile],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
 ) -> PrefetchedHyperData {
     let trie = crate::default_trie();
     let em_height_fu = trie.metrics.em_height_fu;
@@ -1280,7 +1280,8 @@ pub(crate) fn device_pass2_derived_on_host(
         bitmap_adv,
         em_height_fu,
     );
-    let params: Vec<crate::layout::types::ItemParams> = items.iter().map(|it| it.params).collect();
+    let params: Vec<glyph_scene_data::layout_types::ItemParams> =
+        items.iter().map(|it| it.params).collect();
     let over = derived_lane_overflow(&agg.prepasses, &params);
     let past: Vec<usize> = over.iter().map(|(item, _)| *item).collect();
     let (slots, placements) = if over.is_empty() {
@@ -1291,12 +1292,18 @@ pub(crate) fn device_pass2_derived_on_host(
     (slots, placements, past)
 }
 
-impl crate::layout::types::VerifyLayout for HyperLayout {
+impl glyph_scene_data::layout_types::VerifyLayout for HyperLayout {
     fn layout_validated_items_recording(
         &mut self,
         items: &[LayoutItem<'_>],
         arena: &mut GlyphArena,
-    ) -> Result<(Vec<ItemPlacement>, Vec<crate::layout::types::GlyphRecord>), LayoutError> {
+    ) -> Result<
+        (
+            Vec<ItemPlacement>,
+            Vec<glyph_scene_data::layout_types::GlyphRecord>,
+        ),
+        LayoutError,
+    > {
         let placements = self.layout_items_internal(items, arena, false)?;
         let trie = match &self.trie {
             Some(t) => Arc::clone(t),
@@ -1320,8 +1327,8 @@ pub use rederive::{rederive_item_records, resolve_spans_to_slot_colors};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::types::{ItemParams, Paint};
     use glyph_field_derived::DerivedSlot;
+    use glyph_scene_data::layout_types::{ItemParams, Paint};
 
     /// A host `WindowSink`: two window buffers used alternately (as the GPU
     /// sink uses two staging buffers), each flushed into one stream buffer at
@@ -1633,7 +1640,7 @@ mod tests {
 
     #[test]
     fn hyper_byte_spans_painting() {
-        use crate::layout::types::ByteSpan;
+        use glyph_scene_data::layout_types::ByteSpan;
         let text = b"fn main() {\n    let x = 42;\n}\n";
         let spans = [
             ByteSpan {
@@ -1674,13 +1681,13 @@ mod tests {
         // ' ' is dropped/blank, 'm' is default color
         assert_eq!(
             instances[2].color,
-            crate::layout::types::DEFAULT_COLOR_PACKED
+            glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED
         );
     }
 
     #[test]
     fn resolve_spans_and_inplace_update_slot_colors() {
-        use crate::layout::types::ByteSpan;
+        use glyph_scene_data::layout_types::ByteSpan;
         let text = b"fn main() {\n    let x = 42;\n}\n";
         let spans = [
             ByteSpan {
@@ -1725,7 +1732,7 @@ mod tests {
                 ..Default::default()
             },
             group_id: 0,
-            paint: Paint::Flat(crate::layout::types::DEFAULT_COLOR_PACKED),
+            paint: Paint::Flat(glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED),
         };
         let mut arena_flat = GlyphArena::new();
         let places_flat = hyper
@@ -1761,8 +1768,8 @@ mod tests {
     #[test]
     fn derived_direct_emission_matches_host_transcode() {
         use crate::fold::WrapMode;
-        use crate::layout::types::{ItemParams, Paint};
         use bytemuck::Zeroable;
+        use glyph_scene_data::layout_types::{ItemParams, Paint};
         let long_line: Vec<u8> = b"0123456789abcdefghij".repeat(40);
         let mut wrapped = b"short\n".to_vec();
         wrapped.extend_from_slice(&long_line);
@@ -1921,7 +1928,7 @@ mod tests {
                 ..Default::default()
             },
             group_id: 0,
-            paint: Paint::Flat(crate::layout::types::DEFAULT_COLOR_PACKED),
+            paint: Paint::Flat(glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED),
         }];
 
         let trie = crate::default_trie();
@@ -1953,10 +1960,10 @@ mod tests {
             vec![bytemuck::Zeroable::zeroed(); slots_acc as usize];
         let reference = {
             let r = crate::hyper_oracle::reference_item(bytes, &items[0].params, &trie);
-            let mut arena = crate::layout::types::GlyphArena::new();
-            crate::layout::types::compact_records_into(
+            let mut arena = glyph_scene_data::layout_types::GlyphArena::new();
+            glyph_scene_data::layout_types::compact_records_into(
                 &r.records,
-                Paint::Flat(crate::layout::types::DEFAULT_COLOR_PACKED),
+                Paint::Flat(glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED),
                 0,
                 &mut arena,
             );
@@ -2119,7 +2126,9 @@ mod tests {
     /// device: a field load emits its host blocks without one (2026-10-31).
     #[test]
     fn an_item_past_a_lane_is_laid_out_empty_and_the_rest_is_untouched() {
-        use crate::layout::types::{GlyphArena, LayoutGlyphs, LayoutItem, DEFAULT_COLOR_PACKED};
+        use glyph_scene_data::layout_types::{
+            GlyphArena, LayoutGlyphs, LayoutItem, DEFAULT_COLOR_PACKED,
+        };
         let plain = ItemParams {
             line_height: 1.25,
             ..ItemParams::default()

@@ -36,7 +36,7 @@ pub const SOURCE_EXTENSIONS: &[&str] = &[
     "scala", "php", "pl", "r", "jl", "nim", "d", "vue", "svelte",
 ];
 
-pub use crate::layout::types::RepoFile;
+use glyph_scene_data::layout_types::RepoFile;
 
 #[derive(Clone, Debug)]
 pub struct WalkResult {

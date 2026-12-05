@@ -1,6 +1,6 @@
 //! Unified layout backend dispatch container (`LayoutEngine`).
 
-use super::types::{
+use glyph_scene_data::layout_types::{
     BackendPhases, GlyphArena, GlyphRecord, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
     VerifyLayout,
 };

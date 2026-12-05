@@ -14,8 +14,8 @@ use super::pass2_device::{
 };
 use super::types::{ItemPrepass, Pass2DeviceOutput};
 use crate::atlas::TrieTable;
-use crate::layout::types::LayoutItem;
 use glyph_field::HostSlots;
+use glyph_scene_data::layout_types::LayoutItem;
 
 /// The per-run inputs every emission shares.
 pub(crate) struct EmitInputs<'a, 'b> {

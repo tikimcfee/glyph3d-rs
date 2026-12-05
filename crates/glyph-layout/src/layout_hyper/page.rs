@@ -19,7 +19,7 @@
 //! `x_page` dropped when `page_rows` was 0; the recording path (`rederive.rs`)
 //! had it right, so records agreed while instances did not.
 
-use crate::layout::types::ItemParams;
+use glyph_scene_data::layout_types::ItemParams;
 
 /// One item's page geometry, read once per item (or chunk).
 #[derive(Clone, Copy, Debug)]
