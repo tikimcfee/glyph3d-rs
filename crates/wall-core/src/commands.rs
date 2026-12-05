@@ -3474,6 +3474,17 @@ fn register_clip_verbs<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
 
     reg(
         router,
+        "wall.clip.gather",
+        "<clip>",
+        "Tie into a clip the wires its bar lies across (what dropping a dragged clip on wires does)",
+        |args, wall| {
+            let usage = "wall.clip.gather <clip>";
+            done(wall.clip_op(ClipOp::Gather { id: id(args, usage)? })?)
+        },
+    );
+
+    reg(
+        router,
         "wall.clip.cut",
         "<x1> <y1> <x2> <y2>",
         "A tie line from one world point to another (what an Option-Shift drag on the empty canvas draws): across a clip it removes it; ending on a clip it ties the wires it crossed into that one; otherwise it places a clip where it crossed them",
@@ -4371,9 +4382,9 @@ mod tests {
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
-        // wall.group.nest and .unnest + wall.clips and the eight wall.clip
+        // wall.group.nest and .unnest + wall.clips and the nine wall.clip
         // verbs + call + help.
-        assert_eq!(cmds.len(), 83);
+        assert_eq!(cmds.len(), 84);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

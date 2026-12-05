@@ -5071,17 +5071,19 @@ impl WallApi for WallCore {
     }
 
     fn clip_op(&mut self, op: crate::clips::ClipOp) -> Result<String, String> {
-        // A wire tied on purpose is no longer one whose edge was removed on
-        // purpose: once the op has done it.
-        let tied: Vec<crate::clips::Pair> = match &op {
-            crate::clips::ClipOp::Add { wires, .. } => wires.clone(),
-            crate::clips::ClipOp::Tie { wire, .. } => vec![wire.clone()],
-            _ => Vec::new(),
-        };
         let mut clips = self.model.store().clips().clone();
+        let held = |clips: &BTreeMap<String, crate::clips::Clip>| -> BTreeSet<(String, crate::clips::Pair)> {
+            clips
+                .iter()
+                .flat_map(|(id, c)| c.strands.iter().map(move |p| (id.clone(), p.clone())))
+                .collect()
+        };
+        let before = held(&clips);
         let cx = self.clip_context();
         let said = crate::clips::apply(&mut clips, op, &cx)?;
-        for w in &tied {
+        // A wire the op tied (an add, a tie, a tie line, a gather) is tied on
+        // purpose: no longer one whose edge was removed on purpose.
+        for (_, w) in held(&clips).difference(&before) {
             self.forgotten_pairs.remove(w);
         }
         self.model.store_mut().set_clips(clips);

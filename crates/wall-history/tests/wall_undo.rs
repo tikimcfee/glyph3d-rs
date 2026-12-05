@@ -954,3 +954,57 @@ fn bare_agent_names_tie_once_the_bus_is_read_or_when_the_graph_has_them() {
     // Not read, and a name the graph has not got: refused.
     assert!(bare.run("wall.clip.add 0 0 0 lead stranger").is_err());
 }
+
+/// `gx-lead` and `gx-ui`, the terminals of agents lead and ui on m2: the pair
+/// linked, then unlinked on purpose, then back as a spawn and drawn.
+fn agents_forgotten_then_back() -> (Wall, wall_core::geom::Point) {
+    let mut wall = wall_with(&["gx-lead", "gx-ui"]);
+    ok(&mut wall, "terminal.move gx-ui 300 0");
+    fleet(&mut wall, 1, "");
+    ok(&mut wall, "wall.graph.link lead@m2 ui@m2");
+    ok(&mut wall, "wall.graph.unlink lead@m2 ui@m2");
+    fleet(&mut wall, 2, "lead");
+    let f = wall.frame();
+    let e = f.graph_edges.first().expect("the spawn is drawn");
+    (wall, e.points[e.points.len() / 2])
+}
+
+/// The feed drops the spawn a moment, and an unrelated step is undone.
+fn gap_and_undo(wall: &mut Wall) {
+    fleet(wall, 3, "");
+    ok(wall, "terminal.move gx-lead -20 0");
+    ok(wall, "wall.undo");
+}
+
+#[test]
+fn a_tie_line_or_a_gather_ties_a_forgotten_pair_on_purpose() {
+    let pair = wall_core::clips::Pair::new("lead@m2", "ui@m2");
+    // A tie line across the wire.
+    let (mut wall, mid) = agents_forgotten_then_back();
+    ok(
+        &mut wall,
+        &format!(
+            "wall.clip.cut {} {} {} {}",
+            mid.x,
+            mid.y + 10.0,
+            mid.x,
+            mid.y - 10.0
+        ),
+    );
+    assert!(wall.store().clips()["c-1"].holds(&pair));
+    gap_and_undo(&mut wall);
+    assert!(
+        wall.store().clips()["c-1"].holds(&pair),
+        "tied by a tie line: kept"
+    );
+    // A clip dropped across it, gathering it.
+    let (mut wall, mid) = agents_forgotten_then_back();
+    ok(&mut wall, &format!("wall.clip.add {} {} 90", mid.x, mid.y));
+    ok(&mut wall, "wall.clip.gather c-1");
+    assert!(wall.store().clips()["c-1"].holds(&pair));
+    gap_and_undo(&mut wall);
+    assert!(
+        wall.store().clips()["c-1"].holds(&pair),
+        "tied by a gather: kept"
+    );
+}
