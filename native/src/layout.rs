@@ -75,7 +75,8 @@ pub mod types;
 pub use dispatch::LayoutEngine;
 pub(crate) use types::compact_records_into;
 pub use types::{
-    diff_backends, BackendOutput, ByteSpan, EmittedSlots, FileTintAccum, GlyphArena, GlyphRecord,
-    InkExtent, ItemParams, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem, PageExtent, Paint,
-    VerifyLayout, VerifyReport, DEFAULT_COLOR_PACKED, LAYOUT_BAD_PARAMS, LAYOUT_PAST_BUDGET,
+    diff_backends, BackendOutput, BackendPhases, ByteSpan, EmittedSlots, FileTintAccum, GlyphArena,
+    GlyphRecord, InkExtent, ItemParams, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
+    PageExtent, Paint, RepoFile, VerifyLayout, VerifyReport, DEFAULT_COLOR_PACKED,
+    LAYOUT_BAD_PARAMS, LAYOUT_PAST_BUDGET,
 };

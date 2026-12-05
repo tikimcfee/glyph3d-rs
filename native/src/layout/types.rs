@@ -1,6 +1,57 @@
 //! Core layout seam types, traits, compaction reference, and backend verification.
 
+use std::time::Duration;
+
 use crate::glyph_scene::GlyphInstance;
+
+/// Stage-timing metrics for backend execution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackendPhases {
+    pub fold: Duration,
+    pub readback_alloc: Duration,
+    pub readback_copy: Duration,
+    pub compact: Duration,
+}
+
+impl BackendPhases {
+    pub fn readback(&self) -> Duration {
+        self.readback_alloc + self.readback_copy
+    }
+
+    pub fn engine_ranked(&self) -> Vec<(&'static str, Duration)> {
+        Vec::new()
+    }
+}
+
+/// One walked source file.
+#[derive(Clone, Debug)]
+pub struct RepoFile {
+    pub rel_path: String,
+    /// Parent directory (relative, "" at the root) — the group-tint key.
+    pub dir: String,
+    pub bytes: Vec<u8>,
+    pub newline_count: usize,
+}
+
+impl RepoFile {
+    /// An in-memory file: `rel_path` as it would appear under a repo root
+    /// (the dir-tint key is its parent, "" at the root — same rule the
+    /// walker derives).
+    pub fn in_memory(rel_path: impl Into<String>, bytes: Vec<u8>) -> RepoFile {
+        let rel_path = rel_path.into();
+        let dir = rel_path
+            .rfind('/')
+            .map(|i| rel_path[..i].to_string())
+            .unwrap_or_default();
+        let newline_count = memchr::memchr_iter(b'\n', &bytes).count();
+        RepoFile {
+            rel_path,
+            dir,
+            bytes,
+            newline_count,
+        }
+    }
+}
 
 /// One render-read record, exactly the layout's wire format
 /// (`schema/glyph-identity.json`): 32 B, f32 lanes crossing as raw bits.

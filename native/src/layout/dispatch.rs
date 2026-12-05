@@ -1,7 +1,8 @@
 //! Unified layout backend dispatch container (`LayoutEngine`).
 
 use super::types::{
-    GlyphArena, GlyphRecord, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem, VerifyLayout,
+    BackendPhases, GlyphArena, GlyphRecord, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
+    VerifyLayout,
 };
 
 /// A unified container for layout engines (today one: the pure-Rust HyperLayout).
@@ -41,8 +42,8 @@ impl LayoutEngine {
     }
 
     /// Retrieve generic backend execution phases.
-    pub fn phases(&self) -> crate::repo::BackendPhases {
-        crate::repo::BackendPhases::default()
+    pub fn phases(&self) -> BackendPhases {
+        BackendPhases::default()
     }
 }
 

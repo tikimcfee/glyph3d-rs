@@ -72,24 +72,7 @@ impl Strategy {
     }
 }
 
-/// Stage-timing metrics for backend execution.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BackendPhases {
-    pub fold: Duration,
-    pub readback_alloc: Duration,
-    pub readback_copy: Duration,
-    pub compact: Duration,
-}
-
-impl BackendPhases {
-    pub fn readback(&self) -> Duration {
-        self.readback_alloc + self.readback_copy
-    }
-
-    pub fn engine_ranked(&self) -> Vec<(&'static str, Duration)> {
-        Vec::new()
-    }
-}
+pub use crate::layout::types::BackendPhases;
 
 mod walk;
 pub use walk::{walk_repo, RepoFile, WalkResult, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};

@@ -1156,7 +1156,7 @@ fn measure_continued_lines(
 
 /// Computes Pass 1 chunk prepasses ahead of time during repository prefetching.
 pub fn prefetch_hyper(
-    files: &[crate::repo::RepoFile],
+    files: &[crate::layout::types::RepoFile],
     file_params: &[crate::layout::types::ItemParams],
 ) -> PrefetchedHyperData {
     let trie = crate::default_trie();
