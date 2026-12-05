@@ -1898,6 +1898,7 @@ dependencies = [
  "glyph-scene-graph",
  "glyph-vt",
  "image",
+ "libc",
  "log",
  "memchr",
  "memmap2",

@@ -122,6 +122,11 @@ objc2-foundation = { version = "0.2.2", optional = true, default-features = fals
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = { version = "0.7", optional = true }
 
+# Non-reaping `waitid(..., WEXITED | WNOHANG | WNOWAIT)` and process-group `kill(-pgid, SIGKILL)`
+# for bounded `agent manage view` reads (version-unified with `libc 0.2` already in `Cargo.lock`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # The wgpu renderer (2026-10-31): the device, `GlyphRenderer`, the offscreen

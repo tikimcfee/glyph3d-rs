@@ -1784,19 +1784,14 @@ impl Drop for WorkerDoneGuard {
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    use std::os::raw::c_int;
-    const SIGKILL: c_int = 9;
-    extern "C" {
-        fn kill(pid: c_int, sig: c_int) -> c_int;
-    }
-    if let Ok(pgid) = c_int::try_from(pid) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
         if pgid > 0 {
             // SAFETY: `pgid > 0` is the child's own process group created via
-            // `CommandExt::process_group(0)`; sending `SIGKILL` to `-pgid` terminates only
-            // that child and any descendants it spawned (e.g. `ssh` or leaked helpers holding
-            // stdout/stderr open).
+            // `CommandExt::process_group(0)` and is still un-reaped (live or zombie via
+            // `WNOWAIT`), so the PID/PGID cannot have been reused; sending `SIGKILL` to `-pgid`
+            // terminates only that child and any descendants still in its process group.
             unsafe {
-                let _ = kill(-pgid, SIGKILL);
+                let _ = libc::kill(-pgid, libc::SIGKILL);
             }
         }
     }
@@ -1804,6 +1799,35 @@ fn kill_process_group(pid: u32) {
 
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
+
+#[cfg(unix)]
+fn child_exited_without_reaping(pid: u32) -> Result<bool, std::io::Error> {
+    let raw_pid = libc::id_t::from(pid);
+    // SAFETY: `libc::siginfo_t` is a plain C struct; zero-initializing it satisfies POSIX's
+    // requirement to clear `si_signo`/`si_pid` before a `WNOHANG` `waitid` call.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw_pid` names our direct child process and `&mut info` is a valid, aligned
+    // `siginfo_t`; `WNOWAIT` inspects exit state without reaping so the child's PID and PGID
+    // remain reserved until `child.wait()` reaps it.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            raw_pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        Ok(info.si_signo != 0)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
 
 fn kill_and_reap_view_child(child: &mut std::process::Child, pid: u32) {
     kill_process_group(pid);
@@ -1887,58 +1911,78 @@ fn run_view_process(
             kill_and_reap_view_child(&mut child, child_pid);
             return Err("manage view cancelled".to_string());
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout =
-                    match recv_pipe_bounded(&out_rx, start, timeout, cancel, shutdown_cancel) {
-                        Ok(s) => s,
-                        Err(RecvBoundedError::Cancelled) => {
-                            kill_process_group(child_pid);
-                            return Err("manage view cancelled".to_string());
-                        }
-                        Err(RecvBoundedError::TimedOut) => {
-                            kill_process_group(child_pid);
-                            let _ = out_rx.recv_timeout(Duration::from_millis(50));
-                            let _ = err_rx.recv_timeout(Duration::from_millis(50));
-                            return Err(format!(
-                                "manage view timed out after {}ms (stdout held open)",
-                                timeout.as_millis()
-                            ));
-                        }
-                    };
-                let stderr =
-                    match recv_pipe_bounded(&err_rx, start, timeout, cancel, shutdown_cancel) {
-                        Ok(s) => s,
-                        Err(RecvBoundedError::Cancelled) => {
-                            kill_process_group(child_pid);
-                            return Err("manage view cancelled".to_string());
-                        }
-                        Err(RecvBoundedError::TimedOut) => {
-                            kill_process_group(child_pid);
-                            let _ = err_rx.recv_timeout(Duration::from_millis(50));
-                            return Err(format!(
-                                "manage view timed out after {}ms (stderr held open)",
-                                timeout.as_millis()
-                            ));
-                        }
-                    };
-                return Ok((status.success(), stdout, stderr));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    kill_and_reap_view_child(&mut child, child_pid);
-                    return Err(format!(
-                        "manage view timed out after {}ms",
-                        timeout.as_millis()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+        #[cfg(unix)]
+        let exited = match child_exited_without_reaping(child_pid) {
+            Ok(done) => done,
             Err(e) => {
                 kill_and_reap_view_child(&mut child, child_pid);
                 return Err(format!("manage view wait failed: {e}"));
             }
+        };
+        #[cfg(not(unix))]
+        let mut reaped_status: Option<std::process::ExitStatus> = None;
+        #[cfg(not(unix))]
+        let exited = match child.try_wait() {
+            Ok(Some(status)) => {
+                reaped_status = Some(status);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                kill_and_reap_view_child(&mut child, child_pid);
+                return Err(format!("manage view wait failed: {e}"));
+            }
+        };
+        if exited {
+            // On Unix, `child` is still an un-reaped zombie (`WNOWAIT`), keeping `child_pid`
+            // and its process group reserved until the pipes finish or the group is killed.
+            let stdout = match recv_pipe_bounded(&out_rx, start, timeout, cancel, shutdown_cancel) {
+                Ok(s) => s,
+                Err(RecvBoundedError::Cancelled) => {
+                    kill_and_reap_view_child(&mut child, child_pid);
+                    return Err("manage view cancelled".to_string());
+                }
+                Err(RecvBoundedError::TimedOut) => {
+                    kill_and_reap_view_child(&mut child, child_pid);
+                    let _ = out_rx.recv_timeout(Duration::from_millis(50));
+                    let _ = err_rx.recv_timeout(Duration::from_millis(50));
+                    return Err(format!(
+                        "manage view timed out after {}ms (stdout held open)",
+                        timeout.as_millis()
+                    ));
+                }
+            };
+            let stderr = match recv_pipe_bounded(&err_rx, start, timeout, cancel, shutdown_cancel) {
+                Ok(s) => s,
+                Err(RecvBoundedError::Cancelled) => {
+                    kill_and_reap_view_child(&mut child, child_pid);
+                    return Err("manage view cancelled".to_string());
+                }
+                Err(RecvBoundedError::TimedOut) => {
+                    kill_and_reap_view_child(&mut child, child_pid);
+                    let _ = err_rx.recv_timeout(Duration::from_millis(50));
+                    return Err(format!(
+                        "manage view timed out after {}ms (stderr held open)",
+                        timeout.as_millis()
+                    ));
+                }
+            };
+            #[cfg(unix)]
+            let status = child
+                .wait()
+                .map_err(|e| format!("manage view wait failed: {e}"))?;
+            #[cfg(not(unix))]
+            let status = reaped_status.expect("non-unix exited status");
+            return Ok((status.success(), stdout, stderr));
         }
+        if start.elapsed() >= timeout {
+            kill_and_reap_view_child(&mut child, child_pid);
+            return Err(format!(
+                "manage view timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -2499,8 +2543,6 @@ impl WorkerState {
 
     fn project_snapshot(&mut self) -> (FleetSnapshot, bool) {
         let mut snap = view_to_fleet_snapshot(&self.model.view, &self.opts.host_filter, 0);
-        let mut live_keys: HashSet<(String, String, String)> =
-            HashSet::with_capacity(snap.agents.len());
         for a in &mut snap.agents {
             if !a.live {
                 continue;
@@ -2515,12 +2557,25 @@ impl WorkerState {
             // agent's model back to `None`, while departing or reusing a name never inherits a
             // previous agent's model.
             if let Some(m) = a.model.as_deref().filter(|m| !m.is_empty()) {
-                self.last_known_model.insert(key.clone(), m.to_string());
+                self.last_known_model.insert(key, m.to_string());
             } else if let Some(cached) = self.last_known_model.get(&key) {
                 a.model = Some(cached.clone());
             }
-            live_keys.insert(key);
         }
+        // Prune against the unfiltered live agent set in `model.view` rather than the
+        // host-filtered snapshot.
+        let live_keys: HashSet<(String, String, String)> = self
+            .model
+            .view
+            .hosts
+            .iter()
+            .flat_map(|hv| {
+                hv.agents
+                    .iter()
+                    .filter(|a| a.live)
+                    .map(move |a| (hv.host.clone(), a.name.clone(), a.created_at.clone()))
+            })
+            .collect();
         self.last_known_model.retain(|k, _| live_keys.contains(k));
         let body = (snap.host.clone(), snap.dirs.clone(), snap.agents.clone());
         let body_changed = self.snap_gen == 0 || self.last_published_body.as_ref() != Some(&body);
@@ -2623,10 +2678,14 @@ impl WorkerState {
         for msg in drained {
             match msg {
                 WorkerMsg::FullReadDone { read, result, .. } => {
-                    let _ = self.model.full_read_done(&read, result, Utc::now());
+                    if !self.detached_read_seqs.remove(&read.seq) {
+                        let _ = self.model.full_read_done(&read, result, Utc::now());
+                    }
                 }
                 WorkerMsg::HostReadDone { read, result, .. } => {
-                    let _ = self.model.host_read_done(&read, result, Utc::now());
+                    if !self.detached_read_seqs.remove(&read.seq) {
+                        let _ = self.model.host_read_done(&read, result, Utc::now());
+                    }
                 }
                 WorkerMsg::LocalProbeDone { .. }
                 | WorkerMsg::BusLine(_, _)
@@ -2934,20 +2993,11 @@ impl WorkerState {
                 result,
             } => {
                 if !self.active_want_fleet || session_gen != self.session_gen {
-                    // Always clear `model.reads.full` if this stale read was not already cleared
-                    // on detach, without overwriting any newer session's `load_error`.
-                    if !self.detached_read_seqs.remove(&read.seq) {
-                        let prev_err = self.model.load_error.clone();
-                        let eff = self.model.full_read_done(
-                            &read,
-                            Err("stale session read".to_string()),
-                            Utc::now(),
-                        );
-                        self.model.load_error = prev_err;
-                        if self.active_want_fleet {
-                            self.dispatch_effect(eff);
-                        }
-                    }
+                    // `stop_all_feeds` already cleared every joined and detached read's marker
+                    // in `model.reads` before `session_gen` can advance; drop late arrivals
+                    // without calling `full_read_done(Err)` (which would clear `reads.stale` /
+                    // `came_up` / `items_stale` and take `full_again` regardless of `seq`).
+                    self.detached_read_seqs.remove(&read.seq);
                     return;
                 }
                 let ok = result.is_ok();
@@ -3002,16 +3052,7 @@ impl WorkerState {
                 result,
             } => {
                 if !self.active_want_fleet || session_gen != self.session_gen {
-                    if !self.detached_read_seqs.remove(&read.seq) {
-                        let eff = self.model.host_read_done(
-                            &read,
-                            Err("stale session read".to_string()),
-                            Utc::now(),
-                        );
-                        if self.active_want_fleet {
-                            self.dispatch_effect(eff);
-                        }
-                    }
+                    self.detached_read_seqs.remove(&read.seq);
                     return;
                 }
                 let ok = result.is_ok();
