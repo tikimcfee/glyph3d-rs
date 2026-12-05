@@ -2,7 +2,7 @@ use super::{
     GlobalTransform, GlyphGroupBinding, MeshInstance, SceneMeshDraws, SceneMeshKind,
     SceneMeshMaterial, SpatialScene, Visible,
 };
-use crate::glyph_scene::GroupRow;
+use crate::scene_data::GroupRow;
 use bevy_ecs::prelude::*;
 use glam::{Affine3A, Quat, Vec3};
 

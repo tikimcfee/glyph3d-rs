@@ -1,7 +1,7 @@
 //! Hierarchical subsegment block culling and line offset calculation.
 
 use super::FileView;
-use crate::glyph_scene::{
+use crate::scene_data::{
     BlockCull, GlyphInstance, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
 };
 

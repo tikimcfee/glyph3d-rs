@@ -1,63 +1,7 @@
-use bytemuck::{Pod, Zeroable};
 #[cfg(feature = "wgpu")]
 use wgpu::util::DeviceExt;
 
-/// A single vertex of a generic 3D mesh.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct MeshVertex {
-    pub position: [f32; 3],
-    pub normal: [f32; 3],
-    pub uv: [f32; 2],
-}
-
-/// Instance data for rendering a generic 3D mesh.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct MeshInstance {
-    pub world_col0: [f32; 4],
-    pub world_col1: [f32; 4],
-    pub world_col2: [f32; 4],
-    pub color: [f32; 4],
-    pub material_params: [f32; 4],
-}
-
-impl MeshInstance {
-    /// Create instance data from an affine transform, color, and material parameters.
-    pub fn from_affine(affine: glam::Affine3A, color: [f32; 4], material_params: [f32; 4]) -> Self {
-        Self {
-            world_col0: [
-                affine.matrix3.x_axis.x,
-                affine.matrix3.x_axis.y,
-                affine.matrix3.x_axis.z,
-                affine.translation.x,
-            ],
-            world_col1: [
-                affine.matrix3.y_axis.x,
-                affine.matrix3.y_axis.y,
-                affine.matrix3.y_axis.z,
-                affine.translation.y,
-            ],
-            world_col2: [
-                affine.matrix3.z_axis.x,
-                affine.matrix3.z_axis.y,
-                affine.matrix3.z_axis.z,
-                affine.translation.z,
-            ],
-            color,
-            material_params,
-        }
-    }
-}
-
-/// The unit geometry to render.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnitMesh {
-    /// A quad centered at origin, lying in the XY plane (Z=0), size 1x1.
-    Quad,
-    /// A cube centered at origin, size 1x1x1.
-    Cube,
-}
+pub use crate::scene_data::{MeshInstance, MeshVertex, UnitMesh};
 
 #[cfg(feature = "wgpu")]
 const QUAD_VERTS: &[MeshVertex] = &[

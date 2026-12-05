@@ -85,7 +85,7 @@ pub trait SceneLike {
         &self,
         _viewport: (u32, u32),
         _t: f32,
-    ) -> Option<crate::glyph_scene::FrameData<'_>> {
+    ) -> Option<crate::scene_data::FrameData<'_>> {
         None
     }
 
@@ -127,11 +127,11 @@ pub trait SceneLike {
     /// `GLYPH_FRAME_SCRIPT` (C32, 2026-10-11). Default no-op.
     fn set_show_glyphs_px(&mut self, _px: f32) {}
     /// Resolve a pick; returns a log line (None = scene doesn't support it).
-    fn apply_pick(&mut self, _cmd: &crate::glyph_scene::PickCommand) -> Option<String> {
+    fn apply_pick(&mut self, _cmd: &crate::scene_data::PickCommand) -> Option<String> {
         None
     }
     /// Apply a manipulation verb to the current pick; returns a log line.
-    fn apply_verb(&mut self, _verb: &crate::glyph_scene::Verb) -> Option<String> {
+    fn apply_verb(&mut self, _verb: &crate::scene_data::Verb) -> Option<String> {
         None
     }
     /// Returns the group ID of the currently selected file or glyph, if any selection is active.

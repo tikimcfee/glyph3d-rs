@@ -1,7 +1,7 @@
 //! Repository layout parameters, view metadata, directory/extension tints, and shelf packing.
 
-use crate::glyph_scene::GroupRow;
 use crate::layout::types::ItemParams;
+use crate::scene_data::GroupRow;
 use crate::text;
 
 /// All layout dials for the repo field in one struct.

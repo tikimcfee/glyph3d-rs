@@ -3,15 +3,10 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
-use super::{
-    camera::fit_distance,
-    cull::SegCull,
-    instance::{GlyphInstance, GroupRow, Params},
-    tint::seg_tint,
-    CameraMode, CullState, FlyCamera, GlyphScene,
-};
+use super::{camera::fit_distance, cull::SegCull, CameraMode, CullState, FlyCamera, GlyphScene};
 use crate::atlas::Atlas;
 use crate::layout::EmittedSlots;
+use crate::scene_data::{seg_tint, GlyphInstance, GroupRow, Params};
 use crate::text::StagedText;
 use glyph_field::{GlyphField, GlyphFieldMode, SlotSource};
 use glyph_field_derived::DerivedField;

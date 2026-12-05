@@ -84,12 +84,9 @@ mod pick;
 use pick::PickCacheEntry;
 pub use pick::{PickCommand, PickContext, PickFileInfo, PickHit, Verb};
 
-mod tint;
-pub use tint::{seg_tint, srgb_to_linear_table, SegTintAccum};
+pub use crate::scene_data::{seg_tint, srgb_to_linear_table, SegTintAccum};
 
-mod instance;
-pub use instance::Params;
-pub use instance::{GlyphInstance, GroupRow};
+pub use crate::scene_data::{GlyphInstance, GroupRow, Params};
 
 pub use glyph_field::{GlyphField, GlyphFieldMode, GlyphPlacement};
 

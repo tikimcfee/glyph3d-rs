@@ -5,7 +5,7 @@
 //! as first-class ECS entities with true 3D affine transforms, automatic hierarchical
 //! forward propagation, OBB raycasting, and decoupled render extraction.
 
-use crate::glyph_scene::mesh::MeshInstance;
+use crate::scene_data::MeshInstance;
 use bevy_ecs::prelude::*;
 use bevy_transform::prelude::*;
 use bevy_transform::systems::{

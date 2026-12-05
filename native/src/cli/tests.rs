@@ -1,6 +1,6 @@
 use super::*;
 use crate::fold;
-use crate::glyph_scene::{PickCommand, Verb};
+use crate::scene_data::{PickCommand, Verb};
 use crate::SceneChoice;
 use clap::CommandFactory;
 use std::path::PathBuf;

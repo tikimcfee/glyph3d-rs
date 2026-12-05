@@ -5,11 +5,11 @@ use glam::{Quat, Vec3};
 use crate::agent_transcript::events::ToolStatus;
 use crate::agent_transcript::{AgentSession, TranscriptEvent, TranscriptEventKind};
 use crate::atlas::TrieTable;
-use crate::glyph_scene::{GlyphInstance, GroupRow};
 use crate::layout::GlyphArena;
 use crate::layout_stack::LayoutController;
 use crate::repo::{RepoLayoutMode, RepoParams};
 use crate::revision::{FileRevision, RevisionEngine};
+use crate::scene_data::{GlyphInstance, GroupRow};
 use crate::spatial_scene::GlyphGroupBinding;
 use crate::text::{pack_rgba8, StagedText, CELL_HEIGHT_WORLD, LINE_HEIGHT_FACTOR};
 
@@ -1322,17 +1322,17 @@ pub fn stage_agent_session_with_options(
         if let Some(Some(data)) = group_info.get(gid) {
             if data.slot_count > 0 {
                 let w_min = [
-                    data.local_min[0] * sc[0] + off[0] - crate::glyph_scene::SEG_CULL_PAD_MIN[0],
-                    data.local_min[1] * sc[1] + off[1] - crate::glyph_scene::SEG_CULL_PAD_MIN[1],
+                    data.local_min[0] * sc[0] + off[0] - crate::scene_data::SEG_CULL_PAD_MIN[0],
+                    data.local_min[1] * sc[1] + off[1] - crate::scene_data::SEG_CULL_PAD_MIN[1],
                     data.local_min[2] * sc[2] + off[2] - 0.2,
                 ];
                 let w_max = [
-                    data.local_max[0] * sc[0] + off[0] + crate::glyph_scene::SEG_CULL_PAD_MAX[0],
-                    data.local_max[1] * sc[1] + off[1] + crate::glyph_scene::SEG_CULL_PAD_MAX[1],
+                    data.local_max[0] * sc[0] + off[0] + crate::scene_data::SEG_CULL_PAD_MAX[0],
+                    data.local_max[1] * sc[1] + off[1] + crate::scene_data::SEG_CULL_PAD_MAX[1],
                     data.local_max[2] * sc[2] + off[2] + 0.2,
                 ];
                 let tint = [g.cols[2][0], g.cols[2][1], g.cols[2][2], 0.7];
-                segments.push(crate::glyph_scene::SegCull {
+                segments.push(crate::scene_data::SegCull {
                     min: w_min,
                     max: w_max,
                     slot_base: data.slot_base,
@@ -1343,7 +1343,7 @@ pub fn stage_agent_session_with_options(
                 continue;
             }
         }
-        segments.push(crate::glyph_scene::SegCull {
+        segments.push(crate::scene_data::SegCull {
             min: off,
             max: off,
             slot_base: 0,

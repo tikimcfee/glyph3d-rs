@@ -3,8 +3,8 @@ use bevy_transform::components::Transform;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use crate::glyph_scene::GroupRow;
 use crate::repo::params::{dir_tint, FileView, RepoLayoutMode, RepoParams};
+use crate::scene_data::GroupRow;
 
 use super::{LayoutController, LayoutZone, MacroArrangement, SpatialLayoutStrategy};
 use crate::spatial_scene::SpatialScene;
