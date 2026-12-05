@@ -806,8 +806,10 @@ struct WallCore {
     /// fleet's tasks wanted), and the chips drawn then, for the pointer.
     team_chips_on_screen: bool,
     drawn_chips: Vec<(String, crate::team_chips::TeamChip)>,
-    /// The chip the pointer is over: its group and index.
-    hovered_chip: Option<(String, usize)>,
+    /// The chip the pointer is over: its group and the task it stands for
+    /// (`None` for the group's "+N" chip). Keyed by task, so tasks closing or
+    /// arriving never move the hover to another chip.
+    hovered_chip: Option<(String, Option<String>)>,
     /// What team chips read, kept while the bus, the layout and the graph are
     /// as they were ([`Self::team_work`]).
     team_work_cache: Option<TeamWorkCache>,
@@ -3277,6 +3279,11 @@ impl WallCore {
 
         // Group frames and headers.
         let team_work = self.team_work();
+        // Where the pointer is now (a wheel pan or pinch moves the wall under
+        // a still pointer): a hovered chip no longer under it is not lit.
+        let pointer_world = self
+            .last_pointer_screen
+            .map(|p| self.model.camera().to_world(p));
         let groups_view = self.read_groups_view();
         let mut group_frames = Vec::new();
         let mut chips_on_screen = false;
@@ -3358,6 +3365,9 @@ impl WallCore {
                     let members: Vec<String> =
                         crate::team_chips::members(plan, &|t: &str| work.agent_of.get(t).cloned())
                             .iter()
+                            // With the bus's host not yet known a member
+                            // stays bare and matches no qualified owner:
+                            // no chips until the host is read (safe).
                             .map(|m| crate::team_chips::qualify(m, &work.host))
                             .collect();
                     let owners = crate::team_chips::team_tasks(&members, &work.open);
@@ -3374,8 +3384,12 @@ impl WallCore {
                 }
                 _ => Vec::new(),
             };
-            for (i, c) in chips.iter_mut().enumerate() {
-                c.hovered = self.hovered_chip.as_ref() == Some(&(gid.clone(), i));
+            for c in chips.iter_mut() {
+                c.hovered = self
+                    .hovered_chip
+                    .as_ref()
+                    .is_some_and(|(g, t)| *g == gid && *t == c.task_id)
+                    && pointer_world.is_some_and(|p| c.contains(p));
                 c.stale = team_work.as_ref().is_some_and(|w| w.stale);
             }
             // A team's header on screen, big enough for chips, is where its
@@ -3407,6 +3421,11 @@ impl WallCore {
             .iter()
             .flat_map(|g| g.chips.iter().map(|c| (g.id.clone(), c.clone())))
             .collect();
+        // A hovered chip gone (its task closed) or no longer under the
+        // pointer lets go of the hover.
+        if self.hovered_chip.is_some() && !self.drawn_chips.iter().any(|(_, c)| c.hovered) {
+            self.hovered_chip = None;
+        }
 
         // Update title bars and map labels for all shown terminals.
         let mut title_meta: HashMap<String, (String, Option<String>, Option<AgentStatus>, String)> =
@@ -4364,17 +4383,9 @@ impl WallCore {
             .map(|(_, c)| c.task_id.clone())
     }
 
-    /// The index among `group`'s chips of the one at world point `at`.
-    fn team_chip_index(&self, at: Point, group: &str) -> Option<usize> {
-        self.drawn_chips
-            .iter()
-            .filter(|(g, _)| g == group)
-            .position(|(_, c)| c.contains(at))
-    }
-
-    /// The pointer is over `chip` (group and index), or over none: a change
+    /// The pointer is over `chip` (group and task), or over none: a change
     /// redraws, as a hovered link does.
-    fn set_hovered_chip(&mut self, chip: Option<(String, usize)>) {
+    fn set_hovered_chip(&mut self, chip: Option<(String, Option<String>)>) {
         if self.hovered_chip != chip {
             self.hovered_chip = chip;
             self.model.notify_view_changed();
@@ -6261,11 +6272,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         self.router.context.team_chip_at(at, group)
     }
 
-    fn team_chip_index(&self, at: Point, group: &str) -> Option<usize> {
-        self.router.context.team_chip_index(at, group)
-    }
-
-    fn set_hovered_chip(&mut self, chip: Option<(String, usize)>) {
+    fn set_hovered_chip(&mut self, chip: Option<(String, Option<String>)>) {
         self.router.context.set_hovered_chip(chip);
     }
 
@@ -7236,6 +7243,8 @@ impl Wall {
     /// Handle a pointer button press.
     pub fn pointer_down(&mut self, event: &PointerEvent, screens: &dyn ScreenLookup) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
+        // A press ends a chip's hover (a header drag carries no tooltip with it).
+        self.router.context.set_hovered_chip(None);
         self.router.context.last_pointer_screen = Some(Point::new(event.x, event.y));
         self.router.context.last_pointer_mods = event.mods;
         self.router.context.model.close_menu();
@@ -7375,6 +7384,7 @@ impl Wall {
         self.router.context.set_hovered_group(None);
         self.router.context.set_hovered_label(None);
         self.router.context.set_hovered_link(None);
+        self.router.context.set_hovered_chip(None);
         self.sync_pointer_flags();
         self.router.context.model.notify_changed();
     }
@@ -7391,6 +7401,7 @@ impl Wall {
             || self.router.context.hovered_group_id.is_some()
             || self.router.context.hovered_label_id.is_some()
             || self.router.context.hovered_link.is_some()
+            || self.router.context.hovered_chip.is_some()
             || self.router.context.cursor != CursorIcon::Default;
         if !had_hover {
             return false;
@@ -7399,6 +7410,7 @@ impl Wall {
         self.router.context.set_hovered_group(None);
         self.router.context.set_hovered_label(None);
         self.router.context.set_hovered_link(None);
+        self.router.context.set_hovered_chip(None);
         self.router.context.set_cursor(CursorIcon::Default);
         self.sync_pointer_flags();
         self.router.context.model.notify_changed();

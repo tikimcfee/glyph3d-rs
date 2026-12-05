@@ -741,13 +741,9 @@ pub trait PointerHost {
         None
     }
 
-    /// The pointer is over chip `index` of `group`'s header (or over none).
-    fn set_hovered_chip(&mut self, _chip: Option<(String, usize)>) {}
-
-    /// The index of `group`'s chip at world point `at`, if any.
-    fn team_chip_index(&self, _at: Point, _group: &str) -> Option<usize> {
-        None
-    }
+    /// The pointer is over `group`'s chip for a task (`None`: its "+N"
+    /// chip), or over none.
+    fn set_hovered_chip(&mut self, _chip: Option<(String, Option<String>)>) {}
 
     /// The clip at world point `at`, if any (`wall.clip.*`).
     fn clip_at(&self, _at: Point) -> Option<String> {
@@ -2940,6 +2936,8 @@ impl WallPointer {
 
         if let Some(fs) = host.fullscreen() {
             host.set_hovered_group(None);
+            // Team chips are not drawn in fullscreen.
+            host.set_hovered_chip(None);
             match fs {
                 FullscreenState::Group { group_layout, .. } => {
                     host.set_hovered(hovered_id);
@@ -3003,8 +3001,8 @@ impl WallPointer {
         let chip = match &hit {
             Some(CanvasHit::GroupHeader { group }) => {
                 let world = host.to_world(screen_x, screen_y);
-                host.team_chip_index(world, group)
-                    .map(|i| (group.clone(), i))
+                host.team_chip_at(world, group)
+                    .map(|task| (group.clone(), task))
             }
             _ => None,
         };

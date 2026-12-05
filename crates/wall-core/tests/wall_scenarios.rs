@@ -7755,6 +7755,126 @@ fn team_chips_hover_redraws_answer_from_the_top_and_want_the_screen() {
     assert!(!h.wall.has_team_chips(), "too small to draw: not wanted");
 }
 
+/// A team chip's hover lets go when the pointer leaves the window, the
+/// window loses focus, a press starts a drag, fullscreen comes and goes, or
+/// the wall slides out from under a still pointer; and it stays with its
+/// task when another task before it closes.
+#[test]
+fn a_team_chips_hover_lets_go_and_stays_with_its_task() {
+    let mut h = Harness::new();
+    for name in ["a", "a1"] {
+        appear_agent(&mut h, name);
+    }
+    let snap = |tasks: &[(&str, &str)]| {
+        let mut s = team_fleet(&[("a", ""), ("a1", "a")]);
+        s.work = wall_core::fleet::FleetWork {
+            tasks_host: "host-a".to_owned(),
+            tasks: tasks
+                .iter()
+                .map(|(id, title)| fleet_task(id, title, "open", "a@host-a"))
+                .collect(),
+            known: true,
+            ..Default::default()
+        };
+        s
+    };
+    h.wall
+        .set_bus_snapshot(Some(snap(&[("t1", "first"), ("t2", "second")])), "");
+    h.pump();
+    h.run_ok("wall.agents.teams on");
+    h.run_ok("wall.fit");
+    h.settle();
+    let ga = team_group(&h, "a").unwrap();
+    let chips = |h: &mut Harness| {
+        let f = h.frame();
+        f.groups
+            .iter()
+            .find(|g| g.id == ga)
+            .map(|g| g.chips.clone())
+            .unwrap_or_default()
+    };
+    let hovered = |h: &mut Harness| {
+        chips(h)
+            .iter()
+            .find(|c| c.hovered)
+            .and_then(|c| c.task_id.clone())
+    };
+    let hover = |h: &mut Harness, task: &str| {
+        let r = chips(h)
+            .into_iter()
+            .find(|c| c.task_id.as_deref() == Some(task))
+            .unwrap()
+            .rect;
+        let s = h.screen_pt(rect_center(r));
+        let ev = h.ptr(s, None, Buttons::NONE, MODS_NONE);
+        h.wall.pointer_move(&ev, &h.screens);
+        assert_eq!(hovered(h).as_deref(), Some(task));
+        s
+    };
+    // The pointer leaves the window.
+    hover(&mut h, "t2");
+    assert!(h.wall.pointer_leave());
+    assert_eq!(hovered(&mut h), None, "leave");
+    // The window loses focus.
+    hover(&mut h, "t2");
+    h.wall.blur();
+    assert_eq!(hovered(&mut h), None, "blur");
+    // A press on the chip starts the header's drag: no tooltip rides it.
+    let s = hover(&mut h, "t2");
+    let down = h.ptr(s, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(Point::new(s.x + 30.0, s.y), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    assert_eq!(hovered(&mut h), None, "drag");
+    let up = h.ptr(
+        Point::new(s.x + 30.0, s.y),
+        Some(Button::Left),
+        Buttons::NONE,
+        MODS_NONE,
+    );
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    // Fullscreen comes and goes: no chip is lit after.
+    hover(&mut h, "t2");
+    h.run_ok("wall.fullscreen on gx-a");
+    h.settle();
+    let _ = h.frame();
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    assert_eq!(hovered(&mut h), None, "fullscreen");
+    // Tasks come and go: the hover is its own task's, never another's.
+    h.run_ok("wall.fit");
+    h.settle();
+    hover(&mut h, "t2");
+    // One arriving after it moves nothing: still lit.
+    h.wall.set_bus_snapshot(
+        Some(snap(&[("t1", "first"), ("t2", "second"), ("t9", "new")])),
+        "",
+    );
+    h.pump();
+    assert_eq!(hovered(&mut h).as_deref(), Some("t2"), "a task after it");
+    // One closing before it slides it from under the pointer, another
+    // chip arriving there: that one is not lit (the pointer has not moved
+    // onto it), and neither is the moved one.
+    h.wall
+        .set_bus_snapshot(Some(snap(&[("t2", "second"), ("t9", "new")])), "");
+    h.pump();
+    assert_eq!(hovered(&mut h), None, "re-indexed: no other chip lit");
+    // A wheel pan slides the chip away from the still pointer.
+    let s = hover(&mut h, "t2");
+    h.wall.wheel(&WheelEvent {
+        x: s.x,
+        y: s.y,
+        delta_x: 0.0,
+        delta_y: 300.0,
+        delta_mode: DeltaMode::Pixel,
+        mods: MODS_NONE,
+        time_ms: h.now_ms,
+    });
+    h.settle();
+    assert_eq!(hovered(&mut h), None, "the wall moved, the hover went");
+}
+
 /// Agent teams (Ivan, 2026-12-04): turned on, the agents already running are
 /// grouped by who spawned whom, the lead's terminal first and a sub-team one
 /// nested cell, each placing the lead's step. A newly spawned agent joins its
