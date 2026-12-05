@@ -18,39 +18,7 @@ use std::collections::HashMap;
 
 use super::book::{contain_fit, deck_slot, splay_grid, splay_slot, Fit, SplayDims};
 
-/// How a directory's books stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Stack {
-    /// The VOLUME: the directory bound as one pageable book (deck or splay).
-    Z,
-    /// A shelf: books abreast left to right.
-    X,
-    /// A pile: books descending one below the other.
-    Y,
-}
-
-/// Which question the sort asks of a directory's books.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Sort {
-    /// Case-insensitive file name.
-    Name,
-    /// Natural content area, biggest first.
-    Size,
-    /// Extension (genre shelves), then name.
-    Ext,
-}
-
-/// A volume's presentation form (a `z` stack only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Form {
-    /// The rolodex: the head fronts at z = 0, the rest recede by `gap`.
-    Deck,
-    /// The book laid open: every page in an m×n grid, the head lifted.
-    Splay,
-}
+pub use crate::config::{Form, Sort, Stack};
 
 /// Every dial the scheme reads (`[library]` in config/defaults.toml).
 #[derive(Clone, Copy, Debug, PartialEq)]

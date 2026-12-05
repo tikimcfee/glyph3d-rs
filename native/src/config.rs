@@ -349,6 +349,52 @@ pub struct QuadDemoSettings {
     pub far: f32,
 }
 
+/// How a directory's books stack (`[library] stack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stack {
+    /// The VOLUME: the directory bound as one pageable book (deck or splay).
+    Z,
+    /// A shelf: books abreast left to right.
+    X,
+    /// A pile: books descending one below the other.
+    Y,
+}
+
+/// Which question the sort asks of a directory's books (`[library] sort`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    /// Case-insensitive file name.
+    Name,
+    /// Natural content area, biggest first.
+    Size,
+    /// Extension (genre shelves), then name.
+    Ext,
+}
+
+/// A volume's presentation form (a `z` stack only; `[library] form`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Form {
+    /// The rolodex: the head fronts at z = 0, the rest recede by `gap`.
+    Deck,
+    /// The book laid open: every page in an m×n grid, the head lifted.
+    Splay,
+}
+
+/// Where a book's content depth sits against its page (`[library]
+/// depth_align`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DepthAlign {
+    /// The content's front (its reading surface) on the page plane; depth
+    /// recedes into the book.
+    Front,
+    /// The content's depth centred on the page plane (the JS scheme).
+    Center,
+}
+
 /// `--layout-mode library` (`library`): every file a book contain-fitted
 /// onto a uniform page, directories as volumes. World units throughout (a
 /// text row is 1.25); the JS scheme's 900 x 1200 page and its gaps, scaled
@@ -363,18 +409,18 @@ pub struct LibrarySettings {
     /// pile pages.
     pub gap: f32,
     /// How a directory's books stack: "z" volume, "x" shelf, "y" pile.
-    pub stack: crate::library::Stack,
+    pub stack: Stack,
     /// "name", "size" (content area, biggest first) or "ext", then name.
-    pub sort: crate::library::Sort,
+    pub sort: Sort,
     pub reverse: bool,
     /// A volume's form at load: "deck" (rolodex) or "splay" (m x n grid).
-    pub form: crate::library::Form,
+    pub form: Form,
     /// The contain-fit may enlarge a small file up to this.
     pub max_upscale: f32,
     /// "front": the content's reading surface on the page plane, its depth
     /// (the wrap staircase) receding into the book; "center": depth centred
     /// on the page (the JS scheme, whose content was flat).
-    pub depth_align: crate::library::DepthAlign,
+    pub depth_align: DepthAlign,
     /// Easing rate (1/s) of every page turn and relayout: each frame closes
     /// 1 - e^(-lerp*dt) of the remaining distance.
     pub lerp: f32,

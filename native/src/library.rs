@@ -40,19 +40,7 @@ pub mod book;
 pub mod plan;
 pub mod runtime;
 
-pub use plan::{Form, Sort, Stack};
-
-/// Where a book's content depth sits against its page (`[library]
-/// depth_align`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DepthAlign {
-    /// The content's front (its reading surface) on the page plane; depth
-    /// recedes into the book.
-    Front,
-    /// The content's depth centred on the page plane (the JS scheme).
-    Center,
-}
+pub use crate::config::{DepthAlign, Form, Sort, Stack};
 pub use runtime::{FaceSpec, FormCmd, LibNodes, Library, LibraryTick, Page};
 
 /// One runtime control, as `--verb` spells it (and the windowed keys build).
