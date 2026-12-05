@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pick oracle: an independent Python implementation of the layout fold (the
-rule native/src/fold.rs implements; this file shares no code with it) over raw
+rule crates/glyph-text/src/fold.rs implements; this file shares no code with it) over raw
 file bytes, answering (file, row, col) -> (char, byte_off,
 line). Used to assert the native binary's pick output independently.
 

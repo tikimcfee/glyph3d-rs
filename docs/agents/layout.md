@@ -84,6 +84,30 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   where rmuxai looks is the launch config's `claude_projects_dir`,
   `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config
   (`launch_config.example.toml`).
+- **The foundation crates** (2026-12-05, the refactor pass t40): what the
+  engine and the wall both read, lifted out of `native/` so neither builds the
+  other's code to get it. `native` re-exports each under its old path
+  (`crate::fold`, `crate::atlas`, `crate::text`, `crate::config`,
+  `crate::gpu`, `crate::budget`, ...), so callers did not move.
+  - `crates/glyph-text` — `fold` (the serial layout fold and its wrap, page and
+    tab-stop rules), `glyph_trie`, `atlas` (the baked Slug and colour-emoji
+    atlas loaders, `default_trie`, `MAX_SEQ_KEY`), `float_tables`, `text`
+    (cell metrics, `fu_to_world`, `reference_layout`), and the runtime asset
+    paths (`resolve_runtime_asset`, `default_emoji_sheet`, `atlas_dir`). Its
+    `wgpu` feature gates the atlas's upload types. Must not depend on the
+    scene, layout, a window or egui. `text_scene::StagedText` (what a producer
+    hands `GlyphScene::new`) stayed in `native`.
+  - `crates/glyph-config` — `Settings`, the compiled-in `config/defaults.toml`,
+    the `settings()` singleton and its runtime override (`install`), and the
+    library's `Stack`, `Sort`, `Form`, `DepthAlign`. Depends on `glyph-text`
+    (tab widths) alone; its `wgpu` feature gates `wgpu_color`.
+  - `crates/glyph-gpu` — `GpuContext`, `GpuProfile`, device init and the
+    profiling scopes (`gpu`), the memory budget (`budget`; VK_EXT_memory_budget
+    through `ash` off Apple), `create_depth`, `OFFSCREEN_WIDTH`/`HEIGHT`, and
+    the serialized test device (`gpu::test_device`). Without its `wgpu`
+    feature only the host-side budget and the offscreen size remain. The repo
+    prefetch is no longer in `GpuContext`: `main.rs` owns it and hands it to
+    `SceneLoad::with_prefetch`.
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
   UI-free (the note `definition-engine-root`): a definition-run is a passage,
   the words selected in it (a tap's byte resolves to its word), their

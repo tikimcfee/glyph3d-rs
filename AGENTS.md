@@ -132,6 +132,12 @@ The full map, with each crate's history and contracts, is
   - `glyph-field` (the mode-neutral field contract) and `glyph-field-derived`
     (the Derived mode, the one mode since 2026-10-31).
   - `glyph-scene-graph`: the transform tree.
+  - `glyph-text`: fold, trie, atlas, float tables, text metrics, asset paths.
+    No scene, layout, window or egui; wgpu only behind its `wgpu` feature.
+  - `glyph-config`: the settings schema, `config/defaults.toml` and
+    `settings()`. `glyph-text` only (wgpu behind a feature).
+  - `glyph-gpu`: `GpuContext`, the memory budget, `create_depth`, the test
+    device. No scene, layout, window or egui; bare without its `wgpu` feature.
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
     dependencies: no emulator, socket, window or GPU.
