@@ -189,8 +189,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     Agent View `SessionInfo` lists (retiring `agent export --follow` and the
     10 s `agent sessions` poll), plus `TranscriptFollower` and `LineFollower`
     over `agent transcript <id> --follow` with tail-window `load_earlier`.
-    Depends on `agent-manager-core` (`default-features = false`,
-    `relaunch-watch` off), `agent-manage`, `chrono`, and `serde`/`serde_json`
+    Depends on `agent-manager-core`, `agent-manage`, `chrono`, and `serde`/`serde_json`
     alone: must not depend on a window, GPU, or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound

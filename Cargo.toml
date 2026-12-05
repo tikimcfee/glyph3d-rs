@@ -21,15 +21,15 @@ members = ["native", "glyph", "crates/glyph-field", "crates/glyph-field-derived"
 exclude = ["experiments"]
 
 [workspace.dependencies]
-# Shared rmuxai fleet model (Phase 4a, monolith1-t7), pinned by git rev on rmuxai main (472abd4).
-# Keep default features off so `relaunch-watch` / libc stays out.
+# Shared rmuxai fleet model (Phase 4a, monolith1-t7), pinned by git rev on rmuxai main (49495a3:
+# t41, the model re-reads a host's Usage on its `changed usage` bus event).
 # Note: the first `relax` run after a pin bump compiles git dependencies from source.
 # For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-manage = { path = "../rmuxai/crates/agent-manage" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "472abd4c017f7746dd5c0ee482b72db0c7da56bc", default-features = false }
-agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "472abd4c017f7746dd5c0ee482b72db0c7da56bc" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031", default-features = false }
+agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
