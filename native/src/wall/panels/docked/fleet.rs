@@ -17,12 +17,13 @@ use wall_core::fleet::{
 use wall_core::input::Platform;
 use wall_core::store::{FleetPanelPlacement, PanelSide};
 
+use super::super::card::{self, Card, CardRow};
 use super::super::resize::{self, ResizeSpec, ResizeState};
 use super::super::sanitize_egui_text;
 use super::{
     dock_buttons_rtl, handle_head_drag, panel_viewport_rect, resolve_panel_box, HeadDragState,
-    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG, HEAD_BORDER,
-    LABEL, MUTED, NOTICE_BG, OK_GREEN, TEXT,
+    ACTIVE_ROW_BG, AMBER, BAR_TRACK_BG, BORDER, BRIGHT, BTN_ON_BG, DESC_TEXT, ERR_RED, FIELD_BG,
+    HEAD_BORDER, LABEL, MUTED, NOTICE_BG, OK_GREEN, TEXT,
 };
 
 /// Opaque `#10141c` background for the Fleet panel so terminals behind it never ghost through.
@@ -34,7 +35,6 @@ const AMBER_BG: egui::Color32 = egui::Color32::from_rgb(0x33, 0x26, 0x10);
 const RED_BG: egui::Color32 = egui::Color32::from_rgb(0x36, 0x18, 0x1a);
 const GREEN_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x33, 0x24);
 const BLUE_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x74, 0xb9, 0xff);
-const BAR_TRACK_BG: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x20, 0x2c);
 
 /// Fixed single-line height for virtualized list rows rendered via `ScrollArea::show_rows`.
 const LIST_ROW_H: f32 = 28.0;
@@ -2812,6 +2812,174 @@ fn show_data_tab(
     focused
 }
 
+/// One host's section of the Usage tab: its header line, the lines before its
+/// first heading, and one source per heading.
+#[derive(Debug, PartialEq)]
+struct UsageHost<'a> {
+    /// The header line's index in the tab's lines (its widget id).
+    idx: usize,
+    name: &'a str,
+    note: &'a str,
+    warn: bool,
+    reachable: bool,
+    loose: Vec<&'a FleetUsageLine>,
+    sources: Vec<UsageSource<'a>>,
+}
+
+/// One heading of a host's usage (a provider and plan), and its lines.
+#[derive(Debug, PartialEq)]
+struct UsageSource<'a> {
+    title: &'a str,
+    summary: &'a str,
+    lines: Vec<&'a FleetUsageLine>,
+}
+
+/// The Usage tab's flat lines, grouped into hosts and their sources (a line
+/// before any host header goes to a nameless host).
+fn group_usage(lines: &[FleetUsageLine]) -> Vec<UsageHost<'_>> {
+    let mut hosts: Vec<UsageHost<'_>> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let FleetUsageLine::Host {
+            name,
+            note,
+            warn,
+            reachable,
+        } = line
+        {
+            hosts.push(UsageHost {
+                idx,
+                name,
+                note,
+                warn: *warn,
+                reachable: *reachable,
+                loose: Vec::new(),
+                sources: Vec::new(),
+            });
+            continue;
+        }
+        if hosts.is_empty() {
+            hosts.push(UsageHost {
+                idx,
+                name: "",
+                note: "",
+                warn: false,
+                reachable: true,
+                loose: Vec::new(),
+                sources: Vec::new(),
+            });
+        }
+        let host = hosts.last_mut().expect("a host was pushed above");
+        match line {
+            FleetUsageLine::Heading { title, summary } => host.sources.push(UsageSource {
+                title,
+                summary,
+                lines: Vec::new(),
+            }),
+            _ => match host.sources.last_mut() {
+                Some(source) => source.lines.push(line),
+                None => host.loose.push(line),
+            },
+        }
+    }
+    hosts
+}
+
+fn usage_level_color(level: FleetUsageLevel) -> egui::Color32 {
+    match level {
+        FleetUsageLevel::Ok => OK_GREEN,
+        FleetUsageLevel::Warn => AMBER,
+        FleetUsageLevel::Over => ERR_RED,
+    }
+}
+
+/// The narrowest a Usage card gets before the grid drops a column.
+const USAGE_CARD_MIN_W: f32 = 240.0;
+
+/// A card of usage lines: limits as rows with bars, items as rows, notes as
+/// prose. Lines the filter `needle` rejects are left out; `None` when the
+/// filter left nothing and the title does not match it either.
+fn usage_card(title: &str, summary: &str, lines: &[&FleetUsageLine], needle: &str) -> Option<Card> {
+    let mut card = Card::new(clean_single_line(title, 64));
+    if !summary.is_empty() {
+        card = card.subtitle(clean_single_line(summary, 48));
+    }
+    let mut worst: Option<FleetUsageLevel> = None;
+    let mut matched = needle.is_empty() || title.to_ascii_lowercase().contains(needle);
+    for line in lines {
+        match line {
+            FleetUsageLine::Limit {
+                label,
+                value,
+                share,
+                level,
+                resets,
+                resets_in,
+            } => {
+                if !needle.is_empty() && !label.to_ascii_lowercase().contains(needle) {
+                    continue;
+                }
+                matched = true;
+                worst = Some(match (worst, *level) {
+                    (Some(FleetUsageLevel::Over), _) | (_, FleetUsageLevel::Over) => {
+                        FleetUsageLevel::Over
+                    }
+                    (Some(FleetUsageLevel::Warn), _) | (_, FleetUsageLevel::Warn) => {
+                        FleetUsageLevel::Warn
+                    }
+                    _ => FleetUsageLevel::Ok,
+                });
+                let color = usage_level_color(*level);
+                let when = [resets.as_str(), resets_in.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clean_single_line(s, 40))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let mut row = CardRow::new(clean_single_line(label, 64))
+                    .value(clean_single_line(value, 48))
+                    .value_color(color)
+                    .bar(*share, color);
+                if !when.is_empty() {
+                    row = row.detail(format!("resets {when}"));
+                }
+                card = card.row(row);
+            }
+            FleetUsageLine::Item {
+                name,
+                value,
+                detail,
+            } => {
+                if !needle.is_empty()
+                    && !name.to_ascii_lowercase().contains(needle)
+                    && !detail.to_ascii_lowercase().contains(needle)
+                {
+                    continue;
+                }
+                matched = true;
+                card = card.row(
+                    CardRow::new(clean_single_line(name, 64))
+                        .value(clean_single_line(value, 48))
+                        .value_color(BLUE_ACCENT)
+                        .detail(clean_single_line(detail, 96)),
+                );
+            }
+            FleetUsageLine::Note { text, bad } => {
+                // Notes show under any filter, as the tab's lines did.
+                matched = true;
+                card = card.note(clean_text(text), if *bad { ERR_RED } else { AMBER });
+            }
+            FleetUsageLine::Host { .. } | FleetUsageLine::Heading { .. } => {}
+        }
+    }
+    if !matched {
+        return None;
+    }
+    Some(match worst {
+        Some(level) => card.status(usage_level_color(level)),
+        None => card.status(MUTED),
+    })
+}
+
 fn show_usage_tab(
     ui: &mut egui::Ui,
     state: &mut FleetPanelState,
@@ -2821,7 +2989,7 @@ fn show_usage_tab(
     if !input.data.is_tab_loaded(FleetTab::Usage) && input.data.usage.is_empty() {
         ui.label(
             egui::RichText::new("Loading usage…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(12.0))
                 .color(MUTED),
         );
         return;
@@ -2829,159 +2997,71 @@ fn show_usage_tab(
     if input.data.usage.is_empty() {
         ui.label(
             egui::RichText::new("No usage data reported.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(12.0))
                 .color(MUTED),
         );
         return;
     }
 
     let needle = state.filter.trim().to_ascii_lowercase();
-    let mut current_collapsed = false;
-    for (idx, line) in input.data.usage.iter().enumerate() {
-        match line {
-            FleetUsageLine::Host {
-                name,
-                note,
-                warn,
-                reachable,
-            } => {
-                let key = format!("usage:{name}");
-                let collapsed = state.collapsed_hosts.contains(&key);
-                current_collapsed = collapsed;
-                let arrow = if collapsed { "▸" } else { "▾" };
-                let fg = if !*reachable {
-                    ERR_RED
-                } else if *warn {
-                    AMBER
-                } else {
-                    BRIGHT
-                };
-                ui.push_id(("usage_host", name.as_str(), idx), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if small_button(
-                            ui,
-                            &format!("{arrow} {}", clean_single_line(name, 40)),
-                            fg,
-                            BTN_ON_BG,
-                        ) {
-                            if collapsed {
-                                state.collapsed_hosts.remove(&key);
-                            } else {
-                                state.collapsed_hosts.insert(key);
-                            }
-                        }
-                        if !note.is_empty() {
-                            ui.label(
-                                egui::RichText::new(clean_single_line(note, 80))
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(if *warn { AMBER } else { DESC_TEXT }),
-                            );
-                        }
-                    });
-                });
-            }
-            FleetUsageLine::Heading { title, summary } => {
-                if current_collapsed {
-                    continue;
-                }
+    for host in group_usage(&input.data.usage) {
+        let key = format!("usage:{}", host.name);
+        let collapsed = state.collapsed_hosts.contains(&key);
+        if !host.name.is_empty() {
+            let arrow = if collapsed { "▸" } else { "▾" };
+            let fg = if !host.reachable {
+                ERR_RED
+            } else if host.warn {
+                AMBER
+            } else {
+                BRIGHT
+            };
+            ui.push_id(("usage_host", host.name, host.idx), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(clean_single_line(title, 64))
-                            .font(egui::FontId::monospace(11.0))
-                            .strong()
-                            .color(LABEL),
-                    );
-                    if !summary.is_empty() {
-                        draw_pill(ui, summary, MUTED, FIELD_BG);
+                    if small_button(
+                        ui,
+                        &format!("{arrow} {}", clean_single_line(host.name, 40)),
+                        fg,
+                        BTN_ON_BG,
+                    ) {
+                        if collapsed {
+                            state.collapsed_hosts.remove(&key);
+                        } else {
+                            state.collapsed_hosts.insert(key.clone());
+                        }
                     }
-                });
-            }
-            FleetUsageLine::Limit {
-                label,
-                value,
-                share,
-                level,
-                resets,
-                resets_in,
-            } => {
-                if current_collapsed {
-                    continue;
-                }
-                if !needle.is_empty() && !label.to_ascii_lowercase().contains(&needle) {
-                    continue;
-                }
-                let bar_col = match level {
-                    FleetUsageLevel::Ok => OK_GREEN,
-                    FleetUsageLevel::Warn => AMBER,
-                    FleetUsageLevel::Over => ERR_RED,
-                };
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(clean_single_line(label, 64))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(BRIGHT),
-                            );
-                            if !value.is_empty() {
-                                draw_pill(ui, value, bar_col, FIELD_BG);
-                            }
-                            if !resets_in.is_empty() {
-                                draw_pill(ui, resets_in, MUTED, FIELD_BG);
-                            } else if !resets.is_empty() {
-                                draw_pill(ui, resets, MUTED, FIELD_BG);
-                            }
-                        });
-                        draw_progress_bar(ui, (inner_w - 36.0).max(60.0), *share, bar_col);
-                    });
-                });
-            }
-            FleetUsageLine::Item {
-                name,
-                value,
-                detail,
-            } => {
-                if current_collapsed {
-                    continue;
-                }
-                if !needle.is_empty()
-                    && !name.to_ascii_lowercase().contains(&needle)
-                    && !detail.to_ascii_lowercase().contains(&needle)
-                {
-                    continue;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(
-                        egui::RichText::new(clean_single_line(name, 64))
-                            .font(egui::FontId::monospace(11.0))
-                            .color(TEXT),
-                    );
-                    if !value.is_empty() {
-                        draw_pill(ui, value, BLUE_ACCENT, FIELD_BG);
-                    }
-                    if !detail.is_empty() {
+                    if !host.note.is_empty() {
                         ui.label(
-                            egui::RichText::new(clean_single_line(detail, 96))
-                                .font(egui::FontId::monospace(10.0))
-                                .color(DESC_TEXT),
+                            egui::RichText::new(clean_single_line(host.note, 80))
+                                .font(egui::FontId::proportional(11.5))
+                                .color(if host.warn { AMBER } else { DESC_TEXT }),
                         );
                     }
                 });
-            }
-            FleetUsageLine::Note { text, bad } => {
-                if current_collapsed {
-                    continue;
-                }
-                ui.label(
-                    egui::RichText::new(format!("  {}", clean_text(text)))
-                        .font(egui::FontId::monospace(10.5))
-                        .color(if *bad { ERR_RED } else { AMBER }),
-                );
+            });
+        }
+        if collapsed {
+            continue;
+        }
+        let mut cards = Vec::new();
+        if !host.loose.is_empty() {
+            if let Some(c) = usage_card("notes", "", &host.loose, &needle) {
+                cards.push(c);
             }
         }
+        for source in &host.sources {
+            if let Some(c) = usage_card(source.title, source.summary, &source.lines, &needle) {
+                cards.push(c);
+            }
+        }
+        if cards.is_empty() {
+            continue;
+        }
+        ui.add_space(4.0);
+        ui.push_id(("usage_cards", host.name, host.idx), |ui| {
+            card::grid(ui, inner_w, USAGE_CARD_MIN_W, cards);
+        });
+        ui.add_space(6.0);
     }
 }
 
@@ -3284,6 +3364,167 @@ mod tests {
                 let _ = show(ctx, state, input, verbs);
             });
         }
+    }
+
+    fn usage_lines() -> Vec<FleetUsageLine> {
+        let limit = |label: &str, share: f32, level| FleetUsageLine::Limit {
+            label: label.to_string(),
+            value: format!("{}%", (share * 100.0) as u32),
+            share,
+            level,
+            resets: "2:13pm".to_string(),
+            resets_in: "in 2h 13m".to_string(),
+        };
+        vec![
+            FleetUsageLine::Host {
+                name: "hub".to_string(),
+                note: "llm-exp fetched 11:58am".to_string(),
+                warn: false,
+                reachable: true,
+            },
+            FleetUsageLine::Note {
+                text: "figures from llm-exp".to_string(),
+                bad: false,
+            },
+            FleetUsageLine::Heading {
+                title: "claude · max".to_string(),
+                summary: "peak 94%".to_string(),
+            },
+            limit("session", 0.37, FleetUsageLevel::Ok),
+            limit("week · all models", 0.94, FleetUsageLevel::Warn),
+            FleetUsageLine::Item {
+                name: "extra-usage credits".to_string(),
+                value: "$0.00 / $200.00".to_string(),
+                detail: "off".to_string(),
+            },
+            FleetUsageLine::Heading {
+                title: "glm · pro".to_string(),
+                summary: "peak 103%".to_string(),
+            },
+            limit("weekly", 1.03, FleetUsageLevel::Over),
+            FleetUsageLine::Host {
+                name: "far".to_string(),
+                note: "unreachable: didn't answer".to_string(),
+                warn: false,
+                reachable: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn usage_lines_group_into_hosts_and_their_sources() {
+        let lines = usage_lines();
+        let hosts = group_usage(&lines);
+        // Each host as "name loose: source=lines, ...".
+        let shape: Vec<String> = hosts
+            .iter()
+            .map(|h| {
+                let sources: Vec<String> = h
+                    .sources
+                    .iter()
+                    .map(|s| format!("{}={}", s.title, s.lines.len()))
+                    .collect();
+                format!("{} {}: {}", h.name, h.loose.len(), sources.join(", "))
+            })
+            .collect();
+        assert_eq!(shape, ["hub 1: claude · max=3, glm · pro=1", "far 0: "]);
+        assert_eq!(hosts[1].idx, 8);
+        assert!(!hosts[1].reachable);
+    }
+
+    #[test]
+    fn the_usage_tab_shows_one_card_per_source_with_every_datum() {
+        let ctx = make_ctx();
+        let (work, mut data) = sample_work_and_data();
+        data.usage = usage_lines();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Usage,
+            ..FleetPanelPlacement::default()
+        };
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(380.0, 0.0),
+                egui::vec2(900.0, 800.0),
+            )),
+            platform: Platform::Mac,
+        };
+        let texts = |state: &mut FleetPanelState| -> Vec<(String, egui::Rect)> {
+            let mut verbs = Vec::new();
+            let out = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+                let _ = show(ctx, state, &input, &mut verbs);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = FleetPanelState::default();
+        let shown = texts(&mut state);
+        let has = |t: &str| shown.iter().find(|(s, _)| s == t).map(|(_, r)| *r);
+        for want in [
+            "▾ hub",
+            "llm-exp fetched 11:58am",
+            "notes",
+            "figures from llm-exp",
+            "claude · max",
+            "peak 94%",
+            "session",
+            "37%",
+            "resets 2:13pm · in 2h 13m",
+            "week · all models",
+            "extra-usage credits",
+            "$0.00 / $200.00",
+            "off",
+            "glm · pro",
+            "peak 103%",
+            "weekly",
+            "103%",
+            "▾ far",
+            "unreachable: didn't answer",
+        ] {
+            assert!(has(want).is_some(), "no {want:?} in {shown:#?}");
+        }
+        // A 900 px panel fits three columns: the cards side by side, in order.
+        let notes = has("notes").unwrap();
+        let claude = has("claude · max").unwrap();
+        let glm = has("glm · pro").unwrap();
+        for (a, b) in [(notes, claude), (claude, glm)] {
+            assert!((a.min.y - b.min.y).abs() < 3.0, "{a:?} {b:?}");
+            assert!(b.min.x > a.max.x, "{a:?} {b:?}");
+        }
+        // Every value is whole and right of its key, inside the panel.
+        for (key, value) in [
+            ("session", "37%"),
+            ("extra-usage credits", "$0.00 / $200.00"),
+        ] {
+            let (k, v) = (has(key).unwrap(), has(value).unwrap());
+            assert!(v.min.x > k.max.x, "{key} {k:?} {value} {v:?}");
+            assert!(v.width() > 15.0, "{value} elided: {v:?}");
+            assert!(v.max.x <= 1280.0, "{value} {v:?}");
+        }
+
+        // The filter keeps a card with a matching row and drops the rest.
+        state.filter = "weekly".to_string();
+        let shown = texts(&mut state);
+        let names: Vec<&str> = shown.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(names.contains(&"glm · pro"), "{names:?}");
+        assert!(!names.contains(&"claude · max"), "{names:?}");
+        // The notes card keeps its prose, as the tab did before cards.
+        assert!(names.contains(&"figures from llm-exp"), "{names:?}");
     }
 
     #[test]

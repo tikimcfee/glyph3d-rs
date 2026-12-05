@@ -43,9 +43,12 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
   frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic
   input/clipboard/screenshot/state verbs), and `session`; `egui-ui` adds `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
-  `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status}`,
-  `menus/{context_menu,help}`, `agent_view`, and `resize`: the grips on a
-  panel's edges, 2026-11-27).
+  `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
+  `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
+  panel's edges, 2026-11-27, and `card`: a framed card of key/value rows,
+  bars and actions in a wrapping grid, the Fleet panel's Usage tab,
+  2026-12-05). Panel text is sans (DejaVu Sans); ids, paths, numbers and
+  code ask for monospace (Cousine) by name.
 - `glyph/` — the build/verify tool: the gate runner. (The launcher
   TUI moved into the renderer on 2026-10-10, C27: `native/src/launcher/`.)
 - `crates/` — the glyph field, split by render mode (2026-10): `glyph-field` is the
