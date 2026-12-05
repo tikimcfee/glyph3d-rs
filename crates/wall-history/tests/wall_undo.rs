@@ -1008,3 +1008,63 @@ fn a_tie_line_or_a_gather_ties_a_forgotten_pair_on_purpose() {
         "tied by a gather: kept"
     );
 }
+
+#[test]
+fn a_clip_drag_is_one_undo_step() {
+    use wall_core::input::{Button, Mods};
+    use wall_core::pointer::{Buttons, PointerEvent};
+    use wall_core::wall::NoScreens;
+    let mut wall = wall_with(&["t1", "t2"]);
+    ok(&mut wall, "terminal.move t2 300 0");
+    ok(&mut wall, "wall.graph.link t1 t2");
+    let mid = {
+        let f = wall.frame();
+        let e = &f.graph_edges[0];
+        e.points[e.points.len() / 2]
+    };
+    ok(
+        &mut wall,
+        &format!("wall.clip.add {} {} 90 t1 t2", mid.x, mid.y),
+    );
+    let _ = wall.frame();
+    // The undo depth, as `wall.history` reports it ("· undo N ·").
+    let depth = |wall: &mut Wall| -> usize {
+        let text = wall.run("wall.history").text;
+        let at = text.find("undo ").expect("an undo count") + 5;
+        text[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let before = depth(&mut wall);
+    let start = wall.store().clips()["c-1"].clone();
+    let ev = |at: wall_core::geom::Point, button: Option<Button>, buttons: Buttons, t: f64| {
+        PointerEvent {
+            x: at.x,
+            y: at.y,
+            button,
+            buttons,
+            mods: Mods::default(),
+            pointer_id: 1,
+            time_ms: t,
+        }
+    };
+    let s0 = wall.camera().to_screen(mid);
+    let path: Vec<_> = (1..=5)
+        .map(|i| wall_core::geom::Point::new(s0.x + 8.0 * i as f64, s0.y))
+        .collect();
+    wall.pointer_down(&ev(s0, Some(Button::Left), Buttons::LEFT, 10.0), &NoScreens);
+    for (i, p) in path.iter().enumerate() {
+        wall.pointer_move(&ev(*p, None, Buttons::LEFT, 20.0 + i as f64), &NoScreens);
+    }
+    wall.pointer_up(
+        &ev(path[4], Some(Button::Left), Buttons::NONE, 40.0),
+        &NoScreens,
+    );
+    assert_ne!(wall.store().clips()["c-1"].x, start.x, "it moved");
+    assert_eq!(depth(&mut wall), before + 1, "the whole drag is one step");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().clips()["c-1"], start, "one undo puts it back");
+}

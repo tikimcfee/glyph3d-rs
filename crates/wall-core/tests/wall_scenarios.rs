@@ -6546,14 +6546,24 @@ fn a_clip_drags_turns_with_shift_and_dropped_across_a_wire_gathers_it() {
     h.drag_world(start, Point::new(start.x + 10.0, start.y + 5.0), MODS_NONE);
     let (moved, _) = at(&h);
     assert!((moved.x - start.x - 10.0).abs() < 1e-6 && (moved.y - start.y - 5.0).abs() < 1e-6);
-    // Shift-dragged: it turns to face the pointer, in 15 degree steps.
-    let toward = Point::new(moved.x + 10.0, moved.y + 4.0);
-    h.drag_world(moved, toward, MODS_SHIFT);
+    // Shift-dragged from off its centre (out along its bar): it turns by
+    // how far the pointer goes round it, in 15 degree steps, with no jump.
+    let spacing = h.wall.config().clip_spacing / h.wall.camera().zoom();
+    let r = spacing * 2.2;
+    let (_, a0) = at(&h);
+    let across = (a0 + 90.0).to_radians();
+    let grab = Point::new(moved.x + r * across.cos(), moved.y + r * across.sin());
+    let swept = (a0 + 90.0 - 35.0).to_radians();
+    let to = Point::new(moved.x + r * swept.cos(), moved.y + r * swept.sin());
+    h.drag_world(grab, to, MODS_SHIFT);
     let (still, angle) = at(&h);
     assert_eq!(still, moved, "turning does not move it");
-    assert_eq!(angle, 15.0, "atan2(4, 10) = 21.8 degrees snaps to 15");
-    // Dropped across the a-c wire: it gathers it.
+    assert_eq!(
+        angle, 60.0,
+        "90 turned by -35 degrees, to the 15 degree step"
+    );
     h.run_ok("wall.clip.rotate c-1 90");
+    // Dropped across the a-c wire: it gathers it.
     h.drag_world(moved, mc, MODS_NONE);
     assert_eq!(
         h.wall.store().clips()["c-1"].strands.len(),
@@ -6561,6 +6571,97 @@ fn a_clip_drags_turns_with_shift_and_dropped_across_a_wire_gathers_it() {
         "{:?}",
         h.wall.store().clips()
     );
+}
+
+#[test]
+fn a_cancelled_tie_line_or_clip_drag_leaves_nothing_behind() {
+    let mut h = Harness::new();
+    let (a, b, _, mb, mc) = two_wires(&mut h);
+    let x = (mb.x + mc.x) * 0.5;
+    let (top, bottom) = (
+        Point::new(x, mb.y.max(mc.y) + 15.0),
+        Point::new(x, mb.y.min(mc.y) - 15.0),
+    );
+    // A tie line, then the window loses focus mid-drag.
+    let (s0, s1) = (h.screen_pt(top), h.screen_pt(bottom));
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_TIE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_TIE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert!(h.frame().tie_line.is_some());
+    h.wall.blur();
+    let f = h.frame();
+    assert!(f.tie_line.is_none() && f.graph_edges.iter().all(|e| !e.lit));
+    assert!(h.wall.store().clips().is_empty());
+    // A clip dragged, then the same: it goes back where it was grabbed.
+    h.run_ok(&format!("wall.clip.add {} {} 90 {a} {b}", mb.x, mb.y));
+    let start = h.wall.store().clips()["c-1"].clone();
+    let (g0, g1) = (h.screen_pt(mb), h.screen_pt(Point::new(mb.x + 20.0, mb.y)));
+    let down = h.ptr(g0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(g1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&over, &h.screens);
+    assert_ne!(h.wall.store().clips()["c-1"].x, start.x, "it followed");
+    h.wall.blur();
+    assert_eq!(h.wall.store().clips()["c-1"], start, "put back");
+}
+
+#[test]
+fn a_pure_turn_gathers_nothing_and_hidden_clips_cannot_be_grabbed() {
+    let mut h = Harness::new();
+    let (a, b, c, _, _) = two_wires(&mut h);
+    let spacing = h.wall.config().clip_spacing / h.wall.camera().zoom();
+    // Near `a`, where its two wires still run close: a clip on the a-b wire
+    // lying along it (angle 90), whose bar would cross the a-c wire once
+    // turned upright.
+    let f = h.frame();
+    let wire = |to: &str| {
+        f.graph_edges
+            .iter()
+            .find(|e| e.to_terminal == to)
+            .unwrap()
+            .points
+            .clone()
+    };
+    let (wb, wc) = (wire(&b), wire(&c));
+    let k = (1..wb.len())
+        .find(|&k| (wb[k].y - wc[k].y).abs() > spacing * 0.8)
+        .unwrap();
+    let mb = wb[k];
+    assert!(
+        (mb.y - wc[k].y).abs() < spacing * 2.0,
+        "close enough to gather"
+    );
+    h.run_ok(&format!("wall.clip.add {} {} 90 {a} {b}", mb.x, mb.y));
+    let grab = Point::new(mb.x - spacing * 2.2, mb.y);
+    // Shift held to turn, let go before the release: still a pure turn.
+    let (s0, s1) = (
+        h.screen_pt(grab),
+        h.screen_pt(Point::new(mb.x, mb.y + spacing * 2.2)),
+    );
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_down(&down, &h.screens);
+    let over = h.ptr(s1, None, Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_move(&over, &h.screens);
+    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_ne!(h.wall.store().clips()["c-1"].angle, 90.0, "it turned");
+    assert_eq!(
+        h.wall.store().clips()["c-1"].strands.len(),
+        1,
+        "and gathered nothing"
+    );
+    // Hidden graph: the clip is not drawn, so a press there pans.
+    h.run_ok("wall.graph hide");
+    let before = h.wall.store().clips()["c-1"].clone();
+    h.drag_world(
+        Point::new(mb.x, mb.y),
+        Point::new(mb.x + 30.0, mb.y),
+        MODS_NONE,
+    );
+    assert_eq!(h.wall.store().clips()["c-1"], before, "not grabbed");
+    assert!(h.wall.clip_menu_at(Point::new(mb.x, mb.y)).is_none());
 }
 
 #[test]
@@ -6575,6 +6676,30 @@ fn tie_wires_from_the_palette_arms_the_next_plain_drag_on_the_canvas() {
     h.run_ok("wall.clip.draw");
     h.drag_world(top, bottom, MODS_NONE);
     assert_eq!(h.wall.store().clips().len(), 1, "the armed drag tied them");
+    // Armed, then used up by a press elsewhere (a terminal): the next plain
+    // drag on the canvas pans.
+    h.run_ok("wall.clip.draw");
+    let first = h.wall.terminal_rect(&h.wall.model().order()[0]).unwrap();
+    h.click_world(rect_center(first), MODS_NONE);
+    h.drag_world(
+        Point::new(x + 5.0, top.y),
+        Point::new(x + 5.0, bottom.y),
+        MODS_NONE,
+    );
+    assert_eq!(
+        h.wall.store().clips().len(),
+        1,
+        "the arm went with that press"
+    );
+    // And Escape disarms it.
+    h.run_ok("wall.clip.draw");
+    h.key_press("Escape", "Escape", MODS_NONE);
+    h.drag_world(
+        Point::new(x + 5.0, top.y),
+        Point::new(x + 5.0, bottom.y),
+        MODS_NONE,
+    );
+    assert_eq!(h.wall.store().clips().len(), 1, "Escape disarmed it");
     // Disarmed after one: a plain drag pans again.
     h.drag_world(
         Point::new(x + 5.0, top.y),

@@ -4110,6 +4110,12 @@ impl WallCore {
         self.place_clips(&riding, now.x - start.x, now.y - start.y);
     }
 
+    /// Whether clips are drawn now (the graph shown, no fullscreen): only a
+    /// drawn clip can be grabbed or given a menu.
+    fn clips_drawn(&self) -> bool {
+        self.graph.shown && !self.fullscreen.active()
+    }
+
     /// Every pair of nodes the graph has an edge between, now.
     fn graph_pairs(&self) -> BTreeSet<crate::clips::Pair> {
         self.graph_view()
@@ -6019,6 +6025,9 @@ impl PointerHost for PointerBridge<'_, '_> {
 
     fn clip_at(&self, at: Point) -> Option<String> {
         let core = &self.router.context;
+        if !core.clips_drawn() {
+            return None;
+        }
         crate::clips::clip_at(core.model.store().clips(), at, core.drawn_wires.1)
     }
 
@@ -7100,6 +7109,7 @@ impl Wall {
     /// transient hover highlights while preserving terminal keyboard focus (`focused_id`).
     pub fn blur(&mut self) {
         self.router.context.pressed_keys.clear();
+        self.router.context.tie_armed = false;
         self.router.context.cancel_close_hold();
         self.router.context.pending_link_click = None;
         self.router.context.last_pointer_mods = Mods::default();
@@ -7356,6 +7366,8 @@ impl Wall {
             && !event.mods.alt
             && !event.mods.meta
         {
+            // And "tie wires", armed and not yet used.
+            self.router.context.tie_armed = false;
             if self.router.context.model.menu().is_some() {
                 self.router.context.model.close_menu();
                 return KeyDecision::Chord {
@@ -7785,6 +7797,9 @@ impl Wall {
     /// The clip under world point `at`, as a canvas menu lists it.
     pub fn clip_menu_at(&self, at: Point) -> Option<crate::menu::MenuClip> {
         let c = &self.router.context;
+        if !c.clips_drawn() {
+            return None;
+        }
         let id = crate::clips::clip_at(c.model.store().clips(), at, c.drawn_wires.1)?;
         let clip = c.model.store().clips().get(&id)?;
         Some(crate::menu::MenuClip {

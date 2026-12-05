@@ -1170,11 +1170,19 @@ enum DragPayload {
     TieLine {
         from: Point,
     },
-    /// A clip being moved (or, with Shift, turned): grabbed at `grab`, from `start`.
+    /// A clip being moved (or, with Shift, turned).
     Clip {
         id: String,
-        grab: Point,
+        /// Where it was and which way it ran when grabbed: a cancel puts it back.
         start: Point,
+        start_angle: f64,
+        /// The current mode (turning or not) and the pointer, place and angle
+        /// it began from: each mode runs relative to its own start, so a
+        /// switch between them never jumps.
+        mode: (bool, Point, Point, f64),
+        /// Whether it has been moved, and turned.
+        translated: bool,
+        turned: bool,
     },
 }
 
@@ -1382,6 +1390,8 @@ impl WallPointer {
         let fullscreen = host.fullscreen();
         let world = host.to_world(event.x, event.y);
         let at = host.hit(world);
+        // "Tie wires" arms the next press: whatever that press is, it is used up.
+        let tie_armed = host.take_tie_armed();
 
         if self.mouse.down(host, event, at.as_ref()) {
             if fullscreen.is_none() {
@@ -1417,9 +1427,9 @@ impl WallPointer {
         // (or any drag once "tie wires" armed it) draws a tie line.
         if event.button == Some(Button::Left) && left_hit.is_none() {
             let world = host.to_world(event.x, event.y);
-            if let Some((id, start)) = host
+            if let Some((id, (start, start_angle))) = host
                 .clip_at(world)
-                .and_then(|id| host.clip_pose(&id).map(|(at, _)| (id, at)))
+                .and_then(|id| host.clip_pose(&id).map(|pose| (id, pose)))
             {
                 self.start_drag(
                     host,
@@ -1427,14 +1437,17 @@ impl WallPointer {
                     None,
                     DragPayload::Clip {
                         id,
-                        grab: world,
                         start,
+                        start_angle,
+                        mode: (event.mods.shift, world, start, start_angle),
+                        translated: false,
+                        turned: false,
                     },
                 );
                 self.capture_current(host);
                 return;
             }
-            if (event.mods.shift && event.mods.alt) || host.take_tie_armed() {
+            if (event.mods.shift && event.mods.alt) || tie_armed {
                 self.start_drag(host, event, None, DragPayload::TieLine { from: world });
                 self.capture_current(host);
                 return;
@@ -1874,29 +1887,46 @@ impl WallPointer {
 
         // A tie line follows the pointer; a clip moves with it, or with Shift
         // turns to face it (15 degree steps; Option-Shift freely).
-        if let Some(drag) = self.drag.as_ref() {
-            match &drag.payload {
+        if let Some(drag) = self.drag.as_mut() {
+            let moved = drag.moved;
+            match &mut drag.payload {
                 DragPayload::TieLine { from } => {
-                    if drag.moved {
-                        let to = host.to_world(event.x, event.y);
-                        host.set_tie_line(Some((*from, to)));
+                    if moved {
+                        let (from, to) = (*from, host.to_world(event.x, event.y));
+                        host.set_tie_line(Some((from, to)));
                     }
                     return;
                 }
-                DragPayload::Clip { id, grab, start } => {
-                    if drag.moved {
-                        let (id, grab, start) = (id.clone(), *grab, *start);
+                DragPayload::Clip {
+                    id,
+                    mode,
+                    translated,
+                    turned,
+                    ..
+                } => {
+                    if moved {
                         let w = host.to_world(event.x, event.y);
-                        let Some((at, angle)) = host.clip_pose(&id) else {
+                        let Some((at, angle)) = host.clip_pose(id) else {
                             return;
                         };
-                        if event.mods.shift {
-                            let a = (w.y - at.y).atan2(w.x - at.x).to_degrees();
+                        let turning = event.mods.shift;
+                        if mode.0 != turning {
+                            *mode = (turning, w, at, angle);
+                        }
+                        let (_, p0, at0, a0) = *mode;
+                        if turning {
+                            // By how far the pointer has gone round the clip
+                            // since the turn began.
+                            let swept = (w.y - at0.y).atan2(w.x - at0.x)
+                                - (p0.y - at0.y).atan2(p0.x - at0.x);
                             let step = if event.mods.alt { 0.0 } else { 15.0 };
-                            host.set_clip_pose(&id, at, crate::clips::snap_angle(a, step));
+                            let a = crate::clips::snap_angle(a0 + swept.to_degrees(), step);
+                            *turned |= a != angle;
+                            host.set_clip_pose(id, at0, a);
                         } else {
-                            let to = Point::new(start.x + w.x - grab.x, start.y + w.y - grab.y);
-                            host.set_clip_pose(&id, to, angle);
+                            let to = Point::new(at0.x + w.x - p0.x, at0.y + w.y - p0.y);
+                            *translated |= to != at;
+                            host.set_clip_pose(id, to, angle);
                         }
                     }
                     return;
@@ -2253,9 +2283,16 @@ impl WallPointer {
                     ]);
                 }
             }
-            DragPayload::Clip { id, .. } => {
-                // Moved (not turned) and dropped: it gathers the wires under it.
-                host.end_clip_drag(&id, drag.moved && !event.mods.shift);
+            DragPayload::Clip { id, translated, .. } => {
+                if drag.moved {
+                    // Moved and dropped: it gathers the wires under it (a pure
+                    // turn does not).
+                    host.end_clip_drag(&id, translated);
+                } else {
+                    // A click on a clip is a click on the empty canvas.
+                    host.focus(None, false);
+                    host.run_command(&["wall.select".to_owned(), "none".to_owned()]);
+                }
             }
             DragPayload::Divider { .. } | DragPayload::SplitResize { .. } => {}
             DragPayload::Group { group, pane, .. } => {
@@ -2406,6 +2443,17 @@ impl WallPointer {
             DragPayload::Group { group, .. } if drag.moved => {
                 host.group_drag_cancel(&group);
             }
+            DragPayload::TieLine { .. } => host.set_tie_line(None),
+            DragPayload::Clip {
+                id,
+                start,
+                start_angle,
+                ..
+            } if drag.moved => {
+                // Put back where it was grabbed; it is saved as it was.
+                host.set_clip_pose(&id, start, start_angle);
+                host.end_clip_drag(&id, false);
+            }
             _ => {}
         }
     }
@@ -2420,6 +2468,10 @@ impl WallPointer {
         let world = host.to_world(event.x, event.y);
         let hit = host.hit(world);
         if ProgramMouse::claims(host, event.button, event.mods, hit.as_ref()) {
+            return;
+        }
+        // A double-click on a clip is two clicks on it, not a fit.
+        if hit.is_none() && host.clip_at(world).is_some() {
             return;
         }
         match hit {
