@@ -23,11 +23,12 @@ twice. `cargo glyph gates` is the live list of checks; `build.toml` declares the
 **A worktree of your own.** Every check reads the WORKING TREE, not HEAD, so
 another thread's uncommitted edits fail your checks and tell you nothing about your
 change. Work in `.claude/worktrees/<name>` on a branch of your own
-(`git worktree add .claude/worktrees/<name> -b <branch> main`). Give it its own
-cargo target dir: a `CARGO_TARGET_DIR` shared by concurrent worktrees has
-produced false failures (E0460 on `glyph-font`). Seed a warm one with a
-copy-on-write clone (`cp -c` on macOS, `cp --reflink` on Linux) rather than
-sharing it.
+(`git worktree add .claude/worktrees/<name> -b <branch> main`). Each worktree builds
+into its own `<worktree>/target`; don't set `CARGO_TARGET_DIR`. `cargo glyph`
+ignores it and tests `<checkout>/target` (renderer, stamps, scratch), and one
+shared by concurrent worktrees has produced false failures (E0460 on
+`glyph-font`). Seed a new worktree's `target/` from a warm one with a
+copy-on-write clone (`cp -c -R` on macOS, `cp --reflink` on Linux).
 
 **Iterate narrow, land wide.**
 - Between edits run what you changed: `cargo test -p <crate> <filter>` or
