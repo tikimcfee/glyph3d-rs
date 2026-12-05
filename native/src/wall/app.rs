@@ -2060,24 +2060,34 @@ impl App {
                 continue;
             }
             let now_ms = self.now_ms();
-            let reply = match (&mut self.wall, &self.terms) {
+            match (&mut self.wall, &self.terms) {
                 (Some(wall), Some(terms)) => {
                     wall.set_now_ms(now_ms);
                     let lookup = screen_lookup(|id| terms.screen(id));
                     match &mut self.agents {
                         Some(agents) => {
-                            let r = agents.run_verb_with_screens(wall, line.as_str(), &lookup);
+                            agents.run_control_verb_with_screens(
+                                wall,
+                                line.as_str(),
+                                &lookup,
+                                move |r| {
+                                    responder.send(r.text);
+                                },
+                            );
                             if let Some(msg) = agents.take_notice() {
                                 wall.notify(&msg);
                             }
-                            r.text
                         }
-                        None => wall.run_with_screens(line.as_str(), &lookup).text,
+                        None => {
+                            let reply = wall.run_with_screens(line.as_str(), &lookup).text;
+                            responder.send(reply);
+                        }
                     }
                 }
-                _ => "ERR: the wall is not open yet".to_string(),
-            };
-            responder.send(reply);
+                _ => {
+                    responder.send("ERR: the wall is not open yet");
+                }
+            }
             ran = true;
         }
         if ran {

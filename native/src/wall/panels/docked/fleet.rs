@@ -172,6 +172,9 @@ pub struct FleetPanelState {
     pub pending_confirm: Option<PendingConfirm>,
     /// When `Some(days)`, a `wall.fleet.prune <days> --dry-run` is in flight awaiting preview.
     pub waiting_prune_dry_run: Option<u32>,
+    /// Set when a prune dry-run confirmation expired unattended (`A3`), prompting the user to
+    /// re-run instead of auto-re-running every 2 minutes.
+    pub prune_preview_expired: bool,
     last_promoted_prune_preview: Option<FleetPrunePreview>,
     last_selected_task: Option<String>,
     last_selected_decision: Option<String>,
@@ -206,6 +209,7 @@ impl Default for FleetPanelState {
             collapsed_hosts: BTreeSet::new(),
             pending_confirm: None,
             waiting_prune_dry_run: None,
+            prune_preview_expired: false,
             last_promoted_prune_preview: None,
             last_selected_task: None,
             last_selected_decision: None,
@@ -642,6 +646,7 @@ pub fn show(
         state.resize = ResizeState::default();
         state.pending_confirm = None;
         state.waiting_prune_dry_run = None;
+        state.prune_preview_expired = false;
         state.focused_input_id = None;
         state.keyboard_capture_hold = false;
         return false;
@@ -713,6 +718,7 @@ pub fn show(
         {
             state.last_promoted_prune_preview = Some(preview.clone());
             state.waiting_prune_dry_run = None;
+            state.prune_preview_expired = false;
             state.pending_confirm = Some(PendingConfirm {
                 tab: FleetTab::Data,
                 item_key: ConfirmItemKey::Prune(preview.days),
@@ -729,22 +735,18 @@ pub fn show(
     }
 
     // Drop any stale confirmation whose item closed, whose tab/selection moved away, or whose
-    // prune preview expired (re-running `--dry-run --preview` so stale copy can never delete
-    // newly created files).
+    // prune preview expired (dropping with a "preview expired, run again" notice and NO automatic
+    // re-run so an unattended confirm never loops forever — `A3`).
     if let Some(confirm) = state.pending_confirm.as_ref() {
         if !confirm_still_valid(confirm, active_tab, input) {
-            let expired_prune_days = match (&confirm.item_key, confirm.expires_at_ms) {
-                (ConfirmItemKey::Prune(days), Some(exp))
-                    if confirm.tab == active_tab && input.now_ms >= exp =>
-                {
-                    Some(*days)
-                }
-                _ => None,
-            };
+            let expired_prune = matches!(
+                (&confirm.item_key, confirm.expires_at_ms),
+                (ConfirmItemKey::Prune(_), Some(exp))
+                    if confirm.tab == active_tab && input.now_ms >= exp
+            );
             state.pending_confirm = None;
-            if let Some(days) = expired_prune_days {
-                state.waiting_prune_dry_run = Some(days);
-                out.push(format!("wall.fleet.prune {days} --dry-run --preview"));
+            if expired_prune {
+                state.prune_preview_expired = true;
             }
         }
     }
@@ -2659,6 +2661,7 @@ fn show_data_tab(
             if resp.clicked() {
                 // Run a UI-preview dry-run first so confirmation quotes what will be deleted.
                 state.waiting_prune_dry_run = Some(d);
+                state.prune_preview_expired = false;
                 state.pending_confirm = None;
                 out.push(format!("wall.fleet.prune {d} --dry-run --preview"));
             }
@@ -2666,6 +2669,12 @@ fn show_data_tab(
         if let Some(d) = state.waiting_prune_dry_run {
             ui.label(
                 egui::RichText::new(format!("running prune >{d}d dry-run…"))
+                    .font(egui::FontId::monospace(10.5))
+                    .color(AMBER),
+            );
+        } else if state.prune_preview_expired {
+            ui.label(
+                egui::RichText::new("preview expired, run again")
                     .font(egui::FontId::monospace(10.5))
                     .color(AMBER),
             );
@@ -3794,24 +3803,44 @@ mod tests {
         assert!(c.body.contains("3 old logs (14 MB)"));
         assert!(c.expires_at_ms.is_some());
 
-        // V3: Advancing past `PRUNE_PREVIEW_TTL_MS` expires the confirm and re-emits dry-run preview.
+        // V3 + A3: Advancing past `PRUNE_PREVIEW_TTL_MS` drops the confirm and shows
+        // "preview expired, run again" with NO automatic re-run!
         verbs.clear();
         let inp_expired = FleetPanelInput {
             now_ms: 1_000.0 + wall_core::fleet::PRUNE_PREVIEW_TTL_MS + 1.0,
             ..inp2
         };
-        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+        let out_expired = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             let _ = show(ctx, &mut state, &inp_expired, &mut verbs);
         });
         assert!(
             state.pending_confirm.is_none(),
             "expired prune confirm must drop"
         );
-        assert_eq!(state.waiting_prune_dry_run, Some(30));
-        assert_eq!(
-            verbs,
-            vec!["wall.fleet.prune 30 --dry-run --preview".to_string()],
-            "expired prune confirm must re-run --dry-run --preview instead of stale delete"
+        assert!(
+            state.waiting_prune_dry_run.is_none(),
+            "expired prune confirm must not start an automatic dry-run"
+        );
+        assert!(
+            state.prune_preview_expired,
+            "expired prune confirm must latch prune_preview_expired notice"
+        );
+        assert!(
+            verbs.is_empty(),
+            "expired prune confirm must NOT auto-re-run dry-run every 2 minutes: {verbs:?}"
+        );
+        let expired_text: String = out_expired
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            expired_text.contains("preview expired, run again"),
+            "expected expiry notice in Data tab, got:\n{expired_text}"
         );
     }
 

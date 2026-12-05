@@ -94,6 +94,15 @@ pub const FLEET_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Upper bound on a single `agent manage view` subprocess before it is killed and retried (`15s`).
 pub const VIEW_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Safety ceiling on a mutating `agent` action subprocess (prune, backup, remote SSH stop/revive,
+/// etc.): never SIGKILLed at the 15 s view-read timeout; on ceiling or shutdown sends `SIGTERM`
+/// with a grace period before escalating to `SIGKILL` (`A1`).
+pub const MUTATION_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Grace period between `SIGTERM` and `SIGKILL` when interrupting an in-flight mutating action
+/// on shutdown or safety ceiling (`A1`).
+const MUTATION_TERM_GRACE: Duration = Duration::from_secs(5);
+
 /// Grace period for a healthy in-flight `agent manage view` read to finish cleanly on
 /// `stop_follow` before the worker cancels and kills it (`500ms`).
 const STOP_READ_JOIN_GRACE: Duration = Duration::from_millis(500);
@@ -117,6 +126,12 @@ pub struct WallAgentsOptions {
     pub max_backoff: Duration,
     /// Timeout for a single `agent manage view` subprocess (defaults to [`VIEW_READ_TIMEOUT`]).
     pub view_read_timeout: Duration,
+    /// Safety ceiling for mutating `agent` actions (defaults to [`MUTATION_ACTION_TIMEOUT`]).
+    #[cfg(test)]
+    pub mutation_timeout: Duration,
+    /// SIGTERM-before-SIGKILL grace period for interrupted mutations (defaults to [`MUTATION_TERM_GRACE`]).
+    #[cfg(test)]
+    pub mutation_term_grace: Duration,
     /// Test-only delay injected after a read thread pushes its `*Done` message and calls
     /// `cvar.notify_one()`, right before returning from the thread closure, so regression tests
     /// can deterministically force the worker to wake while `handle.is_finished()` is still false.
@@ -132,6 +147,10 @@ impl Default for WallAgentsOptions {
             initial_backoff: FLEET_INITIAL_BACKOFF,
             max_backoff: FLEET_MAX_BACKOFF,
             view_read_timeout: VIEW_READ_TIMEOUT,
+            #[cfg(test)]
+            mutation_timeout: MUTATION_ACTION_TIMEOUT,
+            #[cfg(test)]
+            mutation_term_grace: MUTATION_TERM_GRACE,
             #[cfg(test)]
             post_read_notify_delay: Duration::ZERO,
         }
@@ -172,6 +191,46 @@ pub struct LiveTerminalMeta {
     pub title: String,
 }
 
+/// One-shot reply callback for deferred control-socket (`wallctl`) fleet verbs (`A2`).
+///
+/// Guarantees a waiting `wallctl` client receives a real `CommandReply` (never hangs or gets an
+/// empty EOF), even if the command is dropped during wall shutdown before its thread runs.
+struct ControlReplyGuard {
+    tx: Option<Box<dyn FnOnce(CommandReply) + Send>>,
+}
+
+impl std::fmt::Debug for ControlReplyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlReplyGuard")
+            .field("pending", &self.tx.is_some())
+            .finish()
+    }
+}
+
+impl ControlReplyGuard {
+    fn new(f: impl FnOnce(CommandReply) + Send + 'static) -> Self {
+        Self {
+            tx: Some(Box::new(f)),
+        }
+    }
+
+    fn send(mut self, reply: CommandReply) {
+        if let Some(f) = self.tx.take() {
+            f(reply);
+        }
+    }
+}
+
+impl Drop for ControlReplyGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.tx.take() {
+            f(CommandReply::err(
+                "wall shutting down before action finished",
+            ));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WorkerCmd {
     ListSessions {
@@ -190,13 +249,15 @@ enum WorkerCmd {
         session_id: String,
     },
     /// Run an already-validated `agent` action command (`wall.agent.*`, `wall.task.*`,
-    /// `wall.decision.*`, `wall.friction.*`, `wall.fleet.*`) on a bounded thread of its own, then
+    /// `wall.decision.*`, `wall.friction.*`, `wall.fleet.*`) on a thread of its own, then
     /// refresh `refresh_slices` when active.
     RunAction {
         label: String,
         args: Vec<String>,
         refresh_slices: Vec<Slice>,
         prune_preview_days: Option<u32>,
+        is_mutation: bool,
+        reply: Option<ControlReplyGuard>,
     },
     /// When panels are closed (idle) or the verb's required slices are unloaded/stale, perform one
     /// bounded `manage view` read of just those slices (no bus follower), validate through
@@ -204,6 +265,7 @@ enum WorkerCmd {
     /// idle (zero background processes).
     RunActionOnDemand {
         parsed: Box<ParsedFleetAction>,
+        reply: Option<ControlReplyGuard>,
     },
     /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
     ReadItemDetail {
@@ -1921,8 +1983,14 @@ impl WallAgents {
     /// `wall.fleet.{backup,prune,untrack,track}`), stream-backed `wall.agent.*` verbs (`expand`,
     /// `collapse`, `show`, `jump`, `earlier`) against [`AgentViews`], and forwarding all other
     /// verbs to `wall`, then pumping any resulting state/effect transitions immediately.
+    ///
+    /// Non-blocking for UI callers: validated fleet actions run on a background thread and report
+    /// their final outcome via `wall.notify` and `wall.fleet_data().last_action_output`.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
-        if let Some(reply) = self.try_run_fleet_action_verb(wall, line) {
+        let mut no_reply = None;
+        if let FleetVerbDispatch::Immediate(reply) =
+            self.try_run_fleet_action_verb(wall, line, &mut no_reply)
+        {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -1937,15 +2005,18 @@ impl WallAgents {
         reply
     }
 
-    /// Execute a verb line with live [`ScreenLookup`] access (for `app.rs::serve_control` where
-    /// `wall.copy` reads active terminal selections).
+    /// Execute a verb line with live [`ScreenLookup`] access without blocking the caller (for UI
+    /// panel verbs dispatched on the main thread).
     pub fn run_verb_with_screens(
         &mut self,
         wall: &mut Wall,
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
-        if let Some(reply) = self.try_run_fleet_action_verb(wall, line) {
+        let mut no_reply = None;
+        if let FleetVerbDispatch::Immediate(reply) =
+            self.try_run_fleet_action_verb(wall, line, &mut no_reply)
+        {
             return reply;
         }
         if let Some(reply) = self.try_run_stream_verb(wall, line) {
@@ -1958,6 +2029,65 @@ impl WallAgents {
         let now = wall.now_ms();
         let _ = self.pump(wall, now);
         reply
+    }
+
+    /// Execute a verb line from the local control socket (`wallctl` / `app.rs::serve_control`),
+    /// delivering the real [`CommandReply`] through `on_reply` (`A2`).
+    ///
+    /// Synchronous verbs and validation refusals answer immediately; fleet actions (including
+    /// idle on-demand reads) defer `on_reply` to the dedicated action thread so `wallctl` waits
+    /// for and receives the real outcome (read error, validation refusal, or CLI exit) without
+    /// blocking the window thread or the `wall-agents-worker` thread.
+    pub fn run_control_verb_with_screens(
+        &mut self,
+        wall: &mut Wall,
+        line: &str,
+        screens: &dyn ScreenLookup,
+        on_reply: impl FnOnce(CommandReply) + Send + 'static,
+    ) {
+        let mut guard = Some(ControlReplyGuard::new(on_reply));
+        match self.try_run_fleet_action_verb(wall, line, &mut guard) {
+            FleetVerbDispatch::Deferred => return,
+            FleetVerbDispatch::Immediate(reply) => {
+                if let Some(g) = guard.take() {
+                    g.send(reply);
+                }
+                return;
+            }
+            FleetVerbDispatch::NotHandled => {}
+        }
+        if let Some(reply) = self.try_run_stream_verb(wall, line) {
+            let now = wall.now_ms();
+            let _ = self.pump(wall, now);
+            if let Some(g) = guard.take() {
+                g.send(reply);
+            }
+            return;
+        }
+        self.note_bus_verb(line);
+        let reply = wall.run_with_screens(line, screens);
+        let now = wall.now_ms();
+        let _ = self.pump(wall, now);
+        if let Some(g) = guard.take() {
+            g.send(reply);
+        }
+    }
+
+    /// Test helper mirroring `wallctl`: dispatches via [`Self::run_control_verb_with_screens`]
+    /// and waits on the control-reply channel (off the worker thread) for the real outcome.
+    #[cfg(test)]
+    pub(crate) fn run_control_verb_blocking(
+        &mut self,
+        wall: &mut Wall,
+        line: &str,
+    ) -> CommandReply {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
+        let lookup = wall_core::wall::screen_lookup(|_| None);
+        self.run_control_verb_with_screens(wall, line, &lookup, move |r| {
+            let _ = tx.send(r);
+        });
+        rx.recv()
+            .expect("control verb reply channel must always deliver a CommandReply")
     }
 
     // ── egui panel integration (`#[cfg(feature = "egui-ui")]`) ───────────────
@@ -2300,13 +2430,20 @@ impl WallAgents {
     /// retired `wall.agent.manage` and `MANAGE_ACTIONS` — zero aliases).
     ///
     /// Decodes `call <b64>` bundles first, validates every action against the live
-    /// `agent-manager-core` [`View`] via `agent_manager_core::commands::*` (failing loud when
-    /// stale, unloaded, or disallowed), hands the built `agent` argv to the worker on a dedicated
-    /// thread, and answers immediately; when `agent` finishes, its output lands in `wall.notify`
-    /// and `wall.set_fleet_action_output` and any affected slices refresh.
-    fn try_run_fleet_action_verb(&mut self, wall: &mut Wall, line: &str) -> Option<CommandReply> {
+    /// `agent-manager-core` [`View`] via `agent_manager_core::commands::*` (or performs one
+    /// bounded on-demand read when idle/stale), and hands the action to its dedicated thread.
+    /// When `control_reply` is `Some`, the reply is deferred to that thread so `wallctl` hears
+    /// the real outcome without blocking the window or worker thread (`A2`).
+    fn try_run_fleet_action_verb(
+        &mut self,
+        wall: &mut Wall,
+        line: &str,
+        control_reply: &mut Option<ControlReplyGuard>,
+    ) -> FleetVerbDispatch {
         let decoded = decode_verb_line(line);
-        let (canonical, head_len) = match_fleet_action_verb(decoded.words())?;
+        let Some((canonical, head_len)) = match_fleet_action_verb(decoded.words()) else {
+            return FleetVerbDispatch::NotHandled;
+        };
 
         let raw_after_verb = match &decoded {
             DecodedVerb::Argv(_) => None,
@@ -2316,7 +2453,7 @@ impl WallAgents {
 
         let parsed = match parse_fleet_action(canonical, args, raw_after_verb) {
             Ok(p) => p,
-            Err(err) => return Some(CommandReply::err(err)),
+            Err(err) => return FleetVerbDispatch::Immediate(CommandReply::err(err)),
         };
 
         let (view_opt, view_healthy, work_stale, loaded_slices) = {
@@ -2344,11 +2481,13 @@ impl WallAgents {
             };
             let built = match validate_parsed_fleet_action(&parsed, &validation) {
                 Ok(v) => v,
-                Err(err) => return Some(CommandReply::err(err)),
+                Err(err) => return FleetVerbDispatch::Immediate(CommandReply::err(err)),
             };
             if built.clears_prune_preview {
                 wall.set_fleet_prune_preview(None);
             }
+            let deferred = control_reply.take();
+            let is_deferred = deferred.is_some();
             {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
@@ -2357,28 +2496,46 @@ impl WallAgents {
                     args: built.cli_args,
                     refresh_slices: built.refresh_slices,
                     prune_preview_days: built.prune_preview_days,
+                    is_mutation: built.is_mutation,
+                    reply: deferred,
                 });
                 cvar.notify_one();
             }
-            return Some(CommandReply::ok(format!("{}: asked", built.label), None));
+            return if is_deferred {
+                FleetVerbDispatch::Deferred
+            } else {
+                FleetVerbDispatch::Immediate(CommandReply::ok(
+                    format!("{}: asked", built.label),
+                    None,
+                ))
+            };
         }
 
-        // V1: When panels are closed (idle) or the verb's slices are unloaded/stale, perform one
-        // bounded on-demand `manage view` read of just those slices (no bus follower), validate,
-        // execute if allowed, and return to idle (zero background processes).
-        if matches!(parsed, ParsedFleetAction::FleetPrune { .. }) {
+        // V1 + A4: When panels are closed (idle) or the verb's slices are unloaded/stale, perform
+        // one bounded on-demand `manage view` read of just those slices (no bus follower),
+        // validate, execute if allowed, and return to idle (zero background processes). Only clear
+        // an existing UI prune preview when `clears_prune_preview()` is true (not for plain
+        // `wallctl wall.fleet.prune <days> --dry-run`).
+        if parsed.clears_prune_preview() {
             wall.set_fleet_prune_preview(None);
         }
         let label = parsed.human_label();
+        let deferred = control_reply.take();
+        let is_deferred = deferred.is_some();
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
             ctrl.commands.push_back(WorkerCmd::RunActionOnDemand {
                 parsed: Box::new(parsed),
+                reply: deferred,
             });
             cvar.notify_one();
         }
-        Some(CommandReply::ok(format!("{label}: asked"), None))
+        if is_deferred {
+            FleetVerbDispatch::Deferred
+        } else {
+            FleetVerbDispatch::Immediate(CommandReply::ok(format!("{label}: asked"), None))
+        }
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
@@ -2709,29 +2866,161 @@ fn cap_prune_preview_output(raw: &str) -> String {
     format!("{}\n… (dry-run output truncated)", &raw[..end])
 }
 
-/// Run an `agent` action command with the same bounded timeout and process-group kill used for
-/// `manage view` reads (`V3`), rather than an unbounded `Command::output()`.
-fn run_action_bounded(
+enum FleetVerbDispatch {
+    NotHandled,
+    Immediate(CommandReply),
+    Deferred,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActionExecMode {
+    /// Read-only dry-run: bounded by `view_read_timeout` (15 s) with immediate kill on timeout.
+    BoundedRead { timeout: Duration },
+    /// Mutating action (prune, backup, approve/deny, task/decision/friction, remote SSH, etc.):
+    /// never SIGKILLed at 15 s; runs up to `timeout` (10 min safety ceiling), and on shutdown or
+    /// ceiling sends `SIGTERM` first with a grace period before escalating to `SIGKILL`, always
+    /// reaping and reporting `"interrupted, state unknown"` (`A1`).
+    Mutation {
+        timeout: Duration,
+        term_grace: Duration,
+    },
+}
+
+fn format_action_control_reply(label: &str, result: &Result<String, String>) -> CommandReply {
+    match result {
+        Ok(stdout) => {
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                CommandReply::ok(format!("{label}: ok"), None)
+            } else if trimmed.contains('\n') {
+                CommandReply::ok(
+                    format!("{label}:\n{}", cap_prune_preview_output(trimmed)),
+                    None,
+                )
+            } else {
+                CommandReply::ok(format!("{label}: {trimmed}"), None)
+            }
+        }
+        Err(err) => {
+            let trimmed = err.trim();
+            if trimmed.starts_with(label) {
+                CommandReply::err(trimmed)
+            } else {
+                CommandReply::err(format!("{label}: {trimmed}"))
+            }
+        }
+    }
+}
+
+/// Run an `agent` action command according to its [`ActionExecMode`]:
+/// - `BoundedRead` (dry-run prune) uses the bounded 15 s `run_view_process` path (`V3`).
+/// - `Mutation` (real prune, backup, approve/deny, task/decision/friction, remote SSH) never gets
+///   SIGKILLed at 15 s; on shutdown or the long safety ceiling it sends `SIGTERM` first with a
+///   grace period, escalates to `SIGKILL` only if still alive, always reaps the child, and reports
+///   `"interrupted, state unknown"` (`A1`).
+fn run_action_process(
     cli: &ManagerAgentCli,
     args: &[String],
     label: &str,
-    timeout: Duration,
+    mode: ActionExecMode,
     shutdown_cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let no_cancel = AtomicBool::new(false);
-    let (ok, stdout, stderr) =
-        run_view_process(cli, args, label, timeout, &no_cancel, shutdown_cancel)?;
-    if ok {
-        Ok(stdout)
-    } else {
-        let why = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim()
-        } else {
-            "agent command failed"
-        };
-        Err(why.to_string())
+    match mode {
+        ActionExecMode::BoundedRead { timeout } => {
+            let no_cancel = AtomicBool::new(false);
+            let (ok, stdout, stderr) =
+                run_view_process(cli, args, label, timeout, &no_cancel, shutdown_cancel)?;
+            if ok {
+                Ok(stdout)
+            } else {
+                let why = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else if !stdout.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    "agent command failed"
+                };
+                Err(why.to_string())
+            }
+        }
+        ActionExecMode::Mutation {
+            timeout,
+            term_grace,
+        } => {
+            let Some(agent) = cli.agent.as_deref() else {
+                return Err("no agent binary configured".to_string());
+            };
+            let mut cmd = Process::new(agent);
+            cmd.args(&cli.prefix_args)
+                .args(args)
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                cmd.process_group(0);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("couldn't run {}: {e}", agent.display()))?;
+            let child_pid = child.id();
+
+            let (out_tx, out_rx) = std::sync::mpsc::channel();
+            let (err_tx, err_rx) = std::sync::mpsc::channel();
+            let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+            let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+            let _out_reader = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout_pipe.read_to_end(&mut buf);
+                let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            });
+            let _err_reader = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr_pipe.read_to_end(&mut buf);
+                let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            });
+
+            let start = Instant::now();
+            loop {
+                if shutdown_cancel.load(Ordering::Relaxed) {
+                    terminate_and_reap_mutation_child(&mut child, child_pid, term_grace);
+                    return Err(format!("{label}: interrupted, state unknown"));
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let drain_wait = Duration::from_secs(2);
+                        let stdout = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+                        let stderr = err_rx.recv_timeout(drain_wait).unwrap_or_default();
+                        if status.success() {
+                            return Ok(stdout);
+                        }
+                        let why = if !stderr.trim().is_empty() {
+                            stderr.trim()
+                        } else if !stdout.trim().is_empty() {
+                            stdout.trim()
+                        } else {
+                            "agent command failed"
+                        };
+                        return Err(why.to_string());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        terminate_and_reap_mutation_child(&mut child, child_pid, term_grace);
+                        return Err(format!("{label} wait failed: {e}"));
+                    }
+                }
+                if start.elapsed() >= timeout {
+                    terminate_and_reap_mutation_child(&mut child, child_pid, term_grace);
+                    return Err(format!(
+                        "{label}: timed out after {}s (interrupted, state unknown)",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 
@@ -2856,6 +3145,18 @@ impl ParsedFleetAction {
             _ => None,
         }
     }
+
+    fn clears_prune_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::FleetPrune { dry_run: false, .. }
+                | Self::FleetPrune {
+                    dry_run: true,
+                    ui_preview: true,
+                    ..
+                }
+        )
+    }
 }
 
 struct ActionValidationContext<'a> {
@@ -2872,6 +3173,20 @@ struct BuiltFleetAction {
     /// Set ONLY for UI-initiated `--dry-run --preview` (never for plain CLI `--dry-run`).
     prune_preview_days: Option<u32>,
     clears_prune_preview: bool,
+    is_mutation: bool,
+}
+
+impl BuiltFleetAction {
+    fn mutation(label: String, cli_args: Vec<String>, refresh_slices: Vec<Slice>) -> Self {
+        Self {
+            label,
+            cli_args,
+            refresh_slices,
+            prune_preview_days: None,
+            clears_prune_preview: false,
+            is_mutation: true,
+        }
+    }
 }
 
 fn require_healthy_view<'a>(ctx: &'a ActionValidationContext<'a>) -> Result<&'a View, String> {
@@ -3464,13 +3779,11 @@ fn validate_parsed_fleet_action(
                 cli_args.push("--expect".to_string());
                 cli_args.push(guard_tool.to_string());
             }
-            Ok(BuiltFleetAction {
-                label: parsed.human_label(),
+            Ok(BuiltFleetAction::mutation(
+                parsed.human_label(),
                 cli_args,
-                refresh_slices: vec![Slice::Agents],
-                prune_preview_days: None,
-                clears_prune_preview: false,
-            })
+                vec![Slice::Agents],
+            ))
         }
         ParsedFleetAction::AgentLifecycle { verb, target, .. } => {
             let view = require_healthy_view(ctx)?;
@@ -3483,13 +3796,11 @@ fn validate_parsed_fleet_action(
                 _ => unreachable!(),
             };
             match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Agents],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Agents],
+                )),
                 ManagerOffer::Off(why) => Err(format!("{verb} {target}: {why}")),
             }
         }
@@ -3499,13 +3810,11 @@ fn validate_parsed_fleet_action(
                 return Err(format!("wall.task.claim: unknown task '{id}'"));
             };
             match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Tasks, Slice::Decisions],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
             }
         }
@@ -3524,13 +3833,11 @@ fn validate_parsed_fleet_action(
             let note_str = note.as_deref().unwrap_or("");
             if let Some(reason) = block_reason {
                 return match manager_task_block(view, idx, reason) {
-                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                        label: parsed.human_label(),
-                        cli_args: cmd.args,
-                        refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                        prune_preview_days: None,
-                        clears_prune_preview: false,
-                    }),
+                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                        parsed.human_label(),
+                        cmd.args,
+                        vec![Slice::Tasks, Slice::Decisions],
+                    )),
                     ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
                 };
             }
@@ -3559,30 +3866,26 @@ fn validate_parsed_fleet_action(
                     if trimmed.is_empty() {
                         ManagerOffer::Off("wall.task.update: --note requires text".to_string())
                     } else {
-                        return Ok(BuiltFleetAction {
-                            label: parsed.human_label(),
-                            cli_args: vec![
+                        return Ok(BuiltFleetAction::mutation(
+                            parsed.human_label(),
+                            vec![
                                 "task".to_string(),
                                 "update".to_string(),
                                 format!("--note={trimmed}"),
                                 "--".to_string(),
                                 id.clone(),
                             ],
-                            refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                            prune_preview_days: None,
-                            clears_prune_preview: false,
-                        });
+                            vec![Slice::Tasks, Slice::Decisions],
+                        ));
                     }
                 }
             };
             match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Tasks, Slice::Decisions],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
             }
         }
@@ -3592,13 +3895,11 @@ fn validate_parsed_fleet_action(
                 return Err(format!("wall.task.done: unknown task '{id}'"));
             };
             match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Tasks, Slice::Decisions],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
             }
         }
@@ -3612,13 +3913,11 @@ fn validate_parsed_fleet_action(
                 return Err(format!("wall.decision.answer: unknown decision '{id}'"));
             };
             match manager_decide_answer(view, idx, option, verbatim_text) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Decisions, Slice::Tasks],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Decisions, Slice::Tasks],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
         }
@@ -3652,31 +3951,27 @@ fn validate_parsed_fleet_action(
                 ));
             };
             match manager_friction_resolve(view, hi, fi, note) {
-                ManagerOffer::Ready(_) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: vec![
+                ManagerOffer::Ready(_) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    vec![
                         "friction".to_string(),
                         "resolve".to_string(),
                         id.to_string(),
                         format!("--note={}", note.trim()),
                     ],
-                    refresh_slices: vec![Slice::Friction],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                    vec![Slice::Friction],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
             }
         }
         ParsedFleetAction::FleetBackup => {
             let view = require_healthy_view(ctx)?;
             match manager_backup(view) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Data],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Data],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.backup: {why}")),
             }
         }
@@ -3697,9 +3992,10 @@ fn validate_parsed_fleet_action(
                     refresh_slices: Vec::new(),
                     // Only UI-initiated `--dry-run --preview` opens a confirmation dialog in the
                     // Fleet panel; plain `wallctl wall.fleet.prune <days> --dry-run` stays silent
-                    // in the UI and only reports via ActionFinished.
+                    // in the UI and only reports via ActionFinished / control reply.
                     prune_preview_days: ui_preview.then_some(*days),
                     clears_prune_preview: *ui_preview,
+                    is_mutation: false,
                 })
             } else {
                 let cmd = manager_prune(*days);
@@ -3709,6 +4005,7 @@ fn validate_parsed_fleet_action(
                     refresh_slices: vec![Slice::Data],
                     prune_preview_days: None,
                     clears_prune_preview: true,
+                    is_mutation: true,
                 })
             }
         }
@@ -3727,25 +4024,21 @@ fn validate_parsed_fleet_action(
             if *force && !cli_args.iter().any(|a| a == "--force") {
                 cli_args.insert(2, "--force".to_string());
             }
-            Ok(BuiltFleetAction {
-                label: parsed.human_label(),
+            Ok(BuiltFleetAction::mutation(
+                parsed.human_label(),
                 cli_args,
-                refresh_slices: vec![Slice::Sessions],
-                prune_preview_days: None,
-                clears_prune_preview: false,
-            })
+                vec![Slice::Sessions],
+            ))
         }
         ParsedFleetAction::FleetTrack { keys } => {
             let view = require_slice(ctx, Slice::Sessions, "sessions")?;
             let lines = resolve_session_lines(view, keys)?;
             match manager_track(view, &lines) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Sessions],
-                    prune_preview_days: None,
-                    clears_prune_preview: false,
-                }),
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    parsed.human_label(),
+                    cmd.args,
+                    vec![Slice::Sessions],
+                )),
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.track: {why}")),
             }
         }
@@ -3794,22 +4087,50 @@ impl Drop for WorkerDoneGuard {
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
+fn signal_process_group(pid: u32, sig: libc::c_int) {
     if let Ok(pgid) = libc::pid_t::try_from(pid) {
         if pgid > 0 {
             // SAFETY: `pgid > 0` is the child's own process group created via
             // `CommandExt::process_group(0)` and is still un-reaped (live or zombie via
-            // `WNOWAIT`), so the PID/PGID cannot have been reused; sending `SIGKILL` to `-pgid`
-            // terminates only that child and any descendants still in its process group.
+            // `WNOWAIT`), so the PID/PGID cannot have been reused; sending `sig` to `-pgid`
+            // signals only that child and any descendants still in its process group.
             unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
+                let _ = libc::kill(-pgid, sig);
             }
         }
     }
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGKILL);
+}
+
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
+
+/// Gracefully interrupt an in-flight mutating action (`A1`): send `SIGTERM` to its process group
+/// first, wait up to `grace` for it to finish cleanly, escalate to `SIGKILL` only if still alive,
+/// and always reap the child.
+fn terminate_and_reap_mutation_child(child: &mut std::process::Child, pid: u32, grace: Duration) {
+    #[cfg(unix)]
+    {
+        signal_process_group(pid, libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        kill_process_group(pid);
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, grace);
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[cfg(unix)]
 fn child_exited_without_reaping(pid: u32) -> Result<bool, std::io::Error> {
@@ -4255,6 +4576,28 @@ impl WorkerState {
 
     fn view_read_timeout(&self) -> Duration {
         self.opts.view_read_timeout.max(Duration::from_millis(50))
+    }
+
+    fn mutation_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.opts.mutation_timeout.max(Duration::from_millis(50))
+        }
+        #[cfg(not(test))]
+        {
+            MUTATION_ACTION_TIMEOUT
+        }
+    }
+
+    fn mutation_term_grace(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.opts.mutation_term_grace
+        }
+        #[cfg(not(test))]
+        {
+            MUTATION_TERM_GRACE
+        }
     }
 
     fn alloc_read_id(&mut self) -> u64 {
@@ -5840,19 +6183,35 @@ impl WorkerState {
                 args,
                 refresh_slices,
                 prune_preview_days,
+                is_mutation,
+                reply,
             } => {
                 let cli = self.manager_cli.clone();
-                let timeout = self.view_read_timeout();
+                let exec_mode = if is_mutation {
+                    ActionExecMode::Mutation {
+                        timeout: self.mutation_timeout(),
+                        term_grace: self.mutation_term_grace(),
+                    }
+                } else {
+                    ActionExecMode::BoundedRead {
+                        timeout: self.view_read_timeout(),
+                    }
+                };
                 let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
                 let inbox = Arc::clone(&self.inbox);
                 let control = Arc::clone(&self.control);
                 let wake = Arc::clone(&self.wake);
                 let label_on_err = label.clone();
+                let reply_slot = Arc::new(Mutex::new(reply));
+                let reply_for_thread = Arc::clone(&reply_slot);
                 let spawned = thread::Builder::new()
                     .name("wall-fleet-action".to_string())
                     .spawn(move || {
                         let result =
-                            run_action_bounded(&cli, &args, &label, timeout, &shutdown_cancel);
+                            run_action_process(&cli, &args, &label, exec_mode, &shutdown_cancel);
+                        if let Some(guard) = reply_for_thread.lock().unwrap().take() {
+                            guard.send(format_action_control_reply(&label, &result));
+                        }
                         let ok = result.is_ok();
                         let event = if let Some(days) = prune_preview_days {
                             WorkerEvent::PruneDryRunFinished {
@@ -5881,6 +6240,9 @@ impl WorkerState {
                 if let Err(err) = spawned {
                     let msg = format!("could not spawn action thread: {err}");
                     log::warn!("fleet action '{label_on_err}': {msg}");
+                    if let Some(guard) = reply_slot.lock().unwrap().take() {
+                        guard.send(CommandReply::err(format!("{label_on_err}: {msg}")));
+                    }
                     let event = if let Some(days) = prune_preview_days {
                         WorkerEvent::PruneDryRunFinished {
                             days,
@@ -5901,16 +6263,20 @@ impl WorkerState {
                     (self.wake)();
                 }
             }
-            WorkerCmd::RunActionOnDemand { parsed } => {
+            WorkerCmd::RunActionOnDemand { parsed, reply } => {
                 let cli = self.manager_cli.clone();
                 let local_only = matches!(self.opts.host_filter, HostFilter::LocalOnly);
-                let timeout = self.view_read_timeout();
+                let read_timeout = self.view_read_timeout();
+                let mutation_timeout = self.mutation_timeout();
+                let mutation_term_grace = self.mutation_term_grace();
                 let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
                 let inbox = Arc::clone(&self.inbox);
                 let control = Arc::clone(&self.control);
                 let wake = Arc::clone(&self.wake);
                 let fallback_label = parsed.human_label();
                 let preview_days_on_err = parsed.prune_preview_days();
+                let reply_slot = Arc::new(Mutex::new(reply));
+                let reply_for_thread = Arc::clone(&reply_slot);
                 let spawned = thread::Builder::new()
                     .name("wall-fleet-action".to_string())
                     .spawn(move || {
@@ -5926,12 +6292,15 @@ impl WorkerState {
                         let view = match run_view_bounded(
                             &cli,
                             &spec,
-                            timeout,
+                            read_timeout,
                             &no_cancel,
                             &shutdown_cancel,
                         ) {
                             Ok(v) => v,
                             Err(err) => {
+                                if let Some(guard) = reply_for_thread.lock().unwrap().take() {
+                                    guard.send(CommandReply::err(err.clone()));
+                                }
                                 let event = if let Some(days) = parsed.prune_preview_days() {
                                     WorkerEvent::PruneDryRunFinished {
                                         days,
@@ -5963,6 +6332,9 @@ impl WorkerState {
                         let built = match validate_parsed_fleet_action(&parsed, &validation) {
                             Ok(b) => b,
                             Err(err) => {
+                                if let Some(guard) = reply_for_thread.lock().unwrap().take() {
+                                    guard.send(CommandReply::err(err.clone()));
+                                }
                                 let event = if let Some(days) = parsed.prune_preview_days() {
                                     WorkerEvent::PruneDryRunFinished {
                                         days,
@@ -5984,13 +6356,26 @@ impl WorkerState {
                                 return;
                             }
                         };
-                        let result = run_action_bounded(
+                        let exec_mode = if built.is_mutation {
+                            ActionExecMode::Mutation {
+                                timeout: mutation_timeout,
+                                term_grace: mutation_term_grace,
+                            }
+                        } else {
+                            ActionExecMode::BoundedRead {
+                                timeout: read_timeout,
+                            }
+                        };
+                        let result = run_action_process(
                             &cli,
                             &built.cli_args,
                             &built.label,
-                            timeout,
+                            exec_mode,
                             &shutdown_cancel,
                         );
+                        if let Some(guard) = reply_for_thread.lock().unwrap().take() {
+                            guard.send(format_action_control_reply(&built.label, &result));
+                        }
                         let ok = result.is_ok();
                         let event = if let Some(days) = built.prune_preview_days {
                             WorkerEvent::PruneDryRunFinished {
@@ -6023,6 +6408,9 @@ impl WorkerState {
                 if let Err(err) = spawned {
                     let msg = format!("could not spawn action thread: {err}");
                     log::warn!("fleet action '{fallback_label}': {msg}");
+                    if let Some(guard) = reply_slot.lock().unwrap().take() {
+                        guard.send(CommandReply::err(format!("{fallback_label}: {msg}")));
+                    }
                     let event = if let Some(days) = preview_days_on_err {
                         WorkerEvent::PruneDryRunFinished {
                             days,
@@ -10828,10 +11216,12 @@ mod tests {
         agents.shutdown();
     }
 
-    /// V1: CLI / `wallctl` fleet verbs succeed even when EVERY panel is closed and the wall is
-    /// completely idle: each verb runs ONE bounded `manage view --only <slices>` read (NO `events`
-    /// follower), validates via `agent-manager-core::commands`, runs the action if allowed, and
-    /// returns the wall to zero child processes (`agents.is_idle() == true`).
+    /// V1 + A2 + A4: CLI / `wallctl` fleet verbs succeed even when EVERY panel is closed and the
+    /// wall is completely idle: each verb runs ONE bounded `manage view --only <slices>` read
+    /// (NO `events` follower), validates via `agent-manager-core::commands`, returns the REAL
+    /// `CommandReply` (`OK` on success, `ERR` on validation refusal like approving a non-waiting
+    /// agent or CLI exit failure), leaves any existing UI `prune_preview` intact on plain
+    /// `--dry-run` (`A4`), and returns the wall to zero child processes (`agents.is_idle() == true`).
     #[test]
     fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle() {
         let scratch = Scratch::new("fleet-v1-ondemand");
@@ -10855,6 +11245,7 @@ mod tests {
                  while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
                  case \"${{1:-}} ${{2:-}}\" in\n\
                    'manage view') cat '{vf}' ;;\n\
+                   'manage backup') echo 'backup disk full' >&2; exit 1 ;;\n\
                    'events '*) echo 'EVENTS_SHOULD_NEVER_RUN' >&2; exit 99 ;;\n\
                    *) echo 'ok' ;;\n\
                  esac\n",
@@ -10870,7 +11261,8 @@ mod tests {
         let _ = agents.pump(&mut wall, 0.0);
         assert!(agents.is_idle(), "wall must start idle with panels closed");
 
-        // 1. Task claim, decision answer, and agent approve while every panel is closed.
+        // 1. Task claim, decision answer, and agent approve while every panel is closed:
+        //    `wallctl` (control reply path) receives real `OK` after read + validation + action.
         for (verb, expected_slice, expected_action_line) in [
             (
                 "wall.task.claim monolith1-t-open",
@@ -10892,19 +11284,9 @@ mod tests {
                 .unwrap_or_default()
                 .lines()
                 .count();
-            let reply = agents.run_verb(&mut wall, verb);
+            let reply = agents.run_control_verb_blocking(&mut wall, verb);
             assert!(!reply.is_err(), "idle verb `{verb}` failed: {reply:?}");
-            assert!(
-                wait_until(STUB_WAIT, || {
-                    let _ = agents.pump(&mut wall, 0.0);
-                    fs::read_to_string(&calls_file)
-                        .unwrap_or_default()
-                        .lines()
-                        .count()
-                        >= before_lines + 2
-                }),
-                "idle verb `{verb}` did not run on-demand view + action"
-            );
+            let _ = agents.pump(&mut wall, 0.0);
             let logged = fs::read_to_string(&calls_file).unwrap();
             let new_lines: Vec<&str> = logged.lines().skip(before_lines).collect();
             assert_eq!(
@@ -10927,18 +11309,46 @@ mod tests {
             );
         }
 
-        // 2. Disallowed verb (`monolith1-t8` is already `in_progress`) reads on-demand view,
-        //    fails validation, NEVER spawns `task claim`, and notifies the error.
+        // 2. A2: Idle `wallctl` approve on a non-waiting agent (`old-coder@laptop-2` is ended)
+        //    returns `ERR` directly to `wallctl` (NOT `OK: asked`) without spawning `approve`.
+        let before_nonwait = fs::read_to_string(&calls_file).unwrap().lines().count();
+        let nonwait_reply = agents.run_control_verb_blocking(
+            &mut wall,
+            "wall.agent.approve old-coder@laptop-2 --expect Bash",
+        );
+        assert!(
+            nonwait_reply.is_err(),
+            "idle wallctl approve on non-waiting agent MUST return ERR, got: {nonwait_reply:?}"
+        );
+        assert!(
+            nonwait_reply.text.contains("not waiting on a prompt"),
+            "unexpected refusal: {}",
+            nonwait_reply.text
+        );
+        let nonwait_lines: Vec<String> = fs::read_to_string(&calls_file)
+            .unwrap()
+            .lines()
+            .skip(before_nonwait)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            nonwait_lines.len(),
+            1,
+            "refused approve must run only the on-demand view read: {nonwait_lines:?}"
+        );
+
+        // 3. A2: Disallowed `wall.task.claim monolith1-t8` returns `ERR` directly to `wallctl`.
         let before_bad = fs::read_to_string(&calls_file).unwrap().lines().count();
-        let bad_reply = agents.run_verb(&mut wall, "wall.task.claim monolith1-t8");
-        assert!(!bad_reply.is_err());
-        assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall, 0.0);
-            wall.fleet_data()
-                .last_action_output
-                .as_deref()
-                .is_some_and(|s| s.contains("only open tasks can be claimed"))
-        }));
+        let bad_reply = agents.run_control_verb_blocking(&mut wall, "wall.task.claim monolith1-t8");
+        assert!(
+            bad_reply.is_err(),
+            "disallowed idle task claim must return ERR, got: {bad_reply:?}"
+        );
+        assert!(
+            bad_reply.text.contains("only open tasks can be claimed"),
+            "got: {}",
+            bad_reply.text
+        );
         let logged = fs::read_to_string(&calls_file).unwrap();
         let bad_lines: Vec<&str> = logged.lines().skip(before_bad).collect();
         assert_eq!(
@@ -10946,12 +11356,157 @@ mod tests {
             1,
             "disallowed verb must run only the on-demand view read, never the mutation: {bad_lines:?}"
         );
+
+        // 4. A2: Action CLI non-zero exit (`manage backup`) returns `ERR` directly to `wallctl`.
+        let fail_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.backup");
         assert!(
-            !logged.contains("events"),
-            "on-demand CLI verbs must NEVER start the `agent events` follower:\n{logged}"
+            fail_reply.is_err(),
+            "failed idle backup must return ERR to wallctl, got: {fail_reply:?}"
+        );
+        assert!(
+            fail_reply.text.contains("backup disk full"),
+            "got: {}",
+            fail_reply.text
+        );
+
+        // 5. A4: On the idle path, plain `wall.fleet.prune 14 --dry-run` (no `--preview`) MUST
+        //    NOT clear an existing `prune_preview` on `wall`.
+        wall.set_fleet_prune_preview(Some(wall_core::fleet::FleetPrunePreview {
+            days: 30,
+            title: "Existing preview".to_string(),
+            body: "keep me".to_string(),
+            created_at_ms: 1_000.0,
+        }));
+        let dry_reply =
+            agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 14 --dry-run");
+        assert!(!dry_reply.is_err(), "idle dry-run failed: {dry_reply:?}");
+        let _ = agents.pump(&mut wall, 1_500.0);
+        assert_eq!(
+            wall.fleet_data().prune_preview.as_ref().map(|p| p.days),
+            Some(30),
+            "idle plain `wall.fleet.prune --dry-run` must not clear an existing UI prune_preview"
+        );
+
+        let final_log = fs::read_to_string(&calls_file).unwrap();
+        assert!(
+            !final_log.contains("events"),
+            "on-demand CLI verbs must NEVER start the `agent events` follower:\n{final_log}"
         );
         assert!(agents.is_idle());
         agents.shutdown();
+    }
+
+    /// A1 + A2: Mutating actions (`manage backup`, `manage prune`) are NOT SIGKILLed at
+    /// `view_read_timeout` (only read-only `--dry-run` keeps the short read bound); an in-flight
+    /// mutation does NOT block `wall-agents-worker` for concurrent control verbs; and interrupting
+    /// a mutation on shutdown sends `SIGTERM` first (allowing clean exit), reaps the child, and
+    /// reports `"interrupted, state unknown"`.
+    #[test]
+    fn mutations_outlive_view_read_timeout_and_interrupt_with_sigterm_first() {
+        let scratch = Scratch::new("fleet-a1-mutation-sigterm");
+        let view_file = scratch.0.join("view.json");
+        let pid_file = scratch.0.join("prune.pid");
+        let term_file = scratch.0.join("prune.term");
+        let stub = scratch.0.join("agent");
+        fs::write(
+            &view_file,
+            serde_json::to_string(&rich_action_test_view()).unwrap(),
+        )
+        .unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}} ${{2:-}}\" in\n\
+                   'manage view') cat '{vf}' ;;\n\
+                   'manage backup') sleep 0.30; echo 'backup complete' ;;\n\
+                   'manage prune')\n\
+                     case \" $* \" in\n\
+                       *' --dry-run '*) sleep 0.45; echo 'dry-run too slow' ;;\n\
+                       *' 7d '*)\n\
+                         trap 'echo got_sigterm > \"{term}\"; exit 0' TERM\n\
+                         echo $$ > '{pid}'\n\
+                         sleep 10 &\n\
+                         wait $!\n\
+                         ;;\n\
+                       *) echo 'ok' ;;\n\
+                     esac\n\
+                     ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac\n",
+                vf = view_file.display(),
+                term = term_file.display(),
+                pid = pid_file.display(),
+            ),
+        );
+
+        let mut opts = fast_fleet_options(&stub);
+        opts.view_read_timeout = Duration::from_millis(120);
+        opts.mutation_timeout = Duration::from_secs(10);
+        opts.mutation_term_grace = Duration::from_secs(2);
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+
+        // 1. Read-only dry-run STILL respects `view_read_timeout` (120 ms < 450 ms sleep).
+        let dry_reply =
+            agents.run_control_verb_blocking(&mut wall, "wall.fleet.prune 14 --dry-run");
+        assert!(
+            dry_reply.is_err() && dry_reply.text.contains("timed out"),
+            "read-only prune dry-run must remain bounded by view_read_timeout, got: {dry_reply:?}"
+        );
+
+        // 2. Real mutation (`manage backup`) sleeps 300 ms (> 120 ms `view_read_timeout`) and
+        //    MUST finish cleanly instead of being SIGKILLed at 120 ms!
+        let backup_reply = agents.run_control_verb_blocking(&mut wall, "wall.fleet.backup");
+        assert!(
+            !backup_reply.is_err() && backup_reply.text.contains("backup complete"),
+            "mutation past view_read_timeout must finish cleanly, got: {backup_reply:?}"
+        );
+
+        // 3. Start a long-running real prune mutation via the control path without blocking the
+        //    worker; verify a second control verb completes immediately while the first runs,
+        //    then shut down and verify SIGTERM-first + clean reap + "interrupted, state unknown".
+        let (prune_tx, prune_rx) = std::sync::mpsc::sync_channel::<CommandReply>(1);
+        let lookup = wall_core::wall::screen_lookup(|_| None);
+        agents.run_control_verb_with_screens(&mut wall, "wall.fleet.prune 7", &lookup, move |r| {
+            let _ = prune_tx.send(r);
+        });
+        assert!(
+            wait_until(STUB_WAIT, || pid_file.exists()),
+            "real prune mutation never started"
+        );
+        let prune_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+
+        // Worker must NOT be blocked by the in-flight mutation: a concurrent idle approve refusal
+        // returns immediately while `manage prune` is still running.
+        let concurrent_reply = agents.run_control_verb_blocking(
+            &mut wall,
+            "wall.agent.approve old-coder@laptop-2 --expect Bash",
+        );
+        assert!(
+            concurrent_reply.is_err() && concurrent_reply.text.contains("not waiting on a prompt"),
+            "worker must stay unblocked during long mutations: {concurrent_reply:?}"
+        );
+
+        // Shutdown interrupts the mutation with SIGTERM first, reaps it, and reports unknown state.
+        agents.shutdown();
+        let prune_reply = prune_rx
+            .recv_timeout(STUB_WAIT)
+            .expect("interrupted mutation must still answer control reply");
+        assert!(
+            prune_reply.is_err() && prune_reply.text.contains("interrupted, state unknown"),
+            "expected 'interrupted, state unknown', got: {prune_reply:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&term_file).unwrap_or_default().trim(),
+            "got_sigterm",
+            "interrupted mutation must receive SIGTERM first, never SIGKILL first"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || !pid_is_alive(&prune_pid)),
+            "interrupted mutation child must be reaped"
+        );
     }
 
     /// Per-tab slices (`sessions`, `friction`, `history`, `data`, `usage`) are requested ONLY
