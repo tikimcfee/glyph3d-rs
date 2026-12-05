@@ -189,14 +189,21 @@ enum WorkerCmd {
     UnfollowSession {
         session_id: String,
     },
-    /// Run an `agent` action command (`wall.agent.*`, `wall.task.*`, `wall.decision.*`,
-    /// `wall.friction.*`, `wall.fleet.*`) on a thread of its own so slow actions never block
-    /// the worker or window thread, then refresh `refresh_slices` when active.
+    /// Run an already-validated `agent` action command (`wall.agent.*`, `wall.task.*`,
+    /// `wall.decision.*`, `wall.friction.*`, `wall.fleet.*`) on a bounded thread of its own, then
+    /// refresh `refresh_slices` when active.
     RunAction {
         label: String,
         args: Vec<String>,
         refresh_slices: Vec<Slice>,
-        prune_dry_run_days: Option<u32>,
+        prune_preview_days: Option<u32>,
+    },
+    /// When panels are closed (idle) or the verb's required slices are unloaded/stale, perform one
+    /// bounded `manage view` read of just those slices (no bus follower), validate through
+    /// `agent-manager-core::commands::*`, run the validated `agent` CLI command, and return to
+    /// idle (zero background processes).
+    RunActionOnDemand {
+        parsed: Box<ParsedFleetAction>,
     },
     /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
     ReadItemDetail {
@@ -229,10 +236,11 @@ enum WorkerEvent {
         label: String,
         result: Result<String, String>,
     },
-    /// A `wall.fleet.prune <days> --dry-run` finished: its stdout is quoted in the Fleet
-    /// panel's confirmation dialog before real deletion.
+    /// A UI-initiated `wall.fleet.prune <days> --dry-run --preview` finished: its bounded,
+    /// capped stdout is quoted in the Fleet panel's confirmation dialog before real deletion.
     PruneDryRunFinished {
         days: u32,
+        view: Option<Box<View>>,
         result: Result<String, String>,
     },
 }
@@ -1556,6 +1564,18 @@ impl WallAgents {
             }
         }
 
+        // Expire any stale prune dry-run preview after PRUNE_PREVIEW_TTL_MS (2 minutes) so an
+        // old preview can never confirm deletion of files created since the dry run.
+        if wall
+            .fleet_data()
+            .prune_preview
+            .as_ref()
+            .is_some_and(|p| p.is_expired(now_ms))
+        {
+            wall.set_fleet_prune_preview(None);
+            wall_mutated = true;
+        }
+
         // 5. Drain worker session-list & transcript window read results.
         let worker_events: Vec<WorkerEvent> = {
             let mut guard = self.inbox.lock().expect("agents inbox mutex poisoned");
@@ -1596,25 +1616,28 @@ impl WallAgents {
                     wall.set_fleet_action_output(Some(said));
                     wall_mutated = true;
                 }
-                WorkerEvent::PruneDryRunFinished { days, result } => {
+                WorkerEvent::PruneDryRunFinished { days, view, result } => {
                     match result {
                         Ok(out) => {
-                            let view_opt = self
-                                .feed_state
-                                .lock()
-                                .expect("feed state mutex poisoned")
-                                .view
-                                .clone();
+                            let capped = cap_prune_preview_output(&out);
+                            let view_opt = view.map(|v| *v).or_else(|| {
+                                self.feed_state
+                                    .lock()
+                                    .expect("feed state mutex poisoned")
+                                    .view
+                                    .clone()
+                            });
                             let confirm = match view_opt {
-                                Some(v) => manager_prune_confirm(&v, days, &out),
-                                None => manager_prune_confirm(&View::default(), days, &out),
+                                Some(v) => manager_prune_confirm(&v, days, &capped),
+                                None => manager_prune_confirm(&View::default(), days, &capped),
                             };
                             wall.set_fleet_prune_preview(Some(FleetPrunePreview {
                                 days,
                                 title: confirm.title,
                                 body: confirm.body,
+                                created_at_ms: now_ms,
                             }));
-                            let first = out
+                            let first = capped
                                 .lines()
                                 .find(|l| !l.trim().is_empty())
                                 .unwrap_or("dry-run complete");
@@ -2285,6 +2308,17 @@ impl WallAgents {
         let decoded = decode_verb_line(line);
         let (canonical, head_len) = match_fleet_action_verb(decoded.words())?;
 
+        let raw_after_verb = match &decoded {
+            DecodedVerb::Argv(_) => None,
+            DecodedVerb::RawLine { raw, .. } => Some(skip_verb_words(raw, head_len)),
+        };
+        let args = &decoded.words()[head_len..];
+
+        let parsed = match parse_fleet_action(canonical, args, raw_after_verb) {
+            Ok(p) => p,
+            Err(err) => return Some(CommandReply::err(err)),
+        };
+
         let (view_opt, view_healthy, work_stale, loaded_slices) = {
             let state = self.feed_state.lock().expect("feed state mutex poisoned");
             (
@@ -2294,41 +2328,57 @@ impl WallAgents {
                 state.loaded_slices.clone(),
             )
         };
-        let validation = ActionValidationContext {
-            view: view_opt.as_ref(),
-            view_healthy,
-            work_stale,
-            loaded_slices: &loaded_slices,
-        };
 
-        let raw_after_verb = match &decoded {
-            DecodedVerb::Argv(_) => None,
-            DecodedVerb::RawLine { raw, .. } => Some(skip_verb_words(raw, head_len)),
-        };
-        let args = &decoded.words()[head_len..];
+        let needed = parsed.needed_slices();
+        let live_ready = view_opt.is_some()
+            && view_healthy
+            && (!parsed.needs_fresh_work() || !work_stale)
+            && needed.iter().all(|s| loaded_slices.contains(s));
 
-        let built =
-            match validate_and_build_fleet_action(canonical, args, raw_after_verb, &validation) {
+        if live_ready {
+            let validation = ActionValidationContext {
+                view: view_opt.as_ref(),
+                view_healthy,
+                work_stale,
+                loaded_slices: &loaded_slices,
+            };
+            let built = match validate_parsed_fleet_action(&parsed, &validation) {
                 Ok(v) => v,
                 Err(err) => return Some(CommandReply::err(err)),
             };
-
-        if built.clears_prune_preview {
-            wall.set_fleet_prune_preview(None);
+            if built.clears_prune_preview {
+                wall.set_fleet_prune_preview(None);
+            }
+            {
+                let (lock, cvar) = &*self.control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.commands.push_back(WorkerCmd::RunAction {
+                    label: built.label.clone(),
+                    args: built.cli_args,
+                    refresh_slices: built.refresh_slices,
+                    prune_preview_days: built.prune_preview_days,
+                });
+                cvar.notify_one();
+            }
+            return Some(CommandReply::ok(format!("{}: asked", built.label), None));
         }
 
+        // V1: When panels are closed (idle) or the verb's slices are unloaded/stale, perform one
+        // bounded on-demand `manage view` read of just those slices (no bus follower), validate,
+        // execute if allowed, and return to idle (zero background processes).
+        if matches!(parsed, ParsedFleetAction::FleetPrune { .. }) {
+            wall.set_fleet_prune_preview(None);
+        }
+        let label = parsed.human_label();
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-            ctrl.commands.push_back(WorkerCmd::RunAction {
-                label: built.label.clone(),
-                args: built.cli_args,
-                refresh_slices: built.refresh_slices,
-                prune_dry_run_days: built.prune_dry_run_days,
+            ctrl.commands.push_back(WorkerCmd::RunActionOnDemand {
+                parsed: Box::new(parsed),
             });
             cvar.notify_one();
         }
-        Some(CommandReply::ok(format!("{}: asked", built.label), None))
+        Some(CommandReply::ok(format!("{label}: asked"), None))
     }
 
     fn try_run_stream_verb(&mut self, wall: &Wall, line: &str) -> Option<CommandReply> {
@@ -2478,23 +2528,20 @@ impl DecodedVerb {
     }
 }
 
-/// Decode a verb line, unwrapping `call <b64>` bundles (up to 3 levels deep, matching
-/// `wall_core::router::CommandRouter::run`) so fleet and stream verbs work identically whether
-/// sent as a plain line or as a `call` bundle.
+/// Decode a verb line, unwrapping a single `call <b64>` bundle so fleet and stream verbs work
+/// identically whether sent as a plain line or as a `call` bundle. Matches `CommandRouter`'s
+/// rule: nested `call`-in-`call` is NOT unwrapped (left for `CommandRouter` to refuse with
+/// `"ERR: call cannot wrap call"`).
 fn decode_verb_line(line: &str) -> DecodedVerb {
     let words = split_verb_words(line);
-    if words.len() == 2 && words[0] == "call" {
-        if let Some(mut cur) = decode_call_invocation(&words[1]) {
-            for _ in 0..2 {
-                if cur.len() == 2 && cur[0] == "call" {
-                    if let Some(next) = decode_call_invocation(&cur[1]) {
-                        cur = next;
-                        continue;
-                    }
-                }
-                break;
+    if words.len() == 2 && words[0].eq_ignore_ascii_case("call") {
+        if let Some(cur) = decode_call_invocation(&words[1]) {
+            if !cur
+                .first()
+                .is_some_and(|head| head.eq_ignore_ascii_case("call"))
+            {
+                return DecodedVerb::Argv(cur);
             }
-            return DecodedVerb::Argv(cur);
         }
     }
     DecodedVerb::RawLine {
@@ -2647,6 +2694,170 @@ fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), Str
     Err("usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".to_string())
 }
 
+/// Maximum number of bytes retained from `agent manage prune --dry-run` stdout before truncation,
+/// so a huge dry-run output cannot bloat `Wall` or egui confirmation layouts (`V3`).
+const MAX_PRUNE_PREVIEW_BYTES: usize = 8 * 1024;
+
+fn cap_prune_preview_output(raw: &str) -> String {
+    if raw.len() <= MAX_PRUNE_PREVIEW_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_PRUNE_PREVIEW_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (dry-run output truncated)", &raw[..end])
+}
+
+/// Run an `agent` action command with the same bounded timeout and process-group kill used for
+/// `manage view` reads (`V3`), rather than an unbounded `Command::output()`.
+fn run_action_bounded(
+    cli: &ManagerAgentCli,
+    args: &[String],
+    label: &str,
+    timeout: Duration,
+    shutdown_cancel: &AtomicBool,
+) -> Result<String, String> {
+    let no_cancel = AtomicBool::new(false);
+    let (ok, stdout, stderr) =
+        run_view_process(cli, args, label, timeout, &no_cancel, shutdown_cancel)?;
+    if ok {
+        Ok(stdout)
+    } else {
+        let why = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "agent command failed"
+        };
+        Err(why.to_string())
+    }
+}
+
+/// Syntactically parsed first-class fleet/agent/task/decision/friction action, independent of
+/// whether validation runs against an already-loaded live [`View`] or an on-demand bounded read.
+#[derive(Clone, Debug)]
+enum ParsedFleetAction {
+    AgentApproveDeny {
+        verb: &'static str,
+        sub: &'static str,
+        target: String,
+        expect: Option<String>,
+    },
+    AgentLifecycle {
+        verb: &'static str,
+        sub: &'static str,
+        target: String,
+    },
+    TaskClaim {
+        id: String,
+        as_owner: Option<String>,
+    },
+    TaskUpdate {
+        id: String,
+        state: Option<String>,
+        release: bool,
+        unblock: bool,
+        block_reason: Option<String>,
+        note: Option<String>,
+    },
+    TaskDone {
+        id: String,
+        note: Option<String>,
+    },
+    DecisionAnswer {
+        id: String,
+        option: String,
+        verbatim_text: String,
+    },
+    FrictionResolve {
+        id: u64,
+        note: String,
+    },
+    FleetBackup,
+    FleetPrune {
+        days: u32,
+        dry_run: bool,
+        ui_preview: bool,
+    },
+    FleetUntrack {
+        force: bool,
+        keys: Vec<String>,
+    },
+    FleetTrack {
+        keys: Vec<String>,
+    },
+}
+
+impl ParsedFleetAction {
+    fn needed_slices(&self) -> Vec<Slice> {
+        match self {
+            Self::AgentApproveDeny { .. }
+            | Self::AgentLifecycle { .. }
+            | Self::FleetBackup
+            | Self::FleetPrune { .. } => vec![Slice::Agents],
+            Self::TaskClaim { .. } | Self::TaskUpdate { .. } | Self::TaskDone { .. } => {
+                vec![Slice::Tasks, Slice::Decisions]
+            }
+            Self::DecisionAnswer { .. } => vec![Slice::Decisions],
+            Self::FrictionResolve { .. } => vec![Slice::Friction],
+            Self::FleetUntrack { .. } | Self::FleetTrack { .. } => vec![Slice::Sessions],
+        }
+    }
+
+    fn needs_fresh_work(&self) -> bool {
+        matches!(
+            self,
+            Self::TaskClaim { .. }
+                | Self::TaskUpdate { .. }
+                | Self::TaskDone { .. }
+                | Self::DecisionAnswer { .. }
+        )
+    }
+
+    fn human_label(&self) -> String {
+        match self {
+            Self::AgentApproveDeny { sub, target, .. }
+            | Self::AgentLifecycle { sub, target, .. } => format!("agent {sub} {target}"),
+            Self::TaskClaim { id, .. } => format!("task claim {id}"),
+            Self::TaskUpdate {
+                id,
+                block_reason: Some(_),
+                ..
+            } => format!("task block {id}"),
+            Self::TaskUpdate { id, .. } => format!("task update {id}"),
+            Self::TaskDone { id, .. } => format!("task done {id}"),
+            Self::DecisionAnswer { id, .. } => format!("stage decision answer {id}"),
+            Self::FrictionResolve { id, .. } => format!("friction resolve #{id}"),
+            Self::FleetBackup => "manage backup".to_string(),
+            Self::FleetPrune {
+                days,
+                dry_run: true,
+                ..
+            } => format!("manage prune >{days}d (dry-run)"),
+            Self::FleetPrune {
+                days,
+                dry_run: false,
+                ..
+            } => format!("manage prune >{days}d"),
+            Self::FleetUntrack { keys, .. } => format!("untrack {} session(s)", keys.len()),
+            Self::FleetTrack { keys } => format!("track {} session(s)", keys.len()),
+        }
+    }
+
+    fn prune_preview_days(&self) -> Option<u32> {
+        match self {
+            Self::FleetPrune {
+                days,
+                dry_run: true,
+                ui_preview: true,
+            } => Some(*days),
+            _ => None,
+        }
+    }
+}
+
 struct ActionValidationContext<'a> {
     view: Option<&'a View>,
     view_healthy: bool,
@@ -2658,7 +2869,8 @@ struct BuiltFleetAction {
     label: String,
     cli_args: Vec<String>,
     refresh_slices: Vec<Slice>,
-    prune_dry_run_days: Option<u32>,
+    /// Set ONLY for UI-initiated `--dry-run --preview` (never for plain CLI `--dry-run`).
+    prune_preview_days: Option<u32>,
     clears_prune_preview: bool,
 }
 
@@ -2783,15 +2995,13 @@ fn resolve_session_lines(view: &View, keys: &[String]) -> Result<Vec<SessionLine
     Ok(lines)
 }
 
-/// Validate a first-class fleet/agent/task/decision/friction action verb against the live
-/// `agent-manager-core` [`View`] via `agent_manager_core::commands::*`, returning the exact CLI
-/// argv or a loud error if the view is stale/unloaded or the action is disallowed.
-fn validate_and_build_fleet_action(
-    verb: &str,
+/// Parse a first-class fleet/agent/task/decision/friction action verb syntactically (before
+/// model validation) so malformed arguments always fail synchronously with zero I/O.
+fn parse_fleet_action(
+    verb: &'static str,
     args: &[String],
     raw_after_verb: Option<&str>,
-    ctx: &ActionValidationContext<'_>,
-) -> Result<BuiltFleetAction, String> {
+) -> Result<ParsedFleetAction, String> {
     match verb {
         "wall.agent.approve" | "wall.agent.deny" => {
             let sub = verb.strip_prefix("wall.agent.").unwrap_or(verb);
@@ -2817,42 +3027,11 @@ fn validate_and_build_fleet_action(
                     return Err(format!("{verb}: unexpected argument '{}'", args[i]));
                 }
             }
-            let view = require_healthy_view(ctx)?;
-            let (hi, ai) = find_agent_in_view(view, target)?;
-            let hv = &view.hosts[hi];
-            let a = &hv.agents[ai];
-            if !hv.reachable {
-                return Err(format!(
-                    "{verb} {target}: host '{}' is unreachable",
-                    hv.host
-                ));
-            }
-            if !a.live || a.status != "waiting" {
-                let state = if a.live { a.status.as_str() } else { "ended" };
-                return Err(format!(
-                    "{verb} {target}: agent is {state}, not waiting on a prompt"
-                ));
-            }
-            if let Some(exp) = expect.as_deref() {
-                if !a.tool.is_empty() && a.tool != exp {
-                    return Err(format!(
-                        "{verb} {target}: agent is now waiting on '{}', not '{exp}'",
-                        a.tool
-                    ));
-                }
-            }
-            let addr = manager_address(view, hi, a);
-            let mut cli_args = vec![sub.to_string(), addr];
-            if let Some(exp) = expect {
-                cli_args.push("--expect".to_string());
-                cli_args.push(exp);
-            }
-            Ok(BuiltFleetAction {
-                label: format!("agent {sub} {target}"),
-                cli_args,
-                refresh_slices: vec![Slice::Agents],
-                prune_dry_run_days: None,
-                clears_prune_preview: false,
+            Ok(ParsedFleetAction::AgentApproveDeny {
+                verb,
+                sub,
+                target: target.clone(),
+                expect,
             })
         }
         "wall.agent.resume" | "wall.agent.revive" | "wall.agent.cleanup" => {
@@ -2860,25 +3039,11 @@ fn validate_and_build_fleet_action(
             let Some(target) = args.first().filter(|s| args.len() == 1 && is_bus_target(s)) else {
                 return Err(format!("usage: {verb} <name[@host]>"));
             };
-            let view = require_healthy_view(ctx)?;
-            let (hi, ai) = find_agent_in_view(view, target)?;
-            let offers = manager_agent_offers(view, hi, ai);
-            let offer = match verb {
-                "wall.agent.resume" => offers.resume,
-                "wall.agent.revive" => offers.revive,
-                "wall.agent.cleanup" => offers.cleanup,
-                _ => unreachable!(),
-            };
-            match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("agent {sub} {target}"),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Agents],
-                    prune_dry_run_days: None,
-                    clears_prune_preview: false,
-                }),
-                ManagerOffer::Off(why) => Err(format!("{verb} {target}: {why}")),
-            }
+            Ok(ParsedFleetAction::AgentLifecycle {
+                verb,
+                sub,
+                target: target.clone(),
+            })
         }
         "wall.task.claim" => {
             let Some(id) = args
@@ -2909,20 +3074,10 @@ fn validate_and_build_fleet_action(
                     ));
                 }
             }
-            let view = require_work_view(ctx, Slice::Tasks)?;
-            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
-                return Err(format!("wall.task.claim: unknown task '{id}'"));
-            };
-            match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("task claim {id}"),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_dry_run_days: None,
-                    clears_prune_preview: false,
-                }),
-                ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
-            }
+            Ok(ParsedFleetAction::TaskClaim {
+                id: id.clone(),
+                as_owner,
+            })
         }
         "wall.task.update" => {
             let Some(id) = args
@@ -3007,74 +3162,14 @@ fn validate_and_build_fleet_action(
             if block_reason.is_some() && note.is_some() {
                 return Err("wall.task.update: --block cannot be combined with --note".to_string());
             }
-            let view = require_work_view(ctx, Slice::Tasks)?;
-            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
-                return Err(format!("wall.task.update: unknown task '{id}'"));
-            };
-            let note_str = note.as_deref().unwrap_or("");
-            if let Some(reason) = block_reason {
-                return match manager_task_block(view, idx, &reason) {
-                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                        label: format!("task block {id}"),
-                        cli_args: cmd.args,
-                        refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                        prune_dry_run_days: None,
-                        clears_prune_preview: false,
-                    }),
-                    ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
-                };
-            }
-            let offer = if release {
-                manager_task_release(view, idx, note_str)
-            } else if unblock {
-                if view.tasks[idx].state != "blocked" {
-                    ManagerOffer::Off(format!(
-                        "{} is {}, not blocked",
-                        view.tasks[idx].id, view.tasks[idx].state
-                    ))
-                } else {
-                    manager_task_update_state(view, idx, "unblock", note_str)
-                }
-            } else if let Some(st) = state {
-                manager_task_update_state(view, idx, &st, note_str)
-            } else {
-                let t = &view.tasks[idx];
-                if matches!(
-                    t.state.as_str(),
-                    "done" | "cancelled" | "landed" | "installed"
-                ) {
-                    ManagerOffer::Off(format!("{} is already {}", t.id, t.state))
-                } else {
-                    let trimmed = note_str.trim();
-                    if trimmed.is_empty() {
-                        ManagerOffer::Off("wall.task.update: --note requires text".to_string())
-                    } else {
-                        return Ok(BuiltFleetAction {
-                            label: format!("task update {id}"),
-                            cli_args: vec![
-                                "task".to_string(),
-                                "update".to_string(),
-                                format!("--note={trimmed}"),
-                                "--".to_string(),
-                                id.clone(),
-                            ],
-                            refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                            prune_dry_run_days: None,
-                            clears_prune_preview: false,
-                        });
-                    }
-                }
-            };
-            match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("task update {id}"),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_dry_run_days: None,
-                    clears_prune_preview: false,
-                }),
-                ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
-            }
+            Ok(ParsedFleetAction::TaskUpdate {
+                id: id.clone(),
+                state,
+                release,
+                unblock,
+                block_reason,
+                note,
+            })
         }
         "wall.task.done" => {
             let Some(id) = args
@@ -3102,44 +3197,39 @@ fn validate_and_build_fleet_action(
                     return Err(format!("wall.task.done: unexpected argument '{}'", args[i]));
                 }
             }
-            let view = require_work_view(ctx, Slice::Tasks)?;
-            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
-                return Err(format!("wall.task.done: unknown task '{id}'"));
-            };
-            match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("task done {id}"),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
-                    prune_dry_run_days: None,
-                    clears_prune_preview: false,
-                }),
-                ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
-            }
+            Ok(ParsedFleetAction::TaskDone {
+                id: id.clone(),
+                note,
+            })
         }
         "wall.decision.answer" => {
             // Options are parsed strictly before `--`; everything after `--` is verbatim answer
             // text with quotes, backslashes, whitespace, and leading `-` preserved.
-            let (prefix_words, verbatim_text): (Vec<String>, String) =
-                if let Some(after_verb) = raw_after_verb {
-                    let (pre, tail) = split_before_double_dash(after_verb)?;
-                    (pre, tail.to_string())
-                } else {
-                    let Some(sep) = args.iter().position(|a| a == "--") else {
-                        return Err(
+            let (prefix_words, verbatim_text): (Vec<String>, String) = if let Some(after_verb) =
+                raw_after_verb
+            {
+                let (pre, tail) = split_before_double_dash(after_verb)?;
+                (pre, tail.to_string())
+            } else {
+                let Some(sep) = args.iter().position(|a| a == "--") else {
+                    return Err(
                         "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
                             .to_string(),
                     );
-                    };
-                    let pre = args[..sep].to_vec();
-                    let tail_slice = &args[sep + 1..];
-                    let text = if tail_slice.len() == 1 {
-                        tail_slice[0].clone()
-                    } else {
-                        tail_slice.join(" ")
-                    };
-                    (pre, text)
                 };
+                let pre = args[..sep].to_vec();
+                let tail_slice = &args[sep + 1..];
+                if tail_slice.is_empty() {
+                    return Err("wall.decision.answer: enter verbatim answer text".to_string());
+                }
+                if tail_slice.len() > 1 {
+                    return Err(
+                            "wall.decision.answer: in a call bundle, pass the verbatim answer as a single argument after `--`"
+                                .to_string(),
+                        );
+                }
+                (pre, tail_slice[0].clone())
+            };
             let Some(id) = prefix_words
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
@@ -3174,38 +3264,367 @@ fn validate_and_build_fleet_action(
             if verbatim_text.trim().is_empty() {
                 return Err("wall.decision.answer: enter verbatim answer text".to_string());
             }
+            Ok(ParsedFleetAction::DecisionAnswer {
+                id: id.clone(),
+                option,
+                verbatim_text,
+            })
+        }
+        "wall.friction.resolve" => {
+            // Preserve the note verbatim (keeping internal spaces, quotes, backslashes, and
+            // leading `-` intact): supports `<id> -- <verbatim>`, `<id> <verbatim raw tail>`,
+            // `<id> "<quoted>"`, and `call` bundles with a single verbatim note argument.
+            let (id_str, note): (String, String) = if let Some(after_verb) = raw_after_verb {
+                if let Ok((pre, tail)) = split_before_double_dash(after_verb) {
+                    if pre.len() != 1 {
+                        return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                    }
+                    (pre[0].clone(), tail.to_string())
+                } else {
+                    let Some(first) = args.first() else {
+                        return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                    };
+                    let raw_rest = skip_verb_words(after_verb, 1);
+                    let rest_after_sep = raw_rest
+                        .chars()
+                        .next()
+                        .filter(|c| c.is_whitespace())
+                        .map_or(raw_rest, |c| &raw_rest[c.len_utf8()..]);
+                    let note_text =
+                        if args.len() == 2 && rest_after_sep.trim_start().starts_with('"') {
+                            args[1].clone()
+                        } else {
+                            rest_after_sep.to_string()
+                        };
+                    (first.clone(), note_text)
+                }
+            } else {
+                let Some(first) = args.first() else {
+                    return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                };
+                let rest = if args.get(1).is_some_and(|s| s == "--") {
+                    &args[2..]
+                } else {
+                    &args[1..]
+                };
+                if rest.is_empty() {
+                    return Err(
+                        "wall.friction.resolve: write a note saying how it was resolved"
+                            .to_string(),
+                    );
+                }
+                if rest.len() > 1 {
+                    return Err(
+                        "wall.friction.resolve: in a call bundle, pass the note as a single verbatim argument"
+                            .to_string(),
+                    );
+                }
+                (first.clone(), rest[0].clone())
+            };
+            let Some(id) = id_str.parse::<u64>().ok().filter(|&n| n > 0) else {
+                return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+            };
+            if note.trim().is_empty() {
+                return Err(
+                    "wall.friction.resolve: write a note saying how it was resolved".to_string(),
+                );
+            }
+            Ok(ParsedFleetAction::FrictionResolve { id, note })
+        }
+        "wall.fleet.backup" => {
+            if !args.is_empty() {
+                return Err("wall.fleet.backup takes no arguments".to_string());
+            }
+            Ok(ParsedFleetAction::FleetBackup)
+        }
+        "wall.fleet.prune" => {
+            let mut days: Option<u32> = None;
+            let mut dry_run = false;
+            let mut ui_preview = false;
+            for a in args {
+                if a == "--dry-run" {
+                    dry_run = true;
+                } else if a == "--preview" {
+                    ui_preview = true;
+                } else if days.is_none() {
+                    let Ok(parsed) = a.parse::<u32>() else {
+                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
+                    };
+                    if parsed == 0 {
+                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
+                    }
+                    days = Some(parsed);
+                } else {
+                    return Err(format!("wall.fleet.prune: unexpected argument '{a}'"));
+                }
+            }
+            let Some(days) = days else {
+                return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
+            };
+            if ui_preview && !dry_run {
+                return Err("wall.fleet.prune: --preview requires --dry-run".to_string());
+            }
+            Ok(ParsedFleetAction::FleetPrune {
+                days,
+                dry_run,
+                ui_preview,
+            })
+        }
+        "wall.fleet.untrack" => {
+            if args.is_empty() {
+                return Err(
+                    "usage: wall.fleet.untrack [--force] <harness:session_id...>".to_string(),
+                );
+            }
+            let mut force = false;
+            let mut keys = Vec::new();
+            for a in args {
+                if a == "--force" {
+                    force = true;
+                } else if !a.starts_with('-') && a.contains(':') {
+                    keys.push(a.clone());
+                } else {
+                    return Err(format!("wall.fleet.untrack: invalid session key '{a}'"));
+                }
+            }
+            if keys.is_empty() {
+                return Err(
+                    "wall.fleet.untrack: expected at least one harness:session_id".to_string(),
+                );
+            }
+            Ok(ParsedFleetAction::FleetUntrack { force, keys })
+        }
+        "wall.fleet.track" => {
+            if args.is_empty() {
+                return Err("usage: wall.fleet.track <harness:session_id...>".to_string());
+            }
+            for a in args {
+                if a.starts_with('-') || !a.contains(':') {
+                    return Err(format!("wall.fleet.track: invalid session key '{a}'"));
+                }
+            }
+            Ok(ParsedFleetAction::FleetTrack {
+                keys: args.to_vec(),
+            })
+        }
+        _ => Err(format!("unknown fleet action verb '{verb}'")),
+    }
+}
+
+/// Validate a parsed fleet action against a live or on-demand `agent-manager-core` [`View`] via
+/// `agent_manager_core::commands::*`, returning the exact CLI argv or a loud error if disallowed.
+fn validate_parsed_fleet_action(
+    parsed: &ParsedFleetAction,
+    ctx: &ActionValidationContext<'_>,
+) -> Result<BuiltFleetAction, String> {
+    match parsed {
+        ParsedFleetAction::AgentApproveDeny {
+            verb,
+            sub,
+            target,
+            expect,
+        } => {
+            let view = require_healthy_view(ctx)?;
+            let (hi, ai) = find_agent_in_view(view, target)?;
+            let hv = &view.hosts[hi];
+            let a = &hv.agents[ai];
+            if !hv.reachable {
+                return Err(format!(
+                    "{verb} {target}: host '{}' is unreachable",
+                    hv.host
+                ));
+            }
+            if !a.live || a.status != "waiting" {
+                let state = if a.live { a.status.as_str() } else { "ended" };
+                return Err(format!(
+                    "{verb} {target}: agent is {state}, not waiting on a prompt"
+                ));
+            }
+            // V2: Refuse unguarded approve/deny when the waiting prompt's tool is unknown unless
+            // the caller passes `--expect <tool>` explicitly.
+            if expect.is_none() && a.tool.is_empty() {
+                return Err(format!(
+                    "{verb} {target}: waiting prompt tool is unknown; pass --expect <tool> explicitly"
+                ));
+            }
+            if let Some(exp) = expect.as_deref() {
+                if !a.tool.is_empty() && a.tool != exp {
+                    return Err(format!(
+                        "{verb} {target}: agent is now waiting on '{}', not '{exp}'",
+                        a.tool
+                    ));
+                }
+            }
+            let addr = manager_address(view, hi, a);
+            let mut cli_args = vec![(*sub).to_string(), addr];
+            if let Some(guard_tool) = expect
+                .as_deref()
+                .or_else(|| (!a.tool.is_empty()).then_some(a.tool.as_str()))
+            {
+                cli_args.push("--expect".to_string());
+                cli_args.push(guard_tool.to_string());
+            }
+            Ok(BuiltFleetAction {
+                label: parsed.human_label(),
+                cli_args,
+                refresh_slices: vec![Slice::Agents],
+                prune_preview_days: None,
+                clears_prune_preview: false,
+            })
+        }
+        ParsedFleetAction::AgentLifecycle { verb, target, .. } => {
+            let view = require_healthy_view(ctx)?;
+            let (hi, ai) = find_agent_in_view(view, target)?;
+            let offers = manager_agent_offers(view, hi, ai);
+            let offer = match *verb {
+                "wall.agent.resume" => offers.resume,
+                "wall.agent.revive" => offers.revive,
+                "wall.agent.cleanup" => offers.cleanup,
+                _ => unreachable!(),
+            };
+            match offer {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: parsed.human_label(),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Agents],
+                    prune_preview_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("{verb} {target}: {why}")),
+            }
+        }
+        ParsedFleetAction::TaskClaim { id, as_owner } => {
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.claim: unknown task '{id}'"));
+            };
+            match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: parsed.human_label(),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_preview_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
+            }
+        }
+        ParsedFleetAction::TaskUpdate {
+            id,
+            state,
+            release,
+            unblock,
+            block_reason,
+            note,
+        } => {
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.update: unknown task '{id}'"));
+            };
+            let note_str = note.as_deref().unwrap_or("");
+            if let Some(reason) = block_reason {
+                return match manager_task_block(view, idx, reason) {
+                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                        label: parsed.human_label(),
+                        cli_args: cmd.args,
+                        refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                        prune_preview_days: None,
+                        clears_prune_preview: false,
+                    }),
+                    ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
+                };
+            }
+            let offer = if *release {
+                manager_task_release(view, idx, note_str)
+            } else if *unblock {
+                if view.tasks[idx].state != "blocked" {
+                    ManagerOffer::Off(format!(
+                        "{} is {}, not blocked",
+                        view.tasks[idx].id, view.tasks[idx].state
+                    ))
+                } else {
+                    manager_task_update_state(view, idx, "unblock", note_str)
+                }
+            } else if let Some(st) = state {
+                manager_task_update_state(view, idx, st, note_str)
+            } else {
+                let t = &view.tasks[idx];
+                if matches!(
+                    t.state.as_str(),
+                    "done" | "cancelled" | "landed" | "installed"
+                ) {
+                    ManagerOffer::Off(format!("{} is already {}", t.id, t.state))
+                } else {
+                    let trimmed = note_str.trim();
+                    if trimmed.is_empty() {
+                        ManagerOffer::Off("wall.task.update: --note requires text".to_string())
+                    } else {
+                        return Ok(BuiltFleetAction {
+                            label: parsed.human_label(),
+                            cli_args: vec![
+                                "task".to_string(),
+                                "update".to_string(),
+                                format!("--note={trimmed}"),
+                                "--".to_string(),
+                                id.clone(),
+                            ],
+                            refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                            prune_preview_days: None,
+                            clears_prune_preview: false,
+                        });
+                    }
+                }
+            };
+            match offer {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: parsed.human_label(),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_preview_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
+            }
+        }
+        ParsedFleetAction::TaskDone { id, note } => {
+            let view = require_work_view(ctx, Slice::Tasks)?;
+            let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
+                return Err(format!("wall.task.done: unknown task '{id}'"));
+            };
+            match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
+                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
+                    label: parsed.human_label(),
+                    cli_args: cmd.args,
+                    refresh_slices: vec![Slice::Tasks, Slice::Decisions],
+                    prune_preview_days: None,
+                    clears_prune_preview: false,
+                }),
+                ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
+            }
+        }
+        ParsedFleetAction::DecisionAnswer {
+            id,
+            option,
+            verbatim_text,
+        } => {
             let view = require_work_view(ctx, Slice::Decisions)?;
             let Some(idx) = view.decisions.iter().position(|d| d.id == *id) else {
                 return Err(format!("wall.decision.answer: unknown decision '{id}'"));
             };
-            match manager_decide_answer(view, idx, &option, &verbatim_text) {
+            match manager_decide_answer(view, idx, option, verbatim_text) {
                 ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("stage decision answer {id}"),
+                    label: parsed.human_label(),
                     cli_args: cmd.args,
                     refresh_slices: vec![Slice::Decisions, Slice::Tasks],
-                    prune_dry_run_days: None,
+                    prune_preview_days: None,
                     clears_prune_preview: false,
                 }),
                 ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
         }
-        "wall.friction.resolve" => {
-            let Some(id) = args
-                .first()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|&id| id > 0)
-            else {
-                return Err("usage: wall.friction.resolve <id> <note...>".to_string());
-            };
-            let note = args[1..].join(" ");
-            let note = note.trim();
-            if note.is_empty() {
-                return Err(
-                    "wall.friction.resolve: write a note saying how it was resolved".to_string(),
-                );
-            }
+        ParsedFleetAction::FrictionResolve { id, note } => {
             let view = require_slice(ctx, Slice::Friction, "friction")?;
-            let id_i64 = i64::try_from(id)
+            let id_i64 = i64::try_from(*id)
                 .map_err(|_| format!("wall.friction.resolve: invalid friction id '{id}'"))?;
             let local = local_host_of(view);
             let mut found: Option<(usize, usize)> = None;
@@ -3234,148 +3653,102 @@ fn validate_and_build_fleet_action(
             };
             match manager_friction_resolve(view, hi, fi, note) {
                 ManagerOffer::Ready(_) => Ok(BuiltFleetAction {
-                    label: format!("friction resolve #{id}"),
+                    label: parsed.human_label(),
                     cli_args: vec![
                         "friction".to_string(),
                         "resolve".to_string(),
                         id.to_string(),
-                        format!("--note={note}"),
+                        format!("--note={}", note.trim()),
                     ],
                     refresh_slices: vec![Slice::Friction],
-                    prune_dry_run_days: None,
+                    prune_preview_days: None,
                     clears_prune_preview: false,
                 }),
                 ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
             }
         }
-        "wall.fleet.backup" => {
-            if !args.is_empty() {
-                return Err("wall.fleet.backup takes no arguments".to_string());
-            }
+        ParsedFleetAction::FleetBackup => {
             let view = require_healthy_view(ctx)?;
             match manager_backup(view) {
                 ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: "manage backup".to_string(),
+                    label: parsed.human_label(),
                     cli_args: cmd.args,
                     refresh_slices: vec![Slice::Data],
-                    prune_dry_run_days: None,
+                    prune_preview_days: None,
                     clears_prune_preview: false,
                 }),
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.backup: {why}")),
             }
         }
-        "wall.fleet.prune" => {
-            let mut days: Option<u32> = None;
-            let mut dry_run = false;
-            for a in args {
-                if a == "--dry-run" {
-                    dry_run = true;
-                } else if days.is_none() {
-                    let Ok(parsed) = a.parse::<u32>() else {
-                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
-                    };
-                    if parsed == 0 {
-                        return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
-                    }
-                    days = Some(parsed);
-                } else {
-                    return Err(format!("wall.fleet.prune: unexpected argument '{a}'"));
-                }
-            }
-            let Some(days) = days else {
-                return Err("usage: wall.fleet.prune <days> [--dry-run]".to_string());
-            };
+        ParsedFleetAction::FleetPrune {
+            days,
+            dry_run,
+            ui_preview,
+        } => {
             let view = require_healthy_view(ctx)?;
             if let ManagerOffer::Off(why) = manager_backup(view) {
                 return Err(format!("wall.fleet.prune: {why}"));
             }
-            if dry_run {
-                let cmd = manager_prune_dry_run(days);
+            if *dry_run {
+                let cmd = manager_prune_dry_run(*days);
                 Ok(BuiltFleetAction {
-                    label: format!("manage prune >{days}d (dry-run)"),
+                    label: parsed.human_label(),
                     cli_args: cmd.args,
                     refresh_slices: Vec::new(),
-                    prune_dry_run_days: Some(days),
-                    clears_prune_preview: true,
+                    // Only UI-initiated `--dry-run --preview` opens a confirmation dialog in the
+                    // Fleet panel; plain `wallctl wall.fleet.prune <days> --dry-run` stays silent
+                    // in the UI and only reports via ActionFinished.
+                    prune_preview_days: ui_preview.then_some(*days),
+                    clears_prune_preview: *ui_preview,
                 })
             } else {
-                let cmd = manager_prune(days);
+                let cmd = manager_prune(*days);
                 Ok(BuiltFleetAction {
-                    label: format!("manage prune >{days}d"),
+                    label: parsed.human_label(),
                     cli_args: cmd.args,
                     refresh_slices: vec![Slice::Data],
-                    prune_dry_run_days: None,
+                    prune_preview_days: None,
                     clears_prune_preview: true,
                 })
             }
         }
-        "wall.fleet.untrack" => {
-            if args.is_empty() {
-                return Err(
-                    "usage: wall.fleet.untrack [--force] <harness:session_id...>".to_string(),
-                );
-            }
-            let mut force = false;
-            let mut keys = Vec::new();
-            for a in args {
-                if a == "--force" {
-                    force = true;
-                } else if !a.starts_with('-') && a.contains(':') {
-                    keys.push(a.clone());
-                } else {
-                    return Err(format!("wall.fleet.untrack: invalid session key '{a}'"));
-                }
-            }
-            if keys.is_empty() {
-                return Err(
-                    "wall.fleet.untrack: expected at least one harness:session_id".to_string(),
-                );
-            }
+        ParsedFleetAction::FleetUntrack { force, keys } => {
             let view = require_slice(ctx, Slice::Sessions, "sessions")?;
-            let lines = resolve_session_lines(view, &keys)?;
+            let lines = resolve_session_lines(view, keys)?;
             let confirm = manager_untrack_confirm(view, &lines, "")
                 .map_err(|why| format!("wall.fleet.untrack: {why}"))?;
             let any_running = lines
                 .iter()
                 .any(|l| view.hosts[l.host].sessions[l.index].state == SessionState::Running);
-            if any_running && !force {
+            if any_running && !*force {
                 return Err("wall.fleet.untrack: running session requires --force".to_string());
             }
             let mut cli_args = confirm.command.args;
-            if force && !cli_args.iter().any(|a| a == "--force") {
+            if *force && !cli_args.iter().any(|a| a == "--force") {
                 cli_args.insert(2, "--force".to_string());
             }
             Ok(BuiltFleetAction {
-                label: format!("untrack {} session(s)", keys.len()),
+                label: parsed.human_label(),
                 cli_args,
                 refresh_slices: vec![Slice::Sessions],
-                prune_dry_run_days: None,
+                prune_preview_days: None,
                 clears_prune_preview: false,
             })
         }
-        "wall.fleet.track" => {
-            if args.is_empty() {
-                return Err("usage: wall.fleet.track <harness:session_id...>".to_string());
-            }
-            for a in args {
-                if a.starts_with('-') || !a.contains(':') {
-                    return Err(format!("wall.fleet.track: invalid session key '{a}'"));
-                }
-            }
+        ParsedFleetAction::FleetTrack { keys } => {
             let view = require_slice(ctx, Slice::Sessions, "sessions")?;
-            let lines = resolve_session_lines(view, args)?;
+            let lines = resolve_session_lines(view, keys)?;
             match manager_track(view, &lines) {
                 ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction {
-                    label: format!("track {} session(s)", args.len()),
+                    label: parsed.human_label(),
                     cli_args: cmd.args,
                     refresh_slices: vec![Slice::Sessions],
-                    prune_dry_run_days: None,
+                    prune_preview_days: None,
                     clears_prune_preview: false,
                 }),
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.track: {why}")),
             }
         }
-        _ => Err(format!("unknown fleet action verb '{verb}'")),
     }
 }
 
@@ -5466,9 +5839,11 @@ impl WorkerState {
                 label,
                 args,
                 refresh_slices,
-                prune_dry_run_days,
+                prune_preview_days,
             } => {
-                let cli = self.opts.cli.clone();
+                let cli = self.manager_cli.clone();
+                let timeout = self.view_read_timeout();
+                let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
                 let inbox = Arc::clone(&self.inbox);
                 let control = Arc::clone(&self.control);
                 let wake = Arc::clone(&self.wake);
@@ -5476,13 +5851,15 @@ impl WorkerState {
                 let spawned = thread::Builder::new()
                     .name("wall-fleet-action".to_string())
                     .spawn(move || {
-                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        let result = cli
-                            .run(&arg_refs)
-                            .map(|out| String::from_utf8_lossy(&out).into_owned());
+                        let result =
+                            run_action_bounded(&cli, &args, &label, timeout, &shutdown_cancel);
                         let ok = result.is_ok();
-                        let event = if let Some(days) = prune_dry_run_days {
-                            WorkerEvent::PruneDryRunFinished { days, result }
+                        let event = if let Some(days) = prune_preview_days {
+                            WorkerEvent::PruneDryRunFinished {
+                                days,
+                                view: None,
+                                result,
+                            }
                         } else {
                             WorkerEvent::ActionFinished { label, result }
                         };
@@ -5504,14 +5881,157 @@ impl WorkerState {
                 if let Err(err) = spawned {
                     let msg = format!("could not spawn action thread: {err}");
                     log::warn!("fleet action '{label_on_err}': {msg}");
-                    let event = if let Some(days) = prune_dry_run_days {
+                    let event = if let Some(days) = prune_preview_days {
                         WorkerEvent::PruneDryRunFinished {
                             days,
+                            view: None,
                             result: Err(msg),
                         }
                     } else {
                         WorkerEvent::ActionFinished {
                             label: label_on_err,
+                            result: Err(msg),
+                        }
+                    };
+                    self.inbox
+                        .lock()
+                        .expect("agents inbox mutex poisoned")
+                        .events
+                        .push_back(event);
+                    (self.wake)();
+                }
+            }
+            WorkerCmd::RunActionOnDemand { parsed } => {
+                let cli = self.manager_cli.clone();
+                let local_only = matches!(self.opts.host_filter, HostFilter::LocalOnly);
+                let timeout = self.view_read_timeout();
+                let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
+                let inbox = Arc::clone(&self.inbox);
+                let control = Arc::clone(&self.control);
+                let wake = Arc::clone(&self.wake);
+                let fallback_label = parsed.human_label();
+                let preview_days_on_err = parsed.prune_preview_days();
+                let spawned = thread::Builder::new()
+                    .name("wall-fleet-action".to_string())
+                    .spawn(move || {
+                        let no_cancel = AtomicBool::new(false);
+                        let needed = parsed.needed_slices();
+                        let spec = ViewReadSpec {
+                            slices: &needed,
+                            host: None,
+                            fresh: true,
+                            departed: cli.departed,
+                            local_only,
+                        };
+                        let view = match run_view_bounded(
+                            &cli,
+                            &spec,
+                            timeout,
+                            &no_cancel,
+                            &shutdown_cancel,
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let event = if let Some(days) = parsed.prune_preview_days() {
+                                    WorkerEvent::PruneDryRunFinished {
+                                        days,
+                                        view: None,
+                                        result: Err(err),
+                                    }
+                                } else {
+                                    WorkerEvent::ActionFinished {
+                                        label: parsed.human_label(),
+                                        result: Err(err),
+                                    }
+                                };
+                                inbox
+                                    .lock()
+                                    .expect("agents inbox mutex poisoned")
+                                    .events
+                                    .push_back(event);
+                                wake();
+                                return;
+                            }
+                        };
+                        let loaded_set: HashSet<Slice> = needed.iter().copied().collect();
+                        let validation = ActionValidationContext {
+                            view: Some(&view),
+                            view_healthy: true,
+                            work_stale: false,
+                            loaded_slices: &loaded_set,
+                        };
+                        let built = match validate_parsed_fleet_action(&parsed, &validation) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                let event = if let Some(days) = parsed.prune_preview_days() {
+                                    WorkerEvent::PruneDryRunFinished {
+                                        days,
+                                        view: Some(Box::new(view)),
+                                        result: Err(err),
+                                    }
+                                } else {
+                                    WorkerEvent::ActionFinished {
+                                        label: parsed.human_label(),
+                                        result: Err(err),
+                                    }
+                                };
+                                inbox
+                                    .lock()
+                                    .expect("agents inbox mutex poisoned")
+                                    .events
+                                    .push_back(event);
+                                wake();
+                                return;
+                            }
+                        };
+                        let result = run_action_bounded(
+                            &cli,
+                            &built.cli_args,
+                            &built.label,
+                            timeout,
+                            &shutdown_cancel,
+                        );
+                        let ok = result.is_ok();
+                        let event = if let Some(days) = built.prune_preview_days {
+                            WorkerEvent::PruneDryRunFinished {
+                                days,
+                                view: Some(Box::new(view)),
+                                result,
+                            }
+                        } else {
+                            WorkerEvent::ActionFinished {
+                                label: built.label,
+                                result,
+                            }
+                        };
+                        inbox
+                            .lock()
+                            .expect("agents inbox mutex poisoned")
+                            .events
+                            .push_back(event);
+                        if ok && !built.refresh_slices.is_empty() {
+                            let (lock, cvar) = &*control;
+                            let mut ctrl =
+                                lock.lock().expect("agents worker control mutex poisoned");
+                            ctrl.internal.push_back(WorkerMsg::ActionDone {
+                                refresh_slices: built.refresh_slices,
+                            });
+                            cvar.notify_one();
+                        }
+                        wake();
+                    });
+                if let Err(err) = spawned {
+                    let msg = format!("could not spawn action thread: {err}");
+                    log::warn!("fleet action '{fallback_label}': {msg}");
+                    let event = if let Some(days) = preview_days_on_err {
+                        WorkerEvent::PruneDryRunFinished {
+                            days,
+                            view: None,
+                            result: Err(msg),
+                        }
+                    } else {
+                        WorkerEvent::ActionFinished {
+                            label: fallback_label,
                             result: Err(msg),
                         }
                     };
@@ -9998,16 +10518,22 @@ mod tests {
         agents.shutdown();
     }
 
-    /// Round-2 review regression suite (F1, F2, F3, F4, F5, L2, L4):
-    /// - F1: `--expect` mismatch fails loud without running `agent`.
-    /// - F2: `wall.fleet.prune 14 --dry-run` populates `wall.fleet_data().prune_preview`.
-    /// - F3: Stale/unloaded views and `agent-manager-core` state-machine / blocking-decision /
-    ///   answered-decision / unknown-option / `stage_display == Some(false)` / running-untrack
-    ///   violations fail loud and spawn zero subprocesses.
-    /// - F4: `call <b64>` bundles decode cleanly before fleet dispatch (tested with a spaced,
-    ///   quoted, leading-dash decision answer).
-    /// - F5: `--option` after `--` stays in the verbatim answer text; quotes and backslashes survive.
-    /// - L4: Remote `cleanup` and `revive` are rejected loudly (`local host only`).
+    /// Round-2 + Round-3 review regression suite (F1-F5, L2, L4, V2, V3, LOWs):
+    /// - F1 + V2: `--expect` mismatch fails loud without running `agent`; unknown/empty waiting
+    ///   tool refuses bare approve/deny without `--expect`, and allows explicit `--expect`.
+    /// - F2 + V3 + LOW: plain `wall.fleet.prune 14 --dry-run` does NOT pop UI confirm
+    ///   (`prune_preview` stays `None`); `wall.fleet.prune 14 --dry-run --preview` populates
+    ///   `prune_preview`, caps oversized output to `MAX_PRUNE_PREVIEW_BYTES`, and expires after
+    ///   `PRUNE_PREVIEW_TTL_MS`.
+    /// - F3: `agent-manager-core` state-machine / blocking-decision / answered-decision /
+    ///   unknown-option / `stage_display == Some(false)` / running-untrack violations fail loud
+    ///   and spawn zero subprocesses.
+    /// - F4 + LOW: `call <b64>` bundles decode cleanly at one level; nested `call`-in-`call` is
+    ///   rejected matching `CommandRouter`; multi-item tails after `--` in `call` bundles are
+    ///   rejected for `decision.answer` and `friction.resolve`.
+    /// - F5 + LOW: `--option` after `--` stays verbatim; friction notes preserve double spaces
+    ///   and quotes verbatim via `--` and single-arg `call` bundles.
+    /// - L4: Remote `cleanup` and `revive` are rejected loudly (`this host only`).
     #[test]
     fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verbatim_answers() {
         let scratch = Scratch::new("fleet-r2-validation");
@@ -10022,8 +10548,15 @@ mod tests {
                    if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
                  done\n\
                  printf '\\n' >> '{log}'\n\
-                 case \"$1 $2\" in\n\
-                   'manage prune') echo 'would delete 3 old logs (14 MB)' ;;\n\
+                 case \"$1 $2 $4\" in\n\
+                   'manage prune 99d')\n\
+                     i=0\n\
+                     while [ $i -lt 300 ]; do\n\
+                       echo 'would delete /var/tmp/very-long-old-session-log-file-number-'$i'.jsonl'\n\
+                       i=$((i + 1))\n\
+                     done\n\
+                     ;;\n\
+                   'manage prune '*) echo 'would delete 3 old logs (14 MB)' ;;\n\
                    *) echo 'ok' ;;\n\
                  esac\n",
                 log = calls_file.display()
@@ -10039,15 +10572,7 @@ mod tests {
             Arc::new(|| {}),
         );
 
-        // 1. F3: Unloaded view must refuse every action loudly without spawning `agent`.
-        assert!(agents
-            .run_verb(&mut wall, "wall.task.claim monolith1-t-open")
-            .is_err());
-        assert!(agents
-            .run_verb(&mut wall, "wall.agent.approve coder@laptop-2 --expect Bash")
-            .is_err());
-
-        // 2. Seed a healthy live view and verify every F1/F3/L4 rejection fails loud.
+        // 1. Seed a healthy live view and verify every F1/F3/L4 rejection fails loud.
         seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
         for (verb, expected_err_substr) in [
             (
@@ -10089,14 +10614,19 @@ mod tests {
             );
         }
 
-        // Stale work view must reject task/decision mutations loudly.
-        seed_test_view(&agents, rich_action_test_view(), true, true, &Slice::ALL);
-        assert!(agents
-            .run_verb(&mut wall, "wall.task.claim monolith1-t-open")
-            .is_err());
-        assert!(agents
-            .run_verb(&mut wall, "wall.decision.answer monolith1-d17 -- stale")
-            .is_err());
+        // V2: Waiting agent with unknown/empty `tool` refuses bare approve/deny without `--expect`.
+        let mut unknown_tool_view = rich_action_test_view();
+        unknown_tool_view.hosts[0].agents[0].tool.clear();
+        seed_test_view(&agents, unknown_tool_view, true, false, &Slice::ALL);
+        let no_tool_reply = agents.run_verb(&mut wall, "wall.agent.approve coder@laptop-2");
+        assert!(no_tool_reply.is_err());
+        assert!(
+            no_tool_reply.text.contains("tool is unknown"),
+            "got: {}",
+            no_tool_reply.text
+        );
+        let no_tool_deny = agents.run_verb(&mut wall, "wall.agent.deny coder@laptop-2");
+        assert!(no_tool_deny.is_err());
 
         // `stage_display == Some(false)` must refuse staging a decision answer loudly.
         let mut headless_view = rich_action_test_view();
@@ -10105,6 +10635,44 @@ mod tests {
         let no_disp = agents.run_verb(&mut wall, "wall.decision.answer monolith1-d17 -- yes");
         assert!(no_disp.is_err());
         assert!(no_disp.text.contains("no_display"), "got: {}", no_disp.text);
+
+        // LOW: Nested `call`-in-`call` bundle must be rejected matching `CommandRouter`.
+        seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
+        let inner_call = wall_core::router::encode_call_invocation(&[
+            "wall.task.claim".to_string(),
+            "monolith1-t-open".to_string(),
+        ]);
+        let inner_parts: Vec<String> = inner_call
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        let nested_call = wall_core::router::encode_call_invocation(&inner_parts);
+        let nested_reply = agents.run_verb(&mut wall, &nested_call);
+        assert!(nested_reply.is_err());
+        assert!(
+            nested_reply.text.contains("call cannot wrap call"),
+            "got: {}",
+            nested_reply.text
+        );
+
+        // LOW: Multi-item tails in `call` bundles are rejected for decision.answer and
+        // friction.resolve instead of being silently dropped or rejoined.
+        let bad_dec_call = wall_core::router::encode_call_invocation(&[
+            "wall.decision.answer".to_string(),
+            "monolith1-d17".to_string(),
+            "--".to_string(),
+            "first".to_string(),
+            "second".to_string(),
+        ]);
+        assert!(agents.run_verb(&mut wall, &bad_dec_call).is_err());
+        let bad_fric_call = wall_core::router::encode_call_invocation(&[
+            "wall.friction.resolve".to_string(),
+            "14".to_string(),
+            "--".to_string(),
+            "first".to_string(),
+            "second".to_string(),
+        ]);
+        assert!(agents.run_verb(&mut wall, &bad_fric_call).is_err());
 
         // Zero subprocesses should have run across all rejections above.
         assert!(
@@ -10115,7 +10683,7 @@ mod tests {
             "rejected actions must never spawn `agent`"
         );
 
-        // 3. Restore healthy view with display: test F5 verbatim raw line (`--option` after `--`,
+        // 2. Restore healthy view with display: test F5 verbatim raw line (`--option` after `--`,
         //    quotes, backslashes, leading `-`).
         seed_test_view(&agents, rich_action_test_view(), true, false, &Slice::ALL);
         let verbatim_line =
@@ -10137,7 +10705,7 @@ mod tests {
             "stage\t--\tagent decide answer --option=A -- monolith1-d17 '-say \"hi\" \\path --option B'"
         );
 
-        // 4. F4: Send a spaced/quoted decision answer through a `call <b64>` bundle!
+        // 3. F4: Send a spaced/quoted decision answer through a `call <b64>` bundle!
         let call_line = wall_core::router::encode_call_invocation(&[
             "wall.decision.answer".to_string(),
             "monolith1-d17".to_string(),
@@ -10163,17 +10731,226 @@ mod tests {
             "stage\t--\tagent decide answer --option=B -- monolith1-d17 '-keep \"spaces\" and \\slash'"
         );
 
-        // 5. F2: `wall.fleet.prune 14 --dry-run` populates `wall.fleet_data().prune_preview` with
-        //    the quoted dry-run output.
-        let r3 = agents.run_verb(&mut wall, "wall.fleet.prune 14 --dry-run");
-        assert!(!r3.is_err(), "prune dry-run failed: {r3:?}");
+        // 4. LOW: Friction notes preserve verbatim spacing/quotes via `--` AND single-arg `call`.
+        let r_fric1 = agents.run_verb(
+            &mut wall,
+            r#"wall.friction.resolve 14 -- keep  two  spaces "quoted""#,
+        );
+        assert!(
+            !r_fric1.is_err(),
+            "verbatim friction resolve failed: {r_fric1:?}"
+        );
         assert!(wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 3
+        }));
+        assert_eq!(
+            fs::read_to_string(&calls_file)
+                .unwrap()
+                .lines()
+                .nth(2)
+                .unwrap(),
+            "friction\tresolve\t14\t--note=keep  two  spaces \"quoted\""
+        );
+
+        let fric_call = wall_core::router::encode_call_invocation(&[
+            "wall.friction.resolve".to_string(),
+            "14".to_string(),
+            "fixed  in  commit  abc".to_string(),
+        ]);
+        let r_fric2 = agents.run_verb(&mut wall, &fric_call);
+        assert!(
+            !r_fric2.is_err(),
+            "call friction resolve failed: {r_fric2:?}"
+        );
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 4
+        }));
+        assert_eq!(
+            fs::read_to_string(&calls_file)
+                .unwrap()
+                .lines()
+                .nth(3)
+                .unwrap(),
+            "friction\tresolve\t14\t--note=fixed  in  commit  abc"
+        );
+
+        // 5. LOW + V3: Plain `wall.fleet.prune 14 --dry-run` (e.g. from wallctl) MUST NOT pop UI
+        //    confirm (`prune_preview` stays `None`), whereas `--dry-run --preview` sets
+        //    `prune_preview`, caps oversized >8 KiB stdout, and expires after PRUNE_PREVIEW_TTL_MS.
+        let r_cli_dry = agents.run_verb(&mut wall, "wall.fleet.prune 14 --dry-run");
+        assert!(
+            !r_cli_dry.is_err(),
+            "cli prune dry-run failed: {r_cli_dry:?}"
+        );
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 1_000.0);
+            fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 5
+        }));
+        assert!(
+            wall.fleet_data().prune_preview.is_none(),
+            "plain `wall.fleet.prune --dry-run` from wallctl must not pop UI confirm preview"
+        );
+
+        let r3 = agents.run_verb(&mut wall, "wall.fleet.prune 99 --dry-run --preview");
+        assert!(!r3.is_err(), "prune dry-run preview failed: {r3:?}");
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 2_000.0);
             wall.fleet_data().prune_preview.is_some()
         }));
         let preview = wall.fleet_data().prune_preview.as_ref().unwrap();
-        assert_eq!(preview.days, 14);
-        assert!(preview.body.contains("would delete 3 old logs (14 MB)"));
+        assert_eq!(preview.days, 99);
+        assert!(preview.body.contains("truncated"));
+        assert!(preview.body.len() <= MAX_PRUNE_PREVIEW_BYTES + 256);
+
+        // Advancing past `PRUNE_PREVIEW_TTL_MS` expires `wall.fleet_data().prune_preview`.
+        let _ = agents.pump(
+            &mut wall,
+            2_000.0 + wall_core::fleet::PRUNE_PREVIEW_TTL_MS + 1.0,
+        );
+        assert!(
+            wall.fleet_data().prune_preview.is_none(),
+            "pump() must expire stale prune_preview after PRUNE_PREVIEW_TTL_MS"
+        );
+        agents.shutdown();
+    }
+
+    /// V1: CLI / `wallctl` fleet verbs succeed even when EVERY panel is closed and the wall is
+    /// completely idle: each verb runs ONE bounded `manage view --only <slices>` read (NO `events`
+    /// follower), validates via `agent-manager-core::commands`, runs the action if allowed, and
+    /// returns the wall to zero child processes (`agents.is_idle() == true`).
+    #[test]
+    fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle() {
+        let scratch = Scratch::new("fleet-v1-ondemand");
+        let calls_file = scratch.0.join("calls.log");
+        let view_file = scratch.0.join("view.json");
+        let stub = scratch.0.join("agent");
+        fs::write(
+            &view_file,
+            serde_json::to_string(&rich_action_test_view()).unwrap(),
+        )
+        .unwrap();
+        write_stub(
+            &stub,
+            &format!(
+                "#!/bin/sh\n\
+                 first=1\n\
+                 for a in \"$@\"; do\n\
+                   if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
+                 done\n\
+                 printf '\\n' >> '{log}'\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+                 case \"${{1:-}} ${{2:-}}\" in\n\
+                   'manage view') cat '{vf}' ;;\n\
+                   'events '*) echo 'EVENTS_SHOULD_NEVER_RUN' >&2; exit 99 ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac\n",
+                log = calls_file.display(),
+                vf = view_file.display(),
+            ),
+        );
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+
+        // Verify completely idle with every panel closed.
+        let _ = agents.pump(&mut wall, 0.0);
+        assert!(agents.is_idle(), "wall must start idle with panels closed");
+
+        // 1. Task claim, decision answer, and agent approve while every panel is closed.
+        for (verb, expected_slice, expected_action_line) in [
+            (
+                "wall.task.claim monolith1-t-open",
+                "tasks,decisions",
+                "task\tclaim\t--\tmonolith1-t-open",
+            ),
+            (
+                "wall.decision.answer monolith1-d17 --option A -- Option A stands",
+                "decisions",
+                "stage\t--\tagent decide answer --option=A -- monolith1-d17 'Option A stands'",
+            ),
+            (
+                "wall.agent.approve coder@laptop-2 --expect Bash",
+                "agents",
+                "approve\tcoder\t--expect\tBash",
+            ),
+        ] {
+            let before_lines = fs::read_to_string(&calls_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let reply = agents.run_verb(&mut wall, verb);
+            assert!(!reply.is_err(), "idle verb `{verb}` failed: {reply:?}");
+            assert!(
+                wait_until(STUB_WAIT, || {
+                    let _ = agents.pump(&mut wall, 0.0);
+                    fs::read_to_string(&calls_file)
+                        .unwrap_or_default()
+                        .lines()
+                        .count()
+                        >= before_lines + 2
+                }),
+                "idle verb `{verb}` did not run on-demand view + action"
+            );
+            let logged = fs::read_to_string(&calls_file).unwrap();
+            let new_lines: Vec<&str> = logged.lines().skip(before_lines).collect();
+            assert_eq!(
+                new_lines.len(),
+                2,
+                "expected view + action for `{verb}`: {new_lines:?}"
+            );
+            assert!(
+                new_lines[0].contains("manage\tview") && new_lines[0].contains(expected_slice),
+                "first call for `{verb}` must be bounded `manage view --only {expected_slice}`, got: {}",
+                new_lines[0]
+            );
+            assert_eq!(
+                new_lines[1], expected_action_line,
+                "second call for `{verb}` mismatch"
+            );
+            assert!(
+                agents.is_idle(),
+                "wall must remain idle (zero background processes) after `{verb}`"
+            );
+        }
+
+        // 2. Disallowed verb (`monolith1-t8` is already `in_progress`) reads on-demand view,
+        //    fails validation, NEVER spawns `task claim`, and notifies the error.
+        let before_bad = fs::read_to_string(&calls_file).unwrap().lines().count();
+        let bad_reply = agents.run_verb(&mut wall, "wall.task.claim monolith1-t8");
+        assert!(!bad_reply.is_err());
+        assert!(wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            wall.fleet_data()
+                .last_action_output
+                .as_deref()
+                .is_some_and(|s| s.contains("only open tasks can be claimed"))
+        }));
+        let logged = fs::read_to_string(&calls_file).unwrap();
+        let bad_lines: Vec<&str> = logged.lines().skip(before_bad).collect();
+        assert_eq!(
+            bad_lines.len(),
+            1,
+            "disallowed verb must run only the on-demand view read, never the mutation: {bad_lines:?}"
+        );
+        assert!(
+            !logged.contains("events"),
+            "on-demand CLI verbs must NEVER start the `agent events` follower:\n{logged}"
+        );
+        assert!(agents.is_idle());
         agents.shutdown();
     }
 

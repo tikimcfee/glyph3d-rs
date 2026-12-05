@@ -764,6 +764,7 @@ struct WallCore {
     bus_index: HashMap<String, usize>,
     /// Monotonic counter bumped whenever `bus` or `bus_stale` changes.
     bus_gen: u64,
+    work_gen: u64,
     bus_reason: String,
     /// `Some` while the host's fleet feed is down: `bus` is the fleet as it last was.
     bus_stale: Option<crate::sidebar::BusStale>,
@@ -1631,6 +1632,7 @@ impl WallCore {
             bus: None,
             bus_index: HashMap::new(),
             bus_gen: 0,
+            work_gen: 0,
             bus_reason: "no agent snapshot yet".to_owned(),
             bus_stale: None,
             fleet_panel,
@@ -8057,6 +8059,7 @@ impl Wall {
                 prev.gen = next.gen;
                 if prev.work != next.work {
                     prev.work = next.work.clone();
+                    self.router.context.work_gen += 1;
                     self.router.context.model.notify_changed();
                 }
                 return;
@@ -8065,6 +8068,7 @@ impl Wall {
         self.router.context.bus = snapshot;
         self.router.context.rebuild_bus_index();
         self.router.context.bus_gen += 1;
+        self.router.context.work_gen += 1;
         self.router.context.bus_reason = reason;
         self.router.context.model.notify_changed();
         self.router.context.teams_due = true;
@@ -8081,6 +8085,7 @@ impl Wall {
             return false;
         }
         bus.work = work;
+        self.router.context.work_gen += 1;
         self.router.context.model.notify_changed();
         true
     }
@@ -8088,6 +8093,13 @@ impl Wall {
     /// Monotonic counter bumped whenever the bus snapshot or stale state changes.
     pub fn bus_gen(&self) -> u64 {
         self.router.context.bus_gen
+    }
+
+    /// Monotonic counter bumped whenever fleet work (`tasks` / `decisions` / `stale`) is assigned
+    /// or updated, including in-place `set_fleet_work` updates that intentionally leave `bus_gen`
+    /// unchanged.
+    pub fn work_gen(&self) -> u64 {
+        self.router.context.work_gen
     }
 
     /// Record a message `from` sent `to` (agents or terminals, as `wall.graph.message`

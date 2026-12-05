@@ -514,13 +514,28 @@ pub enum FleetUsageLine {
     },
 }
 
+/// Maximum lifetime of a `wall.fleet.prune <days> --dry-run` preview before the Fleet panel
+/// expires it and requires a fresh dry-run (`2 minutes`).
+pub const PRUNE_PREVIEW_TTL_MS: f64 = 120_000.0;
+
 /// Dry-run preview produced before confirming `wall.fleet.prune <days>`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetPrunePreview {
     pub days: u32,
     pub title: String,
     pub body: String,
+    /// Wall clock timestamp (`wall.now_ms()`) when this dry-run preview was captured.
+    #[serde(default)]
+    pub created_at_ms: f64,
+}
+
+impl FleetPrunePreview {
+    /// Whether this preview is older than [`PRUNE_PREVIEW_TTL_MS`] and must be re-run before
+    /// confirming deletion.
+    pub fn is_expired(&self, now_ms: f64) -> bool {
+        now_ms - self.created_at_ms >= PRUNE_PREVIEW_TTL_MS
+    }
 }
 
 /// Plain-data per-tab contents for the docked Fleet panel (`Wall::fleet_data`).

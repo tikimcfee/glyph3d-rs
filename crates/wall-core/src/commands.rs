@@ -3066,17 +3066,17 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.friction.resolve",
-        "<id> <note...>",
+        "<id> [--] <note...>",
         "Resolve an open friction item on this host with a note (CLI/wallctl runs directly; UI confirms linked entries)",
         |args, _wall| {
             let Some(id) = args
                 .first()
                 .filter(|s| s.parse::<u64>().ok().is_some_and(|n| n > 0))
             else {
-                return Err("usage: wall.friction.resolve <id> <note...>".into());
+                return Err("usage: wall.friction.resolve <id> [--] <note...>".into());
             };
             if args.len() < 2 {
-                return Err("usage: wall.friction.resolve <id> <note...>".into());
+                return Err("usage: wall.friction.resolve <id> [--] <note...>".into());
             }
             Err(format!(
                 "wall.friction.resolve {id}: requires the wall's live agent host"
@@ -3103,11 +3103,24 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         "<days> [--dry-run]",
         "Prune this host's agent data older than <days> days (CLI/wallctl runs directly; UI runs --dry-run and confirms first)",
         |args, _wall| {
-            let Some(days) = args
-                .first()
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&d| d > 0 && (args.len() == 1 || (args.len() == 2 && args[1] == "--dry-run")))
-            else {
+            let mut days: Option<u32> = None;
+            let mut bad = false;
+            for a in args {
+                if matches!(a.as_str(), "--dry-run" | "--preview") {
+                    continue;
+                }
+                if days.is_none() {
+                    if let Ok(d) = a.parse::<u32>() {
+                        if d > 0 {
+                            days = Some(d);
+                            continue;
+                        }
+                    }
+                }
+                bad = true;
+                break;
+            }
+            let Some(days) = days.filter(|_| !bad) else {
                 return Err("usage: wall.fleet.prune <days> [--dry-run]".into());
             };
             Err(format!(

@@ -170,8 +170,11 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
         "wall.task.update" => {
             let cancels = args
                 .windows(2)
-                .any(|w| w[0] == "--state" && w[1] == "cancelled")
-                || args.iter().any(|a| a == "--state=cancelled");
+                .any(|w| w[0] == "--state" && w[1].trim() == "cancelled")
+                || args.iter().any(|a| {
+                    a.strip_prefix("--state=")
+                        .is_some_and(|v| v.trim() == "cancelled")
+                });
             if cancels {
                 Some(DestructiveRoute::Confirm {
                     title: "Cancel task?".to_string(),
@@ -214,7 +217,7 @@ fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Ve
             match classify_person_destructive(&cmd) {
                 Some(DestructiveRoute::PruneDryRun(days)) => {
                     out.push("wall.fleet.open data".to_string());
-                    out.push(format!("wall.fleet.prune {days} --dry-run"));
+                    out.push(format!("wall.fleet.prune {days} --dry-run --preview"));
                     state.close();
                 }
                 Some(DestructiveRoute::Confirm { title, body }) => {
@@ -304,8 +307,22 @@ pub fn show(
     // Intercept Escape, Enter, and Up/Down before `TextEdit` sees them so
     // `TextEdit` never drops focus on Enter/Escape while still processing text
     // insertion, Backspace, and cursor edits in this frame's `RawInput`.
-    let (esc_pressed, enter_pressed, down_steps, up_steps) = ctx.input_mut(|i| {
+    // Track non-repeat Enter separately (`enter_fresh`) so key auto-repeat while
+    // holding Enter can never accidentally confirm a destructive command.
+    let (esc_pressed, enter_pressed, enter_fresh, down_steps, up_steps) = ctx.input_mut(|i| {
         let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        let fresh_enter = i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE
+            )
+        });
         let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
         let mut down = 0usize;
         while i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -315,7 +332,7 @@ pub fn show(
         while i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
             up += 1;
         }
-        (esc, enter, down, up)
+        (esc, enter, fresh_enter, down, up)
     });
 
     let viewport = safe_viewport_rect(ctx);
@@ -708,10 +725,15 @@ pub fn show(
     }
 
     if enter_pressed {
-        if let Some(confirm) = state.pending_confirm.take() {
-            out.push(confirm.cmd_line);
-            if confirm.close {
-                state.close();
+        if state.pending_confirm.is_some() {
+            // Ignore key auto-repeat (`repeat: true`) so holding Enter never confirms blind.
+            if enter_fresh {
+                if let Some(confirm) = state.pending_confirm.take() {
+                    out.push(confirm.cmd_line);
+                    if confirm.close {
+                        state.close();
+                    }
+                }
             }
             return;
         }
@@ -1020,6 +1042,7 @@ mod tests {
         for destructive in [
             "wall.agent.cleanup worker",
             "wall.task.update monolith1-t8 --state cancelled",
+            "wall.task.update monolith1-t8 \"--state= cancelled \"",
             "wall.fleet.untrack --force agy:sess-1",
             "wall.friction.resolve 14 fixed",
         ] {
@@ -1044,6 +1067,25 @@ mod tests {
             );
             assert!(state.open);
 
+            // Auto-repeat Enter (`repeat: true`) MUST NOT confirm a destructive action!
+            let repeat_enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = crate::wall::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![repeat_enter]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert!(
+                out.is_empty(),
+                "repeat Enter must not confirm `{destructive}`"
+            );
+            assert!(state.pending_confirm.is_some());
+
             // Escape cancels the confirmation without emitting or closing.
             let _ = crate::wall::ui::headless_pass(
                 &ctx,
@@ -1054,10 +1096,17 @@ mod tests {
             assert!(out.is_empty());
             assert!(state.open);
 
-            // Re-arm and press Enter again -> executes and closes.
+            // Re-arm and press fresh Enter (after releasing the prior Enter) -> executes and closes.
+            let enter_release = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
             let _ = crate::wall::ui::headless_pass(
                 &ctx,
-                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                raw_with_events(vp, vec![enter_release.clone(), key_press(egui::Key::Enter)]),
                 |ui| show(ui.ctx(), &mut state, &input, &mut out),
             );
             assert!(state.pending_confirm.is_some());
@@ -1065,14 +1114,14 @@ mod tests {
 
             let _ = crate::wall::ui::headless_pass(
                 &ctx,
-                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                raw_with_events(vp, vec![enter_release, key_press(egui::Key::Enter)]),
                 |ui| show(ui.ctx(), &mut state, &input, &mut out),
             );
             assert_eq!(out.len(), 1, "confirmed `{destructive}` should emit once");
             assert!(!state.open);
         }
 
-        // `wall.fleet.prune 14` opens Data tab and runs `--dry-run` first (never deletes directly).
+        // `wall.fleet.prune 14` opens Data tab and runs `--dry-run --preview` first (never deletes directly).
         let mut state = PaletteState::default();
         state.open_find();
         state.palette.set_query("wall.fleet.prune 14");
@@ -1086,7 +1135,7 @@ mod tests {
             out,
             vec![
                 "wall.fleet.open data".to_string(),
-                "wall.fleet.prune 14 --dry-run".to_string(),
+                "wall.fleet.prune 14 --dry-run --preview".to_string(),
             ]
         );
         assert!(!state.open);

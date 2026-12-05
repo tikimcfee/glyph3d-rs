@@ -582,11 +582,14 @@ pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
     let mut options = Vec::new();
     let cleanup_ready = match &agent.offers {
         Some(offers) => {
-            if offers.approve.ready {
-                options.push(chip("approve", "approve"));
-            }
-            if offers.deny.ready {
-                options.push(chip("deny", "deny"));
+            // Never offer unguarded approve/deny when the waiting prompt's tool is unknown.
+            if !agent.tool.is_empty() {
+                if offers.approve.ready {
+                    options.push(chip("approve", "approve"));
+                }
+                if offers.deny.ready {
+                    options.push(chip("deny", "deny"));
+                }
             }
             if offers.revive.ready {
                 options.push(chip("revive", "revive"));
@@ -598,7 +601,7 @@ pub fn agent_manage_items(agent: &MenuAgent) -> Vec<MenuItem> {
         }
         None => {
             match agent.status.as_str() {
-                "waiting" => {
+                "waiting" if !agent.tool.is_empty() => {
                     options.push(chip("approve", "approve"));
                     options.push(chip("deny", "deny"));
                 }
@@ -1669,6 +1672,20 @@ mod tests {
         assert!(
             chips(&of("probe@laptop-2")).is_empty(),
             "an idle agent has nothing to answer or bring back"
+        );
+        // V2: a waiting agent with an unknown/empty tool must not offer unguarded approve/deny.
+        let unknown_tool_waiting = MenuAgent {
+            target: "mystery@laptop-2".to_owned(),
+            name: "mystery".to_owned(),
+            attachable: true,
+            on_wall: None,
+            status: "waiting".to_owned(),
+            tool: String::new(),
+            offers: None,
+        };
+        assert!(
+            chips(&agent_manage_items(&unknown_tool_waiting)).is_empty(),
+            "waiting agent with unknown tool must not offer unguarded approve/deny chips"
         );
         for items in [&lead, &reviewer] {
             assert!(matches!(

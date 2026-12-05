@@ -890,64 +890,108 @@ fn draw_entry_row(
     };
     let tools_shown = e.terminal.is_some() && pointer_in_row;
     let offers_on_line2 = e.terminal.is_some();
-    let inline_offers: Vec<(&'static str, egui::Color32, egui::Color32, String)> =
-        if let Some(a) = &e.agent {
-            if let Some(offers) = &a.offers {
-                let mut pills = Vec::new();
-                let expect_suffix = if a.tool.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " --expect {}",
-                        format_verb_line(std::slice::from_ref(&a.tool))
-                    )
-                };
-                if offers.approve.ready {
-                    pills.push((
-                        "approve",
-                        egui::Color32::from_rgb(0x6e, 0xe7, 0xa0),
-                        egui::Color32::from_rgb(0x14, 0x33, 0x24),
-                        format!("wall.agent.approve {}{expect_suffix}", a.target),
-                    ));
-                }
-                if offers.deny.ready {
-                    pills.push((
-                        "deny",
-                        egui::Color32::from_rgb(0xe5, 0x53, 0x4b),
-                        egui::Color32::from_rgb(0x36, 0x18, 0x1a),
-                        format!("wall.agent.deny {}{expect_suffix}", a.target),
-                    ));
-                }
-                if pills.is_empty() && !offers_on_line2 && pointer_in_row {
-                    if offers.revive.ready {
-                        pills.push((
-                            "revive",
-                            egui::Color32::from_rgb(0x74, 0xb9, 0xff),
-                            egui::Color32::from_rgb(0x18, 0x24, 0x36),
-                            format!("wall.agent.revive {}", a.target),
-                        ));
-                    } else if offers.resume.ready {
-                        pills.push((
-                            "resume",
-                            egui::Color32::from_rgb(0x74, 0xb9, 0xff),
-                            egui::Color32::from_rgb(0x18, 0x24, 0x36),
-                            format!("wall.agent.resume {}", a.target),
-                        ));
-                    }
-                }
-                pills
+    struct InlineOffer {
+        action: &'static str,
+        fg: egui::Color32,
+        bg: egui::Color32,
+        verb: String,
+        enabled: bool,
+        tooltip: String,
+    }
+    let inline_offers: Vec<InlineOffer> = if let Some(a) = &e.agent {
+        if let Some(offers) = &a.offers {
+            let mut pills = Vec::new();
+            let tool_known = !a.tool.is_empty();
+            let expect_suffix = if tool_known {
+                format!(
+                    " --expect {}",
+                    format_verb_line(std::slice::from_ref(&a.tool))
+                )
             } else {
-                Vec::new()
+                String::new()
+            };
+            if offers.approve.ready {
+                let verb = format!("wall.agent.approve {}{expect_suffix}", a.target);
+                pills.push(InlineOffer {
+                    action: "approve",
+                    fg: if tool_known {
+                        egui::Color32::from_rgb(0x6e, 0xe7, 0xa0)
+                    } else {
+                        FG_DIM
+                    },
+                    bg: if tool_known {
+                        egui::Color32::from_rgb(0x14, 0x33, 0x24)
+                    } else {
+                        egui::Color32::from_rgb(0x16, 0x1a, 0x22)
+                    },
+                    tooltip: if tool_known {
+                        verb.clone()
+                    } else {
+                        "cannot approve: waiting prompt tool is unknown".to_string()
+                    },
+                    verb,
+                    enabled: tool_known,
+                });
             }
+            if offers.deny.ready {
+                let verb = format!("wall.agent.deny {}{expect_suffix}", a.target);
+                pills.push(InlineOffer {
+                    action: "deny",
+                    fg: if tool_known {
+                        egui::Color32::from_rgb(0xe5, 0x53, 0x4b)
+                    } else {
+                        FG_DIM
+                    },
+                    bg: if tool_known {
+                        egui::Color32::from_rgb(0x36, 0x18, 0x1a)
+                    } else {
+                        egui::Color32::from_rgb(0x16, 0x1a, 0x22)
+                    },
+                    tooltip: if tool_known {
+                        verb.clone()
+                    } else {
+                        "cannot deny: waiting prompt tool is unknown".to_string()
+                    },
+                    verb,
+                    enabled: tool_known,
+                });
+            }
+            if pills.is_empty() && !offers_on_line2 && pointer_in_row {
+                if offers.revive.ready {
+                    let verb = format!("wall.agent.revive {}", a.target);
+                    pills.push(InlineOffer {
+                        action: "revive",
+                        fg: egui::Color32::from_rgb(0x74, 0xb9, 0xff),
+                        bg: egui::Color32::from_rgb(0x18, 0x24, 0x36),
+                        tooltip: verb.clone(),
+                        verb,
+                        enabled: true,
+                    });
+                } else if offers.resume.ready {
+                    let verb = format!("wall.agent.resume {}", a.target);
+                    pills.push(InlineOffer {
+                        action: "resume",
+                        fg: egui::Color32::from_rgb(0x74, 0xb9, 0xff),
+                        bg: egui::Color32::from_rgb(0x18, 0x24, 0x36),
+                        tooltip: verb.clone(),
+                        verb,
+                        enabled: true,
+                    });
+                }
+            }
+            pills
         } else {
             Vec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
     let offers_hit_w: f32 = if inline_offers.is_empty() {
         0.0
     } else {
         inline_offers
             .iter()
-            .map(|(lbl, _, _, _)| lbl.len() as f32 * 6.2 + 14.0)
+            .map(|o| o.action.len() as f32 * 6.2 + 14.0)
             .sum::<f32>()
             + 8.0
     };
@@ -1203,25 +1247,29 @@ fn draw_entry_row(
             );
             row_ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
             row_ui.add_space(6.0);
-            for (action, fg, bg, verb) in inline_offers.iter().rev() {
+            for offer in inline_offers.iter().rev() {
                 let btn = egui::Button::new(
-                    egui::RichText::new(*action)
+                    egui::RichText::new(offer.action)
                         .font(egui::FontId::monospace(9.5))
-                        .color(*fg),
+                        .color(offer.fg),
                 )
-                .fill(*bg)
-                .stroke(egui::Stroke::new(1.0, *fg))
+                .fill(offer.bg)
+                .stroke(egui::Stroke::new(1.0, offer.fg))
                 .corner_radius(egui::CornerRadius::same(3));
-                let resp = row_ui
-                    .add(btn)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(verb.as_str());
+                let resp = row_ui.add_enabled(offer.enabled, btn);
+                let resp = if offer.enabled {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(offer.tooltip.as_str())
+                } else {
+                    resp.on_disabled_hover_text(offer.tooltip.as_str())
+                        .on_hover_text(offer.tooltip.as_str())
+                };
                 state
                     .agent_offer_rects
-                    .insert((a.target.clone(), *action), resp.rect);
-                if resp.clicked() {
+                    .insert((a.target.clone(), offer.action), resp.rect);
+                if offer.enabled && resp.clicked() {
                     tool_interacted = true;
-                    out.push(verb.clone());
+                    out.push(offer.verb.clone());
                 }
             }
         }
@@ -2542,6 +2590,7 @@ mod tests {
                     name: "gate".into(),
                     host: "linux".into(),
                     status: "waiting".into(),
+                    tool: "Bash".into(),
                     live: true,
                     offers: Some(AgentOffers {
                         approve: OfferState::ready(),
@@ -2586,7 +2635,7 @@ mod tests {
             &input,
             &mut out,
         );
-        assert_eq!(out, vec!["wall.agent.approve gate@linux"]);
+        assert_eq!(out, vec!["wall.agent.approve gate@linux --expect Bash"]);
 
         out.clear();
         click_at(
@@ -2598,7 +2647,58 @@ mod tests {
             &input,
             &mut out,
         );
-        assert_eq!(out, vec!["wall.agent.deny gate@linux"]);
+        assert_eq!(out, vec!["wall.agent.deny gate@linux --expect Bash"]);
+
+        // V2: When `tool` is empty on a waiting agent, approve/deny pills are disabled and clicking
+        // them emits zero verbs (preventing unguarded approve/deny).
+        let unknown_model = build_sidebar(&CoreSidebarInput {
+            terminals: Vec::new(),
+            groups: Vec::new(),
+            collapsed_groups: std::collections::BTreeSet::new(),
+            focused_id: None,
+            bus: BusSnapshot {
+                host: "mac".into(),
+                agents: vec![BusAgentInput {
+                    name: "mystery".into(),
+                    host: "linux".into(),
+                    status: "waiting".into(),
+                    tool: String::new(),
+                    live: true,
+                    offers: Some(AgentOffers {
+                        approve: OfferState::ready(),
+                        deny: OfferState::ready(),
+                        ..AgentOffers::default()
+                    }),
+                    ..BusAgentInput::default()
+                }],
+                ..BusSnapshot::default()
+            },
+            mode: SidebarMode::Host,
+        });
+        let unknown_input = SidebarInput {
+            model: unknown_model,
+            ..input
+        };
+        let mut unknown_state = SidebarState::new(true, DockSide::Left);
+        out.clear();
+        settle(&ctx, vp, 0.4, &mut unknown_state, &unknown_input, &mut out);
+        let disabled_approve = *unknown_state
+            .agent_offer_rects
+            .get(&("mystery@linux".to_string(), "approve"))
+            .expect("disabled approve pill should still render with tooltip");
+        click_at(
+            &ctx,
+            vp_size,
+            disabled_approve.center(),
+            0.5,
+            &mut unknown_state,
+            &unknown_input,
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "clicking disabled unknown-tool approve pill must emit zero verbs: {out:?}"
+        );
     }
 
     /// P3 + F1: A waiting agent that ALREADY has a terminal on the wall keeps its approve/deny
