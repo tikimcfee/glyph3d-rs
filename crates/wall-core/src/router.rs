@@ -942,7 +942,48 @@ impl<C> CommandRouter<C> {
     pub fn parse(&self, input: &str) -> Vec<String> {
         Self::parse_line(input)
     }
+}
 
+/// Quote a single verb token so [`CommandRouter::parse_line`] (and
+/// `tokenize_whitespace_line` / `wall-agents::verbs::split_verb_words`) reads
+/// it back as one argument.
+///
+/// Plain tokens pass through bare. Empty strings and tokens containing any
+/// whitespace (`char::is_whitespace`, including CR and Unicode whitespace),
+/// `"`, or `\` are wrapped in `"..."` with `\\`, `\"`, `\n`, and `\t` escaped.
+pub fn quote_verb_token(token: &str) -> String {
+    let needs_quotes = token.is_empty()
+        || token
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\'));
+    if !needs_quotes {
+        return token.to_owned();
+    }
+    let mut quoted = String::with_capacity(token.len() + 2);
+    quoted.push('"');
+    for ch in token.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Format a tokenized verb invocation (`[verb, arg1, ...]`) into a single
+/// router command line using [`quote_verb_token`] on each token.
+pub fn format_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter()
+        .map(|part| quote_verb_token(part.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl<C> CommandRouter<C> {
     /// Sorted list of all registered commands (`listCommands` in `CommandRouter.js`).
     pub fn list_commands(&self) -> Vec<CommandMeta> {
         self.commands
@@ -1806,5 +1847,66 @@ mod tests {
             }
             assert!(trace.args.iter().any(|a| a.contains("[REDACTED]")));
         }
+    }
+
+    #[test]
+    fn quote_verb_token_and_format_verb_line_round_trip_table() {
+        // Every non-empty input class from the D1d audit table must match its
+        // exact formatted form and round-trip losslessly through both
+        // `CommandRouter::parse_line` and `tokenize_whitespace_line`.
+        let cases: &[(&str, &str, &str)] = &[
+            ("plain word", "hello", "hello"),
+            ("internal single space", "a b", "\"a b\""),
+            ("internal double space", "a  b", "\"a  b\""),
+            ("leading and trailing space", " a ", "\" a \""),
+            ("double quote", "a\"b", "\"a\\\"b\""),
+            ("single quote (literal in router)", "it's", "it's"),
+            ("backslash", "a\\b", "\"a\\\\b\""),
+            ("trailing backslash", "a\\", "\"a\\\\\""),
+            ("literal backslash-n two chars", "\\n", "\"\\\\n\""),
+            ("hash color", "#ff00aa", "#ff00aa"),
+            ("hash prefix", "#note", "#note"),
+            ("internal LF", "a\nb", "\"a\\nb\""),
+            ("leading LF", "\na", "\"\\na\""),
+            ("internal TAB", "a\tb", "\"a\\tb\""),
+            ("internal CR", "a\rb", "\"a\rb\""),
+            ("non-whitespace Unicode", "café🚀日本語", "café🚀日本語"),
+            ("Unicode NBSP", "a\u{00A0}b", "\"a\u{00A0}b\""),
+            ("Unicode EM SPACE", "a\u{2003}b", "\"a\u{2003}b\""),
+        ];
+
+        for &(label, input, want_quoted) in cases {
+            let quoted = quote_verb_token(input);
+            assert_eq!(quoted, want_quoted, "{label}: quote_verb_token");
+
+            let line = format_verb_line(&["v", input]);
+            assert_eq!(
+                line,
+                format!("v {want_quoted}"),
+                "{label}: format_verb_line"
+            );
+
+            assert_eq!(
+                CommandRouter::<()>::parse_line(&line),
+                vec!["v".to_string(), input.to_string()],
+                "{label}: CommandRouter::parse_line round-trip"
+            );
+            assert_eq!(
+                tokenize_whitespace_line(&line),
+                vec!["v".to_string(), input.to_string()],
+                "{label}: tokenize_whitespace_line round-trip"
+            );
+        }
+
+        // Empty string: emitted as `""`, which both `CommandRouter::parse_line`
+        // and `tokenize_whitespace_line` currently drop because they check
+        // `!current.is_empty()` without tracking whether quotes were seen.
+        // Pin the current behaviour here; a separate bug fixes this: the
+        // tokenizers drop an empty quoted token.
+        assert_eq!(quote_verb_token(""), "\"\"");
+        let empty_line = format_verb_line(&["v", ""]);
+        assert_eq!(empty_line, "v \"\"");
+        assert_eq!(CommandRouter::<()>::parse_line(&empty_line), vec!["v"]);
+        assert_eq!(tokenize_whitespace_line(&empty_line), vec!["v"]);
     }
 }

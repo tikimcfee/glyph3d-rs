@@ -65,26 +65,6 @@ pub(super) fn section_lines(view: &SettingsView<'_>) -> Vec<SectionLine> {
     lines
 }
 
-/// Format `<value>` for `wall.config <key> <value>` so `CommandRouter::parse_line` round-trips
-/// empty strings (`""`), quotes, backslashes, and leading/trailing spaces without turning an empty
-/// edit into a bare `wall.config <key>` read.
-pub(super) fn format_config_arg(raw: &str) -> String {
-    let needs_quotes = raw.is_empty() || raw.trim() != raw || raw.contains(['"', '\'', '\\']);
-    if !needs_quotes {
-        return raw.to_string();
-    }
-    let mut escaped = String::with_capacity(raw.len() + 2);
-    escaped.push('"');
-    for ch in raw.chars() {
-        if matches!(ch, '"' | '\\') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped.push('"');
-    escaped
-}
-
 pub(super) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let body = hex.trim().strip_prefix('#')?;
     if body.len() != 6 {

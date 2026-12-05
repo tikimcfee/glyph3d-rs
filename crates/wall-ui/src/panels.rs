@@ -51,36 +51,11 @@ use wall_core::dock::DockSide;
 /// Format a `wall.*` command argv slice into a single verb line parseable by
 /// [`wall_core::router::CommandRouter::parse_line`].
 ///
-/// Plain tokens (`"wall.reveal"`, `"t3"`, `"-1"`) are joined with single spaces
-/// verbatim; tokens containing spaces, quotes, backslashes, newlines, or tabs
-/// (such as a multi-word terminal rename) are quoted and escaped so
-/// `CommandRouter::parse_line` round-trips them losslessly.
+/// Thin wrapper over [`wall_core::router::format_verb_line`]: plain tokens pass
+/// through verbatim; empty tokens and tokens containing any whitespace (including
+/// CR and Unicode whitespace), quotes, or backslashes are quoted and escaped.
 pub fn format_verb_line(argv: &[String]) -> String {
-    let mut parts = Vec::with_capacity(argv.len());
-    for token in argv {
-        let needs_quotes = token.is_empty()
-            || token
-                .chars()
-                .any(|c| matches!(c, ' ' | '"' | '\\' | '\n' | '\t'));
-        if !needs_quotes {
-            parts.push(token.clone());
-        } else {
-            let mut quoted = String::with_capacity(token.len() + 2);
-            quoted.push('"');
-            for ch in token.chars() {
-                match ch {
-                    '\\' => quoted.push_str("\\\\"),
-                    '"' => quoted.push_str("\\\""),
-                    '\n' => quoted.push_str("\\n"),
-                    '\t' => quoted.push_str("\\t"),
-                    other => quoted.push(other),
-                }
-            }
-            quoted.push('"');
-            parts.push(quoted);
-        }
-    }
-    parts.join(" ")
+    wall_core::router::format_verb_line(argv)
 }
 
 /// Replace macOS modifier glyphs absent from egui's bundled `Hack` font (`⇧`,

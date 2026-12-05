@@ -9,7 +9,7 @@ use wall_core::store::SettingsPanelState as SettingsPlacement;
 
 use super::super::super::resize::ResizeState;
 use super::super::HeadDragState;
-use super::logic::{format_config_arg, SectionPick, NATIVE_HIDDEN_KNOBS};
+use super::logic::{SectionPick, NATIVE_HIDDEN_KNOBS};
 
 /// Plain data read by [`super::show`] (`<Panel>Input` in `P-panels.md`).
 #[derive(Clone, Debug)]
@@ -190,7 +190,7 @@ pub(super) fn emit_config_edit(
     }
     out.push(format!(
         "wall.config {key} {}",
-        format_config_arg(raw_value)
+        wall_core::router::quote_verb_token(raw_value)
     ));
 }
 

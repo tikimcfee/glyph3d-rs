@@ -227,7 +227,8 @@ pub(crate) fn read_reply_frame<R: BufRead>(reader: &mut R) -> Result<Reply, Erro
 /// Plain words (`wall.split`, `right`, `-10`) pass through bare; arguments containing
 /// spaces, quotes, backslashes, newlines, or tabs are wrapped in `"..."` with `\\`,
 /// `\"`, `\n`, and `\t` escaped so `CommandRouter::parse_line` reconstructs every
-/// argument verbatim.
+/// argument verbatim. Keeps its own contract (distinct from `wall_core::router::format_verb_line`)
+/// because it strips `\r` so outbound requests satisfy `write_request_line`'s no-CR/LF wire framing.
 pub fn format_command_line<S: AsRef<str>>(argv: &[S]) -> String {
     let mut parts = Vec::with_capacity(argv.len());
     for raw in argv {
