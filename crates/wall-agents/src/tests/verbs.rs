@@ -98,9 +98,8 @@ fn managing_an_agent_runs_agent_and_says_what_it_answered() {
         "notice: {:?}",
         wall.notice()
     );
-    let calls = fs::read_to_string(&calls_file).unwrap_or_default();
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
+        logged_calls(&calls_file),
         ["cleanup lead", "revive old-helper"]
     );
     agents.shutdown();
@@ -115,6 +114,8 @@ fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
     let scratch = Scratch::new("fleet-verbs");
     let calls_file = scratch.0.join("calls.log");
     let stub = scratch.0.join("agent");
+    // Each call's line stays half-written for 50 ms before its newline, as a loaded machine
+    // can leave it: the waits below must count whole lines only (`logged_calls`).
     write_stub(
         &stub,
         &format!(
@@ -123,6 +124,7 @@ fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
              for a in \"$@\"; do\n\
                if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
              done\n\
+             sleep 0.05\n\
              printf '\\n' >> '{log}'\n\
              echo \"ok: $*\"\n",
             log = calls_file.display()
@@ -220,16 +222,12 @@ fn first_class_fleet_verbs_invoke_expected_cli_and_refuse_retired_alias() {
         assert!(
             wait_until(STUB_WAIT, || {
                 let _ = agents.pump(&mut wall, 0.0);
-                fs::read_to_string(&calls_file)
-                    .unwrap_or_default()
-                    .lines()
-                    .count()
-                    >= expected_count
+                logged_calls(&calls_file).len() >= expected_count
             }),
             "verb {verb} never ran stub"
         );
-        let logged = fs::read_to_string(&calls_file).unwrap_or_default();
-        let last_line = logged.lines().last().unwrap_or_default();
+        let logged = logged_calls(&calls_file);
+        let last_line = logged.last().map(String::as_str).unwrap_or_default();
         assert_eq!(
             last_line, *expected_tab_argv,
             "verb {verb}: exact argv mismatch"
@@ -267,6 +265,8 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     let scratch = Scratch::new("fleet-r2-validation");
     let calls_file = scratch.0.join("calls.log");
     let stub = scratch.0.join("agent");
+    // Each call's line stays half-written for 50 ms before its newline, as a loaded machine
+    // can leave it: the waits below must count whole lines only (`logged_calls`).
     write_stub(
         &stub,
         &format!(
@@ -275,6 +275,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
              for a in \"$@\"; do\n\
                if [ $first -eq 1 ]; then printf '%s' \"$a\" >> '{log}'; first=0; else printf '\\t%s' \"$a\" >> '{log}'; fi\n\
              done\n\
+             sleep 0.05\n\
              printf '\\n' >> '{log}'\n\
              case \"$1 $2 $4\" in\n\
                'manage prune 99d')\n\
@@ -420,14 +421,10 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     assert!(!r1.is_err(), "raw verbatim answer failed: {r1:?}");
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
-        fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            >= 1
+        !logged_calls(&calls_file).is_empty()
     }));
-    let logged1 = fs::read_to_string(&calls_file).unwrap();
-    let line1 = logged1.lines().next().unwrap();
+    let logged1 = logged_calls(&calls_file);
+    let line1 = logged1[0].as_str();
     assert_eq!(
         line1,
         "stage\t--\tagent decide answer --option=A -- monolith1-d17 '-say \"hi\" \\path --option B'"
@@ -446,14 +443,10 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     assert!(!r2.is_err(), "call bundle decision answer failed: {r2:?}");
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
-        fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            >= 2
+        logged_calls(&calls_file).len() >= 2
     }));
-    let logged2 = fs::read_to_string(&calls_file).unwrap();
-    let line2 = logged2.lines().nth(1).unwrap();
+    let logged2 = logged_calls(&calls_file);
+    let line2 = logged2[1].as_str();
     assert_eq!(
         line2,
         "stage\t--\tagent decide answer --option=B -- monolith1-d17 '-keep \"spaces\" and \\slash'"
@@ -470,18 +463,10 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     );
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
-        fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            >= 3
+        logged_calls(&calls_file).len() >= 3
     }));
     assert_eq!(
-        fs::read_to_string(&calls_file)
-            .unwrap()
-            .lines()
-            .nth(2)
-            .unwrap(),
+        logged_calls(&calls_file)[2],
         "friction\tresolve\t14\t--note=keep  two  spaces \"quoted\""
     );
 
@@ -497,18 +482,10 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     );
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 0.0);
-        fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            >= 4
+        logged_calls(&calls_file).len() >= 4
     }));
     assert_eq!(
-        fs::read_to_string(&calls_file)
-            .unwrap()
-            .lines()
-            .nth(3)
-            .unwrap(),
+        logged_calls(&calls_file)[3],
         "friction\tresolve\t14\t--note=fixed  in  commit  abc"
     );
 
@@ -522,11 +499,7 @@ fn fleet_verbs_validate_against_live_model_decode_call_bundles_and_preserve_verb
     );
     assert!(wait_until(STUB_WAIT, || {
         let _ = agents.pump(&mut wall, 1_000.0);
-        fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            >= 5
+        logged_calls(&calls_file).len() >= 5
     }));
     assert!(
         wall.fleet_data().prune_preview.is_none(),
@@ -620,15 +593,11 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
             "approve\tcoder\t--expect\tBash",
         ),
     ] {
-        let before_lines = fs::read_to_string(&calls_file)
-            .unwrap_or_default()
-            .lines()
-            .count();
+        let before_lines = logged_calls(&calls_file).len();
         let reply = agents.run_control_verb_blocking(&mut wall, verb);
         assert!(!reply.is_err(), "idle verb `{verb}` failed: {reply:?}");
         let _ = agents.pump(&mut wall, 0.0);
-        let logged = fs::read_to_string(&calls_file).unwrap();
-        let new_lines: Vec<&str> = logged.lines().skip(before_lines).collect();
+        let new_lines: Vec<String> = logged_calls(&calls_file).split_off(before_lines);
         assert_eq!(
             new_lines.len(),
             2,
@@ -651,7 +620,7 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
 
     // 2. A2: Idle `wallctl` approve on a non-waiting agent (`old-coder@laptop-2` is ended)
     //    returns `ERR` directly to `wallctl` (NOT `OK: asked`) without spawning `approve`.
-    let before_nonwait = fs::read_to_string(&calls_file).unwrap().lines().count();
+    let before_nonwait = logged_calls(&calls_file).len();
     let nonwait_reply = agents.run_control_verb_blocking(
         &mut wall,
         "wall.agent.approve old-coder@laptop-2 --expect Bash",
@@ -665,12 +634,7 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
         "unexpected refusal: {}",
         nonwait_reply.text
     );
-    let nonwait_lines: Vec<String> = fs::read_to_string(&calls_file)
-        .unwrap()
-        .lines()
-        .skip(before_nonwait)
-        .map(ToString::to_string)
-        .collect();
+    let nonwait_lines: Vec<String> = logged_calls(&calls_file).split_off(before_nonwait);
     assert_eq!(
         nonwait_lines.len(),
         1,
@@ -678,7 +642,7 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
     );
 
     // 3. A2: Disallowed `wall.task.claim monolith1-t8` returns `ERR` directly to `wallctl`.
-    let before_bad = fs::read_to_string(&calls_file).unwrap().lines().count();
+    let before_bad = logged_calls(&calls_file).len();
     let bad_reply = agents.run_control_verb_blocking(&mut wall, "wall.task.claim monolith1-t8");
     assert!(
         bad_reply.is_err(),
@@ -689,8 +653,7 @@ fn wallctl_fleet_verbs_run_on_demand_with_all_panels_closed_and_return_to_idle()
         "got: {}",
         bad_reply.text
     );
-    let logged = fs::read_to_string(&calls_file).unwrap();
-    let bad_lines: Vec<&str> = logged.lines().skip(before_bad).collect();
+    let bad_lines: Vec<String> = logged_calls(&calls_file).split_off(before_bad);
     assert_eq!(
         bad_lines.len(),
         1,

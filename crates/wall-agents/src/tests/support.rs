@@ -37,6 +37,15 @@ pub(super) fn write_stub(path: &Path, body: &str) {
 /// same class agent-feed's own tests gave a minute for.)
 pub(super) const STUB_WAIT: Duration = Duration::from_secs(60);
 
+/// The calls a stub logged, one per line, whole lines only: a last line the stub is still
+/// writing (no newline yet) is left out. A wait that counted it read `task\tupdate` for a
+/// call whose line went on to its arguments (2026-12-05, under load).
+pub(super) fn logged_calls(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole.lines().map(str::to_string).collect()
+}
+
 pub(super) fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
