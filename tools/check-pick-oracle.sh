@@ -178,9 +178,9 @@ FIX=$FIX_SAVED
 
 echo "── native/src: oracle-asserted picks across files/depths ──────"
 OUT=$($BIN --load-repo "$REPO" --screenshot "$SCRATCH/js.png" \
-  --pick-file text.rs --pick-row 0 --pick-col 0 \
-  --pick-file text.rs --pick-row 13 --pick-col 7 \
-  --pick-file fold.rs --pick-row 5 --pick-col 2 \
+  --pick-file lib.rs --pick-row 0 --pick-col 0 \
+  --pick-file lib.rs --pick-row 13 --pick-col 7 \
+  --pick-file layout.rs --pick-row 5 --pick-col 2 \
   --pick-file glyph_scene.rs --pick-row 40 --pick-col 11 \
   --pick-file gpu.rs --pick-row 1 --pick-col 0 \
   2>&1)
@@ -198,9 +198,9 @@ js_check() { # relfile row col
         echo "FAIL  $rel row=$row col=$col — expected byte=$ebyte, got: $line"; FAIL=1
     fi
 }
-js_check text.rs 0 0
-js_check text.rs 13 7
-js_check fold.rs 5 2
+js_check lib.rs 0 0
+js_check lib.rs 13 7
+js_check layout.rs 5 2
 js_check glyph_scene.rs 40 11
 js_check gpu.rs 1 0
 
