@@ -7,7 +7,7 @@ use super::logic::{
 };
 
 pub(super) const BOX_BG: egui::Color32 = egui::Color32::from_rgb(0x0c, 0x0e, 0x14);
-pub(super) const BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x30, 0x3c);
+pub(super) use crate::panels::theme::BORDER_COLOR;
 pub(super) const SEP_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x24, 0x30);
 pub(super) const TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xd4, 0xd9, 0xe2);
 pub(super) const CAPTION_COLOR: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x73, 0x83);
@@ -18,7 +18,7 @@ pub(super) const CHIP_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x8b, 
 pub(super) const CHIP_ON_TEXT: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xe9, 0xef);
 pub(super) const CHIP_ON_BG: egui::Color32 = egui::Color32::from_rgb(0x1d, 0x23, 0x30);
 pub(super) const CHIP_ACTIVE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x3b, 0x43, 0x52);
-pub(super) const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x0b, 0x0d, 0x13);
+pub(super) use crate::panels::theme::FIELD_BG;
 pub(super) const FIELD_FOCUS_BORDER: egui::Color32 = egui::Color32::from_rgb(0x4b, 0x56, 0x6b);
 pub(super) const REFUSED_COLOR: egui::Color32 = egui::Color32::from_rgb(0xe5, 0x53, 0x4b);
 

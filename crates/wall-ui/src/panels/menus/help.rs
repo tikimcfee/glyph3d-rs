@@ -13,21 +13,19 @@ use wall_core::input::Platform;
 use wall_core::keymap::{search_help, HelpGroup};
 
 use crate::panels::resize::{self, ResizeSpec, ResizeState};
+use crate::panels::theme::{BORDER_COLOR, BTN_ON_BG, FIELD_BG};
 
 // Opaque #0e1118 on linear-blended sRGB targets so bright terminal borders behind
 // the panel do not ghost through (`config/defaults.toml` [wall] panel_opacity note).
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(14, 17, 24);
-const BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x30, 0x3c);
 const HEAD_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x24, 0x30);
 const MUTED_COLOR: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x73, 0x83);
 const SECTION_HEAD_COLOR: egui::Color32 = egui::Color32::from_rgb(0xd4, 0xd9, 0xe2);
 const KEY_COLOR: egui::Color32 = egui::Color32::from_rgb(0x8a, 0xb4, 0xf8);
 const DOES_COLOR: egui::Color32 = egui::Color32::from_rgb(0x9a, 0xa3, 0xb2);
-const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x0b, 0x0d, 0x13);
 const FIELD_TEXT: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xe9, 0xef);
 const BTN_TEXT: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x95, 0xa7);
 const BTN_ON_TEXT: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xe9, 0xef);
-const BTN_ON_BG: egui::Color32 = egui::Color32::from_rgb(0x1d, 0x23, 0x30);
 
 const HOW_COLUMN_WIDTH: f32 = 140.0;
 const FLOAT_DEFAULT_RIGHT: f32 = 12.0;
