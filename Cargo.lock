@@ -34,11 +34,66 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-base"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1caeb75c2511b2d787da5b6335f5c977c80aed6c#1caeb75c2511b2d787da5b6335f5c977c80aed6c"
+dependencies = [
+ "anyhow",
+ "g3d-wire",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "agent-feed"
 version = "0.1.0"
 dependencies = [
+ "agent-manage",
+ "agent-manager-core",
+ "chrono",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "agent-manage"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1caeb75c2511b2d787da5b6335f5c977c80aed6c#1caeb75c2511b2d787da5b6335f5c977c80aed6c"
+dependencies = [
+ "agent-base",
+ "agent-transcript",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agent-manager-core"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1caeb75c2511b2d787da5b6335f5c977c80aed6c#1caeb75c2511b2d787da5b6335f5c977c80aed6c"
+dependencies = [
+ "agent-manage",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agent-transcript"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1caeb75c2511b2d787da5b6335f5c977c80aed6c#1caeb75c2511b2d787da5b6335f5c977c80aed6c"
+dependencies = [
+ "agent-base",
+ "anyhow",
+ "chrono",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -784,6 +839,20 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "chrono"
+version = "0.4.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+dependencies = [
+ "iana-time-zone",
+ "js-sys",
+ "num-traits",
+ "serde",
+ "wasm-bindgen",
+ "windows-link",
+]
 
 [[package]]
 name = "clap"
@@ -1620,6 +1689,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "g3d-wire"
+version = "0.1.0"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d#cd7e1f6fcca4858fd006556d29c9fce91fc8f46d"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1958,6 +2036,30 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+
+[[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "icu_collections"
@@ -3569,6 +3671,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3734,10 +3848,12 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

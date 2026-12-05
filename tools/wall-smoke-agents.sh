@@ -92,22 +92,22 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# ── Build stub `agent` CLI and recorded EVENTS.md / export fixtures ──────────
+# ── Build stub `agent` CLI and recorded EVENTS.md / manage view fixtures ─────
 INVOCATIONS_LOG="$D/data/invocations.log"
 TRANSCRIPT_FILE="$D/data/coder-session.jsonl"
-EXPORT_STREAM="$D/data/export.jsonl"
+VIEW_JSON="$D/data/view.json"
+EVENTS_STREAM="$D/data/events.jsonl"
 FOLLOW_STREAM="$D/data/follow.jsonl"
-SESSIONS_JSON="$D/data/sessions.json"
 PAGE_TAIL="$D/data/page-tail.jsonl"
 PAGE_EARLIER="$D/data/page-earlier.jsonl"
 
 : >"$INVOCATIONS_LOG"
 : >"$FOLLOW_STREAM"
 
-python3 - "$D" "$TRANSCRIPT_FILE" "$EXPORT_STREAM" "$SESSIONS_JSON" "$PAGE_TAIL" "$PAGE_EARLIER" <<'PY'
+python3 - "$D" "$TRANSCRIPT_FILE" "$VIEW_JSON" "$EVENTS_STREAM" "$PAGE_TAIL" "$PAGE_EARLIER" <<'PY'
 import json, sys
 
-d_dir, transcript_file, export_stream, sessions_json, page_tail, page_earlier = sys.argv[1:7]
+d_dir, transcript_file, view_json, events_stream, page_tail, page_earlier = sys.argv[1:7]
 
 # Ensure transcript file size on disk exceeds `until = 700` so `read_transcript_window` never clamps.
 with open(transcript_file, "w", encoding="utf-8") as fh:
@@ -125,7 +125,7 @@ sessions = [
         "title": "Hook WallAgents into native wall",
         "status": "processing",
         "model": "claude-opus-4-6",
-        "workgroup": {"name": "coder", "host": "laptop-2"},
+        "agent": "coder",
     },
     {
         "session_id": "sess-reviewer-2",
@@ -137,100 +137,107 @@ sessions = [
         "project": "glyph3d-rs",
         "title": "Audit WakeGate coalescing",
         "status": "idle",
-        "workgroup": {"name": "reviewer", "host": "laptop-2"},
+        "agent": "reviewer",
     },
 ]
-with open(sessions_json, "w", encoding="utf-8") as fh:
-    json.dump(sessions, fh)
 
-export_snap = {
-    "type": "snapshot",
+view_doc = {
+    "at": "2026-11-26T18:30:00Z",
     "host": "laptop-2",
-    "stores": [{"dir": d_dir + "/store"}],
-    "agents": [
+    "hosts": [
         {
-            "name": "coder",
             "host": "laptop-2",
-            "store": d_dir + "/store",
-            "backend": "claude",
-            "session": "coder",
-            "cwd": d_dir,
-            "created_at": "2026-11-26T18:00:00Z",
-            "live": True,
-            "attached": True,
-            "status": "processing",
-            "detail": "editing native/src/wall/app.rs",
-            "tool": "Edit",
-            "session_id": "sess-coder-1",
-            "transcript": transcript_file,
-            "dialect": "claude",
+            "reachable": True,
+            "data": {"dir": d_dir + "/store"},
+            "agents": [
+                {
+                    "name": "coder",
+                    "backend": "claude",
+                    "model": "claude-opus-4-6",
+                    "session": "coder",
+                    "namespace": "agents",
+                    "cwd": d_dir,
+                    "created_at": "2026-11-26T18:00:00Z",
+                    "live": True,
+                    "attached": True,
+                    "status": "processing",
+                    "detail": "editing native/src/wall/app.rs",
+                    "tool": "Edit",
+                    "session_id": "sess-coder-1",
+                    "transcript": transcript_file,
+                    "harness": "claude",
+                },
+                # A record whose terminal session is gone (`attached: false`): manage view reports
+                # its last status, `idle`, and the wall reads it as `agent status` does, ended (gone).
+                {
+                    "name": "reviewer",
+                    "backend": "agy",
+                    "session": "reviewer",
+                    "namespace": "agents",
+                    "cwd": d_dir,
+                    "created_at": "2026-11-26T18:05:00Z",
+                    "live": True,
+                    "attached": False,
+                    "status": "idle",
+                    "detail": "ready for diff",
+                    "session_id": "sess-reviewer-2",
+                    "harness": "agy",
+                },
+                {
+                    "name": "perf-probe",
+                    "backend": "claude",
+                    "session": "perf-probe",
+                    "namespace": "agents",
+                    "cwd": d_dir,
+                    "created_at": "2026-11-26T18:10:00Z",
+                    "live": True,
+                    "attached": True,
+                    "status": "waiting",
+                    "tool": "Bash",
+                    "detail": "tools/wall-perf.sh",
+                    "harness": "claude",
+                },
+            ],
+            "sessions": sessions,
         },
-        # A record whose terminal session is gone (`attached: false`): export still prints
-        # its last report, `idle`, and the wall reads it as `agent status` does, ended (gone).
         {
-            "name": "reviewer",
-            "host": "laptop-2",
-            "store": d_dir + "/store",
-            "backend": "agy",
-            "session": "reviewer",
-            "cwd": d_dir,
-            "created_at": "2026-11-26T18:05:00Z",
-            "live": True,
-            "attached": False,
-            "status": "idle",
-            "detail": "ready for diff",
-            "session_id": "sess-reviewer-2",
-            "dialect": "agy",
-        },
-        {
-            "name": "perf-probe",
-            "host": "laptop-2",
-            "store": d_dir + "/store",
-            "backend": "claude",
-            "session": "perf-probe",
-            "cwd": d_dir,
-            "created_at": "2026-11-26T18:10:00Z",
-            "live": True,
-            "attached": True,
-            "status": "waiting",
-            "tool": "Bash",
-            "detail": "tools/wall-perf.sh",
-            "dialect": "claude",
-        },
-        {
-            "name": "linux-gate",
             "host": "workstation",
-            "store": "",
-            "backend": "claude",
-            "session": "linux-gate",
-            "cwd": "/home/user/glyph3d-rs",
-            "created_at": "2026-11-26T17:50:00Z",
-            "live": True,
-            "attached": False,
-            "status": "idle",
-            "detail": "108 passed",
-            "dialect": "claude",
-        },
-        # Another host's agent that CAN be attached (a remote host reports no
-        # `attached`): listed bright where `linux-gate` is dimmed. Nothing here
-        # attaches it: that would run the real `agent` CLI (see #14).
-        {
-            "name": "bench",
-            "host": "workstation",
-            "store": "",
-            "backend": "claude",
-            "session": "bench",
-            "cwd": "/home/user/glyph3d-rs",
-            "created_at": "2026-11-26T17:55:00Z",
-            "live": True,
-            "status": "processing",
-            "detail": "cargo bench",
-            "dialect": "claude",
+            "reachable": True,
+            "agents": [
+                {
+                    "name": "linux-gate",
+                    "backend": "claude",
+                    "session": "linux-gate",
+                    "cwd": "/home/user/glyph3d-rs",
+                    "created_at": "2026-11-26T17:50:00Z",
+                    "live": True,
+                    "attached": False,
+                    "status": "idle",
+                    "detail": "108 passed",
+                    "harness": "claude",
+                },
+                # Another host's agent that CAN be attached (a remote host reports no
+                # `attached`): listed bright where `linux-gate` is dimmed. Nothing here
+                # attaches it: that would run the real `agent` CLI (see #14).
+                {
+                    "name": "bench",
+                    "backend": "claude",
+                    "session": "bench",
+                    "cwd": "/home/user/glyph3d-rs",
+                    "created_at": "2026-11-26T17:55:00Z",
+                    "live": True,
+                    "status": "processing",
+                    "detail": "cargo bench",
+                    "harness": "claude",
+                },
+            ],
         },
     ],
 }
-with open(export_stream, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps(export_snap) + "\n")
+with open(view_json, "w", encoding="utf-8") as fh:
+    json.dump(view_doc, fh)
+with open(events_stream, "w", encoding="utf-8") as fh:
+    fh.write('{"kind":"connected"}\n')
 
 tail_frames = [
     {
@@ -409,14 +416,15 @@ done
 sub="\${1:-}"
 [ \$# -gt 0 ] && shift
 case "\$sub" in
-    export)
+    manage)
+        if [ -f "$D/data/feed-down" ]; then echo 'the bus is down (smoke)' >&2; exit 1; fi
+        cat "$VIEW_JSON"
+        ;;
+    events)
         # The feed down (#18): the CLI dies at once, as one whose bus is gone does.
         if [ -f "$D/data/feed-down" ]; then echo 'the bus is down (smoke)' >&2; exit 1; fi
-        echo \$\$ >"$D/data/export.pid"
-        exec tail -n +1 -f "$EXPORT_STREAM"
-        ;;
-    sessions)
-        cat "$SESSIONS_JSON"
+        echo \$\$ >"$D/data/events.pid"
+        exec tail -n +1 -f "$EVENTS_STREAM"
         ;;
     attach)
         case "\${1:-}" in
@@ -1364,35 +1372,46 @@ fi
 ctl wall.sidebar left >/dev/null
 ctl wall.sidebar mode group >/dev/null
 W_17_BEFORE="$(wait_sidebar_rows "a:perf-probe@laptop-2=waiting")"
-python3 - "$D" "$EXPORT_STREAM" changed <<'PY'
+python3 - "$VIEW_JSON" "$EVENTS_STREAM" <<'PY'
 import json, sys
-d_dir, stream, kind = sys.argv[1:4]
-agent = {
-    "name": "perf-probe", "host": "laptop-2", "kind": "termd", "run": 7, "backend": "claude",
-    "session": "perf-probe", "namespace": "agents", "store": d_dir + "/store", "cwd": d_dir,
-    "created_at": "2026-11-26T18:10:00Z", "live": True, "attached": True, "resumable": False,
+view_path, stream = sys.argv[1:3]
+with open(view_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+for h in doc["hosts"]:
+    if h["host"] == "laptop-2":
+        for a in h["agents"]:
+            if a["name"] == "perf-probe":
+                a["status"] = "processing"
+                a["event"] = "PostToolUse"
+                a["detail"] = "Bash: tools/wall-perf.sh"
+                a["tool"] = "Bash"
+                a["status_at"] = "2026-11-26T18:31:00Z"
+with open(view_path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+line = {
+    "kind": "status", "host": "laptop-2", "agent": "perf-probe",
     "status": "processing", "event": "PostToolUse", "detail": "Bash: tools/wall-perf.sh",
-    "tool": "Bash", "status_at": "2026-11-26T18:31:00Z", "dialect": "claude",
+    "tool": "Bash", "at": "2026-11-26T18:31:00Z",
 }
-line = {"type": "changed", "id": 101, "store": d_dir + "/store", "at": "2026-11-26T18:31:00Z",
-        "reason": "status", "agent": agent}
 with open(stream, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(line) + "\n")
 PY
 W_17_CHANGED="$(wait_sidebar_rows "a:perf-probe@laptop-2=processing")"
 ROWS_17_CHANGED="$(sb_tok "$W_17_CHANGED" rows)"
-python3 - "$D" "$EXPORT_STREAM" <<'PY'
+python3 - "$VIEW_JSON" "$EVENTS_STREAM" <<'PY'
 import json, sys
-d_dir, stream = sys.argv[1:3]
-agent = {
-    "name": "perf-probe", "host": "laptop-2", "kind": "termd", "run": 7, "backend": "claude",
-    "session": "perf-probe", "namespace": "agents", "store": d_dir + "/store", "cwd": d_dir,
-    "created_at": "2026-11-26T18:10:00Z", "ended_at": "2026-11-26T18:32:00Z", "live": False,
-    "attached": False, "resumable": False, "status": "ended", "end_reason": "quit",
-    "dialect": "claude",
+view_path, stream = sys.argv[1:3]
+with open(view_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+for h in doc["hosts"]:
+    if h["host"] == "laptop-2":
+        h["agents"] = [a for a in h["agents"] if a["name"] != "perf-probe"]
+with open(view_path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+line = {
+    "kind": "agent", "host": "laptop-2", "agent": "perf-probe",
+    "change": "removed", "reason": "quit", "at": "2026-11-26T18:32:00Z",
 }
-line = {"type": "removed", "id": 102, "store": d_dir + "/store", "at": "2026-11-26T18:32:00Z",
-        "agent": agent}
 with open(stream, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(line) + "\n")
 PY
@@ -1412,13 +1431,13 @@ ctl wall.sidebar close >/dev/null
 if [[ "$(sb_tok "$W_17_BEFORE" rows)" == *"a:perf-probe@laptop-2=waiting"* \
     && "$ROWS_17_CHANGED" == *"a:perf-probe@laptop-2=processing"* && "$LEFT_17" -eq 1 \
     && "$R_17_ATTACH" == *"perf-probe@laptop-2 is not an agent any more: it ended (quit) and was cleaned up"* ]]; then
-    record_pass "a cleaned-up agent leaves the list" "perf-probe went waiting -> processing on a changed line, then off the list on its removed line; wall.attach: '${R_17_ATTACH}'"
+    record_pass "a cleaned-up agent leaves the list" "perf-probe went waiting -> processing on a status line, then off the list on its removed line; wall.attach: '${R_17_ATTACH}'"
 else
     record_fail "a cleaned-up agent leaves the list" "before='$(sb_tok "$W_17_BEFORE" rows)' changed='${ROWS_17_CHANGED}' removed='${ROWS_17_REMOVED}' attach='${R_17_ATTACH}'"
 fi
 
 # ── 18. The fleet feed down: the list says when it was last seen ────────────
-# The stub's `export` is killed and cannot come back while `feed-down` exists. The wall
+# The stub's `events` is killed and cannot come back while `feed-down` exists. The wall
 # keeps the fleet it last read, heads the list with `agents: last seen HH:MM`, and dims
 # every agent's row, so a frozen list never passes as live. With the feed back, the mark goes.
 ctl wall.sidebar left >/dev/null
@@ -1427,9 +1446,9 @@ W_18_LIVE="$(wait_sidebar_rows "a:reviewer@laptop-2=ended")"
 ROWS_18_LIVE="$(sb_tok "$W_18_LIVE" rows)"
 STALE_18_LIVE="$(sb_tok "$W_18_LIVE" stale)"
 touch "$D/data/feed-down"
-EXPORT_PID="$(cat "$D/data/export.pid" 2>/dev/null || true)"
+EVENTS_PID="$(cat "$D/data/events.pid" 2>/dev/null || true)"
 CLOCK_A="$(date +%H:%M)"
-[[ -n "$EXPORT_PID" ]] && kill "$EXPORT_PID" 2>/dev/null
+[[ -n "$EVENTS_PID" ]] && kill "$EVENTS_PID" 2>/dev/null
 STALE_18_DOWN="none"
 W_18_DOWN=""
 for _ in $(seq 1 200); do

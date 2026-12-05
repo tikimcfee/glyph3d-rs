@@ -20,6 +20,17 @@ members = ["native", "glyph", "crates/glyph-field", "crates/glyph-field-derived"
 # sees Zed. See zed_integration_experiments/docs/seam.md.
 exclude = ["experiments"]
 
+[workspace.dependencies]
+# Shared rmuxai fleet model (Phase 4a, monolith1-t7), pinned by git rev on rmuxai main (1caeb75).
+# Keep default features off so `relaunch-watch` / libc stays out.
+# Note: the first `relax` run after a pin bump compiles git dependencies from source.
+# For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
+#   [patch."https://github.com/tikimcfee/rmuxai"]
+#   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
+#   agent-manage = { path = "../rmuxai/crates/agent-manage" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "1caeb75c2511b2d787da5b6335f5c977c80aed6c", default-features = false }
+agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "1caeb75c2511b2d787da5b6335f5c977c80aed6c" }
+
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
 # gates, so a lint at "warn" here is red until its last site is fixed: each

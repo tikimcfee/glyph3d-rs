@@ -144,6 +144,18 @@ impl AgentCli {
         cmd
     }
 
+    /// Convert this host-resolved CLI into [`agent_manager_core::AgentCli`], carrying any
+    /// `prefix_args` (e.g. `/bin/sh <script>`) and `--backend-config <file>` before every
+    /// subcommand and `events` stream.
+    pub fn to_manager_cli(&self) -> agent_manager_core::AgentCli {
+        let mut prefix = self.prefix_args.clone();
+        if let Some(cfg) = &self.app_config {
+            prefix.push(OsString::from("--backend-config"));
+            prefix.push(cfg.as_os_str().to_os_string());
+        }
+        agent_manager_core::AgentCli::binary(&self.program).with_prefix_args(prefix)
+    }
+
     /// Render the command line as a person would type it, for error messages.
     pub fn describe(&self, args: &[&str]) -> String {
         let mut words = vec![self.program.display().to_string()];
@@ -569,5 +581,27 @@ mod tests {
         );
         assert!(parse_rfc3339("2026-10-26T16:38:34.551436199Z").is_some());
         assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn to_manager_cli_carries_shell_script_prefix_and_backend_config() {
+        let scratch = Scratch::new("to-manager-cli");
+        let script = scratch.0.join("stub.sh");
+        fs::write(&script, "exit 0\n").unwrap();
+        let claude_dir = scratch.0.join("claude-projects");
+        let cli = AgentCli::shell_script(&script)
+            .with_session_dirs(Some(&claude_dir), None, None)
+            .unwrap();
+
+        let mgr = cli.to_manager_cli();
+        assert_eq!(mgr.agent.as_deref(), Some(Path::new("/bin/sh")));
+        assert_eq!(mgr.fixture, None);
+        assert_eq!(mgr.prefix_args.len(), 3);
+        assert_eq!(mgr.prefix_args[0], script.as_os_str());
+        assert_eq!(mgr.prefix_args[1], "--backend-config");
+        assert_eq!(
+            mgr.prefix_args[2],
+            cli.app_config.as_ref().unwrap().as_os_str()
+        );
     }
 }

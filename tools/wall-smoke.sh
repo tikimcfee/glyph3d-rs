@@ -44,12 +44,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "${1:-}" in
-    export)
-        printf '{"type":"snapshot","host":"smoke","stores":[],"agents":[]}\n'
-        exec tail -f /dev/null
+    manage)
+        printf '{"at":"2026-12-04T00:00:00Z","host":"smoke","hosts":[{"host":"smoke","reachable":true,"agents":[],"sessions":[]}]}\n'
         ;;
-    sessions)
-        printf '[]\n'
+    events)
+        printf '{"kind":"connected"}\n'
+        exec tail -f /dev/null
         ;;
     *)
         exit 0

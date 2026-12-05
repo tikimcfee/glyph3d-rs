@@ -34,27 +34,39 @@ fi
 D="/tmp/g3d-graph-$$"
 mkdir -m 700 -p "$D/bin" "$D/data"
 export G3D_TERMD_DIR="$D"
-EXPORT="$D/data/export.jsonl"
+VIEW="$D/data/view.json"
+EVENTS="$D/data/events.jsonl"
 
 python3 - "$D" <<'PY'
 import json, sys
 d = sys.argv[1]
 agent = lambda name, parent: {
-    "name": name, "host": "smoke", "parent": parent, "backend": "claude", "session": name,
+    "name": name, "parent": parent, "backend": "claude", "session": name,
     "cwd": d, "created_at": "2026-11-28T17:00:00Z", "live": True, "attached": True,
     "status": "idle",
 }
 msg = lambda i, n, frm, to, state, text: {
-    "type": "message", "id": i, "msg": f"smoke:{n}", "origin": "smoke", "from": frm + "@smoke",
+    "id": i, "msg": f"smoke:{n}", "origin": "smoke", "from": frm + "@smoke",
     "to": to + "@smoke", "at": f"2026-11-28T17:10:{i:02d}Z", "state": state, "via": "local",
     "preview": text,
 }
-with open(d + "/data/export.jsonl", "w") as fh:
-    fh.write(json.dumps({"type": "snapshot", "host": "smoke", "stores": [],
-                         "agents": [agent("lead", ""), agent("ui", "lead")],
-                         "messages": [msg(1, 1, "lead", "ui", "held", "lead: start on the menus"),
-                                      msg(2, 1, "lead", "ui", "delivered", "lead: start on the menus"),
-                                      msg(3, 2, "ui", "lead", "typed", "ui: menus done")]}) + "\n")
+with open(d + "/data/view.json", "w") as fh:
+    json.dump({
+        "at": "2026-11-28T17:10:03Z",
+        "host": "smoke",
+        "hosts": [{
+            "host": "smoke",
+            "reachable": True,
+            "agents": [agent("lead", ""), agent("ui", "lead")],
+            "messages": [
+                msg(1, 1, "lead", "ui", "held", "lead: start on the menus"),
+                msg(2, 1, "lead", "ui", "delivered", "lead: start on the menus"),
+                msg(3, 2, "ui", "lead", "typed", "ui: menus done"),
+            ],
+        }],
+    }, fh)
+with open(d + "/data/events.jsonl", "w") as fh:
+    fh.write('{"kind":"connected"}\n')
 PY
 
 # Isolate the window from the host's live rmuxai fleet.
@@ -69,8 +81,8 @@ while [ \$# -gt 0 ]; do
     esac
 done
 case "\${1:-}" in
-    export) exec tail -n +1 -f "$D/data/export.jsonl" ;;
-    sessions) printf '[]\n' ;;
+    manage) cat "$VIEW"; printf '\n' ;;
+    events) exec tail -n +1 -f "$EVENTS" ;;
     attach) printf 'STUB_ATTACHED %s\n' "\${2:-}"; exec sleep 600 ;;
     *) exit 0 ;;
 esac
@@ -157,11 +169,11 @@ else
 fi
 
 # ── 3. A message recorded after start arrives live, once, and pulses ─────────
-python3 - "$EXPORT" <<'PY'
+python3 - "$EVENTS" <<'PY'
 import json, sys
 with open(sys.argv[1], "a") as fh:
     for i, state in ((4, "held"), (5, "delivered")):
-        fh.write(json.dumps({"type": "message", "id": i, "msg": "smoke:3", "origin": "smoke",
+        fh.write(json.dumps({"kind": "message", "id": i, "msg": "smoke:3", "origin": "smoke",
                              "from": "lead@smoke", "to": "ui@smoke", "at": f"2026-11-28T17:12:0{i}Z",
                              "state": state, "via": "bus", "preview": "lead: and the sidebar"}) + "\n")
 PY

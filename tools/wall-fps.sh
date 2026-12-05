@@ -190,17 +190,24 @@ for i in range(1, 151):
         "preview": f"status update #{i}: checking frame timing and GPU pass throughput",
     })
 
-with open(d + "/data/export.jsonl", "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({
-        "type": "snapshot",
-        "host": "smoke-a",
-        "stores": [],
-        "agents": agents,
-        "messages": messages,
-    }) + "\n")
+by_host = {}
+for h in hosts:
+    by_host[h] = {"host": h, "reachable": True, "agents": [], "messages": [], "sessions": []}
+for a in agents:
+    by_host[a["host"]]["agents"].append({k: v for k, v in a.items() if k != "host"})
+for m in messages:
+    by_host[m["origin"]]["messages"].append({k: v for k, v in m.items() if k != "type"})
+by_host["smoke-a"]["sessions"] = [
+    {"session_id": s["id"], "harness": s["backend"], "model": s["model"], "cwd": s["cwd"]}
+    for s in sessions
+]
 
-with open(d + "/data/sessions.json", "w", encoding="utf-8") as fh:
-    json.dump(sessions, fh)
+with open(d + "/data/view.json", "w", encoding="utf-8") as fh:
+    json.dump({
+        "at": "2026-11-28T17:05:00Z",
+        "host": "smoke-a",
+        "hosts": [by_host[h] for h in hosts],
+    }, fh)
 PY
 
 cat >"$D/bin/agent" <<EOF
@@ -214,8 +221,8 @@ while [ \$# -gt 0 ]; do
     esac
 done
 case "\${1:-}" in
-    export) exec tail -n +1 -f "$D/data/export.jsonl" ;;
-    sessions) cat "$D/data/sessions.json"; printf '\n' ;;
+    manage) cat "$D/data/view.json"; printf '\n' ;;
+    events) printf '{"kind":"connected"}\n'; exec sleep 600 ;;
     attach)
         cat "$D/data/dense.txt"
         if [ "\${2:-}" = "lead" ]; then

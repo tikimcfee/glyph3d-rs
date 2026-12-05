@@ -2,9 +2,12 @@
 name = "agent-feed"
 version = "0.1.0"
 edition = "2021"
-description = "Live rmuxai fleet, session list, and transcript followers for the terminal wall (std, serde, serde_json only)"
+description = "Shared rmuxai fleet projection (over agent-manager-core) and transcript followers for the terminal wall"
 
 [dependencies]
+agent-manage = { workspace = true }
+agent-manager-core = { workspace = true }
+chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

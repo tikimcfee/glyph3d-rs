@@ -1,22 +1,14 @@
-//! Live `rmuxai` data feeds for the native terminal wall, driving `agent export`,
-//! `agent sessions`, and `agent transcript` directly (with stream/window folding matching
-//! `wall/WallAgentViews.js`).
+//! Live `rmuxai` data feeds for the native terminal wall:
 //!
-//! Built on `std`, `serde`, and `serde_json` alone so any host (`glyph3d-native` or a
-//! headless harness) can drive it without pulling in GPU, windowing, or async-runtime crates:
-//!
-//! - [`cli`] locates `~/.local/bin/agent` (or `agent` on `PATH` / an explicit binary path) and
-//!   writes rmuxai's `--backend-config` JSON when session directories are configured.
-//! - [`fleet`] follows `agent export --json --follow --all` on a background thread, folds its
-//!   `snapshot` / `spawned` / `changed` / `removed` / `store` / `host` stream into the exact
-//!   snapshot and host-grouped shapes `wall_core::bus` expects, invokes a `wake` callback only
-//!   when the published fleet changes, and restarts a departed child process with exponential
-//!   backoff.
-//!   It also hands on every host's messages, once each, for the wall's graph
-//!   ([`fleet::FleetFollower::drain_messages`]; `agent history` polling until 2026-11-28).
-//! - [`sessions`] runs `agent sessions --json`, deduplicating poll notifications by canonical
-//!   session shape (ignoring `size`, `mtime`, `status_at`, and list order) and resolving queries
-//!   by exact `session_id`, transcript `path`, workgroup `name`, or unique `session_id` prefix.
+//! - [`cli`] locates `~/.local/bin/agent` (or `agent` on `PATH` / an explicit binary path),
+//!   writes rmuxai's `--backend-config` JSON when session directories are configured, and builds
+//!   the host-configured [`agent_manager_core::AgentCli`].
+//! - [`fleet`] projects `agent_manager_core::Model`'s shared [`agent_manage::View`] onto the
+//!   exact snapshot, host-grouped, message, and Agent View session shapes `wall_core::bus` and
+//!   `wall_core::agent_views` expect (replacing the retired `agent export --follow` stream).
+//! - [`sessions`] provides pure session-shape deduplication, subagent nesting, and query
+//!   resolution over the `sessions` slice delivered by `agent-manager-core` (replacing the
+//!   retired 10 s `agent sessions --json` polling thread).
 //! - [`events`] and [`transcript`] parse rmuxai's `EVENTS.md` JSONL stream and follow
 //!   `agent transcript <session> --follow` per Agent View with the 256 KiB tail window
 //!   ([`transcript::tail_from`]), `load_earlier` paging, `add`/`update` in-place folding, orphan
@@ -29,6 +21,16 @@ pub mod fleet;
 pub mod sessions;
 pub mod transcript;
 
+pub use agent_manage::{AgentRow, HostView, MessageLine, SessionRow, Slice, View};
+pub use agent_manager_core::{
+    follow::{BusLine, Follow, HostRead, StatusEvent, ViewRead},
+    runner::{
+        read_host_view_for, read_view_for, read_view_slices, run_cli, AgentCli as ManagerAgentCli,
+        Ended, Follower as BusFollower,
+    },
+    state::{Effect as ModelEffect, Model as FleetModel},
+};
+pub use chrono::Utc;
 pub use cli::{
     describe_dirs, expand_home, find_agent_binary, home_dir, parse_rfc3339, parse_rfc3339_ms,
     parse_rfc3339_nanos, AgentCli, AgentCliConfig, SessionDir,
@@ -40,12 +42,11 @@ pub use events::{
     ToolEvent, ToolResult, ToolStatus, TurnInfo, TurnRef, Workgroup, ACTION_NOISE,
 };
 pub use fleet::{
-    export_once, fleet_models, parse_fleet_models_json, FleetAgent, FleetFollower, FleetHostAgent,
-    FleetHostGroup, FleetOptions, FleetSnapshot, FleetState,
+    agent_row_to_fleet_agent, local_host_of, local_sessions_from_view, message_matches_filter,
+    session_row_to_info, view_to_fleet_snapshot, FleetAgent, FleetHostAgent, FleetHostGroup,
+    FleetMessage, FleetSnapshot, HostFilter,
 };
-pub use sessions::{
-    list_sessions, nest_subagents, ResolveError, SessionListSnapshot, SessionPoller, SessionStore,
-};
+pub use sessions::{nest_subagents, resolve_session_in_list, session_shape, ResolveError};
 pub use transcript::{
     read_transcript_window, tail_from, FoldOutcome, FoldedEntry, LineBatch, LineFollower,
     LiveAddNotice, TranscriptFollower, TranscriptOptions, TranscriptSnapshot, TranscriptState,

@@ -38,10 +38,11 @@ FOCUS_LOG="$D/data/focus.log"
 python3 - "$D" <<'PY'
 import json, sys
 d = sys.argv[1]
-agent = {"name": "helper", "host": "laptop-2", "backend": "claude", "session": "helper", "cwd": d,
+agent = {"name": "helper", "backend": "claude", "session": "helper", "cwd": d,
          "created_at": "2026-11-28T17:00:00Z", "live": True, "attached": True, "status": "idle"}
-with open(d + "/data/export.jsonl", "w") as fh:
-    fh.write(json.dumps({"type": "snapshot", "host": "laptop-2", "stores": [], "agents": [agent]}) + "\n")
+with open(d + "/data/view.json", "w") as fh:
+    json.dump({"at": "2026-11-28T17:00:00Z", "host": "laptop-2",
+               "hosts": [{"host": "laptop-2", "reachable": True, "agents": [agent], "sessions": []}]}, fh)
 PY
 
 cat >"$D/bin/agent" <<EOF
@@ -55,8 +56,8 @@ while [ \$# -gt 0 ]; do
     esac
 done
 case "\${1:-}" in
-    export) exec tail -n +1 -f "$D/data/export.jsonl" ;;
-    sessions) printf '[]\n' ;;
+    manage) cat "$D/data/view.json"; printf '\n' ;;
+    events) printf '{"kind":"connected"}\n'; exec sleep 600 ;;
     history) printf '[]\n' ;;
     attach) printf 'STUB_ATTACHED %s\n' "\${2:-}"; exec sleep 600 ;;
     focus)

@@ -38,7 +38,7 @@ use crate::cli::AgentCli;
 use crate::events::{
     parse_stream_line, AgentEvent, EventOp, EventPos, EventRecord, SessionInfo, StreamFrame,
 };
-use crate::sessions::SessionStore;
+use crate::sessions::resolve_session_in_list;
 
 /// Initial tail and per-`load_earlier` byte window (`STREAM_WINDOW_BYTES = 256 KiB` in `WallAgentViews.js`).
 pub const STREAM_WINDOW_BYTES: u64 = 256 * 1024;
@@ -635,9 +635,10 @@ pub struct TranscriptFollower {
 }
 
 impl TranscriptFollower {
-    /// Resolve `query` via `sessions` and open a [`TranscriptFollower`] on it.
-    pub fn open_query<F>(
-        sessions: &SessionStore,
+    /// Resolve `query` inside `sessions` and open a [`TranscriptFollower`] on it.
+    pub fn open_from_list<F>(
+        cli: AgentCli,
+        sessions: &[SessionInfo],
         query: &str,
         opts: TranscriptOptions,
         wake: F,
@@ -645,8 +646,8 @@ impl TranscriptFollower {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let session = sessions.resolve(query).map_err(|e| e.to_string())?;
-        Self::open(sessions.cli().clone(), session, opts, wake)
+        let session = resolve_session_in_list(sessions, query).map_err(|e| e.to_string())?;
+        Self::open(cli, session, opts, wake)
     }
 
     /// Hydrate the initial tail window of `session` and, unless `session.status == "ended"` or
