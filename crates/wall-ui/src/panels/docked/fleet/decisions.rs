@@ -114,6 +114,13 @@ pub(super) fn show_decisions_tab(
         LIST_ROW_H,
         4.0,
         |ui, pos| {
+            row_height(
+                ui,
+                &decision_row_text(&input.work.decisions[cache.decisions[pos]]),
+                text_w,
+            )
+        },
+        |ui, pos| {
             let dec = &input.work.decisions[cache.decisions[pos]];
             let text = decision_row_text(dec);
             let height = row_height(ui, &text, text_w);

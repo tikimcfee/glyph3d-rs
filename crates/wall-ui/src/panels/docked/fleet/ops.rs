@@ -69,6 +69,10 @@ pub(super) fn show_sessions_tab(
         4.0,
         |ui, pos| {
             let s = &input.data.sessions[cache.sessions[pos]];
+            row_height(ui, &session_row_text(s), row_text_w(row_w, has_button(s)))
+        },
+        |ui, pos| {
+            let s = &input.data.sessions[cache.sessions[pos]];
             let text = session_row_text(s);
             let height = row_height(ui, &text, row_text_w(row_w, has_button(s)));
             let key = s.key();
@@ -211,6 +215,14 @@ pub(super) fn show_friction_tab(
         4.0,
         |ui, pos| {
             let item = &cache.friction[pos];
+            row_height(
+                ui,
+                &friction_row_text(input, item),
+                row_text_w(row_w, has_button(item)),
+            )
+        },
+        |ui, pos| {
+            let item = &cache.friction[pos];
             let text = friction_row_text(input, item);
             let height = row_height(ui, &text, row_text_w(row_w, has_button(item)));
             let (id, bg, stroke) = match *item {
@@ -333,6 +345,13 @@ pub(super) fn show_history_tab(
         row_w,
         LIST_ROW_H,
         4.0,
+        |ui, pos| {
+            row_height(
+                ui,
+                &history_row_text(&input.data.history[cache.history[pos]]),
+                text_w,
+            )
+        },
         |ui, pos| {
             let idx = cache.history[pos];
             let h = &input.data.history[idx];

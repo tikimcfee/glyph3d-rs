@@ -185,6 +185,8 @@ impl WrapText {
         }
         let mut out = self.clone();
         let mut changed = false;
+        // Whether text came before this span's: a token at the very start needs no break.
+        let mut started = false;
         for span in &mut out.spans {
             let font = match span.face {
                 Face::Sans => egui::FontId::proportional(span.size),
@@ -199,10 +201,12 @@ impl WrapText {
                 .text
                 .split_inclusive(|c: char| c.is_whitespace() && c != '\u{A0}')
             {
-                let long = word.chars().count() > surely_fits
-                    && !word.trim().is_empty()
+                // Measured without the whitespace after it, which egui lets hang past a line.
+                let token = word.trim_end_matches(|c: char| c.is_whitespace() && c != '\u{A0}');
+                let long = token.chars().count() > surely_fits
+                    && !token.is_empty()
                     && painter
-                        .layout_no_wrap(word.to_string(), font.clone(), egui::Color32::WHITE)
+                        .layout_no_wrap(token.to_string(), font.clone(), egui::Color32::WHITE)
                         .size()
                         .x
                         > max_w;
@@ -211,6 +215,11 @@ impl WrapText {
                     continue;
                 }
                 changed = true;
+                // It starts its own line, so its first piece never has to share one (egui
+                // would break there at a char, inside a cluster, without a space before it).
+                if (started || !text.is_empty()) && !text.ends_with('\n') {
+                    text.push('\n');
+                }
                 // A little slack for kerning between graphemes measured one by one.
                 let budget = max_w * 0.97;
                 let mut line_w = 0.0;
@@ -227,6 +236,7 @@ impl WrapText {
                     line_w += w;
                 }
             }
+            started |= !text.is_empty();
             span.text = text;
         }
         changed.then_some(out)
@@ -409,12 +419,24 @@ fn structural_width(width: f32) -> f32 {
 
 /// The measured heights of a list's wrapping rows at one width. A row is measured when it is
 /// first drawn and kept until the list's rows or its width change ([`Self::reset`], or a new
-/// width or length in [`show_wrapped_rows`]); a row not yet measured counts as `estimate`.
-/// So a frame builds and lays out only the rows in view, however long the list.
+/// width or length in [`show_wrapped_rows`]); a row not yet measured counts as the mean of
+/// those measured (or the caller's estimate before any is). So a frame builds and lays out
+/// only the rows in view, however long the list. The row at the top of the view is anchored:
+/// when heights above it change as rows get measured, the scroll offset moves with it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RowHeights {
     width: f32,
     heights: Vec<Option<f32>>,
+    measured_sum: f32,
+    measured_n: usize,
+    /// The first row in view at the end of the last frame, and its top in the content.
+    anchor: Option<(usize, f32)>,
+    /// The scroll offset and the view's height at the end of the last frame.
+    last_offset: f32,
+    view_h: f32,
+    /// How far the content above the anchor grew since it was taken: the next frame's
+    /// offset moves by this, so the rows in view stay where they were.
+    pending_shift: f32,
     /// How many rows the last [`show_wrapped_rows`] built (tests: it stays O(rows in view)).
     pub(crate) built_last_frame: usize,
 }
@@ -423,14 +445,38 @@ impl RowHeights {
     /// Forgets every height: the rows' text changed.
     pub(crate) fn reset(&mut self) {
         self.heights.clear();
+        self.measured_sum = 0.0;
+        self.measured_n = 0;
+        self.anchor = None;
+        self.pending_shift = 0.0;
     }
 
     /// Sizes the cache for `len` rows wrapping at `width`, forgetting heights measured at
     /// another width or for another number of rows.
     pub(crate) fn fit(&mut self, len: usize, width: f32) {
         if self.heights.len() != len || self.width.to_bits() != width.to_bits() {
+            self.reset();
             self.width = width;
             self.heights = vec![None; len];
+        }
+    }
+
+    fn set(&mut self, i: usize, h: f32) {
+        if let Some(old) = self.heights[i] {
+            self.measured_sum -= old;
+        } else {
+            self.measured_n += 1;
+        }
+        self.measured_sum += h;
+        self.heights[i] = Some(h);
+    }
+
+    /// What a row not yet measured counts as: the mean of those measured, else `estimate`.
+    fn estimate(&self, estimate: f32) -> f32 {
+        if self.measured_n > 0 {
+            self.measured_sum / self.measured_n as f32
+        } else {
+            estimate
         }
     }
 
@@ -439,33 +485,50 @@ impl RowHeights {
             .get(i)
             .copied()
             .flatten()
-            .unwrap_or(estimate)
+            .unwrap_or_else(|| self.estimate(estimate))
             .max(0.0)
+    }
+
+    /// Row `i`'s top in the content.
+    fn top_of(&self, i: usize, estimate: f32, gap: f32) -> f32 {
+        (0..i.min(self.heights.len()))
+            .map(|j| self.height(j, estimate) + gap)
+            .sum()
     }
 
     /// How many rows have a measured height (tests).
     #[cfg(test)]
     pub(crate) fn measured(&self) -> usize {
-        self.heights.iter().filter(|h| h.is_some()).count()
+        self.measured_n
     }
 
-    /// The list's height, `gap` between rows, unmeasured rows at `estimate`.
+    /// The list's height, `gap` between rows, unmeasured rows at their estimate.
     pub(crate) fn total(&self, estimate: f32, gap: f32) -> f32 {
         let n = self.heights.len();
-        let sum: f32 = (0..n).map(|i| self.height(i, estimate)).sum();
+        let unmeasured = n - self.measured_n;
+        let sum = self.measured_sum + unmeasured as f32 * self.estimate(estimate).max(0.0);
         (sum + gap * n.saturating_sub(1) as f32).max(0.0)
     }
 }
 
+/// The most rows [`show_wrapped_rows`] measures ahead of the view in one frame.
+const MEASURE_AHEAD_MAX: usize = 64;
+
 /// A vertical scroll list of `len` rows of differing heights that builds only the rows in
 /// view: `add_row(ui, i)` draws row `i` and returns the height it allocated, which `rows`
-/// keeps (`width` is what the rows wrap to: a new one measures them again). Rows are `gap`
-/// apart. Ids stay stable as the view scrolls (`skip_ahead_auto_ids`), as in
-/// `ScrollArea::show_rows`; a row whose height differed from its estimate asks for one more
-/// frame, so the list settles where it is.
+/// keeps (`width` is what the rows wrap to: a new one measures them again); `measure(ui, i)`
+/// returns that height without drawing. Rows are `gap` apart. Ids stay stable as the view
+/// scrolls (`skip_ahead_auto_ids`), as in `ScrollArea::show_rows`.
+///
+/// The row at the top of the view keeps its place on screen: before a frame is laid out,
+/// the rows within about a view's height above it and two below are measured (at most
+/// [`MEASURE_AHEAD_MAX`]), and when that, or a change in the estimate for rows not yet
+/// measured, moves the top row in the content, the scroll offset moves with it. So a
+/// scroll only meets rows already measured; only a jump far away (a dragged thumb) can show
+/// a row before it was measured, for that one frame.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the scroll area, the list's heights and how to draw a row are all the caller's"
+    reason = "the scroll area, the list's heights and how to measure and draw a row are all the caller's"
 )]
 pub(crate) fn show_wrapped_rows(
     ui: &mut egui::Ui,
@@ -475,12 +538,54 @@ pub(crate) fn show_wrapped_rows(
     width: f32,
     estimate: f32,
     gap: f32,
+    mut measure: impl FnMut(&egui::Ui, usize) -> f32,
     mut add_row: impl FnMut(&mut egui::Ui, usize) -> f32,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     rows.fit(len, width);
     rows.built_last_frame = 0;
+    if let Some((a, top)) = rows.anchor.filter(|&(a, _)| a < len) {
+        // Measure the rows the next scroll can reach, then keep the top row in place.
+        let view_h = rows.view_h.max(estimate);
+        let mut budget = MEASURE_AHEAD_MAX;
+        let mut above = 0.0;
+        for i in (0..a).rev() {
+            if above >= view_h || budget == 0 {
+                break;
+            }
+            if rows.heights[i].is_none() {
+                let h = measure(ui, i);
+                rows.set(i, h);
+                budget -= 1;
+            }
+            above += rows.height(i, estimate) + gap;
+        }
+        let mut below = 0.0;
+        for i in a..len {
+            if below >= 2.0 * view_h || budget == 0 {
+                break;
+            }
+            if rows.heights[i].is_none() {
+                let h = measure(ui, i);
+                rows.set(i, h);
+                budget -= 1;
+            }
+            below += rows.height(i, estimate) + gap;
+        }
+        let moved = rows.top_of(a, estimate, gap) - top;
+        if moved.abs() > 0.5 {
+            rows.pending_shift += moved;
+        }
+    }
+    let area = if rows.pending_shift.abs() > 0.5 {
+        let offset = (rows.last_offset + rows.pending_shift).max(0.0);
+        rows.pending_shift = 0.0;
+        area.vertical_scroll_offset(offset)
+    } else {
+        area
+    };
     let total = rows.total(estimate, gap);
-    area.show_viewport(ui, |ui, viewport| {
+    let mut first_drawn = None;
+    let output = area.show_viewport(ui, |ui, viewport| {
         ui.set_height(total);
         let (first, top) =
             first_row_in_view(|i| rows.height(i, estimate), len, gap, viewport.min.y);
@@ -498,19 +603,22 @@ pub(crate) fn show_wrapped_rows(
                     break;
                 }
                 let h = add_row(ui, i);
+                first_drawn.get_or_insert(i);
                 rows.built_last_frame += 1;
-                if rows.heights[i] != Some(h) {
-                    changed |= rows.heights[i].is_some_and(|old| (old - h).abs() > 0.5)
-                        || (rows.heights[i].is_none() && (h - estimate).abs() > 0.5);
-                    rows.heights[i] = Some(h);
-                }
+                changed |= (rows.height(i, estimate) - h).abs() > 0.5;
+                rows.set(i, h);
                 y += h + gap;
             }
         });
         if changed {
             ui.ctx().request_repaint();
         }
-    })
+    });
+    // This frame's top row is the next frame's anchor.
+    rows.anchor = first_drawn.map(|i| (i, rows.top_of(i, estimate, gap)));
+    rows.last_offset = output.state.offset.y;
+    rows.view_h = output.inner_rect.height();
+    output
 }
 
 /// The first row whose bottom is at or below `y`, and that row's top; past the end (a list
@@ -629,22 +737,25 @@ mod tests {
         // One token far wider than the line, made of clusters: e + combining acute, a
         // thumbs-up with a skin tone, a family joined by ZWJs.
         let token: String = "e\u{301}👍🏽x👨\u{200D}👩\u{200D}👧".repeat(12);
-        for face in [Face::Sans, Face::Mono] {
-            for width in [40.0, 57.0, 83.0, 120.0] {
+        // After a space, and right after a word with nothing to break at between them.
+        for (prefix, face) in [
+            ("path ", Face::Sans),
+            ("path ", Face::Mono),
+            ("path", Face::Sans),
+            ("path", Face::Mono),
+        ] {
+            for width in (30..=130).map(|w| w as f32) {
                 let g = frame(&ctx, |ui| {
                     WrapText::new()
-                        .sans("path ", 12.0, TEXT)
+                        .sans(prefix, 12.0, TEXT)
                         .span(token.clone(), face, 12.0, TEXT)
                         .galley(ui, width)
                 });
                 let got = lines(&g);
                 assert!(got.len() > 2, "{face:?} {width}: {got:?}");
                 let all: String = got.concat().split_whitespace().collect();
-                assert_eq!(
-                    all,
-                    format!("path{token}"),
-                    "{face:?} {width}: nothing lost"
-                );
+                let want: String = format!("{prefix}{token}").split_whitespace().collect();
+                assert_eq!(all, want, "{face:?} {width}: nothing lost");
                 for line in &got {
                     assert!(
                         !starts_inside_a_cluster(line),
@@ -653,6 +764,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_word_that_fits_without_its_space_is_not_split() {
+        let ctx = ctx();
+        let (g, w) = frame(&ctx, |ui| {
+            let font = egui::FontId::proportional(12.0);
+            let w = ui
+                .painter()
+                .layout_no_wrap("abcdefgh".to_string(), font, TEXT)
+                .size()
+                .x;
+            // Room for the word, not for the word and its space.
+            (
+                WrapText::new()
+                    .sans("abcdefgh abcdefgh", 12.0, TEXT)
+                    .galley(ui, w + 1.0),
+                w,
+            )
+        });
+        assert!(!g.text().contains('\n'), "{:?} split at {w}", g.text());
+        // Each word whole (at this exact width egui may set the space on a line of its own).
+        let words: Vec<String> = lines(&g).into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(words, ["abcdefgh", "abcdefgh"]);
     }
 
     #[test]
@@ -903,6 +1038,93 @@ mod tests {
         );
     }
 
+    /// One frame of a 400-row list in a 300 px scroll area: rows 40 px tall but for rows
+    /// 100..=110, 200 px; `offset` scrolls it there. Returns each drawn row's screen top and
+    /// the offset after.
+    fn list_frame(
+        ctx: &egui::Context,
+        rows: &mut RowHeights,
+        offset: Option<f32>,
+    ) -> (std::collections::BTreeMap<usize, f32>, f32) {
+        let height = |i: usize| {
+            if (100..=110).contains(&i) {
+                200.0
+            } else {
+                40.0
+            }
+        };
+        frame(ctx, |ui| {
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("anchor_test")
+                .max_height(300.0)
+                .auto_shrink([false, false]);
+            if let Some(o) = offset {
+                area = area.vertical_scroll_offset(o);
+            }
+            let mut tops = std::collections::BTreeMap::new();
+            let out = show_wrapped_rows(
+                ui,
+                area,
+                rows,
+                400,
+                300.0,
+                40.0,
+                4.0,
+                |_, i| height(i),
+                |ui, i| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(300.0, height(i)), egui::Sense::hover());
+                    tops.insert(i, rect.top());
+                    height(i)
+                },
+            );
+            (tops, out.state.offset.y)
+        })
+    }
+
+    #[test]
+    fn the_row_at_the_top_keeps_its_place_as_rows_above_get_measured() {
+        let ctx = ctx();
+        let mut rows = RowHeights::default();
+        let _ = list_frame(&ctx, &mut rows, None);
+        // Jump (a dragged thumb) to row 111: the tall rows just above were never in view.
+        let (tops, _) = list_frame(&ctx, &mut rows, Some(111.0 * 44.0));
+        let (row, y0) = (111, tops[&111]);
+        assert!(rows.heights[109].is_none() && rows.heights[110].is_none());
+        // The next frames measure rows 109 and 110 (200 px each, not the estimate), which
+        // moves row 111 down 320 px in the content; on screen it stays put.
+        let mut seen = list_frame(&ctx, &mut rows, None);
+        for _ in 0..3 {
+            seen = list_frame(&ctx, &mut rows, None);
+        }
+        let (tops, offset) = seen;
+        assert_eq!(
+            rows.heights[109],
+            Some(200.0),
+            "row 109 measured ahead of the view"
+        );
+        let now = tops.get(&row).copied();
+        assert!(
+            now.is_some_and(|y| (y - y0).abs() <= 1.0),
+            "row {row} moved from {y0} to {now:?} as rows above it grew"
+        );
+        // Scroll up 100 px into the tall rows: everything moves by the scroll alone.
+        let r = 113;
+        let y = tops[&r];
+        let _ = list_frame(&ctx, &mut rows, Some(offset - 100.0));
+        let mut tops = list_frame(&ctx, &mut rows, None).0;
+        for _ in 0..3 {
+            tops = list_frame(&ctx, &mut rows, None).0;
+        }
+        let after = tops.get(&r).copied();
+        assert_eq!(
+            after.map(|a| (a - (y + 100.0)).abs() <= 1.0),
+            Some(true),
+            "row {r} was at {y}: 100 px lower is {}, it is at {after:?}",
+            y + 100.0
+        );
+    }
+
     #[test]
     fn rows_in_view_follow_their_heights() {
         let heights = [30.0, 60.0, 30.0, 90.0];
@@ -917,8 +1139,11 @@ mod tests {
         let mut rows = RowHeights::default();
         rows.fit(4, 100.0);
         assert_eq!(rows.total(28.0, 4.0), 4.0 * 28.0 + 12.0);
-        rows.heights[1] = Some(60.0);
-        assert_eq!(rows.total(28.0, 4.0), 3.0 * 28.0 + 60.0 + 12.0);
+        // Unmeasured rows count as the mean of the measured ones.
+        rows.set(1, 60.0);
+        rows.set(2, 20.0);
+        assert_eq!(rows.total(28.0, 4.0), 60.0 + 20.0 + 2.0 * 40.0 + 12.0);
+        assert_eq!(rows.top_of(3, 28.0, 4.0), 40.0 + 60.0 + 20.0 + 12.0);
         // A new width or length measures again.
         rows.fit(4, 120.0);
         assert_eq!(rows.heights, vec![None; 4]);

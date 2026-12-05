@@ -113,6 +113,13 @@ pub(super) fn show_tasks_tab(
         LIST_ROW_H,
         4.0,
         |ui, pos| {
+            row_height(
+                ui,
+                &task_row_text(&input.work.tasks[cache.tasks[pos]]),
+                text_w,
+            )
+        },
+        |ui, pos| {
             let task = &input.work.tasks[cache.tasks[pos]];
             let text = task_row_text(task);
             let height = row_height(ui, &text, text_w);
