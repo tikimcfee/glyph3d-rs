@@ -25,11 +25,15 @@ expectation.
   `FleetSnapshot` and `(FleetMessage, live)` outputs produced by running
   `de85497e`'s `agent_feed::FleetState::apply_line` over each JSONL file.
 
-## How the oracle was generated
+## How the oracle is generated
+Run the committed generator script from anywhere inside the repo:
 ```sh
-git worktree add --detach /tmp/g3d-old-fold de85497e
-# Run a small example binary calling agent_feed::FleetState::apply_line over
-# export_all_hosts.jsonl and export_filtered_workstation.jsonl, serializing
-# `state.snapshot()` and `state.take_messages()` as JSON.
-git worktree remove --force /tmp/g3d-old-fold
+crates/agent-feed/tests/fixtures/parity_de85497e/generate.sh
 ```
+It creates a temporary detached worktree at `de85497e`, runs `agent_feed::FleetState::apply_line`
+over `export_all_hosts.jsonl` and `export_filtered_workstation.jsonl`, writes `expected_all_hosts.json`
+and `expected_filtered_workstation.json`, and removes the temporary worktree.
+
+`native/src/wall/agents.rs::tests::replay_parity_against_de85497e_export_fold_oracle` derives the
+new `manage view --departed` + `agent events` inputs directly from `export_all_hosts.jsonl` and diffs
+both the projected `AgentsSnapshot` and the drained structured message list against the oracle.
