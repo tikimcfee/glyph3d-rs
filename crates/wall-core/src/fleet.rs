@@ -1,7 +1,7 @@
 //! Plain-data fleet work types shared across the wall's docked Fleet panel (`t8`)
 //! and canvas team chips (`t9`), with zero `rmuxai` dependencies in `wall-core`.
 //!
-//! Projected by `native/src/wall/agents/projection.rs` from `agent-manager-core`'s `tasks`
+//! Projected by `crates/wall-agents/src/projection.rs` from `agent-manager-core`'s `tasks`
 //! and `decisions` slices and carried on [`crate::bus::AgentsSnapshot::work`].
 
 use std::collections::BTreeMap;

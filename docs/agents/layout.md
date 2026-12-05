@@ -24,9 +24,11 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05,
   re-exported by `native/src/wall.rs` so `crate::wall::*` keeps resolving; CPU
   modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
-  `GlyphSource` and offscreen goldens). What stays in `native/src/wall/` is
-  `agents` (background `agent-feed` coordinator, compiled under
-  `--no-default-features`); `windowed` adds `app/` (winit event loop joining `Wall`,
+  `GlyphSource` and offscreen goldens). `WallAgents`, the background
+  `agent-feed` coordinator, lives in `crates/wall-agents` (2026-12-05), which
+  `native/src/wall/agents/` re-exports beside the two parts that stay native:
+  the egui Agent View panel bridge (`WallAgentsPanel`, `egui-ui`) and
+  `options_from_launch_config`. In `native/src/wall/`, `windowed` adds `app/` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`: `mod.rs` holds `App`
   and the event dispatch, and `pointer`, `keyboard`, `clipboard`, `lifecycle`,
   `effects`, `control`, `pump`, `frame` and `scripted` one job each,
@@ -132,6 +134,20 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `tools/wall-{relax,fps}.sh`). Must not depend on `winit`, `egui`, the
     engine (`glyph_scene`, `layout`, `repo`), `agents`, `panels`, `ui`,
     `mount` or `app`.
+  - `crates/wall-agents` (2026-12-05) — the wall's `rmuxai` integration,
+    lifted out of `native/src/wall/agents/` and re-exported there:
+    `WallAgents` (`lib.rs`: state, `pump`, `set_visible`, the store and termd
+    sync; `views_host` and `apply_stick_bottom_changes` for a UI host's
+    panel), its `wall-agents-worker` thread (`worker`, `reads`, `feed`,
+    `slices`), `projection` onto the bus and Fleet panel types, `verbs`
+    (decode, parse and validate fleet actions), `exec` (action processes,
+    bounded capture, process groups), `options` and `host`
+    (`WallHostAdapter`). Tests by area in `src/tests/`, most against a stub
+    `agent` CLI. Depends on `agent-feed`, `wall-core`, `term-session`, `log`,
+    `serde_json` and (unix) `libc`: must not depend on a window, GPU, egui,
+    the engine or native's launch config. The egui bridge (`WallAgentsPanel`,
+    whose panel state `App` owns) and `options_from_launch_config` stay in
+    `native/src/wall/agents/`.
 - `crates/definition-engine` (2026-10-31) — the definition engine's core,
   UI-free (the note `definition-engine-root`): a definition-run is a passage,
   the words selected in it (a tap's byte resolves to its word), their

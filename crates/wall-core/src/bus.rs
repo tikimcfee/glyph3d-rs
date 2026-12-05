@@ -154,7 +154,7 @@ pub struct AgentRecord {
     #[serde(default)]
     pub transcript_mtime: Option<u64>,
     /// Manager-computed action offers (`resume`, `revive`, `cleanup`, `logs`, `approve`, `deny`),
-    /// projected by `native/src/wall/agents/projection.rs` from
+    /// projected by `crates/wall-agents/src/projection.rs` from
     /// `agent_manager_core::commands::agent_offers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<crate::fleet::AgentOffers>,

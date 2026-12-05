@@ -34,6 +34,6 @@ It creates a temporary detached worktree at `de85497e`, runs `agent_feed::FleetS
 over `export_all_hosts.jsonl` and `export_filtered_workstation.jsonl`, writes `expected_all_hosts.json`
 and `expected_filtered_workstation.json`, and removes the temporary worktree.
 
-`native/src/wall/agents/tests/projection.rs` (`replay_parity_against_de85497e_export_fold_oracle`) derives the
+`crates/wall-agents/src/tests/projection.rs` (`replay_parity_against_de85497e_export_fold_oracle`) derives the
 new `manage view --departed` + `agent events` inputs directly from `export_all_hosts.jsonl` and diffs
 both the projected `AgentsSnapshot` and the drained structured message list against the oracle.
