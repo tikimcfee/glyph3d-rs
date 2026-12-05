@@ -157,7 +157,10 @@ against `build.toml` that day; `cargo glyph gates` is the live list.)
     places on the wires, `wall.clip.*`: the wires a clip holds run through it
     as a ribbon with tie marks between clips, routed instead of bundled; kept
     in the store and the layout history; placed by a ⌥⇧-drag across wires
-    (a tie line), dragged, turned with ⇧, 2026-12-04), `focus_publish` (the focused agent or
+    (a tie line), dragged, turned with ⇧, 2026-12-04), `team_chips` (an agent
+    team's header shows its members' open tasks from the fleet's work as chips,
+    the lead's first; a click opens the task, `wall.fleet.open tasks <id>`;
+    a team header on screen keeps the tasks wanted, 2026-12-05), `focus_publish` (the focused agent or
     terminal as `agent focus --client wall ...` for a voice bot, off by
     default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
     tinybot's `docs/research/wall-focus-voice-contract.md`),
@@ -1287,15 +1290,16 @@ and the union is not:
   is shared by every engine and every witness but that twin. No golden view
   lays a stop wider than one cell, so their pixels are `tests/tab_stops.rs`'s
   three-field agreement and nothing more.
-- **The terminal wall (`native/src/wall/`) has seven golden views and no
+- **The terminal wall (`native/src/wall/`) has eight golden views and no
   windowed gate** (golden views since 2026-12-03: `wall-split`, `wall-tile`,
   `wall-fullscreen`, `wall-mixed`, `wall-labels`, rendered offscreen by
   `--wall-golden` from fixed `native/fixtures/wall-replay/*.vt` through the
   real `wall.*` verbs, adopted on metal-apple and vulkan-nvidia; `wall-edges`,
   the graph's bundled edges and a message caught in flight, and `wall-clips`,
   a ribbon between two clips with its tie marks and a ghosted pinned clip,
-  since 2026-12-04, adopted on metal-apple). They see the
-  wall's chrome, layout and cells in those seven layouts only: nothing live
+  since 2026-12-04; `wall-chips`, an agent team's header with its members'
+  open tasks as chips, one hovered, since 2026-12-05; adopted on metal-apple).
+  They see the wall's chrome, layout and cells in those eight layouts only: nothing live
   (termd, input, resize timing, the window, egui panels) reaches them. Its crate unit tests
   (`term-cells`, `termd-client`, `glyph-vt`, `glyph-font`, `wall-core`,
   `wall-control`, `agent-feed`, `term-session`) and `native::wall::*` unit/GPU

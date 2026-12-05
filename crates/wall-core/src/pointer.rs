@@ -735,6 +735,12 @@ pub trait PointerHost {
     /// Update or clear the screen-space lasso polygon overlay (`None` clears).
     fn set_lasso(&mut self, _points: Option<&[Point]>) {}
 
+    /// The task a team chip at world point `at` opens (`Some(None)`: a "+N"
+    /// chip, the Tasks tab itself), if a chip is there.
+    fn team_chip_at(&self, _at: Point) -> Option<Option<String>> {
+        None
+    }
+
     /// The clip at world point `at`, if any (`wall.clip.*`).
     fn clip_at(&self, _at: Point) -> Option<String> {
         None
@@ -2327,6 +2333,11 @@ impl WallPointer {
                     host.drop_group(&group, drag.into_group.as_deref(), nest);
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
+                } else if let Some(task) = host.team_chip_at(drag.start_world) {
+                    // A click on a team chip opens its task in the docked Tasks tab.
+                    let mut cmd = vec!["wall.fleet.open".to_owned(), "tasks".to_owned()];
+                    cmd.extend(task);
+                    host.run_command(&cmd);
                 } else {
                     host.bring_group_to_front(&group);
                     let mut cmd = vec!["wall.select".to_owned()];

@@ -14,10 +14,11 @@ use super::camera::WallCamera;
 use super::chrome::{
     push_clip, push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame,
     push_lasso, push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
-    push_selection_outline, push_tie_line, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle,
-    ChromeView, ClipDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle,
-    GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc,
-    NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc, TitleBarDesc,
+    push_selection_outline, push_team_chips, push_tie_line, push_tie_mark, push_title_bar,
+    ChromeFonts, ChromeStyle, ChromeView, ClipDesc, DropPreviewDesc, FullscreenVeilDesc,
+    GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry,
+    MessageFlightDesc, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc,
+    TeamChipDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -272,8 +273,32 @@ pub fn describe_frame_chrome_with_options(
                 focused: group.focused,
                 hovered: group.hovered,
                 level: group.level,
+                title_right: group.chips.first().map(|c| c.rect.min_x as f32),
             },
         );
+        if !group.chips.is_empty() {
+            let chips: Vec<TeamChipDesc<'_>> = group
+                .chips
+                .iter()
+                .map(|c| TeamChipDesc {
+                    rect: to_world_rect(c.rect),
+                    label: &c.label,
+                    text_height: c.text_height as f32,
+                    state: &c.state,
+                    blocked_by_decision: c.blocked_by_decision,
+                    hovered: c.hovered,
+                    full: &c.full,
+                })
+                .collect();
+            push_team_chips(
+                shapes,
+                labels,
+                fonts,
+                view,
+                &chips,
+                group.z as f32 + style.group_header_z_offset + 0.01,
+            );
+        }
     }
 
     // 2. Terminal title bars (always reserving `BAR_BUTTON_ROOM` on the right, matching `WallNames.js`).

@@ -500,6 +500,9 @@ pub struct GroupFrame {
     pub hovered: bool,
     /// How many groups hold it (0 when it is not nested).
     pub level: usize,
+    /// A team group's members' open tasks, as chips in its header
+    /// ([`crate::team_chips`]); empty for any other group.
+    pub chips: Vec<crate::team_chips::TeamChip>,
 }
 
 /// World-space selection outline around a selected terminal.
@@ -780,6 +783,10 @@ struct WallCore {
     hovered_link: Option<(String, HoveredLink)>,
     pending_link_click: Option<(String, Point, String)>,
     last_pointer_screen: Option<Point>,
+    /// Whether a team chip was on screen at the last frame (it keeps the
+    /// fleet's tasks wanted), and the chips drawn then, for the pointer.
+    team_chips_on_screen: bool,
+    drawn_chips: Vec<crate::team_chips::TeamChip>,
     last_pointer_mods: Mods,
     last_map_labels: Vec<(String, ScreenBox)>,
     lasso_screen: Option<Vec<Point>>,
@@ -1609,6 +1616,8 @@ impl WallCore {
             hovered_link: None,
             pending_link_click: None,
             last_pointer_screen: None,
+            team_chips_on_screen: false,
+            drawn_chips: Vec::new(),
             last_pointer_mods: Mods::default(),
             last_map_labels: Vec::new(),
             lasso_screen: None,
@@ -3243,6 +3252,12 @@ impl WallCore {
         // Group frames and headers.
         let groups_view = self.read_groups_view();
         let mut group_frames = Vec::new();
+        let team_work = self.team_work();
+        let pointer_world = self
+            .last_pointer_screen
+            .map(|p| self.model.camera().to_world(p));
+        let mut chips_on_screen = false;
+        let visible_world = self.model.camera().visible_rect();
         for gid in self.groups.ids() {
             let Ok(group) = self.groups.get(&gid) else {
                 continue;
@@ -3288,6 +3303,42 @@ impl WallCore {
             } else {
                 (GROUP_HEADER_STYLE.fill_idle, GROUP_HEADER_STYLE.text_idle)
             };
+            // A team's members' open tasks, as chips after its name.
+            let mut chips = match (group.team.as_deref(), &team_work) {
+                (Some(lead), Some((plans, agent_of, open))) => {
+                    let lone = crate::teams::TeamPlan {
+                        lead: lead.to_string(),
+                        cells: Vec::new(),
+                        level: 1,
+                    };
+                    let plan = plans.iter().find(|p| p.lead == lead).unwrap_or(&lone);
+                    let members =
+                        crate::team_chips::members(plan, &|t: &str| agent_of.get(t).cloned());
+                    let owners = crate::team_chips::team_tasks(&members, open);
+                    crate::team_chips::layout(
+                        &crate::team_chips::ChipRoom {
+                            header: header_rect,
+                            name_right: header_layout.text_left
+                                + unit_w * header_layout.line_height,
+                            zoom,
+                            char_unit: self.char_widths.title_unit_width,
+                        },
+                        &owners,
+                    )
+                }
+                _ => Vec::new(),
+            };
+            if let Some(p) = pointer_world {
+                for c in &mut chips {
+                    c.hovered = c.contains(p);
+                }
+            }
+            // A team's header on screen is where its chips show: it wants the
+            // fleet's tasks (with none yet there are no chips to count, so
+            // the header is what counts).
+            chips_on_screen |= group.team.is_some()
+                && !self.fullscreen.active()
+                && header_rect.overlaps(&visible_world);
             group_frames.push(GroupFrame {
                 id: gid.clone(),
                 name,
@@ -3303,9 +3354,16 @@ impl WallCore {
                 focused,
                 hovered,
                 level: self.groups.nest_level(&gid),
+                chips,
             });
         }
         group_frames.sort_by(|a, b| a.z.total_cmp(&b.z));
+        // A team chip on screen is showing work: it keeps the tasks wanted.
+        self.team_chips_on_screen = chips_on_screen;
+        self.drawn_chips = group_frames
+            .iter()
+            .flat_map(|g| g.chips.iter().cloned())
+            .collect();
 
         // Update title bars and map labels for all shown terminals.
         let mut title_meta: HashMap<String, (String, Option<String>, Option<AgentStatus>, String)> =
@@ -4177,6 +4235,73 @@ impl WallCore {
             drawn: self.drawn_wires.0.clone(),
             spacing: self.drawn_wires.1,
         }
+    }
+
+    /// What team chips read: the teams the graph plans, the agent each
+    /// terminal shows, and every owner's open tasks; `None` when no group is
+    /// a team or no task is open (nothing to plan).
+    #[expect(
+        clippy::type_complexity,
+        reason = "three parts read together once per frame"
+    )]
+    fn team_work(
+        &self,
+    ) -> Option<(
+        Vec<crate::teams::TeamPlan>,
+        HashMap<String, String>,
+        BTreeMap<String, Vec<crate::team_chips::ChipTask>>,
+    )> {
+        let open = self.open_tasks_by_owner();
+        let any_team = self
+            .groups
+            .ids()
+            .iter()
+            .any(|g| self.groups.group(g).is_some_and(|x| x.team.is_some()));
+        if open.is_empty() || !any_team {
+            return None;
+        }
+        let view = self.graph_view();
+        let depth = GroupConfig::from(self.model.config()).nest_depth;
+        let plans = crate::teams::plan(&view, depth);
+        let agent_of = view
+            .nodes
+            .iter()
+            .filter(|n| n.agent)
+            .filter_map(|n| n.terminal.clone().map(|t| (t, n.id.clone())))
+            .collect();
+        Some((plans, agent_of, open))
+    }
+
+    /// Every owner's open tasks, as team chips show them, from the fleet's
+    /// work on the bus snapshot (the last known, when the feed is stale).
+    fn open_tasks_by_owner(&self) -> BTreeMap<String, Vec<crate::team_chips::ChipTask>> {
+        let Some(work) = self.bus.as_ref().map(|s| &s.work) else {
+            return BTreeMap::new();
+        };
+        work.open_tasks_by_owner()
+            .into_iter()
+            .map(|(owner, tasks)| {
+                let chips = tasks
+                    .into_iter()
+                    .map(|t| crate::team_chips::ChipTask {
+                        id: t.id.clone(),
+                        title: t.title.clone(),
+                        state: t.state.clone(),
+                        blocked_by_decision: t.blocked_by_decision,
+                    })
+                    .collect();
+                (owner.to_string(), chips)
+            })
+            .collect()
+    }
+
+    /// The task a team chip at world point `at` opens (`Some(None)` for a
+    /// "+N" chip), if one is there.
+    fn team_chip_at(&self, at: Point) -> Option<Option<String>> {
+        self.drawn_chips
+            .iter()
+            .find(|c| c.contains(at))
+            .map(|c| c.task_id.clone())
     }
 
     /// The wall's group tree as edge routing reads it: every group and its
@@ -6053,6 +6178,10 @@ impl PointerHost for PointerBridge<'_, '_> {
     fn set_lasso(&mut self, points: Option<&[Point]>) {
         self.router.context.lasso_screen = points.map(|pts| pts.to_vec());
         self.router.context.model.notify_changed();
+    }
+
+    fn team_chip_at(&self, at: Point) -> Option<Option<String>> {
+        self.router.context.team_chip_at(at)
     }
 
     fn clip_at(&self, at: Point) -> Option<String> {
@@ -8111,19 +8240,11 @@ impl Wall {
         }
     }
 
-    /// Whether any agent team group is currently on the wall (team chips show fleet work).
-    ///
-    /// TODO(monolith1-t9): currently checks whether any team group exists in the store rather
-    /// than whether a team chip is actually visible on screen; `t9` will replace/narrow this
-    /// with real viewport/zoom chip visibility.
+    /// Whether a team's header was on screen at the last frame: where its
+    /// chips show the fleet's tasks, so the tasks are wanted. A team scrolled
+    /// off screen, or not drawn (fullscreen), does not keep them wanted.
     pub fn has_team_chips(&self) -> bool {
-        self.router
-            .context
-            .model
-            .store()
-            .groups()
-            .values()
-            .any(|g| g.team.is_some())
+        self.router.context.team_chips_on_screen
     }
 
     /// Diagnostic reason paired with [`Self::bus_snapshot`] when rmuxai is unavailable.

@@ -646,6 +646,8 @@ pub struct GroupFrameDesc<'a> {
     /// How many groups hold this one (0 when it is not nested): each level's
     /// backdrop is a shade lighter than the one it sits in.
     pub level: usize,
+    /// Where the title must end, world x: a team's chips start there.
+    pub title_right: Option<f32>,
 }
 
 /// How much lighter, per sRGB channel, each nested level's backdrop is.
@@ -731,7 +733,10 @@ pub fn push_group_frame(
         // `GroupFrame.js` passes `minTextPx: 0`, so a group header always shrinks
         // its title to fit rather than handing off to a map label.
         let inset = bar_h * style.title_text_inset;
-        let room = (header_rect.width() - 2.0 * inset).max(0.0);
+        let right = desc
+            .title_right
+            .map_or(header_rect.max.x, |r| r.min(header_rect.max.x));
+        let room = (right - header_rect.min.x - 2.0 * inset).max(0.0);
         let natural_h = bar_h * style.title_text_fraction;
         let full_w = measure_label_width(
             fonts.metrics,
@@ -782,6 +787,111 @@ pub fn build_group_frame(
     let mut labels = Vec::with_capacity(1);
     let layout = push_group_frame(&mut shapes, &mut labels, fonts, style, view, desc);
     (layout, shapes, labels)
+}
+
+// ── 2b. Team chips (`wall_core::team_chips`, 2026-12-05) ─────────────────────
+
+/// One team chip as chrome draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TeamChipDesc<'a> {
+    pub rect: WorldRect,
+    /// Its text (empty: a bare pill) and that text's world height.
+    pub label: &'a str,
+    pub text_height: f32,
+    /// The task's state (`open`, `in_progress`, `review`, `green`, `blocked`;
+    /// empty for the "+N" chip).
+    pub state: &'a str,
+    pub blocked_by_decision: bool,
+    /// Hovered: its `full` title is shown above it.
+    pub hovered: bool,
+    pub full: &'a str,
+}
+
+/// A chip's fill for a task state.
+pub fn team_chip_fill(state: &str) -> [f32; 4] {
+    match state {
+        "open" => [0.36, 0.42, 0.52, 0.95],
+        "in_progress" => [0.24, 0.45, 0.80, 0.95],
+        "review" => [0.52, 0.36, 0.80, 0.95],
+        "green" => [0.24, 0.62, 0.38, 0.95],
+        "blocked" => [0.78, 0.30, 0.28, 0.95],
+        _ => [0.30, 0.32, 0.36, 0.9],
+    }
+}
+
+/// Append a team header's chips: a rounded pill per chip, filled by its
+/// task's state, its label, an amber dot when it waits on a decision, and the
+/// full title above a hovered one.
+pub fn push_team_chips(
+    shapes: &mut Vec<Shape>,
+    labels: &mut Vec<Label<'static>>,
+    fonts: &mut ChromeFonts<'_>,
+    view: ChromeView,
+    chips: &[TeamChipDesc<'_>],
+    z: f32,
+) {
+    for c in chips {
+        shapes.push(Shape::Rect(RectShape {
+            rect: c.rect,
+            z,
+            fill: Some(team_chip_fill(c.state)),
+            stroke: c.hovered.then_some([0.95, 0.97, 1.0, 0.9]),
+            stroke_px: view.phys_px(1.0),
+            dash: DashStyle::SOLID,
+            corner_radius_px: view.phys_px(4.0),
+            corners: Corners::ALL,
+        }));
+        if !c.label.is_empty() && c.text_height > 0.0 {
+            let pad = (c.rect.height() - c.text_height) * 0.5;
+            labels.push(
+                Label::new(
+                    c.label.to_string(),
+                    Vec2::new(
+                        c.rect.min.x + pad.max(c.rect.height() * 0.2),
+                        c.rect.center().y + 0.5 * c.text_height,
+                    ),
+                    LabelHeight::World(c.text_height),
+                    [0.97, 0.98, 1.0, 1.0],
+                    z + 0.002,
+                )
+                .with_clip(c.rect),
+            );
+        }
+        if c.blocked_by_decision {
+            shapes.push(Shape::Dot(DotShape {
+                center: Vec2::new(c.rect.max.x, c.rect.max.y),
+                z: z + 0.003,
+                color: [0.98, 0.74, 0.24, 1.0],
+                radius_px: view.phys_px(3.0),
+            }));
+        }
+        if c.hovered && !c.full.is_empty() {
+            // The full title in a pill just above the chip.
+            let h = c.rect.height().max(c.text_height);
+            let text_h = h * 0.62;
+            let w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, c.full, text_h)
+                + h * 0.8;
+            let min = Vec2::new(c.rect.min.x, c.rect.max.y + h * 0.25);
+            let tip = WorldRect::new(min, min + Vec2::new(w, h));
+            shapes.push(Shape::Rect(RectShape {
+                rect: tip,
+                z: z + 0.01,
+                fill: Some([0.10, 0.11, 0.14, 0.96]),
+                stroke: Some([0.55, 0.60, 0.70, 0.9]),
+                stroke_px: view.phys_px(1.0),
+                dash: DashStyle::SOLID,
+                corner_radius_px: view.phys_px(4.0),
+                corners: Corners::ALL,
+            }));
+            labels.push(Label::new(
+                c.full.to_string(),
+                Vec2::new(tip.min.x + h * 0.4, tip.center().y + 0.5 * text_h),
+                LabelHeight::World(text_h),
+                [0.95, 0.96, 0.98, 1.0],
+                z + 0.012,
+            ));
+        }
+    }
 }
 
 // ── 3. Selection Outline (`wall/SelectionOverlay.js`) ─────────────────────────
@@ -2344,6 +2454,7 @@ pub fn build_chrome_pattern_scene(
                 focused: true,
                 hovered: false,
                 level: 0,
+                title_right: None,
             },
         );
         include(g.full_rect);
@@ -2363,6 +2474,7 @@ pub fn build_chrome_pattern_scene(
                 focused: false,
                 hovered: false,
                 level: 0,
+                title_right: None,
             },
         );
         include(g.full_rect);
@@ -2382,6 +2494,7 @@ pub fn build_chrome_pattern_scene(
                 focused: false,
                 hovered: true,
                 level: 0,
+                title_right: None,
             },
         );
         include(g.full_rect);
@@ -2723,6 +2836,50 @@ mod tests {
     }
 
     #[test]
+    fn team_chips_draw_a_pill_per_chip_a_label_a_decision_dot_and_a_hover_title() {
+        let (metrics, mut atlas, family) = load_test_atlas();
+        let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+        let view = ChromeView::new(20.0, 2.0);
+        let chip = |label, state, blocked, hovered| TeamChipDesc {
+            rect: WorldRect::new(Vec2::new(0.0, 0.0), Vec2::new(4.0, 1.0)),
+            label,
+            text_height: 0.6,
+            state,
+            blocked_by_decision: blocked,
+            hovered,
+            full: "plan the release · lead@m2 (review)",
+        };
+        let (mut shapes, mut labels) = (Vec::new(), Vec::new());
+        push_team_chips(
+            &mut shapes,
+            &mut labels,
+            &mut fonts,
+            view,
+            &[chip("plan", "review", false, false)],
+            5.0,
+        );
+        assert_eq!((shapes.len(), labels.len()), (1, 1));
+        let Shape::Rect(pill) = &shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
+        assert_eq!(pill.fill, Some(team_chip_fill("review")));
+        assert_ne!(team_chip_fill("review"), team_chip_fill("blocked"));
+        let (mut shapes, mut labels) = (Vec::new(), Vec::new());
+        push_team_chips(
+            &mut shapes,
+            &mut labels,
+            &mut fonts,
+            view,
+            &[chip("", "blocked", true, true)],
+            5.0,
+        );
+        // Pill, decision dot, hover pill; only the hover title is text.
+        assert_eq!((shapes.len(), labels.len()), (3, 1));
+        assert!(matches!(shapes[1], Shape::Dot(_)));
+        assert_eq!(labels[0].text, "plan the release · lead@m2 (review)");
+    }
+
+    #[test]
     fn title_bar_scales_with_retina_shrinks_text_and_splits_agent_status() {
         let (metrics, mut atlas, family) = load_test_atlas();
         let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
@@ -2786,6 +2943,7 @@ mod tests {
                 focused: true,
                 hovered: false,
                 level: 0,
+                title_right: None,
             },
         );
         assert!(gf.header_rect.min.y >= gf.backdrop_rect.max.y - 1e-5);

@@ -70,10 +70,13 @@ pub enum WallGoldenScene {
     /// Clips (`wall.clip.*`): three crossing wires gathered by two clips into
     /// a ribbon with tie marks along it, and a pinned clip holding nothing.
     Clips,
+    /// Team chips (monolith1-t9): an agent team's header showing its members'
+    /// open tasks, a chip per state, one blocked on a decision, one hovered.
+    Chips,
 }
 
 impl WallGoldenScene {
-    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`, `edges`, `clips`).
+    /// Parse a CLI scene name (`split`, `tile`, `fullscreen`, `mixed`, `labels`, `edges`, `clips`, `chips`).
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
             "split" => Ok(Self::Split),
@@ -83,8 +86,9 @@ impl WallGoldenScene {
             "labels" => Ok(Self::Labels),
             "edges" => Ok(Self::Edges),
             "clips" => Ok(Self::Clips),
+            "chips" => Ok(Self::Chips),
             other => Err(format!(
-                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels, edges, clips)"
+                "unknown --wall-golden scene '{other}' (expected one of: split, tile, fullscreen, mixed, labels, edges, clips, chips)"
             )),
         }
     }
@@ -99,6 +103,7 @@ impl WallGoldenScene {
             Self::Labels => "labels",
             Self::Edges => "edges",
             Self::Clips => "clips",
+            Self::Chips => "chips",
         }
     }
 }
@@ -295,6 +300,11 @@ fn build_scene(
             TermFixture::load("t5", "prompt", "zsh-prompt.vt", 44, 12),
             TermFixture::load("t6", "shell", "zsh-prompt.vt", 44, 12),
         ],
+        WallGoldenScene::Chips => vec![
+            TermFixture::load("gx-lead", "lead", "zsh-prompt.vt", 60, 14),
+            TermFixture::load("gx-ui", "ui", "vim-rust.vt", 60, 14),
+            TermFixture::load("gx-db", "db", "git-diff.vt", 60, 14),
+        ],
         WallGoldenScene::Clips => vec![
             TermFixture::load("t1", "files", "ls-color.vt", 40, 10),
             TermFixture::load("t2", "graph", "git-log-graph.vt", 40, 10),
@@ -411,6 +421,51 @@ fn build_scene(
             run_ok(&mut wall, "wall.focus t6");
             run_ok(&mut wall, "wall.fit");
         }
+        WallGoldenScene::Chips => {
+            use wall_core::bus::{AgentRecord, AgentsSnapshot};
+            use wall_core::fleet::{FleetTask, FleetWork};
+            let agent = |name: &str, parent: &str| AgentRecord {
+                name: name.to_owned(),
+                host: Some("golden".to_owned()),
+                parent: parent.to_owned(),
+                live: true,
+                status: Some("idle".to_owned()),
+                ..AgentRecord::default()
+            };
+            let task = |id: &str, title: &str, state: &str, owner: &str, blocked: bool| FleetTask {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                state: state.to_owned(),
+                owner: format!("{owner}@golden"),
+                blocked_by_decision: blocked,
+                ..FleetTask::default()
+            };
+            wall.set_bus_snapshot(
+                Some(AgentsSnapshot {
+                    gen: 1,
+                    host: Some("golden".to_owned()),
+                    agents: vec![agent("lead", ""), agent("ui", "lead"), agent("db", "lead")],
+                    work: FleetWork {
+                        tasks_host: "golden".to_owned(),
+                        tasks: vec![
+                            task("t-1", "plan the release", "in_progress", "lead", false),
+                            task("t-2", "pick a theme", "blocked", "lead", true),
+                            task("t-3", "menu fix", "review", "ui", false),
+                            task("t-4", "panel tests", "open", "ui", false),
+                            task("t-5", "migrate the schema", "green", "db", false),
+                        ],
+                        known: true,
+                        ..FleetWork::default()
+                    },
+                    ..AgentsSnapshot::default()
+                }),
+                "",
+            );
+            run_ok(&mut wall, "wall.agents.teams on");
+            settle_resizes(&mut wall, &mut fixtures);
+            run_ok(&mut wall, "wall.focus gx-lead");
+            run_ok(&mut wall, "wall.fit");
+        }
         WallGoldenScene::Clips => {
             // Three on the left, three on the right, each wire crossing the others.
             let first = wall.model().terminal_rect("t1").expect("placed");
@@ -506,6 +561,31 @@ fn build_scene(
         wall.set_now_ms(t0 + 10_000.0);
         run_ok(&mut wall, "wall.graph.message t1 t5 review the menu fix");
         wall.set_now_ms(t0 + 10_000.0 + wall_core::graph::TRAVEL_MS * 0.5);
+    }
+    if scene == WallGoldenScene::Chips {
+        // The pointer over the review chip: its full title shows above it.
+        let frame = wall.frame();
+        let chip = frame
+            .groups
+            .iter()
+            .flat_map(|g| g.chips.iter())
+            .find(|c| c.task_id.as_deref() == Some("t-3"))
+            .map(|c| c.rect);
+        if let Some(r) = chip {
+            let at = wall.camera().to_screen(r.centre());
+            wall.pointer_move(
+                &wall_core::pointer::PointerEvent {
+                    x: at.x,
+                    y: at.y,
+                    button: None,
+                    buttons: wall_core::pointer::Buttons::NONE,
+                    mods: wall_core::input::Mods::default(),
+                    pointer_id: 1,
+                    time_ms: 0.0,
+                },
+                &wall_core::wall::NoScreens,
+            );
+        }
     }
     if scene == WallGoldenScene::Labels {
         // Zoom to medium overview where every 50-col terminal is ~130 px wide
@@ -677,6 +757,7 @@ mod tests {
             ("labels", WallGoldenScene::Labels),
             ("edges", WallGoldenScene::Edges),
             ("clips", WallGoldenScene::Clips),
+            ("chips", WallGoldenScene::Chips),
         ] {
             assert_eq!(WallGoldenScene::parse(name), Ok(want));
             assert_eq!(want.as_str(), name);
@@ -696,6 +777,7 @@ mod tests {
             WallGoldenScene::Labels,
             WallGoldenScene::Edges,
             WallGoldenScene::Clips,
+            WallGoldenScene::Chips,
         ] {
             let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
             let frame = wall.frame();
@@ -785,6 +867,21 @@ mod tests {
                 };
                 let unbundled = (y_at(&straight(top)) - y_at(&straight(bottom))).abs();
                 assert!(trunk < 0.25 * unbundled, "{trunk} bundled vs {unbundled}");
+            }
+            if scene == WallGoldenScene::Chips {
+                let chips: Vec<_> = frame.groups.iter().flat_map(|g| g.chips.iter()).collect();
+                let ids: Vec<_> = chips.iter().filter_map(|c| c.task_id.as_deref()).collect();
+                // The lead's first, then each member's in its team's cell order.
+                assert_eq!(&ids[..2], ["t-1", "t-2"], "{chips:?}");
+                let mut all = ids.clone();
+                all.sort_unstable();
+                assert_eq!(all, ["t-1", "t-2", "t-3", "t-4", "t-5"]);
+                assert!(
+                    chips.iter().all(|c| !c.label.is_empty()),
+                    "readable at this zoom"
+                );
+                assert!(chips.iter().any(|c| c.hovered), "one hovered");
+                assert!(chips[1].blocked_by_decision);
             }
             if scene == WallGoldenScene::Clips {
                 let live: Vec<_> = frame.clips.iter().filter(|c| !c.bar.ghosted).collect();

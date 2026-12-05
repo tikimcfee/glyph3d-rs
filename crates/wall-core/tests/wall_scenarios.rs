@@ -7498,6 +7498,102 @@ fn team_group(h: &Harness, lead: &str) -> Option<String> {
     h.wall.groups().team_of(&format!("{lead}@host-a"))
 }
 
+fn fleet_task(id: &str, title: &str, state: &str, owner: &str) -> wall_core::fleet::FleetTask {
+    wall_core::fleet::FleetTask {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        state: state.to_owned(),
+        owner: owner.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// A team's header shows its members' open tasks as chips (monolith1-t9):
+/// the lead's first, a closed task or a non-member's left out; a click opens
+/// the task in the docked Tasks tab; the team on screen keeps the tasks
+/// wanted, off screen it does not; an agent leaving the team takes its
+/// chips with it.
+#[test]
+fn a_teams_header_shows_its_members_open_tasks_as_chips() {
+    let mut h = Harness::new();
+    for name in ["lead", "ui", "solo"] {
+        appear_agent(&mut h, name);
+    }
+    let fleet = [("lead", ""), ("ui", "lead"), ("solo", "")];
+    let work = |fleet: &[(&str, &str)]| {
+        let mut snap = team_fleet(fleet);
+        snap.work = wall_core::fleet::FleetWork {
+            tasks_host: "host-a".to_owned(),
+            tasks: vec![
+                fleet_task("t-3", "menu fix", "review", "ui@host-a"),
+                fleet_task("t-1", "plan the release", "in_progress", "lead@host-a"),
+                fleet_task("t-2", "old work", "done", "lead@host-a"),
+                fleet_task("t-9", "solo's own", "open", "solo@host-a"),
+            ],
+            known: true,
+            ..Default::default()
+        };
+        snap
+    };
+    h.wall.set_bus_snapshot(Some(work(&fleet)), "");
+    h.pump();
+    h.run_ok("wall.agents.teams on");
+    h.run_ok("wall.fit");
+    h.settle();
+    let lead_g = team_group(&h, "lead").expect("lead's team");
+    let frame = h.frame();
+    let g = frame.groups.iter().find(|g| g.id == lead_g).unwrap();
+    let ids: Vec<&str> = g
+        .chips
+        .iter()
+        .filter_map(|c| c.task_id.as_deref())
+        .collect();
+    assert_eq!(
+        ids,
+        ["t-1", "t-3"],
+        "the lead's first; done and non-members left out"
+    );
+    assert!(h.wall.has_team_chips(), "on screen: the tasks are wanted");
+    // A click on a chip opens its task in the docked Tasks tab.
+    let chip = g.chips[1].rect;
+    h.click_world(rect_center(chip), MODS_NONE);
+    let panel = h.wall.fleet_panel();
+    assert!(
+        panel.open && panel.selected.as_deref() == Some("t-3"),
+        "{panel:?}"
+    );
+    // Hovered, it says what it is in full.
+    let s = h.screen_pt(rect_center(chip));
+    let hover = h.ptr(s, None, Buttons::NONE, MODS_NONE);
+    h.wall.pointer_move(&hover, &h.screens);
+    let frame = h.frame();
+    let g = frame.groups.iter().find(|g| g.id == lead_g).unwrap();
+    assert!(g.chips[1].hovered && g.chips[1].full.contains("menu fix"));
+    // ui leaves the team (the fleet no longer says lead spawned it): its
+    // chip goes from the header on the next frame.
+    let parted = [("lead", ""), ("ui", ""), ("solo", "")];
+    h.wall.set_bus_snapshot(Some(work(&parted)), "");
+    h.pump();
+    let frame = h.frame();
+    let g = frame
+        .groups
+        .iter()
+        .find(|g| g.id == lead_g)
+        .expect("a team keeps its group");
+    let ids: Vec<&str> = g
+        .chips
+        .iter()
+        .filter_map(|c| c.task_id.as_deref())
+        .collect();
+    assert_eq!(ids, ["t-1"], "ui's left with it");
+    // Off screen, the team keeps nothing wanted.
+    // (Zoomed far in at the viewport's corner, the team's header is off it.)
+    h.wall.pinch(1.0, 1.0, 60.0);
+    h.settle();
+    let _ = h.frame();
+    assert!(!h.wall.has_team_chips(), "off screen: not wanted");
+}
+
 /// Agent teams (Ivan, 2026-12-04): turned on, the agents already running are
 /// grouped by who spawned whom, the lead's terminal first and a sub-team one
 /// nested cell, each placing the lead's step. A newly spawned agent joins its
