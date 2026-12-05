@@ -152,7 +152,8 @@ The full map, with each crate's history and contracts, is
     `seated_rows`). `glyph-scene-data`, `glyph-config` (bare) and
     `glyph-scene-graph` only: no wgpu, winit, egui, clap, bevy, scene, layout
     engine, repo, spatial_scene or agents.
-  - `agent-scene`: Agent Carrel & 3D spatial scene (`revision`, `spatial_scene`, `agent_transcript` events/types); no wgpu, winit, egui, clap, layout, library, scene, cli or wall.
+  - `agent-scene`: Agent Carrel & 3D spatial scene (`revision`, `spatial_scene`, `agent_transcript` events/types and `AgentCli`); no wgpu, winit, egui, clap, layout, library, scene, cli or wall.
+  - `glyph-engine`: the glyph engine (`glyph_scene`, `scene`, `layout_stack`, `repo`, `relayout`, `text_scene`, `staging`, `ops`, `build_scene*`, `offscreen` under `wgpu`); no cli, launch_config, winit, egui or wall.
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
     dependencies: no emulator, socket, window or GPU.

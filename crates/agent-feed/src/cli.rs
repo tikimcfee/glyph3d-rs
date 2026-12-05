@@ -1,7 +1,7 @@
 //! Locating and invoking rmuxai's `agent` CLI (`~/.local/bin/agent` or `PATH`), writing optional
 //! `--backend-config` session-directory overrides, and parsing RFC 3339 timestamps.
 //!
-//! Mirrors `native/src/agent_transcript/agent_cli.rs` and `native/src/launch_config.rs` without
+//! Mirrors `crates/agent-scene/src/agent_transcript/agent_cli.rs` and `native/src/launch_config.rs` without
 //! depending on the `native` crate, while also falling back to `~/.local/bin/agent` when a GUI
 //! process is launched without `~/.local/bin` on `PATH`.
 

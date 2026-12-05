@@ -11,7 +11,7 @@ use super::instance::{FrameUniform, GroupRow, Params};
 use super::mesh::MeshInstance;
 
 /// `struct Env` in environment.wgsl: two mat4 then eleven vec4, 304 B. Pinned
-/// on both sides — here and in `native/tests/wgsl.rs` (naga's span).
+/// on both sides — here and in `crates/glyph-engine/tests/wgsl.rs` (naga's span).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct EnvUniform {
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn env_uniform_is_304_bytes() {
         // Two mat4 (128) + eleven vec4 (176); naga's span for `struct Env`
-        // is pinned to the same figure in native/tests/wgsl.rs.
+        // is pinned to the same figure in crates/glyph-engine/tests/wgsl.rs.
         assert_eq!(std::mem::size_of::<EnvUniform>(), 304);
     }
 

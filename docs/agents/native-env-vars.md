@@ -16,8 +16,10 @@ Moved out of `native/AGENTS.md` on 2026-12-05 (t37), unchanged, the terminal wal
   fps unprofiled and 326-327 profiled (2026-10-24; the run is GPU-bound).
 - `GLYPH_TRACE=<filter>` — the load path's span instrument: `repo.{walk,backend,verify,views,layout,staged,segments}` and
   `hyper.{pass1,pass2,emoji_tints,pass2.blocks}`, printed on span CLOSE with busy/idle times. The filter is a tracing EnvFilter string (fallback
-  `RUST_LOG`; unset = off, one atomic per span). `glyph3d_native=info`
-  is the useful setting — a bare `info` also admits wgpu's own
+  `RUST_LOG`; unset = off, one atomic per span).
+  `glyph_engine=info,glyph_layout=info` is the useful setting (the `repo.*`
+  spans are `glyph-engine`'s since F6, the walk's and `hyper.*` are
+  `glyph-layout`'s since F3, 2026-12-05) — a bare `info` also admits wgpu's own
   tracing records, which is loud. The spans mirror the
   LoadStats Instant boundaries exactly so the two can be
   cross-checked; the prints stay the presentation contract.

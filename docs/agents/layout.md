@@ -3,6 +3,9 @@
 Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24 KB some agents read; it is the full map, as canonical as the root file. Section names cited across the tree (§ Layout, § Build, § The tool, § Tools, § What the checks actually do, § Earning a green, § Fences, § Vocabulary) live in `docs/agents/`: see root `AGENTS.md` § Reference.
 
 - `native/` — the pure-Rust renderer and layout engine binary (`glyph3d-native`).
+  The engine itself (the scene, layout stacks, repo loads, relayout, staging,
+  the op stream, the scene builders, the offscreen driver) lives in
+  `crates/glyph-engine` (2026-12-05), which `native/src/lib.rs` re-exports.
   Features sub-200ms repo loading (`HyperLayout`) and modularized Slug WGSL rendering.
   The wgpu renderer is the `wgpu` cargo feature (2026-10-31) and the window
   (`native/src/windowed/`, winit) the `windowed` one (2026-10-26), which
@@ -85,7 +88,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `crates/glyph-scene-graph` (2026-10-10) is the transform tree: pooled nodes
   behind generation handles, CPU depth-first topology, dirty marks, and a
   CPU resolve of world transforms over the dirty depth-first ranges; every
-  group row is a node of it (`native/src/glyph_scene/nodes.rs`), whose
+  group row is a node of it (`crates/glyph-engine/src/glyph_scene/nodes.rs`), whose
   flush rebuilds the resolved nodes' group rows and uploads the ones that
   changed (the library's page faces and regions follow the same way). The
   default (Derived) frame dispatches no compute since 2026-10-26: the
@@ -156,7 +159,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `place_views`), `hyper_oracle` and `fixture` (the oracle tooling the
     `reference-port` and `hyper-oracle` gates invoke through `native`'s CLI).
     Re-exported by `native` as `crate::layout`, `crate::layout_hyper`,
-    `crate::hyper_oracle`, `crate::fixture`, and through `native/src/repo.rs`
+    `crate::hyper_oracle`, `crate::fixture`, and through `glyph-engine`'s `repo.rs`
     (which keeps the `RepoLoad`/`load_repo*`/`into_staged` orchestration
     alongside `LayoutController` and `StagedText`). Pure host crate — no `wgpu`
     feature (`glyph-gpu` is bare host-side `budget` only); `clap` `ValueEnum`
@@ -189,10 +192,33 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `glyph-config` (bare), `bevy_ecs`, `bevy_transform`, `glam`, `log`,
     `serde`, and `serde_json`. Must not depend on `wgpu`, `winit`, `egui`,
     `clap`, `glyph-layout`, `glyph-library`, `glyph_scene`, `layout_stack`,
-    `cli`, `launch_config`, or wall crates. `agent_transcript/agent_cli.rs`
-    (launch-config adapter) and `agent_transcript/staging.rs` (builds
-    `LayoutController` + `StagedText`, moving to `glyph-engine` in F6), plus
-    their 8 tests, stay in `native/src/agent_transcript/`.
+    `cli`, `launch_config`, or wall crates. Since F6 (2026-12-05) it also
+    holds `agent_transcript::agent_cli` (`AgentCli`, `home_dir`) and
+    `load_session`; the launch-config constructor stays native
+    (`agent_transcript::agent_cli_from_launch_config`), and
+    `agent_transcript/staging.rs` (builds `LayoutController` + `StagedText`)
+    and the 8 tests over it and `agent_cli` are `glyph-engine`'s.
+  - `crates/glyph-engine` (2026-12-05) — the glyph engine, lifted out of
+    `native/src/` and re-exported by `native/src/lib.rs`: `glyph_scene/`
+    (the 3D glyph scene: setup, pipelines, render, frame, cull, picks,
+    nodes, faces, regions, library, environment, interaction), `scene`
+    (`SceneLike`, `DemoScene`, `SceneRenderer` under `wgpu`), `layout_stack/`
+    (`LayoutController`), `repo` (load orchestration), `relayout`,
+    `text_scene` (`StagedText`), `staging` (agent sessions staged as an
+    Agent Carrel), `ops` (`Op`, `apply_op`: the scripted op stream, which
+    native's `cli` parses and re-exports), the scene builders (`SceneChoice`,
+    `SceneLoad`, `Prefetch`, `SceneCullOptions`, `build_scene*`,
+    `build_text_scene`) and, under its `wgpu` feature, `offscreen`. Its
+    shaders are `crates/glyph-engine/shaders/{composite,cull,environment,
+    library_regions,mesh,quad_field}.wgsl` (validated by
+    `crates/glyph-engine/tests/wgsl.rs`). Tests: the modules' own,
+    `transcript_tests` (staging and `agent_cli` over the vendored rmuxai
+    corpus) and `library_witness` (`glyph-library` bit-exact against
+    `SpatialScene`). Depends on `agent-scene`, the glyph foundation crates,
+    `glyph-library`, `glyph-scene-graph`, `glyph-field(-derived)`, bevy;
+    `wgpu` only behind its feature, so native's bare build holds the
+    engine's host side. Must not depend on native (`cli`, `launch_config`,
+    `windowed`, `launcher`), the wall crates, winit or egui.
   - `crates/wall-render` — the terminal wall's render set, lifted out of
     `native/src/wall/` and re-exported by `native/src/wall.rs`: CPU modules
     (`camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji
