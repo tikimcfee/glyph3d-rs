@@ -7120,6 +7120,11 @@ impl Wall {
             };
             self.pointer.cancel_active(&mut bridge);
         }
+        // A gesture put back is a step like any (the layout may have been
+        // recorded mid-gesture).
+        self.router
+            .context
+            .record_layout("pointer gesture cancelled", Source::Input);
         self.router.context.model.set_hovered(None);
         self.router.context.set_hovered_group(None);
         self.router.context.set_hovered_label(None);
@@ -7165,6 +7170,9 @@ impl Wall {
             };
             self.pointer.on_cancel(&mut bridge, event);
         }
+        self.router
+            .context
+            .record_layout("pointer gesture cancelled", Source::Input);
         self.router.context.set_hovered_group(None);
         self.router.context.set_hovered_label(None);
         self.router.context.set_hovered_link(None);

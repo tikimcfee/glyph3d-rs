@@ -539,6 +539,10 @@ pub enum GestureKind {
     Clip,
 }
 
+/// How far from a clip's centre, in screen px, a Shift-drag's pointer must be
+/// before it turns the clip: nearer, its direction from the centre is noise.
+const CLIP_TURN_MIN_PX: f64 = 12.0;
+
 /// Everything [`WallPointer`] asks of or does to the wall, camera, terminals, groups, and
 /// command router.
 pub trait PointerHost {
@@ -1180,9 +1184,9 @@ enum DragPayload {
         /// it began from: each mode runs relative to its own start, so a
         /// switch between them never jumps.
         mode: (bool, Point, Point, f64),
-        /// Whether it has been moved, and turned.
-        translated: bool,
-        turned: bool,
+        /// The pointer at the event before: a new mode starts there, so the
+        /// event that switches loses none of its motion.
+        last: Point,
     },
 }
 
@@ -1440,8 +1444,7 @@ impl WallPointer {
                         start,
                         start_angle,
                         mode: (event.mods.shift, world, start, start_angle),
-                        translated: false,
-                        turned: false,
+                        last: world,
                     },
                 );
                 self.capture_current(host);
@@ -1897,13 +1900,7 @@ impl WallPointer {
                     }
                     return;
                 }
-                DragPayload::Clip {
-                    id,
-                    mode,
-                    translated,
-                    turned,
-                    ..
-                } => {
+                DragPayload::Clip { id, mode, last, .. } => {
                     if moved {
                         let w = host.to_world(event.x, event.y);
                         let Some((at, angle)) = host.clip_pose(id) else {
@@ -1911,21 +1908,31 @@ impl WallPointer {
                         };
                         let turning = event.mods.shift;
                         if mode.0 != turning {
-                            *mode = (turning, w, at, angle);
+                            *mode = (turning, *last, at, angle);
                         }
+                        *last = w;
                         let (_, p0, at0, a0) = *mode;
                         if turning {
+                            // A pointer at the clip's centre names no direction:
+                            // the turn waits until the pointer is out far
+                            // enough, and is measured from there.
+                            let min = CLIP_TURN_MIN_PX / host.camera_zoom().max(1e-9);
+                            let off = |p: Point| (p.x - at0.x).hypot(p.y - at0.y);
+                            if off(p0) < min {
+                                if off(w) >= min {
+                                    mode.1 = w;
+                                }
+                                return;
+                            }
                             // By how far the pointer has gone round the clip
                             // since the turn began.
                             let swept = (w.y - at0.y).atan2(w.x - at0.x)
                                 - (p0.y - at0.y).atan2(p0.x - at0.x);
                             let step = if event.mods.alt { 0.0 } else { 15.0 };
                             let a = crate::clips::snap_angle(a0 + swept.to_degrees(), step);
-                            *turned |= a != angle;
                             host.set_clip_pose(id, at0, a);
                         } else {
                             let to = Point::new(at0.x + w.x - p0.x, at0.y + w.y - p0.y);
-                            *translated |= to != at;
                             host.set_clip_pose(id, to, angle);
                         }
                     }
@@ -2283,11 +2290,14 @@ impl WallPointer {
                     ]);
                 }
             }
-            DragPayload::Clip { id, translated, .. } => {
+            DragPayload::Clip { id, start, .. } => {
                 if drag.moved {
-                    // Moved and dropped: it gathers the wires under it (a pure
-                    // turn does not).
-                    host.end_clip_drag(&id, translated);
+                    // Dropped somewhere else than it was: it gathers the wires
+                    // under it (a pure turn, or a move back, does not).
+                    let moved_off = host
+                        .clip_pose(&id)
+                        .is_some_and(|(at, _)| (at.x - start.x).hypot(at.y - start.y) > 1e-9);
+                    host.end_clip_drag(&id, moved_off);
                 } else {
                     // A click on a clip is a click on the empty canvas.
                     host.focus(None, false);

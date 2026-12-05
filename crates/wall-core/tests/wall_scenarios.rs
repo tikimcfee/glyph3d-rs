@@ -6665,6 +6665,99 @@ fn a_pure_turn_gathers_nothing_and_hidden_clips_cannot_be_grabbed() {
 }
 
 #[test]
+fn a_clip_turned_from_its_centre_or_shift_pressed_mid_drag_never_jumps() {
+    let mut h = Harness::new();
+    let (a, b, _, mb, _) = two_wires(&mut h);
+    h.run_ok(&format!("wall.clip.add {} {} 90 {a} {b}", mb.x, mb.y));
+    let pose = |h: &Harness| {
+        let c = &h.wall.store().clips()["c-1"];
+        (Point::new(c.x, c.y), c.angle)
+    };
+    let zoom = h.wall.camera().zoom();
+    // Grabbed at its very centre and Shift-dragged straight out: the pointer
+    // names a direction only once out, so nothing turns.
+    let out = Point::new(mb.x + 40.0 / zoom, mb.y + 40.0 / zoom);
+    h.drag_world(mb, out, MODS_SHIFT);
+    assert_eq!(pose(&h), (mb, 90.0), "no jump from the centre");
+    // Moved, then Shift pressed with the pointer still: no turn, no jump.
+    // Out along its bar, within its reach (the bar is 6 px each side, and
+    // hits a slot and a half beyond).
+    let r = 12.0 / zoom;
+    let grab = Point::new(mb.x - r, mb.y);
+    let (s0, s1) = (
+        h.screen_pt(grab),
+        h.screen_pt(Point::new(grab.x + 10.0 / zoom, grab.y)),
+    );
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    let (moved, _) = pose(&h);
+    assert!((moved.x - mb.x - 10.0 / zoom).abs() < 1e-6, "{moved:?}");
+    let shift = h.ptr(s1, None, Buttons::LEFT, MODS_SHIFT);
+    h.wall.pointer_move(&shift, &h.screens);
+    assert_eq!(pose(&h), (moved, 90.0), "Shift pressed: still where it was");
+    // Shift let go on an event that also moves: that motion is not lost.
+    let s2 = h.screen_pt(Point::new(grab.x + 18.0 / zoom, grab.y));
+    let mv2 = h.ptr(s2, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv2, &h.screens);
+    let (again, _) = pose(&h);
+    assert!(
+        (again.x - mb.x - 18.0 / zoom).abs() < 1e-6,
+        "moved with the pointer through the switch: {again:?}"
+    );
+    let up = h.ptr(s2, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+}
+
+#[test]
+fn a_clip_moved_away_and_back_gathers_nothing() {
+    let mut h = Harness::new();
+    let (a, b, c, _, _) = two_wires(&mut h);
+    let spacing = h.wall.config().clip_spacing / h.wall.camera().zoom();
+    // Upright where a's two wires still run close: dropped here, it would
+    // gather a-c.
+    let f = h.frame();
+    let wire = |to: &str| {
+        f.graph_edges
+            .iter()
+            .find(|e| e.to_terminal == to)
+            .unwrap()
+            .points
+            .clone()
+    };
+    let (wb, wc) = (wire(&b), wire(&c));
+    let k = (1..wb.len())
+        .find(|&k| (wb[k].y - wc[k].y).abs() > spacing * 0.8)
+        .unwrap();
+    let at = wb[k];
+    h.run_ok(&format!("wall.clip.add {} {} 0 {a} {b}", at.x, at.y));
+    let zoom = h.wall.camera().zoom();
+    let (s0, s1) = (
+        h.screen_pt(at),
+        h.screen_pt(Point::new(at.x + 30.0 / zoom, at.y)),
+    );
+    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let away = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&away, &h.screens);
+    let back = h.ptr(s0, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&back, &h.screens);
+    let up = h.ptr(s0, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert_eq!(
+        h.wall.store().clips()["c-1"].strands.len(),
+        1,
+        "back where it was: no drop, no gather"
+    );
+    // The same drag, dropped there after all, would have gathered.
+    h.run_ok("wall.clip.gather c-1");
+    assert_eq!(h.wall.store().clips()["c-1"].strands.len(), 2);
+}
+
+#[test]
 fn tie_wires_from_the_palette_arms_the_next_plain_drag_on_the_canvas() {
     let mut h = Harness::new();
     let (_, _, _, mb, mc) = two_wires(&mut h);
