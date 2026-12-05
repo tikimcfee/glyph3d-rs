@@ -53,8 +53,10 @@ agents read; open them when the work touches them:
 ## The terminal wall (`native/src/wall/`, 2026-11-26)
 
 A bare `glyph3d-native` run (or `--wall`) opens the terminal wall rather than a
-3D `GlyphScene`. Four seams meet in `native/src/wall/app.rs`, and none of them
-imports the others' internals:
+3D `GlyphScene`. Four seams meet in `native/src/wall/app/` (`mod.rs` holds `App`
+and dispatches winit's events to the files beside it, one job each: `pointer`,
+`keyboard`, `clipboard`, `lifecycle`, `effects`, `control`, `pump`, `frame`,
+`scripted`), and none of them imports the others' internals:
 
 - **`term_cells::{Screen, Cell, Cursor, Modes}`**: the passive screen contract
   between `glyph-vt` and `WallRenderer`. `Cell` carries resolved final sRGB
@@ -64,9 +66,10 @@ imports the others' internals:
   and per-row `row_gen` stamps against `Screen::generation` so
   `WallRenderer` uploads only rows whose generation advanced since the last
   frame.
-- **`wall_core::wall::Wall` in, `WallEffect`s and `WallFrame` out**: `app.rs`
-  converts winit pointer, wheel (sign-flipped to W3C delta convention), pinch,
-  and keyboard events in logical pixels into `Wall` calls, drains
+- **`wall_core::wall::Wall` in, `WallEffect`s and `WallFrame` out**: `app/`
+  (`pointer.rs`, `keyboard.rs`; the effects in `effects.rs`) converts winit
+  pointer, wheel (sign-flipped to W3C delta convention), pinch, and keyboard
+  events in logical pixels into `Wall` calls, drains
   `Wall::drain_effects` (bounded to eight rounds per event) into `Sessions`,
   clipboard (`arboard`, or `WallUi`'s Wayland clipboard on Linux), cursor icon,
   and redraw requests, and never copies `Screen`s into `Wall` — gestures and
@@ -104,7 +107,7 @@ imports the others' internals:
   coordinates, group gaps, snap steps, and imported browser `WallStore` layouts
   stay invariant across fonts and HiDPI scale factors. `Wall` and `ChromeStyle`
   speak logical CSS pixels (`viewport = physical / scale_factor`, `camera.zoom`
-  = logical px per world unit); `app.rs` multiplies by `window.scale_factor()`
+  = logical px per world unit); `app/` multiplies by `window.scale_factor()`
   at the `WallRenderer` boundary. In `Gfx`, `WallUi` and `wgpu::Surface` sit
   before `Arc<Window>` in struct field order and drop in
   `ApplicationHandler::exiting` while the Wayland display is still alive.

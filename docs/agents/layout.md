@@ -26,11 +26,17 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
   `GlyphSource` and offscreen goldens). What stays in `native/src/wall/` is
   `agents` (background `agent-feed` coordinator, compiled under
-  `--no-default-features`); `windowed` adds `app` (winit event loop joining `Wall`,
-  `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
-  (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing and each
-  frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic
-  input/clipboard/screenshot/state verbs), and `session`; `egui-ui` adds `ui`
+  `--no-default-features`); `windowed` adds `app/` (winit event loop joining `Wall`,
+  `Sessions`, `WallRenderer`, and `wall_control::Server`: `mod.rs` holds `App`
+  and the event dispatch, and `pointer`, `keyboard`, `clipboard`, `lifecycle`,
+  `effects`, `control`, `pump`, `frame` and `scripted` one job each,
+  2026-12-05), `wake` (the event loop's `Wake`), `window/` (`mod.rs` the
+  window's lifecycle, cursor and scale; `placement` the saved window and where
+  it opens), `keys`, `perf` (`WallPerf` frame/pump/idle probe), `latency`
+  (keypress-to-glyph timing and each frame's phases, `app.latency`,
+  2026-11-28), `script/` (`app.*` synthetic input/clipboard/screenshot/state
+  verbs: `mod.rs` parses them, `chords` key chords and typed text, `locate`
+  `app.where`), and `session`; `egui-ui` adds `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
   `bar_buttons`, `palette`, `sidebar`, `docked/{settings,status,fleet}`,
   `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
