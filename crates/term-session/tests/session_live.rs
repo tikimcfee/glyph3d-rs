@@ -148,6 +148,63 @@ fn wait_for(
     }
 }
 
+/// How a [`wait_while_progressing`] ended.
+#[derive(Debug, PartialEq)]
+enum Progress {
+    /// The check held.
+    Done,
+    /// Nothing moved for the stall window: parsing stopped.
+    Stalled { after: Duration },
+    /// Still moving at the hard cap (a flood that never ends).
+    Capped,
+}
+
+/// The longest a flood test lets its session go without parsing a byte (or
+/// its program exiting) before it calls the drain stalled. Speed is never
+/// asserted: a loaded machine parses slowly, but it parses.
+const STALL: Duration = Duration::from_secs(10);
+
+/// A flood that is still moving after this long never ends (the key did not
+/// stop it); the gate's process bound is 600 s.
+const FLOOD_CAP: Duration = Duration::from_secs(300);
+
+/// Like [`wait_for`], but bounded by progress rather than by wall time:
+/// `step` pumps and returns whether the wait is done and a progress mark
+/// (bytes parsed, exit seen, ...). It fails only when the mark stays put for
+/// `stall`, or is still moving at `cap`.
+fn wait_while_progressing<P: PartialEq>(
+    wake: &WakeSignal,
+    seen: &mut u64,
+    stall: Duration,
+    cap: Duration,
+    mut step: impl FnMut() -> (bool, P),
+) -> Progress {
+    let start = Instant::now();
+    let (done, mut mark) = step();
+    if done {
+        return Progress::Done;
+    }
+    let mut moved_at = Instant::now();
+    loop {
+        wake.wait_since(seen, Duration::from_millis(10));
+        let (done, now_mark) = step();
+        if done {
+            return Progress::Done;
+        }
+        if now_mark != mark {
+            mark = now_mark;
+            moved_at = Instant::now();
+        } else if moved_at.elapsed() >= stall {
+            return Progress::Stalled {
+                after: start.elapsed(),
+            };
+        }
+        if start.elapsed() >= cap {
+            return Progress::Capped;
+        }
+    }
+}
+
 fn base_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert(
@@ -239,13 +296,16 @@ fn flood_single_terminal_and_key_during_flood() {
 
     let mut seen = wake.current();
     let mut pump_true_calls = 0u64;
-    let settled = wait_for(&wake, &mut seen, Duration::from_secs(120), || {
+    let settled = wait_while_progressing(&wake, &mut seen, STALL, FLOOD_CAP, || {
         if session.pump() {
             pump_true_calls += 1;
         }
-        session.exit_status().and_then(|e| e.code) == Some(0)
+        let parsed = session.stats().bytes_parsed;
+        let exited = session.exit_status().is_some();
+        let done = session.exit_status().and_then(|e| e.code) == Some(0)
             && last_non_empty_line(&session) == "2000000"
-            && session.stats().bytes_parsed >= 14_888_890
+            && parsed >= 14_888_890;
+        (done, (parsed, exited))
     });
     let elapsed = t_start.elapsed();
     let rss_after = current_rss_kb();
@@ -265,8 +325,9 @@ fn flood_single_terminal_and_key_during_flood() {
         stats.publishes,
     );
 
-    assert!(
+    assert_eq!(
         settled,
+        Progress::Done,
         "seq 1 2000000 did not settle cleanly: exit={:?} last_line={:?} bytes={}",
         session.exit_status(),
         last_non_empty_line(&session),
@@ -317,10 +378,11 @@ fn flood_single_terminal_and_key_during_flood() {
     // Wait purely on flood state (>= 1 MiB parsed and >= 2 coalesced publishes) rather than
     // a wall-clock sleep that accumulates tens of MiB of backlog under heavy suite load.
     let yes_start = Instant::now();
-    let flood_ready = wait_for(&wake, &mut seen, Duration::from_secs(15), || {
+    let flood_ready = wait_while_progressing(&wake, &mut seen, STALL, FLOOD_CAP, || {
         yes_sess.pump();
         let st = yes_sess.stats();
-        st.bytes_parsed >= 1024 * 1024 && st.publishes >= 2
+        let done = st.bytes_parsed >= 1024 * 1024 && st.publishes >= 2;
+        (done, (st.bytes_parsed, st.publishes))
     });
     let yes_elapsed = yes_start.elapsed();
     let yes_stats = yes_sess.stats();
@@ -334,8 +396,9 @@ fn flood_single_terminal_and_key_during_flood() {
         yes_stats.publishes,
         yes_stats.publishes as f64 / yes_elapsed.as_secs_f64(),
     );
-    assert!(
+    assert_eq!(
         flood_ready,
+        Progress::Done,
         "yes flood did not reach 1 MiB before key injection"
     );
 
@@ -360,13 +423,18 @@ fn flood_single_terminal_and_key_during_flood() {
     );
 
     // Step 2: verify `yes` halted cleanly, the buffered flood tail drained without loss,
-    // and the final marker rendered on screen.
-    let saw_marker = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+    // and the final marker rendered on screen. Bounded by progress, not time: under load
+    // the tail (megabytes of `yes`) drains slowly, and only a drain that stops parsing
+    // for `STALL` fails.
+    let saw_marker = wait_while_progressing(&wake, &mut seen, STALL, FLOOD_CAP, || {
         yes_sess.pump();
-        yes_sess.exit_status().and_then(|e| e.code) == Some(0)
+        let parsed = yes_sess.stats().bytes_parsed;
+        let exited = yes_sess.exit_status().is_some();
+        let done = yes_sess.exit_status().and_then(|e| e.code) == Some(0)
             && screen_lines(&yes_sess)
                 .iter()
-                .any(|l| l.contains("KEY_HALTED_FLOOD_OK"))
+                .any(|l| l.contains("KEY_HALTED_FLOOD_OK"));
+        (done, (parsed, exited))
     });
     let key_reaction = t_key.elapsed();
     println!(
@@ -375,12 +443,35 @@ fn flood_single_terminal_and_key_during_flood() {
         key_reaction.as_secs_f64() * 1000.0,
         yes_sess.stats().bytes_parsed
     );
-    assert!(
+    assert_eq!(
         saw_marker,
+        Progress::Done,
         "yes flood did not halt and drain KEY_HALTED_FLOOD_OK cleanly: exit={:?} bytes={}",
         yes_sess.exit_status(),
         yes_sess.stats().bytes_parsed
     );
+    // No loss at the seam: every row above the marker is a whole flood row, but
+    // the last one, which `kill` may have cut, is a prefix of one.
+    const ROW: &str = "FLOOD_ROW_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let lines = screen_lines(&yes_sess);
+    let at = lines
+        .iter()
+        .position(|l| l.contains("KEY_HALTED_FLOOD_OK"))
+        .expect("the marker is on screen");
+    let above: Vec<&String> = lines[..at].iter().filter(|l| !l.is_empty()).collect();
+    if let Some((last, whole)) = above.split_last() {
+        for l in whole {
+            assert_eq!(
+                l.as_str(),
+                ROW,
+                "a flood row was cut or spliced: {lines:#?}"
+            );
+        }
+        assert!(
+            ROW.starts_with(last.as_str()),
+            "the cut row is not a prefix: {lines:#?}"
+        );
+    }
 }
 
 #[test]
