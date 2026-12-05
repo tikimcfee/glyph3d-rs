@@ -6,12 +6,12 @@
 #   tools/check-private-names.sh [--root <dir>] [--patterns <file>]
 #
 # Pattern source (first found):
-#   1. --patterns <file>
-#   2. $PUSH_SCAN_PATTERNS
-#   3. ~/.config/push-scan/patterns.txt
+#   1. --patterns <file>               (must exist; missing is an error)
+#   2. $PUSH_SCAN_PATTERNS             (must exist when set; missing is an error)
+#   3. ~/.config/push-scan/patterns.txt (optional default; skips with a notice if absent)
 #
-# If no patterns file exists (and --patterns was not passed), prints a notice and exits 0.
-# Exit 0 if clean or skipped, 1 on any hit, 2 on usage/setup error.
+# Never prints matched private text — only `file:line (kind)`.
+# Exit 0 if clean or skipped, 1 on any hit, 2 on usage/setup/grep error.
 
 set -euo pipefail
 
@@ -53,8 +53,8 @@ if [[ -n "$patterns_arg" ]]; then
 elif [[ -n "${PUSH_SCAN_PATTERNS:-}" ]]; then
     patterns_path="$PUSH_SCAN_PATTERNS"
     if [[ ! -f "$patterns_path" ]]; then
-        echo "check-private-names: skipped (PUSH_SCAN_PATTERNS not found: $patterns_path)"
-        exit 0
+        echo "check-private-names: error: PUSH_SCAN_PATTERNS file not found: $patterns_path" >&2
+        exit 2
     fi
 else
     patterns_path="${HOME}/.config/push-scan/patterns.txt"
@@ -64,7 +64,9 @@ else
     fi
 fi
 
-tmp_dir="$(mktemp -d /tmp/check-private-names.XXXXXX)"
+tmp_base="${TMPDIR:-/tmp}"
+tmp_base="${tmp_base%/}"
+tmp_dir="$(mktemp -d "${tmp_base}/check-private-names.XXXXXX")"
 cleanup() {
     rm -rf -- "$tmp_dir"
 }
@@ -72,17 +74,15 @@ trap cleanup EXIT
 
 priv_file="${tmp_dir}/private.pat"
 hits_file="${tmp_dir}/hits.txt"
-files_file="${tmp_dir}/files.z"
 : > "$hits_file"
-: > "$files_file"
 
 tr -d '\r' < "$patterns_path" | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' > "$priv_file"
 if [[ ! -s "$priv_file" ]]; then
-    echo "check-private-names: skipped (no active patterns in $patterns_path)"
-    exit 0
+    echo "check-private-names: error: no active patterns in $patterns_path" >&2
+    exit 2
 fi
 
-scanned=0
+files=()
 while IFS= read -r -d '' rel; do
     case "$rel" in
         # Historical records and reports: not rewritten.
@@ -93,46 +93,82 @@ while IFS= read -r -d '' rel; do
         pixi.toml) continue ;;
     esac
     [[ -f "$root/$rel" ]] || continue
-    printf '%s\0' "$rel" >> "$files_file"
-    scanned=$((scanned + 1))
+    files+=("$rel")
 done < <(git -C "$root" ls-files -z)
 
+scanned="${#files[@]}"
 if [[ "$scanned" -eq 0 ]]; then
     echo "check-private-names: error: scanned 0 tracked files under $root" >&2
     exit 2
 fi
 
-run_scan() {
+run_batch_scan() {
     local mode="$1"
     shift
-    local out_file="${tmp_dir}/grep.out"
-    local rc=0
-    (cd "$root" && xargs -0 grep -I -H -i -E -n -o "$@" < "$files_file") > "$out_file" || rc=$?
-    # xargs returns 123 when any grep invocation exits 1 (no matches in that chunk).
-    if [[ $rc -ne 0 && $rc -ne 1 && $rc -ne 123 ]]; then
-        echo "check-private-names: error: grep/xargs failed (exit $rc)" >&2
-        exit 2
-    fi
-    if [[ -s "$out_file" ]]; then
-        if [[ "$mode" == "home" ]]; then
-            LC_ALL=C awk -F: '
-                {
-                    m = $0
-                    sub(/^[^:]*:[^:]*:/, "", m)
-                    if (tolower(m) == "/home/user") next
-                    print $0
-                }
-            ' "$out_file" >> "$hits_file"
-        else
-            cat "$out_file" >> "$hits_file"
+    local -a grep_args=("$@")
+    local matched_file="${tmp_dir}/matched.${mode}.txt"
+    local err_file="${tmp_dir}/grep.${mode}.err"
+    : > "$matched_file"
+
+    local idx=0
+    local batch_size=100
+    while [[ $idx -lt $scanned ]]; do
+        local -a batch=("${files[@]:$idx:$batch_size}")
+        local out_chunk="${tmp_dir}/chunk.out"
+        local rc=0
+        (cd "$root" && grep -I -l -i -E "${grep_args[@]}" -- "${batch[@]}") > "$out_chunk" 2> "$err_file" || rc=$?
+        if [[ $rc -gt 1 ]]; then
+            echo "check-private-names: error: grep failed (exit $rc):" >&2
+            cat "$err_file" >&2
+            exit 2
         fi
-    fi
+        if [[ $rc -eq 0 && -s "$out_chunk" ]]; then
+            cat "$out_chunk" >> "$matched_file"
+        fi
+        idx=$((idx + batch_size))
+    done
+
+    [[ -s "$matched_file" ]] || return 0
+
+    while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        local detail_out="${tmp_dir}/detail.out"
+        local rc=0
+        if [[ "$mode" == "home" ]]; then
+            (cd "$root" && grep -I -i -E -n -o "${grep_args[@]}" -- "$rel") > "$detail_out" 2> "$err_file" || rc=$?
+            if [[ $rc -gt 1 ]]; then
+                echo "check-private-names: error: grep failed on $rel (exit $rc):" >&2
+                cat "$err_file" >&2
+                exit 2
+            fi
+            if [[ $rc -eq 0 && -s "$detail_out" ]]; then
+                LC_ALL=C awk -F: -v f="$rel" '
+                    {
+                        m = $0
+                        sub(/^[0-9]+:/, "", m)
+                        if (tolower(m) == "/home/user") next
+                        print f ":" $1 " (non-generic home path)"
+                    }
+                ' "$detail_out" >> "$hits_file"
+            fi
+        else
+            (cd "$root" && grep -I -i -E -n "${grep_args[@]}" -- "$rel") > "$detail_out" 2> "$err_file" || rc=$?
+            if [[ $rc -gt 1 ]]; then
+                echo "check-private-names: error: grep failed on $rel (exit $rc):" >&2
+                cat "$err_file" >&2
+                exit 2
+            fi
+            if [[ $rc -eq 0 && -s "$detail_out" ]]; then
+                LC_ALL=C awk -F: -v f="$rel" '{ print f ":" $1 " (private pattern)" }' "$detail_out" >> "$hits_file"
+            fi
+        fi
+    done < "$matched_file"
 }
 
 # Built-in non-generic home path guard (allows `/home/user`).
-run_scan home -e '/(home|u[s]ers)/[A-Za-z0-9._-]+'
+run_batch_scan home -e '/(home|u[s]ers)/[A-Za-z0-9._-]+'
 # Private patterns from the local untracked patterns file.
-run_scan priv -f "$priv_file"
+run_batch_scan priv -f "$priv_file"
 
 if [[ ! -s "$hits_file" ]]; then
     echo "check-private-names: clean ($scanned tracked files scanned)"
@@ -140,5 +176,5 @@ if [[ ! -s "$hits_file" ]]; then
 fi
 
 LC_ALL=C sort -u "$hits_file" >&2
-echo "check-private-names: FAIL ($(wc -l < "$hits_file" | tr -d ' ') hit(s) in $scanned tracked files)" >&2
+echo "check-private-names: FAIL ($(LC_ALL=C sort -u "$hits_file" | wc -l | tr -d ' ') hit(s) in $scanned tracked files)" >&2
 exit 1

@@ -105,6 +105,7 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     git_ok(&repo.0, &["init", "-q"]);
     fs::create_dir_all(repo.0.join("src")).unwrap();
     fs::create_dir_all(repo.0.join("out")).unwrap();
+    fs::create_dir_all(repo.0.join("crates/wall-ui")).unwrap();
 
     // Build synthetic private-looking strings piecewise so this test file itself stays clean.
     let bad_home_mac = concat!("/", "Users", "/alice/work");
@@ -116,15 +117,33 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         ),
     )
     .unwrap();
+    // Excluded paths: historical `out/`, manifest `pixi.toml`, and `crates/wall-ui/` (part 2).
     fs::write(repo.0.join("out/history.md"), "secret-host-42\n").unwrap();
-    git_ok(&repo.0, &["add", "src/fixture.rs", "out/history.md"]);
+    fs::write(repo.0.join("pixi.toml"), "authors = [\"secret-host-42\"]\n").unwrap();
+    fs::write(
+        repo.0.join("crates/wall-ui/panel.rs"),
+        "const PENDING: &str = \"secret-host-42\";\n",
+    )
+    .unwrap();
+    git_ok(
+        &repo.0,
+        &[
+            "add",
+            "src/fixture.rs",
+            "out/history.md",
+            "pixi.toml",
+            "crates/wall-ui/panel.rs",
+        ],
+    );
     git_ok(&repo.0, &["commit", "-q", "-m", "fixture"]);
 
     let pat_dir = ScratchRepo::new("pats");
     let pat_file = pat_dir.0.join("patterns.txt");
     fs::write(&pat_file, "# comment\n\nsecret-host-42\n").unwrap();
 
-    // 1. Must fail loud on private pattern + non-generic home paths in tracked files.
+    // 1. Must fail loud on private pattern + non-generic home paths in tracked files,
+    //    print only `file:line (kind)` (never echo the matched private text), and honor
+    //    `out/`, `pixi.toml`, and `crates/wall-ui/` exclusions.
     let fail = run_bounded(
         Command::new("bash")
             .arg(script_path())
@@ -135,21 +154,31 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         Duration::from_secs(30),
     );
     let fail_stderr = String::from_utf8_lossy(&fail.stderr);
-    assert!(
-        !fail.status.success(),
-        "guard must fail on synthetic hits; stdout:\n{}",
-        String::from_utf8_lossy(&fail.stdout)
+    let fail_stdout = String::from_utf8_lossy(&fail.stdout);
+    assert_eq!(
+        fail.status.code(),
+        Some(1),
+        "guard must exit 1 on synthetic hits; stdout:\n{fail_stdout}\nstderr:\n{fail_stderr}"
     );
     assert!(
-        fail_stderr.contains("src/fixture.rs:1:")
-            && fail_stderr.contains("src/fixture.rs:2:")
-            && fail_stderr.contains("src/fixture.rs:3:"),
+        fail_stderr.contains("src/fixture.rs:1 ")
+            && fail_stderr.contains("src/fixture.rs:2 ")
+            && fail_stderr.contains("src/fixture.rs:3 "),
         "guard must report all three synthetic hits:\n{fail_stderr}"
     );
     assert!(
-        !fail_stderr.contains("out/history.md"),
-        "historical out/ files must remain excluded:\n{fail_stderr}"
+        !fail_stderr.contains("secret-host-42")
+            && !fail_stderr.contains("alice")
+            && !fail_stdout.contains("secret-host-42")
+            && !fail_stdout.contains("alice"),
+        "guard must never echo matched private text:\nstdout:\n{fail_stdout}\nstderr:\n{fail_stderr}"
     );
+    for excluded in ["out/history.md", "pixi.toml", "crates/wall-ui/panel.rs"] {
+        assert!(
+            !fail_stderr.contains(excluded),
+            "excluded path {excluded} must not be reported:\n{fail_stderr}"
+        );
+    }
 
     // 2. Scrubbing to neutral host + `/home/user` makes the guard pass cleanly.
     fs::write(
@@ -173,7 +202,46 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         String::from_utf8_lossy(&pass.stderr)
     );
 
-    // 3. When no patterns file is present, guard skips with a notice and exits 0.
+    // 3. An explicit `PUSH_SCAN_PATTERNS` pointing to a missing file must fail (exit 2),
+    //    not silently skip.
+    let missing_pat = pat_dir.0.join("does-not-exist.txt");
+    let missing = run_bounded(
+        Command::new("bash")
+            .arg(script_path())
+            .arg("--root")
+            .arg(&repo.0)
+            .env("PUSH_SCAN_PATTERNS", &missing_pat),
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "explicit missing PUSH_SCAN_PATTERNS must exit 2; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&missing.stdout),
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // 4. A broken regex in the patterns file must fail with grep error (exit 2), never fail open.
+    let bad_pat_file = pat_dir.0.join("bad.txt");
+    fs::write(&bad_pat_file, "[unclosed-regex\n").unwrap();
+    let bad_rx = run_bounded(
+        Command::new("bash")
+            .arg(script_path())
+            .arg("--root")
+            .arg(&repo.0)
+            .arg("--patterns")
+            .arg(&bad_pat_file),
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        bad_rx.status.code(),
+        Some(2),
+        "bad regex in patterns file must exit 2 (not fail open); stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&bad_rx.stdout),
+        String::from_utf8_lossy(&bad_rx.stderr)
+    );
+
+    // 5. Only when the default patterns path is absent does the guard skip with a notice (exit 0).
     let empty_home = ScratchRepo::new("empty-home");
     let skip = run_bounded(
         Command::new("bash")
@@ -187,7 +255,7 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     let skip_stdout = String::from_utf8_lossy(&skip.stdout);
     assert!(
         skip.status.success() && skip_stdout.contains("skipped ("),
-        "missing patterns file must skip with notice; stdout:\n{skip_stdout}\nstderr:\n{}",
+        "missing default patterns file must skip with notice; stdout:\n{skip_stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&skip.stderr)
     );
 }
