@@ -249,15 +249,23 @@ fn title_row(ui: &mut egui::Ui, title: &str, color: egui::Color32, subtitle: &st
     pair_row(ui, title, subtitle);
 }
 
+/// The most of a row its right side (a value, a subtitle) may take.
+const RIGHT_SHARE: f32 = 0.6;
+
 /// A line with `left` at its start and `right` at its end. The right side is
-/// laid out first and wins: the left truncates into the width left over (the
-/// whole text shows on hover), so a long key never pushes its value out of
-/// the card.
+/// laid out first, up to [`RIGHT_SHARE`] of the row, and the left truncates
+/// into the width left over (each shows its whole text on hover when cut):
+/// a long key never pushes its value out of the card, and a long value
+/// never starves its key.
 fn pair_row(ui: &mut egui::Ui, left: egui::RichText, right: Option<egui::RichText>) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(right) = right {
-                ui.add(egui::Label::new(right).truncate());
+                let cap = ui.available_width() * RIGHT_SHARE;
+                ui.scope(|ui| {
+                    ui.set_max_width(cap);
+                    ui.add(egui::Label::new(right).truncate());
+                });
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(left).truncate());
@@ -349,7 +357,11 @@ mod tests {
             events,
             ..egui::RawInput::default()
         };
-        ctx.run_ui(raw, |ui| f(ui))
+        let mut out = ctx.run_ui(raw, |ui| f(ui));
+        // Nothing applies the font atlas here; epaint asserts (debug) that
+        // a delta is applied or cleared before it is dropped.
+        out.textures_delta.clear();
+        out
     }
 
     fn sample() -> Card {
@@ -423,6 +435,47 @@ mod tests {
             });
         }
         assert_eq!(clicked, [None, Some(1)]);
+    }
+
+    /// Each text drawn in `out`: its whole text, its ink, whether it was cut.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect, bool)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect(),
+                    t.galley.elided,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_value_leaves_its_key_room_and_a_long_key_its_value() {
+        let ctx = egui::Context::default();
+        let long = "x".repeat(96);
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            Card::new("t")
+                .kv("tokens", long.clone())
+                .kv(long.clone(), "37%")
+                .show(ui, 300.0);
+        });
+        let shown = texts(&out);
+        let cut = |t: &str| shown.iter().find(|(s, _, _)| s == t).map(|(_, _, e)| *e);
+        assert_eq!(cut("tokens"), Some(false), "{shown:?}");
+        assert_eq!(cut("37%"), Some(false), "{shown:?}");
+        // Both long texts are cut, the value's to at most its share of the row.
+        let longs: Vec<_> = shown.iter().filter(|(s, _, _)| *s == long).collect();
+        assert_eq!(longs.len(), 2, "{shown:?}");
+        assert!(longs.iter().all(|(_, _, e)| *e), "{shown:?}");
+        let value = longs
+            .iter()
+            .map(|(_, r, _)| *r)
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        let value = value.unwrap();
+        assert!(value.width() <= 300.0 * RIGHT_SHARE, "{value:?}");
     }
 
     #[test]

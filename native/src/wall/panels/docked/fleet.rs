@@ -2896,6 +2896,16 @@ fn usage_level_color(level: FleetUsageLevel) -> egui::Color32 {
     }
 }
 
+/// The key a host's fold is kept under in `collapsed_hosts`: the made-up
+/// headless host and a real host named "" fold apart.
+fn usage_fold_key(host: &UsageHost<'_>) -> String {
+    if host.headless {
+        "usage-headless".to_string()
+    } else {
+        format!("usage:{}", host.name)
+    }
+}
+
 /// The narrowest a Usage card gets before the grid drops a column.
 const USAGE_CARD_MIN_W: f32 = 240.0;
 
@@ -3032,7 +3042,7 @@ fn show_usage_tab(
 
     let needle = state.filter.trim().to_ascii_lowercase();
     for host in group_usage(&input.data.usage) {
-        let key = format!("usage:{}", host.name);
+        let key = usage_fold_key(&host);
         let collapsed = state.collapsed_hosts.contains(&key);
         if !host.headless {
             let arrow = if collapsed { "▸" } else { "▾" };
@@ -3516,6 +3526,8 @@ mod tests {
             hosts.iter().map(|h| h.headless).collect::<Vec<_>>(),
             [true, false]
         );
+        // Folding one never folds the other.
+        assert_ne!(usage_fold_key(&hosts[0]), usage_fold_key(&hosts[1]));
 
         let ctx = make_ctx();
         let (work, mut data) = sample_work_and_data();
