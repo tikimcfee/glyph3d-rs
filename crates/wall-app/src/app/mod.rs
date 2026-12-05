@@ -773,11 +773,47 @@ impl ApplicationHandler<Wake> for App {
         }
         #[cfg(feature = "egui-ui")]
         if let Some(deadline) = self.ui_repaint_at {
-            if now >= deadline {
-                self.ui_repaint_at = None;
-                self.redraw();
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            let redraw_armed = self
+                .wakes
+                .redraw_armed
+                .load(std::sync::atomic::Ordering::SeqCst);
+            match plan_ui_repaint(
+                now,
+                deadline,
+                self.last_tick,
+                self.occluded,
+                self.perf.is_enabled(),
+                redraw_armed,
+                COVERED_TICK,
+            ) {
+                UiRepaintAction::WaitUntil(at) => {
+                    next_repaint = Some(next_repaint.map_or(at, |d| d.min(at)));
+                }
+                UiRepaintAction::RequestRedraw {
+                    request,
+                    fallback_wake,
+                } => {
+                    if request {
+                        self.redraw();
+                    }
+                    next_repaint =
+                        Some(next_repaint.map_or(fallback_wake, |d| d.min(fallback_wake)));
+                }
+                UiRepaintAction::DrawOffscreen => {
+                    self.draw(false);
+                    if let Some(next_deadline) = self.ui_repaint_at {
+                        let wake = if self.occluded && !self.perf.is_enabled() {
+                            next_deadline.max(self.last_tick + COVERED_TICK)
+                        } else {
+                            next_deadline
+                        };
+                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
+                    }
+                    if self.animating && self.occluded && !self.perf.is_enabled() {
+                        let wake = self.last_tick + COVERED_TICK;
+                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
+                    }
+                }
             }
         }
         if let Some(deadline) = self.key_echo_at {
@@ -932,6 +968,177 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
                 );
                 print!("{}", screen_text(s));
             }
+        }
+    }
+}
+
+/// What `about_to_wait` should do for a scheduled egui repaint (`ui_repaint_at`).
+#[cfg(feature = "egui-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiRepaintAction {
+    /// Not due yet (or throttled to `covered_tick` while occluded): wake at `Instant`.
+    WaitUntil(Instant),
+    /// Ask the window for a surface redraw and keep a fallback wake in case
+    /// `RedrawRequested` is dropped while the window is covered.
+    RequestRedraw {
+        /// Whether to call `window.request_redraw()` now (`false` when one is
+        /// already in flight and we are only holding the fallback wake).
+        request: bool,
+        fallback_wake: Instant,
+    },
+    /// Advance UI timers on the CPU without acquiring a swapchain surface.
+    DrawOffscreen,
+}
+
+#[cfg(feature = "egui-ui")]
+fn plan_ui_repaint(
+    now: Instant,
+    deadline: Instant,
+    last_tick: Instant,
+    occluded: bool,
+    perf_enabled: bool,
+    redraw_armed: bool,
+    covered_tick: std::time::Duration,
+) -> UiRepaintAction {
+    if occluded && !perf_enabled {
+        let due = deadline.max(last_tick + covered_tick);
+        if now >= due {
+            UiRepaintAction::DrawOffscreen
+        } else {
+            UiRepaintAction::WaitUntil(due)
+        }
+    } else if now < deadline {
+        UiRepaintAction::WaitUntil(deadline)
+    } else {
+        // Uncovered (or perf-benchmarking): prefer a normal surface redraw and
+        // keep `ui_repaint_at` armed until `draw` runs `egui`, so a transient
+        // `Cst::Timeout`/`Cst::Occluded` cannot drop a live hold timer. If the
+        // compositor drops `RedrawRequested` without sending `Occluded(true)`,
+        // fall back to a CPU-only tick once `covered_tick` has elapsed.
+        let fallback_due = (deadline + covered_tick).max(last_tick + covered_tick);
+        if redraw_armed && now >= fallback_due {
+            UiRepaintAction::DrawOffscreen
+        } else if redraw_armed {
+            UiRepaintAction::RequestRedraw {
+                request: false,
+                fallback_wake: fallback_due,
+            }
+        } else {
+            UiRepaintAction::RequestRedraw {
+                request: true,
+                fallback_wake: fallback_due.max(now + covered_tick),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "egui-ui"))]
+mod ui_repaint_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const TICK: Duration = Duration::from_millis(32);
+
+    #[test]
+    fn future_deadline_waits_until_deadline_when_uncovered() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(16);
+        assert_eq!(
+            plan_ui_repaint(t0, deadline, t0, false, false, false, TICK),
+            UiRepaintAction::WaitUntil(deadline)
+        );
+    }
+
+    #[test]
+    fn occluded_respects_covered_tick_and_draws_offscreen_when_due() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(16);
+        // Short egui hold repaint (16 ms) is throttled to covered_tick (32 ms)
+        // when occluded rather than waking early or requesting a surface frame.
+        assert_eq!(
+            plan_ui_repaint(
+                t0 + Duration::from_millis(16),
+                deadline,
+                t0,
+                true,
+                false,
+                false,
+                TICK,
+            ),
+            UiRepaintAction::WaitUntil(t0 + TICK)
+        );
+        // Once covered_tick elapses, advance on CPU without acquiring a surface.
+        assert_eq!(
+            plan_ui_repaint(t0 + TICK, deadline, t0, true, false, false, TICK),
+            UiRepaintAction::DrawOffscreen
+        );
+        // Longer timers (e.g. 250 ms debug HUD) still wait until their own deadline.
+        let hud_deadline = t0 + Duration::from_millis(250);
+        assert_eq!(
+            plan_ui_repaint(t0 + TICK, hud_deadline, t0, true, false, false, TICK),
+            UiRepaintAction::WaitUntil(hud_deadline)
+        );
+    }
+
+    #[test]
+    fn occluded_perf_mode_keeps_requesting_surface_redraws() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(16);
+        assert_eq!(
+            plan_ui_repaint(t0 + TICK, deadline, t0, true, true, false, TICK),
+            UiRepaintAction::RequestRedraw {
+                request: true,
+                fallback_wake: t0 + TICK + TICK,
+            }
+        );
+    }
+
+    #[test]
+    fn uncovered_due_requests_redraw_once_and_falls_back_offscreen_when_dropped() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(16);
+        // First wake at deadline requests a surface redraw with a fallback wake.
+        assert_eq!(
+            plan_ui_repaint(deadline, deadline, t0, false, false, false, TICK),
+            UiRepaintAction::RequestRedraw {
+                request: true,
+                fallback_wake: deadline + TICK,
+            }
+        );
+        // Another wake before the fallback does not spam request_redraw().
+        assert_eq!(
+            plan_ui_repaint(
+                deadline + Duration::from_millis(5),
+                deadline,
+                t0,
+                false,
+                false,
+                true,
+                TICK,
+            ),
+            UiRepaintAction::RequestRedraw {
+                request: false,
+                fallback_wake: deadline + TICK,
+            }
+        );
+        // If RedrawRequested never arrives by the fallback, advance on CPU.
+        assert_eq!(
+            plan_ui_repaint(deadline + TICK, deadline, t0, false, false, true, TICK),
+            UiRepaintAction::DrawOffscreen
+        );
+    }
+
+    #[test]
+    fn overdue_uncovered_deadline_never_schedules_past_fallback_wake() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(16);
+        let late = t0 + Duration::from_millis(100);
+        match plan_ui_repaint(late, deadline, t0, false, false, false, TICK) {
+            UiRepaintAction::RequestRedraw {
+                request: true,
+                fallback_wake,
+            } => assert!(fallback_wake > late),
+            other => panic!("expected RequestRedraw with future fallback, got {other:?}"),
         }
     }
 }
