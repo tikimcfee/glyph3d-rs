@@ -187,7 +187,7 @@ impl App {
         let mut agents_changed = false;
         let mut agents_ui_relevant = false;
         let now_ms = self.now_ms();
-        let visible = self.is_window_visible();
+        let visible = self.agents_see_window();
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
             if agents.has_open_views(wall) {
                 if let Some(Terminals::Live(sessions)) = &self.terms {
@@ -237,11 +237,33 @@ impl App {
         )
     }
 
+    /// Whether the agents feed takes the window as visible: it is, or
+    /// `GLYPH_WALL_VISIBILITY=always` says to act as if it were.
+    fn agents_see_window(&self) -> bool {
+        self.agents_ignore_visibility || self.is_window_visible()
+    }
+
+    /// `app.where`'s `window` line: the window's visibility now, how many times it has been
+    /// covered since it opened, and whether the agents feed follows it.
+    pub(super) fn window_where_line(&self) -> String {
+        format!(
+            "window visible={} occluded={} covered={} agents_feed={}",
+            u8::from(self.is_window_visible()),
+            u8::from(self.window_occluded),
+            self.times_covered,
+            if self.agents_ignore_visibility {
+                "always"
+            } else {
+                "window"
+            }
+        )
+    }
+
     /// Push window visibility transitions to [`WallAgents`] immediately (without waiting for a
     /// redraw) so minimising or occluding an idle wall tears down pixel-only feeds at once and
     /// restoring visibility kicks off its single fresh read right away.
     pub(super) fn sync_agents_visibility(&mut self) {
-        let visible = self.is_window_visible();
+        let visible = self.agents_see_window();
         let now_ms = self.now_ms();
         let mut agents_changed = false;
         if let (Some(wall), Some(agents)) = (&mut self.wall, &mut self.agents) {
@@ -261,6 +283,13 @@ impl App {
     }
 }
 
+/// `GLYPH_WALL_VISIBILITY`'s value: `always` keeps the agents feed running while the window is
+/// covered or minimised, for smoke scripts on a person's desktop, where any window may cover
+/// theirs. Anything else (or unset) leaves the feed following the window.
+pub(super) fn agents_ignore_visibility(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("always"))
+}
+
 /// Whether the host window is currently visible on screen (not occluded and not minimised or
 /// zero-sized). Independent of key-window focus (`WindowEvent::Focused`).
 fn window_is_visible(occluded: bool, minimized_or_zero: bool, window_minimized: bool) -> bool {
@@ -278,5 +307,16 @@ mod tests {
         assert!(!window_is_visible(false, true, false));
         assert!(!window_is_visible(false, false, true));
         assert!(!window_is_visible(true, true, true));
+    }
+
+    #[test]
+    fn only_glyph_wall_visibility_always_keeps_the_agents_feed_on_a_hidden_window() {
+        assert!(agents_ignore_visibility(Some("always")));
+        assert!(agents_ignore_visibility(Some("ALWAYS")));
+        assert!(agents_ignore_visibility(Some(" always ")));
+        assert!(!agents_ignore_visibility(None));
+        assert!(!agents_ignore_visibility(Some("")));
+        assert!(!agents_ignore_visibility(Some("window")));
+        assert!(!agents_ignore_visibility(Some("1")));
     }
 }

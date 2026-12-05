@@ -205,6 +205,15 @@ documentation.
 - `GLYPH_WALL_CLIPBOARD=memory` — windowed: routes wall copy/paste and
   `wallctl app.clipboard` through an in-process clipboard buffer instead of the
   OS clipboard so smoke scripts never touch a user's clipboard.
+- `GLYPH_WALL_VISIBILITY=always` — windowed, for smoke scripts: the agents
+  feed runs as if the window were visible while the OS reports it covered
+  (`WindowEvent::Occluded`) or minimised, where it would otherwise stop until
+  the window is shown again. Any other value, or none, leaves that default.
+  The `wall-smoke*.sh` scripts set it, since anything on a person's desktop
+  can cover their window mid-run; `wallctl app.where`'s `window` line says
+  `visible=`, `occluded=`, how many times the window was `covered=` since it
+  opened, and `agents_feed=always|window`, and `tools/lib/window-note.sh`
+  prints it with each smoke's summary.
 - `GLYPH_WALL_SHOT=<path.png>` — counted `--frames N` wall run: renders the
   final frame (`N`) offscreen (including the `egui` panel overlay) and saves it
   as an RGBA PNG (`wallctl app.shot <path.png>` captures a live window frame at

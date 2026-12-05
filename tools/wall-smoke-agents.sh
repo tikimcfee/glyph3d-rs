@@ -37,6 +37,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 # shellcheck source=lib/fresh-exec.sh
 source "$REPO_ROOT/tools/lib/fresh-exec.sh"
+# shellcheck source=lib/window-note.sh
+source "$REPO_ROOT/tools/lib/window-note.sh"
 
 BIN="$REPO_ROOT/target/release/glyph3d-native"
 WALLCTL="$REPO_ROOT/target/release/wallctl"
@@ -55,6 +57,9 @@ START_EPOCH="$(python3 -c 'import time; print(f"{time.time():.2f}")')"
 D="/tmp/g3d-agv-$$"
 mkdir -m 700 -p "$D/bin" "$D/data"
 export G3D_TERMD_DIR="$D"
+# Covered or minimised, the window keeps its agents feed: anything on a person's desktop
+# may cover it mid-run, and the checks read the feed (`window_note` says when it was).
+export GLYPH_WALL_VISIBILITY="always"
 export GLYPH_WALL_CLIPBOARD="memory"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-agents"
@@ -1521,6 +1526,7 @@ fi
 ELAPSED="$(python3 -c "import time; print(f'{time.time() - $START_EPOCH:.1f}')")"
 echo ""
 fresh_exec_report
+window_note "$WALLCTL" "$NS"
 echo "=== AGENT VIEW SMOKE SUMMARY: ${PASS_COUNT} passed, ${FAIL_COUNT} failed in ${ELAPSED}s ==="
 echo "PNGs saved under: $SHOT_DIR"
 [[ "$FAIL_COUNT" -eq 0 ]]
