@@ -19,11 +19,13 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   opens the TUI launcher) opens **the terminal wall** (`native/src/wall/`): an
   infinite orthographic canvas of live `g3d-termd` terminals with no HTTP/WebSocket
   relay. Its CPU/host modules (`agents` background `agent-feed` coordinator,
-  `camera`, `cell`, `chrome`, `describe`, `glyphs` sparse emoji archive,
-  `labels`, `metrics`, `paper`, `replay`, `shapes`, `startup`, `test_pattern`)
-  compile under `--no-default-features`; `wgpu` adds `renderer` (`WallRenderer`,
-  `wall_{cells,paper,shapes}.wgsl`, runtime `GlyphSource` atlas textures,
-  offscreen PNG capture); `windowed` adds `app` (winit event loop joining `Wall`,
+  `camera`, `cell`, `chrome`, `describe`, `glyph_assets` sparse emoji archive,
+  `glyphs` (its `GlyphSource` atlas textures under `wgpu`), `labels`, `metrics`,
+  `paper`, `replay`, `shapes`, `startup`, `style` (`WallStyle`), `test_pattern`)
+  compile under `--no-default-features`; `wgpu` adds `renderer/` (`WallRenderer`
+  in `mod.rs`; `setup`, `pipelines`, `shader_watch`, `cursor`, `cells`, `frame`
+  and `offscreen` PNG capture, split by job on 2026-12-05;
+  `wall_{cells,paper,shapes}.wgsl`); `windowed` adds `app` (winit event loop joining `Wall`,
   `Sessions`, `WallRenderer`, and `wall_control::Server`), `keys`, `perf`
   (`WallPerf` frame/pump/idle probe), `latency` (keypress-to-glyph timing and each
   frame's phases, `app.latency`, 2026-11-28), `script` (`app.*` synthetic

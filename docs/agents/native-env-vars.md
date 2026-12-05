@@ -225,7 +225,7 @@ documentation.
   frame (on compile error, keeps the working pipeline and surfaces the error on
   the wall notice banner; set automatically by `tools/wall-relax.sh`).
 - `GLYPH_WALL_EDGE_SHOT`, `GLYPH_WALL_LINK_SHOT`, `GLYPH_WALL_SCROLL_SHOT` —
-  `native/src/wall/renderer.rs` `#[cfg(test)]` only: optional PNG dump paths
+  `native/src/wall/renderer/tests/{cells,chrome}.rs` `#[cfg(test)]` only: optional PNG dump paths
   for the offscreen edge-glyph, OSC-8 link underline, and scroll-upload GPU
   unit tests.
 
