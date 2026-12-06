@@ -507,6 +507,7 @@ impl App {
                 && !self.hud_open
                 && !self.panels.holding()
                 && self.ui_rerun_at.is_none_or(|at| Instant::now() < at)
+                && self.ui_repaint_at.is_none_or(|at| now < at)
                 && !g.ui.as_mut().is_some_and(|ui| ui.input_needs_run(over_ui))
             {
                 g.ui.as_ref().and_then(|ui| ui.reuse_ready(viewport))
@@ -592,17 +593,19 @@ impl App {
                 } else {
                     self.ui_kept_for = None;
                 }
-                self.ui_rerun_at = ui_frame.repaint_after.map(|d| Instant::now() + d);
+                let after_ui = Instant::now();
+                self.ui_rerun_at = ui_frame.repaint_after.map(|d| after_ui + d);
                 match ui_frame.repaint_after {
                     Some(delay) if delay.is_zero() => {
-                        self.ui_repaint_at =
-                            Some(Instant::now() + std::time::Duration::from_millis(16));
-                        self.wakes
-                            .redraw_armed
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.ui_repaint_at = Some(after_ui + std::time::Duration::from_millis(16));
+                        if !self.occluded {
+                            self.wakes
+                                .redraw_armed
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         g.window.request_redraw();
                     }
-                    Some(delay) => self.ui_repaint_at = Some(Instant::now() + delay),
+                    Some(delay) => self.ui_repaint_at = Some(after_ui + delay),
                     None => self.ui_repaint_at = None,
                 }
                 if !ui_frame.wants_pointer {
