@@ -59,13 +59,13 @@ pub(super) fn draw_settings(
                         (false, Some(entry)) => {
                             ui.label(
                                 egui::RichText::new(entry.section.title)
-                                    .font(egui::FontId::monospace(15.0))
+                                    .font(egui::FontId::proportional(15.0))
                                     .color(BRIGHT),
                             );
                             ui.add_space(3.0);
                             ui.label(
                                 egui::RichText::new(entry.section.subtitle)
-                                    .font(egui::FontId::monospace(11.5))
+                                    .font(egui::FontId::proportional(11.5))
                                     .color(MUTED),
                             );
                         }
@@ -75,7 +75,7 @@ pub(super) fn draw_settings(
                                     "no setting matches “{}”",
                                     state.query
                                 ))
-                                .font(egui::FontId::monospace(12.5))
+                                .font(egui::FontId::proportional(12.5))
                                 .color(MUTED),
                             );
                         }
@@ -88,7 +88,7 @@ pub(super) fn draw_settings(
                                     state.query,
                                     entry.section.title
                                 ))
-                                .font(egui::FontId::monospace(12.5))
+                                .font(egui::FontId::proportional(12.5))
                                 .color(MUTED),
                             );
                         }
@@ -103,7 +103,7 @@ pub(super) fn draw_settings(
                                     "{} {noun} “{}”",
                                     view.matched, state.query
                                 ))
-                                .font(egui::FontId::monospace(12.5))
+                                .font(egui::FontId::proportional(12.5))
                                 .color(MUTED),
                             );
                         }
@@ -195,7 +195,7 @@ fn draw_setting_row(
                 ui.label(marked_layout_job(
                     row.def.label,
                     &row.hits.label,
-                    egui::FontId::monospace(13.0),
+                    egui::FontId::proportional(13.0),
                     BRIGHT,
                 ))
                 .on_hover_text(&details);
@@ -222,7 +222,7 @@ fn draw_setting_row(
             ui.label(marked_layout_job(
                 row.def.summary,
                 &row.hits.summary,
-                egui::FontId::monospace(11.5),
+                egui::FontId::proportional(11.5),
                 DESC_TEXT,
             ))
             .on_hover_text(&details);
@@ -237,7 +237,7 @@ fn draw_setting_row(
                 ui.label(marked_layout_job(
                     row.def.description,
                     &row.hits.description,
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::proportional(11.0),
                     MUTED,
                 ));
             }
@@ -254,7 +254,7 @@ fn draw_setting_row(
             if let Some(err_msg) = refusal {
                 ui.label(
                     egui::RichText::new(err_msg)
-                        .font(egui::FontId::monospace(11.0))
+                        .font(egui::FontId::proportional(11.0))
                         .color(ERR_RED),
                 );
             }
@@ -325,7 +325,7 @@ fn render_knob_control(
                 let is_on = opt == cur;
                 let galley = ui.painter().layout_no_wrap(
                     opt.to_string(),
-                    egui::FontId::monospace(11.5),
+                    egui::FontId::proportional(11.5),
                     if is_on { BRIGHT } else { DESC_TEXT },
                 );
                 let btn_w = (galley.size().x + 12.0).max(24.0);
@@ -392,7 +392,7 @@ fn render_knob_control(
             if let Some(u) = unit {
                 ui.label(
                     egui::RichText::new(u)
-                        .font(egui::FontId::monospace(10.5))
+                        .font(egui::FontId::proportional(10.5))
                         .color(MUTED),
                 );
             }

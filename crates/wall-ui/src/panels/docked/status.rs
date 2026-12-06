@@ -218,7 +218,7 @@ pub fn show_chip_ui(
         look.mark,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::monospace(12.0),
+            font_id: egui::FontId::proportional(12.0),
             color: mark_color,
             ..Default::default()
         },
@@ -227,7 +227,7 @@ pub fn show_chip_ui(
         " ",
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::monospace(12.0),
+            font_id: egui::FontId::proportional(12.0),
             color: text_color,
             ..Default::default()
         },
@@ -236,7 +236,7 @@ pub fn show_chip_ui(
         &look.text,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::monospace(12.0),
+            font_id: egui::FontId::proportional(12.0),
             color: text_color,
             ..Default::default()
         },
@@ -321,7 +321,7 @@ fn show_notice_impl(
                         ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
                         ui.label(
                             egui::RichText::new(&notice.text)
-                                .font(egui::FontId::monospace(12.0))
+                                .font(egui::FontId::proportional(12.0))
                                 .color(color),
                         );
                         if notice.dismiss {
@@ -491,7 +491,7 @@ pub fn show_window(
                                     look.mark,
                                     0.0,
                                     egui::TextFormat {
-                                        font_id: egui::FontId::monospace(12.0),
+                                        font_id: egui::FontId::proportional(12.0),
                                         color: look_col,
                                         ..Default::default()
                                     },
@@ -500,7 +500,7 @@ pub fn show_window(
                                     " termd",
                                     0.0,
                                     egui::TextFormat {
-                                        font_id: egui::FontId::monospace(12.0),
+                                        font_id: egui::FontId::proportional(12.0),
                                         color: MUTED,
                                         ..Default::default()
                                     },
@@ -515,7 +515,7 @@ pub fn show_window(
                                         &format!(" · {state_word}"),
                                         0.0,
                                         egui::TextFormat {
-                                            font_id: egui::FontId::monospace(12.0),
+                                            font_id: egui::FontId::proportional(12.0),
                                             color: look_col,
                                             ..Default::default()
                                         },
@@ -594,7 +594,7 @@ pub fn show_window(
                                             egui::RichText::new(empty_daemon_message(
                                                 &input.status,
                                             ))
-                                            .font(egui::FontId::monospace(12.0))
+                                            .font(egui::FontId::proportional(12.0))
                                             .color(MUTED),
                                         );
                                         measured_content_w = r.rect.width();
@@ -697,7 +697,7 @@ fn render_daemon_section(
         &format!(" · {} · {where_label}", format_name_version(&d.engine)),
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::monospace(12.0),
+            font_id: egui::FontId::proportional(12.0),
             color: MUTED,
             ..Default::default()
         },
@@ -770,7 +770,7 @@ fn render_daemon_section(
                     b.last_start.reason,
                     format_clock_utc(b.last_start.at),
                 ))
-                .font(egui::FontId::monospace(12.0))
+                .font(egui::FontId::proportional(12.0))
                 .color(MUTED),
             );
         }
@@ -780,7 +780,7 @@ fn render_daemon_section(
     for warning in &d.env.warnings {
         let r = ui.label(
             egui::RichText::new(format!("env: {warning}"))
-                .font(egui::FontId::monospace(12.0))
+                .font(egui::FontId::proportional(12.0))
                 .color(AMBER),
         );
         natural_w = natural_w.max(r.rect.width());
@@ -792,7 +792,7 @@ fn render_daemon_section(
                 "the relay ships {} · g3d upgrade moves termd to it, every shell kept",
                 format_name_version(newer)
             ))
-            .font(egui::FontId::monospace(12.0))
+            .font(egui::FontId::proportional(12.0))
             .color(AMBER),
         );
         natural_w = natural_w.max(r.rect.width());
@@ -810,7 +810,7 @@ fn render_terminals_section(
     if rows.is_empty() {
         let r = ui.label(
             egui::RichText::new("no terminals")
-                .font(egui::FontId::monospace(12.0))
+                .font(egui::FontId::proportional(12.0))
                 .color(MUTED),
         );
         return r.rect.width();
@@ -890,7 +890,7 @@ fn render_terminals_section(
                         &row.notes.loud.join(" · "),
                         0.0,
                         egui::TextFormat {
-                            font_id: egui::FontId::monospace(12.0),
+                            font_id: egui::FontId::proportional(12.0),
                             color: apply_dim(AMBER),
                             ..Default::default()
                         },
@@ -901,7 +901,7 @@ fn render_terminals_section(
                         " ",
                         0.0,
                         egui::TextFormat {
-                            font_id: egui::FontId::monospace(12.0),
+                            font_id: egui::FontId::proportional(12.0),
                             color: apply_dim(MUTED),
                             ..Default::default()
                         },
@@ -912,7 +912,7 @@ fn render_terminals_section(
                         &row.notes.quiet.join(" · "),
                         0.0,
                         egui::TextFormat {
-                            font_id: egui::FontId::monospace(12.0),
+                            font_id: egui::FontId::proportional(12.0),
                             color: apply_dim(MUTED),
                             ..Default::default()
                         },
@@ -951,7 +951,7 @@ fn render_leftovers_section(ui: &mut egui::Ui, leftovers: &[LeftoverStatus]) -> 
             "left running",
             0.0,
             egui::TextFormat {
-                font_id: egui::FontId::monospace(12.0),
+                font_id: egui::FontId::proportional(12.0),
                 color: AMBER,
                 ..Default::default()
             },
@@ -1048,7 +1048,7 @@ fn render_errors_section(ui: &mut egui::Ui, errors: &[StatusError], shown: usize
             &format!(" {}", e.message),
             0.0,
             egui::TextFormat {
-                font_id: egui::FontId::monospace(12.0),
+                font_id: egui::FontId::proportional(12.0),
                 color: TEXT,
                 ..Default::default()
             },
@@ -1259,6 +1259,62 @@ mod tests {
             texts.iter().any(|t| t.contains("no terminals")),
             "expected 'no terminals' in {texts:?}"
         );
+    }
+
+    /// t98: the window's prose is sans; versions, pids and other data stay monospace.
+    #[test]
+    fn status_prose_is_sans_and_data_stays_mono() {
+        let ctx = egui::Context::default();
+        let mut state = StatusState::default();
+        let mut status = TermdStatus::new("rs-wall");
+        status.on_welcome("inst", &["key", "paste"], 1_000);
+        status
+            .on_status_json(
+                json!({
+                    "daemon": {"version": "g3d-termd/0.2.0", "engine": "glyph-vt/0.1", "ns": "rs-wall", "started_at": 500},
+                    "terminals": []
+                }),
+                1_500,
+            )
+            .unwrap();
+        let input = StatusInput::new(
+            StatusPlacement {
+                open: true,
+                side: PanelSide::Float,
+                float: None,
+                ..StatusPlacement::default()
+            },
+            status,
+            2_000,
+        );
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut fonts = Vec::new();
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            let full = crate::ui::headless_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect,
+                    ..Default::default()
+                },
+                |root_ui| {
+                    let _ = show(root_ui.ctx(), &mut state, &input, &mut out);
+                },
+            );
+            fonts = crate::test_support::collect_shape_fonts(&full.shapes);
+        }
+        let family = |want: &str| {
+            fonts
+                .iter()
+                .find(|(t, _)| t.contains(want))
+                .map(|(_, f)| f.clone())
+                .unwrap_or_else(|| panic!("no {want:?} in {fonts:?}"))
+        };
+        assert_eq!(family("no terminals"), egui::FontFamily::Proportional);
+        assert_eq!(family("0.2.0"), egui::FontFamily::Monospace);
     }
 
     #[test]

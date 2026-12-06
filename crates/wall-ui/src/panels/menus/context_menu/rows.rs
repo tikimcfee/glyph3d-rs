@@ -57,7 +57,7 @@ pub(super) fn draw_caption(ui: &mut egui::Ui, caption: &str) {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(caption)
-                        .font(egui::FontId::monospace(font_px))
+                        .font(egui::FontId::proportional(font_px))
                         .color(CAPTION_COLOR),
                 )
                 .truncate(),
@@ -76,7 +76,7 @@ pub(super) fn draw_empty_message(ui: &mut egui::Ui, message: &str) {
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(message)
-                    .font(egui::FontId::monospace(11.5))
+                    .font(egui::FontId::proportional(11.5))
                     .color(DETAIL_COLOR),
             );
         });
@@ -126,7 +126,7 @@ pub(super) fn draw_plain_row(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(label)
-                            .font(egui::FontId::monospace(12.5))
+                            .font(egui::FontId::proportional(12.5))
                             .color(TEXT_COLOR),
                     )
                     .selectable(false),
@@ -222,7 +222,7 @@ pub(super) fn draw_choice_row(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(label)
-                                    .font(egui::FontId::monospace(12.5))
+                                    .font(egui::FontId::proportional(12.5))
                                     .color(TEXT_COLOR),
                             )
                             .selectable(false),
@@ -273,7 +273,7 @@ pub(super) fn draw_choice_row(
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&opt.label)
-                                                    .font(egui::FontId::monospace(font_px))
+                                                    .font(egui::FontId::proportional(font_px))
                                                     .color(chip_text_color),
                                             )
                                             .selectable(false),
@@ -363,7 +363,7 @@ pub(super) fn draw_hold_row(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(label)
-                            .font(egui::FontId::monospace(12.5))
+                            .font(egui::FontId::proportional(12.5))
                             .color(TEXT_COLOR),
                     )
                     .selectable(false),

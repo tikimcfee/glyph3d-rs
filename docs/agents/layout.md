@@ -57,8 +57,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `menus/{context_menu,help}`, `agent_view`, `resize`: the grips on a
   panel's edges, 2026-11-27, and `card`: a framed card of key/value rows,
   bars and actions in a wrapping grid, the Fleet panel's Usage tab,
-  2026-12-05). Panel text is sans (DejaVu Sans); ids, paths, numbers and
-  code ask for monospace (Cousine) by name.
+  2026-12-05). Panel text is sans (DejaVu Sans) in every panel; ids, paths,
+  numbers and code ask for monospace (Cousine) by name; card titles are bold
+  (DejaVu Sans Bold, `WrapText::bold`, the `wall_bold` family). Panel text
+  wraps (`panels/text.rs`, `WrapText`).
 - `glyph/` — the build/verify tool: the gate runner. (The launcher
   TUI moved into the renderer on 2026-10-10, C27: `native/src/launcher/`.)
 - `crates/` — the glyph field, split by render mode (2026-10): `glyph-field` is the

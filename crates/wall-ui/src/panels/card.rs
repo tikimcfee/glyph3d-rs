@@ -414,7 +414,7 @@ fn show_fold(ui: &mut egui::Ui, fold: &Fold, inner_w: f32) -> bool {
 const FOLD_INDENT: f32 = 12.0;
 
 fn title_row(ui: &mut egui::Ui, title: &str, color: egui::Color32, subtitle: &str) {
-    let title = WrapText::new().sans(title, TITLE_PX, color);
+    let title = WrapText::new().bold(title, TITLE_PX, color);
     let subtitle = (!subtitle.is_empty()).then(|| WrapText::new().sans(subtitle, DETAIL_PX, MUTED));
     pair_row(ui, title, subtitle);
 }

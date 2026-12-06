@@ -444,7 +444,6 @@ pub fn show(
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(caption)
-                                    .monospace()
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(0x6b, 0x73, 0x83)),
                             );
@@ -506,7 +505,6 @@ pub fn show(
                             ui.set_width((box_width - 24.0).max(80.0));
                             ui.label(
                                 egui::RichText::new(err)
-                                    .monospace()
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
                             );
@@ -528,14 +526,12 @@ pub fn show(
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                             ui.label(
                                 egui::RichText::new(&confirm.title)
-                                    .monospace()
                                     .size(12.0)
                                     .strong()
                                     .color(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
                             );
                             ui.label(
                                 egui::RichText::new(&confirm.body)
-                                    .monospace()
                                     .size(11.0)
                                     .color(egui::Color32::from_rgb(0xe6, 0xe9, 0xef)),
                             );
@@ -544,7 +540,6 @@ pub fn show(
                                     .add(
                                         egui::Button::new(
                                             egui::RichText::new("Confirm (Enter)")
-                                                .monospace()
                                                 .size(11.0)
                                                 .color(egui::Color32::WHITE),
                                         )
@@ -558,7 +553,6 @@ pub fn show(
                                     .add(
                                         egui::Button::new(
                                             egui::RichText::new("Cancel (Esc)")
-                                                .monospace()
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(0xe6, 0xe9, 0xef)),
                                         )
@@ -610,7 +604,7 @@ pub fn show(
                                     egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     "no match",
-                                    egui::FontId::monospace(12.5),
+                                    egui::FontId::proportional(12.5),
                                     egui::Color32::from_rgb(0x6b, 0x73, 0x83),
                                 );
                                 return;
@@ -685,7 +679,7 @@ pub fn show(
                                     let label_galley = layout_elided(
                                         ui.painter(),
                                         &item.label,
-                                        egui::FontId::monospace(12.5),
+                                        egui::FontId::proportional(12.5),
                                         fg,
                                         label_max_w,
                                     );

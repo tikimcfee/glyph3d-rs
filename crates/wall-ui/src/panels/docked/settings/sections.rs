@@ -51,7 +51,7 @@ pub(super) fn draw_header(
                     );
                     let galley = ui.painter().layout_no_wrap(
                         "settings".to_string(),
-                        egui::FontId::monospace(12.0),
+                        egui::FontId::proportional(12.0),
                         MUTED,
                     );
                     ui.painter().galley(
@@ -157,7 +157,7 @@ pub(super) fn draw_section_list(
                     let galley = crate::panels::layout_elided(
                         ui.painter(),
                         &title,
-                        egui::FontId::monospace(12.5),
+                        egui::FontId::proportional(12.5),
                         fg,
                         (list_w - 14.0 - 12.0 - count_w).max(20.0),
                     );
@@ -221,7 +221,7 @@ pub(super) fn draw_section_chips(
                     };
                     let galley =
                         ui.painter()
-                            .layout_no_wrap(text, egui::FontId::monospace(11.5), fg);
+                            .layout_no_wrap(text, egui::FontId::proportional(11.5), fg);
                     let (_id, rect) = ui.allocate_space(egui::vec2(galley.size().x + 14.0, 20.0));
                     state.section_rects.insert(key.to_string(), rect);
                     let resp = ui.interact(
@@ -303,7 +303,7 @@ pub(super) fn draw_results_heading(
         let fg = if resp.hovered() { BRIGHT } else { LABEL };
         let title = ui.painter().layout_no_wrap(
             row.section.title.to_string(),
-            egui::FontId::monospace(12.0),
+            egui::FontId::proportional(12.0),
             fg,
         );
         let title_w = title.size().x;

@@ -64,7 +64,7 @@ pub(super) fn small_button(
     ui.add(
         egui::Button::new(
             egui::RichText::new(clean)
-                .font(egui::FontId::monospace(11.0))
+                .font(egui::FontId::proportional(11.0))
                 .color(fg),
         )
         .fill(bg)
@@ -90,7 +90,7 @@ pub(super) fn draw_banner(
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.label(
                 egui::RichText::new(text)
-                    .font(egui::FontId::monospace(11.0))
+                    .font(egui::FontId::proportional(11.0))
                     .color(fg),
             );
         });
@@ -118,13 +118,13 @@ pub(super) fn draw_confirm_box(
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
             ui.label(
                 egui::RichText::new(&confirm.title)
-                    .font(egui::FontId::monospace(11.5))
+                    .font(egui::FontId::proportional(11.5))
                     .strong()
                     .color(accent),
             );
             ui.label(
                 egui::RichText::new(&confirm.body)
-                    .font(egui::FontId::monospace(10.5))
+                    .font(egui::FontId::proportional(10.5))
                     .color(TEXT),
             );
             ui.horizontal(|ui| {

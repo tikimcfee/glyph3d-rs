@@ -336,7 +336,7 @@ pub(super) fn draw_mode_toggle(
 ) -> f32 {
     // Small enough that the title beside it is drawn whole at the docked
     // width: 248 px holds the title, this switch and four dock buttons.
-    let font = egui::FontId::monospace(10.5);
+    let font = egui::FontId::proportional(10.5);
     let halves = [SidebarMode::Group, SidebarMode::Host];
     let widths = halves.map(|m| {
         ui.painter()

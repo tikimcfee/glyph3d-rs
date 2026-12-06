@@ -130,7 +130,7 @@ pub(super) fn draw_sizing_editor_row(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(label)
-                            .font(egui::FontId::monospace(12.5))
+                            .font(egui::FontId::proportional(12.5))
                             .color(TEXT_COLOR),
                     )
                     .selectable(false),
@@ -212,7 +212,7 @@ pub(super) fn draw_sizing_editor_row(
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(err_text)
-                        .font(egui::FontId::monospace(11.0))
+                        .font(egui::FontId::proportional(11.0))
                         .color(REFUSED_COLOR),
                 );
             });

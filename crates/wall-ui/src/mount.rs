@@ -1250,10 +1250,14 @@ fn measure_termd_chip_width(ctx: &egui::Context, status: &TermdStatus) -> f32 {
     let look = chip_look(status);
     let label = format!("{} {}", look.mark, look.text);
     ctx.fonts_mut(|f| {
-        f.layout_no_wrap(label, egui::FontId::monospace(12.0), egui::Color32::WHITE)
-            .size()
-            .x
-            .ceil()
+        f.layout_no_wrap(
+            label,
+            egui::FontId::proportional(12.0),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+        .ceil()
             + 12.0
     })
 }

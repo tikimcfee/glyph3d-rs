@@ -477,7 +477,7 @@ pub(super) fn render_header(
         }
 
         let dot = status_dot(view);
-        let font = egui::FontId::monospace(m.font_header);
+        let font = egui::FontId::proportional(m.font_header);
         let dot_galley = painter.layout_no_wrap(dot.glyph.to_string(), font.clone(), dot.color);
         painter.galley(
             egui::pos2(
@@ -663,7 +663,7 @@ pub(super) fn render_toolbar(
         view.filter_label.as_str()
     };
     let raw_trigger = format!("{arrow} {filter_name} {count_text}");
-    let trigger_font = egui::FontId::monospace(m.font_small);
+    let trigger_font = egui::FontId::proportional(m.font_small);
     let max_trigger_w = (left_rect.width() - if view.following { 38.0 * s } else { 2.0 }).max(24.0);
     // Structural: the filter trigger is a one-line button in the toolbar.
     let trigger_label = elide_line(
@@ -716,7 +716,7 @@ pub(super) fn render_toolbar(
     if view.following && left_ui.available_width() >= 30.0 * s {
         left_ui.label(
             egui::RichText::new("● live")
-                .font(egui::FontId::monospace(m.font_tiny))
+                .font(egui::FontId::proportional(m.font_tiny))
                 .color(rgb_hex(0x6ee7a0)),
         );
     }
@@ -893,7 +893,7 @@ pub(super) fn render_follow_tail_bar(
     } else {
         "↓ follow live stream".to_string()
     };
-    let font = egui::FontId::monospace(m.font_small);
+    let font = egui::FontId::proportional(m.font_small);
     // Structural: the follow bar is one fixed-height line under the stream.
     let trimmed = elide_line(&painter, &text, &font, (rect.width() - 8.0 * m.s).max(8.0));
     let g = painter.layout_no_wrap(trimmed, font, rgb_hex(0x8ef0b8));

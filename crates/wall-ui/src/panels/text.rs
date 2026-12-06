@@ -31,6 +31,9 @@ pub(crate) enum Face {
     Sans,
     /// Ids, paths, numbers and code (`FontFamily::Monospace`).
     Mono,
+    /// Titles: DejaVu Sans Bold (`ui::bold_family`), the sans where the wall's fonts are not
+    /// installed.
+    Bold,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +86,10 @@ impl WrapText {
 
     pub(crate) fn mono(self, text: impl Into<String>, size: f32, color: egui::Color32) -> Self {
         self.span(text, Face::Mono, size, color)
+    }
+
+    pub(crate) fn bold(self, text: impl Into<String>, size: f32, color: egui::Color32) -> Self {
+        self.span(text, Face::Bold, size, color)
     }
 
     /// Appends a pill: `text` in mono on a `bg` fill, padded, then a gap. The fill follows the
@@ -186,6 +193,7 @@ impl WrapText {
     /// modifier. `None` when no token is that wide (the common case, measured only when a
     /// token could be).
     fn with_long_tokens_split(&self, painter: &egui::Painter, max_w: f32) -> Option<Self> {
+        let bold_ok = bold_available(painter.ctx());
         use unicode_segmentation::UnicodeSegmentation as _;
         if !max_w.is_finite() {
             return None;
@@ -195,10 +203,7 @@ impl WrapText {
         // Whether text came before this span's: a token at the very start needs no break.
         let mut started = false;
         for span in &mut out.spans {
-            let font = match span.face {
-                Face::Sans => egui::FontId::proportional(span.size),
-                Face::Mono => egui::FontId::monospace(span.size),
-            };
+            let font = face_font(span.face, span.size, bold_ok);
             // No glyph is wider than ~1.2 em: a token shorter than this fits for certain.
             let surely_fits = (max_w / (span.size * 1.2)).floor() as usize;
             let mut text = String::with_capacity(span.text.len());
@@ -251,13 +256,10 @@ impl WrapText {
 
     /// The layout job for `width`: word wrap (egui breaks inside a token only when the token
     /// alone is wider than the line), or one eliding line when structural.
-    pub(crate) fn job(&self, width: f32) -> LayoutJob {
+    pub(crate) fn job(&self, width: f32, bold_ok: bool) -> LayoutJob {
         let mut job = LayoutJob::default();
         for span in &self.spans {
-            let font_id = match span.face {
-                Face::Sans => egui::FontId::proportional(span.size),
-                Face::Mono => egui::FontId::monospace(span.size),
-            };
+            let font_id = face_font(span.face, span.size, bold_ok);
             let format = TextFormat {
                 font_id,
                 color: span.color,
@@ -300,8 +302,8 @@ impl WrapText {
             return self.layout_cut(painter, width).0;
         }
         match self.with_long_tokens_split(painter, wrap_width(width)) {
-            Some(split) => painter.layout_job(split.job(width)),
-            None => painter.layout_job(self.job(width)),
+            Some(split) => painter.layout_job(split.job(width, bold_available(painter.ctx()))),
+            None => painter.layout_job(self.job(width, bold_available(painter.ctx()))),
         }
     }
 
@@ -315,7 +317,7 @@ impl WrapText {
     ) -> (Arc<egui::Galley>, bool) {
         let mut line = self.clone();
         line.structural = true;
-        let galley = painter.layout_job(line.job(width));
+        let galley = painter.layout_job(line.job(width, bold_available(painter.ctx())));
         if !galley.elided {
             return (galley, false);
         }
@@ -331,7 +333,9 @@ impl WrapText {
         if snapped == kept {
             return (galley, true);
         }
-        let mut job = self.cut_to(snapped).job(f32::INFINITY);
+        let mut job = self
+            .cut_to(snapped)
+            .job(f32::INFINITY, bold_available(painter.ctx()));
         job.wrap.max_rows = 1;
         (painter.layout_job(job), true)
     }
@@ -405,6 +409,23 @@ fn snap_to_grapheme(text: &str, chars: usize) -> usize {
         at += n;
     }
     at
+}
+
+/// The font a span of `face` is set in; a bold span is the sans where the bold family is not
+/// registered (a context without the wall's fonts).
+fn face_font(face: Face, size: f32, bold_ok: bool) -> egui::FontId {
+    match face {
+        Face::Sans => egui::FontId::proportional(size),
+        Face::Mono => egui::FontId::monospace(size),
+        Face::Bold if bold_ok => egui::FontId::new(size, crate::ui::bold_family()),
+        Face::Bold => egui::FontId::proportional(size),
+    }
+}
+
+/// Whether `ctx` has the wall's bold family (egui panics on a family it was not given).
+fn bold_available(ctx: &egui::Context) -> bool {
+    let family = crate::ui::bold_family();
+    ctx.fonts(|f| f.definitions().families.contains_key(&family))
 }
 
 /// The width a wrapping box is laid out at: `width`, unless it is not a usable width.
@@ -944,6 +965,37 @@ mod tests {
         use super::super::keycaps_for;
         assert_eq!(keycaps_for("⌘⇧K ⌥⌃X", false), "⌘⇧K ⌥⌃X");
         assert_eq!(keycaps_for("⌘⇧K ⌥⌃X", true), "⌘Shift+K Opt+Ctrl+X");
+    }
+
+    #[test]
+    fn a_bold_span_is_set_in_the_bold_family_and_in_sans_without_it() {
+        let family = |ctx: &egui::Context| {
+            frame(ctx, |ui| {
+                let g = WrapText::new().bold("Title", 13.0, TEXT).galley(ui, 200.0);
+                g.job.sections[0].format.font_id.family.clone()
+            })
+        };
+        assert_eq!(family(&ctx()), crate::ui::bold_family());
+        // A context without the wall's fonts (no bold family): the sans, not a panic.
+        let plain = egui::Context::default();
+        assert_eq!(family(&plain), egui::FontFamily::Proportional);
+        // And the bold face is a different face from the regular: its glyphs are wider.
+        let ctx = ctx();
+        let (bold_w, sans_w) = frame(&ctx, |ui| {
+            (
+                WrapText::new()
+                    .bold("Fleet tasks", 13.0, TEXT)
+                    .galley(ui, 400.0)
+                    .size()
+                    .x,
+                WrapText::new()
+                    .sans("Fleet tasks", 13.0, TEXT)
+                    .galley(ui, 400.0)
+                    .size()
+                    .x,
+            )
+        });
+        assert!(bold_w > sans_w + 1.0, "bold {bold_w} vs regular {sans_w}");
     }
 
     #[test]

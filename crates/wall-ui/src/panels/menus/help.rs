@@ -422,7 +422,7 @@ fn draw_header(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("help")
-                            .font(egui::FontId::monospace(12.0))
+                            .font(egui::FontId::proportional(12.0))
                             .color(MUTED_COLOR),
                     )
                     .selectable(false),
@@ -567,7 +567,7 @@ fn draw_search_bar(ui: &mut egui::Ui, search_id: egui::Id, query: &mut String) -
                             .id(search_id)
                             .frame(egui::Frame::NONE)
                             .hint_text("search keys, gestures, verbs…")
-                            .font(egui::FontId::monospace(12.5))
+                            .font(egui::FontId::proportional(12.5))
                             .text_color(FIELD_TEXT)
                             .desired_width((box_w - 18.0).max(80.0)),
                     );
@@ -616,7 +616,7 @@ fn draw_sections_body(
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(empty_msg)
-                                .font(egui::FontId::monospace(12.0))
+                                .font(egui::FontId::proportional(12.0))
                                 .color(MUTED_COLOR),
                         );
                     });
@@ -635,7 +635,7 @@ fn draw_sections_body(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(section.title)
-                                    .font(egui::FontId::monospace(12.0))
+                                    .font(egui::FontId::proportional(12.0))
                                     .color(SECTION_HEAD_COLOR),
                             )
                             .selectable(false),
@@ -666,7 +666,7 @@ fn draw_sections_body(
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&row.does)
-                                                .font(egui::FontId::monospace(12.0))
+                                                .font(egui::FontId::proportional(12.0))
                                                 .color(DOES_COLOR),
                                         )
                                         .wrap(),
@@ -709,7 +709,7 @@ fn draw_sections_body(
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(&row.does)
-                                                        .font(egui::FontId::monospace(12.0))
+                                                        .font(egui::FontId::proportional(12.0))
                                                         .color(DOES_COLOR),
                                                 )
                                                 .wrap(),

@@ -261,7 +261,7 @@ pub fn show(
                     let title_color = egui::Color32::from_rgb(0x7c, 0x85, 0x96);
                     let title = ui.painter().layout_no_wrap(
                         "terminals".to_string(),
-                        egui::FontId::monospace(12.5),
+                        egui::FontId::proportional(12.5),
                         title_color,
                     );
                     state.title_shown = title_left + title.size().x + 4.0 <= toggle_left;
@@ -302,7 +302,7 @@ pub fn show(
                                     egui::pos2(empty_rect.left() + 10.0, empty_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     "no terminals",
-                                    egui::FontId::monospace(12.5),
+                                    egui::FontId::proportional(12.5),
                                     FG_DIM,
                                 );
                             }
@@ -324,7 +324,7 @@ pub fn show(
                                     egui::pos2(srect.left() + 22.0, srect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     &stale.text,
-                                    egui::FontId::monospace(12.0),
+                                    egui::FontId::proportional(12.0),
                                     FG_STALE,
                                 );
                                 let hover = match &stale.reason {
@@ -398,7 +398,7 @@ pub fn show(
                                     egui::pos2(erect.left() + 10.0, erect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     empty.text,
-                                    egui::FontId::monospace(12.0),
+                                    egui::FontId::proportional(12.0),
                                     FG_DIM,
                                 );
                                 if let Some(reason) = &empty.reason {

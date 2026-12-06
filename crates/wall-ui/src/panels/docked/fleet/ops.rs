@@ -33,7 +33,7 @@ pub(super) fn show_sessions_tab(
     if !input.data.is_tab_loaded(FleetTab::Sessions) && input.data.sessions.is_empty() {
         ui.label(
             egui::RichText::new("Loading sessions…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return;
@@ -43,7 +43,7 @@ pub(super) fn show_sessions_tab(
     if total == 0 {
         ui.label(
             egui::RichText::new("No matching sessions.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return;
@@ -144,7 +144,7 @@ pub(super) fn show_sessions_tab(
                 "… {} more sessions omitted",
                 input.data.sessions_omitted
             ))
-            .font(egui::FontId::monospace(10.5))
+            .font(egui::FontId::proportional(10.5))
             .color(MUTED),
         );
     }
@@ -164,7 +164,7 @@ pub(super) fn show_friction_tab(
     if !input.data.is_tab_loaded(FleetTab::Friction) && input.data.friction.is_empty() {
         ui.label(
             egui::RichText::new("Loading friction…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return None;
@@ -174,7 +174,7 @@ pub(super) fn show_friction_tab(
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("resolve note:")
-                .font(egui::FontId::monospace(10.5))
+                .font(egui::FontId::proportional(10.5))
                 .color(DESC_TEXT),
         );
         let fid = friction_note_input_id();
@@ -182,7 +182,7 @@ pub(super) fn show_friction_tab(
         let edit = egui::TextEdit::singleline(&mut state.friction_note)
             .id(fid)
             .hint_text("how it was fixed…")
-            .font(egui::FontId::monospace(11.0))
+            .font(egui::FontId::proportional(11.0))
             .desired_width((inner_w - 110.0).max(80.0))
             .background_color(FIELD_BG);
         if ui.add(edit).has_focus() {
@@ -193,7 +193,7 @@ pub(super) fn show_friction_tab(
     if input.data.friction.is_empty() {
         ui.label(
             egui::RichText::new("No friction records.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return focused;
@@ -321,7 +321,7 @@ pub(super) fn show_history_tab(
     if !input.data.is_tab_loaded(FleetTab::History) && input.data.history.is_empty() {
         ui.label(
             egui::RichText::new("Loading command history…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return;
@@ -331,7 +331,7 @@ pub(super) fn show_history_tab(
     if total == 0 {
         ui.label(
             egui::RichText::new("No command history.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return;

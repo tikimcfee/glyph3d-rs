@@ -43,3 +43,32 @@ pub(crate) fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<
     }
     out
 }
+
+/// Every text a pass painted with the font family of its first section, in paint order.
+pub(crate) fn collect_shape_fonts(
+    shapes: &[egui::epaint::ClippedShape],
+) -> Vec<(String, egui::FontFamily)> {
+    let mut out = Vec::new();
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::FontFamily)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                if let Some(section) = t.galley.job.sections.first() {
+                    out.push((
+                        t.galley.text().to_string(),
+                        section.format.font_id.family.clone(),
+                    ));
+                }
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        walk(&cs.shape, &mut out);
+    }
+    out
+}

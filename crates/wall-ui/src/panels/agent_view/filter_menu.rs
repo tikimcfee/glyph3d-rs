@@ -109,7 +109,7 @@ pub(super) fn render_category_menu_drawer(
     }
 
     let title_max_x = (top_ui.min_rect().min.x - 4.0 * s).max(top_inner.min.x);
-    let title_font = egui::FontId::monospace(m.font_small);
+    let title_font = egui::FontId::proportional(m.font_small);
     // Structural: the drawer's title shares one fixed-height line with its buttons.
     let title_str = elide_line(
         &painter,
@@ -606,7 +606,7 @@ fn draw_checkbox_and_label(
         );
     }
 
-    let label_font = egui::FontId::monospace(m.font_small);
+    let label_font = egui::FontId::proportional(m.font_small);
     // Structural: a category row is one fixed-height menu line (category names are short).
     let truncated = elide_line(
         painter,

@@ -44,7 +44,7 @@ pub(super) fn show_decisions_tab(
     if !input.work.known && input.work.decisions.is_empty() {
         ui.label(
             egui::RichText::new("Loading decisions…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return None;
@@ -55,7 +55,7 @@ pub(super) fn show_decisions_tab(
     if total == 0 {
         ui.label(
             egui::RichText::new("No matching decisions.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return None;
@@ -275,7 +275,7 @@ fn answer_bar(
         let edit = egui::TextEdit::singleline(&mut state.decision_answer_text)
             .id(aid)
             .hint_text(format!("verbatim answer to {}…", clean_line(&dec.id)))
-            .font(egui::FontId::monospace(11.0))
+            .font(egui::FontId::proportional(11.0))
             .desired_width((inner_w - 130.0).max(80.0))
             .background_color(FIELD_BG);
         if ui.add(edit).has_focus() {
@@ -287,7 +287,7 @@ fn answer_bar(
             can_stage,
             egui::Button::new(
                 egui::RichText::new("Stage answer")
-                    .font(egui::FontId::monospace(11.0))
+                    .font(egui::FontId::proportional(11.0))
                     .color(if can_stage { AMBER } else { MUTED }),
             )
             .fill(if can_stage { AMBER_BG } else { NOTICE_BG })

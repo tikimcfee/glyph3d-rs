@@ -44,7 +44,7 @@ pub(super) fn show_tasks_tab(
     if !input.work.known && input.work.tasks.is_empty() {
         ui.label(
             egui::RichText::new("Loading tasks…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return None;
@@ -55,7 +55,7 @@ pub(super) fn show_tasks_tab(
     if total == 0 {
         ui.label(
             egui::RichText::new("No matching tasks.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return None;
@@ -230,7 +230,7 @@ pub(super) fn show_tasks_tab(
             let edit = egui::TextEdit::singleline(&mut state.block_reason)
                 .id(bid)
                 .hint_text(format!("block {}: reason…", clean_line(&task.id)))
-                .font(egui::FontId::monospace(11.0))
+                .font(egui::FontId::proportional(11.0))
                 .desired_width((inner_w - 110.0).max(80.0))
                 .background_color(FIELD_BG);
             if ui.add(edit).has_focus() {
@@ -242,7 +242,7 @@ pub(super) fn show_tasks_tab(
                 can_block,
                 egui::Button::new(
                     egui::RichText::new("Block")
-                        .font(egui::FontId::monospace(11.0))
+                        .font(egui::FontId::proportional(11.0))
                         .color(if can_block { AMBER } else { MUTED }),
                 )
                 .fill(if can_block { AMBER_BG } else { NOTICE_BG })

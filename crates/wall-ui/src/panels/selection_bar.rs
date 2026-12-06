@@ -73,7 +73,7 @@ pub fn show(
         return;
     }
 
-    let font = egui::FontId::monospace(12.0);
+    let font = egui::FontId::proportional(12.0);
     let group_label = format!("group ({})", input.count);
     let (group_galley, clear_galley) = ctx.fonts_mut(|f| {
         (

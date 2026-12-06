@@ -1322,6 +1322,7 @@ pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
         ("wall_mono", dir.join("Cousine-Regular.ttf")),
         ("wall_meslo", dir.join("MesloLGS-NF-Mono.ttf")),
         ("wall_dejavu", dir.join("DejaVuSans.ttf")),
+        ("wall_dejavu_bold", dir.join("DejaVuSans-Bold.ttf")),
     ];
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded = Vec::new();
@@ -1366,7 +1367,25 @@ pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
             list.insert(idx, (*name).to_owned());
         }
     }
+    // Bold (card titles, `WrapText::bold`): DejaVu Sans Bold, then the proportional chain
+    // for what it lacks; without the bold face the family is the proportional chain.
+    let mut bold: Vec<String> = ["wall_dejavu_bold"]
+        .into_iter()
+        .filter(|n| loaded.iter().any(|l| l == n))
+        .map(str::to_owned)
+        .collect();
+    bold.extend(
+        fonts.families[&egui::FontFamily::Proportional]
+            .iter()
+            .cloned(),
+    );
+    fonts.families.insert(bold_family(), bold);
     Some(fonts)
+}
+
+/// The family `WrapText::bold` asks for (registered by [`wall_font_definitions`]).
+pub(crate) fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("wall_bold".into())
 }
 
 fn apply_wall_style(ctx: &egui::Context, wall: &WallSettings) {
@@ -1714,6 +1733,11 @@ mod tests {
         assert_eq!(
             first(egui::FontFamily::Monospace),
             ["wall_mono", "wall_meslo", "wall_dejavu"]
+        );
+        // Titles: DejaVu Sans Bold first, then the sans chain for what it lacks.
+        assert_eq!(
+            fonts.families[&bold_family()][..2],
+            ["wall_dejavu_bold", "wall_dejavu"]
         );
     }
 

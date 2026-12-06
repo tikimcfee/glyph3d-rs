@@ -334,7 +334,7 @@ pub fn show(
                                 };
                                 let btn = egui::Button::new(
                                     egui::RichText::new(label)
-                                        .font(egui::FontId::monospace(11.0))
+                                        .font(egui::FontId::proportional(11.0))
                                         .color(fg),
                                 )
                                 .fill(bg)
@@ -370,7 +370,7 @@ pub fn show(
                             let edit = egui::TextEdit::singleline(&mut state.filter)
                                 .id(fid)
                                 .hint_text("filter…")
-                                .font(egui::FontId::monospace(11.5))
+                                .font(egui::FontId::proportional(11.5))
                                 .desired_width((width - 140.0).max(90.0))
                                 .background_color(FIELD_BG);
                             if ui.add(edit).has_focus() {
@@ -385,7 +385,7 @@ pub fn show(
                                     ui.checkbox(
                                         &mut state.show_closed_tasks,
                                         egui::RichText::new("closed")
-                                            .font(egui::FontId::monospace(11.0))
+                                            .font(egui::FontId::proportional(11.0))
                                             .color(DESC_TEXT),
                                     );
                                 }
@@ -393,7 +393,7 @@ pub fn show(
                                     ui.checkbox(
                                         &mut state.show_answered_decisions,
                                         egui::RichText::new("answered")
-                                            .font(egui::FontId::monospace(11.0))
+                                            .font(egui::FontId::proportional(11.0))
                                             .color(DESC_TEXT),
                                     );
                                 }

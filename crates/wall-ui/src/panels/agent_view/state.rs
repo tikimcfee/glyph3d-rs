@@ -241,7 +241,7 @@ pub(super) fn mini_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let font = egui::FontId::monospace(font_px);
+    let font = egui::FontId::proportional(font_px);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, colors.fg);

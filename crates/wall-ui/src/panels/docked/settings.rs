@@ -265,11 +265,11 @@ pub fn show(
                                 egui::TextEdit::singleline(&mut state.query)
                                     .id(search_id)
                                     .frame(egui::Frame::NONE)
-                                    .font(egui::FontId::monospace(13.0))
+                                    .font(egui::FontId::proportional(13.0))
                                     .text_color(BRIGHT)
                                     .hint_text(
                                         egui::RichText::new("search settings…")
-                                            .font(egui::FontId::monospace(13.0))
+                                            .font(egui::FontId::proportional(13.0))
                                             .color(MUTED),
                                     )
                                     .desired_width(f32::INFINITY),

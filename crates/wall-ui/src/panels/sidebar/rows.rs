@@ -633,7 +633,7 @@ pub(super) fn draw_entry_row(
             for offer in inline_offers.iter().rev() {
                 let btn = egui::Button::new(
                     egui::RichText::new(offer.action)
-                        .font(egui::FontId::monospace(9.5))
+                        .font(egui::FontId::proportional(9.5))
                         .color(offer.fg),
                 )
                 .fill(offer.bg)

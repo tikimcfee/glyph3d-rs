@@ -30,7 +30,7 @@ pub(super) fn show_data_tab(
         }
         ui.label(
             egui::RichText::new("prune days:")
-                .font(egui::FontId::monospace(10.5))
+                .font(egui::FontId::proportional(10.5))
                 .color(DESC_TEXT),
         );
         let pid = prune_days_input_id();
@@ -53,7 +53,7 @@ pub(super) fn show_data_tab(
             days.is_some(),
             egui::Button::new(
                 egui::RichText::new("Prune")
-                    .font(egui::FontId::monospace(11.0))
+                    .font(egui::FontId::proportional(11.0))
                     .color(if days.is_some() { ERR_RED } else { MUTED }),
             )
             .fill(if days.is_some() { RED_BG } else { FIELD_BG })
@@ -71,13 +71,13 @@ pub(super) fn show_data_tab(
         if let Some(d) = state.waiting_prune_dry_run {
             ui.label(
                 egui::RichText::new(format!("running prune >{d}d dry-run…"))
-                    .font(egui::FontId::monospace(10.5))
+                    .font(egui::FontId::proportional(10.5))
                     .color(AMBER),
             );
         } else if state.prune_preview_expired {
             ui.label(
                 egui::RichText::new("preview expired, run again")
-                    .font(egui::FontId::monospace(10.5))
+                    .font(egui::FontId::proportional(10.5))
                     .color(AMBER),
             );
         }
@@ -86,7 +86,7 @@ pub(super) fn show_data_tab(
     if !input.data.is_tab_loaded(FleetTab::Data) && input.data.data.is_empty() {
         ui.label(
             egui::RichText::new("Loading storage data…")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return focused;
@@ -94,7 +94,7 @@ pub(super) fn show_data_tab(
     if input.data.data.is_empty() {
         ui.label(
             egui::RichText::new("No storage data reported.")
-                .font(egui::FontId::monospace(11.5))
+                .font(egui::FontId::proportional(11.5))
                 .color(MUTED),
         );
         return focused;

@@ -50,7 +50,7 @@ pub(super) fn render_load_earlier_btn(
         );
         let g = painter.layout_no_wrap(
             label.to_string(),
-            egui::FontId::monospace(m.font_small),
+            egui::FontId::proportional(m.font_small),
             rgb_hex(0x96a2b8),
         );
         painter.galley(
@@ -83,12 +83,12 @@ pub(super) fn render_empty_or_status_states(
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("agent stream unavailable")
-                        .font(egui::FontId::monospace(m.font_body))
+                        .font(egui::FontId::proportional(m.font_body))
                         .color(rgb_hex(0xf0b089)),
                 );
                 ui.label(
                     egui::RichText::new(err)
-                        .font(egui::FontId::monospace(m.font_small))
+                        .font(egui::FontId::proportional(m.font_small))
                         .color(rgb_hex(0x7c8596)),
                 );
             });
@@ -101,7 +101,7 @@ pub(super) fn render_empty_or_status_states(
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("no agent found for this terminal")
-                        .font(egui::FontId::monospace(m.font_body))
+                        .font(egui::FontId::proportional(m.font_body))
                         .color(rgb_hex(0xf0b089)),
                 );
                 let reason = view
@@ -111,7 +111,7 @@ pub(super) fn render_empty_or_status_states(
                     .unwrap_or("waiting for the agent session list…");
                 ui.label(
                     egui::RichText::new(reason)
-                        .font(egui::FontId::monospace(m.font_small))
+                        .font(egui::FontId::proportional(m.font_small))
                         .color(rgb_hex(0x7c8596)),
                 );
             });
@@ -128,13 +128,13 @@ pub(super) fn render_empty_or_status_states(
             if view.loading {
                 ui.label(
                     egui::RichText::new("reading transcript…")
-                        .font(egui::FontId::monospace(m.font_body))
+                        .font(egui::FontId::proportional(m.font_body))
                         .color(rgb_hex(0x7c8596)),
                 );
             } else if view.total_count > 0 {
                 ui.label(
                     egui::RichText::new(format!("no events match \"{}\"", view.filter_label))
-                        .font(egui::FontId::monospace(m.font_body))
+                        .font(egui::FontId::proportional(m.font_body))
                         .color(rgb_hex(0x7c8596)),
                 );
                 if mini_button(
@@ -161,7 +161,7 @@ pub(super) fn render_empty_or_status_states(
             } else {
                 ui.label(
                     egui::RichText::new("waiting for first event…")
-                        .font(egui::FontId::monospace(m.font_body))
+                        .font(egui::FontId::proportional(m.font_body))
                         .color(rgb_hex(0x7c8596)),
                 );
             }
@@ -491,7 +491,7 @@ pub(super) fn render_event_row(
                         ui.label(
                             egui::RichText::new("(no output text)")
                                 .italics()
-                                .font(egui::FontId::monospace(m.font_code))
+                                .font(egui::FontId::proportional(m.font_code))
                                 .color(rgb_hex(0x5d6574)),
                         );
                     }
