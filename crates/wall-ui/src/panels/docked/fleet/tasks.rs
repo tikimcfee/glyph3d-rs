@@ -1,23 +1,25 @@
 //! Fleet Tasks tab: the task list (rows wrap; only those in view are laid out) and the
 //! selected task's detail card.
 
-use wall_core::fleet::{FleetDecision, FleetPanelData, FleetTab, FleetTask, FleetTaskDetail};
-
-use crate::panels::theme::{BTN_ON_BG, FIELD_BG};
-
-use super::super::{
-    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, LABEL, MUTED, NOTICE_BG,
-    OK_GREEN, TEXT,
+use wall_core::fleet::{
+    FleetDecision, FleetPanelData, FleetTab, FleetTask, FleetTaskDetail, OfferState, TaskOffers,
 };
+
+use crate::panels::theme::FIELD_BG;
+
+use super::super::{AMBER, BORDER, BRIGHT, ERR_RED, LABEL, MUTED, NOTICE_BG, TEXT};
 use super::logic::{
-    clean_line, clean_text, quote_verb_arg, ConfirmItemKey, PendingConfirm, LIST_ROW_H,
+    clean_line, clean_text, folds_of, quote_verb_arg, ConfirmItemKey, PendingConfirm, LIST_ROW_H,
 };
 use super::state::{
     block_reason_input_id, task_state_color, FleetPanelInput, FleetPanelState, AMBER_BG,
-    BLUE_ACCENT, GREEN_BG, RED_BG,
+    BLUE_ACCENT, RED_BG,
 };
-use super::widgets::{draw_banner, draw_list_row, draw_pill, offer_button, row_height, row_text_w};
-use crate::panels::text::{show_wrapped_rows, WrapText};
+use super::widgets::draw_banner;
+use crate::panels::card::Card;
+use crate::panels::text::{content_key, row_key, show_wrapped_rows, WrapText};
+use std::collections::BTreeSet;
+use wall_core::router::quote_verb_token;
 
 pub(super) fn show_tasks_tab(
     ui: &mut egui::Ui,
@@ -83,6 +85,9 @@ pub(super) fn show_tasks_tab(
         })
         .or_else(|| state.cache.tasks.first().copied());
     let selected_id = selected_idx.map(|idx| input.work.tasks[idx].id.as_str());
+    // The selected card (explicitly, or the first when none is: E2 keeps a draft typed for it)
+    // is outlined and shows the actions; the bar under the list is for it.
+    let acting_id = selected_id;
 
     if state.last_selected_task.as_deref() != selected_id {
         state.last_selected_task = selected_id.map(str::to_string);
@@ -92,172 +97,109 @@ pub(super) fn show_tasks_tab(
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let rem_h = (avail_h - used_h).max(120.0);
     let row_w = (inner_w - 10.0).max(100.0);
-    let text_w = row_text_w(row_w, false);
     let n = state.cache.tasks.len();
-    state.cache.tasks_rows.fit(n, row_w);
-    let list_natural = (state.cache.tasks_rows.total(LIST_ROW_H, 4.0) + 4.0).min(rem_h * 0.44);
-    let list_h = list_natural.max(LIST_ROW_H + 8.0);
+    // Rows keep their heights while their content (the record, its detail, its open folds)
+    // is unchanged, however often the data refreshes.
+    let generation = content_key(&(
+        state.cache.epoch,
+        input.data_gen,
+        &state.open_folds,
+        acting_id,
+    ));
+    {
+        let cache = &mut state.cache;
+        let folds = &state.open_folds;
+        cache.tasks_rows.sync(generation, n, row_w, |i| {
+            let t = &input.work.tasks[cache.tasks[i]];
+            let selected = acting_id == Some(t.id.as_str());
+            task_row_key(
+                t,
+                input.data.task_details.get(t.id.as_str()),
+                folds,
+                selected,
+            )
+        });
+    }
+    // The cards take the room; the selected task's block bar (when it can be blocked) sits
+    // under them.
+    let selected_task = acting_id.and_then(|id| input.work.tasks.iter().find(|t| t.id == id));
+    let blockable = selected_task.is_some_and(|t| t.is_open() && t.state != "blocked");
+    let bar_h = if blockable {
+        state.cache.block_bar_h.unwrap_or(34.0)
+    } else {
+        0.0
+    };
+    let list_h = (rem_h - bar_h - 4.0).max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
+    let mut toggled: Option<(String, String)> = None;
+    let mut acted: Option<(TaskAction, usize)> = None;
     let area = egui::ScrollArea::vertical()
         .id_salt("wall_fleet_tasks_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
     let cache = &mut state.cache;
+    let folds = &state.open_folds;
+    let card = |task: &FleetTask, selected: bool| {
+        task_card(
+            task,
+            input.data.task_details.get(task.id.as_str()),
+            &input.work.decisions,
+            folds,
+            selected,
+        )
+    };
     show_wrapped_rows(
         ui,
         area,
         &mut cache.tasks_rows,
-        cache.tasks.len(),
-        row_w,
         LIST_ROW_H,
-        4.0,
+        6.0,
         |ui, pos| {
-            row_height(
-                ui,
-                &task_row_text(&input.work.tasks[cache.tasks[pos]]),
-                text_w,
-            )
+            let task = &input.work.tasks[cache.tasks[pos]];
+            card(task, acting_id == Some(task.id.as_str())).height(ui, row_w)
         },
         |ui, pos| {
             let task = &input.work.tasks[cache.tasks[pos]];
-            let text = task_row_text(task);
-            let height = row_height(ui, &text, text_w);
-            let is_selected = selected_id == Some(task.id.as_str());
-            let (row_bg, stroke_col) = if is_selected {
-                (ACTIVE_ROW_BG, BLUE_ACCENT)
-            } else {
-                (NOTICE_BG, HEAD_BORDER)
-            };
-            ui.push_id(("task_row", task.id.as_str()), |ui| {
-                let row = draw_list_row(
-                    ui,
-                    row_w,
-                    height,
-                    &text,
-                    false,
-                    egui::Sense::click(),
-                    row_bg,
-                    stroke_col,
-                );
-                if row
-                    .response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    clicked_id = Some(task.id.clone());
-                }
-            });
-            height
+            let selected = acting_id == Some(task.id.as_str());
+            let resp = ui
+                .push_id(("task_card", task.id.as_str()), |ui| {
+                    card(task, selected).show(ui, row_w)
+                })
+                .inner;
+            if resp.title_clicked {
+                clicked_id = Some(task.id.clone());
+            }
+            if let Some(key) = resp.toggled {
+                toggled = Some((task.id.clone(), key));
+            }
+            if let Some(i) = resp.clicked {
+                acted = TASK_ACTIONS.get(i).map(|(action, _)| (*action, pos));
+            }
+            resp.response.rect.height()
         },
     );
+    if let Some((id, key)) = toggled {
+        if !state.open_folds.remove(&key) {
+            state.open_folds.insert(key);
+            // A task's description and notes come with its detail, read when it is opened.
+            if !input.data.task_details.contains_key(id.as_str()) {
+                state.pending_confirm = None;
+                out.push(format!("wall.fleet.open tasks {}", quote_verb_token(&id)));
+            }
+        }
+    }
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
-        out.push(format!("wall.fleet.open tasks {id}"));
+        out.push(format!("wall.fleet.open tasks {}", quote_verb_token(&id)));
     }
 
-    if let Some(idx) = selected_idx {
-        let task = &input.work.tasks[idx];
-        let detail_h = (rem_h - list_h - 8.0).max(120.0);
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("wall_fleet_task_detail", task.id.as_str()))
-            .max_height(detail_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                focused = show_task_detail_card(
-                    ui,
-                    state,
-                    task,
-                    input.data.task_details.get(task.id.as_str()),
-                    &input.work.decisions,
-                    (inner_w - 8.0).max(100.0),
-                    rendered_input_ids,
-                    out,
-                );
-            });
-    }
-    focused
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "task detail card borrows plain data slices and output buffers"
-)]
-fn show_task_detail_card(
-    ui: &mut egui::Ui,
-    state: &mut FleetPanelState,
-    task: &FleetTask,
-    detail: Option<&FleetTaskDetail>,
-    decisions: &[FleetDecision],
-    inner_w: f32,
-    rendered_input_ids: &mut Vec<egui::Id>,
-    out: &mut Vec<String>,
-) -> Option<egui::Id> {
-    let mut focused = None;
-    let offers = detail
-        .map(|d| d.offers.clone())
-        .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, decisions));
-
-    egui::Frame::NONE
-        .fill(NOTICE_BG)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width((inner_w - 20.0).max(80.0));
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · {}",
-                    clean_line(&task.id),
-                    clean_text(&task.title)
-                ))
-                .font(egui::FontId::monospace(12.0))
-                .strong()
-                .color(BRIGHT),
-            );
-            ui.horizontal_wrapped(|ui| {
-                draw_pill(ui, &task.state, task_state_color(&task.state), FIELD_BG);
-                draw_pill(ui, &format!("p{}", task.priority), MUTED, FIELD_BG);
-                if !task.owner.is_empty() {
-                    draw_pill(ui, &format!("owner: {}", task.owner), BLUE_ACCENT, FIELD_BG);
-                }
-                if !task.source.is_empty() {
-                    draw_pill(ui, &format!("src: {}", task.source), DESC_TEXT, FIELD_BG);
-                }
-                if !task.updated_at.is_empty() {
-                    draw_pill(ui, &task.updated_at, MUTED, FIELD_BG);
-                }
-            });
-            if !task.blocked_reason.is_empty() {
-                ui.label(
-                    egui::RichText::new(format!("blocked: {}", clean_text(&task.blocked_reason)))
-                        .font(egui::FontId::monospace(11.0))
-                        .color(ERR_RED),
-                );
-            }
-
-            // Action row
-            ui.horizontal_wrapped(|ui| {
-                if offer_button(ui, "Claim", &offers.claim, OK_GREEN, GREEN_BG) {
-                    out.push(format!("wall.task.claim {}", task.id));
-                }
-                if offer_button(ui, "Release", &offers.release, TEXT, BTN_ON_BG) {
-                    out.push(format!("wall.task.update {} --release", task.id));
-                }
-                if offer_button(ui, "Unblock", &offers.unblock, OK_GREEN, GREEN_BG) {
-                    out.push(format!("wall.task.update {} --unblock", task.id));
-                }
-                if offer_button(ui, "Review", &offers.to_review, BLUE_ACCENT, BTN_ON_BG) {
-                    out.push(format!("wall.task.update {} --state review", task.id));
-                }
-                if offer_button(ui, "Done", &offers.done, OK_GREEN, GREEN_BG) {
-                    out.push(format!("wall.task.done {}", task.id));
-                }
-                if offer_button(ui, "Cancel task", &offers.cancel, ERR_RED, RED_BG) {
+    if let Some((action, pos)) = acted {
+        let task = &input.work.tasks[state.cache.tasks[pos]];
+        let offers = task_offers(task, input);
+        if offer(&offers, action).ready {
+            match action {
+                TaskAction::Cancel => {
                     let body = if !offers.cancel_confirm.is_empty() {
                         clean_text(&offers.cancel_confirm)
                     } else {
@@ -269,135 +211,163 @@ fn show_task_detail_card(
                         title: format!("Cancel {}", clean_line(&task.id)),
                         body,
                         yes_label: "Cancel task".to_string(),
-                        verb: format!("wall.task.update {} --state cancelled", task.id),
+                        verb: action_verb(TaskAction::Cancel, &task.id),
                         danger: true,
                         expires_at_ms: None,
                     });
                 }
-            });
-
-            if task.is_open() && task.state != "blocked" {
-                ui.horizontal(|ui| {
-                    let bid = block_reason_input_id(&task.id);
-                    rendered_input_ids.push(bid);
-                    let edit = egui::TextEdit::singleline(&mut state.block_reason)
-                        .id(bid)
-                        .hint_text("block reason…")
-                        .font(egui::FontId::monospace(11.0))
-                        .desired_width((inner_w - 110.0).max(80.0))
-                        .background_color(FIELD_BG);
-                    if ui.add(edit).has_focus() {
-                        focused = Some(bid);
-                    }
-                    let trimmed = state.block_reason.trim();
-                    let can_block = !trimmed.is_empty();
-                    let resp = ui.add_enabled(
-                        can_block,
-                        egui::Button::new(
-                            egui::RichText::new("Block")
-                                .font(egui::FontId::monospace(11.0))
-                                .color(if can_block { AMBER } else { MUTED }),
-                        )
-                        .fill(if can_block { AMBER_BG } else { NOTICE_BG })
-                        .stroke(egui::Stroke::new(1.0, BORDER)),
-                    );
-                    if can_block && resp.clicked() {
-                        let q = quote_verb_arg(trimmed);
-                        out.push(format!("wall.task.update {} --block {q}", task.id));
-                        state.block_reason.clear();
-                    }
-                });
+                other => out.push(action_verb(other, &task.id)),
             }
+        }
+    }
 
-            if let Some(d) = detail {
-                if !d.body.is_empty() {
-                    ui.label(
-                        egui::RichText::new(clean_text(&d.body))
-                            .font(egui::FontId::monospace(11.0))
-                            .color(TEXT),
-                    );
-                }
-                if !d.refs.is_empty() {
-                    ui.label(
-                        egui::RichText::new("refs")
-                            .font(egui::FontId::monospace(10.5))
-                            .strong()
-                            .color(DESC_TEXT),
-                    );
-                    for r in &d.refs {
-                        let summary = [
-                            r.source.as_str(),
-                            r.line.as_str(),
-                            r.revision.as_str(),
-                            r.subject.as_str(),
-                        ]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                        ui.label(
-                            egui::RichText::new(format!("  {}", clean_text(&summary)))
-                                .font(egui::FontId::monospace(10.5))
-                                .color(LABEL),
-                        );
-                    }
-                }
-                if !d.deps.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("deps: {}", clean_text(&d.deps.join(", "))))
-                            .font(egui::FontId::monospace(10.5))
-                            .color(DESC_TEXT),
-                    );
-                }
-                if !d.notes.is_empty() {
-                    ui.label(
-                        egui::RichText::new("notes")
-                            .font(egui::FontId::monospace(10.5))
-                            .strong()
-                            .color(DESC_TEXT),
-                    );
-                    for n in &d.notes {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "  [{} {}] {}",
-                                clean_line(&n.created_at),
-                                clean_line(&n.author),
-                                clean_text(&n.body)
-                            ))
-                            .font(egui::FontId::monospace(10.5))
-                            .color(TEXT),
-                        );
-                    }
-                }
-                if !d.artifacts.is_empty() {
-                    ui.label(
-                        egui::RichText::new("artifacts")
-                            .font(egui::FontId::monospace(10.5))
-                            .strong()
-                            .color(DESC_TEXT),
-                    );
-                    for a in &d.artifacts {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "  {} · {} ({})",
-                                clean_line(&a.kind),
-                                clean_line(&a.ref_value),
-                                clean_line(&a.host)
-                            ))
-                            .font(egui::FontId::monospace(10.5))
-                            .color(LABEL),
-                        );
-                    }
-                }
+    if let Some(task) = selected_task.filter(|_| blockable) {
+        let bar_top = ui.cursor().top();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let bid = block_reason_input_id(&task.id);
+            rendered_input_ids.push(bid);
+            let edit = egui::TextEdit::singleline(&mut state.block_reason)
+                .id(bid)
+                .hint_text(format!("block {}: reason…", clean_line(&task.id)))
+                .font(egui::FontId::monospace(11.0))
+                .desired_width((inner_w - 110.0).max(80.0))
+                .background_color(FIELD_BG);
+            if ui.add(edit).has_focus() {
+                focused = Some(bid);
+            }
+            let trimmed = state.block_reason.trim();
+            let can_block = !trimmed.is_empty();
+            let resp = ui.add_enabled(
+                can_block,
+                egui::Button::new(
+                    egui::RichText::new("Block")
+                        .font(egui::FontId::monospace(11.0))
+                        .color(if can_block { AMBER } else { MUTED }),
+                )
+                .fill(if can_block { AMBER_BG } else { NOTICE_BG })
+                .stroke(egui::Stroke::new(1.0, BORDER)),
+            );
+            if can_block && resp.clicked() {
+                let q = quote_verb_arg(trimmed);
+                let id = quote_verb_token(&task.id);
+                out.push(format!("wall.task.update {id} --block {q}"));
+                state.block_reason.clear();
             }
         });
+        let drawn = ui.cursor().top() - bar_top;
+        if state
+            .cache
+            .block_bar_h
+            .is_none_or(|h| (h - drawn).abs() > 0.5)
+        {
+            // The list was sized for the old height: one more frame sizes it for this one.
+            ui.ctx().request_repaint();
+        }
+        state.cache.block_bar_h = Some(drawn);
+    }
     focused
 }
 
-/// A task's list row: its state, priority, id, a blocking decision, its owner and its title,
-/// flowing and wrapping as one paragraph.
-fn task_row_text(task: &FleetTask) -> WrapText {
-    let mut t = WrapText::new()
+/// What a task card's actions do, in the order they are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskAction {
+    Claim,
+    Release,
+    Unblock,
+    Review,
+    Done,
+    Cancel,
+}
+
+const TASK_ACTIONS: [(TaskAction, &str); 6] = [
+    (TaskAction::Claim, "Claim"),
+    (TaskAction::Release, "Release"),
+    (TaskAction::Unblock, "Unblock"),
+    (TaskAction::Review, "Review"),
+    (TaskAction::Done, "Done"),
+    (TaskAction::Cancel, "Cancel task"),
+];
+
+/// What can be done to `task` now: its detail's offers once loaded, else what the task and
+/// the decisions say.
+fn task_offers(task: &FleetTask, input: &FleetPanelInput<'_>) -> TaskOffers {
+    input
+        .data
+        .task_details
+        .get(task.id.as_str())
+        .map(|d| d.offers.clone())
+        .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, &input.work.decisions))
+}
+
+fn offer(offers: &TaskOffers, action: TaskAction) -> &OfferState {
+    match action {
+        TaskAction::Claim => &offers.claim,
+        TaskAction::Release => &offers.release,
+        TaskAction::Unblock => &offers.unblock,
+        TaskAction::Review => &offers.to_review,
+        TaskAction::Done => &offers.done,
+        TaskAction::Cancel => &offers.cancel,
+    }
+}
+
+/// The verb an action runs (Cancel confirms first, with its own).
+fn action_verb(action: TaskAction, id: &str) -> String {
+    let id = quote_verb_token(id);
+    match action {
+        TaskAction::Claim => format!("wall.task.claim {id}"),
+        TaskAction::Release => format!("wall.task.update {id} --release"),
+        TaskAction::Unblock => format!("wall.task.update {id} --unblock"),
+        TaskAction::Review => format!("wall.task.update {id} --state review"),
+        TaskAction::Done => format!("wall.task.done {id}"),
+        TaskAction::Cancel => format!("wall.task.update {id} --state cancelled"),
+    }
+}
+
+/// A task card's row key: what its card draws (and so its height): the task's own fields,
+/// its detail's body and notes once loaded, its open folds. Not `updated_at`, which it does
+/// not draw.
+fn task_row_key(
+    task: &FleetTask,
+    detail: Option<&FleetTaskDetail>,
+    folds: &BTreeSet<String>,
+    selected: bool,
+) -> u64 {
+    use std::hash::Hash as _;
+    row_key(|h| {
+        (&task.id, &task.title, &task.state, task.priority).hash(h);
+        (&task.owner, &task.blocked_reason, task.blocked_by_decision).hash(h);
+        if let Some(d) = detail {
+            d.body.hash(h);
+            for n in &d.notes {
+                (&n.kind, &n.author, &n.created_at, &n.body).hash(h);
+            }
+        }
+        folds_of(folds, &format!("task:{}:", task.id)).hash(h);
+        if let Some(d) = detail {
+            for r in &d.refs {
+                (&r.source, &r.line, &r.revision, &r.subject).hash(h);
+            }
+            d.deps.hash(h);
+            for a in &d.artifacts {
+                (&a.kind, &a.ref_value, &a.host).hash(h);
+            }
+        }
+        // A selected card shows its actions (on or off, the same buttons).
+        selected.hash(h);
+    })
+}
+
+/// A task's card: its state, priority, id, a blocking decision and its owner at the top,
+/// its title, why it is blocked, then its description and notes, each closed until opened.
+fn task_card(
+    task: &FleetTask,
+    detail: Option<&FleetTaskDetail>,
+    decisions: &[FleetDecision],
+    open_folds: &BTreeSet<String>,
+    selected: bool,
+) -> Card {
+    let mut header = WrapText::new()
         .pill(
             clean_line(&task.state),
             10.0,
@@ -408,12 +378,131 @@ fn task_row_text(task: &FleetTask) -> WrapText {
         .mono(clean_line(&task.id), 11.0, BRIGHT)
         .space(12.0);
     if task.blocked_by_decision {
-        t = t.pill("dec", 10.0, AMBER, AMBER_BG);
+        header = header.pill("dec", 10.0, AMBER, AMBER_BG);
     }
     if !task.owner.is_empty() {
-        t = t.pill(clean_line(&task.owner), 10.0, BLUE_ACCENT, FIELD_BG);
+        header = header.pill(clean_line(&task.owner), 10.0, BLUE_ACCENT, FIELD_BG);
     }
-    t.sans(clean_line(&task.title), 12.0, TEXT)
+    let mut card = Card::new(clean_line(&task.title))
+        .title_color(TEXT)
+        .header(header)
+        .status(task_state_color(&task.state))
+        .selectable(selected);
+    if !task.blocked_reason.is_empty() {
+        card = card.text(WrapText::new().sans(
+            format!("blocked: {}", clean_line(&task.blocked_reason)),
+            11.0,
+            AMBER,
+        ));
+    }
+    if selected {
+        // What can be done to it now; an action that is off says why on hover.
+        let offers = detail
+            .map(|d| d.offers.clone())
+            .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, decisions));
+        for (action, label) in TASK_ACTIONS {
+            let o = offer(&offers, action);
+            card = card.action_tip(label, o.ready, clean_text(&o.why_off));
+        }
+    }
+    let key = |fold: &str| format!("task:{}:{fold}", task.id);
+    let open = |fold: &str| open_folds.contains(&key(fold));
+    let Some(detail) = detail else {
+        return card.fold(
+            key("description"),
+            "description",
+            "opens the task to read it",
+            vec![WrapText::new().sans("loading…", 11.0, MUTED)],
+            open("description"),
+        );
+    };
+    let body = clean_text(&detail.body);
+    let words = body.split_whitespace().count();
+    card = card.fold(
+        key("description"),
+        "description",
+        if words == 0 {
+            "empty".to_string()
+        } else {
+            format!("{words} words")
+        },
+        vec![if words == 0 {
+            WrapText::new().sans("no description", 11.0, MUTED)
+        } else {
+            WrapText::new().sans(body, 11.5, TEXT)
+        }],
+        open("description"),
+    );
+    if !detail.notes.is_empty() {
+        let n = detail.notes.len();
+        card = card.fold(
+            key("notes"),
+            "notes",
+            if n == 1 {
+                "1 note".to_string()
+            } else {
+                format!("{n} notes")
+            },
+            detail
+                .notes
+                .iter()
+                .map(|note| {
+                    WrapText::new()
+                        .mono(
+                            format!(
+                                "{} · {} · {} ",
+                                clean_line(&note.kind),
+                                clean_line(&note.author),
+                                clean_line(&note.created_at)
+                            ),
+                            10.0,
+                            MUTED,
+                        )
+                        .sans(clean_text(&note.body), 11.5, TEXT)
+                })
+                .collect(),
+            open("notes"),
+        );
+    }
+    let lines = |items: Vec<String>| -> Vec<WrapText> {
+        items
+            .into_iter()
+            .map(|t| WrapText::new().mono(t, 10.5, LABEL))
+            .collect()
+    };
+    let refs: Vec<String> = detail
+        .refs
+        .iter()
+        .map(|r| {
+            [&r.source, &r.line, &r.revision, &r.subject]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| clean_line(s))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .collect();
+    let deps: Vec<String> = detail.deps.iter().map(|d| clean_line(d)).collect();
+    let artifacts: Vec<String> = detail
+        .artifacts
+        .iter()
+        .map(|a| {
+            format!(
+                "{} · {} ({})",
+                clean_line(&a.kind),
+                clean_line(&a.ref_value),
+                clean_line(&a.host)
+            )
+        })
+        .collect();
+    for (fold, items) in [("refs", refs), ("deps", deps), ("artifacts", artifacts)] {
+        if items.is_empty() {
+            continue;
+        }
+        let n = items.len();
+        card = card.fold(key(fold), fold, format!("{n}"), lines(items), open(fold));
+    }
+    card
 }
 
 #[cfg(test)]
@@ -428,8 +517,8 @@ mod tests {
     use super::super::test_support::{make_ctx, raw_viewport};
     use super::super::{block_reason_input_id, show, FleetPanelInput, FleetPanelState};
 
-    /// t96: a task row's title wraps whole inside the list, its row grows, and the next
-    /// row starts below it (the owner, 2026-12-05: readable over compact).
+    /// t96/t97: a task card's title wraps whole inside the list, its card grows, and the
+    /// next card starts below it (the owner, 2026-12-05: readable over compact).
     #[test]
     fn a_long_task_title_wraps_whole_and_pushes_the_next_row_down() {
         let ctx = make_ctx();
@@ -465,7 +554,7 @@ mod tests {
         let out = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
             let _ = show(ctx, &mut state, &input, &mut verbs);
         });
-        let rows: Vec<(String, egui::Rect, usize, bool)> = out
+        let texts: Vec<(String, egui::Rect, usize, bool)> = out
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
@@ -477,19 +566,472 @@ mod tests {
                 )),
                 _ => None,
             })
-            .filter(|(text, ..)| text.contains(" p") && text.contains("hub-t"))
             .collect();
-        let row = |id: &str| {
-            rows.iter()
-                .find(|(text, ..)| text.contains(id))
-                .unwrap_or_else(|| panic!("no list row for {id}: {rows:#?}"))
-        };
-        let (text, rect, lines, elided) = row("hub-t8");
-        assert!(text.contains(long), "{text:?}");
+        // The card's title: its own text, whole, wrapped inside the dock.
+        let (_, rect, lines, elided) = texts
+            .iter()
+            .find(|(text, ..)| text == long)
+            .unwrap_or_else(|| panic!("no title {long:?}: {texts:#?}"));
         assert!(!elided && *lines > 1, "{lines} lines, elided {elided}");
         assert!(rect.max.x <= dock.max.x, "{rect:?} past the dock {dock:?}");
-        let (_, next, ..) = row("hub-t40");
+        // The next card (its header names hub-t40) starts below it.
+        let (_, next, ..) = texts
+            .iter()
+            .find(|(text, ..)| text.contains("hub-t40"))
+            .unwrap_or_else(|| panic!("no card for hub-t40: {texts:#?}"));
         assert!(next.min.y > rect.max.y, "{next:?} overlaps {rect:?}");
+    }
+
+    /// t97: a task card's description and notes are closed until opened; opening one with
+    /// its detail at hand shows it in place, and opening one without asks for the detail.
+    #[test]
+    fn a_task_cards_folds_open_in_place_or_ask_for_the_detail() {
+        let ctx = make_ctx();
+        let (mut work, mut data) = sample_work_and_data();
+        let mut other = work.tasks[0].clone();
+        other.id = "hub-t40".to_string();
+        other.title = "No detail yet".to_string();
+        work.tasks.push(other);
+        data.task_details.insert(
+            "hub-t8".to_string(),
+            wall_core::fleet::FleetTaskDetail {
+                body: "BODY_TEXT that explains the task in a few words".to_string(),
+                notes: vec![wall_core::fleet::FleetTaskNote {
+                    kind: "note".to_string(),
+                    author: "reviewer".to_string(),
+                    body: "NOTE_TEXT".to_string(),
+                    created_at: "2026-12-05".to_string(),
+                }],
+                ..Default::default()
+            },
+        );
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        let frame =
+            |state: &mut FleetPanelState, verbs: &mut Vec<String>, events: Vec<egui::Event>| {
+                let mut raw = raw_viewport(1280.0, 800.0);
+                raw.events = events;
+                let out = run_headless(&ctx, raw, |ctx| {
+                    let _ = show(ctx, state, &input, verbs);
+                });
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+        // Let the list settle: its rows are measured over the first frames.
+        for _ in 0..5 {
+            let _ = frame(&mut state, &mut verbs, Vec::new());
+        }
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        let has =
+            |shown: &[(String, egui::Rect)], t: &str| shown.iter().any(|(s, _)| s.contains(t));
+        // Closed by default: the summaries, not the texts.
+        assert!(
+            !has(&shown, "BODY_TEXT") && !has(&shown, "NOTE_TEXT"),
+            "{shown:#?}"
+        );
+        assert!(has(&shown, "1 note"), "{shown:#?}");
+        let fold = |shown: &[(String, egui::Rect)], summary: &str| {
+            shown
+                .iter()
+                .find(|(s, _)| s.starts_with("▸ description") && s.contains(summary))
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("no fold reading {summary:?}: {shown:#?}"))
+        };
+        let click = |r: egui::Rect, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(r.center()),
+                egui::Event::PointerButton {
+                    pos: r.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // hub-t8 (its detail at hand): its description opens in place.
+        let t8 = fold(&shown, "9 words");
+        let _ = frame(&mut state, &mut verbs, click(t8, true));
+        let _ = frame(&mut state, &mut verbs, click(t8, false));
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        assert!(state.open_folds.contains("task:hub-t8:description"));
+        assert!(
+            has(&shown, "BODY_TEXT") && !has(&shown, "NOTE_TEXT"),
+            "{shown:#?}"
+        );
+        assert!(verbs.is_empty(), "{verbs:?}");
+        // hub-t40 (no detail): opening its description asks for it.
+        let t40 = fold(&shown, "opens the task");
+        let _ = frame(&mut state, &mut verbs, click(t40, true));
+        let _ = frame(&mut state, &mut verbs, click(t40, false));
+        assert_eq!(verbs, ["wall.fleet.open tasks hub-t40"]);
+        // Until the detail comes, the open fold says it is loading.
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        assert!(has(&shown, "loading…"), "{shown:#?}");
+    }
+
+    /// t97 cuts 3-4 review: a task card's key follows its selection, refs and artifacts; a
+    /// task id goes into an action's verb as one word.
+    #[test]
+    fn a_task_rows_key_follows_selection_refs_and_artifacts_and_verbs_quote_ids() {
+        use wall_core::fleet::{FleetTaskArtifact, FleetTaskDetail, FleetTaskRef};
+        let (work, _) = sample_work_and_data();
+        let t = &work.tasks[0];
+        let folds = std::collections::BTreeSet::new();
+        let detail = FleetTaskDetail::default();
+        let key = |d: &FleetTaskDetail, selected| super::task_row_key(t, Some(d), &folds, selected);
+        assert_ne!(key(&detail, true), key(&detail, false), "selection");
+        let with_ref = FleetTaskDetail {
+            refs: vec![FleetTaskRef {
+                subject: "a ref".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_ne!(key(&with_ref, false), key(&detail, false), "refs");
+        let with_artifact = FleetTaskDetail {
+            artifacts: vec![FleetTaskArtifact {
+                kind: "branch".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_ne!(key(&with_artifact, false), key(&detail, false), "artifacts");
+        assert_eq!(
+            super::action_verb(super::TaskAction::Claim, "odd id\"x"),
+            r#"wall.task.claim "odd id\"x""#
+        );
+        assert_eq!(
+            super::action_verb(super::TaskAction::Done, "hub-t8"),
+            "wall.task.done hub-t8"
+        );
+    }
+
+    /// t97 cuts 3-4 review: selecting another task re-keys the cards (their actions come and
+    /// go) in the frame it happens, and the block bar's drawn height is kept for the list.
+    #[test]
+    fn a_selection_change_rekeys_the_cards_and_the_block_bar_is_measured() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let mut other = work.tasks[0].clone();
+        other.id = "hub-t40".to_string();
+        work.tasks.push(other);
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: Some("hub-t8"),
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        for _ in 0..3 {
+            let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+                let _ = show(ctx, &mut state, &input, &mut verbs);
+            });
+        }
+        let bar = state
+            .cache
+            .block_bar_h
+            .expect("the block bar was drawn and measured");
+        assert!(bar > 10.0, "{bar}");
+        let before = state.cache.tasks_rows.keys().to_vec();
+        let switched = FleetPanelInput {
+            selected: Some("hub-t40"),
+            ..input
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
+            let _ = show(ctx, &mut state, &switched, &mut verbs);
+        });
+        let after = state.cache.tasks_rows.keys().to_vec();
+        assert_eq!(before.len(), after.len());
+        let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 2, "the old and the new selected cards re-keyed");
+    }
+
+    /// t97 cut 4: the selected task's card carries its actions: one that is on runs its
+    /// verb, one that is off does nothing (and says why on hover), Cancel confirms first; the
+    /// block bar under the list blocks it with the reason quoted. A card not selected has no
+    /// actions.
+    #[test]
+    fn the_selected_task_card_acts_and_the_block_bar_blocks() {
+        use wall_core::fleet::{FleetTaskDetail, OfferState, TaskOffers};
+        let ctx = make_ctx();
+        let (mut work, mut data) = sample_work_and_data();
+        // A second open task, not selected: its card has no actions.
+        let mut other = work.tasks[0].clone();
+        other.id = "hub-t40".to_string();
+        other.title = "Another open task".to_string();
+        work.tasks.push(other);
+        data.task_details.insert(
+            "hub-t8".to_string(),
+            FleetTaskDetail {
+                offers: TaskOffers {
+                    claim: OfferState::ready(),
+                    release: OfferState::off("RELEASE_IS_OFF".to_string()),
+                    cancel: OfferState::ready(),
+                    cancel_confirm: "Really cancel t8?".to_string(),
+                    ..TaskOffers::default()
+                },
+                deps: vec!["hub-t31".to_string()],
+                ..Default::default()
+            },
+        );
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: Some("hub-t8"),
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let frame =
+            |state: &mut FleetPanelState, verbs: &mut Vec<String>, events: Vec<egui::Event>| {
+                let mut raw = raw_viewport(1280.0, 800.0);
+                raw.events = events;
+                let out = run_headless(&ctx, raw, |ctx| {
+                    let _ = show(ctx, state, &input, verbs);
+                });
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let click = |state: &mut FleetPanelState, verbs: &mut Vec<String>, r: egui::Rect| {
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(r.center()),
+                    egui::Event::PointerButton {
+                        pos: r.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = frame(state, verbs, events);
+            }
+        };
+        let at = |shown: &[(String, egui::Rect)], t: &str| {
+            shown
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("no {t:?}: {shown:#?}"))
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        for _ in 0..5 {
+            let _ = frame(&mut state, &mut verbs, Vec::new());
+        }
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        for label in [
+            "Claim",
+            "Release",
+            "Unblock",
+            "Review",
+            "Done",
+            "Cancel task",
+        ] {
+            let n = shown.iter().filter(|(s, _)| s == label).count();
+            assert_eq!(n, 1, "{label}: on the selected card only, once: {shown:#?}");
+        }
+        // Its refs, deps and artifacts are folds like its notes.
+        assert!(
+            shown.iter().any(|(s, _)| s.starts_with("▸ deps")),
+            "{shown:#?}"
+        );
+        // On: runs its verb.
+        click(&mut state, &mut verbs, at(&shown, "Claim"));
+        assert_eq!(verbs, ["wall.task.claim hub-t8"]);
+        verbs.clear();
+        // Off: nothing.
+        click(&mut state, &mut verbs, at(&shown, "Release"));
+        assert!(verbs.is_empty(), "{verbs:?}");
+        // Cancel asks first, in the detail's words.
+        click(&mut state, &mut verbs, at(&shown, "Cancel task"));
+        let confirm = state.pending_confirm.as_ref().expect("cancel confirms");
+        assert_eq!(confirm.verb, "wall.task.update hub-t8 --state cancelled");
+        assert_eq!(confirm.body, "Really cancel t8?");
+        state.pending_confirm = None;
+        // The block bar: a reason, then Block.
+        state.block_reason = "waiting on \"review\"".to_string();
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        click(&mut state, &mut verbs, at(&shown, "Block"));
+        assert_eq!(
+            verbs,
+            [r#"wall.task.update hub-t8 --block "waiting on \"review\"""#]
+        );
+    }
+
+    /// t97 review: in a scrolled list of cards, a height measured ahead of the view is the
+    /// height the card is drawn at, and a data refresh that changes one task far away keeps
+    /// the top card in place and every other card's height.
+    #[test]
+    fn a_scrolled_card_list_keeps_its_place_and_heights_through_a_refresh() {
+        let ctx = make_ctx();
+        let (mut work, data) = sample_work_and_data();
+        let base = work.tasks[0].clone();
+        work.tasks = (0..120)
+            .map(|i| {
+                let mut t = base.clone();
+                t.id = format!("hub-t{}", 1000 + i);
+                t.title = if i % 3 == 0 {
+                    format!("task {i}: a longer title that wraps across the card at this width, twice or more")
+                } else {
+                    format!("task {i}: short")
+                };
+                t
+            })
+            .collect();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let mut data2 = data.clone();
+        let far = work.tasks[119].id.clone();
+        data2.task_details.insert(
+            far,
+            wall_core::fleet::FleetTaskDetail {
+                body: "a detail that arrives with the refresh".to_string(),
+                ..Default::default()
+            },
+        );
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: None,
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let input2 = FleetPanelInput {
+            data: &data2,
+            data_gen: 2,
+            ..input
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        let frame = |state: &mut FleetPanelState,
+                     verbs: &mut Vec<String>,
+                     input: &FleetPanelInput<'_>,
+                     events: Vec<egui::Event>| {
+            let mut raw = raw_viewport(1280.0, 800.0);
+            raw.events = events;
+            let out = run_headless(&ctx, raw, |ctx| {
+                let _ = show(ctx, state, input, verbs);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text().starts_with("task ") => {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect().top()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..4 {
+            let _ = frame(&mut state, &mut verbs, &input, Vec::new());
+        }
+        // Scroll down the list with the wheel, then let it settle.
+        let over = egui::pos2(1000.0, 150.0);
+        let wheel = vec![
+            egui::Event::PointerMoved(over),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -150.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ];
+        let before: Vec<Option<f32>> = (0..120)
+            .map(|i| state.cache.tasks_rows.measured_height(i))
+            .collect();
+        let _ = frame(&mut state, &mut verbs, &input, wheel);
+        let mut shown = Vec::new();
+        for _ in 0..30 {
+            shown = frame(&mut state, &mut verbs, &input, Vec::new());
+        }
+        assert!(!shown.iter().any(|(t, _)| t == "task 0: a longer title that wraps across the card at this width, twice or more"), "it scrolled: {shown:?}");
+        // Heights measured ahead are the heights drawn.
+        for (i, b) in before.iter().enumerate() {
+            if let (Some(b), Some(a)) = (b, state.cache.tasks_rows.measured_height(i)) {
+                assert!((a - b).abs() <= 0.5, "row {i}: measured {b}, drawn {a}");
+            }
+        }
+        // A refresh that changes one task far away: the top card stays, the rest keep theirs.
+        let measured = state.cache.tasks_rows.measured();
+        let (top, y) = shown[0].clone();
+        let mut after = Vec::new();
+        for _ in 0..4 {
+            after = frame(&mut state, &mut verbs, &input2, Vec::new());
+        }
+        let y2 = after.iter().find(|(t, _)| *t == top).map(|(_, y)| *y);
+        assert!(
+            y2.is_some_and(|y2| (y2 - y).abs() <= 1.0),
+            "{top:?} was at {y}, is at {y2:?}"
+        );
+        assert!(
+            state.cache.tasks_rows.measured() + 1 >= measured,
+            "{measured} rows measured before the refresh, {} after",
+            state.cache.tasks_rows.measured()
+        );
     }
 
     /// t96 review: a frame builds and lays out only the rows in view, however long the list,

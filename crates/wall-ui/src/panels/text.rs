@@ -124,6 +124,13 @@ impl WrapText {
 
     /// One line that elides with `…`, the whole text on hover ([`Self::show`]). Only for a
     /// place where a single line is the layout; say why where it is used.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the panels t96's cut 2 moves (tabs, chips, the topbar) build structural lines"
+        )
+    )]
     pub(crate) fn structural(mut self) -> Self {
         self.structural = true;
         self
@@ -417,20 +424,43 @@ fn structural_width(width: f32) -> f32 {
     }
 }
 
-/// The measured heights of a list's wrapping rows at one width. A row is measured when it is
-/// first drawn and kept until the list's rows or its width change ([`Self::reset`], or a new
-/// width or length in [`show_wrapped_rows`]); a row not yet measured counts as the mean of
-/// those measured (or the caller's estimate before any is). So a frame builds and lays out
-/// only the rows in view, however long the list. The row at the top of the view is anchored:
-/// when heights above it change as rows get measured, the scroll offset moves with it.
+/// A key for a row's content (or a list's generation): the hash of its `Debug` form. Rows
+/// whose key is unchanged keep their measured height.
+pub(crate) fn content_key(parts: &impl std::fmt::Debug) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{parts:?}").hash(&mut h);
+    h.finish()
+}
+
+/// A row's key from the fields that decide its height (`write` hashes them), cheap to
+/// recompute for every row at each refresh: no formatting. Include what identifies the row,
+/// so two identical rows keep separate keys (the anchor follows the right one).
+pub(crate) fn row_key(write: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    write(&mut h);
+    h.finish()
+}
+
+/// The measured heights of a list's wrapping rows at one width, each kept with the key of
+/// the row's content ([`content_key`]): when the list changes ([`Self::sync`] with a new
+/// generation: a refresh, a filter, a fold opened), a row whose key is unchanged keeps its
+/// height, and only changed rows are measured again. A row not yet measured counts as the
+/// mean of those measured (or the caller's estimate before any is). So a frame builds and
+/// lays out only the rows in view, however long the list. The row at the top of the view is
+/// anchored by its key: when heights above it change, or the list changes under it, the
+/// scroll offset moves with it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RowHeights {
     width: f32,
+    generation: Option<u64>,
+    keys: Vec<u64>,
     heights: Vec<Option<f32>>,
     measured_sum: f32,
     measured_n: usize,
-    /// The first row in view at the end of the last frame, and its top in the content.
-    anchor: Option<(usize, f32)>,
+    /// The first row in view at the end of the last frame (its key), and its top.
+    anchor: Option<(u64, f32)>,
     /// The scroll offset and the view's height at the end of the last frame.
     last_offset: f32,
     view_h: f32,
@@ -442,23 +472,40 @@ pub(crate) struct RowHeights {
 }
 
 impl RowHeights {
-    /// Forgets every height: the rows' text changed.
-    pub(crate) fn reset(&mut self) {
-        self.heights.clear();
-        self.measured_sum = 0.0;
-        self.measured_n = 0;
-        self.anchor = None;
-        self.pending_shift = 0.0;
+    /// Brings the cache to the list as it is: `len` rows wrapping at `width`, row `i`'s
+    /// content keyed by `key_of(i)`. The keys are read only when `generation` (anything that
+    /// changes when the rows or their content may have: a data generation, a filter, the open
+    /// folds) or the length changes; at a new width every row is measured again.
+    pub(crate) fn sync(
+        &mut self,
+        generation: u64,
+        len: usize,
+        width: f32,
+        key_of: impl FnMut(usize) -> u64,
+    ) {
+        let new_width = self.width.to_bits() != width.to_bits();
+        if !new_width && self.generation == Some(generation) && self.keys.len() == len {
+            return;
+        }
+        let known: std::collections::HashMap<u64, f32> = if new_width {
+            std::collections::HashMap::new()
+        } else {
+            self.keys
+                .iter()
+                .zip(&self.heights)
+                .filter_map(|(k, h)| h.map(|h| (*k, h)))
+                .collect()
+        };
+        self.width = width;
+        self.generation = Some(generation);
+        self.keys = (0..len).map(key_of).collect();
+        self.heights = self.keys.iter().map(|k| known.get(k).copied()).collect();
+        self.measured_n = self.heights.iter().flatten().count();
+        self.measured_sum = self.heights.iter().flatten().sum();
     }
 
-    /// Sizes the cache for `len` rows wrapping at `width`, forgetting heights measured at
-    /// another width or for another number of rows.
-    pub(crate) fn fit(&mut self, len: usize, width: f32) {
-        if self.heights.len() != len || self.width.to_bits() != width.to_bits() {
-            self.reset();
-            self.width = width;
-            self.heights = vec![None; len];
-        }
+    fn len(&self) -> usize {
+        self.heights.len()
     }
 
     fn set(&mut self, i: usize, h: f32) {
@@ -502,6 +549,18 @@ impl RowHeights {
         self.measured_n
     }
 
+    /// The rows' keys (tests).
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> &[u64] {
+        &self.keys
+    }
+
+    /// Row `i`'s measured height, if it has one (tests).
+    #[cfg(test)]
+    pub(crate) fn measured_height(&self, i: usize) -> Option<f32> {
+        self.heights.get(i).copied().flatten()
+    }
+
     /// The list's height, `gap` between rows, unmeasured rows at their estimate.
     pub(crate) fn total(&self, estimate: f32, gap: f32) -> f32 {
         let n = self.heights.len();
@@ -514,36 +573,33 @@ impl RowHeights {
 /// The most rows [`show_wrapped_rows`] measures ahead of the view in one frame.
 const MEASURE_AHEAD_MAX: usize = 64;
 
-/// A vertical scroll list of `len` rows of differing heights that builds only the rows in
-/// view: `add_row(ui, i)` draws row `i` and returns the height it allocated, which `rows`
-/// keeps (`width` is what the rows wrap to: a new one measures them again); `measure(ui, i)`
-/// returns that height without drawing. Rows are `gap` apart. Ids stay stable as the view
-/// scrolls (`skip_ahead_auto_ids`), as in `ScrollArea::show_rows`.
+/// A vertical scroll list of the rows `rows` was last [`RowHeights::sync`]ed to, of
+/// differing heights, that builds only the rows in view: `add_row(ui, i)` draws row `i` and
+/// returns the height it allocated, which `rows` keeps; `measure(ui, i)` returns that height
+/// without drawing. Rows are `gap` apart. Ids stay stable as the view scrolls
+/// (`skip_ahead_auto_ids`), as in `ScrollArea::show_rows`.
 ///
 /// The row at the top of the view keeps its place on screen: before a frame is laid out,
 /// the rows within about a view's height above it and two below are measured (at most
-/// [`MEASURE_AHEAD_MAX`]), and when that, or a change in the estimate for rows not yet
-/// measured, moves the top row in the content, the scroll offset moves with it. So a
-/// scroll only meets rows already measured; only a jump far away (a dragged thumb) can show
-/// a row before it was measured, for that one frame.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the scroll area, the list's heights and how to measure and draw a row are all the caller's"
-)]
+/// [`MEASURE_AHEAD_MAX`]), and when that, a change in the estimate for rows not yet measured,
+/// or a change to the list moves the top row in the content, the scroll offset moves with
+/// it. So a scroll only meets rows already measured; only a jump far away (a dragged thumb)
+/// can show a row before it was measured, for that one frame.
 pub(crate) fn show_wrapped_rows(
     ui: &mut egui::Ui,
     area: egui::ScrollArea,
     rows: &mut RowHeights,
-    len: usize,
-    width: f32,
     estimate: f32,
     gap: f32,
-    mut measure: impl FnMut(&egui::Ui, usize) -> f32,
+    mut measure: impl FnMut(&mut egui::Ui, usize) -> f32,
     mut add_row: impl FnMut(&mut egui::Ui, usize) -> f32,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
-    rows.fit(len, width);
+    let len = rows.len();
     rows.built_last_frame = 0;
-    if let Some((a, top)) = rows.anchor.filter(|&(a, _)| a < len) {
+    let anchor = rows
+        .anchor
+        .and_then(|(key, top)| rows.keys.iter().position(|k| *k == key).map(|a| (a, top)));
+    if let Some((a, top)) = anchor {
         // Measure the rows the next scroll can reach, then keep the top row in place.
         let view_h = rows.view_h.max(estimate);
         let mut budget = MEASURE_AHEAD_MAX;
@@ -615,7 +671,7 @@ pub(crate) fn show_wrapped_rows(
         }
     });
     // This frame's top row is the next frame's anchor.
-    rows.anchor = first_drawn.map(|i| (i, rows.top_of(i, estimate, gap)));
+    rows.anchor = first_drawn.map(|i| (rows.keys[i], rows.top_of(i, estimate, gap)));
     rows.last_offset = output.state.offset.y;
     rows.view_h = output.inner_rect.height();
     output
@@ -1062,12 +1118,11 @@ mod tests {
                 area = area.vertical_scroll_offset(o);
             }
             let mut tops = std::collections::BTreeMap::new();
+            rows.sync(0, 400, 300.0, |i| i as u64);
             let out = show_wrapped_rows(
                 ui,
                 area,
                 rows,
-                400,
-                300.0,
                 40.0,
                 4.0,
                 |_, i| height(i),
@@ -1137,15 +1192,21 @@ mod tests {
         assert_eq!(first_row_in_view(h, 4, 4.0, 1000.0), (3, 132.0));
         assert_eq!(first_row_in_view(h, 0, 4.0, 50.0), (0, 0.0));
         let mut rows = RowHeights::default();
-        rows.fit(4, 100.0);
+        rows.sync(0, 4, 100.0, |i| i as u64);
         assert_eq!(rows.total(28.0, 4.0), 4.0 * 28.0 + 12.0);
         // Unmeasured rows count as the mean of the measured ones.
         rows.set(1, 60.0);
         rows.set(2, 20.0);
         assert_eq!(rows.total(28.0, 4.0), 60.0 + 20.0 + 2.0 * 40.0 + 12.0);
         assert_eq!(rows.top_of(3, 28.0, 4.0), 40.0 + 60.0 + 20.0 + 12.0);
-        // A new width or length measures again.
-        rows.fit(4, 120.0);
+        // A new width measures every row again.
+        rows.sync(0, 4, 120.0, |i| i as u64);
         assert_eq!(rows.heights, vec![None; 4]);
+        // A new generation keeps the rows whose content is unchanged, wherever they moved.
+        rows.set(1, 60.0);
+        rows.set(2, 20.0);
+        rows.sync(1, 5, 120.0, |i| [9, 2, 1, 7, 3][i]);
+        assert_eq!(rows.heights, vec![None, Some(20.0), Some(60.0), None, None]);
+        assert_eq!(rows.measured(), 2);
     }
 }

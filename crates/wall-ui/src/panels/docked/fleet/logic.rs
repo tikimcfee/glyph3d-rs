@@ -111,6 +111,17 @@ pub(super) fn clean_line(raw: &str) -> String {
         .collect()
 }
 
+/// The open folds of the record whose fold keys start with `prefix` (part of the record's
+/// row key: an opened fold changes its card's height).
+pub(super) fn folds_of<'a>(
+    open: &'a std::collections::BTreeSet<String>,
+    prefix: &str,
+) -> Vec<&'a String> {
+    open.range(prefix.to_string()..)
+        .take_while(|k| k.starts_with(prefix))
+        .collect()
+}
+
 /// Quote a single argument for fleet verb lines (`wall_agents::verbs::split_verb_words`) and
 /// human-readable CLI previews (`decisions.rs`); keeps its own contract (distinct from
 /// `wall_core::router::quote_verb_token`) because it lossily flattens `\n`/`\r` to spaces and

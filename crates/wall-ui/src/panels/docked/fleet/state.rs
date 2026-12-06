@@ -83,8 +83,15 @@ pub(super) struct FleetListCache {
     pub(super) friction: Vec<FrictionDisplayItem>,
     history_key: Option<(u64, String, usize)>,
     pub(super) history: Vec<usize>,
-    /// Each list's measured row heights, reset with its rows (`RowHeights`).
+    /// Each list's measured row heights, kept by row content (`RowHeights`).
     pub(super) tasks_rows: RowHeights,
+    /// Counts rebuilds of the filtered rows: part of each list's generation
+    /// (`RowHeights::sync`), with the data generation and the open folds.
+    pub(super) epoch: u64,
+    /// The height the Tasks block bar and the Decisions answer bar took when last drawn
+    /// (the list under which they sit takes the rest).
+    pub(super) block_bar_h: Option<f32>,
+    pub(super) answer_bar_h: Option<f32>,
     pub(super) decisions_rows: RowHeights,
     pub(super) sessions_rows: RowHeights,
     pub(super) friction_rows: RowHeights,
@@ -110,6 +117,9 @@ pub struct FleetPanelState {
     pub friction_note: String,
     pub prune_days: String,
     pub collapsed_hosts: BTreeSet<String>,
+    /// The card folds open, as `task:<id>:<fold>` / `friction:<host>:<id>:<fold>`; every
+    /// fold is closed until opened.
+    pub open_folds: BTreeSet<String>,
     pub pending_confirm: Option<PendingConfirm>,
     /// When `Some(days)`, a `wall.fleet.prune <days> --dry-run` is in flight awaiting preview.
     pub waiting_prune_dry_run: Option<u32>,
@@ -148,6 +158,7 @@ impl Default for FleetPanelState {
             friction_note: String::new(),
             prune_days: "30".to_string(),
             collapsed_hosts: BTreeSet::new(),
+            open_folds: BTreeSet::new(),
             pending_confirm: None,
             waiting_prune_dry_run: None,
             prune_preview_expired: false,
@@ -191,7 +202,7 @@ impl FleetPanelState {
         self.cache.tasks =
             filter_sort_tasks(&input.work.tasks, &self.filter, self.show_closed_tasks);
         self.cache.tasks_key = Some(key);
-        self.cache.tasks_rows.reset();
+        self.cache.epoch += 1;
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -214,7 +225,7 @@ impl FleetPanelState {
             self.show_answered_decisions,
         );
         self.cache.decisions_key = Some(key);
-        self.cache.decisions_rows.reset();
+        self.cache.epoch += 1;
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -232,7 +243,7 @@ impl FleetPanelState {
         }
         self.cache.sessions = filter_sessions(&input.data.sessions, &self.filter);
         self.cache.sessions_key = Some(key);
-        self.cache.sessions_rows.reset();
+        self.cache.epoch += 1;
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -247,7 +258,7 @@ impl FleetPanelState {
         }
         self.cache.friction = filter_sort_friction(&input.data.friction, &self.filter);
         self.cache.friction_key = Some(key);
-        self.cache.friction_rows.reset();
+        self.cache.epoch += 1;
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;
@@ -265,7 +276,7 @@ impl FleetPanelState {
         }
         self.cache.history = filter_history(&input.data.history, &self.filter);
         self.cache.history_key = Some(key);
-        self.cache.history_rows.reset();
+        self.cache.epoch += 1;
         #[cfg(test)]
         {
             self.cache_rebuilds += 1;

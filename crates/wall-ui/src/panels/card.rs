@@ -74,21 +74,45 @@ impl CardRow {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Part {
     Row(CardRow),
     Note(String, egui::Color32),
+    Text(WrapText),
+    Fold(Fold),
+}
+
+/// A section of a card that opens and closes: collapsed, its label and a one-line summary
+/// ("3 notes"); open, its body under the label. The card holds no state: the caller says
+/// whether it is open and hears which fold was toggled ([`CardResponse::toggled`]).
+#[derive(Clone, Debug)]
+struct Fold {
+    key: String,
+    label: String,
+    summary: String,
+    body: Vec<WrapText>,
+    open: bool,
 }
 
 /// A card, built each frame and drawn by [`Card::show`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Card {
+    header: Option<WrapText>,
     title: String,
     title_color: egui::Color32,
     subtitle: String,
     status: Option<egui::Color32>,
+    selectable: Option<bool>,
     parts: Vec<Part>,
-    actions: Vec<String>,
+    actions: Vec<Action>,
+}
+
+/// A footer button: its label, whether it is on, and what its hover says (why it is off).
+#[derive(Clone, Debug)]
+struct Action {
+    label: String,
+    enabled: bool,
+    tip: String,
 }
 
 /// What a shown card reports.
@@ -97,19 +121,65 @@ pub struct CardResponse {
     pub response: egui::Response,
     /// The index (in the order added) of the footer action clicked this frame.
     pub clicked: Option<usize>,
+    /// The key of the fold whose label was clicked this frame (to open or close it).
+    pub toggled: Option<String>,
+    /// Whether the header or title of a selectable card was clicked.
+    pub title_clicked: bool,
 }
 
 impl Card {
     /// A card titled `title`.
     pub fn new(title: impl Into<String>) -> Self {
         Self {
+            header: None,
             title: title.into(),
             title_color: LABEL,
             subtitle: String::new(),
             status: None,
+            selectable: None,
             parts: Vec::new(),
             actions: Vec::new(),
         }
+    }
+
+    /// A line above the title: what the record is at a glance (its number, state, owner,
+    /// priority), as pills and ids that wrap.
+    pub(crate) fn header(mut self, header: WrapText) -> Self {
+        self.header = Some(header);
+        self
+    }
+
+    /// Makes the header and title a click target ([`CardResponse::title_clicked`]); a
+    /// `selected` card is outlined.
+    pub(crate) fn selectable(mut self, selected: bool) -> Self {
+        self.selectable = Some(selected);
+        self
+    }
+
+    /// A paragraph across the card.
+    pub(crate) fn text(mut self, text: WrapText) -> Self {
+        self.parts.push(Part::Text(text));
+        self
+    }
+
+    /// A section that opens and closes (see [`Fold`]): `key` names it in
+    /// [`CardResponse::toggled`]; collapsed it reads "▸ `label` · `summary`".
+    pub(crate) fn fold(
+        mut self,
+        key: impl Into<String>,
+        label: impl Into<String>,
+        summary: impl Into<String>,
+        body: Vec<WrapText>,
+        open: bool,
+    ) -> Self {
+        self.parts.push(Part::Fold(Fold {
+            key: key.into(),
+            label: label.into(),
+            summary: summary.into(),
+            body,
+            open,
+        }));
+        self
     }
 
     /// The title's colour (default: the theme's label colour).
@@ -148,8 +218,27 @@ impl Card {
     }
 
     /// A footer button; [`CardResponse::clicked`] names it by the order added.
-    pub fn action(mut self, label: impl Into<String>) -> Self {
-        self.actions.push(label.into());
+    pub fn action(self, label: impl Into<String>) -> Self {
+        self.action_tip(label, true, "")
+    }
+
+    /// A footer button that can be off (drawn dim, never clicked).
+    pub fn action_enabled(self, label: impl Into<String>, enabled: bool) -> Self {
+        self.action_tip(label, enabled, "")
+    }
+
+    /// A footer button that can be off, and says on hover what `tip` says (why it is off).
+    pub fn action_tip(
+        mut self,
+        label: impl Into<String>,
+        enabled: bool,
+        tip: impl Into<String>,
+    ) -> Self {
+        self.actions.push(Action {
+            label: label.into(),
+            enabled,
+            tip: tip.into(),
+        });
         self
     }
 
@@ -166,10 +255,17 @@ impl Card {
     /// Draw the card `width` px wide (its frame included).
     pub fn show(self, ui: &mut egui::Ui, width: f32) -> CardResponse {
         let mut clicked = None;
+        let mut toggled = None;
+        let mut title_clicked = false;
         let inner_w = (width - 2.0 * f32::from(PAD) - 2.0).max(40.0);
+        let border = if self.selectable == Some(true) {
+            SELECTED_BORDER
+        } else {
+            BORDER
+        };
         let frame = egui::Frame::NONE
             .fill(NOTICE_BG)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(egui::CornerRadius::same(6))
             .inner_margin(egui::Margin::same(PAD));
         let resp = frame.show(ui, |ui| {
@@ -177,13 +273,38 @@ impl Card {
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 4.0;
-                title_row(ui, &self.title, self.title_color, &self.subtitle);
+                let top = ui.scope(|ui| {
+                    if let Some(header) = &self.header {
+                        header.clone().show(ui, inner_w);
+                    }
+                    if !self.title.is_empty() || !self.subtitle.is_empty() {
+                        title_row(ui, &self.title, self.title_color, &self.subtitle);
+                    }
+                });
+                if self.selectable.is_some() {
+                    let resp = ui
+                        .interact(
+                            top.response.rect,
+                            ui.id().with("card_title"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    title_clicked = resp.clicked();
+                }
                 if !self.parts.is_empty() {
                     ui.add_space(2.0);
                 }
                 for part in &self.parts {
                     match part {
                         Part::Row(row) => show_row(ui, row, inner_w),
+                        Part::Text(text) => {
+                            text.clone().show(ui, inner_w);
+                        }
+                        Part::Fold(fold) => {
+                            if show_fold(ui, fold, inner_w) {
+                                toggled = Some(fold.key.clone());
+                            }
+                        }
                         Part::Note(text, color) => {
                             ui.add(
                                 egui::Label::new(
@@ -199,20 +320,23 @@ impl Card {
                 if !self.actions.is_empty() {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (i, label) in self.actions.iter().enumerate() {
+                        for (i, action) in self.actions.iter().enumerate() {
                             let b = egui::Button::new(
-                                egui::RichText::new(label)
+                                egui::RichText::new(&action.label)
                                     .font(egui::FontId::proportional(KEY_PX))
-                                    .color(TEXT),
+                                    .color(if action.enabled { TEXT } else { MUTED }),
                             )
                             .fill(BTN_ON_BG)
                             .stroke(egui::Stroke::new(1.0, BORDER))
                             .corner_radius(egui::CornerRadius::same(4));
-                            if ui
-                                .add(b)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                            let mut resp = ui
+                                .add_enabled(action.enabled, b)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // Why it is off, shown only while it is.
+                            if !action.enabled && !action.tip.is_empty() {
+                                resp = resp.on_disabled_hover_text(&action.tip);
+                            }
+                            if resp.clicked() {
                                 clicked = Some(i);
                             }
                         }
@@ -232,9 +356,62 @@ impl Card {
         CardResponse {
             response: resp.response,
             clicked,
+            toggled,
+            title_clicked,
         }
     }
+
+    /// The height the card takes at `width`, laid out where nothing is drawn (to size a
+    /// list's rows before they are in view).
+    pub(crate) fn height(&self, ui: &egui::Ui, width: f32) -> f32 {
+        // A Ui of its own, not a child: a child would take an id from the parent's sequence
+        // and shift the ids of every widget after the list.
+        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, f32::INFINITY));
+        let mut measure = egui::Ui::new(
+            ui.ctx().clone(),
+            ui.id().with("card_measure"),
+            egui::UiBuilder::new()
+                .layer_id(ui.layer_id())
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .style(ui.style().clone())
+                .invisible(),
+        );
+        self.clone()
+            .show(&mut measure, width)
+            .response
+            .rect
+            .height()
+    }
 }
+
+/// A selected card's outline.
+const SELECTED_BORDER: egui::Color32 = egui::Color32::from_rgb(0x5f, 0x8f, 0xd8);
+
+/// A fold's label line, then its body when open; whether the label was clicked.
+fn show_fold(ui: &mut egui::Ui, fold: &Fold, inner_w: f32) -> bool {
+    let arrow = if fold.open { "▾" } else { "▸" };
+    let mut label = WrapText::new().sans(format!("{arrow} {}", fold.label), KEY_PX, DESC_TEXT);
+    if !fold.open && !fold.summary.is_empty() {
+        label = label.sans(format!(" · {}", fold.summary), DETAIL_PX, MUTED);
+    }
+    let resp = label.show(ui, inner_w);
+    let hit = ui
+        .interact(resp.rect, resp.id.with("fold"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if fold.open {
+        for paragraph in &fold.body {
+            ui.horizontal(|ui| {
+                ui.add_space(FOLD_INDENT);
+                paragraph.clone().show(ui, inner_w - FOLD_INDENT);
+            });
+        }
+    }
+    hit.clicked()
+}
+
+/// How far a fold's body is set in under its label.
+const FOLD_INDENT: f32 = 12.0;
 
 fn title_row(ui: &mut egui::Ui, title: &str, color: egui::Color32, subtitle: &str) {
     let title = WrapText::new().sans(title, TITLE_PX, color);
@@ -492,6 +669,214 @@ mod tests {
             "it wraps"
         );
         assert!(rect("37%").min.y >= rect(long_key).max.y - 1.0, "{shown:?}");
+    }
+
+    /// A list card: a header line, a title, a paragraph and two folds, the first open.
+    fn record(open: bool) -> Card {
+        Card::new("Make fleet rows readable")
+            .header(WrapText::new().mono("#14 open +3", 10.0, TEXT))
+            .selectable(false)
+            .text(WrapText::new().sans("blocked: waiting on review", 11.0, TEXT))
+            .fold(
+                "body",
+                "description",
+                "",
+                vec![WrapText::new().sans("BODY_PARAGRAPH wrapped under its label", 11.0, TEXT)],
+                open,
+            )
+            .fold(
+                "notes",
+                "notes",
+                "2 notes",
+                vec![WrapText::new().sans("NOTE_ONE", 11.0, TEXT)],
+                false,
+            )
+    }
+
+    #[test]
+    fn a_fold_shows_its_summary_closed_and_its_body_open_and_reports_a_toggle() {
+        let ctx = egui::Context::default();
+        let names = |out: &egui::FullOutput| -> Vec<String> {
+            texts(out).into_iter().map(|(s, _, _)| s).collect()
+        };
+        // Closed (the default): labels and summaries, no bodies.
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            record(false).show(ui, 300.0);
+        });
+        let shown = names(&out);
+        assert!(
+            shown.iter().any(|t| t.contains("▸ description")),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.contains("▸ notes") && t.contains("2 notes")),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|t| t.contains("BODY_PARAGRAPH")),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|t| t.contains("#14 open +3")), "{shown:?}");
+        // Open: the body under its label; the other fold stays closed.
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            record(true).show(ui, 300.0);
+        });
+        let shown = names(&out);
+        assert!(
+            shown.iter().any(|t| t.contains("▾ description")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.contains("BODY_PARAGRAPH")),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|t| t.contains("NOTE_ONE")), "{shown:?}");
+        // Clicking a fold's label names it; clicking the title selects.
+        let mut rects = Vec::new();
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            record(false).show(ui, 300.0);
+        });
+        for (t, r, _) in texts(&out) {
+            if t.contains("▸ notes") || t == "Make fleet rows readable" {
+                rects.push((t, r));
+            }
+        }
+        for (t, r) in rects {
+            let mut got = (None, false);
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(r.center()),
+                    egui::Event::PointerButton {
+                        pos: r.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                run(&ctx, events, &mut |ui| {
+                    let resp = record(false).show(ui, 300.0);
+                    if resp.toggled.is_some() || resp.title_clicked {
+                        got = (resp.toggled.clone(), resp.title_clicked);
+                    }
+                });
+            }
+            if t.contains("notes") {
+                assert_eq!(got, (Some("notes".to_string()), false), "{t}");
+            } else {
+                assert_eq!(got, (None, true), "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn measuring_a_card_leaves_the_ids_after_it_alone_and_its_folds_inside_it() {
+        let ctx = egui::Context::default();
+        let mut same = false;
+        run(&ctx, Vec::new(), &mut |ui| {
+            let before = ui.next_auto_id();
+            let _ = record(true).height(ui, 300.0);
+            let _ = record(false).height(ui, 300.0);
+            same = ui.next_auto_id() == before;
+        });
+        assert!(same, "measuring moved the next auto id");
+        // An open fold's body stays inside the card.
+        // One-letter words: lines filled to within a letter of the width.
+        let long = "i ".repeat(200);
+        let long = long.trim_end();
+        let mut card_rect = egui::Rect::NOTHING;
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            card_rect = Card::new("t")
+                .fold(
+                    "f",
+                    "body",
+                    "",
+                    vec![WrapText::new().sans(long, 11.0, TEXT)],
+                    true,
+                )
+                .show(ui, 300.0)
+                .response
+                .rect;
+        });
+        let body = texts(&out)
+            .into_iter()
+            .find(|(s, _, _)| s == long)
+            .map(|(_, r, _)| r)
+            .expect("the body is drawn");
+        assert!(
+            body.max.x <= card_rect.max.x - f32::from(PAD) + 0.5,
+            "{body:?} runs past the card's padding {card_rect:?}"
+        );
+        assert!(
+            card_rect.width() <= 300.5,
+            "the body widened the card: {card_rect:?}"
+        );
+    }
+
+    #[test]
+    fn an_actions_tip_shows_only_while_it_is_off() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let card = || {
+            Card::new("t")
+                .action_tip("On", true, "TIP_ON")
+                .action_tip("Off", false, "TIP_OFF")
+        };
+        let out = run(&ctx, Vec::new(), &mut |ui| {
+            card().show(ui, 300.0);
+        });
+        let at = |out: &egui::FullOutput, t: &str| {
+            texts(out)
+                .into_iter()
+                .find(|(s, _, _)| s == t)
+                .map(|(_, r, _)| r.center())
+                .expect("a button")
+        };
+        let (on, off) = (at(&out, "On"), at(&out, "Off"));
+        let hovered = |pos: egui::Pos2| {
+            let mut shown = Vec::new();
+            for _ in 0..3 {
+                let out = run(&ctx, vec![egui::Event::PointerMoved(pos)], &mut |ui| {
+                    card().show(ui, 300.0);
+                });
+                shown = texts(&out)
+                    .into_iter()
+                    .map(|(s, _, _)| s)
+                    .collect::<Vec<_>>();
+            }
+            shown
+        };
+        let over_off = hovered(off);
+        assert!(over_off.iter().any(|t| t == "TIP_OFF"), "{over_off:?}");
+        let over_on = hovered(on);
+        assert!(!over_on.iter().any(|t| t == "TIP_ON"), "{over_on:?}");
+    }
+
+    #[test]
+    fn a_cards_measured_height_is_the_height_it_is_drawn_at() {
+        let ctx = egui::Context::default();
+        for open in [false, true] {
+            let mut measured = 0.0;
+            let mut drawn = 0.0;
+            run(&ctx, Vec::new(), &mut |ui| {
+                measured = record(open).height(ui, 300.0);
+                drawn = record(open).show(ui, 300.0).response.rect.height();
+            });
+            assert!(
+                (measured - drawn).abs() < 0.5,
+                "open {open}: {measured} vs {drawn}"
+            );
+        }
+        let (mut closed, mut open) = (0.0, 0.0);
+        run(&ctx, Vec::new(), &mut |ui| {
+            closed = record(false).height(ui, 300.0);
+            open = record(true).height(ui, 300.0);
+        });
+        assert!(
+            open > closed + 8.0,
+            "an open fold adds its body: {closed} -> {open}"
+        );
     }
 
     #[test]

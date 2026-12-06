@@ -6,18 +6,20 @@ use wall_core::fleet::{FleetDecision, FleetDecisionDetail, FleetTab};
 use crate::panels::theme::FIELD_BG;
 
 use super::super::{
-    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, HEAD_BORDER, LABEL, MUTED, NOTICE_BG,
-    OK_GREEN, TEXT,
+    ACTIVE_ROW_BG, AMBER, BORDER, BRIGHT, DESC_TEXT, ERR_RED, MUTED, NOTICE_BG, OK_GREEN, TEXT,
 };
 use super::logic::{
-    clean_line, clean_text, quote_verb_arg, ConfirmItemKey, PendingConfirm,
+    clean_line, clean_text, folds_of, quote_verb_arg, ConfirmItemKey, PendingConfirm,
     DECIDE_ANSWER_PERSON_NOTE, LIST_ROW_H,
 };
 use super::state::{
     decision_answer_input_id, FleetPanelInput, FleetPanelState, AMBER_BG, BLUE_ACCENT, RED_BG,
 };
-use super::widgets::{draw_banner, draw_list_row, draw_pill, row_height, row_text_w, small_button};
-use crate::panels::text::{show_wrapped_rows, WrapText};
+use super::widgets::{draw_banner, small_button};
+use crate::panels::card::Card;
+use crate::panels::text::{content_key, row_key, show_wrapped_rows, WrapText};
+use std::collections::BTreeSet;
+use wall_core::router::quote_verb_token;
 
 pub(super) fn show_decisions_tab(
     ui: &mut egui::Ui,
@@ -83,6 +85,9 @@ pub(super) fn show_decisions_tab(
         })
         .or_else(|| state.cache.decisions.first().copied());
     let selected_id = selected_idx.map(|idx| input.work.decisions[idx].id.as_str());
+    // The selected card (explicitly, or the first when none is: E2 keeps a draft typed for it)
+    // is outlined and shows the actions; the bar under the list is for it.
+    let acting_id = selected_id;
 
     if state.last_selected_decision.as_deref() != selected_id {
         state.last_selected_decision = selected_id.map(str::to_string);
@@ -93,394 +98,500 @@ pub(super) fn show_decisions_tab(
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let rem_h = (avail_h - used_h).max(120.0);
     let row_w = (inner_w - 10.0).max(100.0);
-    let text_w = row_text_w(row_w, false);
     let n = state.cache.decisions.len();
-    state.cache.decisions_rows.fit(n, row_w);
-    let list_natural = (state.cache.decisions_rows.total(LIST_ROW_H, 4.0) + 4.0).min(rem_h * 0.40);
-    let list_h = list_natural.max(LIST_ROW_H + 8.0);
+    // Rows keep their heights while their content (the record, its detail, its open folds)
+    // is unchanged, however often the data refreshes.
+    let generation = content_key(&(
+        state.cache.epoch,
+        input.data_gen,
+        &state.open_folds,
+        acting_id,
+    ));
+    {
+        let cache = &mut state.cache;
+        let folds = &state.open_folds;
+        cache.decisions_rows.sync(generation, n, row_w, |i| {
+            let d = &input.work.decisions[cache.decisions[i]];
+            let selected = acting_id == Some(d.id.as_str());
+            decision_row_key(
+                d,
+                input.data.decision_details.get(d.id.as_str()),
+                folds,
+                selected,
+            )
+        });
+    }
+    // The cards take the room; the selected open decision's answer bar sits under them.
+    let selected_dec = acting_id.and_then(|id| input.work.decisions.iter().find(|d| d.id == id));
+    let answerable = selected_dec.filter(|d| d.is_open());
+    let has_options = answerable.is_some_and(|d| {
+        input
+            .data
+            .decision_details
+            .get(d.id.as_str())
+            .is_some_and(|det| !det.options.is_empty())
+    });
+    let bar_h = match (answerable.is_some(), has_options) {
+        (false, _) => 0.0,
+        (true, false) => state.cache.answer_bar_h.unwrap_or(40.0),
+        (true, true) => state.cache.answer_bar_h.unwrap_or(68.0),
+    };
+    let list_h = (rem_h - bar_h - 4.0).max(LIST_ROW_H + 8.0);
 
     let mut clicked_id: Option<String> = None;
+    let mut toggled: Option<(String, String)> = None;
+    let mut open_task: Option<String> = None;
     let area = egui::ScrollArea::vertical()
         .id_salt("wall_fleet_decisions_list")
         .max_height(list_h)
         .auto_shrink([false, false]);
     let cache = &mut state.cache;
+    let folds = &state.open_folds;
+    let card = |dec: &FleetDecision, selected: bool| {
+        decision_card(
+            dec,
+            input.data.decision_details.get(dec.id.as_str()),
+            folds,
+            selected,
+        )
+    };
     show_wrapped_rows(
         ui,
         area,
         &mut cache.decisions_rows,
-        cache.decisions.len(),
-        row_w,
         LIST_ROW_H,
-        4.0,
+        6.0,
         |ui, pos| {
-            row_height(
-                ui,
-                &decision_row_text(&input.work.decisions[cache.decisions[pos]]),
-                text_w,
-            )
+            let dec = &input.work.decisions[cache.decisions[pos]];
+            card(dec, acting_id == Some(dec.id.as_str())).height(ui, row_w)
         },
         |ui, pos| {
             let dec = &input.work.decisions[cache.decisions[pos]];
-            let text = decision_row_text(dec);
-            let height = row_height(ui, &text, text_w);
-            let is_selected = selected_id == Some(dec.id.as_str());
-            let row_bg = if is_selected {
-                ACTIVE_ROW_BG
-            } else {
-                NOTICE_BG
-            };
-            let stroke_col = if is_selected { AMBER } else { HEAD_BORDER };
-            ui.push_id(("decision_row", dec.id.as_str()), |ui| {
-                let row = draw_list_row(
-                    ui,
-                    row_w,
-                    height,
-                    &text,
-                    false,
-                    egui::Sense::click(),
-                    row_bg,
-                    stroke_col,
-                );
-                if row
-                    .response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    clicked_id = Some(dec.id.clone());
-                }
-            });
-            height
+            let selected = acting_id == Some(dec.id.as_str());
+            let resp = ui
+                .push_id(("decision_card", dec.id.as_str()), |ui| {
+                    card(dec, selected).show(ui, row_w)
+                })
+                .inner;
+            if resp.title_clicked {
+                clicked_id = Some(dec.id.clone());
+            }
+            if let Some(key) = resp.toggled {
+                toggled = Some((dec.id.clone(), key));
+            }
+            if resp.clicked == Some(0) && !dec.item_id.is_empty() {
+                open_task = Some(dec.item_id.clone());
+            }
+            resp.response.rect.height()
         },
     );
+    if let Some((id, key)) = toggled {
+        if !state.open_folds.remove(&key) {
+            state.open_folds.insert(key);
+            // A decision's options and context come with its detail, read when it is opened.
+            if !input.data.decision_details.contains_key(id.as_str()) {
+                state.pending_confirm = None;
+                out.push(format!(
+                    "wall.fleet.open decisions {}",
+                    quote_verb_token(&id)
+                ));
+            }
+        }
+    }
     if let Some(id) = clicked_id {
         state.pending_confirm = None;
-        out.push(format!("wall.fleet.open decisions {id}"));
+        out.push(format!(
+            "wall.fleet.open decisions {}",
+            quote_verb_token(&id)
+        ));
     }
 
-    if let Some(idx) = selected_idx {
-        let dec = &input.work.decisions[idx];
-        let detail_h = (rem_h - list_h - 8.0).max(120.0);
+    if let Some(id) = open_task {
+        state.pending_confirm = None;
+        out.push(format!("wall.fleet.open tasks {}", quote_verb_token(&id)));
+    }
+
+    if let Some(dec) = answerable {
+        let bar_top = ui.cursor().top();
         ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("wall_fleet_decision_detail", dec.id.as_str()))
-            .max_height(detail_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                focused = show_decision_detail_card(
-                    ui,
-                    state,
-                    dec,
-                    input.data.decision_details.get(dec.id.as_str()),
-                    (inner_w - 8.0).max(100.0),
-                    rendered_input_ids,
-                    out,
-                );
-            });
+        focused = answer_bar(
+            ui,
+            state,
+            dec,
+            input.data.decision_details.get(dec.id.as_str()),
+            inner_w,
+            rendered_input_ids,
+        );
+        let drawn = ui.cursor().top() - bar_top;
+        if state
+            .cache
+            .answer_bar_h
+            .is_none_or(|h| (h - drawn).abs() > 0.5)
+        {
+            // The list was sized for the old height: one more frame sizes it for this one.
+            ui.ctx().request_repaint();
+        }
+        state.cache.answer_bar_h = Some(drawn);
     }
     focused
 }
 
-fn show_decision_detail_card(
+/// The selected open decision's answer: an option (when it has any), the operator's
+/// verbatim words, and Stage answer, which confirms first and stages `agent decide answer`
+/// in a display terminal (never runs it here).
+fn answer_bar(
     ui: &mut egui::Ui,
     state: &mut FleetPanelState,
     dec: &FleetDecision,
     detail: Option<&FleetDecisionDetail>,
     inner_w: f32,
     rendered_input_ids: &mut Vec<egui::Id>,
-    out: &mut Vec<String>,
 ) -> Option<egui::Id> {
     let mut focused = None;
-    let needs = detail
-        .map(|d| d.needs.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("—");
-    let proof_kind = detail
-        .map(|d| d.proof_kind.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("—");
-    let answer_kind = detail
-        .map(|d| d.answer_kind.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("—");
-
-    egui::Frame::NONE
-        .fill(NOTICE_BG)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width((inner_w - 20.0).max(80.0));
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-
+    if let Some(d) = detail.filter(|d| !d.options.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "{} · {}",
-                    clean_line(&dec.id),
-                    clean_text(&dec.question)
-                ))
-                .font(egui::FontId::monospace(12.0))
-                .strong()
-                .color(BRIGHT),
+                egui::RichText::new(format!("answer {} with:", clean_line(&dec.id)))
+                    .font(egui::FontId::proportional(11.0))
+                    .color(DESC_TEXT),
             );
-
-            // Provenance strip: ALWAYS visible (`TASKS.md §5`).
-            ui.horizontal_wrapped(|ui| {
-                let kind_val = if dec.kind.is_empty() {
-                    "—"
-                } else {
-                    &dec.kind
-                };
-                draw_pill(ui, &format!("kind: {kind_val}"), DESC_TEXT, FIELD_BG);
-                draw_pill(ui, &format!("needs: {needs}"), BLUE_ACCENT, FIELD_BG);
-                draw_pill(ui, &format!("proof: {proof_kind}"), AMBER, FIELD_BG);
-                draw_pill(ui, &format!("answer_kind: {answer_kind}"), LABEL, FIELD_BG);
-                if dec.blocking {
-                    draw_pill(ui, "blocking", ERR_RED, RED_BG);
-                }
-            });
-
-            if !dec.item_id.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("task:")
-                            .font(egui::FontId::monospace(10.5))
-                            .color(MUTED),
-                    );
-                    if small_button(ui, &dec.item_id, BLUE_ACCENT, FIELD_BG) {
-                        out.push(format!("wall.fleet.open tasks {}", dec.item_id));
-                    }
-                });
-            }
-
-            if let Some(d) = detail {
-                if !d.recommendation.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "recommended: {}",
-                            clean_text(&d.recommendation)
-                        ))
-                        .font(egui::FontId::monospace(11.0))
-                        .color(OK_GREEN),
-                    );
-                }
-                if !d.options.is_empty() {
-                    ui.label(
-                        egui::RichText::new("options")
-                            .font(egui::FontId::monospace(10.5))
-                            .strong()
-                            .color(DESC_TEXT),
-                    );
-                    for opt in &d.options {
-                        let chosen = state.decision_option == opt.key;
-                        ui.horizontal_wrapped(|ui| {
-                            if dec.is_open() {
-                                let fg = if chosen { BRIGHT } else { BLUE_ACCENT };
-                                let bg = if chosen { ACTIVE_ROW_BG } else { FIELD_BG };
-                                if small_button(ui, &opt.key, fg, bg) {
-                                    if chosen {
-                                        state.decision_option.clear();
-                                    } else {
-                                        state.decision_option = opt.key.clone();
-                                    }
-                                }
-                            } else {
-                                draw_pill(ui, &opt.key, DESC_TEXT, FIELD_BG);
-                            }
-                            let label = if opt.detail.is_empty() {
-                                clean_text(&opt.label)
-                            } else {
-                                format!("{} — {}", clean_text(&opt.label), clean_text(&opt.detail))
-                            };
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(TEXT),
-                            );
-                        });
-                    }
-                }
-
-                // Answered / relayed provenance
-                if !dec.is_open() || !d.answer_verbatim.is_empty() || !d.answered_by.is_empty() {
-                    egui::Frame::NONE
-                        .fill(FIELD_BG)
-                        .stroke(egui::Stroke::new(1.0, HEAD_BORDER))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width((inner_w - 38.0).max(80.0));
-                            if !d.chosen_option.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "option: {}",
-                                        clean_line(&d.chosen_option)
-                                    ))
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(OK_GREEN),
-                                );
-                            }
-                            if !d.answer_verbatim.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "answer: {}",
-                                        clean_text(&d.answer_verbatim)
-                                    ))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(BRIGHT),
-                                );
-                            }
-                            let mut meta_parts = Vec::new();
-                            if !d.answered_by.is_empty() {
-                                meta_parts.push(format!("by {}", clean_line(&d.answered_by)));
-                            }
-                            if !d.answered_host.is_empty() {
-                                meta_parts.push(format!("on {}", clean_line(&d.answered_host)));
-                            }
-                            if !d.answered_at.is_empty() {
-                                meta_parts.push(format!("at {}", clean_line(&d.answered_at)));
-                            }
-                            if !d.relayed_from_host.is_empty() {
-                                meta_parts.push(format!(
-                                    "relayed from {}",
-                                    clean_line(&d.relayed_from_host)
-                                ));
-                            }
-                            if !d.relayed_msg_ref.is_empty() {
-                                meta_parts.push(format!("msg {}", clean_line(&d.relayed_msg_ref)));
-                            }
-                            if !d.relayed_msg_at.is_empty() {
-                                meta_parts
-                                    .push(format!("msg_at {}", clean_line(&d.relayed_msg_at)));
-                            }
-                            if d.recorded_after_fact {
-                                meta_parts.push("recorded_after_fact".to_string());
-                            }
-                            if !meta_parts.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(meta_parts.join(" · "))
-                                        .font(egui::FontId::monospace(10.0))
-                                        .color(MUTED),
-                                );
-                            }
-                        });
-                }
-
-                if !d.notes.is_empty() {
-                    ui.label(
-                        egui::RichText::new("notes")
-                            .font(egui::FontId::monospace(10.5))
-                            .strong()
-                            .color(DESC_TEXT),
-                    );
-                    for n in &d.notes {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "  [{} {}] {}",
-                                clean_line(&n.created_at),
-                                clean_line(&n.author),
-                                clean_text(&n.body)
-                            ))
-                            .font(egui::FontId::monospace(10.5))
-                            .color(TEXT),
-                        );
-                    }
-                }
-            }
-
-            // Open decision: stage `agent decide answer` via explicit confirmation.
-            if dec.is_open() {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("Stage answer (runs in a clean display terminal):")
-                        .font(egui::FontId::monospace(10.5))
-                        .color(DESC_TEXT),
-                );
-                let aid = decision_answer_input_id(&dec.id);
-                rendered_input_ids.push(aid);
-                let edit = egui::TextEdit::singleline(&mut state.decision_answer_text)
-                    .id(aid)
-                    .hint_text("verbatim answer text…")
-                    .font(egui::FontId::monospace(11.0))
-                    .desired_width((inner_w - 30.0).max(80.0))
-                    .background_color(FIELD_BG);
-                if ui.add(edit).has_focus() {
-                    focused = Some(aid);
-                }
-                let text = state.decision_answer_text.trim();
-                let can_stage = !text.is_empty();
-                let btn = ui.add_enabled(
-                    can_stage,
-                    egui::Button::new(
-                        egui::RichText::new("Stage answer")
-                            .font(egui::FontId::monospace(11.0))
-                            .color(if can_stage { AMBER } else { MUTED }),
-                    )
-                    .fill(if can_stage { AMBER_BG } else { NOTICE_BG })
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        if can_stage { AMBER } else { BORDER },
-                    )),
-                );
-                if can_stage && btn.clicked() {
-                    let opt = state.decision_option.trim();
-                    // Verbatim form: options strictly before `--`, raw operator text after `--`.
-                    let verb = if opt.is_empty() {
-                        format!("wall.decision.answer {} -- {}", dec.id, text)
+            for opt in &d.options {
+                let chosen = state.decision_option == opt.key;
+                let fg = if chosen { BRIGHT } else { BLUE_ACCENT };
+                let bg = if chosen { ACTIVE_ROW_BG } else { FIELD_BG };
+                if small_button(ui, &opt.key, fg, bg) {
+                    if chosen {
+                        state.decision_option.clear();
                     } else {
-                        format!(
-                            "wall.decision.answer {} --option {} -- {}",
-                            dec.id,
-                            quote_verb_arg(opt),
-                            text
-                        )
-                    };
-                    let cli_preview = if opt.is_empty() {
-                        format!("agent decide answer -- {} {}", dec.id, quote_verb_arg(text))
-                    } else {
-                        format!(
-                            "agent decide answer --option={} -- {} {}",
-                            opt,
-                            dec.id,
-                            quote_verb_arg(text)
-                        )
-                    };
-                    state.pending_confirm = Some(PendingConfirm {
-                        tab: FleetTab::Decisions,
-                        item_key: ConfirmItemKey::Decision(dec.id.clone()),
-                        title: format!("Stage answer for {}", clean_line(&dec.id)),
-                        body: format!(
-                            "{DECIDE_ANSWER_PERSON_NOTE}\n\n{}",
-                            clean_text(&cli_preview)
-                        ),
-                        yes_label: "Stage in terminal".to_string(),
-                        verb,
-                        danger: false,
-                        expires_at_ms: None,
-                    });
+                        state.decision_option = opt.key.clone();
+                    }
                 }
             }
         });
+    }
+    ui.horizontal(|ui| {
+        let aid = decision_answer_input_id(&dec.id);
+        rendered_input_ids.push(aid);
+        let edit = egui::TextEdit::singleline(&mut state.decision_answer_text)
+            .id(aid)
+            .hint_text(format!("verbatim answer to {}…", clean_line(&dec.id)))
+            .font(egui::FontId::monospace(11.0))
+            .desired_width((inner_w - 130.0).max(80.0))
+            .background_color(FIELD_BG);
+        if ui.add(edit).has_focus() {
+            focused = Some(aid);
+        }
+        let text = state.decision_answer_text.trim().to_string();
+        let can_stage = !text.is_empty();
+        let btn = ui.add_enabled(
+            can_stage,
+            egui::Button::new(
+                egui::RichText::new("Stage answer")
+                    .font(egui::FontId::monospace(11.0))
+                    .color(if can_stage { AMBER } else { MUTED }),
+            )
+            .fill(if can_stage { AMBER_BG } else { NOTICE_BG })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if can_stage { AMBER } else { BORDER },
+            )),
+        );
+        if can_stage && btn.clicked() {
+            let opt = state.decision_option.trim();
+            // Verbatim form: options strictly before `--`, raw operator text after `--`.
+            let verb = if opt.is_empty() {
+                format!(
+                    "wall.decision.answer {} -- {}",
+                    quote_verb_token(&dec.id),
+                    text
+                )
+            } else {
+                format!(
+                    "wall.decision.answer {} --option {} -- {}",
+                    quote_verb_token(&dec.id),
+                    quote_verb_arg(opt),
+                    text
+                )
+            };
+            let cli_preview = if opt.is_empty() {
+                format!(
+                    "agent decide answer -- {} {}",
+                    quote_verb_token(&dec.id),
+                    quote_verb_arg(&text)
+                )
+            } else {
+                format!(
+                    "agent decide answer --option={} -- {} {}",
+                    quote_verb_token(opt),
+                    quote_verb_token(&dec.id),
+                    quote_verb_arg(&text)
+                )
+            };
+            state.pending_confirm = Some(PendingConfirm {
+                tab: FleetTab::Decisions,
+                item_key: ConfirmItemKey::Decision(dec.id.clone()),
+                title: format!("Stage answer for {}", clean_line(&dec.id)),
+                body: format!(
+                    "{DECIDE_ANSWER_PERSON_NOTE}\n\n{}",
+                    clean_text(&cli_preview)
+                ),
+                yes_label: "Stage in terminal".to_string(),
+                verb,
+                danger: false,
+                expires_at_ms: None,
+            });
+        }
+    });
     focused
 }
 
-/// A decision's list row: its status, whether it blocks, its kind, its id and its question,
-/// flowing and wrapping as one paragraph.
-fn decision_row_text(dec: &FleetDecision) -> WrapText {
-    let status_col = if dec.is_open() { AMBER } else { OK_GREEN };
-    let mut t = WrapText::new().pill(clean_line(&dec.status), 10.0, status_col, FIELD_BG);
+/// A decision card's row key: what its card draws: the decision's fields, its detail's
+/// options, context and notes once loaded, its open folds.
+fn decision_row_key(
+    dec: &FleetDecision,
+    detail: Option<&FleetDecisionDetail>,
+    folds: &BTreeSet<String>,
+    selected: bool,
+) -> u64 {
+    use std::hash::Hash as _;
+    row_key(|h| {
+        (
+            &dec.id,
+            &dec.item_id,
+            &dec.kind,
+            dec.blocking,
+            &dec.question,
+            &dec.status,
+        )
+            .hash(h);
+        if let Some(d) = detail {
+            for o in &d.options {
+                (&o.key, &o.label, &o.detail).hash(h);
+            }
+            (
+                &d.chosen_option,
+                &d.recommendation,
+                &d.needs,
+                &d.asked_by,
+                &d.asked_at,
+            )
+                .hash(h);
+            d.answer_verbatim.hash(h);
+            for n in &d.notes {
+                (&n.author, &n.created_at, &n.body).hash(h);
+            }
+        }
+        if let Some(d) = detail {
+            (
+                &d.answered_by,
+                &d.answered_host,
+                &d.answered_at,
+                &d.relayed_from_host,
+            )
+                .hash(h);
+            (&d.relayed_msg_ref, &d.relayed_msg_at, d.recorded_after_fact).hash(h);
+            (&d.proof_kind, &d.answer_kind).hash(h);
+        }
+        folds_of(folds, &format!("decision:{}:", dec.id)).hash(h);
+        // A selected card shows its action (the task it is for).
+        (selected && !dec.item_id.is_empty()).hash(h);
+    })
+}
+
+/// A decision's card: its status, whether it blocks, its kind, its id and the task it is
+/// for at the top, its question, then its options, context and notes, each closed until
+/// "answered: <option> <label> — <words> · <when>" for an answered decision, `None` for one
+/// not answered.
+fn answered_line(d: &FleetDecisionDetail) -> Option<WrapText> {
+    if d.chosen_option.is_empty() && d.answer_verbatim.is_empty() && d.answered_by.is_empty() {
+        return None;
+    }
+    let mut line = WrapText::new().sans("answered: ", 11.5, DESC_TEXT);
+    if !d.chosen_option.is_empty() {
+        line = line.mono(format!("{} ", clean_line(&d.chosen_option)), 11.0, OK_GREEN);
+        if let Some(o) = d.options.iter().find(|o| o.key == d.chosen_option) {
+            line = line.sans(format!("{} ", clean_line(&o.label)), 11.5, OK_GREEN);
+        }
+    }
+    if !d.answer_verbatim.is_empty() {
+        let lead = if d.chosen_option.is_empty() {
+            ""
+        } else {
+            "— "
+        };
+        line = line.sans(
+            format!("{lead}{} ", clean_text(&d.answer_verbatim)),
+            11.5,
+            OK_GREEN,
+        );
+    }
+    if !d.answered_at.is_empty() {
+        line = line.mono(format!("· {}", clean_line(&d.answered_at)), 10.5, MUTED);
+    }
+    Some(line)
+}
+
+/// opened.
+fn decision_card(
+    dec: &FleetDecision,
+    detail: Option<&FleetDecisionDetail>,
+    open_folds: &BTreeSet<String>,
+    selected: bool,
+) -> Card {
+    let open = dec.is_open();
+    let mut header = WrapText::new().pill(
+        clean_line(&dec.status),
+        10.0,
+        if open { AMBER } else { OK_GREEN },
+        FIELD_BG,
+    );
     if dec.blocking {
-        t = t.pill("blocking", 10.0, ERR_RED, RED_BG);
+        header = header.pill("blocking", 10.0, ERR_RED, RED_BG);
     }
     if !dec.kind.is_empty() {
-        t = t.pill(clean_line(&dec.kind), 10.0, DESC_TEXT, FIELD_BG);
+        header = header.pill(clean_line(&dec.kind), 10.0, DESC_TEXT, FIELD_BG);
     }
-    t.mono(clean_line(&dec.id), 11.0, BRIGHT).space(12.0).sans(
-        clean_line(&dec.question),
-        12.0,
-        TEXT,
-    )
+    header = header.mono(clean_line(&dec.id), 11.0, BRIGHT);
+    if !dec.item_id.is_empty() {
+        header = header.mono(format!(" for {}", clean_line(&dec.item_id)), 10.5, MUTED);
+    }
+    let mut card = Card::new(clean_line(&dec.question))
+        .title_color(TEXT)
+        .header(header)
+        .status(if open { AMBER } else { OK_GREEN })
+        .selectable(selected);
+    if selected && !dec.item_id.is_empty() {
+        card = card.action(format!("Open {}", clean_line(&dec.item_id)));
+    }
+    let key = |fold: &str| format!("decision:{}:{fold}", dec.id);
+    let is_open = |fold: &str| open_folds.contains(&key(fold));
+    let Some(d) = detail else {
+        return card.fold(
+            key("options"),
+            "options",
+            "opens the decision to read them",
+            vec![WrapText::new().sans("loading…", 11.0, MUTED)],
+            is_open("options"),
+        );
+    };
+    // An answered decision says so on its face: the option chosen (and its label), the
+    // words, and when; who and how stay in the context fold.
+    if let Some(line) = answered_line(d) {
+        card = card.text(line);
+    }
+    if !d.options.is_empty() {
+        let n = d.options.len();
+        card = card.fold(
+            key("options"),
+            "options",
+            if n == 1 {
+                "1 option".to_string()
+            } else {
+                format!("{n} options")
+            },
+            d.options
+                .iter()
+                .map(|o| {
+                    let chosen = !d.chosen_option.is_empty() && o.key == d.chosen_option;
+                    let mut t = WrapText::new().mono(
+                        format!("{} ", clean_line(&o.key)),
+                        11.0,
+                        if chosen { OK_GREEN } else { BRIGHT },
+                    );
+                    t = t.sans(clean_line(&o.label), 11.5, TEXT);
+                    if !o.detail.is_empty() {
+                        t = t.sans(format!(" — {}", clean_text(&o.detail)), 11.0, DESC_TEXT);
+                    }
+                    t
+                })
+                .collect(),
+            is_open("options"),
+        );
+    }
+    let mut context = Vec::new();
+    for (label, text) in [("recommends", &d.recommendation), ("needs", &d.needs)] {
+        if !text.is_empty() {
+            context.push(
+                WrapText::new()
+                    .sans(format!("{label}: "), 11.0, DESC_TEXT)
+                    .sans(clean_text(text), 11.5, TEXT),
+            );
+        }
+    }
+    let asked: Vec<String> = [&d.asked_by, &d.asked_at]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| clean_line(s))
+        .collect();
+    if !asked.is_empty() {
+        context.push(WrapText::new().mono(format!("asked {}", asked.join(" · ")), 10.5, MUTED));
+    }
+    // Who answered, where, and how it came: as the detail pane listed it.
+    let mut provenance = Vec::new();
+    for (label, value) in [
+        ("by", &d.answered_by),
+        ("on", &d.answered_host),
+        ("at", &d.answered_at),
+        ("relayed from", &d.relayed_from_host),
+        ("msg", &d.relayed_msg_ref),
+        ("msg_at", &d.relayed_msg_at),
+        ("proof:", &d.proof_kind),
+        ("answer_kind:", &d.answer_kind),
+    ] {
+        if !value.is_empty() {
+            provenance.push(format!("{label} {}", clean_line(value)));
+        }
+    }
+    if d.recorded_after_fact {
+        provenance.push("recorded_after_fact".to_string());
+    }
+    if !provenance.is_empty() {
+        context.push(WrapText::new().mono(provenance.join(" · "), 10.5, MUTED));
+    }
+    if !context.is_empty() {
+        let summary = if d.recommendation.is_empty() {
+            format!("{} lines", context.len())
+        } else {
+            "with a recommendation".to_string()
+        };
+        card = card.fold(
+            key("context"),
+            "context",
+            summary,
+            context,
+            is_open("context"),
+        );
+    }
+    if !d.notes.is_empty() {
+        let n = d.notes.len();
+        card = card.fold(
+            key("notes"),
+            "notes",
+            if n == 1 {
+                "1 note".to_string()
+            } else {
+                format!("{n} notes")
+            },
+            d.notes
+                .iter()
+                .map(|note| {
+                    WrapText::new()
+                        .mono(
+                            format!(
+                                "{} · {} ",
+                                clean_line(&note.author),
+                                clean_line(&note.created_at)
+                            ),
+                            10.0,
+                            MUTED,
+                        )
+                        .sans(clean_text(&note.body), 11.5, TEXT)
+                })
+                .collect(),
+            is_open("notes"),
+        );
+    }
+    card
 }
 
 #[cfg(test)]
@@ -500,11 +611,12 @@ mod tests {
     };
 
     #[test]
-    fn decision_provenance_always_rendered_and_verbatim_stage_answer_uses_double_dash() {
+    fn an_answered_decision_shows_its_answer_on_its_face_and_stage_answer_uses_double_dash() {
         let ctx = make_ctx();
         let (work, data) = sample_work_and_data();
 
-        // 1. Render Decisions tab (answered + open) and verify provenance labels are always drawn.
+        // 1. Render Decisions tab (answered + open): the kind is on the card; the needs and the
+        //    provenance are in its context fold, closed until opened (t97), then all drawn.
         let mut state = FleetPanelState {
             show_answered_decisions: true,
             ..FleetPanelState::default()
@@ -530,20 +642,40 @@ mod tests {
             platform: Platform::Mac,
         };
         let mut verbs = Vec::new();
-        let out = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
-            let _ = show(ctx, &mut state, &input, &mut verbs);
-        });
-        let rendered_text: String = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered = |state: &mut FleetPanelState, verbs: &mut Vec<String>| {
+            let out = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+                let _ = show(ctx, state, &input, verbs);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let closed = rendered(&mut state, &mut verbs);
+        assert!(
+            closed.contains("architecture"),
+            "the kind is on the card:\n{closed}"
+        );
+        assert!(
+            !closed.contains("proof: relayed"),
+            "context closed:\n{closed}"
+        );
+        // The answer is on the card's face, every fold closed: the option, the words, when.
+        assert!(
+            closed.contains("answered: A — Always show provenance · 2026-12-04T20:00:00Z"),
+            "the answer on the card:\n{closed}"
+        );
+        // An answered decision takes no answer: no bar under the list.
+        assert!(!closed.contains("Stage answer"), "{closed}");
+        state
+            .open_folds
+            .insert("decision:hub-d10:context".to_string());
+        let rendered_text = rendered(&mut state, &mut verbs);
         for expected in [
-            "kind: architecture",
             "needs: person",
             "proof: relayed",
             "answer_kind: verbatim",
@@ -609,6 +741,130 @@ mod tests {
             confirm.verb,
             format!("wall.decision.answer hub-d17 --option A -- {tricky}")
         );
+        // The preview shows the same quoted form the staged verb uses.
+        state.pending_confirm = None;
+        state.decision_option = "two words".to_string();
+        let out3 = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &open_input, &mut verbs);
+        });
+        let stage = out3
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Stage answer" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("Stage answer button");
+        click_point(
+            &ctx,
+            stage,
+            1280.0,
+            820.0,
+            &mut state,
+            &open_input,
+            &mut verbs,
+        );
+        let confirm = state.pending_confirm.as_ref().expect("a confirm");
+        assert!(
+            confirm.verb.contains(r#"--option "two words" --"#),
+            "{}",
+            confirm.verb
+        );
+        assert!(
+            confirm.body.contains(r#"--option="two words" -- hub-d17"#),
+            "{}",
+            confirm.body
+        );
+        // Selecting another decision clears the draft.
+        let other = FleetPanelInput {
+            selected: Some("hub-d10"),
+            ..open_input
+        };
+        let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+            let _ = show(ctx, &mut state, &other, &mut verbs);
+        });
+        assert!(state.decision_answer_text.is_empty() && state.decision_option.is_empty());
+    }
+
+    /// t97 cut 5: the selected decision's card opens the task it is for; the answer bar under
+    /// the list picks an option (and picks it off again).
+    #[test]
+    fn the_decision_card_opens_its_task_and_the_answer_bar_picks_an_option() {
+        let ctx = make_ctx();
+        let (work, data) = sample_work_and_data();
+        let mut state = FleetPanelState::default();
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Decisions,
+            ..FleetPanelPlacement::default()
+        };
+        let input = FleetPanelInput {
+            placement: &placement,
+            work: &work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: Some("hub-d17"),
+            dock_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(700.0, 0.0),
+                egui::vec2(580.0, 820.0),
+            )),
+            platform: Platform::Mac,
+        };
+        let mut verbs = Vec::new();
+        let texts = |state: &mut FleetPanelState, verbs: &mut Vec<String>| {
+            let out = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
+                let _ = show(ctx, state, &input, verbs);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..4 {
+            let _ = texts(&mut state, &mut verbs);
+        }
+        let shown = texts(&mut state, &mut verbs);
+        let at = |shown: &[(String, egui::Rect)], t: &str| {
+            shown
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("no {t:?}: {shown:#?}"))
+        };
+        click_point(
+            &ctx,
+            at(&shown, "Open hub-t8"),
+            1280.0,
+            820.0,
+            &mut state,
+            &input,
+            &mut verbs,
+        );
+        assert_eq!(verbs, ["wall.fleet.open tasks hub-t8"]);
+        verbs.clear();
+        let shown = texts(&mut state, &mut verbs);
+        let option = shown
+            .iter()
+            .filter(|(_, r)| r.min.y > at(&shown, "Open hub-t8").y)
+            .find(|(s, _)| s == "A")
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("an option A in the answer bar: {shown:#?}"));
+        click_point(&ctx, option, 1280.0, 820.0, &mut state, &input, &mut verbs);
+        assert_eq!(state.decision_option, "A");
+        click_point(&ctx, option, 1280.0, 820.0, &mut state, &input, &mut verbs);
+        assert_eq!(state.decision_option, "", "picked off again");
+        assert!(verbs.is_empty(), "{verbs:?}");
     }
 
     /// P1 + P2: A focused decision answer TextEdit keeps focus across a feed refresh that prepends
