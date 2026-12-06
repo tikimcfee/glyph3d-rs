@@ -44,7 +44,7 @@ const BTN_BG_LIVE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x26, 0x10);
 const BTN_BORDER_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xb4, 0x5a);
 const BTN_FG_LIVE: egui::Color32 = egui::Color32::from_rgb(0xf6, 0xcf, 0x8f);
 
-/// Dimmed amber for a stale open-decision badge (`monolith1-d17` option A).
+/// Dimmed amber for a stale open-decision badge (`hub-d17` option A).
 const BTN_BG_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x1a, 0x12);
 const BTN_BORDER_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0x6b, 0x56, 0x32);
 const BTN_FG_WARN_STALE: egui::Color32 = egui::Color32::from_rgb(0xa6, 0x8c, 0x5c);
@@ -87,7 +87,7 @@ pub struct TopbarInput<'a> {
     pub sidebar_open: bool,
     /// True while the docked Fleet panel is open.
     pub fleet_open: bool,
-    /// Last known open-decision count (`None` before the first work read; `monolith1-d17` A).
+    /// Last known open-decision count (`None` before the first work read; `hub-d17` A).
     pub open_decisions: Option<usize>,
     /// True when `open_decisions` is stale (for example while the agent feed is idle or down).
     pub decisions_stale: bool,
@@ -537,7 +537,7 @@ enum ButtonStyle {
     Open,
     /// The wall runs live (the mode button) or fresh open-decision badge.
     Live,
-    /// Dimmed amber for a stale open-decision badge (`monolith1-d17` option A).
+    /// Dimmed amber for a stale open-decision badge (`hub-d17` option A).
     WarnStale,
 }
 

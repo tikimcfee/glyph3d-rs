@@ -34,7 +34,7 @@ use std::path::Path;
 /// is anchored in the world under every panel, the panels over it, and what a
 /// panel pops up over them. Until then the sidebar was `Middle` beside the
 /// world's Agent View cards (and a focused card `Foreground`), so a card could
-/// draw over the sidebar's rows and take their clicks (Ivan: the agent history
+/// draw over the sidebar's rows and take their clicks (the owner: the agent history
 /// floated above the terminal list).
 pub mod layer {
     /// Drawn with the world and moving with it: Agent View cards, a
@@ -951,7 +951,7 @@ mod tests {
                     status: "processing".to_string(),
                     attached: Some(true),
                     detail: "merging panels".to_string(),
-                    cwd: "/Users/user/localdev/glyph3d-rs".to_string(),
+                    cwd: "/home/user/src/project".to_string(),
                     ..BusAgentInput::default()
                 },
                 BusAgentInput {

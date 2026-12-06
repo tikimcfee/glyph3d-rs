@@ -117,7 +117,8 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         ),
     )
     .unwrap();
-    // Excluded paths: historical `out/`, manifest `pixi.toml`, and `crates/wall-ui/` (part 2).
+    // Excluded paths: historical `out/` and manifest `pixi.toml`. `crates/wall-ui/` is scanned
+    // (its exclusion ended with the second part of the scrub).
     fs::write(repo.0.join("out/history.md"), "secret-host-42\n").unwrap();
     fs::write(repo.0.join("pixi.toml"), "authors = [\"secret-host-42\"]\n").unwrap();
     fs::write(
@@ -142,8 +143,8 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     fs::write(&pat_file, "# comment\n\nsecret-host-42\n").unwrap();
 
     // 1. Must fail loud on private pattern + non-generic home paths in tracked files,
-    //    print only `file:line (kind)` (never echo the matched private text), and honor
-    //    `out/`, `pixi.toml`, and `crates/wall-ui/` exclusions.
+    //    print only `file:line (kind)` (never echo the matched private text), honor the
+    //    `out/` and `pixi.toml` exclusions, and scan `crates/wall-ui/`.
     let fail = run_bounded(
         Command::new("bash")
             .arg(script_path())
@@ -163,8 +164,9 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     assert!(
         fail_stderr.contains("src/fixture.rs:1 ")
             && fail_stderr.contains("src/fixture.rs:2 ")
-            && fail_stderr.contains("src/fixture.rs:3 "),
-        "guard must report all three synthetic hits:\n{fail_stderr}"
+            && fail_stderr.contains("src/fixture.rs:3 ")
+            && fail_stderr.contains("crates/wall-ui/panel.rs:1 "),
+        "guard must report all four synthetic hits:\n{fail_stderr}"
     );
     assert!(
         !fail_stderr.contains("secret-host-42")
@@ -173,7 +175,7 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
             && !fail_stdout.contains("alice"),
         "guard must never echo matched private text:\nstdout:\n{fail_stdout}\nstderr:\n{fail_stderr}"
     );
-    for excluded in ["out/history.md", "pixi.toml", "crates/wall-ui/panel.rs"] {
+    for excluded in ["out/history.md", "pixi.toml"] {
         assert!(
             !fail_stderr.contains(excluded),
             "excluded path {excluded} must not be reported:\n{fail_stderr}"
@@ -184,6 +186,11 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     fs::write(
         repo.0.join("src/fixture.rs"),
         "const HOST: &str = \"host-a\";\nconst HOME: &str = \"/home/user/work\";\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("crates/wall-ui/panel.rs"),
+        "const PENDING: &str = \"host-a\";\n",
     )
     .unwrap();
     let pass = run_bounded(
@@ -197,7 +204,7 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     );
     let pass_stdout = String::from_utf8_lossy(&pass.stdout);
     assert!(
-        pass.status.success() && pass_stdout.contains("clean (1 tracked files scanned)"),
+        pass.status.success() && pass_stdout.contains("clean (2 tracked files scanned)"),
         "clean repo must pass with scanned count; stdout:\n{pass_stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&pass.stderr)
     );

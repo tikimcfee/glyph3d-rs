@@ -278,7 +278,7 @@ mod tests {
         // Dry-run completes and populates `data.prune_preview` -> opens PendingConfirm with output.
         data.prune_preview = Some(FleetPrunePreview {
             days: 30,
-            title: "Prune data older than 30 days on IL-Air-M2?".to_string(),
+            title: "Prune data older than 30 days on host-a?".to_string(),
             body: "The dry run says this would be deleted:\n\n3 old logs (14 MB)\n".to_string(),
             created_at_ms: 1_000.0,
         });

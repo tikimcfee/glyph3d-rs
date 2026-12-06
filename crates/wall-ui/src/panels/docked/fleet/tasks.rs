@@ -429,7 +429,7 @@ mod tests {
     use super::super::{block_reason_input_id, show, FleetPanelInput, FleetPanelState};
 
     /// t96: a task row's title wraps whole inside the list, its row grows, and the next
-    /// row starts below it (Ivan, 2026-12-05: readable over compact).
+    /// row starts below it (the owner, 2026-12-05: readable over compact).
     #[test]
     fn a_long_task_title_wraps_whole_and_pushes_the_next_row_down() {
         let ctx = make_ctx();
@@ -438,7 +438,7 @@ mod tests {
                     grow the row, keep the pills, and never cut the text with an ellipsis";
         work.tasks[0].title = long.to_string();
         let mut next = work.tasks[0].clone();
-        next.id = "monolith1-t40".to_string();
+        next.id = "hub-t40".to_string();
         next.title = "Short".to_string();
         next.priority = 2;
         work.tasks.push(next);
@@ -477,18 +477,18 @@ mod tests {
                 )),
                 _ => None,
             })
-            .filter(|(text, ..)| text.contains(" p") && text.contains("monolith1-t"))
+            .filter(|(text, ..)| text.contains(" p") && text.contains("hub-t"))
             .collect();
         let row = |id: &str| {
             rows.iter()
                 .find(|(text, ..)| text.contains(id))
                 .unwrap_or_else(|| panic!("no list row for {id}: {rows:#?}"))
         };
-        let (text, rect, lines, elided) = row("monolith1-t8");
+        let (text, rect, lines, elided) = row("hub-t8");
         assert!(text.contains(long), "{text:?}");
         assert!(!elided && *lines > 1, "{lines} lines, elided {elided}");
         assert!(rect.max.x <= dock.max.x, "{rect:?} past the dock {dock:?}");
-        let (_, next, ..) = row("monolith1-t40");
+        let (_, next, ..) = row("hub-t40");
         assert!(next.min.y > rect.max.y, "{next:?} overlaps {rect:?}");
     }
 
@@ -502,7 +502,7 @@ mod tests {
         work.tasks = (0..400)
             .map(|i| {
                 let mut t = base.clone();
-                t.id = format!("monolith1-t{}", 1000 + i);
+                t.id = format!("hub-t{}", 1000 + i);
                 t.title = format!("task {i}: wrap the fleet rows and keep them readable");
                 t
             })
@@ -652,7 +652,7 @@ mod tests {
         ));
         let mut verbs = Vec::new();
 
-        // 1. Open Tasks with `selected: None`: implicitly picks `monolith1-t8`, focus its
+        // 1. Open Tasks with `selected: None`: implicitly picks `hub-t8`, focus its
         //    block_reason field, and type a draft.
         let inp1 = FleetPanelInput {
             placement: &placement,
@@ -668,20 +668,20 @@ mod tests {
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             let _ = show(ctx, &mut state, &inp1, &mut verbs);
         });
-        assert_eq!(state.last_selected_task.as_deref(), Some("monolith1-t8"));
-        let block_id = block_reason_input_id("monolith1-t8");
+        assert_eq!(state.last_selected_task.as_deref(), Some("hub-t8"));
+        let block_id = block_reason_input_id("hub-t8");
         state.block_reason = "waiting on upstream review".to_string();
         ctx.memory_mut(|m| m.request_focus(block_id));
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             assert!(show(ctx, &mut state, &inp1, &mut verbs));
         });
 
-        // 2. A higher-priority `blocked` p0 task arrives that sorts ABOVE `monolith1-t8`.
-        //    Implicit selection MUST stay pinned to `monolith1-t8`, keeping focus and draft!
+        // 2. A higher-priority `blocked` p0 task arrives that sorts ABOVE `hub-t8`.
+        //    Implicit selection MUST stay pinned to `hub-t8`, keeping focus and draft!
         work.tasks.insert(
             0,
             FleetTask {
-                id: "monolith1-t0".to_string(),
+                id: "hub-t0".to_string(),
                 title: "Urgent p0 blocker".to_string(),
                 state: "blocked".to_string(),
                 priority: 0,
@@ -709,16 +709,16 @@ mod tests {
                 "focus must survive a higher-priority task arriving above implicit selection"
             );
         });
-        assert_eq!(state.last_selected_task.as_deref(), Some("monolith1-t8"));
+        assert_eq!(state.last_selected_task.as_deref(), Some("hub-t8"));
         assert_eq!(state.block_reason, "waiting on upstream review");
         assert!(ctx.memory(|m| m.has_focus(block_id)));
 
-        // 3. Now `monolith1-t8` itself turns `blocked` on the server -> its block_reason TextEdit
+        // 3. Now `hub-t8` itself turns `blocked` on the server -> its block_reason TextEdit
         //    disappears mid-typing. `show()` MUST still return `true` (keyboard capture hold) so
         //    subsequent keystrokes + Enter cannot leak into a terminal!
         work.tasks
             .iter_mut()
-            .find(|t| t.id == "monolith1-t8")
+            .find(|t| t.id == "hub-t8")
             .unwrap()
             .state = "blocked".to_string();
         let inp3 = FleetPanelInput {

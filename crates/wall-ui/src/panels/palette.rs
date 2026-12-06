@@ -1073,8 +1073,8 @@ mod tests {
 
         for destructive in [
             "wall.agent.cleanup worker",
-            "wall.task.update monolith1-t8 --state cancelled",
-            "wall.task.update monolith1-t8 \"--state= cancelled \"",
+            "wall.task.update hub-t8 --state cancelled",
+            "wall.task.update hub-t8 \"--state= cancelled \"",
             "wall.fleet.untrack --force agy:sess-1",
             "wall.friction.resolve 14 fixed",
         ] {

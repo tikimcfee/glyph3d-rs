@@ -787,7 +787,7 @@ mod tests {
                     work_gen: 1,
                     data_gen: 1,
                     now_ms: 0.0,
-                    selected: Some("monolith1-t8"),
+                    selected: Some("hub-t8"),
                     dock_rect,
                     platform: Platform::Mac,
                 },
@@ -795,7 +795,7 @@ mod tests {
             );
         });
 
-        // 2. Stale topbar decision badge (dimmed amber, monolith1-d17 A) + Decisions tab.
+        // 2. Stale topbar decision badge (dimmed amber, hub-d17 A) + Decisions tab.
         let stale_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../target/glyph-scratch/wall-fleet-decisions-stale-proof.png");
         let mut stale_work = work.clone();
@@ -835,7 +835,7 @@ mod tests {
                     work_gen: 2,
                     data_gen: 1,
                     now_ms: 0.0,
-                    selected: Some("monolith1-d17"),
+                    selected: Some("hub-d17"),
                     dock_rect,
                     platform: Platform::Mac,
                 },

@@ -596,25 +596,25 @@ pub(crate) mod test_fixtures {
 
     pub(crate) fn sample_work_and_data() -> (FleetWork, FleetPanelData) {
         let work = FleetWork {
-            tasks_host: "monolith1".to_string(),
+            tasks_host: "hub".to_string(),
             tasks: vec![
                 FleetTask {
-                    id: "monolith1-t8".to_string(),
+                    id: "hub-t8".to_string(),
                     title: "Docked Fleet panel".to_string(),
                     state: "in_progress".to_string(),
                     priority: 1,
-                    owner: "wall-ui-agy@IL-Air-M2".to_string(),
+                    owner: "wall-ui-agy@host-a".to_string(),
                     source: "glyph3d-rs".to_string(),
                     blocked_reason: String::new(),
                     blocked_by_decision: false,
                     updated_at: "2026-12-05T09:00:00Z".to_string(),
                 },
                 FleetTask {
-                    id: "monolith1-t31".to_string(),
+                    id: "hub-t31".to_string(),
                     title: "Shared fleet base".to_string(),
                     state: "done".to_string(),
                     priority: 2,
-                    owner: "wall-ui-agy@IL-Air-M2".to_string(),
+                    owner: "wall-ui-agy@host-a".to_string(),
                     source: "glyph3d-rs".to_string(),
                     blocked_reason: String::new(),
                     blocked_by_decision: false,
@@ -623,16 +623,16 @@ pub(crate) mod test_fixtures {
             ],
             decisions: vec![
                 FleetDecision {
-                    id: "monolith1-d17".to_string(),
-                    item_id: "monolith1-t8".to_string(),
+                    id: "hub-d17".to_string(),
+                    item_id: "hub-t8".to_string(),
                     kind: "design".to_string(),
                     blocking: true,
                     question: "Topbar badge stale rule?".to_string(),
                     status: "open".to_string(),
                 },
                 FleetDecision {
-                    id: "monolith1-d10".to_string(),
-                    item_id: "monolith1-t31".to_string(),
+                    id: "hub-d10".to_string(),
+                    item_id: "hub-t31".to_string(),
                     kind: "architecture".to_string(),
                     blocking: false,
                     question: "Relay provenance rule?".to_string(),
@@ -645,11 +645,11 @@ pub(crate) mod test_fixtures {
 
         let mut data = FleetPanelData {
             loaded_tabs: ALL_TABS.to_vec(),
-            data_local_host: "IL-Air-M2".to_string(),
+            data_local_host: "host-a".to_string(),
             ..FleetPanelData::default()
         };
         data.task_details.insert(
-            "monolith1-t8".to_string(),
+            "hub-t8".to_string(),
             FleetTaskDetail {
                 body: "Build the docked Fleet panel with 7 tabs.".to_string(),
                 refs: vec![FleetTaskRef {
@@ -657,11 +657,11 @@ pub(crate) mod test_fixtures {
                     line: "wall-agy-fleet-panel".to_string(),
                     revision: "abc1234".to_string(),
                     subject: "Fleet panel".to_string(),
-                    verified_on: "IL-Air-M2".to_string(),
+                    verified_on: "host-a".to_string(),
                     published: false,
                     is_head: true,
                 }],
-                deps: vec!["monolith1-t31".to_string()],
+                deps: vec!["hub-t31".to_string()],
                 notes: vec![FleetTaskNote {
                     kind: "note".to_string(),
                     author: "m2-lead".to_string(),
@@ -671,7 +671,7 @@ pub(crate) mod test_fixtures {
                 artifacts: vec![FleetTaskArtifact {
                     id: 1,
                     kind: "png".to_string(),
-                    host: "IL-Air-M2".to_string(),
+                    host: "host-a".to_string(),
                     ref_value: "target/glyph-scratch/wall-fleet-panel-proof.png".to_string(),
                     cleaned_at: String::new(),
                 }],
@@ -682,13 +682,13 @@ pub(crate) mod test_fixtures {
                     to_review: OfferState::ready(),
                     done: OfferState::ready(),
                     cancel: OfferState::ready(),
-                    cancel_confirm: "Cancel monolith1-t8 permanently?".to_string(),
+                    cancel_confirm: "Cancel hub-t8 permanently?".to_string(),
                 },
                 ..FleetTaskDetail::default()
             },
         );
         data.decision_details.insert(
-            "monolith1-d17".to_string(),
+            "hub-d17".to_string(),
             FleetDecisionDetail {
                 needs: "person".to_string(),
                 proof_kind: "cli_unverified_person".to_string(),
@@ -708,25 +708,25 @@ pub(crate) mod test_fixtures {
                 ],
                 notes: vec![FleetDecisionNote {
                     author: "m2-lead".to_string(),
-                    host: "IL-Air-M2".to_string(),
-                    body: "waiting on Ivan".to_string(),
+                    host: "host-a".to_string(),
+                    body: "waiting on the owner".to_string(),
                     created_at: "08:40".to_string(),
                 }],
                 ..FleetDecisionDetail::default()
             },
         );
         data.decision_details.insert(
-            "monolith1-d10".to_string(),
+            "hub-d10".to_string(),
             FleetDecisionDetail {
                 needs: "person".to_string(),
                 proof_kind: "relayed".to_string(),
                 answer_kind: "verbatim".to_string(),
                 answer_verbatim: "Always show provenance".to_string(),
                 chosen_option: "A".to_string(),
-                answered_by: "ivan".to_string(),
-                answered_host: "monolith1".to_string(),
+                answered_by: "owner".to_string(),
+                answered_host: "hub".to_string(),
                 answered_at: "2026-12-04T20:00:00Z".to_string(),
-                relayed_from_host: "monolith1".to_string(),
+                relayed_from_host: "hub".to_string(),
                 relayed_msg_ref: "msg-42".to_string(),
                 relayed_msg_at: "2026-12-04T19:59:00Z".to_string(),
                 recorded_after_fact: true,
@@ -734,7 +734,7 @@ pub(crate) mod test_fixtures {
             },
         );
         data.sessions.push(FleetSessionRow {
-            host: "IL-Air-M2".to_string(),
+            host: "host-a".to_string(),
             local: true,
             session_id: "sess-1".to_string(),
             harness: "agy".to_string(),
@@ -748,7 +748,7 @@ pub(crate) mod test_fixtures {
             ..FleetSessionRow::default()
         });
         data.friction.push(FleetFrictionHost {
-            host: "IL-Air-M2".to_string(),
+            host: "host-a".to_string(),
             local: true,
             reachable: true,
             error: String::new(),
@@ -758,23 +758,23 @@ pub(crate) mod test_fixtures {
                 status: "open".to_string(),
                 summary: "Reap finished reads race".to_string(),
                 votes: 3,
-                links: vec!["14@monolith1".to_string()],
+                links: vec!["14@hub".to_string()],
                 ..FleetFrictionRow::default()
             }],
         });
         data.history.push(FleetHistoryRow {
-            host: "IL-Air-M2".to_string(),
+            host: "host-a".to_string(),
             at: "2026-12-05T09:00:00Z".to_string(),
             age: "1m".to_string(),
             agent: "wall-ui-agy".to_string(),
-            command_line: "agent task update monolith1-t31 --state review".to_string(),
+            command_line: "agent task update hub-t31 --state review".to_string(),
             exit_code: 0,
             duration: "48ms".to_string(),
             error: String::new(),
         });
         data.data = vec![
             FleetDataLine::Host {
-                name: "IL-Air-M2".to_string(),
+                name: "host-a".to_string(),
                 note: "148 MB".to_string(),
                 reachable: true,
                 local: true,
@@ -793,7 +793,7 @@ pub(crate) mod test_fixtures {
         ];
         data.usage = vec![
             FleetUsageLine::Host {
-                name: "IL-Air-M2".to_string(),
+                name: "host-a".to_string(),
                 note: "fresh".to_string(),
                 warn: false,
                 reachable: true,

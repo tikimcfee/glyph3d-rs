@@ -87,8 +87,6 @@ while IFS= read -r -d '' rel; do
     case "$rel" in
         # Historical records and reports: not rewritten.
         out/*|research/*) continue ;;
-        # Part 2 of the scrub covers crates/wall-ui after parallel UI work lands.
-        crates/wall-ui/*) continue ;;
         # Package manifest author metadata (mirrors git commit author headers).
         pixi.toml) continue ;;
     esac

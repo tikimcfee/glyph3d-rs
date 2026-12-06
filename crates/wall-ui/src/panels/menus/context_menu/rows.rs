@@ -196,7 +196,7 @@ pub(super) fn draw_choice_row(
     // The row senses its click BELOW its chips (`UiBuilder::sense`): egui gives a
     // press to the last widget registered under it, and until 2026-11-28 the row
     // was registered after its chips, so it took every chip's hover and click and
-    // a click on a chip picked whichever option was highlighted already (Ivan:
+    // a click on a chip picked whichever option was highlighted already (the owner:
     // the group menu's items could not be clicked).
     let scope = ui.scope_builder(
         egui::UiBuilder::new()

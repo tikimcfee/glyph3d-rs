@@ -522,7 +522,7 @@ mod tests {
             work_gen: 1,
             data_gen: 1,
             now_ms: 0.0,
-            selected: Some("monolith1-d10"),
+            selected: Some("hub-d10"),
             dock_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(700.0, 0.0),
                 egui::vec2(580.0, 820.0),
@@ -547,7 +547,7 @@ mod tests {
             "needs: person",
             "proof: relayed",
             "answer_kind: verbatim",
-            "relayed from monolith1",
+            "relayed from hub",
             "msg msg-42",
             "recorded_after_fact",
         ] {
@@ -557,11 +557,11 @@ mod tests {
             );
         }
 
-        // 2. Open decision: select `monolith1-d17`, fill option + verbatim text containing quotes,
+        // 2. Open decision: select `hub-d17`, fill option + verbatim text containing quotes,
         //    backslashes, leading `-`, and `--option` -> click "Stage answer" -> PendingConfirm
         //    emits `wall.decision.answer <id> --option <key> -- <verbatim>` untouched.
         let open_input = FleetPanelInput {
-            selected: Some("monolith1-d17"),
+            selected: Some("hub-d17"),
             ..input
         };
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
@@ -602,12 +602,12 @@ mod tests {
         assert_eq!(confirm.tab, FleetTab::Decisions);
         assert_eq!(
             confirm.item_key,
-            ConfirmItemKey::Decision("monolith1-d17".to_string())
+            ConfirmItemKey::Decision("hub-d17".to_string())
         );
         assert!(confirm.body.contains(DECIDE_ANSWER_PERSON_NOTE));
         assert_eq!(
             confirm.verb,
-            format!("wall.decision.answer monolith1-d17 --option A -- {tricky}")
+            format!("wall.decision.answer hub-d17 --option A -- {tricky}")
         );
     }
 
@@ -638,7 +638,7 @@ mod tests {
             work_gen: 1,
             data_gen: 1,
             now_ms: 0.0,
-            selected: Some("monolith1-d17"),
+            selected: Some("hub-d17"),
             dock_rect: dock,
             platform: Platform::Mac,
         };
@@ -647,7 +647,7 @@ mod tests {
         });
 
         // Focus the decision answer field explicitly by its stable ID.
-        let answer_id = decision_answer_input_id("monolith1-d17");
+        let answer_id = decision_answer_input_id("hub-d17");
         ctx.memory_mut(|m| m.request_focus(answer_id));
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
             assert!(
@@ -656,12 +656,12 @@ mod tests {
             );
         });
 
-        // A feed refresh prepends two brand-new blocking decisions ahead of `monolith1-d17`.
+        // A feed refresh prepends two brand-new blocking decisions ahead of `hub-d17`.
         work.decisions.insert(
             0,
             FleetDecision {
-                id: "monolith1-d01".to_string(),
-                item_id: "monolith1-t8".to_string(),
+                id: "hub-d01".to_string(),
+                item_id: "hub-t8".to_string(),
                 kind: "design".to_string(),
                 blocking: true,
                 question: "Brand new urgent decision?".to_string(),
@@ -671,8 +671,8 @@ mod tests {
         work.decisions.insert(
             1,
             FleetDecision {
-                id: "monolith1-d02".to_string(),
-                item_id: "monolith1-t8".to_string(),
+                id: "hub-d02".to_string(),
+                item_id: "hub-t8".to_string(),
                 kind: "design".to_string(),
                 blocking: true,
                 question: "Second urgent decision?".to_string(),
@@ -686,7 +686,7 @@ mod tests {
             work_gen: 2,
             data_gen: 1,
             now_ms: 0.0,
-            selected: Some("monolith1-d17"),
+            selected: Some("hub-d17"),
             dock_rect: dock,
             platform: Platform::Mac,
         };
@@ -700,13 +700,13 @@ mod tests {
 
         // P2: `blur()` must surrender focus on EVERY text field in the Fleet panel.
         let all_fields = [
-            (FleetTab::Decisions, Some("monolith1-d17"), answer_id),
+            (FleetTab::Decisions, Some("hub-d17"), answer_id),
             (
                 FleetTab::Tasks,
-                Some("monolith1-t8"),
-                block_reason_input_id("monolith1-t8"),
+                Some("hub-t8"),
+                block_reason_input_id("hub-t8"),
             ),
-            (FleetTab::Tasks, Some("monolith1-t8"), filter_input_id()),
+            (FleetTab::Tasks, Some("hub-t8"), filter_input_id()),
             (FleetTab::Friction, None, friction_note_input_id()),
             (FleetTab::Data, None, prune_days_input_id()),
         ];
@@ -758,11 +758,11 @@ mod tests {
         let mut state = FleetPanelState {
             pending_confirm: Some(PendingConfirm {
                 tab: FleetTab::Decisions,
-                item_key: ConfirmItemKey::Decision("monolith1-d17".to_string()),
+                item_key: ConfirmItemKey::Decision("hub-d17".to_string()),
                 title: "Stage answer".to_string(),
                 body: "confirm".to_string(),
                 yes_label: "Stage".to_string(),
-                verb: "wall.decision.answer monolith1-d17 -- yes".to_string(),
+                verb: "wall.decision.answer hub-d17 -- yes".to_string(),
                 danger: false,
                 expires_at_ms: None,
             }),
@@ -787,7 +787,7 @@ mod tests {
             work_gen: 1,
             data_gen: 1,
             now_ms: 0.0,
-            selected: Some("monolith1-d17"),
+            selected: Some("hub-d17"),
             dock_rect: dock,
             platform: Platform::Mac,
         };
@@ -798,7 +798,7 @@ mod tests {
 
         // Selection moves to another decision -> confirm drops.
         let inp_other = FleetPanelInput {
-            selected: Some("monolith1-d10"),
+            selected: Some("hub-d10"),
             ..inp
         };
         let _ = run_headless(&ctx, raw_viewport(1280.0, 820.0), |ctx| {
@@ -809,11 +809,11 @@ mod tests {
         // Restore confirm, then close the decision on the server -> confirm drops.
         state.pending_confirm = Some(PendingConfirm {
             tab: FleetTab::Decisions,
-            item_key: ConfirmItemKey::Decision("monolith1-d17".to_string()),
+            item_key: ConfirmItemKey::Decision("hub-d17".to_string()),
             title: "Stage answer".to_string(),
             body: "confirm".to_string(),
             yes_label: "Stage".to_string(),
-            verb: "wall.decision.answer monolith1-d17 -- yes".to_string(),
+            verb: "wall.decision.answer hub-d17 -- yes".to_string(),
             danger: false,
             expires_at_ms: None,
         });
@@ -825,7 +825,7 @@ mod tests {
             work_gen: 2,
             data_gen: 1,
             now_ms: 0.0,
-            selected: Some("monolith1-d17"),
+            selected: Some("hub-d17"),
             dock_rect: dock,
             platform: Platform::Mac,
         };
