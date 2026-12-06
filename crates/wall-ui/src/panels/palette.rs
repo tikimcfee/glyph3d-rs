@@ -21,7 +21,8 @@ use wall_core::palette::{
 use wall_core::dock::{DockSide, PanelSize, PALETTE_LIMITS};
 
 use super::resize::{self, ResizeSpec, ResizeState};
-use super::{format_verb_line, layout_elided, parse_hex_color, safe_viewport_rect};
+use super::text::elide_galley;
+use super::{format_verb_line, keycaps_for_fonts, parse_hex_color, safe_viewport_rect};
 
 const INPUT_ID_SALT: &str = "wall_palette_query_input";
 const SCRIM_ID_SALT: &str = "wall_palette_scrim";
@@ -653,17 +654,21 @@ pub fn show(
                                         label_x += 15.0;
                                     }
 
-                                    // Measure detail on the right (`maxWidth: 55%`) with `…` truncation.
+                                    // Structural: a palette row is one fixed line in a list run by
+                                    // the keyboard; a cut label or detail hovers whole.
+                                    // The detail on the right takes up to 52% of the row.
                                     let max_detail_w = box_width * 0.52;
                                     let mut detail_left = row_rect.right() - 12.0;
+                                    let mut cut = false;
                                     if !item.detail.is_empty() {
-                                        let galley = layout_elided(
+                                        let (galley, detail_cut) = elide_galley(
                                             ui.painter(),
                                             &item.detail,
                                             egui::FontId::monospace(11.5),
                                             egui::Color32::from_rgb(0x6b, 0x73, 0x83),
                                             max_detail_w,
                                         );
+                                        cut |= detail_cut;
                                         detail_left = row_rect.right() - 12.0 - galley.size().x;
                                         ui.painter().galley(
                                             egui::pos2(
@@ -676,13 +681,22 @@ pub fn show(
                                     }
 
                                     let label_max_w = (detail_left - 12.0 - label_x).max(24.0);
-                                    let label_galley = layout_elided(
+                                    let (label_galley, label_cut) = elide_galley(
                                         ui.painter(),
                                         &item.label,
                                         egui::FontId::proportional(12.5),
                                         fg,
                                         label_max_w,
                                     );
+                                    cut |= label_cut;
+                                    if cut {
+                                        let whole = if item.detail.is_empty() {
+                                            item.label.clone()
+                                        } else {
+                                            format!("{}\n{}", item.label, item.detail)
+                                        };
+                                        resp.clone().on_hover_text(keycaps_for_fonts(&whole));
+                                    }
                                     ui.painter().galley(
                                         egui::pos2(
                                             label_x,
@@ -786,7 +800,11 @@ mod tests {
     use wall_core::sidebar::{BusAgentInput, BusSnapshot};
 
     fn sample_input() -> PaletteInput {
-        PaletteInput::from(PaletteSnapshot {
+        PaletteInput::from(sample_snapshot())
+    }
+
+    fn sample_snapshot() -> PaletteSnapshot {
+        PaletteSnapshot {
             terminals: vec![
                 PaletteTerminal {
                     id: "t1".to_string(),
@@ -837,7 +855,7 @@ mod tests {
                 }],
                 stale: None,
             },
-        })
+        }
     }
 
     fn raw_with_events(size: egui::Vec2, events: Vec<egui::Event>) -> egui::RawInput {
@@ -1196,5 +1214,76 @@ mod tests {
         assert!(state.open);
         assert!(state.palette.query.is_empty());
         assert_eq!(state.error, None);
+    }
+
+    /// t96 cut 2 review: a palette row cut to its line shows its label whole on hover; a row
+    /// that fits gets no extra hover.
+    #[test]
+    fn a_cut_palette_row_hovers_whole_and_a_row_that_fits_does_not() {
+        let long =
+            "api-server-with-a-name-far-longer-than-a-palette-row-has-room-for-at-this-width";
+        let mut snap = sample_snapshot();
+        snap.terminals[0].name = long.to_string();
+        let input = PaletteInput::from(snap);
+        let ctx = crate::test_support::make_ctx();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut state = PaletteState::default();
+        state.open_find();
+        let mut out = Vec::new();
+        let size = egui::vec2(520.0, 600.0);
+        let mut t = 0.0;
+        let mut frame = |state: &mut PaletteState, events: Vec<egui::Event>| {
+            t += 0.1;
+            let mut raw = raw_with_events(size, events);
+            raw.time = Some(t);
+            let full = crate::ui::headless_pass(&ctx, raw, |ui| {
+                show(ui.ctx(), state, &input, &mut out);
+            });
+            let mut texts = Vec::new();
+            for cs in &full.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                }
+            }
+            texts
+        };
+        for _ in 0..3 {
+            let _ = frame(&mut state, Vec::new());
+        }
+        let shown = frame(&mut state, Vec::new());
+        let row_of = |shown: &[(String, egui::Rect)], prefix: &str| {
+            shown
+                .iter()
+                .find(|(s, _)| s.starts_with(prefix))
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("no row {prefix:?}: {shown:#?}"))
+        };
+        let count = |shown: &[(String, egui::Rect)], text: &str| {
+            shown.iter().filter(|(s, _)| s.contains(text)).count()
+        };
+        type Frame<'a> =
+            dyn FnMut(&mut PaletteState, Vec<egui::Event>) -> Vec<(String, egui::Rect)> + 'a;
+        let hover = |state: &mut PaletteState, frame: &mut Frame<'_>, at: egui::Pos2| {
+            let mut shown = Vec::new();
+            for _ in 0..3 {
+                shown = frame(state, vec![egui::Event::PointerMoved(at)]);
+            }
+            shown
+        };
+        let cut_at = row_of(&shown, "api-server-with");
+        let unhovered = count(&shown, long);
+        let hovered = hover(&mut state, &mut frame, cut_at);
+        assert!(
+            count(&hovered, long) > unhovered,
+            "the cut label hovers whole ({unhovered} before): {hovered:#?}"
+        );
+        let fits_at = row_of(&shown, "bg-worker");
+        let before = count(&shown, "bg-worker");
+        let hovered = hover(&mut state, &mut frame, fits_at);
+        assert_eq!(
+            count(&hovered, "bg-worker"),
+            before,
+            "no extra hover on a row that fits"
+        );
     }
 }

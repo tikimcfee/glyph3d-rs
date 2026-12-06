@@ -7,20 +7,25 @@ use wall_core::menu::{ChoiceOption, MenuItem, SizeEdit};
 use crate::panels::theme::BORDER_COLOR;
 
 use super::logic::{
-    emit_verb, fit_font_size, MARK_BOX_SIZE, MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
+    emit_verb, fit_font_size, ADD_TO_CHIP_W, CAPTION_INSET, CAPTION_PX, MARK_BOX_SIZE,
+    MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
 };
 use super::state::{
     pick_choice_option, set_active_row, ContextMenuState, HoldProgress, HoldSource, ACTIVE_ROW_BG,
     BOX_BG, CAPTION_COLOR, CHIP_ACTIVE_BORDER, CHIP_ON_BG, CHIP_ON_TEXT, CHIP_TEXT_COLOR,
     DETAIL_COLOR, MARK_COLOR, REFUSED_COLOR, SEP_COLOR, TEXT_COLOR,
 };
+use crate::panels::text::WrapText;
 
+/// The menu's area at `top_left` (`place_menu` flips it away from an edge by its size), kept
+/// on the screen by egui too: before the menu was drawn its size is an estimate, and a
+/// caption that wraps can make it taller than that estimate.
 pub(super) fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area {
-    let _ = ctx;
     egui::Area::new(egui::Id::new("wall_context_menu"))
         .fixed_pos(top_left)
         .order(crate::panels::layer::POPUP)
-        .constrain(false)
+        .constrain(true)
+        .constrain_to(ctx.content_rect())
         .interactable(true)
 }
 
@@ -43,8 +48,9 @@ pub(super) fn menu_frame(ui: &egui::Ui) -> egui::Frame {
         })
 }
 
-pub(super) fn draw_caption(ui: &mut egui::Ui, caption: &str) {
-    let font_px = fit_font_size(caption, 11.0, 8.5, MENU_MAX_WIDTH - 36.0);
+/// The menu's caption, wrapped at `menu_w` (the width the menu is placed at: as drawn last
+/// frame, or estimated) less its margins, rather than shrinking or cutting.
+pub(super) fn draw_caption(ui: &mut egui::Ui, caption: &str, menu_w: f32) {
     egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 26,
@@ -54,14 +60,10 @@ pub(super) fn draw_caption(ui: &mut egui::Ui, caption: &str) {
         })
         .show(ui, |ui| {
             ui.set_min_width(MENU_MIN_WIDTH - 36.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(caption)
-                        .font(egui::FontId::proportional(font_px))
-                        .color(CAPTION_COLOR),
-                )
-                .truncate(),
-            );
+            let width = (menu_w.clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH)) - CAPTION_INSET;
+            WrapText::new()
+                .sans(caption, CAPTION_PX, CAPTION_COLOR)
+                .show(ui, width);
         });
 }
 
@@ -244,8 +246,17 @@ pub(super) fn draw_choice_row(
                                 let opt_highlighted = is_active
                                     && state.active_option.min(options.len().saturating_sub(1))
                                         == opt_idx;
+                                // Structural: an add-to option is a chip of at most
+                                // ADD_TO_CHIP_W; its label shrinks to fit (measured), and
+                                // past the smallest size it is cut, whole on hover.
                                 let font_px = if item_id == "add-to" {
-                                    fit_font_size(&opt.label, 12.0, 9.0, 108.0)
+                                    fit_font_size(
+                                        ui.painter(),
+                                        &opt.label,
+                                        12.0,
+                                        9.0,
+                                        ADD_TO_CHIP_W,
+                                    )
                                 } else {
                                     12.0
                                 };
@@ -270,20 +281,43 @@ pub(super) fn draw_choice_row(
                                     .corner_radius(4.0)
                                     .inner_margin(egui::Margin::symmetric(6, 1))
                                     .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&opt.label)
-                                                    .font(egui::FontId::proportional(font_px))
-                                                    .color(chip_text_color),
-                                            )
-                                            .selectable(false),
+                                        let label = egui::Label::new(
+                                            egui::RichText::new(&opt.label)
+                                                .font(egui::FontId::proportional(font_px))
+                                                .color(chip_text_color),
                                         )
+                                        .selectable(false);
+                                        if item_id == "add-to" {
+                                            // egui shows a truncated label whole on hover.
+                                            ui.set_max_width(ADD_TO_CHIP_W);
+                                            ui.add(label.truncate())
+                                        } else {
+                                            ui.add(label)
+                                        }
                                     });
                                 let chip_resp = ui.interact(
                                     chip_inner.response.rect,
                                     egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
                                     egui::Sense::click(),
                                 );
+                                // This response takes the hover from the label under it, so a
+                                // cut label's whole text hovers here.
+                                let label_cut = item_id == "add-to"
+                                    && ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            opt.label.clone(),
+                                            egui::FontId::proportional(font_px),
+                                            chip_text_color,
+                                        )
+                                        .size()
+                                        .x
+                                        > ADD_TO_CHIP_W;
+                                let chip_resp = if label_cut {
+                                    chip_resp.on_hover_text(opt.label.as_str())
+                                } else {
+                                    chip_resp
+                                };
                                 state
                                     .chip_rects
                                     .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
@@ -550,4 +584,53 @@ mod tests {
         );
         assert_eq!(out_done, vec!["wall.close t1", "wall.menu close"]);
     }
+
+    /// t96 cut 2: an add-to option's label is sized by measuring it, so a wide one fits its
+    /// chip where the old estimate (0.62 em a char) overflowed; a caption wraps whole.
+    #[test]
+    fn a_chip_label_is_measured_to_fit_and_a_caption_wraps() {
+        use super::super::logic::{fit_font_size, ADD_TO_CHIP_W};
+        let ctx = crate::test_support::make_ctx();
+        let pass = |f: &mut dyn FnMut(&mut egui::Ui)| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| f(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let _ = pass(&mut |_| ());
+        let label = "WWWWWWWWWW";
+        let mut fit = (0.0, 0.0, 0.0);
+        let _ = pass(&mut |ui| {
+            let width = |px: f32| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), egui::FontId::proportional(px), TEXT_C)
+                    .size()
+                    .x
+            };
+            let px = fit_font_size(ui.painter(), label, 12.0, 9.0, ADD_TO_CHIP_W);
+            let old_px = (ADD_TO_CHIP_W / (0.62 * label.len() as f32)).clamp(9.0, 12.0);
+            fit = (width(px), width(old_px), px);
+        });
+        let (fits, old, px) = fit;
+        assert!(old > ADD_TO_CHIP_W, "the old estimate overflowed: {old}");
+        assert!(
+            fits <= ADD_TO_CHIP_W,
+            "{label:?} at {px} px is {fits} px wide"
+        );
+        // A caption longer than the menu wraps, whole.
+        let caption = "terminal t1 · a long working directory name that will not fit on one line";
+        let out = pass(&mut |ui| super::draw_caption(ui, caption, 300.0));
+        let galley = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == caption => {
+                    Some(t.galley.clone())
+                }
+                _ => None,
+            })
+            .expect("the caption is drawn whole");
+        assert!(galley.rows.len() > 1 && !galley.elided);
+    }
+
+    const TEXT_C: egui::Color32 = egui::Color32::WHITE;
 }

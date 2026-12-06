@@ -82,7 +82,7 @@ pub fn show(
         )
     });
     let box_size = state.measured_size.unwrap_or_else(|| {
-        let (w, h) = estimate_menu_size_dims(menu, input.menu_hint);
+        let (w, h) = estimate_menu_size_dims(ctx, menu, input.menu_hint);
         egui::vec2(w, h)
     });
     let placed = place_menu(
@@ -98,7 +98,7 @@ pub fn show(
             menu_frame(ui).show(ui, |ui| {
                 ui.set_min_width(MENU_MIN_WIDTH);
                 ui.set_max_width(MENU_MAX_WIDTH);
-                draw_caption(ui, &menu.caption);
+                draw_caption(ui, &menu.caption, box_size.x);
                 draw_empty_message(ui, "no actions");
             });
         });
@@ -190,15 +190,23 @@ pub fn show(
         }
     }
 
+    let mut sizing_pass = false;
     let area_resp = menu_area(ctx, top_left).show(ctx, |ui| {
         if ui.is_sizing_pass() {
+            sizing_pass = true;
             ui.ctx().request_discard("wall_context_menu initial sizing");
+        }
+        // Placed by a size not yet measured in a drawn pass: paint it at zero opacity this
+        // frame (its widgets stay live; it shows next frame, placed by its drawn size, so
+        // never off the screen).
+        if !state.size_settled {
+            ui.set_opacity(0.0);
         }
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         menu_frame(ui).show(ui, |ui| {
             ui.set_min_width(MENU_MIN_WIDTH);
             ui.set_max_width(MENU_MAX_WIDTH);
-            draw_caption(ui, &menu.caption);
+            draw_caption(ui, &menu.caption, box_size.x);
 
             let mut row_cursor = 0usize;
             for item in &menu.items {
@@ -338,6 +346,10 @@ pub fn show(
         .is_none_or(|prev| (prev - measured).length_sq() > 0.25)
     {
         state.measured_size = Some(measured);
+        ctx.request_repaint();
+    }
+    if !sizing_pass && !state.size_settled {
+        state.size_settled = true;
         ctx.request_repaint();
     }
     state.last_rect = Some(rect);
@@ -603,5 +615,143 @@ mod tests {
             ),
         );
         assert_eq!(click_out, vec!["wall.reveal t3", "wall.menu close"]);
+    }
+
+    /// t96 cut 2 review: a long caption wraps at the menu's width and the menu, placed by a
+    /// size that counts it, stays on screen near the right and bottom edges from its first
+    /// frame on.
+    #[test]
+    fn a_long_caption_near_the_edges_keeps_the_menu_on_screen() {
+        let wall_state = sample_wall_state();
+        let (w, h) = (800.0, 600.0);
+        for at in [
+            Point::new(795.0, 300.0),
+            Point::new(400.0, 595.0),
+            Point::new(795.0, 595.0),
+        ] {
+            let mut open = OpenContextMenu::from_wall(
+                MenuTarget::Terminal {
+                    id: "t1".to_owned(),
+                    part: TerminalPart::Body,
+                },
+                at,
+                &wall_state,
+                &wall_state.config,
+                Platform::Mac,
+            );
+            open.caption =
+                "terminal t1 · ".to_owned() + &"a long working directory name ".repeat(6);
+            let input = ContextMenuInput {
+                open: Some(open),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut state = ContextMenuState::default();
+            let mut rects = Vec::new();
+            for frame in 0..4 {
+                let (_, _, full) = run_frame(
+                    &ctx,
+                    &mut state,
+                    &input,
+                    make_raw_input((w, h), f64::from(frame) * 0.016, vec![]),
+                );
+                let painted = !crate::test_support::collect_shape_texts(&full.shapes).is_empty();
+                rects.push((painted, state.last_rect().expect("menu laid out")));
+            }
+            assert!(rects.iter().any(|(painted, _)| *painted), "the menu showed");
+            // Every frame that showed the menu showed it on the screen (the first, placed by an
+            // estimate, is laid out unseen).
+            for (frame, (_, rect)) in rects.iter().enumerate().filter(|(_, (p, _))| *p) {
+                assert!(
+                    rect.min.x >= -0.5
+                        && rect.min.y >= -0.5
+                        && rect.max.x <= w + 0.5
+                        && rect.max.y <= h + 0.5,
+                    "frame {frame}, opened at {at:?}: {rect:?} runs off the {w}x{h} screen"
+                );
+            }
+        }
+    }
+
+    /// t96 cut 2 review: a cut add-to label shows whole when its chip is hovered (the chip's
+    /// response takes the hover from the label under it).
+    #[test]
+    fn a_cut_add_to_chip_shows_its_whole_label_on_hover() {
+        use wall_core::menu::ChoiceOption;
+        let wall_state = sample_wall_state();
+        let mut open = OpenContextMenu::from_wall(
+            MenuTarget::Terminal {
+                id: "t1".to_owned(),
+                part: TerminalPart::Body,
+            },
+            Point::new(100.0, 100.0),
+            &wall_state,
+            &wall_state.config,
+            Platform::Mac,
+        );
+        let long = "WWWW WWWW WWWW WWWW WWWW";
+        let short = "Ops";
+        open.items.push(MenuItem::Choice {
+            id: "add-to".to_owned(),
+            label: "add to".to_owned(),
+            detail: None,
+            options: vec![
+                ChoiceOption {
+                    id: "long".to_owned(),
+                    label: long.to_owned(),
+                    verb: None,
+                    on: false,
+                    custom: false,
+                },
+                ChoiceOption {
+                    id: "short".to_owned(),
+                    label: short.to_owned(),
+                    verb: None,
+                    on: false,
+                    custom: false,
+                },
+            ],
+            edit: None,
+        });
+        let input = ContextMenuInput {
+            open: Some(open),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut state = ContextMenuState::default();
+        for frame in 0..3 {
+            let _ = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input((1000.0, 800.0), f64::from(frame) * 0.016, vec![]),
+            );
+        }
+        let count_on_hover = |state: &mut ContextMenuState, chip: &str, text: &str, t0: f64| {
+            let at = state.chip_rects[chip].center();
+            let mut n = 0;
+            for frame in 0..3 {
+                let (_, _, full) = run_frame(
+                    &ctx,
+                    state,
+                    &input,
+                    make_raw_input(
+                        (1000.0, 800.0),
+                        t0 + f64::from(frame) * 0.1,
+                        vec![egui::Event::PointerMoved(at)],
+                    ),
+                );
+                n = crate::test_support::collect_shape_texts(&full.shapes)
+                    .iter()
+                    .filter(|t| *t == text)
+                    .count();
+            }
+            n
+        };
+        // The cut label (its galley keeps the whole text) and its hover: two.
+        assert_eq!(count_on_hover(&mut state, "add-to.long", long, 1.0), 2);
+        // A label that fits has no extra hover.
+        assert_eq!(count_on_hover(&mut state, "add-to.short", short, 2.0), 1);
     }
 }

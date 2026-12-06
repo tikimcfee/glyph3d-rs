@@ -46,6 +46,9 @@ pub struct ContextMenuState {
     pub(super) hold: Option<HoldProgress>,
     pub(super) last_inline_key_frame: Option<u64>,
     pub(super) measured_size: Option<egui::Vec2>,
+    /// Whether `measured_size` was measured in a pass that drew the menu (egui's sizing pass,
+    /// a menu's first, lays some rows out shorter): until it is, the menu is laid out unseen.
+    pub(super) size_settled: bool,
     pub(super) last_rect: Option<egui::Rect>,
     pub(super) last_pointer_pos: Option<egui::Pos2>,
     pub(super) closed_empty: bool,

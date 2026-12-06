@@ -5,11 +5,11 @@ use std::time::Duration;
 use wall_core::sidebar::{EntryRow, SidebarMode};
 
 use super::super::{
-    layout_elided, paint_chrome_icon, paint_hold_ring, parse_hex_color, sanitize_egui_text,
-    ChromeIcon,
+    keycaps_for_fonts, paint_chrome_icon, paint_hold_ring, parse_hex_color, ChromeIcon,
 };
 use super::logic::{push_cmd, SHIP_W};
 use super::state::{SidebarState, FG_FAINT, FG_TEXT};
+use crate::panels::text::elide_galley;
 
 /// Non-focusable `18x18` row tool button that is always allocated for hit-testing
 /// (`visibility: hidden` until hovered, so trackpad tap-to-click hits on the first
@@ -44,7 +44,7 @@ pub(super) fn row_tool_btn(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if visible {
-        resp.on_hover_text(sanitize_egui_text(tooltip))
+        resp.on_hover_text(keycaps_for_fonts(tooltip))
     } else {
         resp
     }
@@ -213,7 +213,8 @@ pub(super) fn paint_header_label(
     name_color: egui::Color32,
     counts: &[&str],
 ) {
-    let name_galley = layout_elided(
+    // Structural: a header is one fixed line; its row's hover has the name and counts whole.
+    let (name_galley, _) = elide_galley(
         painter,
         name,
         egui::FontId::monospace(12.5),
@@ -243,7 +244,7 @@ pub(super) fn paint_header_label(
             }
         }
         let count_galley =
-            whole.unwrap_or_else(|| layout_elided(painter, shortest, font, FG_FAINT, rest));
+            whole.unwrap_or_else(|| elide_galley(painter, shortest, font, FG_FAINT, rest).0);
         painter.galley(
             egui::pos2(
                 left + name_w + 5.0,

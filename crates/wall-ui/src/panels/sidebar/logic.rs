@@ -75,6 +75,26 @@ pub(super) fn report_token(row: &SidebarRow) -> String {
         .collect()
 }
 
+/// An entry's lines whole: its name, then its model, group and remote host (what its two
+/// fixed lines may cut).
+pub(super) fn entry_whole_text(e: &EntryRow) -> String {
+    let mut sub = Vec::new();
+    if let Some(model) = e.agent.as_ref().and_then(|a| a.model_label()) {
+        sub.push(model.to_string());
+    }
+    if let Some(chip) = &e.chip {
+        sub.push(chip.name.clone());
+    }
+    if let Some(host) = &e.host_tag {
+        sub.push(format!("@{host}"));
+    }
+    if sub.is_empty() {
+        e.name.clone()
+    } else {
+        format!("{}\n{}", e.name, sub.join(" · "))
+    }
+}
+
 pub(super) fn entry_tooltip(e: &EntryRow) -> String {
     let mut tip = e.tooltip.clone();
     if let Some(offers) = e.agent.as_ref().and_then(|a| a.offers.as_ref()) {

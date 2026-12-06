@@ -62,7 +62,7 @@ pub fn format_verb_line(argv: &[String]) -> String {
 /// Replace macOS modifier glyphs absent from egui's bundled `Hack` font (`⇧`,
 /// `⌥`, `⌃`, which otherwise draw dotted missing-glyph boxes; `⌘` IS present in
 /// `Hack`) with readable ASCII equivalents.
-pub(crate) fn sanitize_egui_text(text: &str) -> String {
+fn sanitize_egui_text(text: &str) -> String {
     if !text.contains(['⇧', '⌥', '⌃']) {
         return text.to_string();
     }
@@ -83,60 +83,6 @@ fn keycaps_for(text: &str, fonts_missing: bool) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(text)
     }
-}
-
-/// Lay out `text` on a single line, truncating with `…` if it exceeds `max_width`.
-pub(crate) fn layout_elided(
-    painter: &egui::Painter,
-    text: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-    max_width: f32,
-) -> std::sync::Arc<egui::Galley> {
-    let clean = sanitize_egui_text(text);
-    let full = painter.layout_no_wrap(clean.clone(), font.clone(), color);
-    if full.size().x <= max_width || max_width <= 8.0 {
-        return full;
-    }
-    // O(1) monospace ASCII fast path: estimate exact prefix length from measured advance
-    // instead of running 5-7 binary-search `layout_no_wrap` shaping passes per label.
-    if font.family == egui::FontFamily::Monospace && clean.is_ascii() && !clean.is_empty() {
-        let char_w = (full.size().x / clean.len() as f32).max(1.0);
-        let mut keep = ((max_width / char_w).floor() as usize)
-            .saturating_sub(1)
-            .min(clean.len().saturating_sub(1));
-        loop {
-            let candidate = if keep == 0 {
-                "…".to_string()
-            } else {
-                format!("{}…", &clean[..keep])
-            };
-            let g = painter.layout_no_wrap(candidate, font.clone(), color);
-            if g.size().x <= max_width || keep == 0 {
-                return g;
-            }
-            keep -= 1;
-        }
-    }
-    let chars: Vec<char> = clean.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        let g = painter.layout_no_wrap(candidate, font.clone(), color);
-        if g.size().x <= max_width {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let truncated = if lo == 0 {
-        "…".to_string()
-    } else {
-        chars[..lo].iter().collect::<String>() + "…"
-    };
-    painter.layout_no_wrap(truncated, font, color)
 }
 
 /// Parse a `#rrggbb` hex colour string into RGB bytes.
@@ -414,7 +360,7 @@ pub(crate) fn chrome_icon_btn(
     if hovered_for_pointer(&resp) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(sanitize_egui_text(tooltip))
+    resp.on_hover_text(keycaps_for_fonts(tooltip))
 }
 
 fn hovered_for_pointer(resp: &egui::Response) -> bool {

@@ -99,7 +99,7 @@ pub fn show(
 
     let group_tip = format!(
         "gather into a group ({})",
-        super::sanitize_egui_text(&chord_label(input.platform, &["G"], false))
+        super::keycaps_for_fonts(&chord_label(input.platform, &["G"], false)).into_owned()
     );
 
     let mut group_clicked = false;

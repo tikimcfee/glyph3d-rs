@@ -428,6 +428,36 @@ fn bold_available(ctx: &egui::Context) -> bool {
     ctx.fonts(|f| f.definitions().families.contains_key(&family))
 }
 
+/// Structural, for painter-drawn lines that keep their galley: `text` in `font` and `color`
+/// on one line, elided with `…` (between grapheme clusters) to fit `max_w`, and whether it was
+/// cut, so the caller can show the whole text on hover. Callers say why their line is
+/// structural.
+pub(crate) fn elide_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_w: f32,
+) -> (Arc<egui::Galley>, bool) {
+    let text = super::keycaps_for_fonts(text);
+    if max_w.is_nan() || max_w <= 8.0 {
+        return (
+            painter.layout_no_wrap(text.into_owned(), font, color),
+            false,
+        );
+    }
+    let face = if font.family == egui::FontFamily::Monospace {
+        Face::Mono
+    } else if font.family == crate::ui::bold_family() {
+        Face::Bold
+    } else {
+        Face::Sans
+    };
+    WrapText::new()
+        .span(text.into_owned(), face, font.size, color)
+        .layout_cut(painter, max_w)
+}
+
 /// The width a wrapping box is laid out at: `width`, unless it is not a usable width.
 pub(crate) fn wrap_width(width: f32) -> f32 {
     if width.is_nan() {
@@ -999,6 +1029,36 @@ mod tests {
     }
 
     #[test]
+    fn elide_galley_says_when_it_cut_and_keeps_the_keycaps() {
+        let ctx = ctx();
+        let font = egui::FontId::proportional(12.0);
+        let (short, long) = frame(&ctx, |ui| {
+            let p = ui.painter();
+            (
+                elide_galley(p, "⌘K find", font.clone(), TEXT, 200.0),
+                elide_galley(
+                    p,
+                    "⌘K find a terminal, an agent or a verb by name",
+                    font.clone(),
+                    TEXT,
+                    90.0,
+                ),
+            )
+        });
+        assert!(
+            !short.1 && short.0.text() == "⌘K find",
+            "{:?}",
+            short.0.text()
+        );
+        assert!(long.1, "cut at 90 px");
+        assert!(long.0.size().x <= 90.5, "{}", long.0.size().x);
+        assert!(
+            lines(&long.0)[0].starts_with('⌘'),
+            "the keycap stays a keycap"
+        );
+    }
+
+    #[test]
     fn keycaps_draw_in_both_faces() {
         // egui draws a char from the first face of its family that has it. Each family of
         // the wall's chain must have a face with each keycap. (egui's own `has_glyph` cannot
@@ -1013,7 +1073,11 @@ mod tests {
                 })
             })
         };
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            crate::ui::bold_family(),
+        ] {
             for c in ['⇧', '⌥', '⌃', '⌘', '↵', '⌫'] {
                 assert!(covers(&family, c), "no face of {family:?} has {c:?}");
             }

@@ -181,7 +181,32 @@ pub(super) fn default_option_index(item: &MenuItem) -> usize {
     }
 }
 
-pub(super) fn estimate_menu_size_dims(menu: &OpenContextMenu, _menu_hint: bool) -> (f32, f32) {
+/// The room a caption's text has inside the menu: the menu's width less the caption's
+/// margins (26 px left, 10 px right).
+pub(super) const CAPTION_INSET: f32 = 36.0;
+
+/// The caption's size wrapped at `width` (its text's room), as `draw_caption` lays it out.
+pub(super) fn caption_size(ctx: &egui::Context, caption: &str, width: f32) -> egui::Vec2 {
+    let job = crate::panels::text::WrapText::new()
+        .sans(caption, CAPTION_PX, egui::Color32::WHITE)
+        .job(width, false);
+    ctx.fonts_mut(|f| f.layout_job(job)).size()
+}
+
+/// The caption's text size, px.
+pub(super) const CAPTION_PX: f32 = 11.0;
+
+/// The menu's size before it was drawn once: as wide as its caption on one line asks (within
+/// `MENU_MIN_WIDTH..=MENU_MAX_WIDTH`), as tall as its rows and its caption wrapped at that
+/// width (after the first frame the drawn size places it).
+pub(super) fn estimate_menu_size_dims(
+    ctx: &egui::Context,
+    menu: &OpenContextMenu,
+    _menu_hint: bool,
+) -> (f32, f32) {
+    let caption_w = caption_size(ctx, &menu.caption, f32::INFINITY).x + CAPTION_INSET;
+    let width = caption_w.clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH);
+    let caption_h = caption_size(ctx, &menu.caption, width - CAPTION_INSET).y + 6.0;
     let row_h = menu
         .items
         .iter()
@@ -194,11 +219,40 @@ pub(super) fn estimate_menu_size_dims(menu: &OpenContextMenu, _menu_hint: bool) 
         })
         .sum::<f32>()
         .max(ROW_MIN_HEIGHT);
-    (236.0, 24.0 + row_h)
+    (width.max(236.0), 24.0 + caption_h + row_h)
 }
 
-pub(super) fn fit_font_size(text: &str, max_px: f32, min_px: f32, max_width: f32) -> f32 {
-    let char_count = text.chars().count().max(1) as f32;
-    let approx_em = 0.62 * char_count;
-    (max_width / approx_em).clamp(min_px, max_px)
+/// The widest an add-to option's chip gets (its label shrinks, then cuts, to fit).
+pub(super) const ADD_TO_CHIP_W: f32 = 108.0;
+
+/// The sans size, between `min_px` and `max_px`, at which `text` fits `max_width` on one
+/// line, measured (glyph widths vary: an all-caps or W-heavy label is wider than its length
+/// says). At `min_px` it may still not fit; the caller cuts it then.
+pub(super) fn fit_font_size(
+    painter: &egui::Painter,
+    text: &str,
+    max_px: f32,
+    min_px: f32,
+    max_width: f32,
+) -> f32 {
+    let width_at = |px: f32| {
+        painter
+            .layout_no_wrap(
+                text.to_string(),
+                egui::FontId::proportional(px),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+    };
+    let at_max = width_at(max_px);
+    if at_max <= max_width || at_max <= 0.0 {
+        return max_px;
+    }
+    // Width scales with size; round down to a half pixel and check, so it never overflows.
+    let mut px = ((max_px * max_width / at_max) * 2.0).floor() / 2.0;
+    while px > min_px && width_at(px) > max_width {
+        px -= 0.5;
+    }
+    px.clamp(min_px, max_px)
 }

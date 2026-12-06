@@ -154,17 +154,13 @@ pub(super) fn draw_section_list(
                         );
                         w + 8.0
                     });
-                    let galley = crate::panels::layout_elided(
-                        ui.painter(),
+                    paint_section_title(
+                        ui,
+                        &resp,
+                        rect,
                         &title,
-                        egui::FontId::proportional(12.5),
                         fg,
                         (list_w - 14.0 - 12.0 - count_w).max(20.0),
-                    );
-                    ui.painter().galley(
-                        egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
-                        galley,
-                        fg,
                     );
                 }
                 if live && resp.hovered() {
@@ -581,6 +577,91 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("its ring fills over this time")),
             "{texts:?}"
+        );
+    }
+}
+
+/// A section's title in the settings list, `max_w` wide at most. Structural: a section is one
+/// row of the list; cut, its title hovers whole (on `resp`, the row's response).
+pub(super) fn paint_section_title(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    rect: egui::Rect,
+    title: &str,
+    fg: egui::Color32,
+    max_w: f32,
+) {
+    let (galley, cut) = crate::panels::text::elide_galley(
+        ui.painter(),
+        title,
+        egui::FontId::proportional(12.5),
+        fg,
+        max_w,
+    );
+    if cut {
+        resp.clone().on_hover_text(title);
+    }
+    ui.painter().galley(
+        egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::paint_section_title;
+
+    /// t96 cut 2 review: a settings title cut to its row hovers whole; one that fits does not.
+    #[test]
+    fn a_cut_section_title_hovers_whole_and_one_that_fits_does_not() {
+        let ctx = crate::test_support::make_ctx();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let long = "Keyboard, mouse, trackpad and every other way in";
+        let mut t = 0.0;
+        // How many painted texts read `title`, with the pointer on the row or away.
+        let mut count = |title: &str, max_w: f32, on_row: bool| {
+            let at = if on_row {
+                egui::pos2(60.0, 20.0)
+            } else {
+                egui::pos2(350.0, 250.0)
+            };
+            let mut n = 0;
+            for _ in 0..4 {
+                t += 0.1;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(at)],
+                    ..Default::default()
+                };
+                let mut full = ctx.run_ui(raw, |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(200.0, 28.0), egui::Sense::click());
+                    paint_section_title(ui, &resp, rect, title, egui::Color32::WHITE, max_w);
+                });
+                full.textures_delta.clear();
+                n = crate::test_support::collect_shape_texts(&full.shapes)
+                    .iter()
+                    .filter(|t| *t == title)
+                    .count();
+            }
+            n
+        };
+        let away = count(long, 90.0, false);
+        let over = count(long, 90.0, true);
+        assert!(
+            over > away,
+            "the cut title hovers whole: {away} away, {over} over"
+        );
+        let fits = "Text";
+        assert_eq!(
+            count(fits, 180.0, true),
+            count(fits, 180.0, false),
+            "no hover for a fit"
         );
     }
 }

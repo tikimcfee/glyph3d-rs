@@ -5,13 +5,16 @@ use wall_core::input::Platform;
 use wall_core::sidebar::{EntryRow, GroupRow, SectionKind, SectionRow};
 
 use super::super::{
-    chrome_icon_btn, format_verb_line, layout_elided, parse_hex_color, sanitize_egui_text,
-    ChromeIcon,
+    chrome_icon_btn, format_verb_line, keycaps_for_fonts, parse_hex_color, ChromeIcon,
 };
 use super::logic::{
-    entry_tooltip, push_cmd, ENTRY_LINE1_OFFSET, ENTRY_LINE2_OFFSET, ENTRY_ROW_H, NAME_MIN_W,
-    NAME_X, ROW_H, STALE_FADE,
+    entry_tooltip, entry_whole_text, push_cmd, ENTRY_LINE1_OFFSET, ENTRY_LINE2_OFFSET, ENTRY_ROW_H,
+    NAME_MIN_W, NAME_X, ROW_H, STALE_FADE,
 };
+use crate::panels::text::elide_galley;
+
+/// The size of an entry's inline offer buttons (approve, deny, ...).
+const OFFER_FONT_PX: f32 = 9.5;
 use super::state::{
     SidebarState, BG_FOCUS, BG_HOVER, BG_ROW_DIV, FG_DIM, FG_FAINT, FG_FLEET, FG_FOCUS, FG_HEAD,
     FG_MODEL, FG_TEXT,
@@ -189,7 +192,7 @@ pub(super) fn draw_group_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     // The label is cut to the row; the hover text is all of it.
-    let body_hit = body_hit.on_hover_text(sanitize_egui_text(&format!(
+    let body_hit = body_hit.on_hover_text(keycaps_for_fonts(&format!(
         "{} · {}",
         g.name, g.count_label
     )));
@@ -241,7 +244,7 @@ pub(super) fn draw_section_row(ui: &mut egui::Ui, panel_w: f32, s: &SectionRow) 
         SectionKind::Host if s.local => format!("{} · {} · this machine", s.label, s.count_label),
         _ => format!("{} · {}", s.label, s.count_label),
     };
-    let _ = resp.on_hover_text(sanitize_egui_text(&tip));
+    let _ = resp.on_hover_text(keycaps_for_fonts(&tip));
 }
 
 /// One row of the list: a terminal (with its tools on hover, and its agent's
@@ -372,15 +375,29 @@ pub(super) fn draw_entry_row(
     let offers_hit_w: f32 = if inline_offers.is_empty() {
         0.0
     } else {
+        // Each button's label as drawn (sans, `OFFER_FONT_PX`) and its padding.
         inline_offers
             .iter()
-            .map(|o| o.action.len() as f32 * 6.2 + 14.0)
+            .map(|o| {
+                ui.painter()
+                    .layout_no_wrap(
+                        o.action.to_string(),
+                        egui::FontId::proportional(OFFER_FONT_PX),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                    + 14.0
+            })
             .sum::<f32>()
             + 8.0
     };
     let line1_offers_w = if offers_on_line2 { 0.0 } else { offers_hit_w };
     let line2_offers_w = if offers_on_line2 { offers_hit_w } else { 0.0 };
 
+    // Structural: an entry is two fixed lines in a dense list; whatever they cut, the row's
+    // hover shows whole.
+    let mut cut = false;
     if ui.is_rect_visible(row_rect) {
         if e.focused {
             ui.painter()
@@ -507,7 +524,9 @@ pub(super) fn draw_entry_row(
             );
         }
 
-        let name_galley = layout_elided(ui.painter(), &e.name, name_font, name_fg, room.max(20.0));
+        let (name_galley, name_cut) =
+            elide_galley(ui.painter(), &e.name, name_font, name_fg, room.max(20.0));
+        cut |= name_cut;
         ui.painter().galley(
             egui::pos2(name_x, line1_y - name_galley.size().y * 0.5),
             name_galley,
@@ -534,13 +553,14 @@ pub(super) fn draw_entry_row(
             let pad = 4.0_f32;
             let avail_for_group = (sub_right - name_x - sub_min_left - 2.0 * pad - 6.0).min(80.0);
             if avail_for_group >= 24.0 {
-                let galley = layout_elided(
+                let (galley, chip_cut) = elide_galley(
                     ui.painter(),
                     &chip.name,
                     sub_font.clone(),
                     color,
                     avail_for_group,
                 );
+                cut |= chip_cut;
                 let pill_w = galley.size().x + 2.0 * pad;
                 let pill_left = sub_right - pill_w;
                 ui.painter().rect_filled(
@@ -565,13 +585,14 @@ pub(super) fn draw_entry_row(
             let avail_for_host = (sub_right - name_x - sub_min_left - 6.0).min(78.0);
             if avail_for_host >= 24.0 {
                 let host_color = FG_FAINT.gamma_multiply(fade);
-                let galley = layout_elided(
+                let (galley, host_cut) = elide_galley(
                     ui.painter(),
                     &format!("@{host}"),
                     sub_font.clone(),
                     host_color,
                     avail_for_host,
                 );
+                cut |= host_cut;
                 let host_x = sub_right - galley.size().x;
                 ui.painter().galley(
                     egui::pos2(host_x, line2_y - galley.size().y * 0.5),
@@ -593,13 +614,14 @@ pub(super) fn draw_entry_row(
                 } else {
                     FG_DIM.gamma_multiply(agent_fade)
                 };
-                let model_galley = layout_elided(
+                let (model_galley, model_cut) = elide_galley(
                     ui.painter(),
                     model_label,
                     sub_font.clone(),
                     model_color,
                     model_avail,
                 );
+                cut |= model_cut;
                 ui.painter().galley(
                     egui::pos2(sub_x, line2_y - model_galley.size().y * 0.5),
                     model_galley,
@@ -633,7 +655,7 @@ pub(super) fn draw_entry_row(
             for offer in inline_offers.iter().rev() {
                 let btn = egui::Button::new(
                     egui::RichText::new(offer.action)
-                        .font(egui::FontId::proportional(9.5))
+                        .font(egui::FontId::proportional(OFFER_FONT_PX))
                         .color(offer.fg),
                 )
                 .fill(offer.bg)
@@ -759,11 +781,20 @@ pub(super) fn draw_entry_row(
     if e.interactive && row_hit.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let tooltip = entry_tooltip(e);
+    let mut tooltip = entry_tooltip(e);
+    if cut {
+        // What the row cut, whole, above whatever else it says.
+        let whole = entry_whole_text(e);
+        tooltip = if tooltip.is_empty() {
+            whole
+        } else {
+            format!("{whole}\n{tooltip}")
+        };
+    }
     let row_hit = if tooltip.is_empty() {
         row_hit
     } else {
-        row_hit.on_hover_text(sanitize_egui_text(&tooltip))
+        row_hit.on_hover_text(keycaps_for_fonts(&tooltip))
     };
     // A right-click anywhere on the row (its tools too) opens its menu
     // where the pointer is: a terminal's own menu, as on the canvas, or an
@@ -1142,5 +1173,41 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec!["wall.agent.deny coder@mac --expect Bash"]);
+    }
+
+    /// t96 cut 2: an entry's two lines are structural; what they cut, the row's hover shows
+    /// whole (its name and its group).
+    #[test]
+    fn a_cut_entry_hovers_its_whole_name_and_group() {
+        let ctx = crate::test_support::make_ctx();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let long = "a-server-name-far-longer-than-the-sidebar-has-room-for-on-one-line";
+        let mut core = super::super::test_support::sample_core_input(SidebarMode::Group);
+        core.terminals[0].name = long.to_string();
+        let input = super::super::test_support::sidebar_input_of(vp, &core);
+        let mut state = SidebarState::new(true, DockSide::Left);
+        let mut out = Vec::new();
+        settle(&ctx, vp, 1.0, &mut state, &input, &mut out);
+        let row = state.term_row_rects["t1"].center();
+        let mut texts = Vec::new();
+        for k in 0..4 {
+            let full = crate::ui::headless_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    time: Some(2.0 + f64::from(k) * 0.1),
+                    events: vec![egui::Event::PointerMoved(row)],
+                    ..egui::RawInput::default()
+                },
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            texts = crate::test_support::collect_shape_texts(&full.shapes);
+        }
+        let whole = format!("{long}\nBackend");
+        assert!(
+            texts.iter().any(|t| t.contains(&whole)),
+            "no hover with {whole:?}: {texts:#?}"
+        );
     }
 }
