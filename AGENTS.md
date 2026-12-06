@@ -40,48 +40,37 @@ whenever the seed lags `origin/main`. It handles every trap above; `tools/wt-cle
 NAME` removes it. Run GPU-using suites through `tools/gpu-run.sh` (one at a time).
 Details: `docs/agents/build-and-tools.md` § Seeded worktrees.
 
-**Iterate narrow, land wide.**
-- Between edits run what you changed: `cargo test -p <crate> <filter>` or
-  `cargo nextest run -p <crate> <filter>`. The wall's code is mostly
-  `glyph3d-native` (`native/src/wall/`), `wall-core`, `agent-feed`,
-  `term-session`, `termd-client`, `glyph-vt` and `glyph-font`.
-- Every round before handing work back: `cargo fmt --all --check` and
-  `cargo clippy --workspace --all-targets -- -D warnings`, both clean.
-- The final round also runs the two merge-tier gates nothing else in the
-  wall's landing path runs: `cargo glyph gate cargo-doc` (rustdoc warnings)
-  and `cargo glyph gate cargo-check-no-ui` (the `--no-default-features`
-  builds). Earlier rounds skip them (about 80 s on the M2).
-- New tests raise `build.toml [settings] test_floor`, a ratchet the
-  `cargo-test` gate holds; nextest can't count against it. Raise it by the
-  tests you add, in the same commit; `cargo glyph test rust` prints the exact
-  value in a NOTE.
-- **Wall and UI work lands through the recorded check** `glyph3d-rs-check`
-  (fmt, clippy `-D warnings`, `cargo nextest run --workspace`,
-  `cargo test --workspace --doc`, and a clean tree afterwards; nothing else).
-  The lead runs it once, after review, through rmuxai's task store
-  (`agent run --task <id> --dir <checkout> glyph3d-rs-check`). Builders don't
-  run it.
-- **Anything that can move a pixel** needs `cargo glyph test render` before the
-  final handback, which `glyph3d-rs-check` can't see: layout, shaders, the
-  atlas, fonts the renderer draws, and the wall's canvas (`chrome.rs`,
-  `describe.rs`, `WallRenderer`, `wall_*.wgsl`; eight golden views:
-  `wall-split`, `-tile`, `-fullscreen`, `-mixed`, `-labels`, `-edges`,
-  `-clips`, `-chips`). egui panels reach no golden view. Work outside the wall
-  lands on a full `cargo glyph test`. `--inner` is for iterating and is never
-  a landing run. A golden baseline changes only on purpose, with a note
-  (`docs/agents/checks.md`, pixel-ab).
+**Exploring is cheap; landing is the gate.** Your branch, your worktree and a
+live wall you point at your tree are yours to change freely: iterate however
+suits the work, show early cuts, throw them away. Nothing reaches `main` or the
+people using it except through landing, and that is where the bar is:
 
-**Before review, check your own change for** the defects reviews here most often
-send back:
-- UTF-8: slicing at byte offsets that may not be char boundaries; index bounds;
-  empty and one-element cases.
-- State reset: what a blur, close, retry or reopen leaves behind.
-- Subprocesses: a timeout on every wait, process groups and signals, pipes
-  that fill or close, what happens on exit.
-- Trust and environment boundaries: what comes from another host, user or
-  agent, and which environment variables leak into a child.
-- Tests: deterministic (no sleeps standing in for ordering, no wall-clock races).
-  Each new test is shown red by breaking what it guards (§ Earning a green).
+- **The landing check** is `glyph3d-rs-check`: fmt, clippy `-D warnings`,
+  `cargo nextest run --workspace`, `cargo test --workspace --doc`, and a clean tree
+  afterwards. The lead runs it once per landing through rmuxai's task store
+  (`agent run --task <id> --dir <checkout> glyph3d-rs-check`), after a review.
+- **What that check can't see**, so it's worth running yourself before you call
+  work done: `cargo glyph gate cargo-doc` (rustdoc warnings) and
+  `cargo glyph gate cargo-check-no-ui` (the `--no-default-features` builds);
+  and for anything that can move a pixel (layout, shaders, the atlas, fonts the
+  renderer draws, the wall's canvas: `chrome.rs`, `describe.rs`, `WallRenderer`,
+  `wall_*.wgsl`) `cargo glyph test render`, which holds the golden views. egui
+  panels reach no golden view; the wall smokes (`tools/wall-smoke*.sh`) are their
+  live check. Work outside the wall lands on a full `cargo glyph test`. A golden
+  baseline changes only on purpose, with a note (`docs/agents/checks.md`, pixel-ab).
+- `build.toml [settings] test_floor` is a ratchet the `cargo-test` gate holds
+  (nextest can't count against it); it goes up by the tests that land.
+- Targeted runs while iterating: `cargo nextest run -p <crate> <filter>` (debug,
+  so debug assertions fire as they will in the landing check).
+- A performance change comes with a before/after number; a worry without one is
+  a note, not a reason to restructure.
+
+**What reviews here have most often found**, as a reference rather than a
+checklist: byte offsets that aren't char or grapheme boundaries; state left behind
+by a blur, close, retry or reopen; subprocess waits without a timeout, process
+groups and signals, pipes that fill or close; what crosses a trust boundary (other
+hosts, users, agents; environment leaking into a child); tests that pass whatever
+the code does, or that race on time (§ Earning a green).
 
 **OS and subprocess work starts with a probe.** Before building on an OS API
 (process groups, `proc_*` on macOS, signals, ptys), write a five-line probe on
