@@ -114,6 +114,9 @@ impl App {
                         wall.terminal_modes(&id, modes);
                         heard = true;
                     }
+                    News::ConnState { .. } | News::Role { .. } | News::Reconnecting { .. } => {
+                        // Wired into `Wall` panel state and termd status hooks in t115/t116.
+                    }
                     News::Ended { id } => {
                         wall.terminal_ended(&id);
                         self.render_ids
@@ -140,7 +143,7 @@ impl App {
                             ui_heard = true;
                         }
                     }
-                    News::Disconnected { message } => {
+                    News::Disconnected { message, .. } => {
                         log::error!("termd is gone: {message}");
                         wall.set_connected(false);
                         // A namespace that left on purpose is an outage now, not a

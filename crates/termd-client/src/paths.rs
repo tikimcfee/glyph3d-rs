@@ -127,6 +127,31 @@ pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
     }
 }
 
+/// Validates a mux subscription identifier (`<host>/<ns>/<terminal>`, `<name>@<host>`, or a plain
+/// terminal identifier) when the server advertises the `"mux"` feature.
+pub fn validate_mux_id(id: &str) -> Result<(), String> {
+    if let Some((name, host)) = id.split_once('@') {
+        validate_name("agent name", name)?;
+        validate_name("host", host)?;
+        return Ok(());
+    }
+    if id.contains('/') {
+        let mut parts = id.split('/');
+        let (Some(host), Some(ns), Some(term), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "mux terminal id {id:?} must be <host>/<ns>/<terminal> or <name>@<host>"
+            ));
+        };
+        validate_name("host", host)?;
+        validate_name("namespace", ns)?;
+        validate_name("terminal id", term)?;
+        return Ok(());
+    }
+    validate_name("terminal id", id)
+}
+
 /// Current effective/real user ID from the OS.
 #[cfg(unix)]
 pub fn current_uid() -> u32 {
@@ -468,6 +493,15 @@ mod tests {
         assert!(validate_name("namespace", "").is_err());
         assert!(validate_name("namespace", "bad/slash").is_err());
         assert!(validate_name("namespace", &"a".repeat(65)).is_err());
+
+        assert!(validate_mux_id("peer-a/rs-wall/t1").is_ok());
+        assert!(validate_mux_id("worker@peer-a").is_ok());
+        assert!(validate_mux_id("t1").is_ok());
+        assert!(validate_mux_id("peer-a/rs-wall").is_err());
+        assert!(validate_mux_id("peer-a/rs-wall/t1/extra").is_err());
+        assert!(validate_mux_id("@peer-a").is_err());
+        assert!(validate_mux_id("worker@").is_err());
+        assert!(validate_mux_id("").is_err());
 
         let long_path = PathBuf::from(format!("/tmp/{}.sock", "x".repeat(100)));
         assert!(Target::socket(long_path).resolve_socket().is_err());

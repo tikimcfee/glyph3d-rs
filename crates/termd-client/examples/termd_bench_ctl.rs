@@ -426,7 +426,6 @@ fn cmd_start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         termd_bin: Some(bin),
         startup_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(15),
-        reconnect_window: Duration::from_secs(2),
     };
     let target = Target::namespace_in(&dir, &ns);
     let client = Termd::connect_or_start_with(&target, "termd-bench-ctl", opts, Box::new(|| {}))
@@ -557,7 +556,6 @@ fn cmd_stop(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             termd_bin: bin,
             startup_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(2),
-            reconnect_window: Duration::from_millis(100),
         };
         let target = Target::namespace_in(&dir, &ns);
         if let Ok(client) = Termd::connect_with(&target, "termd-bench-stop", opts, Box::new(|| {}))

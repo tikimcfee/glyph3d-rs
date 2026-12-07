@@ -12,10 +12,13 @@
 //! - On `lagged`, the reader forwards [`Event::Lagged`] and triggers a fire-and-forget
 //!   `repaint` request without waiting on its reply.
 //! - On `ERROR restart` or an unexpected socket drop, the reader wakes any in-flight callers
-//!   from the dead connection (`input` and requests are at-most-once), reconnects within the
-//!   reconnect window verifying `WELCOME.instance`, re-subscribes active terminals and asks
-//!   each `raw` subscription for a repaint, then notifies the host with [`Event::Reconnected`]
-//!   (or [`Event::Disconnected`] when the namespace is gone).
+//!   from the dead connection (`input` and requests are at-most-once), emits [`Event::Reconnecting`],
+//!   dials the holder socket directly (`connect()` succeeds while the holder lives and `HELLO`
+//!   blocks until a brain answers `WELCOME` or the holder answers `ERROR brain_failed`), verifies
+//!   `WELCOME.instance`, re-subscribes active terminals (`g3d-termd` sends each `raw`
+//!   subscription's initial `REPAINT` automatically), and notifies the host with
+//!   [`Event::Reconnected`] (or [`Event::Disconnected`] preserving structured error codes such as
+//!   `brain_failed`, `exiting`, `unavailable`, `namespace_reset`, and `holder_lost`).
 //! - A namespace that leaves on purpose (protocol 1.6: `stop`, the holder's `SIGTERM`, the
 //!   idle exit) says so, and the reader ends at once with [`Event::Disconnected`]
 //!   (`restart: false`) and no reconnect: on `ERROR exiting`, carrying the daemon's message;
@@ -36,13 +39,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default timeout for a single request/reply round trip.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default window for riding out a `g3d-termd` brain restart before declaring the daemon lost.
-pub const DEFAULT_RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+/// Bound on consecutive immediate bare-EOF handshake drops during reconnect before giving up
+/// against a non-termd peer that accepts and closes immediately.
+const MAX_HANDSHAKE_EOF_RETRIES: usize = 8;
 
 /// Maximum `paste` text chunk size under normal 16 MiB frames (1 MiB, matching `g3d paste`).
 const MAX_PASTE_CHUNK_CAP: usize = 1 << 20;
@@ -59,16 +63,23 @@ pub enum Error {
     /// Request did not receive its `REPLY` within `timeout`.
     Timeout { op: &'static str, timeout: Duration },
     /// Connection dropped (mid-request before reconnect, or permanently ended).
-    Disconnected { restart: bool, message: String },
+    Disconnected {
+        restart: bool,
+        code: Option<String>,
+        message: String,
+    },
     /// Invalid target, socket path over 100 bytes, or `g3d-termd` startup failure.
     Start(String),
 }
 
 impl Error {
-    /// Wire error code when the refusal came from `g3d-termd`.
+    /// Wire error code when the refusal came from `g3d-termd` or a structured disconnect.
     pub fn code(&self) -> Option<&str> {
         match self {
             Error::Wire(err) => Some(err.code.as_str()),
+            Error::Disconnected {
+                code: Some(code), ..
+            } => Some(code.as_str()),
             Error::Disconnected { restart: true, .. } => Some(code::RESTART),
             _ => None,
         }
@@ -99,11 +110,20 @@ impl std::fmt::Display for Error {
             Error::Disconnected {
                 restart: true,
                 message,
+                ..
             } => {
                 write!(f, "termd restarting: {message}")
             }
             Error::Disconnected {
                 restart: false,
+                code: Some(code),
+                message,
+            } => {
+                write!(f, "termd disconnected ({code}): {message}")
+            }
+            Error::Disconnected {
+                restart: false,
+                code: None,
                 message,
             } => {
                 write!(f, "termd disconnected: {message}")
@@ -183,20 +203,34 @@ pub enum Event {
         code: String,
         message: String,
     },
+    /// Per-handle link state pushed by a remote terminal bridge (`EVENT link`).
+    Link { handle: u32, link: LinkEvent },
     /// Pushed daemon status document from `status_follow`.
     Status(serde_json::Value),
     /// Daemon upgrade requested on this connection failed; the existing brain continues.
     UpgradeFailed { message: String },
+    /// Connection dropped recoverably (`ERROR restart` when `planned` is true, or bare EOF) and
+    /// the reader is dialing the holder directly to restore subscriptions.
+    Reconnecting {
+        planned: bool,
+        code: Option<String>,
+        reason: String,
+    },
     /// Client rode a daemon restart (`ERROR restart` when `restart` is true, or an unexpected
-    /// drop), re-subscribed active terminals, and requested repaints.
+    /// drop) and re-subscribed active terminals (`g3d-termd` pushes each initial `REPAINT`).
     Reconnected {
         restart: bool,
+        instance: Option<String>,
         generation: Option<u64>,
     },
-    /// Connection ended permanently (namespace stopped, instance changed, or reconnect timed out).
-    /// When the namespace left on purpose (`ERROR exiting`, protocol 1.6), `message` is the
-    /// daemon's own.
-    Disconnected { restart: bool, message: String },
+    /// Connection ended permanently (namespace stopped, `brain_failed`, instance changed, or no
+    /// holder listening). `code` preserves structured wire/client codes (`brain_failed`, `exiting`,
+    /// `unavailable`, `namespace_reset`, `holder_lost`).
+    Disconnected {
+        restart: bool,
+        code: Option<String>,
+        message: String,
+    },
 }
 
 /// What [`Event::Disconnected`] says for a status follower whose namespace left on purpose
@@ -222,13 +256,12 @@ pub fn namespace_left(exit_reason: Option<&str>) -> String {
     }
 }
 
-/// Optional tuning for connection startup, timeouts and reconnect window.
+/// Optional tuning for connection startup and per-request timeouts.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
     pub termd_bin: Option<PathBuf>,
     pub startup_timeout: Duration,
     pub request_timeout: Duration,
-    pub reconnect_window: Duration,
 }
 
 impl Default for ConnectOptions {
@@ -237,7 +270,6 @@ impl Default for ConnectOptions {
             termd_bin: None,
             startup_timeout: Duration::from_secs(5),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            reconnect_window: DEFAULT_RECONNECT_WINDOW,
         }
     }
 }
@@ -253,10 +285,27 @@ struct TrackedSub {
     size: Option<(u16, u16)>,
 }
 
+#[derive(Clone, Debug)]
+struct DisconnectFatal {
+    restart: bool,
+    code: Option<String>,
+    message: String,
+}
+
+impl DisconnectFatal {
+    fn to_error(&self) -> Error {
+        Error::Disconnected {
+            restart: self.restart,
+            code: self.code.clone(),
+            message: self.message.clone(),
+        }
+    }
+}
+
 struct ConnState {
     pending: HashMap<u64, mpsc::SyncSender<Result<Vec<u8>, Error>>>,
     reconnecting: bool,
-    fatal: Option<(bool, String)>,
+    fatal: Option<DisconnectFatal>,
 }
 
 struct SubTable {
@@ -280,16 +329,11 @@ struct Shared {
     /// That document's `daemon.exit_reason`, when it gave one (protocol 1.6).
     namespace_exit_reason: Mutex<Option<String>>,
     request_timeout_ms: AtomicU64,
-    reconnect_window_ms: AtomicU64,
 }
 
 impl Shared {
     fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms.load(Ordering::Relaxed).max(1))
-    }
-
-    fn reconnect_window(&self) -> Duration {
-        Duration::from_millis(self.reconnect_window_ms.load(Ordering::Relaxed))
     }
 
     fn max_frame_bytes(&self) -> usize {
@@ -328,14 +372,6 @@ impl TermdHandle {
             .max(1);
         self.shared
             .request_timeout_ms
-            .store(millis, Ordering::Relaxed);
-    }
-
-    /// Adjusts how long the reader thread tries to reconnect after a brain restart or drop.
-    pub fn set_reconnect_window(&self, window: Duration) {
-        let millis = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-        self.shared
-            .reconnect_window_ms
             .store(millis, Ordering::Relaxed);
     }
 
@@ -407,11 +443,8 @@ impl TermdHandle {
         let (sub_tx, sub_rx) = mpsc::sync_channel(1);
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-            if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected {
-                    restart,
-                    message: msg.clone(),
-                });
+            if let Some(ref fatal) = state.fatal {
+                return Err(fatal.to_error());
             }
             state.pending.insert(req_create, create_tx);
             state.pending.insert(req_sub, sub_tx);
@@ -435,11 +468,8 @@ impl TermdHandle {
                 state.pending.remove(&req_sub);
                 state.fatal.clone()
             };
-            if let Some((restart, msg)) = fatal {
-                return Err(Error::Disconnected {
-                    restart,
-                    message: msg,
-                });
+            if let Some(fatal) = fatal {
+                return Err(fatal.to_error());
             }
             return Err(Error::Io(io_err));
         }
@@ -533,9 +563,13 @@ impl TermdHandle {
 
     /// Subscribes with explicit [`Mode`] and [`Flow`] options.
     pub fn subscribe_with(&self, opts: &Subscribe) -> Result<Subscription, Error> {
-        paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
+        if self.welcome().has_feature("mux") {
+            paths::validate_mux_id(&opts.id).map_err(Error::Start)?;
+        } else {
+            paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
+        }
         let sub: Subscription = self.request(WireOp::Subscribe(opts))?;
-        let recorded_size = if sub.role == Role::Own {
+        let recorded_size = if sub.role == Role::Own && sub.cols > 0 && sub.rows > 0 {
             Some((sub.cols, sub.rows))
         } else {
             None
@@ -757,6 +791,13 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// Triggers an immediate remote-link health check (`op: "probe"`, e.g. on OS wake or network
+    /// path change) on a bridge that supports it (`agent screen --mux`).
+    pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
+        let _: EmptyReply = self.request(WireOp::Probe { reason })?;
+        Ok(())
+    }
+
     /// Kills every terminal in the connected namespace and stops the daemon.
     pub fn stop(&self) -> Result<(), Error> {
         self.shared.closed_by_client.store(true, Ordering::Release);
@@ -777,14 +818,12 @@ impl TermdHandle {
 
     fn disconnected_err(&self) -> Error {
         let state = self.shared.conn.lock().expect("conn mutex poisoned");
-        if let Some((restart, ref msg)) = state.fatal {
-            Error::Disconnected {
-                restart,
-                message: msg.clone(),
-            }
+        if let Some(ref fatal) = state.fatal {
+            fatal.to_error()
         } else {
             Error::Disconnected {
                 restart: false,
+                code: None,
                 message: "connection closed".into(),
             }
         }
@@ -795,21 +834,20 @@ impl TermdHandle {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
         while state.reconnecting {
-            if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected {
-                    restart,
-                    message: msg.clone(),
-                });
+            if let Some(ref fatal) = state.fatal {
+                return Err(fatal.to_error());
             }
             if self.shared.closed_by_client.load(Ordering::Acquire) {
                 return Err(Error::Disconnected {
                     restart: false,
+                    code: None,
                     message: "client closed".into(),
                 });
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(Error::Disconnected {
                     restart: true,
+                    code: Some(code::RESTART.into()),
                     message: "timed out waiting for termd reconnect".into(),
                 });
             };
@@ -820,11 +858,8 @@ impl TermdHandle {
                 .expect("conn mutex poisoned");
             state = next_state;
         }
-        if let Some((restart, ref msg)) = state.fatal {
-            return Err(Error::Disconnected {
-                restart,
-                message: msg.clone(),
-            });
+        if let Some(ref fatal) = state.fatal {
+            return Err(fatal.to_error());
         }
         Ok(())
     }
@@ -851,11 +886,8 @@ impl TermdHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-            if let Some((restart, ref msg)) = state.fatal {
-                return Err(Error::Disconnected {
-                    restart,
-                    message: msg.clone(),
-                });
+            if let Some(ref fatal) = state.fatal {
+                return Err(fatal.to_error());
             }
             state.pending.insert(req, reply_tx);
         }
@@ -883,11 +915,8 @@ impl TermdHandle {
                         .map_err(|err| Error::Protocol(format!("{op_name} reply: {err}")));
                 }
             }
-            if let Some((restart, msg)) = fatal {
-                return Err(Error::Disconnected {
-                    restart,
-                    message: msg,
-                });
+            if let Some(fatal) = fatal {
+                return Err(fatal.to_error());
             }
             return Err(Error::Io(io_err));
         }
@@ -933,17 +962,25 @@ impl std::ops::Deref for Termd {
 
 impl Drop for Termd {
     fn drop(&mut self) {
-        self.handle
-            .shared
-            .closed_by_client
-            .store(true, Ordering::Release);
-        self.handle.shared.conn_cv.notify_all();
-        if let Ok(mut guard) = self.handle.shared.writer.lock() {
+        // Set `closed_by_client` while holding `reader_ctl` so a concurrent `dial_for_reconnect`
+        // either sees `closed_by_client == true` before blocking on `read()` or has its newly
+        // registered `reader_ctl` socket shut down immediately here.
+        if let Ok(mut guard) = self.handle.shared.reader_ctl.lock() {
+            self.handle
+                .shared
+                .closed_by_client
+                .store(true, Ordering::SeqCst);
             if let Some(stream) = guard.take() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
+        } else {
+            self.handle
+                .shared
+                .closed_by_client
+                .store(true, Ordering::SeqCst);
         }
-        if let Ok(mut guard) = self.handle.shared.reader_ctl.lock() {
+        self.handle.shared.conn_cv.notify_all();
+        if let Ok(mut guard) = self.handle.shared.writer.lock() {
             if let Some(stream) = guard.take() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -1112,7 +1149,6 @@ impl Termd {
         let req_ms = u64::try_from(options.request_timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let reconn_ms = u64::try_from(options.reconnect_window.as_millis()).unwrap_or(u64::MAX);
 
         let shared = Arc::new(Shared {
             writer: Mutex::new(Some(writer_sock)),
@@ -1134,7 +1170,6 @@ impl Termd {
             namespace_exiting: AtomicBool::new(false),
             namespace_exit_reason: Mutex::new(None),
             request_timeout_ms: AtomicU64::new(req_ms),
-            reconnect_window_ms: AtomicU64::new(reconn_ms),
         });
 
         let (events_tx, events_rx) = mpsc::channel();
@@ -1239,6 +1274,76 @@ fn dial_once(
     Ok((sock, decoder, welcome))
 }
 
+/// Connects to `socket_path` directly during reconnect recovery with no timeout cliff: while the
+/// holder lives, `connect()` succeeds immediately and `HELLO` blocks in kernel `read()` until the
+/// new brain answers `WELCOME`, the holder answers `ERROR brain_failed`/`exiting`, or
+/// `Termd::drop` shuts down `shared.reader_ctl`.
+fn dial_for_reconnect(
+    shared: &Shared,
+    socket_path: &Path,
+    client_name: &str,
+) -> Result<Option<(UnixStream, FrameDecoder, Welcome)>, Error> {
+    if shared.closed_by_client.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let uid = paths::current_uid();
+    paths::check_socket_parent(socket_path, uid)?;
+    let mut sock = UnixStream::connect(socket_path)?;
+    if let Err(err) = paths::verify_peer_uid(&sock, uid) {
+        let _ = sock.shutdown(Shutdown::Both);
+        return Err(Error::Io(err));
+    }
+
+    let ctl = sock.try_clone()?;
+    {
+        let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+        if shared.closed_by_client.load(Ordering::SeqCst) {
+            let _ = sock.shutdown(Shutdown::Both);
+            return Ok(None);
+        }
+        *guard = Some(ctl);
+    }
+
+    let hello = Hello {
+        proto: PROTO,
+        client: client_name.to_owned(),
+    };
+    let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
+    let mut decoder = FrameDecoder::default();
+    let read_res = read_next_frame(&mut sock, &mut decoder);
+
+    if shared.closed_by_client.load(Ordering::Acquire) {
+        let _ = sock.shutdown(Shutdown::Both);
+        return Ok(None);
+    }
+
+    let first_frame = match (read_res, write_res) {
+        (Ok(frame), Ok(())) => frame,
+        (Err(err @ Error::Wire(_)), _) => return Err(err),
+        (Err(err), Ok(())) => return Err(err),
+        (_, Err(write_err)) => return Err(Error::Io(write_err)),
+    };
+
+    if first_frame.ty != ty::WELCOME {
+        return Err(Error::Protocol(format!(
+            "expected WELCOME (0x81), got frame type {:#04x}",
+            first_frame.ty
+        )));
+    }
+    let welcome: Welcome = serde_json::from_slice(&first_frame.payload)
+        .map_err(|err| Error::Protocol(format!("WELCOME JSON: {err}")))?;
+    if welcome.proto[0] != PROTO[0] {
+        return Err(Error::Protocol(format!(
+            "unsupported daemon protocol major {}.{}",
+            welcome.proto[0], welcome.proto[1]
+        )));
+    }
+    if welcome.max_frame > 0 {
+        decoder.set_max_frame(welcome.max_frame as usize);
+    }
+    Ok(Some((sock, decoder, welcome)))
+}
+
 fn read_next_frame(sock: &mut UnixStream, decoder: &mut FrameDecoder) -> Result<Frame, Error> {
     let mut scratch = [0u8; 64 * 1024];
     loop {
@@ -1331,41 +1436,73 @@ fn reader_loop(
             Ok(frame) => frame,
             Err(drop_err) => {
                 if shared.closed_by_client.load(Ordering::Acquire) {
-                    fail_all_pending(&shared, false, "client closed", true);
+                    fail_all_pending(&shared, false, None, "client closed", true);
                     return;
                 }
 
-                let (planned, recoverable, reason) = match classify_drop(&drop_err) {
+                let verdict = match classify_drop(&drop_err) {
                     // A status follower was told by its last document, and gets no `ERROR`.
-                    (_, true, _) if shared.namespace_exiting.load(Ordering::Acquire) => {
+                    v if v.recoverable && shared.namespace_exiting.load(Ordering::Acquire) => {
                         let why = shared
                             .namespace_exit_reason
                             .lock()
                             .map(|r| r.clone())
                             .unwrap_or_default();
-                        (false, false, namespace_left(why.as_deref()))
+                        DropVerdict {
+                            planned: false,
+                            recoverable: false,
+                            code: Some(code::EXITING.to_owned()),
+                            reason: namespace_left(why.as_deref()),
+                        }
                     }
                     verdict => verdict,
                 };
-                // Take down the dead writer and wake any callers whose requests were sent on the
-                // old connection (PROTOCOL.md: input and mutations are at-most-once).
+                // Take down the dead writer and reader control clone, and wake any callers whose
+                // requests were sent on the old connection (PROTOCOL.md: input and mutations are
+                // at-most-once).
                 if let Ok(mut writer_guard) = shared.writer.lock() {
                     *writer_guard = None;
                 }
-                if !recoverable {
-                    fail_all_pending(&shared, planned, &reason, true);
+                if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
+                    *ctl_guard = None;
+                }
+                if !verdict.recoverable {
+                    fail_all_pending(
+                        &shared,
+                        verdict.planned,
+                        verdict.code.as_deref(),
+                        &verdict.reason,
+                        true,
+                    );
                     let _ = push_event(
                         &events_tx,
                         wake.as_ref(),
                         Event::Disconnected {
-                            restart: planned,
-                            message: reason,
+                            restart: verdict.planned,
+                            code: verdict.code,
+                            message: verdict.reason,
                         },
                     );
                     return;
                 }
 
-                begin_reconnecting(&shared, planned, &reason);
+                begin_reconnecting(
+                    &shared,
+                    verdict.planned,
+                    verdict.code.as_deref(),
+                    &verdict.reason,
+                );
+                if !push_event(
+                    &events_tx,
+                    wake.as_ref(),
+                    Event::Reconnecting {
+                        planned: verdict.planned,
+                        code: verdict.code.clone(),
+                        reason: verdict.reason.clone(),
+                    },
+                ) {
+                    return;
+                }
                 let prev_instance = shared
                     .welcome
                     .lock()
@@ -1377,10 +1514,16 @@ fn reader_loop(
                     &shared,
                     &target,
                     &client_name,
-                    planned,
                     prev_instance.as_deref(),
                 ) {
-                    Ok(Some((new_sock, new_decoder, generation, closed_handles, early_frames))) => {
+                    Ok(Some((
+                        new_sock,
+                        new_decoder,
+                        instance,
+                        generation,
+                        closed_handles,
+                        early_frames,
+                    ))) => {
                         sock = new_sock;
                         decoder = new_decoder;
                         buffered = early_frames;
@@ -1388,7 +1531,8 @@ fn reader_loop(
                             &events_tx,
                             wake.as_ref(),
                             Event::Reconnected {
-                                restart: planned,
+                                restart: verdict.planned,
+                                instance,
                                 generation,
                             },
                         ) {
@@ -1408,18 +1552,28 @@ fn reader_loop(
                         continue;
                     }
                     Ok(None) => {
-                        // Client was dropped while sleeping in reconnect backoff.
-                        fail_all_pending(&shared, false, "client closed", true);
+                        // Client was dropped while waiting on the holder socket.
+                        fail_all_pending(&shared, false, None, "client closed", true);
                         return;
                     }
-                    Err(fatal_msg) => {
-                        fail_all_pending(&shared, planned, &fatal_msg, true);
+                    Err(fatal) => {
+                        if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
+                            *ctl_guard = None;
+                        }
+                        fail_all_pending(
+                            &shared,
+                            fatal.restart,
+                            fatal.code.as_deref(),
+                            &fatal.message,
+                            true,
+                        );
                         let _ = push_event(
                             &events_tx,
                             wake.as_ref(),
                             Event::Disconnected {
-                                restart: planned,
-                                message: fatal_msg,
+                                restart: fatal.restart,
+                                code: fatal.code,
+                                message: fatal.message,
                             },
                         );
                         return;
@@ -1434,42 +1588,91 @@ fn reader_loop(
     }
 }
 
-fn classify_drop(err: &Error) -> (bool, bool, String) {
+struct DropVerdict {
+    planned: bool,
+    recoverable: bool,
+    code: Option<String>,
+    reason: String,
+}
+
+fn classify_drop(err: &Error) -> DropVerdict {
     match err {
         Error::Wire(wire) => match wire.code.as_str() {
-            code::RESTART => (true, true, wire.message.clone()),
-            code::BRAIN_FAILED => (false, true, wire.message.clone()),
-            // (1.6) The namespace left on purpose: nothing to reconnect to, and the
-            // daemon's message says why (`stop`, `SIGTERM`, the idle rule).
-            code::EXITING => (false, false, wire.message.clone()),
-            _ => (false, false, wire.to_string()),
+            code::RESTART => DropVerdict {
+                planned: true,
+                recoverable: true,
+                code: Some(wire.code.clone()),
+                reason: wire.message.clone(),
+            },
+            code::BRAIN_FAILED | code::EXITING | code::UNAVAILABLE | code::NO_DESCRIPTORS => {
+                DropVerdict {
+                    planned: false,
+                    recoverable: false,
+                    code: Some(wire.code.clone()),
+                    reason: wire.message.clone(),
+                }
+            }
+            _ => DropVerdict {
+                planned: false,
+                recoverable: false,
+                code: Some(wire.code.clone()),
+                reason: wire.to_string(),
+            },
         },
-        Error::Io(io_err) => (false, true, io_err.to_string()),
-        Error::Protocol(msg) => (false, false, format!("protocol: {msg}")),
-        other => (false, false, other.to_string()),
+        Error::Io(io_err) => DropVerdict {
+            planned: false,
+            recoverable: true,
+            code: None,
+            reason: io_err.to_string(),
+        },
+        Error::Protocol(msg) => DropVerdict {
+            planned: false,
+            recoverable: false,
+            code: None,
+            reason: format!("protocol: {msg}"),
+        },
+        other => DropVerdict {
+            planned: false,
+            recoverable: false,
+            code: other.code().map(str::to_owned),
+            reason: other.to_string(),
+        },
     }
 }
 
-fn begin_reconnecting(shared: &Shared, restart: bool, message: &str) {
+fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, message: &str) {
     let mut state = shared.conn.lock().expect("conn mutex poisoned");
     state.reconnecting = true;
     for (_, reply_tx) in state.pending.drain() {
         let _ = reply_tx.send(Err(Error::Disconnected {
             restart,
+            code: code.map(str::to_owned),
             message: message.to_owned(),
         }));
     }
 }
 
-fn fail_all_pending(shared: &Shared, restart: bool, message: &str, permanent: bool) {
+fn fail_all_pending(
+    shared: &Shared,
+    restart: bool,
+    code: Option<&str>,
+    message: &str,
+    permanent: bool,
+) {
     let mut state = shared.conn.lock().expect("conn mutex poisoned");
     state.reconnecting = false;
+    let code_owned = code.map(str::to_owned);
     if permanent {
-        state.fatal = Some((restart, message.to_owned()));
+        state.fatal = Some(DisconnectFatal {
+            restart,
+            code: code_owned.clone(),
+            message: message.to_owned(),
+        });
     }
     for (_, reply_tx) in state.pending.drain() {
         let _ = reply_tx.send(Err(Error::Disconnected {
             restart,
+            code: code_owned.clone(),
             message: message.to_owned(),
         }));
     }
@@ -1479,6 +1682,7 @@ fn fail_all_pending(shared: &Shared, restart: bool, message: &str, permanent: bo
 type RestoreOutcome = (
     UnixStream,
     FrameDecoder,
+    Option<String>,
     Option<u64>,
     Vec<u32>,
     VecDeque<Frame>,
@@ -1488,76 +1692,90 @@ fn reconnect_and_restore(
     shared: &Arc<Shared>,
     target: &Target,
     client_name: &str,
-    planned: bool,
     prev_instance: Option<&str>,
-) -> Result<Option<RestoreOutcome>, String> {
-    let socket_path = target.resolve_socket()?;
-    let window = shared.reconnect_window();
-    let deadline = Instant::now() + window;
+) -> Result<Option<RestoreOutcome>, DisconnectFatal> {
+    let socket_path = target.resolve_socket().map_err(|msg| DisconnectFatal {
+        restart: false,
+        code: None,
+        message: msg,
+    })?;
 
-    let jitter_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| u64::from(dur.subsec_nanos()) % 80_000_000)
-        + 10_000_000;
-    let mut wait = if planned {
-        Duration::from_nanos(jitter_ns)
-    } else {
-        Duration::from_millis(100)
-    };
-
+    let mut eof_retries = 0usize;
     let (mut new_sock, mut new_decoder, welcome) = loop {
-        if shared.closed_by_client.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        {
-            let state = shared.conn.lock().expect("conn mutex poisoned");
-            if shared.closed_by_client.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let (guard, _) = shared
-                .conn_cv
-                .wait_timeout(state, wait)
-                .expect("conn mutex poisoned");
-            drop(guard);
-        }
-        if shared.closed_by_client.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-
-        match dial_once(&socket_path, client_name) {
-            Ok((sock, dec, welcome)) => {
+        match dial_for_reconnect(shared, &socket_path, client_name) {
+            Ok(None) => return Ok(None),
+            Ok(Some((sock, dec, welcome))) => {
                 if let Some(expected) = prev_instance {
                     if welcome.instance.as_deref() != Some(expected) {
                         let _ = sock.shutdown(Shutdown::Both);
-                        return Err(
-                            "a different termd namespace instance answered: previous terminals are gone"
+                        return Err(DisconnectFatal {
+                            restart: false,
+                            code: Some(code::NAMESPACE_RESET.to_owned()),
+                            message: "a different termd namespace instance answered: previous terminals are gone"
                                 .into(),
-                        );
+                        });
                     }
                 }
                 break (sock, dec, welcome);
             }
             Err(err) if err.is_not_running() => {
-                return Err(
-                    "nothing listens any more: the namespace and its terminals are gone".into(),
-                );
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: Some(code::HOLDER_LOST.to_owned()),
+                    message: "nothing listens any more: the namespace and its terminals are gone"
+                        .into(),
+                });
             }
-            // The namespace left while a restart was being ridden.
-            Err(Error::Wire(wire)) if wire.code == code::EXITING => return Err(wire.message),
+            // Structured holder/daemon errors (`brain_failed`, `exiting`, `unavailable`,
+            // `no_descriptors`, ...): preserve code and message verbatim.
+            Err(Error::Wire(wire)) => {
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: Some(wire.code),
+                    message: wire.message,
+                });
+            }
             Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(format!("unsafe socket on reconnect: {io_err}"));
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: None,
+                    message: format!("unsafe socket on reconnect: {io_err}"),
+                });
             }
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    return Err(format!("no termd brain answered within {window:?}: {err}"));
+            // A freshly started brain can crash before answering `WELCOME` (or the holder can
+            // exit just as we connected): dial again directly so either the next brain answers
+            // in the holder's backlog, the holder answers `brain_failed`, or `ENOENT`/`ECONNREFUSED`
+            // confirms the holder left.
+            Err(Error::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                eof_retries += 1;
+                if eof_retries >= MAX_HANDSHAKE_EOF_RETRIES {
+                    return Err(DisconnectFatal {
+                        restart: false,
+                        code: None,
+                        message: format!("daemon closed during reconnect handshake: {io_err}"),
+                    });
                 }
             }
+            Err(err) => {
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: err.code().map(str::to_owned),
+                    message: err.to_string(),
+                });
+            }
         }
-        wait = (wait * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
     };
 
-    // Re-establish subscriptions and ask each raw subscription for a repaint before publishing
-    // the new writer socket, buffering any interleaved frames in arrival order.
+    // Re-establish subscriptions before publishing the new writer socket, buffering any
+    // interleaved frames (including each raw subscription's automatic initial `REPAINT`) in
+    // arrival order.
     let _ = new_sock.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = new_sock.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -1601,23 +1819,10 @@ fn reconnect_and_restore(
             Ok(reply) => {
                 tracked.handle = reply.handle;
                 tracked.role = reply.role;
-                if reply.role == Role::Own {
+                if reply.role == Role::Own && reply.cols > 0 && reply.rows > 0 {
                     tracked.size = Some((reply.cols, reply.rows));
                 } else {
                     tracked.size = None;
-                }
-                if tracked.mode == Mode::Raw {
-                    let _: Result<EmptyReply, Error> = sync_request_on_socket(
-                        shared,
-                        &mut new_sock,
-                        &mut new_decoder,
-                        &mut early_frames,
-                        WireOp::Repaint {
-                            handle: reply.handle,
-                            history_rows: (tracked.history_rows > 0)
-                                .then_some(tracked.history_rows),
-                        },
-                    );
                 }
                 updated_subs.insert(reply.handle, tracked);
             }
@@ -1626,7 +1831,11 @@ fn reconnect_and_restore(
             }
             Err(err) => {
                 let _ = new_sock.shutdown(Shutdown::Both);
-                return Err(format!("re-subscribe `{}` failed: {err}", tracked.id));
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: err.code().map(str::to_owned),
+                    message: format!("re-subscribe `{}` failed: {err}", tracked.id),
+                });
             }
         }
     }
@@ -1644,8 +1853,17 @@ fn reconnect_and_restore(
     let _ = new_sock.set_read_timeout(None);
     let _ = new_sock.set_write_timeout(None);
 
-    let writer_clone = new_sock.try_clone().map_err(|err| err.to_string())?;
-    let ctl_clone = new_sock.try_clone().map_err(|err| err.to_string())?;
+    let writer_clone = new_sock.try_clone().map_err(|err| DisconnectFatal {
+        restart: false,
+        code: None,
+        message: err.to_string(),
+    })?;
+    let ctl_clone = new_sock.try_clone().map_err(|err| DisconnectFatal {
+        restart: false,
+        code: None,
+        message: err.to_string(),
+    })?;
+    let instance = welcome.instance.clone();
     let generation = welcome.generation;
     let max_frame = welcome.max_frame;
 
@@ -1657,7 +1875,14 @@ fn reconnect_and_restore(
     if max_frame > 0 {
         shared.max_frame.store(max_frame, Ordering::Relaxed);
     }
-    *shared.reader_ctl.lock().expect("reader_ctl mutex poisoned") = Some(ctl_clone);
+    {
+        let mut ctl = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+        if shared.closed_by_client.load(Ordering::SeqCst) {
+            let _ = new_sock.shutdown(Shutdown::Both);
+            return Ok(None);
+        }
+        *ctl = Some(ctl_clone);
+    }
     *shared.writer.lock().expect("writer mutex poisoned") = Some(writer_clone);
     {
         let mut state = shared.conn.lock().expect("conn mutex poisoned");
@@ -1668,6 +1893,7 @@ fn reconnect_and_restore(
     Ok(Some((
         new_sock,
         new_decoder,
+        instance,
         generation,
         closed_handles,
         early_frames,
@@ -1969,6 +2195,11 @@ fn route_json_event(
                         message: err.message,
                     },
                 );
+            }
+        }
+        "link" => {
+            if let Ok(link) = serde_json::from_slice::<LinkEvent>(payload) {
+                return push_event(events_tx, wake, Event::Link { handle, link });
             }
         }
         "status" => {
@@ -2343,7 +2574,8 @@ mod tests {
             .unwrap();
             drop(s1); // Simulate unexpected brain crash!
 
-            // Generation 2: accept reconnect, expect re-subscribe + repaint!
+            // Generation 2: accept reconnect, expect re-subscribe and push initial REPAINT
+            // directly (no redundant `repaint` request after `subscribe`!).
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
@@ -2368,18 +2600,7 @@ mod tests {
                 }),
             ))
             .unwrap();
-
-            let rep = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let rep_val: serde_json::Value = serde_json::from_slice(&rep.payload).unwrap();
-            assert_eq!(rep_val["op"], "repaint");
-            assert_eq!(rep_val["handle"], 4);
-            let rep_req = rep_val["req"].as_u64().unwrap();
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": rep_req, "ok": true}),
-            ))
-            .unwrap();
+            // Daemon pushes automatic initial REPAINT immediately after subscribe REPLY.
             s2.write_all(&frame::encode_repaint(
                 4,
                 frame::RepaintHead {
@@ -2389,6 +2610,21 @@ mod tests {
                     flags: 0,
                 },
                 b"restored",
+            ))
+            .unwrap();
+
+            // Verify the client does NOT send a redundant `repaint` request; the next frame it
+            // sends is the test's `ping` (or EOF on drop).
+            let next = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let next_val: serde_json::Value = serde_json::from_slice(&next.payload).unwrap();
+            assert_eq!(
+                next_val["op"], "ping",
+                "unexpected request after reconnect subscribe (redundant repaint?): {next_val}"
+            );
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": next_val["req"], "ok": true}),
             ))
             .unwrap();
 
@@ -2402,6 +2638,15 @@ mod tests {
             .unwrap();
         assert_eq!(sub.handle, 4);
 
+        let ev0 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            matches!(ev0, Event::Reconnecting { planned: false, .. }),
+            "expected Event::Reconnecting first, got {ev0:?}"
+        );
+
         let ev1 = client
             .events()
             .recv_timeout(Duration::from_secs(3))
@@ -2410,7 +2655,8 @@ mod tests {
             ev1,
             Event::Reconnected {
                 restart: false,
-                generation: Some(2)
+                instance: Some("same-inst".into()),
+                generation: Some(2),
             }
         );
 
@@ -2430,6 +2676,7 @@ mod tests {
             }
         );
 
+        client.ping().unwrap();
         drop(client);
         server.join().unwrap();
     }
@@ -2479,12 +2726,17 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let until = Instant::now() + Duration::from_millis(450);
             let mut reconnects = 0;
+            let mut held = Vec::new();
             while Instant::now() < until {
                 match listener.accept() {
-                    Ok(_) => reconnects += 1,
+                    Ok((conn, _)) => {
+                        reconnects += 1;
+                        held.push(conn);
+                    }
                     Err(_) => thread::sleep(Duration::from_millis(5)),
                 }
             }
+            drop(held);
             (hello, reconnects)
         })
     }
@@ -2533,15 +2785,24 @@ mod tests {
             ended,
             Event::Disconnected {
                 restart: false,
-                message: LEAVING.to_owned()
+                code: Some(code::EXITING.to_owned()),
+                message: LEAVING.to_owned(),
             },
             "after {:?}",
             told.elapsed()
         );
-        // It is permanent: a request fails with the same words, at once.
+        // It is permanent: a request fails with the same structured code and words, at once.
         let err = client.list().expect_err("no daemon to ask");
+        assert!(err.is_code(code::EXITING), "got {err:?}");
         assert!(
-            matches!(&err, Error::Disconnected { restart: false, message } if message == LEAVING),
+            matches!(
+                &err,
+                Error::Disconnected {
+                    restart: false,
+                    code: Some(c),
+                    message,
+                } if c == code::EXITING && message == LEAVING
+            ),
             "got {err:?}"
         );
 
@@ -2613,7 +2874,8 @@ mod tests {
             after,
             vec![Event::Disconnected {
                 restart: false,
-                message: NAMESPACE_LEFT.to_owned()
+                code: Some(code::EXITING.to_owned()),
+                message: NAMESPACE_LEFT.to_owned(),
             }]
         );
         assert_eq!(
@@ -2632,6 +2894,7 @@ mod tests {
                 after,
                 vec![Event::Disconnected {
                     restart: false,
+                    code: Some(code::EXITING.to_owned()),
                     message: format!(
                         "the namespace left on purpose ({why}): its terminals are ended and nothing listens there now"
                     ),
@@ -2643,16 +2906,16 @@ mod tests {
         assert_eq!(namespace_left(Some("two words")), NAMESPACE_LEFT);
         assert_eq!(namespace_left(Some("")), NAMESPACE_LEFT);
 
-        // The same close after a document that did not say so is a crash: ride it.
+        // The same close after a document that did not say so is a crash: emit Reconnecting
+        // immediately and dial the holder directly (waiting in its backlog with no verdict yet).
         let (after, reconnects) = follower_closed_after_a_document("crashdoc", false, None);
-        assert_eq!(
-            after,
-            Vec::new(),
-            "no verdict while the reconnect window is open"
-        );
         assert!(
-            reconnects >= 1,
-            "a bare close is redialled: {reconnects} attempt(s)"
+            after.len() == 1 && matches!(after[0], Event::Reconnecting { planned: false, .. }),
+            "expected immediate Event::Reconnecting while waiting on holder, got {after:?}"
+        );
+        assert_eq!(
+            reconnects, 1,
+            "direct holder connect opens one connection and waits cleanly: {reconnects}"
         );
     }
 
@@ -2692,5 +2955,380 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn reconnect_preserves_brain_failed_unavailable_and_namespace_reset_codes() {
+        // 1. `brain_failed` on reconnect preserves `code::BRAIN_FAILED` without timeout flattening.
+        {
+            let scratch = ScratchDir::new("bfrec");
+            let listener = UnixListener::bind(scratch.socket()).unwrap();
+            let server = thread::spawn(move || {
+                let (mut s1, _) = listener.accept().unwrap();
+                let mut dec = FrameDecoder::default();
+                let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+                s1.write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 16 << 20),
+                ))
+                .unwrap();
+                let _ = read_raw_frame(&mut s1, &mut dec); // wait for ping before dropping
+                s1.write_all(&frame::encode_json(
+                    ty::ERROR,
+                    0,
+                    &WireError::new(code::RESTART, "replacing brain"),
+                ))
+                .unwrap();
+                drop(s1);
+
+                let (mut s2, _) = listener.accept().unwrap();
+                s2.write_all(&frame::encode_json(
+                    ty::ERROR,
+                    0,
+                    &WireError::new(code::BRAIN_FAILED, "brain crashed 5 times"),
+                ))
+                .unwrap();
+                thread::sleep(Duration::from_millis(50));
+            });
+
+            let client =
+                Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+            let _ = client.ping();
+
+            let ev1 = client
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert!(
+                matches!(
+                    &ev1,
+                    Event::Reconnecting {
+                        planned: true,
+                        code: Some(c),
+                        ..
+                    } if c == code::RESTART
+                ),
+                "got {ev1:?}"
+            );
+            let ev2 = client
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                ev2,
+                Event::Disconnected {
+                    restart: false,
+                    code: Some(code::BRAIN_FAILED.to_owned()),
+                    message: "brain crashed 5 times".into(),
+                }
+            );
+            let rpc_err = client.list().unwrap_err();
+            assert!(rpc_err.is_code(code::BRAIN_FAILED), "got {rpc_err:?}");
+            drop(client);
+            server.join().unwrap();
+        }
+
+        // 2. `unavailable` on reconnect preserves `code::UNAVAILABLE`.
+        {
+            let scratch = ScratchDir::new("unavail");
+            let listener = UnixListener::bind(scratch.socket()).unwrap();
+            let server = thread::spawn(move || {
+                let (mut s1, _) = listener.accept().unwrap();
+                let mut dec = FrameDecoder::default();
+                let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+                s1.write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 16 << 20),
+                ))
+                .unwrap();
+                s1.write_all(&frame::encode_json(
+                    ty::ERROR,
+                    0,
+                    &WireError::new(code::UNAVAILABLE, "remote host offline"),
+                ))
+                .unwrap();
+                drop(s1);
+            });
+            let client =
+                Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+            let ev = client
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                ev,
+                Event::Disconnected {
+                    restart: false,
+                    code: Some(code::UNAVAILABLE.to_owned()),
+                    message: "remote host offline".into(),
+                }
+            );
+            assert!(client.list().unwrap_err().is_code(code::UNAVAILABLE));
+            drop(client);
+            server.join().unwrap();
+        }
+
+        // 3. Different `WELCOME.instance` on reconnect preserves `code::NAMESPACE_RESET`.
+        {
+            let scratch = ScratchDir::new("nsreset");
+            let listener = UnixListener::bind(scratch.socket()).unwrap();
+            let server = thread::spawn(move || {
+                let (mut s1, _) = listener.accept().unwrap();
+                let mut dec = FrameDecoder::default();
+                let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+                s1.write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-old", 1, 16 << 20),
+                ))
+                .unwrap();
+                drop(s1);
+
+                let (mut s2, _) = listener.accept().unwrap();
+                let mut dec2 = FrameDecoder::default();
+                let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+                s2.write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-new", 1, 16 << 20),
+                ))
+                .unwrap();
+            });
+            let client =
+                Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+            let ev1 = client
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert!(matches!(ev1, Event::Reconnecting { planned: false, .. }));
+            let ev2 = client
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert!(
+                matches!(
+                    &ev2,
+                    Event::Disconnected {
+                        restart: false,
+                        code: Some(c),
+                        ..
+                    } if c == code::NAMESPACE_RESET
+                ),
+                "got {ev2:?}"
+            );
+            assert!(client.list().unwrap_err().is_code(code::NAMESPACE_RESET));
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_holder_connect_waits_without_timeout_cliff_and_unblocks_on_drop() {
+        let scratch = ScratchDir::new("holddrop");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (reconn_tx, reconn_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-hold", 1, 16 << 20),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Simulate a holder accepting into backlog without answering `WELCOME` yet.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let hello = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            assert_eq!(hello.ty, ty::HELLO);
+            reconn_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let ev = client
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(ev, Event::Reconnecting { planned: false, .. }));
+        reconn_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Dropping the client while blocked waiting for `WELCOME` must unblock promptly.
+        let started = Instant::now();
+        drop(client);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drop stalled for {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mux_subscribe_accepts_remote_ids_missing_dims_and_routes_link_and_probe() {
+        let scratch = ScratchDir::new("mux");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
+            let mut welcome = mock_welcome("mux-inst", 1, 16 << 20);
+            welcome.features.push("mux".into());
+            welcome.features.push("link_state".into());
+            stream
+                .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                .unwrap();
+
+            // Subscribe while remote host is offline: REPLY omits seq/cols/rows, followed by
+            // `EVENT link {state:"reconnecting"}`.
+            let sub_frame = read_raw_frame(&mut stream, &mut dec).unwrap();
+            let sub_val: serde_json::Value = serde_json::from_slice(&sub_frame.payload).unwrap();
+            assert_eq!(sub_val["op"], "subscribe");
+            assert_eq!(sub_val["id"], "peer-a/rs-wall/t1");
+            stream
+                .write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({"req": sub_val["req"], "ok": true, "handle": 11, "role": "attach"}),
+                ))
+                .unwrap();
+            stream
+                .write_all(&frame::encode_json(
+                    ty::EVENT,
+                    11,
+                    &serde_json::json!({
+                        "ev": "link",
+                        "state": "reconnecting",
+                        "host": "peer-a",
+                        "ns": "rs-wall",
+                        "terminal": "t1",
+                        "reason": "host_offline"
+                    }),
+                ))
+                .unwrap();
+
+            // Receive `probe` on stream 0 and answer with `link live` + `REPAINT`.
+            let probe_frame = read_raw_frame(&mut stream, &mut dec).unwrap();
+            let probe_val: serde_json::Value =
+                serde_json::from_slice(&probe_frame.payload).unwrap();
+            assert_eq!(probe_val["op"], "probe");
+            assert_eq!(probe_val["reason"], "wake");
+            stream
+                .write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({"req": probe_val["req"], "ok": true}),
+                ))
+                .unwrap();
+            stream
+                .write_all(&frame::encode_json(
+                    ty::EVENT,
+                    11,
+                    &serde_json::json!({
+                        "ev": "link",
+                        "state": "live",
+                        "host": "peer-a",
+                        "ns": "rs-wall",
+                        "terminal": "t1",
+                        "instance": "remote-inst",
+                        "generation": 4
+                    }),
+                ))
+                .unwrap();
+            stream
+                .write_all(&frame::encode_repaint(
+                    11,
+                    frame::RepaintHead {
+                        seq: 99,
+                        cols: 100,
+                        rows: 30,
+                        flags: 0,
+                    },
+                    b"hello-remote",
+                ))
+                .unwrap();
+            let _ = read_raw_frame(&mut stream, &mut dec);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe_with(&Subscribe {
+                id: "peer-a/rs-wall/t1".into(),
+                mode: Mode::Raw,
+                role: Role::Attach,
+                history_rows: None,
+                flow: Some(Flow::Lossy),
+                cols: None,
+                rows: None,
+            })
+            .unwrap();
+        assert_eq!(sub.handle, 11);
+        assert_eq!((sub.cols, sub.rows), (0, 0));
+
+        let ev1 = client
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            ev1,
+            Event::Link {
+                handle: 11,
+                link: LinkEvent {
+                    host: Some("peer-a".into()),
+                    ns: Some("rs-wall".into()),
+                    terminal: Some("t1".into()),
+                    state: LinkState::Reconnecting {
+                        reason: Some("host_offline".into()),
+                    },
+                },
+            }
+        );
+
+        client.probe(Some("wake")).unwrap();
+        let ev2 = client
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            ev2,
+            Event::Link {
+                handle: 11,
+                link: LinkEvent {
+                    host: Some("peer-a".into()),
+                    ns: Some("rs-wall".into()),
+                    terminal: Some("t1".into()),
+                    state: LinkState::Live {
+                        instance: Some("remote-inst".into()),
+                        generation: Some(4),
+                    },
+                },
+            }
+        );
+        let ev3 = client
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            ev3,
+            Event::Repaint {
+                handle: 11,
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+
+        drop(client);
+        server.join().unwrap();
     }
 }

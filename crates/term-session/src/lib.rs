@@ -13,6 +13,7 @@
 //!   scrollback state, `OSC 7` pwd, bells, and throughput counters.
 
 pub mod coalesce;
+mod fs_watch;
 mod hub;
 mod inbox;
 mod session;
@@ -30,6 +31,7 @@ pub use sessions::{wall_id_for_extra, News, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
     code, Capture, CaptureFormat, CaptureReply, Colors, ConnectOptions, Error, Flow, IfExists, Key,
-    KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, Role, Subscribe, Target,
-    TermInfo, View, ViewReply, Welcome, WireError,
+    KeyAction, LinkEvent, LinkExit, LinkState, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt,
+    Role, Subscribe, Target, TermInfo, View, ViewReply, Welcome, WireError,
 };
+pub use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};

@@ -13,30 +13,56 @@ use termd_client::{
     Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, Role, Subscribe,
     Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
 };
+use wall_core::conn::{PanelConnState, ReconnectReason};
 
 /// Current lifecycle state of the underlying `g3d-termd` connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonState {
     /// Connected to a live brain (`restarted` becomes `true` once at least one restart was ridden).
     Connected {
+        instance: Option<String>,
         generation: Option<u64>,
         restarted: bool,
     },
-    /// Daemon connection ended permanently (namespace stopped, instance replaced, or timed out).
-    Gone { restart: bool, message: String },
+    /// Socket dropped recoverably (`ERROR restart` or bare EOF); dialing the holder directly.
+    Reconnecting {
+        planned: bool,
+        code: Option<String>,
+        reason: String,
+    },
+    /// Daemon connection ended permanently (namespace stopped, `brain_failed`, instance replaced,
+    /// or no holder listening).
+    Gone {
+        restart: bool,
+        code: Option<String>,
+        message: String,
+    },
 }
 
 /// Connection-level events reported to the host via [`SessionHub::poll_daemon_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum DaemonEvent {
-    /// Client rode a daemon brain restart (`ERROR restart` when `restart` is true, or crash),
-    /// re-subscribed active terminals, and requested repaints.
+    /// Connection dropped recoverably and the client is dialing the holder directly.
+    Reconnecting {
+        planned: bool,
+        code: Option<String>,
+        reason: String,
+    },
+    /// Client rode a daemon brain restart (`ERROR restart` when `restart` is true, or crash) and
+    /// re-subscribed active terminals.
     Reconnected {
         restart: bool,
+        instance: Option<String>,
         generation: Option<u64>,
     },
-    /// Daemon connection ended permanently without recovery.
-    Gone { restart: bool, message: String },
+    /// Daemon connection ended permanently without automatic recovery (`code` preserves
+    /// structured codes such as `brain_failed`, `exiting`, `unavailable`, `namespace_reset`,
+    /// and `holder_lost`).
+    Gone {
+        restart: bool,
+        code: Option<String>,
+        message: String,
+    },
     /// Pushed status document when `status_follow` is active.
     Status(serde_json::Value),
     /// Requested daemon upgrade failed; previous brain continues serving.
@@ -423,6 +449,7 @@ impl SessionHub {
             }),
             daemon: Mutex::new(DaemonTracking {
                 state: DaemonState::Connected {
+                    instance: welcome.instance.clone(),
                     generation: welcome.generation,
                     restarted: false,
                 },
@@ -541,13 +568,38 @@ impl SessionHub {
             self.inner.options.coalesce.inbox_max_bytes,
         ));
         pending.finish(sub.handle, Arc::clone(&inbox));
+        let (cols, rows, initial_conn_state) = if sub.cols > 0 && sub.rows > 0 {
+            let welcome = self.inner.termd_handle().welcome();
+            let instance = sub.instance.or(welcome.instance).unwrap_or_default();
+            let generation = sub.generation.or(welcome.generation).unwrap_or(0);
+            (
+                sub.cols,
+                sub.rows,
+                PanelConnState::Live {
+                    instance,
+                    generation,
+                },
+            )
+        } else {
+            // Mux subscribe while the remote host is offline omits cols/rows; start blank in
+            // `Reconnecting(HostOffline)` with a safe placeholder grid until `EVENT link` + `REPAINT`.
+            (
+                80,
+                24,
+                PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    host: None,
+                },
+            )
+        };
         match TerminalSession::spawn_worker(
             Arc::clone(&self.inner),
             id.to_owned(),
             sub.handle,
             sub.role,
-            sub.cols,
-            sub.rows,
+            cols,
+            rows,
+            initial_conn_state,
             self.inner.current_theme(),
             self.inner.options.coalesce,
             inbox,
@@ -659,6 +711,11 @@ impl SessionHub {
     pub fn stop(&self) -> Result<(), Error> {
         self.inner.termd_handle().stop()
     }
+
+    /// Sends an immediate link health `probe` on a mux bridge connection.
+    pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
+        self.inner.termd_handle().probe(reason)
+    }
 }
 
 fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
@@ -708,10 +765,12 @@ fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
                                 let msg = "daemon stopped".to_string();
                                 guard.state = DaemonState::Gone {
                                     restart: false,
+                                    code: None,
                                     message: msg.clone(),
                                 };
                                 guard.events.push_back(DaemonEvent::Gone {
                                     restart: false,
+                                    code: None,
                                     message: msg,
                                 });
                                 true
@@ -720,6 +779,11 @@ fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
                         if notify {
                             let table = inner.routing.lock().expect("routing mutex poisoned");
                             for inbox in table.inboxes.values() {
+                                let _ = inbox.push_unbounded(Event::Disconnected {
+                                    restart: false,
+                                    code: None,
+                                    message: "daemon stopped".to_string(),
+                                });
                                 inbox.close();
                             }
                             drop(table);
@@ -747,40 +811,96 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         | Event::Lagged { handle, .. }
         | Event::Exit { handle, .. }
         | Event::Closed { handle }
-        | Event::TermError { handle, .. } => *handle,
+        | Event::TermError { handle, .. }
+        | Event::Link { handle, .. } => *handle,
+        Event::Reconnecting {
+            planned,
+            code,
+            reason,
+        } => {
+            {
+                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                guard.state = DaemonState::Reconnecting {
+                    planned: *planned,
+                    code: code.clone(),
+                    reason: reason.clone(),
+                };
+                guard.events.push_back(DaemonEvent::Reconnecting {
+                    planned: *planned,
+                    code: code.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            {
+                let table = inner.routing.lock().expect("routing mutex poisoned");
+                for inbox in table.inboxes.values() {
+                    let _ = inbox.push_unbounded(Event::Reconnecting {
+                        planned: *planned,
+                        code: code.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            (inner.wake)();
+            return;
+        }
         Event::Reconnected {
             restart,
+            instance,
             generation,
         } => {
             {
                 let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
                 guard.state = DaemonState::Connected {
+                    instance: instance.clone(),
                     generation: *generation,
                     restarted: true,
                 };
                 guard.events.push_back(DaemonEvent::Reconnected {
                     restart: *restart,
+                    instance: instance.clone(),
                     generation: *generation,
                 });
+            }
+            {
+                let table = inner.routing.lock().expect("routing mutex poisoned");
+                for inbox in table.inboxes.values() {
+                    let _ = inbox.push_unbounded(Event::Reconnected {
+                        restart: *restart,
+                        instance: instance.clone(),
+                        generation: *generation,
+                    });
+                }
             }
             (inner.wake)();
             return;
         }
-        Event::Disconnected { restart, message } => {
+        Event::Disconnected {
+            restart,
+            code,
+            message,
+        } => {
             {
                 let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
                 guard.state = DaemonState::Gone {
                     restart: *restart,
+                    code: code.clone(),
                     message: message.clone(),
                 };
                 guard.events.push_back(DaemonEvent::Gone {
                     restart: *restart,
+                    code: code.clone(),
                     message: message.clone(),
                 });
             }
             {
                 let table = inner.routing.lock().expect("routing mutex poisoned");
                 for inbox in table.inboxes.values() {
+                    let _ = inbox.push_unbounded(Event::Disconnected {
+                        restart: *restart,
+                        code: code.clone(),
+                        message: message.clone(),
+                    });
                     inbox.close();
                 }
             }

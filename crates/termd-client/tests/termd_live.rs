@@ -77,7 +77,6 @@ impl ScratchDaemon {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
-            reconnect_window: Duration::from_secs(10),
         }
     }
 
@@ -99,7 +98,6 @@ impl Drop for ScratchDaemon {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(3),
-            reconnect_window: Duration::from_millis(100),
         };
         // The holder's pid, read while it still holds the namespace.
         let sock = self.dir.join(format!("termd-{}.sock", self.ns));
@@ -744,7 +742,14 @@ fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
     assert_eq!(accepted_gen, gen_before);
     drop(upgrader);
 
-    // Wait for `Event::Reconnected` and the fresh `Event::Repaint` that follows re-subscription.
+    // Wait for `Event::Reconnecting`, then `Event::Reconnected`, then the fresh `Event::Repaint`.
+    let reconning = wait_for_event(&client, Duration::from_secs(10), |ev| {
+        matches!(ev, Event::Reconnecting { .. })
+    });
+    assert!(
+        matches!(reconning, Event::Reconnecting { planned: true, .. }),
+        "expected planned Event::Reconnecting on upgrade, got {reconning:?}"
+    );
     let reconn_ev = wait_for_event(&client, Duration::from_secs(10), |ev| {
         matches!(ev, Event::Reconnected { .. })
     });
@@ -752,6 +757,7 @@ fn rides_daemon_upgrade_restart_resubscribing_and_continuing() {
         Event::Reconnected {
             restart,
             generation,
+            ..
         } => {
             assert!(restart, "expected planned restart=true on upgrade");
             assert!(
@@ -815,6 +821,13 @@ fn rides_unplanned_brain_crash_and_restores_subscription() {
         .unwrap();
     assert!(status.success());
 
+    let reconning = wait_for_event(&client, Duration::from_secs(10), |ev| {
+        matches!(ev, Event::Reconnecting { .. })
+    });
+    assert!(
+        matches!(reconning, Event::Reconnecting { planned: false, .. }),
+        "expected unplanned Event::Reconnecting on crash, got {reconning:?}"
+    );
     let reconn_ev = wait_for_event(&client, Duration::from_secs(10), |ev| {
         matches!(ev, Event::Reconnected { .. })
     });
@@ -822,7 +835,8 @@ fn rides_unplanned_brain_crash_and_restores_subscription() {
         reconn_ev,
         Event::Reconnected {
             restart: false,
-            generation: Some(2)
+            instance: welcome.instance.clone(),
+            generation: Some(2),
         }
     );
 
@@ -983,10 +997,16 @@ fn stop_ends_a_subscribed_client_at_once_with_the_daemons_message() {
         out.after_asking.as_millis(),
         out.reconnect_attempts
     );
-    let Event::Disconnected { restart, message } = &out.event else {
+    let Event::Disconnected {
+        restart,
+        code,
+        message,
+    } = &out.event
+    else {
         panic!("expected Disconnected, got {:?}", out.event);
     };
     assert!(!restart, "a namespace that left is not a restart");
+    assert_eq!(code.as_deref(), Some(code::EXITING));
     // `ERROR exiting` carries the cause; the client passes it on as it came.
     assert!(
         message.contains("stop") && !message.starts_with("exiting:"),
@@ -1021,10 +1041,16 @@ fn stop_ends_a_status_follower_at_once_too() {
         out.saw_exiting_document,
         "a follower's last document says exiting"
     );
-    let Event::Disconnected { restart, message } = &out.event else {
+    let Event::Disconnected {
+        restart,
+        code,
+        message,
+    } = &out.event
+    else {
         panic!("expected Disconnected, got {:?}", out.event);
     };
     assert!(!restart, "a namespace that left is not a restart");
+    assert_eq!(code.as_deref(), Some(code::EXITING));
     assert!(
         message.contains("left on purpose"),
         "expected the client to say the namespace left, got {message:?}"
@@ -1094,6 +1120,7 @@ fn g3d_upgrade_of_the_brain_alone_still_reconnects() {
         Event::Reconnected {
             restart,
             generation,
+            ..
         } => {
             assert!(restart, "expected planned restart=true on upgrade");
             assert!(

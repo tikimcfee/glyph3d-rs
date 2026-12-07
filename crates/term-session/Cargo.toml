@@ -12,5 +12,9 @@ term-cells = { path = "../term-cells" }
 termd-client = { path = "../termd-client" }
 wall-core = { path = "../wall-core" }
 
+# `inotify` (Linux) and `kqueue` (macOS/BSD) socket-directory watches + wake pipe (zero polling).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -9,9 +9,29 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
-use term_cells::{Modes, Screen};
-use termd_client::{Error, Event, Key, Mouse, Role, TermdHandle, View, ViewReply};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use term_cells::{Cell, Modes, Screen};
+use termd_client::{code, Error, Event, Key, LinkState, Mouse, Role, TermdHandle, View, ViewReply};
+use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+
+fn epoch_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Blanks every cell, hides the cursor, clears clusters and hyperlinks, and stamps every row
+/// dirty so downstream renderers drop all stale pixels on disconnect.
+pub(crate) fn clear_screen_cells(screen: &mut Screen) {
+    screen.generation = screen.generation.saturating_add(1);
+    screen.cells.fill(Cell::BLANK);
+    screen.row_gen.fill(screen.generation);
+    screen.wrapped.fill(false);
+    screen.cursor.visible = false;
+    screen.clusters.clear();
+    screen.hyperlinks.clear();
+    screen.link_spans.clear();
+}
 
 /// Scrollback view position and history depth of a subscription (`offset = 0` is live).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +239,7 @@ struct PublishedMeta {
     scrollback: ScrollbackState,
     bell_total: u64,
     role: Role,
+    conn_state: PanelConnState,
     exit: Option<ExitInfo>,
     closed: bool,
     last_error: Option<(String, String)>,
@@ -407,7 +428,9 @@ impl Drop for TerminalSession {
         if let Some(join) = self.worker.take() {
             let _ = join.join();
         }
-        if !self.meta.closed && self.meta.exit.is_none() && !self.hub.is_closing() {
+        // Unsubscribe whenever `Event::Closed` never ended the handle (including mux `[exited]`
+        // panels, whose handles stay allocated until the user dismisses them).
+        if !self.meta.closed && !self.hub.is_closing() {
             self.hub.send_async(AsyncCmd::Unsubscribe {
                 handle: self.handle,
             });
@@ -418,7 +441,7 @@ impl Drop for TerminalSession {
 impl TerminalSession {
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal constructor wiring hub, subscription dimensions, theme, policy, inbox, and wake"
+        reason = "internal constructor wiring hub, subscription dimensions, conn state, theme, policy, inbox, and wake"
     )]
     pub(crate) fn spawn_worker(
         hub: Arc<HubInner>,
@@ -427,6 +450,7 @@ impl TerminalSession {
         role: Role,
         cols: u16,
         rows: u16,
+        initial_conn_state: PanelConnState,
         theme: Theme,
         policy: CoalescePolicy,
         inbox: Arc<SessionInbox>,
@@ -434,7 +458,11 @@ impl TerminalSession {
     ) -> Result<Self, Error> {
         let mut initial_vt = Vt::new(cols, rows, &theme);
         let mut initial_screen = Screen::new(cols, rows);
-        initial_vt.fill(&mut initial_screen);
+        if initial_conn_state.is_live() {
+            initial_vt.fill(&mut initial_screen);
+        } else {
+            clear_screen_cells(&mut initial_screen);
+        }
         let initial_cursor_color = initial_vt.cursor_color();
         let initial_modes = initial_screen.modes;
 
@@ -448,6 +476,7 @@ impl TerminalSession {
             scrollback: ScrollbackState::default(),
             bell_total: 0,
             role,
+            conn_state: initial_conn_state.clone(),
             exit: None,
             closed: false,
             last_error: None,
@@ -484,6 +513,7 @@ impl TerminalSession {
                     worker_id,
                     cols,
                     rows,
+                    initial_conn_state,
                     theme,
                     policy,
                     worker_vt,
@@ -603,6 +633,58 @@ impl TerminalSession {
         self.meta.role
     }
 
+    /// Current per-panel connection state (`Live`, `Reconnecting`, `Lost`, or `Ended`).
+    pub fn conn_state(&self) -> &PanelConnState {
+        &self.meta.conn_state
+    }
+
+    /// `true` when the panel is connected (`PanelConnState::Live`) and not ended.
+    pub fn is_live(&self) -> bool {
+        self.meta.conn_state.is_live() && !self.is_ended()
+    }
+
+    /// Updates `conn_state` directly on the window thread (e.g. when `DaemonEvent::Gone`
+    /// with `brain_failed` is processed before the worker flushed), blanking `front_screen` and
+    /// `Vt` whenever leaving `Live`. Returns `true` if the screen or state changed.
+    pub(crate) fn set_conn_state_and_clear(&mut self, next: PanelConnState) -> bool {
+        let mut changed = false;
+        let leaving_live = !next.is_live();
+        if self.meta.conn_state != next {
+            self.meta.conn_state = next.clone();
+            changed = true;
+        }
+        if leaving_live {
+            let needs_clear = self.front_screen.cursor.visible
+                || self.front_screen.cells.iter().any(|c| *c != Cell::BLANK)
+                || !self.front_screen.clusters.is_empty()
+                || !self.front_screen.link_spans.is_empty();
+            if needs_clear {
+                let theme = self.hub.current_theme();
+                let (cols, rows) = (self.front_screen.cols.max(1), self.front_screen.rows.max(1));
+                {
+                    let mut vt = self.vt.lock().expect("vt mutex poisoned");
+                    *vt = Vt::new(cols, rows, &theme);
+                }
+                clear_screen_cells(&mut self.front_screen);
+                changed = true;
+            }
+        }
+        if changed {
+            let mut slot = self
+                .shared
+                .published
+                .lock()
+                .expect("published mutex poisoned");
+            slot.meta.conn_state = next;
+            if leaving_live {
+                clear_screen_cells(&mut slot.screen);
+            }
+            slot.meta.meta_gen += 1;
+            self.seen_meta_gen = slot.meta.meta_gen;
+        }
+        changed
+    }
+
     /// Process exit details once the program has exited.
     pub fn exit_status(&self) -> Option<&ExitInfo> {
         self.meta.exit.as_ref()
@@ -610,7 +692,7 @@ impl TerminalSession {
 
     /// `true` once the program has exited or the terminal has closed.
     pub fn is_ended(&self) -> bool {
-        self.meta.exit.is_some() || self.meta.closed
+        self.meta.exit.is_some() || self.meta.closed || self.meta.conn_state.is_ended()
     }
 
     /// `true` once `Event::Closed` has arrived for this handle.
@@ -796,7 +878,7 @@ impl TerminalSession {
 
     /// Queues a key event in FIFO order without blocking the window thread.
     pub fn send_key(&self, key: Key) {
-        if self.is_ended() {
+        if !self.is_live() {
             return;
         }
         self.hub.send_async(AsyncCmd::Key {
@@ -812,7 +894,7 @@ impl TerminalSession {
     /// only this terminal's subsequent input commands until the paste completes; other terminals
     /// and lifecycle commands such as `Kill` continue uninterrupted.
     pub fn send_paste(&self, text: String) {
-        if self.is_ended() || text.is_empty() {
+        if !self.is_live() || text.is_empty() {
             return;
         }
         self.hub.send_async(AsyncCmd::Paste {
@@ -824,7 +906,7 @@ impl TerminalSession {
 
     /// Queues a pointer event in FIFO order without blocking the window thread.
     pub fn send_mouse(&self, mouse: Mouse) {
-        if self.is_ended() {
+        if !self.is_live() {
             return;
         }
         self.hub.send_async(AsyncCmd::Mouse {
@@ -837,7 +919,7 @@ impl TerminalSession {
     /// Queues a terminal resize without blocking the window thread, coalescing in place so only
     /// the latest `(cols, rows)` for this terminal is sent over the wire during a multi-step drag.
     pub fn send_resize(&self, cols: u16, rows: u16) {
-        if self.is_ended() {
+        if !self.is_live() {
             return;
         }
         self.shared.resize_asked.store(true, Ordering::Release);
@@ -853,7 +935,7 @@ impl TerminalSession {
     /// Queues a scrollback `view` step without blocking the window thread; updates `scrollback`
     /// and invokes `wake` once `ViewReply` arrives.
     pub fn send_view(&self, view: View) {
-        if self.is_ended() {
+        if !self.is_live() {
             return;
         }
         self.hub.send_async(AsyncCmd::View {
@@ -867,7 +949,7 @@ impl TerminalSession {
 
     /// Queues an explicit `repaint` request without blocking the window thread (deduplicated per handle).
     pub fn send_repaint(&self) {
-        if self.is_ended() {
+        if !self.is_live() {
             return;
         }
         self.hub.send_async(AsyncCmd::Repaint {
@@ -879,7 +961,7 @@ impl TerminalSession {
 
     /// Queues raw PTY input bytes in FIFO order without blocking the window thread.
     pub fn send_input(&self, bytes: Vec<u8>) {
-        if self.is_ended() || bytes.is_empty() {
+        if !self.is_live() || bytes.is_empty() {
             return;
         }
         self.hub.send_async(AsyncCmd::Input {
@@ -908,6 +990,7 @@ fn session_worker_loop(
     session_id: String,
     initial_cols: u16,
     initial_rows: u16,
+    mut conn_state: PanelConnState,
     mut theme: Theme,
     policy: CoalescePolicy,
     vt_mutex: Arc<Mutex<Vt>>,
@@ -917,9 +1000,11 @@ fn session_worker_loop(
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut working_screen = Screen::new(initial_cols, initial_rows);
-    {
+    if conn_state.is_live() {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         vt.fill(&mut working_screen);
+    } else {
+        clear_screen_cells(&mut working_screen);
     }
 
     let mut coalescer = Coalescer::new(policy);
@@ -937,6 +1022,9 @@ fn session_worker_loop(
     let mut exit_info: Option<ExitInfo> = None;
     let mut closed = false;
     let mut last_error: Option<(String, String)> = None;
+    let mut pending_live: Option<(String, u64)> = None;
+    let mut screen_cleared = !conn_state.is_live();
+    let mut cleared_for_delta = false;
     let mut meta_dirty = false;
     let mut grow_repaint_due: Option<Instant> = None;
     // The text the screen held when a resize was asked for (its weight, `vt_text_weight`),
@@ -974,6 +1062,17 @@ fn session_worker_loop(
             for event in batch.drain(..) {
                 match event {
                     Event::Output { bytes, .. } => {
+                        if let Some((instance, generation)) = pending_live.take() {
+                            conn_state = PanelConnState::Live {
+                                instance,
+                                generation,
+                            };
+                            screen_cleared = false;
+                            meta_dirty = true;
+                        }
+                        if !conn_state.is_live() {
+                            continue;
+                        }
                         crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
                         // Whether this payload starts inside a frame (one can span payloads).
@@ -1015,8 +1114,23 @@ fn session_worker_loop(
                                 vt.feed(slice);
                             }
                         }
+                        if let Some((instance, generation)) = pending_live.take() {
+                            conn_state = PanelConnState::Live {
+                                instance,
+                                generation,
+                            };
+                            meta_dirty = true;
+                        } else if matches!(conn_state, PanelConnState::Reconnecting { .. }) {
+                            conn_state = PanelConnState::Live {
+                                instance: String::new(),
+                                generation: 0,
+                            };
+                            meta_dirty = true;
+                        }
                         prev_vt_title.clear();
                         clear_awaits_frame = false;
+                        screen_cleared = false;
+                        cleared_for_delta = false;
                         if viewing_scrollback != view {
                             viewing_scrollback = view;
                             meta_dirty = true;
@@ -1131,6 +1245,16 @@ fn session_worker_loop(
                     }
                     Event::Closed { .. } => {
                         closed = true;
+                        pending_live = None;
+                        conn_state = PanelConnState::Ended {
+                            exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                                code: e.code,
+                                signal: e.signal.clone(),
+                            }),
+                            ended_at_ms: Some(epoch_now_ms()),
+                            ended_at_approx: false,
+                            dismissible: false,
+                        };
                         meta_dirty = true;
                         coalescer.mark_immediate();
                     }
@@ -1139,6 +1263,199 @@ fn session_worker_loop(
                         meta_dirty = true;
                         coalescer.mark_dirty();
                     }
+                    Event::Reconnecting { .. } => {
+                        if !conn_state.is_ended() {
+                            pending_live = None;
+                            conn_state = PanelConnState::Reconnecting {
+                                reason: ReconnectReason::TermdRestart,
+                                host: None,
+                            };
+                            clear_session_on_leave_live(
+                                &vt_mutex,
+                                &mut working_screen,
+                                &theme,
+                                &mut clear_awaits_frame,
+                                &mut grow_repaint_due,
+                                &mut viewing_scrollback,
+                                &mut view_offset_zeroed,
+                                &mut screen_cleared,
+                                &mut cleared_for_delta,
+                            );
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    }
+                    Event::Reconnected {
+                        instance,
+                        generation,
+                        ..
+                    } => {
+                        if !conn_state.is_ended() {
+                            pending_live =
+                                Some((instance.unwrap_or_default(), generation.unwrap_or(0)));
+                        }
+                    }
+                    Event::Disconnected { code, message, .. } => {
+                        if !conn_state.is_ended() {
+                            pending_live = None;
+                            conn_state = match code.as_deref() {
+                                Some(code::BRAIN_FAILED) => PanelConnState::Lost {
+                                    reason: LostReason::BrainFailed,
+                                    host: None,
+                                    detail: message,
+                                },
+                                Some(code::NAMESPACE_RESET) => PanelConnState::Lost {
+                                    reason: LostReason::NamespaceReset,
+                                    host: None,
+                                    detail: message,
+                                },
+                                Some(code::EXITING) => PanelConnState::Ended {
+                                    exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                                        code: e.code,
+                                        signal: e.signal.clone(),
+                                    }),
+                                    ended_at_ms: Some(epoch_now_ms()),
+                                    ended_at_approx: false,
+                                    dismissible: false,
+                                },
+                                Some(code::UNAVAILABLE) => PanelConnState::Lost {
+                                    reason: LostReason::HostUnreachable,
+                                    host: None,
+                                    detail: message,
+                                },
+                                _ => PanelConnState::Lost {
+                                    reason: LostReason::HolderLost,
+                                    host: None,
+                                    detail: message,
+                                },
+                            };
+                            clear_session_on_leave_live(
+                                &vt_mutex,
+                                &mut working_screen,
+                                &theme,
+                                &mut clear_awaits_frame,
+                                &mut grow_repaint_due,
+                                &mut viewing_scrollback,
+                                &mut view_offset_zeroed,
+                                &mut screen_cleared,
+                                &mut cleared_for_delta,
+                            );
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    }
+                    Event::Link { link, .. } => match link.state {
+                        LinkState::Live {
+                            instance,
+                            generation,
+                        } => {
+                            let inst = instance.unwrap_or_default();
+                            let gen = generation.unwrap_or(0);
+                            if conn_state.is_live() {
+                                let next = PanelConnState::Live {
+                                    instance: inst,
+                                    generation: gen,
+                                };
+                                if conn_state != next {
+                                    conn_state = next;
+                                    meta_dirty = true;
+                                    coalescer.mark_immediate();
+                                }
+                            } else {
+                                // `EVENT link {state:"live"}` always precedes `REPAINT`; hold
+                                // `(instance, generation)` so `REPAINT` swaps state + live cells
+                                // atomically in one publish.
+                                pending_live = Some((inst, gen));
+                            }
+                        }
+                        LinkState::Reconnecting { reason } => {
+                            pending_live = None;
+                            conn_state = PanelConnState::Reconnecting {
+                                reason: ReconnectReason::from_wire(reason.as_deref()),
+                                host: link.host,
+                            };
+                            clear_session_on_leave_live(
+                                &vt_mutex,
+                                &mut working_screen,
+                                &theme,
+                                &mut clear_awaits_frame,
+                                &mut grow_repaint_due,
+                                &mut viewing_scrollback,
+                                &mut view_offset_zeroed,
+                                &mut screen_cleared,
+                                &mut cleared_for_delta,
+                            );
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                        LinkState::Lost { reason, message } => {
+                            pending_live = None;
+                            conn_state = PanelConnState::Lost {
+                                reason: LostReason::from_wire(reason.as_deref()),
+                                host: link.host,
+                                detail: message.unwrap_or_default(),
+                            };
+                            clear_session_on_leave_live(
+                                &vt_mutex,
+                                &mut working_screen,
+                                &theme,
+                                &mut clear_awaits_frame,
+                                &mut grow_repaint_due,
+                                &mut viewing_scrollback,
+                                &mut view_offset_zeroed,
+                                &mut screen_cleared,
+                                &mut cleared_for_delta,
+                            );
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                        LinkState::Ended {
+                            ended_at_ms,
+                            ended_at_approx,
+                            exit,
+                        } => {
+                            pending_live = None;
+                            let panel_exit = exit
+                                .map(|ex| PanelExitInfo {
+                                    code: ex.code,
+                                    signal: ex.signal,
+                                })
+                                .or_else(|| {
+                                    exit_info.as_ref().map(|e| PanelExitInfo {
+                                        code: e.code,
+                                        signal: e.signal.clone(),
+                                    })
+                                });
+                            if exit_info.is_none() {
+                                if let Some(ref ex) = panel_exit {
+                                    exit_info = Some(ExitInfo {
+                                        code: ex.code,
+                                        signal: ex.signal.clone(),
+                                        seq: 0,
+                                    });
+                                }
+                            }
+                            conn_state = PanelConnState::Ended {
+                                exit: panel_exit,
+                                ended_at_ms,
+                                ended_at_approx,
+                                dismissible: true,
+                            };
+                            clear_session_on_leave_live(
+                                &vt_mutex,
+                                &mut working_screen,
+                                &theme,
+                                &mut clear_awaits_frame,
+                                &mut grow_repaint_due,
+                                &mut viewing_scrollback,
+                                &mut view_offset_zeroed,
+                                &mut screen_cleared,
+                                &mut cleared_for_delta,
+                            );
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -1152,7 +1469,7 @@ fn session_worker_loop(
         if let Some(due) = grow_repaint_due {
             if Instant::now() >= due {
                 grow_repaint_due = None;
-                if alive && !closed && exit_info.is_none() {
+                if alive && !closed && exit_info.is_none() && conn_state.is_live() {
                     if let Some(hub) = hub_weak.upgrade() {
                         hub.send_async(AsyncCmd::Repaint {
                             handle,
@@ -1172,7 +1489,10 @@ fn session_worker_loop(
         let now = Instant::now();
         let decision = coalescer.poll(
             now,
-            (sync_active || clear_awaits_frame) && !closed && exit_info.is_none(),
+            (sync_active || clear_awaits_frame)
+                && !closed
+                && exit_info.is_none()
+                && conn_state.is_live(),
         );
         // A program that redraws on SIGWINCH by erasing first: while the resize hold lasts, a
         // screen that has lost most of its text (under 40% of what it held at the resize) is
@@ -1183,6 +1503,7 @@ fn session_worker_loop(
                 if text_at_resize > 0
                     && !closed
                     && exit_info.is_none()
+                    && conn_state.is_live()
                     && vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned")) * 5
                         < text_at_resize * 2 =>
             {
@@ -1214,6 +1535,9 @@ fn session_worker_loop(
                     &mut view_offset_zeroed,
                     &mut bell_delta,
                     &mut role_override,
+                    &conn_state,
+                    screen_cleared,
+                    &mut cleared_for_delta,
                     &exit_info,
                     closed,
                     &last_error,
@@ -1245,6 +1569,9 @@ fn session_worker_loop(
                         &mut view_offset_zeroed,
                         &mut bell_delta,
                         &mut role_override,
+                        &conn_state,
+                        screen_cleared,
+                        &mut cleared_for_delta,
                         &exit_info,
                         closed,
                         &last_error,
@@ -1267,6 +1594,36 @@ fn session_worker_loop(
             }
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "clears worker-local VT and screen state in place when leaving Live"
+)]
+fn clear_session_on_leave_live(
+    vt_mutex: &Arc<Mutex<Vt>>,
+    working_screen: &mut Screen,
+    theme: &Theme,
+    clear_awaits_frame: &mut bool,
+    grow_repaint_due: &mut Option<Instant>,
+    viewing_scrollback: &mut bool,
+    view_offset_zeroed: &mut bool,
+    screen_cleared: &mut bool,
+    cleared_for_delta: &mut bool,
+) {
+    {
+        let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
+        let cols = vt.cols().max(1);
+        let rows = vt.rows().max(1);
+        *vt = Vt::new(cols, rows, theme);
+    }
+    clear_screen_cells(working_screen);
+    *clear_awaits_frame = false;
+    *grow_repaint_due = None;
+    *viewing_scrollback = false;
+    *view_offset_zeroed = true;
+    *screen_cleared = true;
+    *cleared_for_delta = true;
 }
 
 /// Releases an awaited outside-frame clear hold when the coalescer's `sync_timeout` safety
@@ -1361,6 +1718,9 @@ fn publish_snapshot(
     view_offset_zeroed: &mut bool,
     bell_delta: &mut u64,
     role_override: &mut Option<Role>,
+    conn_state: &PanelConnState,
+    screen_cleared: bool,
+    cleared_for_delta: &mut bool,
     exit_info: &Option<ExitInfo>,
     closed: bool,
     last_error: &Option<(String, String)>,
@@ -1368,22 +1728,37 @@ fn publish_snapshot(
     wake: &(dyn Fn() + Send + Sync),
 ) {
     fill_scratch.has_fill = false;
-    let (mut screen_changed, cursor_color) = {
+    let (mut screen_changed, cursor_color) = if !screen_cleared {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         let changed = vt.fill(working_screen);
         if changed {
             fill_scratch.capture_from_vt(vt.last_fill_delta());
         }
         (changed, vt.cursor_color())
+    } else {
+        // Disconnected or remote-ended panels stay completely blank (no ghost text, cursor hidden)
+        // until `REPAINT` returns them to `Live`.
+        let cleared = std::mem::take(cleared_for_delta);
+        if cleared {
+            fill_scratch.has_fill = true;
+            fill_scratch.delta = ScreenFillDelta {
+                resized: true,
+                scrolled_top: 0,
+                within_margins: false,
+                rewritten_cols: Vec::new(),
+            };
+        }
+        let cursor_color = vt_mutex.lock().expect("vt mutex poisoned").cursor_color();
+        (cleared, cursor_color)
     };
 
-    if viewing_scrollback && working_screen.cursor.visible {
+    if !screen_cleared && viewing_scrollback && working_screen.cursor.visible {
         working_screen.cursor.visible = false;
         working_screen.generation += 1;
         screen_changed = true;
     }
 
-    if working_screen.title != *prev_vt_title {
+    if !screen_cleared && working_screen.title != *prev_vt_title {
         prev_vt_title.clone_from(&working_screen.title);
         if *osc_title != working_screen.title {
             osc_title.clone_from(&working_screen.title);
@@ -1448,6 +1823,10 @@ fn publish_snapshot(
             slot.meta.role = new_role;
             metadata_updated = true;
         }
+    }
+    if slot.meta.conn_state != *conn_state {
+        slot.meta.conn_state.clone_from(conn_state);
+        metadata_updated = true;
     }
     if slot.meta.exit != *exit_info {
         slot.meta.exit.clone_from(exit_info);
@@ -1816,6 +2195,7 @@ mod tests {
                     scrollback: ScrollbackState::default(),
                     bell_total: 0,
                     role: Role::Own,
+                    conn_state: PanelConnState::default(),
                     exit: None,
                     closed: false,
                     last_error: None,

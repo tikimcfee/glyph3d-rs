@@ -22,6 +22,7 @@ pub mod chord;
 pub mod clips;
 pub mod commands;
 pub mod config;
+pub mod conn;
 pub mod dock;
 pub mod fleet;
 pub mod focus_publish;

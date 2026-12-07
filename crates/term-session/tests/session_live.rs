@@ -54,7 +54,6 @@ impl Drop for ScratchDaemon {
         let target = self.target();
         let opts = ConnectOptions {
             request_timeout: Duration::from_secs(2),
-            reconnect_window: Duration::from_millis(100),
             ..ConnectOptions::default()
         };
         let sock = self.dir.join(format!("termd-{}.sock", self.ns));
@@ -2360,7 +2359,7 @@ fn sessions_pump_hands_over_the_exiting_document_before_the_disconnect() {
                             order.push("exiting document".into());
                         }
                     }
-                    News::Disconnected { message } => {
+                    News::Disconnected { message, .. } => {
                         order.push(format!("disconnected: {message}"))
                     }
                     _ => {}

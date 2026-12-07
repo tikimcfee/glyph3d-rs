@@ -218,7 +218,6 @@ impl ScratchDaemonGuard {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(3),
-            reconnect_window: Duration::from_millis(100),
         };
         if let Ok(cleaner) =
             Termd::connect_with(&self.target(), "termd-record-stop", opts, Box::new(|| {}))
@@ -271,7 +270,6 @@ fn run(args: Args) -> Result<(), String> {
         termd_bin: Some(bin),
         startup_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(10),
-        reconnect_window: Duration::from_secs(2),
     };
     let client = Termd::connect_or_start_with(
         &guard.target(),

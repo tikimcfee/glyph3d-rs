@@ -12,12 +12,13 @@ pub mod msg;
 pub mod paths;
 
 pub use client::{
-    namespace_left, ConnectOptions, Error, Event, Termd, TermdHandle, DEFAULT_RECONNECT_WINDOW,
-    DEFAULT_REQUEST_TIMEOUT, NAMESPACE_LEFT,
+    namespace_left, ConnectOptions, Error, Event, Termd, TermdHandle, DEFAULT_REQUEST_TIMEOUT,
+    NAMESPACE_LEFT,
 };
 pub use msg::{
     code, Capture, CaptureFormat, CaptureReply, Colors, Create, CreateReply, Flow, HolderInfo,
-    IfExists, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, Role, Subscribe,
-    SubscriberCounts, Subscription, TermInfo, View, ViewReply, Welcome, WireError, PROTO,
+    IfExists, Key, KeyAction, LinkEvent, LinkExit, LinkState, Mode, Mouse, MouseAction,
+    MouseButton, OptionAsAlt, Role, Subscribe, SubscriberCounts, Subscription, TermInfo, View,
+    ViewReply, Welcome, WireError, PROTO,
 };
-pub use paths::{find_termd, validate_name, Target, MAX_SOCKET_PATH_BYTES};
+pub use paths::{find_termd, validate_mux_id, validate_name, Target, MAX_SOCKET_PATH_BYTES};

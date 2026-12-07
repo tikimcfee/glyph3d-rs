@@ -38,6 +38,18 @@ pub mod code {
     /// exit): its terminals are ended and nothing will listen there. The opposite of
     /// [`RESTART`]: don't reconnect.
     pub const EXITING: &str = "exiting";
+    /// (1.6) Daemon hit its open-file limit and could not accept another connection.
+    pub const NO_DESCRIPTORS: &str = "no_descriptors";
+    /// Remote bridge / screen relay could not reach the target host or handle is not live.
+    pub const UNAVAILABLE: &str = "unavailable";
+    /// Mux bridge target host is not linked on the bus.
+    pub const NO_HOST: &str = "no_host";
+    /// Remote host refused to serve the requested namespace.
+    pub const REFUSED: &str = "refused";
+    /// Client-side structured disconnect code when reconnect received a different `WELCOME.instance`.
+    pub const NAMESPACE_RESET: &str = "namespace_reset";
+    /// Client-side structured disconnect code when `ENOENT`/`ECONNREFUSED` proved no holder listens.
+    pub const HOLDER_LOST: &str = "holder_lost";
 
     // Terminal `error` event codes.
     pub const INPUT_FULL: &str = "input_full";
@@ -252,13 +264,76 @@ pub struct Subscribe {
 }
 
 /// Active subscription details returned by `subscribe`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// When subscribing through a mux bridge while the remote host is offline, `seq`, `cols` and
+/// `rows` are omitted (defaulting to `0`) until the host reconnects and pushes `EVENT link`
+/// (`live`) + `REPAINT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
     pub handle: u32,
     pub role: Role,
+    #[serde(default)]
     pub seq: u64,
+    #[serde(default)]
     pub cols: u16,
+    #[serde(default)]
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+}
+
+/// Process exit status carried inside `EVENT link` when `state == "ended"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkExit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+}
+
+/// Connection state carried by a per-handle `EVENT link` frame (e.g. from `agent screen --mux`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkState {
+    Live {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+    },
+    Reconnecting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Lost {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    Ended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at_ms: Option<u64>,
+        #[serde(default)]
+        ended_at_approx: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<LinkExit>,
+    },
+}
+
+/// Payload of a per-handle `EVENT link` frame emitted by remote terminal bridges.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    #[serde(flatten)]
+    pub state: LinkState,
 }
 
 /// Output format for [`Capture`].
@@ -639,6 +714,10 @@ pub(crate) enum WireOp<'a> {
     },
     StatusUnfollow,
     Ping,
+    Probe {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
+    },
     Stop,
     Upgrade {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -668,6 +747,7 @@ impl WireOp<'_> {
             WireOp::StatusFollow { .. } => "status_follow",
             WireOp::StatusUnfollow => "status_unfollow",
             WireOp::Ping => "ping",
+            WireOp::Probe { .. } => "probe",
             WireOp::Stop => "stop",
             WireOp::Upgrade { .. } => "upgrade",
         }
@@ -793,5 +873,149 @@ mod tests {
                 "key": "Enter",
             })
         );
+    }
+
+    #[test]
+    fn link_event_parses_all_four_wire_states_and_minimal_forms() {
+        let live: LinkEvent = serde_json::from_str(
+            r#"{"ev":"link","state":"live","host":"peer-a","ns":"rs-wall","terminal":"t1","instance":"8c1f","generation":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            live,
+            LinkEvent {
+                host: Some("peer-a".into()),
+                ns: Some("rs-wall".into()),
+                terminal: Some("t1".into()),
+                state: LinkState::Live {
+                    instance: Some("8c1f".into()),
+                    generation: Some(2),
+                },
+            }
+        );
+
+        let reconnecting: LinkEvent = serde_json::from_str(
+            r#"{"ev":"link","state":"reconnecting","host":"peer-a","ns":"rs-wall","terminal":"t1","reason":"host_offline"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reconnecting,
+            LinkEvent {
+                host: Some("peer-a".into()),
+                ns: Some("rs-wall".into()),
+                terminal: Some("t1".into()),
+                state: LinkState::Reconnecting {
+                    reason: Some("host_offline".into()),
+                },
+            }
+        );
+
+        let lost: LinkEvent = serde_json::from_str(
+            r#"{"ev":"link","state":"lost","host":"peer-a","ns":"rs-wall","terminal":"t1","reason":"brain_failed","message":"engine down"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lost,
+            LinkEvent {
+                host: Some("peer-a".into()),
+                ns: Some("rs-wall".into()),
+                terminal: Some("t1".into()),
+                state: LinkState::Lost {
+                    reason: Some("brain_failed".into()),
+                    message: Some("engine down".into()),
+                },
+            }
+        );
+
+        let ended: LinkEvent = serde_json::from_str(
+            r#"{"ev":"link","state":"ended","host":"peer-a","ns":"rs-wall","terminal":"t1","ended_at_ms":1796662800000,"ended_at_approx":false,"exit":{"code":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ended,
+            LinkEvent {
+                host: Some("peer-a".into()),
+                ns: Some("rs-wall".into()),
+                terminal: Some("t1".into()),
+                state: LinkState::Ended {
+                    ended_at_ms: Some(1_796_662_800_000),
+                    ended_at_approx: false,
+                    exit: Some(LinkExit {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                },
+            }
+        );
+
+        // Minimal offline-discovered ended event without `exit` and minimal live without instance.
+        let ended_min: LinkEvent =
+            serde_json::from_str(r#"{"ev":"link","state":"ended","ended_at_approx":true}"#)
+                .unwrap();
+        assert_eq!(
+            ended_min.state,
+            LinkState::Ended {
+                ended_at_ms: None,
+                ended_at_approx: true,
+                exit: None,
+            }
+        );
+
+        let live_min: LinkEvent = serde_json::from_str(r#"{"ev":"link","state":"live"}"#).unwrap();
+        assert_eq!(
+            live_min.state,
+            LinkState::Live {
+                instance: None,
+                generation: None,
+            }
+        );
+    }
+
+    #[test]
+    fn subscription_reply_accepts_offline_mux_without_dims_and_with_instance_generation() {
+        let offline: Subscription =
+            serde_json::from_str(r#"{"req":1,"ok":true,"handle":5,"role":"attach"}"#).unwrap();
+        assert_eq!(
+            offline,
+            Subscription {
+                handle: 5,
+                role: Role::Attach,
+                seq: 0,
+                cols: 0,
+                rows: 0,
+                instance: None,
+                generation: None,
+            }
+        );
+
+        let online: Subscription = serde_json::from_str(
+            r#"{"req":2,"ok":true,"handle":6,"role":"attach","seq":42,"cols":120,"rows":40,"instance":"inst-9","generation":3}"#,
+        )
+        .unwrap();
+        assert_eq!(online.instance.as_deref(), Some("inst-9"));
+        assert_eq!(online.generation, Some(3));
+        assert_eq!((online.cols, online.rows, online.seq), (120, 40, 42));
+    }
+
+    #[test]
+    fn probe_request_serializes_optional_reason() {
+        let wake = serde_json::to_value(WireRequest {
+            req: 9,
+            op: WireOp::Probe {
+                reason: Some("wake"),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            wake,
+            serde_json::json!({"req": 9, "op": "probe", "reason": "wake"})
+        );
+
+        let bare = serde_json::to_value(WireRequest {
+            req: 10,
+            op: WireOp::Probe { reason: None },
+        })
+        .unwrap();
+        assert_eq!(bare, serde_json::json!({"req": 10, "op": "probe"}));
     }
 }

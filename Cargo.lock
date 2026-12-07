@@ -4310,6 +4310,7 @@ name = "term-session"
 version = "0.1.0"
 dependencies = [
  "glyph-vt",
+ "libc",
  "log",
  "serde_json",
  "term-cells",

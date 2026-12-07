@@ -156,7 +156,6 @@ impl ScratchHarness {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(15),
-            reconnect_window: Duration::from_secs(2),
         };
         Termd::connect_or_start_with(&self.target(), name, opts, Box::new(|| {}))
             .expect("connect_or_start to scratch termd")
@@ -167,7 +166,6 @@ impl ScratchHarness {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(10),
-            reconnect_window: Duration::from_secs(1),
         };
         Termd::connect_with(&self.target(), name, opts, Box::new(|| {}))
             .expect("connect late subscriber to scratch termd")
@@ -186,7 +184,6 @@ impl Drop for ScratchHarness {
             termd_bin: Some(self.bin.clone()),
             startup_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(3),
-            reconnect_window: Duration::from_millis(100),
         };
         if let Ok(cleaner) =
             Termd::connect_with(&self.target(), "vt-diff-stop", opts, Box::new(|| {}))

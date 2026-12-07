@@ -21,31 +21,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use term_cells::{Modes, Screen};
 use termd_client::{
-    ConnectOptions, Flow, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, Role,
+    code, Flow, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, Role,
     Subscribe, Target, View,
 };
+use wall_core::conn::{LostReason, PanelConnState};
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
 use wall_core::mouse::MouseAction as WallMouseAction;
 use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
 
+use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 use crate::hub::{DaemonEvent, HubOptions, SessionHub, SpawnOptions};
 use crate::session::{ExitInfo, ScrollbackState, TerminalSession};
 
 /// The namespace the native wall keeps its terminals in (`rs-wall`, separate from the browser
 /// wall's `wall` namespace so two owners do not fight over terminal sizes).
 pub const NAMESPACE: &str = "rs-wall";
-
-/// Reconnect grace window for brain crashes / `upgrade` handoffs before declaring `g3d-termd`
-/// offline (`g3d-termd`'s brain restart delay is 100 ms and `upgrade` completes in < 200 ms, so
-/// 2 s rides restarts comfortably while surfacing `g3d stop` promptly).
-const WALL_RECONNECT_WINDOW: Duration = Duration::from_secs(2);
-
-/// Passive poll cadence while waiting for an externally stopped `g3d-termd` to return.
-const PASSIVE_RECONNECT_POLL: Duration = Duration::from_millis(300);
 
 /// What happened to a terminal or the daemon since the last [`Sessions::pump`], for the wall's
 /// state machine (`wall_core::wall::Wall`) to hear.
@@ -68,12 +61,26 @@ pub enum News {
     Title { id: String, title: String },
     /// The modes a host routes input by (`alt_screen`, `mouse`, `bracketed_paste`, …) changed.
     Modes { id: String, modes: Modes },
+    /// Per-panel connection state transitioned (`Live`, `Reconnecting`, `Lost`, or `Ended`).
+    ConnState { id: String, state: PanelConnState },
+    /// The subscription's role (and optional owner label) changed.
+    Role {
+        id: String,
+        role: Role,
+        owner: Option<String>,
+    },
     /// Its program exited and the terminal closed: nothing more arrives.
     Ended { id: String },
     /// Updated daemon status snapshot pushed by the primary `g3d-termd` (`status_follow`).
     Status(serde_json::Value),
-    /// The daemon connection is gone for good.
-    Disconnected { message: String },
+    /// The primary daemon connection dropped recoverably and is dialing the holder directly.
+    Reconnecting { planned: bool, reason: String },
+    /// The daemon connection ended (`code` preserves `brain_failed`, `exiting`, `unavailable`,
+    /// `namespace_reset`, `holder_lost`).
+    Disconnected {
+        code: Option<String>,
+        message: String,
+    },
 }
 
 struct TrackedSession {
@@ -84,6 +91,8 @@ struct TrackedSession {
     reported_size: (u16, u16),
     reported_osc_title: String,
     reported_modes: Modes,
+    reported_role: Role,
+    reported_conn_state: PanelConnState,
     logged_exit: bool,
     logged_error: Option<(String, String)>,
 }
@@ -92,12 +101,16 @@ impl TrackedSession {
     fn new(session: TerminalSession, extra_origin: Option<(usize, String)>) -> Self {
         let reported_size = (session.screen().cols, session.screen().rows);
         let reported_modes = session.modes();
+        let reported_role = session.role();
+        let reported_conn_state = session.conn_state().clone();
         Self {
             session,
             extra_origin,
             reported_size,
             reported_osc_title: String::new(),
             reported_modes,
+            reported_role,
+            reported_conn_state,
             logged_exit: false,
             logged_error: None,
         }
@@ -110,6 +123,7 @@ struct ExtraNamespace {
     hub: Option<SessionHub>,
     reconnected_hub: Arc<Mutex<Option<SessionHub>>>,
     watching_reconnect: Arc<AtomicBool>,
+    watch_wake: Arc<Mutex<Option<WatchWake>>>,
     detached_raw_ids: BTreeSet<String>,
 }
 
@@ -145,10 +159,11 @@ pub struct Sessions {
     detached_ended: Vec<String>,
     reconnected_hub: Arc<Mutex<Option<SessionHub>>>,
     watching_reconnect: Arc<AtomicBool>,
+    watch_wake: Arc<Mutex<Option<WatchWake>>>,
     reconnect_socket_absent: Arc<AtomicBool>,
     /// Which passive watch of the primary target is current. A watcher thread publishes a
     /// hub only while this still holds the value it started with, so [`Self::revive`] can
-    /// withdraw one that is mid-poll.
+    /// withdraw one that is mid-wait.
     reconnect_epoch: Arc<AtomicU64>,
     /// The primary daemon went away and none has been handed over since
     /// ([`Self::take_reconnected`]): `hub` is a dead connection.
@@ -159,6 +174,18 @@ pub struct Sessions {
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.dropped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.watch_wake.lock() {
+            if let Some(w) = guard.take() {
+                w.trigger();
+            }
+        }
+        for extra in &self.extras {
+            if let Ok(mut guard) = extra.watch_wake.lock() {
+                if let Some(w) = guard.take() {
+                    w.trigger();
+                }
+            }
+        }
     }
 }
 
@@ -250,6 +277,7 @@ impl Sessions {
                 hub: connected,
                 reconnected_hub: Arc::new(Mutex::new(None)),
                 watching_reconnect: Arc::new(AtomicBool::new(false)),
+                watch_wake: Arc::new(Mutex::new(None)),
                 detached_raw_ids: BTreeSet::new(),
             });
         }
@@ -265,6 +293,7 @@ impl Sessions {
             detached_ended: Vec::new(),
             reconnected_hub: Arc::new(Mutex::new(None)),
             watching_reconnect: Arc::new(AtomicBool::new(false)),
+            watch_wake: Arc::new(Mutex::new(None)),
             reconnect_socket_absent: Arc::new(AtomicBool::new(false)),
             reconnect_epoch: Arc::new(AtomicU64::new(0)),
             primary_gone: false,
@@ -309,6 +338,33 @@ impl Sessions {
         self.live.get(id).map(|t| &t.session)
     }
 
+    /// Current [`PanelConnState`] for `id`, if currently tracked.
+    pub fn conn_state(&self, id: &str) -> Option<&PanelConnState> {
+        self.live.get(id).map(|t| t.session.conn_state())
+    }
+
+    /// Current subscription [`Role`] for `id`, if currently tracked.
+    pub fn role(&self, id: &str) -> Option<Role> {
+        self.live.get(id).map(|t| t.session.role())
+    }
+
+    /// Wakes every active reconnect watcher immediately (used on OS wake, network path changes,
+    /// or explicit recovery checks).
+    pub fn probe(&self) {
+        if let Ok(guard) = self.watch_wake.lock() {
+            if let Some(w) = guard.as_ref() {
+                w.trigger();
+            }
+        }
+        for extra in &self.extras {
+            if let Ok(guard) = extra.watch_wake.lock() {
+                if let Some(w) = guard.as_ref() {
+                    w.trigger();
+                }
+            }
+        }
+    }
+
     /// Initial display title for `id` when adopted onto the wall: its program's `OSC 0`/`2` title
     /// if non-empty, else `<name>` for a `rmuxai` `gx-<name>` session from namespace `"agents"`,
     /// else `None` (so `Wall` falls back to `id`).
@@ -348,6 +404,18 @@ impl Sessions {
         self.primary_gone = false;
         self.hub.set_theme(self.options.theme.clone());
         let ids = self.list().unwrap_or_default();
+        // Any primary session that stayed mounted during `brain_failed` whose terminal did not
+        // survive recovery is removed cleanly so the host unmounts it on the next pump.
+        let missing_primary: Vec<String> = self
+            .live
+            .iter()
+            .filter(|(id, t)| t.extra_origin.is_none() && !ids.iter().any(|live| live == *id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in missing_primary {
+            self.live.remove(&id);
+            self.detached_ended.push(id);
+        }
         Some(ids)
     }
 
@@ -375,6 +443,11 @@ impl Sessions {
         // handed over is the one decided below and no second one replaces it later.
         self.reconnect_epoch.fetch_add(1, Ordering::AcqRel);
         self.watching_reconnect.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.watch_wake.lock() {
+            if let Some(w) = guard.take() {
+                w.trigger();
+            }
+        }
         let found = self
             .reconnected_hub
             .lock()
@@ -428,6 +501,7 @@ impl Sessions {
             Arc::clone(&self.wake),
             Arc::clone(&self.reconnected_hub),
             Arc::clone(&self.watching_reconnect),
+            Arc::clone(&self.watch_wake),
             Some(Arc::clone(&self.reconnect_socket_absent)),
             Arc::clone(&self.reconnect_epoch),
             Arc::clone(&self.dropped),
@@ -443,6 +517,7 @@ impl Sessions {
             Arc::clone(&self.wake),
             Arc::clone(&extra.reconnected_hub),
             Arc::clone(&extra.watching_reconnect),
+            Arc::clone(&extra.watch_wake),
             None,
             // An extra namespace's watch is never withdrawn: an epoch of its own.
             Arc::new(AtomicU64::new(0)),
@@ -452,15 +527,16 @@ impl Sessions {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal passive reconnect thread helper"
+        reason = "internal event-driven socket-directory reconnect watcher helper"
     )]
     fn spawn_reconnect_thread(
         thread_name: &str,
         target: Target,
-        mut opts: HubOptions,
+        opts: HubOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
         slot: Arc<Mutex<Option<SessionHub>>>,
         watching: Arc<AtomicBool>,
+        wake_slot: Arc<Mutex<Option<WatchWake>>>,
         socket_absent: Option<Arc<AtomicBool>>,
         epoch: Arc<AtomicU64>,
         dropped: Arc<AtomicBool>,
@@ -474,24 +550,73 @@ impl Sessions {
         {
             return;
         }
-        opts.connect.reconnect_window = WALL_RECONNECT_WINDOW;
+        let Ok(socket_path) = target.resolve_socket() else {
+            watching.store(false, Ordering::Release);
+            return;
+        };
+        let log_path = target.log_path();
         // This watch, of however many this target has had: a later epoch means it was
         // withdrawn (`Sessions::revive`), and whatever it finds is not to be published.
         let mine = epoch.load(Ordering::Acquire);
+        let thread_label = thread_name.to_owned();
 
         let _ = thread::Builder::new()
-            .name(thread_name.to_owned())
+            .name(thread_label.clone())
             .spawn(move || {
-                while !dropped.load(Ordering::Acquire) {
-                    thread::sleep(PASSIVE_RECONNECT_POLL);
+                let mut watcher = match SocketWatcher::new(socket_path.clone(), Some(log_path)) {
+                    Ok((watcher, watch_wake)) => {
+                        if let Ok(mut guard) = wake_slot.lock() {
+                            if dropped.load(Ordering::Acquire)
+                                || epoch.load(Ordering::Acquire) != mine
+                            {
+                                return;
+                            }
+                            *guard = Some(watch_wake);
+                        }
+                        watcher
+                    }
+                    Err(err) => {
+                        log::warn!("{thread_label}: could not open fs watcher: {err}");
+                        if epoch.load(Ordering::Acquire) == mine {
+                            watching.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
+                };
+
+                loop {
                     if dropped.load(Ordering::Acquire) {
                         break;
                     }
                     if epoch.load(Ordering::Acquire) != mine {
-                        // Withdrawn: `watching` now belongs to whoever withdrew it.
+                        // Withdrawn: `watching` and `wake_slot` now belong to whoever withdrew it.
                         return;
                     }
-                    match SessionHub::connect_with(&target, opts.clone(), Arc::clone(&wake)) {
+                    // Arm watches BEFORE dialing so any socket creation or log update racing
+                    // with `connect_with` stays queued in the kernel fd and wakes `wait()`.
+                    watcher.arm();
+
+                    let mut attempt = 0u8;
+                    let connect_res = loop {
+                        let res =
+                            SessionHub::connect_with(&target, opts.clone(), Arc::clone(&wake));
+                        match &res {
+                            Err(termd_client::Error::Io(io_err))
+                                if io_err.kind() == std::io::ErrorKind::ConnectionRefused
+                                    && socket_path.exists()
+                                    && attempt < 3 =>
+                            {
+                                // Bridge the microsecond `bind()` -> `listen()` window right after
+                                // `IN_CREATE`/`NOTE_WRITE` fires on a freshly bound socket.
+                                attempt += 1;
+                                thread::yield_now();
+                                continue;
+                            }
+                            _ => break res,
+                        }
+                    };
+
+                    match connect_res {
                         Ok(new_hub) => {
                             let _ = new_hub.status_follow(Some(500));
                             {
@@ -507,7 +632,14 @@ impl Sessions {
                             if let Some(flag) = &socket_absent {
                                 flag.store(false, Ordering::Release);
                             }
-                            watching.store(false, Ordering::Release);
+                            if let Ok(mut guard) = wake_slot.lock() {
+                                if epoch.load(Ordering::Acquire) == mine {
+                                    *guard = None;
+                                }
+                            }
+                            if epoch.load(Ordering::Acquire) == mine {
+                                watching.store(false, Ordering::Release);
+                            }
                             wake();
                             return;
                         }
@@ -524,10 +656,24 @@ impl Sessions {
                                 }
                             }
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            if let Some(flag) = &socket_absent {
+                                flag.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+
+                    match watcher.wait() {
+                        WatchEvent::Closed => break,
+                        WatchEvent::Changed | WatchEvent::Woken => {}
                     }
                 }
-                watching.store(false, Ordering::Release);
+                if epoch.load(Ordering::Acquire) == mine {
+                    if let Ok(mut guard) = wake_slot.lock() {
+                        *guard = None;
+                    }
+                    watching.store(false, Ordering::Release);
+                }
             });
     }
 
@@ -605,8 +751,15 @@ impl Sessions {
             .attach_owner(id, None)
             .map_err(|e| format!("termd subscribe {id}: {e}"))?;
         let dims = (session.screen().cols, session.screen().rows);
-        self.live
-            .insert(id.to_owned(), TrackedSession::new(session, None));
+        let mut next = TrackedSession::new(session, None);
+        if let Some(prev) = self.live.get(id) {
+            // Preserve previously reported connection state/role when re-adopting a panel that
+            // stayed mounted (e.g. across `brain_failed` recovery) so the next `pump()` emits
+            // `News::ConnState` returning to `Live`.
+            next.reported_conn_state = prev.reported_conn_state.clone();
+            next.reported_role = prev.reported_role;
+        }
+        self.live.insert(id.to_owned(), next);
         Ok(dims)
     }
 
@@ -761,16 +914,22 @@ impl Sessions {
         for id in self.detached_ended.drain(..) {
             news.push(News::Ended { id });
         }
-        let mut daemon_gone: Option<String> = None;
+        let mut daemon_gone: Option<(Option<String>, String)> = None;
         let mut latest_status: Option<serde_json::Value> = None;
 
         for ev in self.hub.poll_daemon_events() {
             match ev {
+                DaemonEvent::Reconnecting {
+                    planned, reason, ..
+                } => {
+                    log::info!("termd reconnecting (planned: {planned}): {reason}");
+                    news.push(News::Reconnecting { planned, reason });
+                }
                 DaemonEvent::Reconnected { restart, .. } => {
                     log::info!("termd came back (restart: {restart}); its terminals repaint");
                 }
-                DaemonEvent::Gone { message, .. } => {
-                    daemon_gone = Some(message);
+                DaemonEvent::Gone { code, message, .. } => {
+                    daemon_gone = Some((code, message));
                 }
                 DaemonEvent::UpgradeFailed { message } => {
                     log::warn!("termd upgrade failed: {message}");
@@ -806,11 +965,14 @@ impl Sessions {
         // last document (`daemon.exiting`) and then closes, and the host reads the close by
         // what that document said. Until 2026-11-27 the close was handed over first.
         let daemon_gone = match daemon_gone {
-            Some(message) => {
-                news.push(News::Disconnected { message });
-                true
+            Some((code, message)) => {
+                news.push(News::Disconnected {
+                    code: code.clone(),
+                    message: message.clone(),
+                });
+                Some((code, message))
             }
-            None => false,
+            None => None,
         };
 
         let mut extra_gone_indices = Vec::new();
@@ -849,6 +1011,13 @@ impl Sessions {
             let mut this_extra_gone = false;
             for ev in events {
                 match ev {
+                    DaemonEvent::Reconnecting {
+                        planned, reason, ..
+                    } => {
+                        log::info!(
+                            "extra termd ({ns_name}) reconnecting (planned: {planned}): {reason}"
+                        );
+                    }
                     DaemonEvent::Reconnected { restart, .. } => {
                         log::info!("extra termd ({ns_name}) came back (restart: {restart})");
                     }
@@ -899,11 +1068,31 @@ impl Sessions {
 
         for (id, tracked) in &mut self.live {
             let prev_gen = tracked.session.screen().generation;
-            if !tracked.session.pump() {
-                continue;
-            }
-            if tracked.session.screen().generation != prev_gen {
+            let pumped = tracked.session.pump();
+            if pumped && tracked.session.screen().generation != prev_gen {
                 any_screen_changed = true;
+            }
+
+            if tracked.session.conn_state() != &tracked.reported_conn_state {
+                tracked.reported_conn_state = tracked.session.conn_state().clone();
+                news.push(News::ConnState {
+                    id: id.clone(),
+                    state: tracked.reported_conn_state.clone(),
+                });
+            }
+
+            let role = tracked.session.role();
+            if role != tracked.reported_role {
+                tracked.reported_role = role;
+                news.push(News::Role {
+                    id: id.clone(),
+                    role,
+                    owner: None,
+                });
+            }
+
+            if !pumped {
+                continue;
             }
 
             let dims = (tracked.session.screen().cols, tracked.session.screen().rows);
@@ -991,38 +1180,66 @@ impl Sessions {
             self.start_extra_reconnect_watcher(idx);
         }
 
-        if daemon_gone {
-            // Any remaining primary-namespace sessions whose socket dropped at EOF before
-            // `EVENT closed` arrived belong to the dead primary daemon: unmount them cleanly
-            // (preserving their saved spots in `WallStore`, while leaving extra-namespace sessions
-            // intact) and start passively watching for a daemon returning on `target`.
-            let lingering: Vec<String> = self
-                .live
-                .iter()
-                .filter(|(_, t)| t.extra_origin.is_none())
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in &lingering {
-                self.live.remove(id);
+        if let Some((gone_code, gone_msg)) = daemon_gone {
+            if gone_code.as_deref() == Some(code::BRAIN_FAILED) {
+                // `brain_failed`: the holder is still alive with every shell frozen in its kernel
+                // PTY. Keep primary panels mounted with cleared cell grids in `Lost(BrainFailed)`
+                // and watch for rescue/recovery without unmounting them.
+                let lost_state = PanelConnState::Lost {
+                    reason: LostReason::BrainFailed,
+                    host: None,
+                    detail: gone_msg,
+                };
+                for (id, tracked) in &mut self.live {
+                    if tracked.extra_origin.is_some() {
+                        continue;
+                    }
+                    if tracked.session.set_conn_state_and_clear(lost_state.clone()) {
+                        any_screen_changed = true;
+                    }
+                    if tracked.reported_conn_state != lost_state {
+                        tracked.reported_conn_state = lost_state.clone();
+                        news.push(News::ConnState {
+                            id: id.clone(),
+                            state: lost_state.clone(),
+                        });
+                    }
+                }
+                self.primary_gone = true;
+                self.start_passive_reconnect_watcher();
+            } else {
+                // Any remaining primary-namespace sessions whose socket dropped at EOF before
+                // `EVENT closed` arrived belong to the dead primary daemon: unmount them cleanly
+                // (preserving their saved spots in `WallStore`, while leaving extra-namespace sessions
+                // intact) and watch the socket directory for a daemon returning on `target`.
+                let lingering: Vec<String> = self
+                    .live
+                    .iter()
+                    .filter(|(_, t)| t.extra_origin.is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &lingering {
+                    self.live.remove(id);
+                }
+                self.external_appeared
+                    .retain(|id| resolve_extra_id_in(&self.extras, id).is_some());
+                self.primary_gone = true;
+                for id in lingering {
+                    news.insert(0, News::Ended { id });
+                }
+                // Wire order: a namespace ends its terminals, then says it is leaving, then
+                // closes. A terminal's own end reaches this pump through its session's worker
+                // thread, the document and the close through the hub, so when all three land
+                // in one pump the end could be handed over last (seen 2026-11-27 against a
+                // daemon whose stop tells its connections at once; the one before it took
+                // 200 ms, which hid this). Every end goes first.
+                let (ended, rest): (Vec<News>, Vec<News>) = std::mem::take(&mut news)
+                    .into_iter()
+                    .partition(|n| matches!(n, News::Ended { .. }));
+                news = ended;
+                news.extend(rest);
+                self.start_passive_reconnect_watcher();
             }
-            self.external_appeared
-                .retain(|id| resolve_extra_id_in(&self.extras, id).is_some());
-            self.primary_gone = true;
-            for id in lingering {
-                news.insert(0, News::Ended { id });
-            }
-            // Wire order: a namespace ends its terminals, then says it is leaving, then
-            // closes. A terminal's own end reaches this pump through its session's worker
-            // thread, the document and the close through the hub, so when all three land
-            // in one pump the end could be handed over last (seen 2026-11-27 against a
-            // daemon whose stop tells its connections at once; the one before it took
-            // 200 ms, which hid this). Every end goes first.
-            let (ended, rest): (Vec<News>, Vec<News>) = std::mem::take(&mut news)
-                .into_iter()
-                .partition(|n| matches!(n, News::Ended { .. }));
-            news = ended;
-            news.extend(rest);
-            self.start_passive_reconnect_watcher();
         }
 
         (any_screen_changed, news)
@@ -1221,11 +1438,5 @@ fn resolve_extra_id_in(extras: &[ExtraNamespace], wall_id: &str) -> Option<(usiz
 }
 
 fn default_wall_hub_options() -> HubOptions {
-    HubOptions {
-        connect: ConnectOptions {
-            reconnect_window: WALL_RECONNECT_WINDOW,
-            ..ConnectOptions::default()
-        },
-        ..HubOptions::default()
-    }
+    HubOptions::default()
 }

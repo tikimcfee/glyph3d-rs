@@ -61,7 +61,6 @@ impl Drop for ScratchDaemon {
         let target = self.target();
         let opts = ConnectOptions {
             request_timeout: Duration::from_secs(2),
-            reconnect_window: Duration::from_millis(100),
             ..ConnectOptions::default()
         };
         let sock = self.dir.join(format!("termd-{}.sock", self.ns));
