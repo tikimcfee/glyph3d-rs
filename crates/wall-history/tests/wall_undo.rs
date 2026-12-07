@@ -959,7 +959,6 @@ fn bare_agent_names_tie_once_the_bus_is_read_or_when_the_graph_has_them() {
 /// linked, then unlinked on purpose, then back as a spawn and drawn.
 fn agents_forgotten_then_back() -> (Wall, wall_core::geom::Point) {
     let mut wall = wall_with(&["gx-lead", "gx-ui"]);
-    ok(&mut wall, "wall.agents.teams off");
     ok(&mut wall, "terminal.move gx-ui 300 0");
     fleet(&mut wall, 1, "");
     ok(&mut wall, "wall.graph.link lead@m2 ui@m2");

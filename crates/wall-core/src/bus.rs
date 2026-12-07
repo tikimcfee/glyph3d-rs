@@ -126,18 +126,6 @@ pub struct HostUnreachable {
     pub error: Option<String>,
 }
 
-/// Per-host status projected from `agent-feed`'s `HostView` (present even for hosts with zero
-/// agents, carrying reachability and any host-level read error).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BusHostStatus {
-    pub host: String,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub reachable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
 /// One agent entry in an [`AgentsSnapshot`] (folded from `Agent` in rmuxai's
 /// `crates/agent-export/src/export.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,10 +248,6 @@ pub struct AgentsSnapshot {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,
-    /// All hosts reported by the fleet (including reachable hosts with zero agents and hosts with
-    /// read errors), sorted by host name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hosts: Vec<BusHostStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_hosts: Vec<HostUnreachable>,
     #[serde(default)]

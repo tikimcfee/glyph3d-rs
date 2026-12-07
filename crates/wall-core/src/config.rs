@@ -507,7 +507,7 @@ impl Default for WallConfig {
             agent_view_gap: 1.5,
             focus_publish: false,
             focus_for_bot: String::new(),
-            agent_teams: true,
+            agent_teams: false,
             edge_bundling: crate::bundle::STRENGTH_DEFAULT,
             message_history: false,
             clip_spacing: 6.0,

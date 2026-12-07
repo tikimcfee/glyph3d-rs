@@ -215,18 +215,16 @@ impl App {
             }
         });
         // Start `g3d-termd` connect/spawn/list/adopt off the window thread right away so it
-        // overlaps macOS AppKit window creation and never blocks Frame 1. Peek saved terminal ids
-        // so boot restores only previously-open `agents`-ns panels instead of adopting every agent.
-        let store = store_dir();
+        // overlaps macOS AppKit window creation and never blocks Frame 1.
         let pending_termd = opts.namespace.as_ref().map(|ns| {
-            let saved_ids = wall_core::store::WallStore::open(&store, ns).known_terminal_ids();
-            wall_render::startup::PendingTermd::spawn_for_wall(
+            wall_render::startup::PendingTermd::spawn_with_extra(
                 ns.clone(),
                 opts.extra_namespaces.clone(),
-                Some(saved_ids),
                 session_wake.clone(),
             )
         });
+
+        let store = store_dir();
         let window = {
             let _s = wall_render::startup::span("window_create");
             let (win_attrs, restore_fullscreen) =

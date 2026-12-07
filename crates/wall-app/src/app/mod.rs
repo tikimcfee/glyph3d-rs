@@ -262,9 +262,6 @@ struct App {
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
     /// while `mux.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
-    /// Tracks fleet host reachability transitions so a host returning `Alive` (or the fleet
-    /// leaving stale) nudges `Sessions::probe_with_reason(Some("alive"))`.
-    fleet_sync: pump::FleetHostSync,
     agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
     /// through [`crate::agents_panel::WallAgentsPanel`].
@@ -950,7 +947,6 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         mux_socket_rx: None,
         mux_discovery_started: false,
         pending_remote_attaches: HashMap::new(),
-        fleet_sync: pump::FleetHostSync::default(),
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),
