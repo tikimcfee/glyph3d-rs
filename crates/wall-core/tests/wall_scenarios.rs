@@ -8991,3 +8991,145 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
         "returning to Live after rightward divider drag should widen t1 ({cols1_before} -> {widened_cols})"
     );
 }
+
+#[test]
+fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    let t1 = "gx-alpha";
+    let t2 = "t2";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(t1, 80, 24).with_role(PanelRole::Attach));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(PanelRole::Own));
+    h.wall.drain_effects();
+    assert_eq!(h.wall.model().terminal(t1).unwrap().role, PanelRole::Attach);
+
+    // 1. Explicit `terminal.resize` emits ResizeTerminal (so host can `take` + `resize`),
+    //    but NEVER mutates `t1.cols`/`t1.rows` before `termd` confirms via `terminal_resized`.
+    let reply = h.wall.run(format!("terminal.resize {t1} 120 40"));
+    assert!(!reply.is_err(), "{}", reply.text);
+    let effs = h.wall.drain_effects();
+    assert!(
+        effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal {
+                id,
+                cols: 120,
+                rows: 40
+            } if id == t1
+        )),
+        "explicit resize on Attach panel must ask host to take+resize: {effs:?}"
+    );
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (80, 24),
+        "non-owner Attach panel must not optimistically mutate cols/rows before termd confirms"
+    );
+
+    // 2. Left-edge border drag on an unconfirmed Attach panel must neither drift size nor slide x.
+    h.wall.run(format!("wall.frame {t1}"));
+    h.wall.tick(1.0, 100.0);
+    h.wall.drain_effects();
+    let pos_before = h.wall.model().terminal(t1).unwrap().position;
+    let rect = h.wall.model().terminal_rect(t1).unwrap();
+    let left_mid = Point::new(rect.min_x, 0.5 * (rect.min_y + rect.max_y));
+    let from_s = h.screen_pt(left_mid);
+    let to_s = h.screen_pt(Point::new(left_mid.x - 10.0, left_mid.y));
+    let down = h.ptr(from_s, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let mv = h.ptr(to_s, None, Buttons::LEFT, MODS_NONE);
+    let up = h.ptr(to_s, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    let lookup = wall_core::wall::screen_lookup(|_| None);
+    h.wall.pointer_down(&down, &lookup);
+    h.wall.pointer_move(&mv, &lookup);
+    h.wall.pointer_up(&up, &lookup);
+    let drag_effs = h.wall.drain_effects();
+    assert!(
+        drag_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
+        "border drag on Attach panel should emit ResizeTerminal for take+resize: {drag_effs:?}"
+    );
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (80, 24),
+        "border drag must not drift non-owner cols/rows before termd confirms"
+    );
+    assert_eq!(
+        h.wall.model().terminal(t1).unwrap().position,
+        pos_before,
+        "left-edge drag on unconfirmed Attach panel must not slide panel position"
+    );
+
+    // 3. Global font/geometry change must not rewrite non-owner Attach cols/rows.
+    let mut new_geom = h.wall.model().geometry();
+    new_geom.stride = Point::new(new_geom.stride.x * 1.5, new_geom.stride.y * 1.5);
+    h.wall.set_geometry_preserving_panels(new_geom);
+    let geom_effs = h.wall.drain_effects();
+    assert!(
+        !geom_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
+        "font/geometry change must not resize non-owner Attach panel: {geom_effs:?}"
+    );
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (80, 24)
+    );
+
+    // 4. Fullscreen enter + exit and Split relayout never drift non-owner cols/rows.
+    let _ = h.wall.run(format!("wall.fullscreen on {t1}"));
+    h.wall.drain_effects();
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (80, 24)
+    );
+    let _ = h.wall.run("wall.fullscreen off");
+    h.wall.drain_effects();
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (80, 24)
+    );
+
+    // 5. Once `termd` confirms `EVENT role(own)` + `EVENT size(120, 40)`, wall-core follows it.
+    assert!(h.wall.terminal_role(t1, PanelRole::Own));
+    h.wall.terminal_resized(t1, 120, 40);
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (120, 40)
+    );
+    assert_eq!(h.wall.model().terminal(t1).unwrap().role, PanelRole::Own);
+
+    // 6. Watch-only panels never emit ResizeTerminal at all.
+    let w1 = "peer-a/rs-wall/watch1";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(w1, 80, 24).with_role(PanelRole::Watch));
+    h.wall.drain_effects();
+    let _ = h.wall.run(format!("terminal.resize {w1} 100 30"));
+    let watch_effs = h.wall.drain_effects();
+    assert!(
+        !watch_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == w1)),
+        "Watch panel must never emit ResizeTerminal: {watch_effs:?}"
+    );
+}

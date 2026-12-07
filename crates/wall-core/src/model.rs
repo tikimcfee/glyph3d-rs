@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::camera::{CameraPose, WallCamera};
 use crate::config::{CopyOnSelect, GroupLayout, WallConfig};
-use crate::conn::PanelConnState;
+use crate::conn::{PanelConnState, PanelRole};
 use crate::dock::dock_layout;
 use crate::geom::{Point, Rect};
 use crate::keymap::TerminalKey;
@@ -157,6 +157,7 @@ pub struct TerminalSpec {
     pub rows: u32,
     pub shell_title: String,
     pub conn_state: PanelConnState,
+    pub role: PanelRole,
 }
 
 impl TerminalSpec {
@@ -167,6 +168,7 @@ impl TerminalSpec {
             rows,
             shell_title: String::new(),
             conn_state: PanelConnState::default(),
+            role: PanelRole::Own,
         }
     }
 }
@@ -197,12 +199,19 @@ pub struct TerminalEntry {
     pub bar_room_override: Option<f64>,
     /// Connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
     pub conn_state: PanelConnState,
+    /// Subscription ownership role (`Own`, `Attach`, `Watch`).
+    pub role: PanelRole,
 }
 
 impl TerminalEntry {
     /// Whether this terminal's transport is currently [`PanelConnState::Live`].
     pub const fn is_live(&self) -> bool {
         self.conn_state.is_live()
+    }
+
+    /// Whether this wall owns the terminal's PTY size (`PanelRole::Own`).
+    pub const fn is_owner(&self) -> bool {
+        self.role.is_owner()
     }
     /// Top-left corner of cell `(0, 0)` in world space (inside `geometry.padding`).
     pub fn cell_origin(&self, geometry: CellGeometry) -> Point {
@@ -672,6 +681,11 @@ impl WallModel {
             let new_rows = MIN_PANE_ROWS.max(
                 ((panel_h - 2.0 * geometry.padding.y) / geometry.stride.y.max(1e-9)).round() as u32,
             );
+            // Non-owner panels (`Attach` / `Watch`) follow `termd`'s confirmed `EVENT size` and
+            // never rewrite their grid on a local font/geometry change.
+            if !entry.role.is_owner() {
+                continue;
+            }
             // Non-live panels keep their last synced grid while disconnected so they cannot drift
             // from termd, recording the target size to reapply once they return to `Live`.
             if !entry.conn_state.is_live() {
@@ -920,6 +934,26 @@ impl WallModel {
         true
     }
 
+    /// Update terminal `id`'s subscription role (`Own`, `Attach`, `Watch`).
+    ///
+    /// Demoting away from `Own` clears pending canvas resize asks and deferred resizes so future
+    /// confirmed `EVENT size` updates from `termd` are always accepted verbatim.
+    pub fn set_terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
+        let Some(entry) = self.terminals.get_mut(id) else {
+            return false;
+        };
+        if entry.role == role {
+            return false;
+        }
+        entry.role = role;
+        if !role.is_owner() {
+            self.resize_asks.remove(id);
+            self.deferred_resizes.remove(id);
+        }
+        self.emit_change();
+        true
+    }
+
     /// Update terminal `id`'s OSC shell title.
     pub fn set_terminal_title(&mut self, id: &str, title: impl Into<String>) -> bool {
         let Some(entry) = self.terminals.get_mut(id) else {
@@ -1117,13 +1151,22 @@ impl WallModel {
     /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
         if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
-            if self
-                .terminals
-                .get(id)
-                .is_some_and(|t| !t.conn_state.is_live())
-            {
-                self.deferred_resizes.insert(id.clone(), (*cols, *rows));
-                return;
+            if let Some(entry) = self.terminals.get(id) {
+                if entry.role == PanelRole::Watch {
+                    return;
+                }
+                if !entry.conn_state.is_live() {
+                    if entry.role.is_owner() {
+                        self.deferred_resizes.insert(id.clone(), (*cols, *rows));
+                    }
+                    return;
+                }
+                if !entry.role.is_owner() {
+                    // Non-owner (`Attach`): ask the host to `take` then `resize`, but never mutate
+                    // `entry.cols`/`entry.rows` locally — wait for `termd`'s confirmed `EVENT size`.
+                    self.effects.push(effect);
+                    return;
+                }
             }
             self.deferred_resizes.remove(id);
             self.note_resize_ask(id, *cols, *rows, false);
@@ -1143,13 +1186,24 @@ impl WallModel {
     /// [`Self::push_effect`], but tags the ask so it never becomes a durable
     /// canvas size in the layout history.
     pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
-        if self
-            .terminals
-            .get(id)
-            .is_some_and(|t| !t.conn_state.is_live())
-        {
-            self.deferred_resizes.insert(id.to_owned(), (cols, rows));
-            return;
+        if let Some(entry) = self.terminals.get(id) {
+            if entry.role == PanelRole::Watch {
+                return;
+            }
+            if !entry.conn_state.is_live() {
+                if entry.role.is_owner() {
+                    self.deferred_resizes.insert(id.to_owned(), (cols, rows));
+                }
+                return;
+            }
+            if !entry.role.is_owner() {
+                self.effects.push(WallEffect::ResizeTerminal {
+                    id: id.to_owned(),
+                    cols,
+                    rows,
+                });
+                return;
+            }
         }
         self.deferred_resizes.remove(id);
         self.note_resize_ask(id, cols, rows, true);
@@ -1412,6 +1466,7 @@ impl WallModel {
             modes,
             bar_room_override: None,
             conn_state: spec.conn_state,
+            role: spec.role,
         };
         self.terminals.insert(id.clone(), entry);
         if !self.order.contains(&id) {
@@ -1762,6 +1817,7 @@ impl WallModel {
             modes: term_cells::Modes::default(),
             bar_room_override: None,
             conn_state: spec.conn_state,
+            role: spec.role,
         };
         self.terminals.insert(id.clone(), entry);
         if !self.order.contains(&id) {
@@ -3058,7 +3114,7 @@ impl WallModel {
                     let Some(entry) = self.terminals.get_mut(id) else {
                         continue;
                     };
-                    if entry.conn_state.is_live() {
+                    if entry.conn_state.is_live() && entry.role != PanelRole::Watch {
                         let cols = MIN_PANE_COLS.max(
                             ((pr.width() - 2.0 * self.geometry.padding.x) / self.geometry.stride.x
                                 + EDGE_EPS)
@@ -3071,8 +3127,10 @@ impl WallModel {
                                 .floor() as u32,
                         );
                         if entry.cols != cols || entry.rows != rows {
-                            entry.cols = cols;
-                            entry.rows = rows;
+                            if entry.role.is_owner() {
+                                entry.cols = cols;
+                                entry.rows = rows;
+                            }
                             resizes.push((id.to_owned(), cols, rows));
                         }
                     }

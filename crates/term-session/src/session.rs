@@ -286,7 +286,9 @@ pub(crate) enum AsyncCmd {
         id: String,
         cols: u16,
         rows: u16,
+        take_first: bool,
         shared: Arc<SessionShared>,
+        wake: Arc<dyn Fn() + Send + Sync>,
     },
     Input {
         handle: u32,
@@ -359,19 +361,25 @@ impl AsyncCmdQueue {
         }
         match &cmd {
             AsyncCmd::Resize {
-                handle, cols, rows, ..
+                handle,
+                cols,
+                rows,
+                take_first,
+                ..
             } => {
                 for existing in &mut guard.cmds {
                     if let AsyncCmd::Resize {
                         handle: h,
                         cols: existing_cols,
                         rows: existing_rows,
+                        take_first: existing_take,
                         ..
                     } = existing
                     {
                         if h == handle {
                             *existing_cols = *cols;
                             *existing_rows = *rows;
+                            *existing_take |= *take_first;
                             return;
                         }
                     }
@@ -932,6 +940,17 @@ impl TerminalSession {
     /// Queues a terminal resize without blocking the window thread, coalescing in place so only
     /// the latest `(cols, rows)` for this terminal is sent over the wire during a multi-step drag.
     pub fn send_resize(&self, cols: u16, rows: u16) {
+        self.send_resize_inner(cols, rows, false);
+    }
+
+    /// Queues `take` followed immediately by `resize` on the FIFO IO worker for an attached
+    /// non-owner (`Role::Attach`): if `take` succeeds and promotes this handle to `Role::Own`,
+    /// publishes the updated role and sends `resize`; if `take` is refused, skips `resize`.
+    pub fn send_take_and_resize(&self, cols: u16, rows: u16) {
+        self.send_resize_inner(cols, rows, true);
+    }
+
+    fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool) {
         if !self.is_live() {
             return;
         }
@@ -941,7 +960,9 @@ impl TerminalSession {
             id: self.id.clone(),
             cols,
             rows,
+            take_first,
             shared: Arc::clone(&self.shared),
+            wake: self.hub.wake_fn(),
         });
     }
 
@@ -2086,8 +2107,35 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 id,
                 cols,
                 rows,
+                take_first,
                 shared,
+                wake,
             } => {
+                if take_first {
+                    match termd.take(handle, None) {
+                        Ok(new_role) => {
+                            let mut guard =
+                                shared.published.lock().expect("published mutex poisoned");
+                            if guard.meta.role != new_role {
+                                guard.meta.role = new_role;
+                                guard.meta.meta_gen += 1;
+                                drop(guard);
+                                shared.has_news.store(true, Ordering::Release);
+                                wake();
+                            }
+                            if new_role != Role::Own {
+                                log::debug!(
+                                    "terminal {id}: take returned {new_role:?}; skipping resize"
+                                );
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("terminal {id}: take before resize was refused: {e}");
+                            continue;
+                        }
+                    }
+                }
                 shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.resize(handle, cols, rows) {
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
@@ -2275,13 +2323,16 @@ mod tests {
         let s1 = dummy_shared();
         let s2 = dummy_shared();
 
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         for step in 1..=14u16 {
             q.push(AsyncCmd::Resize {
                 handle: 1,
                 id: "t1".into(),
                 cols: 80 + step,
                 rows: 24 + step,
+                take_first: step == 1,
                 shared: Arc::clone(&s1),
+                wake: Arc::clone(&wake),
             });
             q.push(AsyncCmd::Repaint {
                 handle: 1,
@@ -2294,7 +2345,9 @@ mod tests {
             id: "t2".into(),
             cols: 100,
             rows: 30,
+            take_first: false,
             shared: Arc::clone(&s2),
+            wake: Arc::clone(&wake),
         });
         q.close();
 
@@ -2313,6 +2366,7 @@ mod tests {
                 handle: 1,
                 cols: 94,
                 rows: 38,
+                take_first: true,
                 ..
             }
         ));

@@ -51,7 +51,7 @@ use crate::commands::{
     WallSnapshot as CmdWallSnapshot,
 };
 use crate::config::{AgentSide, GroupLayout, WallConfig, WALL_CONFIG_KEYS};
-use crate::conn::PanelConnState;
+use crate::conn::{PanelConnState, PanelRole};
 use crate::dock::{dock_layout, DockLayout, DockSide, DockState, PanelSize};
 use crate::fullscreen::{
     dock_state_from_store, EnterOptions, FullscreenArea, FullscreenConfig, FullscreenHost,
@@ -293,6 +293,8 @@ pub struct TerminalAppeared {
     pub modes: Modes,
     /// Initial connection lifecycle state (defaults to [`PanelConnState::Live`]).
     pub conn_state: PanelConnState,
+    /// Subscription ownership role (defaults to [`PanelRole::Own`]).
+    pub role: PanelRole,
     /// `false` for a newly spawned terminal (consumes a pending spawn/split and
     /// lands focused + framed); `true` for a pre-existing session adopted on
     /// connect or restart (restores its saved spot and fullscreen state).
@@ -309,6 +311,7 @@ impl TerminalAppeared {
             title: String::new(),
             modes: Modes::default(),
             conn_state: PanelConnState::default(),
+            role: PanelRole::Own,
             adopted: false,
         }
     }
@@ -333,6 +336,11 @@ impl TerminalAppeared {
 
     pub fn with_conn_state(mut self, conn_state: PanelConnState) -> Self {
         self.conn_state = conn_state;
+        self
+    }
+
+    pub fn with_role(mut self, role: PanelRole) -> Self {
+        self.role = role;
         self
     }
 }
@@ -466,6 +474,8 @@ pub struct TerminalFrame {
     pub close_hold_progress: Option<f64>,
     /// Per-panel connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
     pub conn_state: PanelConnState,
+    /// Subscription ownership role (`Own`, `Attach`, `Watch`).
+    pub role: PanelRole,
 }
 
 /// One terminal title bar in world space.
@@ -2706,6 +2716,7 @@ impl WallCore {
             rows: info.rows,
             shell_title: info.title,
             conn_state: info.conn_state,
+            role: info.role,
         };
         self.model.mount_terminal_with_taken(
             spec,
@@ -2971,8 +2982,9 @@ impl WallCore {
                 self.pending_link_click = None;
             }
             self.model.set_terminal_preview(id, "");
-        } else if !was_live {
-            // Returning to `Live`: reapply any fullscreen fit, split relayout, or deferred canvas
+        } else if !was_live && self.model.terminal(id).is_some_and(TerminalEntry::is_owner) {
+            // Returning to `Live` as PTY owner: reapply any fullscreen fit, split relayout, or
+            // deferred canvas resize that was suppressed while this panel was non-`Live`.
             // resize that was suppressed while this panel was non-`Live`.
             let in_fs = self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
             if in_fs {
@@ -3017,6 +3029,10 @@ impl WallCore {
             }
         }
         changed
+    }
+
+    fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
+        self.model.set_terminal_role(id, role)
     }
 
     fn terminal_ended(&mut self, id: &str) {
@@ -3740,6 +3756,7 @@ impl WallCore {
                     fullscreen: elevated_set.contains(id.as_str()),
                     close_hold_progress,
                     conn_state: entry.conn_state.clone(),
+                    role: entry.role,
                 })
             })
             .collect();
@@ -6395,7 +6412,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             .context
             .model
             .terminal(id)
-            .is_some_and(|t| t.conn_state.is_live())
+            .is_some_and(|t| t.conn_state.is_live() && t.role != PanelRole::Watch)
     }
 
     fn terminal_position(&self, id: &str) -> Option<Point> {
@@ -8275,6 +8292,12 @@ impl Wall {
     /// mounted at its durable position and box size.
     pub fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
         self.router.context.terminal_conn_state(id, state)
+    }
+
+    /// Update terminal `id`'s subscription ownership role (`Own`, `Attach`, `Watch`) as reported
+    /// by `termd` (`News::Role`).
+    pub fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
+        self.router.context.terminal_role(id, role)
     }
 
     /// Dismiss a non-live (`Ended` or `Lost`) terminal card without sending `kill`, recording

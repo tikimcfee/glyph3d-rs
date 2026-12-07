@@ -29,7 +29,7 @@ pub use glyph_vt::Theme;
 pub use hub::{DaemonEvent, DaemonState, HubOptions, SessionHub, SpawnOptions};
 pub use remote::{RemoteAttachError, RemoteBridgeConfig};
 pub use session::{ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats, TerminalSession};
-pub use sessions::{wall_id_for_extra, News, Sessions, NAMESPACE};
+pub use sessions::{wall_id_for_extra, News, RemoteAttachOutcome, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
     code, Capture, CaptureFormat, CaptureReply, Colors, ConnectOptions, Error, Flow, IfExists, Key,

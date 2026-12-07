@@ -2246,7 +2246,10 @@ impl WallPointer {
                         resized.rows.to_string(),
                     ]);
                 }
-                if !host.is_tiled_member(&term_id) {
+                if !host.is_tiled_member(&term_id)
+                    && host.terminal_size(&term_id)
+                        == Some(GridSize::new(resized.cols, resized.rows))
+                {
                     if let Some(pos) = start_pos {
                         host.set_terminal_position(
                             &term_id,

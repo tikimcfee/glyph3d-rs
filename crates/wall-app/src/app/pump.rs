@@ -8,13 +8,34 @@ use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
 
 use term_session::News;
 
-use super::{epoch_now_ms, lifecycle::adopt_returned_termd, App, Terminals};
+use super::{
+    epoch_now_ms,
+    lifecycle::{adopt_returned_termd, revive_gone_termd},
+    map_panel_role, restored_remote_failure_state, App, Terminals,
+};
+
+struct RemoteAttachedItem {
+    id: String,
+    cols: u16,
+    rows: u16,
+    conn_state: wall_core::conn::PanelConnState,
+    role: term_session::Role,
+    restored: bool,
+}
+
+struct RemoteAttachFailedItem {
+    id: String,
+    error: term_session::RemoteAttachError,
+    restored: bool,
+}
 
 #[derive(Default)]
 struct SessionNewsOutcome {
     heard: bool,
     ui_heard: bool,
     ended_any: bool,
+    remote_attached: Vec<RemoteAttachedItem>,
+    remote_attach_failed: Vec<RemoteAttachFailedItem>,
 }
 
 fn apply_session_news<'a>(
@@ -83,6 +104,10 @@ fn apply_session_news<'a>(
             }
             News::Role { id, role, owner } => {
                 log::debug!("terminal {id} role -> {role:?} (owner={owner:?})");
+                if wall.terminal_role(&id, map_panel_role(role)) {
+                    out.heard = true;
+                    out.ui_heard = true;
+                }
             }
             News::Reconnecting { planned, reason } => {
                 log::warn!("termd reconnecting (planned={planned}): {reason}");
@@ -150,6 +175,38 @@ fn apply_session_news<'a>(
                 out.heard = true;
                 out.ui_heard = true;
             }
+            News::RemoteAttached {
+                id,
+                cols,
+                rows,
+                conn_state,
+                role,
+                restored,
+            } => {
+                out.remote_attached.push(RemoteAttachedItem {
+                    id,
+                    cols,
+                    rows,
+                    conn_state,
+                    role,
+                    restored,
+                });
+                out.heard = true;
+                out.ui_heard = true;
+            }
+            News::RemoteAttachFailed {
+                id,
+                error,
+                restored,
+            } => {
+                out.remote_attach_failed.push(RemoteAttachFailedItem {
+                    id,
+                    error,
+                    restored,
+                });
+                out.heard = true;
+                out.ui_heard = true;
+            }
         }
     }
     out
@@ -210,10 +267,11 @@ impl App {
                     changed = true;
                 }
             }
+            let now_ms = epoch_now_ms();
             let news_out = apply_session_news(
                 wall,
                 news,
-                epoch_now_ms(),
+                now_ms,
                 |id| sessions.screen(id),
                 |id, scrolled_top, resized, within_margins, alt_screen| {
                     if let Some(agents) = &mut self.agents {
@@ -234,6 +292,107 @@ impl App {
             heard |= news_out.heard;
             ui_heard |= news_out.ui_heard;
             ended_any |= news_out.ended_any;
+            for item in news_out.remote_attached {
+                self.pending_remote_attaches.remove(&item.id);
+                if wall.model().terminal(&item.id).is_some() {
+                    wall.terminal_role(&item.id, map_panel_role(item.role));
+                    wall.terminal_conn_state(&item.id, item.conn_state);
+                    wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
+                } else {
+                    let mut appeared = if item.restored {
+                        TerminalAppeared::adopted(
+                            item.id.clone(),
+                            u32::from(item.cols),
+                            u32::from(item.rows),
+                        )
+                    } else {
+                        TerminalAppeared::new(
+                            item.id.clone(),
+                            u32::from(item.cols),
+                            u32::from(item.rows),
+                        )
+                    }
+                    .with_conn_state(item.conn_state)
+                    .with_role(map_panel_role(item.role));
+                    if let Some(title) = sessions.default_title_for(&item.id) {
+                        appeared = appeared.with_title(title);
+                    }
+                    wall.terminal_appeared(appeared);
+                }
+                ended_any = true;
+            }
+            for item in news_out.remote_attach_failed {
+                let pending = self.pending_remote_attaches.remove(&item.id);
+                if item.restored {
+                    let fail_state = restored_remote_failure_state(&item.id, &item.error, now_ms);
+                    if wall.model().terminal(&item.id).is_some() {
+                        wall.terminal_conn_state(&item.id, fail_state);
+                    } else {
+                        let mut appeared = TerminalAppeared::adopted(item.id.clone(), 80, 24)
+                            .with_role(wall_core::conn::PanelRole::Attach)
+                            .with_conn_state(fail_state);
+                        if let Some(title) = sessions.default_title_for(&item.id) {
+                            appeared = appeared.with_title(title);
+                        }
+                        wall.terminal_appeared(appeared);
+                    }
+                } else if item.error.allows_unlinked_fallback() {
+                    if let Some(fb) = pending
+                        .and_then(|p| p.unlinked_fallback_argv.map(|argv| (argv, p.cols, p.rows)))
+                    {
+                        let (fallback_argv, cols, rows) = fb;
+                        log::info!(
+                            "remote mux attach of {} unavailable ({}); falling back to unlinked attach shell",
+                            item.id,
+                            item.error
+                        );
+                        revive_gone_termd(
+                            wall,
+                            sessions,
+                            &mut self.render_ids,
+                            self.gfx.as_mut().map(|g| &mut g.renderer),
+                        );
+                        match sessions.spawn(
+                            Some(fallback_argv),
+                            cols.min(u32::from(u16::MAX)) as u16,
+                            rows.min(u32::from(u16::MAX)) as u16,
+                        ) {
+                            Ok((spawn_id, c, r)) => {
+                                wall.terminal_appeared(TerminalAppeared::new(
+                                    spawn_id,
+                                    u32::from(c),
+                                    u32::from(r),
+                                ));
+                            }
+                            Err(spawn_err) => {
+                                wall.cancel_pending_spawn();
+                                log::error!(
+                                    "the wall could not attach terminal {}: {spawn_err}",
+                                    item.id
+                                );
+                                wall.notify(&format!("could not attach {}: {spawn_err}", item.id));
+                            }
+                        }
+                    } else {
+                        wall.cancel_pending_spawn();
+                        log::warn!(
+                            "could not attach remote terminal {}: {}",
+                            item.id,
+                            item.error
+                        );
+                        wall.notify(&format!("could not attach {}: {}", item.id, item.error));
+                    }
+                } else {
+                    wall.cancel_pending_spawn();
+                    log::warn!(
+                        "could not attach remote terminal {}: {}",
+                        item.id,
+                        item.error
+                    );
+                    wall.notify(&format!("could not attach {}: {}", item.id, item.error));
+                }
+                ended_any = true;
+            }
             if adopt_returned_termd(
                 wall,
                 sessions,
@@ -254,6 +413,9 @@ impl App {
                         }
                         if let Some(state) = sessions.conn_state(&id) {
                             appeared = appeared.with_conn_state(state.clone());
+                        }
+                        if let Some(role) = sessions.role(&id) {
+                            appeared = appeared.with_role(map_panel_role(role));
                         }
                         wall.terminal_appeared(appeared);
                         heard = true;
@@ -616,5 +778,49 @@ mod tests {
             |id| unmounted.push(id.to_owned()),
         );
         assert_eq!(wall.termd().state(), TermdState::Unreachable);
+
+        // 6. `News::Role` updates `wall-core` panel role, and `restored_remote_failure_state`
+        //    preserves boot-restored panels as `Lost` / dismissible `Ended` cards.
+        apply_session_news(
+            &mut wall,
+            vec![News::Role {
+                id: "t1".into(),
+                role: term_session::Role::Attach,
+                owner: None,
+            }],
+            7_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert_eq!(
+            wall.model().terminal("t1").unwrap().role,
+            wall_core::conn::PanelRole::Attach
+        );
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::NoHost("not linked".into()),
+                7_000,
+            ),
+            PanelConnState::Lost {
+                reason: LostReason::HostUnreachable,
+                host: Some(h),
+                ..
+            } if h == "peer-a"
+        ));
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::NoTerminal("gone".into()),
+                7_000,
+            ),
+            PanelConnState::Ended {
+                ended_at_ms: Some(7_000),
+                ended_at_approx: true,
+                dismissible: true,
+                ..
+            }
+        ));
     }
 }

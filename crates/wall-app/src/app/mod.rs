@@ -175,6 +175,60 @@ impl Gfx {
     }
 }
 
+/// Maps a `term-session` subscription [`term_session::Role`] onto `wall-core`'s transport-free
+/// [`wall_core::conn::PanelRole`].
+pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn::PanelRole {
+    match role {
+        term_session::Role::Own => wall_core::conn::PanelRole::Own,
+        term_session::Role::Attach => wall_core::conn::PanelRole::Attach,
+        term_session::Role::Watch => wall_core::conn::PanelRole::Watch,
+    }
+}
+
+/// Optional unlinked-host SSH fallback remembered while an async remote mux attach is waiting for
+/// the wall-owned `agent screen --mux` bridge to finish starting.
+#[derive(Clone, Debug)]
+pub(super) struct PendingRemoteFallback {
+    pub unlinked_fallback_argv: Option<Vec<String>>,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// Maps a boot-restored remote attach failure into the non-live card state kept at the panel's
+/// saved canvas position so `store.prune` never deletes saved layout metadata.
+pub(super) fn restored_remote_failure_state(
+    remote_id: &str,
+    err: &term_session::RemoteAttachError,
+    now_ms: u64,
+) -> wall_core::conn::PanelConnState {
+    let host = wall_core::conn::parse_remote_terminal_id(remote_id).map(|(h, _, _)| h.to_owned());
+    match err {
+        term_session::RemoteAttachError::NoTerminal(_) => wall_core::conn::PanelConnState::Ended {
+            exit: None,
+            ended_at_ms: Some(now_ms),
+            ended_at_approx: true,
+            dismissible: true,
+        },
+        term_session::RemoteAttachError::NoHost(_) => wall_core::conn::PanelConnState::Lost {
+            reason: wall_core::conn::LostReason::HostUnreachable,
+            host,
+            detail: err.to_string(),
+        },
+        term_session::RemoteAttachError::Refused(_) => wall_core::conn::PanelConnState::Lost {
+            reason: wall_core::conn::LostReason::Refused,
+            host,
+            detail: err.to_string(),
+        },
+        term_session::RemoteAttachError::BridgeUnavailable(_)
+        | term_session::RemoteAttachError::BadRequest(_)
+        | term_session::RemoteAttachError::Other(_) => wall_core::conn::PanelConnState::Lost {
+            reason: wall_core::conn::LostReason::BridgeFailed,
+            host,
+            detail: err.to_string(),
+        },
+    }
+}
+
 struct App {
     /// Before `ctx`: dropped first, and cleared in `exiting` while the event
     /// loop's display connection is still open.
@@ -191,6 +245,9 @@ struct App {
     /// Resolved `agent` CLI program from `WallAgentsOptions`, shared with `Sessions` for spawning
     /// the wall-owned `agent screen --mux` bridge on demand.
     agent_program: Option<PathBuf>,
+    /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
+    /// while the remote mux bridge starts or respawns in the background.
+    pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
     agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
     /// through [`crate::agents_panel::WallAgentsPanel`].
@@ -873,6 +930,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agent_program: None,
+        pending_remote_attaches: HashMap::new(),
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),

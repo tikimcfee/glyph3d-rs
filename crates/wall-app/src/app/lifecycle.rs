@@ -21,7 +21,8 @@ use wall_render::style::WallStyle;
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;
 use super::{
-    epoch_now_ms, frame::RenderIds, panel_pad, App, Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
+    epoch_now_ms, frame::RenderIds, map_panel_role, panel_pad, restored_remote_failure_state, App,
+    Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
 };
 
 /// A daemon answers on the wall's namespace again (one the passive watcher found, or the
@@ -63,6 +64,9 @@ pub(super) fn adopt_returned_termd(
                 }
                 if let Some(state) = sessions.conn_state(id) {
                     appeared = appeared.with_conn_state(state.clone());
+                }
+                if let Some(role) = sessions.role(id) {
+                    appeared = appeared.with_role(map_panel_role(role));
                 }
                 wall.terminal_appeared(appeared);
             }
@@ -468,11 +472,15 @@ impl App {
                     if let Some(state) = ready.sessions.conn_state(&id) {
                         appeared = appeared.with_conn_state(state.clone());
                     }
+                    if let Some(role) = ready.sessions.role(&id) {
+                        appeared = appeared.with_role(map_panel_role(role));
+                    }
                     appeared_list.push(appeared);
                 }
-                // Restore any saved remote `<host>/<ns>/<terminal>` panels through the wall-owned
-                // mux bridge (even if the remote host is currently offline: `attach_remote` returns
-                // `Reconnecting { HostOffline }` and clears the panel until the host returns).
+                // Restore any saved remote `<host>/<ns>/<terminal>` panels non-blockingly through
+                // the single-flight mux bridge. Always include saved remote ids in `live_ids` so
+                // `store.prune` never deletes saved positions, names, or groups while the bridge is
+                // starting, unavailable, or offline; failed restores mount as `Lost` cards.
                 let saved_remote_ids: Vec<String> = self
                     .wall
                     .as_ref()
@@ -484,25 +492,48 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
-                for remote_id in saved_remote_ids {
-                    match ready.sessions.attach_remote(&remote_id) {
-                        Ok((cols, rows, conn_state)) => {
-                            live_ids.push(remote_id.clone());
+                let restore_now_ms = epoch_now_ms();
+                for remote_id in &saved_remote_ids {
+                    live_ids.push(remote_id.clone());
+                    match ready.sessions.attach_remote_restored(remote_id) {
+                        Ok(term_session::RemoteAttachOutcome::Attached {
+                            cols,
+                            rows,
+                            conn_state,
+                            role,
+                        }) => {
                             let mut appeared = TerminalAppeared::adopted(
                                 remote_id.clone(),
                                 u32::from(cols),
                                 u32::from(rows),
                             )
-                            .with_conn_state(conn_state);
-                            if let Some(title) = ready.sessions.default_title_for(&remote_id) {
+                            .with_conn_state(conn_state)
+                            .with_role(map_panel_role(role));
+                            if let Some(title) = ready.sessions.default_title_for(remote_id) {
                                 appeared = appeared.with_title(title);
                             }
                             appeared_list.push(appeared);
                         }
+                        Ok(term_session::RemoteAttachOutcome::Pending) => {
+                            // Bridge is starting in the background; `pump()` will mount the panel
+                            // (or a `Lost` card on failure) when `RemoteAttached`/`RemoteAttachFailed`
+                            // arrives, while `live_ids` already protects its saved store state.
+                        }
                         Err(err) => {
                             log::info!(
-                                "skipping saved remote terminal {remote_id} on restore: {err}"
+                                "mounting saved remote terminal {remote_id} as Lost on restore: {err}"
                             );
+                            let mut appeared = TerminalAppeared::adopted(remote_id.clone(), 80, 24)
+                                .with_role(wall_core::conn::PanelRole::Attach)
+                                .with_conn_state(restored_remote_failure_state(
+                                    remote_id,
+                                    &err,
+                                    restore_now_ms,
+                                ));
+                            if let Some(title) = ready.sessions.default_title_for(remote_id) {
+                                appeared = appeared.with_title(title);
+                            }
+                            appeared_list.push(appeared);
                         }
                     }
                 }
@@ -512,7 +543,7 @@ impl App {
                     wall.on_termd_welcome(
                         welcome.instance.as_deref().unwrap_or(""),
                         &welcome.features,
-                        epoch_now_ms(),
+                        restore_now_ms,
                     );
                     wall.set_live_terminals(&live_ids);
                     for appeared in appeared_list {

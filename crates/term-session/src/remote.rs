@@ -17,7 +17,7 @@ use std::thread;
 
 use termd_client::{code, Error, Target, MAX_SOCKET_PATH_BYTES};
 
-use crate::fs_watch::{SocketWatcher, WatchEvent};
+use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 use crate::hub::{HubOptions, SessionHub};
 
 /// Structured failure returned when attaching or listing a remote `<host>/<ns>/<terminal>`
@@ -125,25 +125,26 @@ impl RemoteBridgeConfig {
 
 /// Owned `agent screen --mux --socket PATH --parent-pid PID` child process.
 ///
-/// Keeping `_stdin` open ties the child's lifetime directly to this handle (in addition to
-/// `--parent-pid` pidfd/kqueue monitoring): dropping `ManagedBridgeChild` closes stdin, terminates
-/// and reaps the child, and removes any stale socket file it owned.
+/// Keeping `stdin` open ties the child's lifetime directly to this handle (in addition to
+/// `--parent-pid` pidfd/kqueue monitoring): dropping `ManagedBridgeChild` closes stdin, kills the
+/// child, joins the dedicated `waitid(WNOWAIT)` waiter (never waiting on stderr EOF, so
+/// grandchildren inheriting stderr cannot hang `Drop`), reaps the child, and removes its socket.
 pub(crate) struct ManagedBridgeChild {
     child: Child,
     stdin: Option<ChildStdin>,
     socket_path: PathBuf,
-    stderr_join: Option<thread::JoinHandle<()>>,
+    exit_join: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ManagedBridgeChild {
     fn drop(&mut self) {
         // Close stdin first so a healthy bridge sees EOF immediately, then signal the child
-        // BEFORE joining `stderr_join` and BEFORE calling `wait()` (reaping): keeping the zombie
-        // unreaped until `stderr_join` finishes ensures `waitid(P_PID, WNOWAIT)` cannot race with
-        // PID reuse and always unblocks cleanly.
+        // BEFORE joining `exit_join` and BEFORE calling `wait()` (reaping): keeping the zombie
+        // unreaped until `exit_join` finishes ensures `waitid(P_PID, WNOWAIT)` cannot race with
+        // PID reuse and never depends on stderr EOF.
         drop(self.stdin.take());
         let _ = self.child.kill();
-        if let Some(join) = self.stderr_join.take() {
+        if let Some(join) = self.exit_join.take() {
             let _ = join.join();
         }
         let _ = self.child.wait();
@@ -151,13 +152,31 @@ impl Drop for ManagedBridgeChild {
     }
 }
 
+struct ClearWakeGuard<'a>(&'a Mutex<Option<WatchWake>>);
+
+impl Drop for ClearWakeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Spawns `agent screen --mux --socket PATH --parent-pid PID` and connects a [`SessionHub`] to it
-/// using kernel filesystem notifications ([`SocketWatcher`]) plus stderr-EOF wakeups (zero sleeps).
+/// using kernel filesystem notifications (`SocketWatcher`) plus a dedicated `waitid(WNOWAIT)`
+/// exit waiter (zero sleeps, never blocked by stderr-inheriting grandchildren).
 pub(crate) fn spawn_and_connect_bridge(
     config: &RemoteBridgeConfig,
     options: HubOptions,
     wake: Arc<dyn Fn() + Send + Sync>,
+    stop_wake_slot: &Mutex<Option<WatchWake>>,
+    cancelled: &AtomicBool,
 ) -> Result<(ManagedBridgeChild, SessionHub), RemoteAttachError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RemoteAttachError::BridgeUnavailable(
+            "mux bridge startup cancelled".into(),
+        ));
+    }
     if let Some(parent) = config.socket_path.parent() {
         ensure_private_dir(parent).map_err(|e| {
             RemoteAttachError::BridgeUnavailable(format!(
@@ -171,6 +190,16 @@ pub(crate) fn spawn_and_connect_bridge(
 
     let (mut watcher, watch_wake) = SocketWatcher::new(config.socket_path.clone(), None)
         .map_err(|e| RemoteAttachError::BridgeUnavailable(format!("mux socket watcher: {e}")))?;
+
+    if let Ok(mut guard) = stop_wake_slot.lock() {
+        *guard = Some(watch_wake.clone());
+    }
+    let _clear_wake = ClearWakeGuard(stop_wake_slot);
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RemoteAttachError::BridgeUnavailable(
+            "mux bridge startup cancelled".into(),
+        ));
+    }
 
     // Arm the watcher BEFORE spawning so socket creation racing ahead of our loop stays queued.
     watcher.arm();
@@ -197,12 +226,11 @@ pub(crate) fn spawn_and_connect_bridge(
     let child_pid = child.id();
     let stdin = child.stdin.take();
     let stderr_buf = Arc::new(Mutex::new(String::new()));
-    let exit_ready = Arc::new(AtomicBool::new(false));
-    let stderr_join = child.stderr.take().map(|mut err_pipe| {
+    // Detached stderr capture thread: NEVER joined, so a grandchild inheriting stderr (e.g.
+    // macOS `posix_spawn` bus autostart) can never hang startup exit detection or `Drop`.
+    if let Some(mut err_pipe) = child.stderr.take() {
         let buf = Arc::clone(&stderr_buf);
-        let ready = Arc::clone(&exit_ready);
-        let wake_on_eof = watch_wake.clone();
-        thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("term-mux-stderr".into())
             .spawn(move || {
                 let mut chunk = [0u8; 1024];
@@ -221,39 +249,50 @@ pub(crate) fn spawn_and_connect_bridge(
                         }
                     }
                 }
-                // Wait for the kernel's `exit_notify` without reaping (`WNOWAIT`) so `child.wait()`
-                // on the caller thread is guaranteed ready and cannot race the `exit_files()` window.
+            });
+    }
+
+    // Dedicated `waitid(P_PID, WNOWAIT)` thread: detects child exit immediately independent of
+    // stderr EOF and without reaping (so `ManagedBridgeChild::drop` cannot hit PID reuse).
+    let exit_ready = Arc::new(AtomicBool::new(false));
+    let exit_join = {
+        let ready = Arc::clone(&exit_ready);
+        let wake_on_exit = watch_wake.clone();
+        thread::Builder::new()
+            .name("term-mux-wait".into())
+            .spawn(move || {
                 wait_until_child_exited_nowait(child_pid);
                 ready.store(true, Ordering::Release);
-                wake_on_eof.trigger();
+                wake_on_exit.trigger();
             })
             .ok()
-    });
+    };
 
     let mut managed = ManagedBridgeChild {
         child,
         stdin,
         socket_path: config.socket_path.clone(),
-        stderr_join: stderr_join.flatten(),
+        exit_join,
     };
 
     let target = Target::socket(&config.socket_path);
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(RemoteAttachError::BridgeUnavailable(
+                "mux bridge startup cancelled".into(),
+            ));
+        }
         watcher.arm();
-        match connect_mux_socket(&target, options.clone(), Arc::clone(&wake)) {
-            Ok(hub) => return Ok((managed, hub)),
-            Err(RemoteAttachError::BridgeUnavailable(msg))
-                if config.socket_path.exists()
-                    && msg.contains("does not advertise required mux") =>
-            {
-                return Err(RemoteAttachError::BridgeUnavailable(msg));
-            }
-            Err(_) => {}
+        if config.socket_path.exists() {
+            // Once the bridge creates the socket path, treat any connect or handshake error
+            // (after `connect_mux_socket`'s brief `bind -> listen` retry) as final rather than
+            // returning to `watcher.wait()`, where no further filesystem event would arrive.
+            let hub = connect_mux_socket(&target, options, wake)?;
+            return Ok((managed, hub));
         }
 
         if exit_ready.load(Ordering::Acquire) {
-            // `stderr_join` already observed EOF and `waitid(WNOWAIT)`; join and reap cleanly.
-            if let Some(join) = managed.stderr_join.take() {
+            if let Some(join) = managed.exit_join.take() {
                 let _ = join.join();
             }
             let status_desc = match managed.child.wait() {
@@ -302,7 +341,7 @@ pub(crate) fn connect_mux_socket(
             Err(Error::Io(ref io_err))
                 if io_err.kind() == io::ErrorKind::ConnectionRefused
                     && sock_path.exists()
-                    && attempt < 3 =>
+                    && attempt < 16 =>
             {
                 // Bridge the microsecond `bind()` -> `listen()` window on a freshly bound socket.
                 attempt += 1;

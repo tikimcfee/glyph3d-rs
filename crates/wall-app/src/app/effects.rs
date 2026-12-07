@@ -5,7 +5,7 @@ use std::time::Instant;
 use wall_core::model::WallEffect;
 use wall_core::wall::TerminalAppeared;
 
-use super::{lifecycle::revive_gone_termd, App, Terminals};
+use super::{lifecycle::revive_gone_termd, map_panel_role, App, PendingRemoteFallback, Terminals};
 
 /// Launch a scheme-checked external URL (`http`, `https`, `mailto`) via the OS handler
 /// (`open` on macOS, `xdg-open` on other Unix platforms) without blocking the event loop.
@@ -169,6 +169,9 @@ impl App {
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
+                                if let Some(role) = sessions.role(&id) {
+                                    appeared = appeared.with_role(map_panel_role(role));
+                                }
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
@@ -210,16 +213,34 @@ impl App {
                         rows,
                     } => {
                         match sessions.attach_remote(&id) {
-                            Ok((c, r, conn_state)) => {
+                            Ok(term_session::RemoteAttachOutcome::Attached {
+                                cols: c,
+                                rows: r,
+                                conn_state,
+                                role,
+                            }) => {
+                                self.pending_remote_attaches.remove(&id);
                                 let mut appeared =
                                     TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r))
-                                        .with_conn_state(conn_state);
+                                        .with_conn_state(conn_state)
+                                        .with_role(map_panel_role(role));
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
                                 wall.terminal_appeared(appeared);
                             }
+                            Ok(term_session::RemoteAttachOutcome::Pending) => {
+                                self.pending_remote_attaches.insert(
+                                    id,
+                                    PendingRemoteFallback {
+                                        unlinked_fallback_argv,
+                                        cols,
+                                        rows,
+                                    },
+                                );
+                            }
                             Err(err) if err.allows_unlinked_fallback() => {
+                                self.pending_remote_attaches.remove(&id);
                                 if let Some(fallback_argv) = unlinked_fallback_argv {
                                     log::info!(
                                         "remote mux attach of {id} unavailable ({err}); falling back to unlinked attach shell"
@@ -259,6 +280,7 @@ impl App {
                                 }
                             }
                             Err(err) => {
+                                self.pending_remote_attaches.remove(&id);
                                 wall.cancel_pending_spawn();
                                 log::warn!("could not attach remote terminal {id}: {err}");
                                 wall.notify(&format!("could not attach {id}: {err}"));
@@ -267,10 +289,12 @@ impl App {
                         self.refresh_termd_status();
                     }
                     WallEffect::KillTerminal { id } => {
+                        self.pending_remote_attaches.remove(&id);
                         sessions.kill(&id);
                         self.refresh_termd_status();
                     }
                     WallEffect::DismissTerminal { id } => {
+                        self.pending_remote_attaches.remove(&id);
                         sessions.dismiss(&id);
                         self.render_ids
                             .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));

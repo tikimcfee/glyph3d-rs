@@ -6,6 +6,29 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Subscription ownership role of a mounted terminal panel (`g3d-termd` `Role`).
+///
+/// Kept in `wall-core` so resize/layout rules stay free of transport types and portable to Makepad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelRole {
+    /// This wall owns the PTY size and may update its model grid immediately when asking to resize.
+    #[default]
+    Own,
+    /// Attached non-owner (`agents` extra-ns or remote bus terminal): `wall-core` never mutates
+    /// `cols`/`rows` optimistically; an explicit resize asks the host to `take` then `resize` and
+    /// follows `termd`'s confirmed `EVENT size`.
+    Attach,
+    /// Read-only watcher: never takes ownership or resizes.
+    Watch,
+}
+
+impl PanelRole {
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Self::Own)
+    }
+}
+
 /// Why a panel's transport is currently reconnecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -386,9 +409,11 @@ pub fn format_utc_hhmm(epoch_ms: u64) -> String {
 }
 
 /// Reports whether `seg` is a valid `g3d-termd` namespace or terminal id segment
-/// (`[A-Za-z0-9._-]{1,64}`, matching `agent screen --mux` agreed v1).
+/// (`[A-Za-z0-9._-]{1,64}`, excluding `.` and `..`, matching `agent screen --mux` agreed v1).
 pub fn is_valid_termd_segment(seg: &str) -> bool {
     !seg.is_empty()
+        && seg != "."
+        && seg != ".."
         && seg.len() <= 64
         && seg
             .bytes()
@@ -645,6 +670,10 @@ mod tests {
             "t1",
             "agents/t1",
             "peer-a/rs-wall/t1/extra",
+            "peer-a/./t1",
+            "peer-a/../t1",
+            "peer-a/rs-wall/.",
+            "peer-a/rs-wall/..",
             "-badhost/rs-wall/t1",
             "peer-a//t1",
             "peer-a/rs-wall/",
