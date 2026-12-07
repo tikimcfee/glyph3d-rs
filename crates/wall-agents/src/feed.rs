@@ -805,11 +805,15 @@ impl WorkerState {
                             }
                             let mut should_wake = self.drain_model_messages();
                             should_wake |= self.flush_pending_bus_events();
-                            if self.manager_cli.departed {
+                            if self.manager_cli.departed
+                                && (is_all_slices(&probe_slices)
+                                    || probe_slices.contains(&Slice::Agents))
+                            {
                                 self.feed_state
                                     .lock()
                                     .expect("feed state mutex poisoned")
-                                    .pending_departed_read = true;
+                                    .pending_departed_reads
+                                    .full = true;
                                 should_wake = true;
                             }
                             should_wake |= self.publish_snapshot(true);
@@ -916,7 +920,8 @@ impl WorkerState {
                         self.feed_state
                             .lock()
                             .expect("feed state mutex poisoned")
-                            .pending_departed_read = true;
+                            .pending_departed_reads
+                            .full = true;
                         should_wake = true;
                     }
                     should_wake |= self.publish_snapshot(true);
@@ -974,11 +979,16 @@ impl WorkerState {
                 if ok && self.model.has_view {
                     let mut should_wake = self.drain_model_messages();
                     should_wake |= self.flush_pending_bus_events();
-                    if self.manager_cli.departed && read.departed {
+                    if self.manager_cli.departed
+                        && read.departed
+                        && (is_all_slices(&read.slices) || read.slices.contains(&Slice::Agents))
+                    {
                         self.feed_state
                             .lock()
                             .expect("feed state mutex poisoned")
-                            .pending_departed_read = true;
+                            .pending_departed_reads
+                            .hosts
+                            .insert(read.host.clone());
                         should_wake = true;
                     }
                     should_wake |= self.publish_snapshot(false);

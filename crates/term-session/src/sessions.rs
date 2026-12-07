@@ -1994,6 +1994,7 @@ impl Sessions {
                     }
                     DaemonEvent::Status(doc) => {
                         if let Some(terms) = doc.get("terminals").and_then(|v| v.as_array()) {
+                            let boot_saved = self.extras[idx].boot_saved_wall_ids.take();
                             let mut alive_raw = BTreeSet::new();
                             for item in terms {
                                 let exited = item.get("exit").is_some_and(|e| !e.is_null());
@@ -2014,6 +2015,16 @@ impl Sessions {
                                             item.get("scrollback_rows").and_then(|v| v.as_u64())
                                         {
                                             tracked.session.note_status_scrollback(sb_rows);
+                                        }
+                                    } else if let Some(ref saved) = boot_saved {
+                                        if saved.contains(&wall_id)
+                                            && !self.extras[idx].detached_raw_ids.contains(raw_id)
+                                        {
+                                            self.external_appeared.insert(wall_id);
+                                        } else {
+                                            self.extras[idx]
+                                                .detached_raw_ids
+                                                .insert(raw_id.to_owned());
                                         }
                                     } else if !self.extras[idx].detached_raw_ids.contains(raw_id) {
                                         self.external_appeared.insert(wall_id);

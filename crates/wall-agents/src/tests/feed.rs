@@ -2193,17 +2193,47 @@ fn explicit_agent_change_and_alive_events_are_plumbed_through_wall_agents() {
     let mut seen_changes = Vec::new();
     let mut seen_alive = Vec::new();
     let mut saw_connected = false;
-    let mut saw_departed_read = false;
+    let mut saw_departed = crate::DepartedReads::default();
     assert!(
         wait_until(STUB_WAIT, || {
             let _ = agents.pump(&mut wall, 0.0);
             seen_changes.extend(agents.drain_agent_changes());
             seen_alive.extend(agents.drain_host_alive());
             saw_connected |= agents.take_bus_connected();
-            saw_departed_read |= agents.take_departed_read();
-            seen_changes.len() >= 5 && seen_alive.len() >= 2 && saw_connected && saw_departed_read
+            saw_departed.merge(agents.take_departed_reads());
+            seen_changes.len() >= 5
+                && seen_alive.len() >= 2
+                && saw_connected
+                && saw_departed.full
+                && agents.feed_state.lock().unwrap().in_flight_reads == 0
         }),
-        "expected 5 agent change events, 2 alive events, connected & departed_read; got changes={seen_changes:?} alive={seen_alive:?} connected={saw_connected} dep={saw_departed_read}"
+        "expected 5 agent change events, 2 alive events, connected & full departed read; got changes={seen_changes:?} alive={seen_alive:?} connected={saw_connected} dep={saw_departed:?}"
+    );
+    let _ = agents.take_departed_reads();
+
+    // After the initial full read has landed, a live `removed` event on `laptop-2` triggers a
+    // host-scoped `--departed` read that sets `hosts = {"laptop-2"}` and leaves `full == false`.
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&events).unwrap();
+        writeln!(
+            f,
+            "{{\"kind\":\"agent\",\"host\":\"laptop-2\",\"agent\":\"coder\",\"change\":\"removed\",\"reason\":\"cleanup\"}}"
+        )
+        .unwrap();
+    }
+    let mut host_only_dep = crate::DepartedReads::default();
+    assert!(
+        wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            host_only_dep.merge(agents.take_departed_reads());
+            host_only_dep.hosts.contains("laptop-2")
+        }),
+        "live removed event after initial view must emit host-scoped departed read for laptop-2; got {host_only_dep:?}"
+    );
+    assert!(
+        !host_only_dep.full,
+        "per-host departed read must NOT set full=true: {host_only_dep:?}"
     );
     assert_eq!(
         seen_changes,

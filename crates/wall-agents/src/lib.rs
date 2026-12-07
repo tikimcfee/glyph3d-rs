@@ -36,7 +36,7 @@
 //!    `take_stick_bottom_changes` -> [`WallAgents::apply_stick_bottom_changes`]) plus emitted
 //!    `wall.*` verbs. This crate depends on no window, GPU or egui.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -84,6 +84,37 @@ pub struct BusAgentChange {
 pub struct BusHostAlive {
     pub host: String,
     pub up: bool,
+}
+
+/// Scoped `--departed` view reads completed since the last pump, so a per-host departed read
+/// for host X only completes host X's seed and never falsely satisfies another host's host-back
+/// seed or a fleet-wide reconnect seed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DepartedReads {
+    /// `true` when a fleet-wide `--departed` view read covering every healthy monitored host
+    /// completed since the last take.
+    pub full: bool,
+    /// Per-host `--departed` reads that completed since the last take.
+    pub hosts: BTreeSet<String>,
+}
+
+impl DepartedReads {
+    /// Returns `true` if no departed reads completed.
+    pub fn is_empty(&self) -> bool {
+        !self.full && self.hosts.is_empty()
+    }
+
+    /// Returns `true` if `host` was covered by either a fleet-wide departed read or a per-host
+    /// departed read for `host`.
+    pub fn covers_host(&self, host: &str) -> bool {
+        self.full || self.hosts.contains(host)
+    }
+
+    /// Merges another [`DepartedReads`] batch into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.full |= other.full;
+        self.hosts.extend(other.hosts);
+    }
 }
 use projection::{
     agent_side_str, bus_stale_at, fleet_snapshot_to_bus, session_info_to_agent_session,
@@ -339,10 +370,10 @@ impl WallAgents {
         std::mem::take(&mut state.pending_bus_connected)
     }
 
-    /// Returns `true` if a `--departed` view/host read succeeded since the last call.
-    pub fn take_departed_read(&mut self) -> bool {
+    /// Drains the scoped `--departed` view/host reads that succeeded since the last call.
+    pub fn take_departed_reads(&mut self) -> DepartedReads {
         let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
-        std::mem::take(&mut state.pending_departed_read)
+        std::mem::take(&mut state.pending_departed_reads)
     }
 
     /// Explicitly request that the `rmuxai` fleet follower start (e.g. before headless `wall.bus`

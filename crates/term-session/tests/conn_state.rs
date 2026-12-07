@@ -3778,3 +3778,145 @@ fn boot_list_for_boot_filters_first_connect_when_extra_agents_was_down_at_boot()
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
+
+/// Follow-up (2): if `list()` fails on the first late connect of an extra namespace that was down
+/// at boot, `boot_saved_wall_ids` remains pending and MUST filter the first `status_follow` tick
+/// so pre-existing unsaved agents still stay parked detached while saved/spawned agents open and
+/// later new spawns on subsequent `status_follow` ticks still surface normally.
+#[test]
+fn boot_list_for_boot_filters_first_status_follow_when_initial_list_fails() {
+    use std::collections::BTreeSet;
+
+    let scratch = ScratchDir::new("bootlistfail");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    assert!(!sessions.is_extra_connected("agents"));
+
+    let saved: BTreeSet<String> = ["gx-saved".to_owned()].into_iter().collect();
+    assert!(sessions.list_for_boot(&saved).unwrap().is_empty());
+    sessions.allow_extra_appear("gx-while-down");
+
+    let (push_second_tx, push_second_rx) = mpsc::channel::<()>();
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "agents-list-fail", 1, false);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("status_follow") => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                Some("list") => {
+                    // Fail the initial `list()` on first connect so `boot_saved_wall_ids` must be
+                    // enforced on the first `status_follow` event instead.
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req,
+                            "ok": false,
+                            "code": "busy",
+                            "message": "list failed"
+                        }),
+                    ))
+                    .unwrap();
+                    send_link(
+                        &mut s,
+                        0,
+                        serde_json::json!({
+                            "ev": "status",
+                            "terminals": [
+                                {"id": "agent-saved"},
+                                {"id": "agent-while-down"},
+                                {"id": "agent-unsaved"}
+                            ]
+                        }),
+                    );
+                }
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": 1, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s, 1, 80, 24, b"STATUS-FILTERED");
+                    if push_second_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                        send_link(
+                            &mut s,
+                            0,
+                            serde_json::json!({
+                                "ev": "status",
+                                "terminals": [
+                                    {"id": "agent-saved"},
+                                    {"id": "agent-while-down"},
+                                    {"id": "agent-unsaved"},
+                                    {"id": "agent-fresh"}
+                                ]
+                            }),
+                        );
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let mut first_appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        first_appeared.extend(sessions.take_external_appeared());
+        sessions.is_extra_connected("agents")
+            && first_appeared.iter().any(|id| id == "gx-saved")
+            && first_appeared.iter().any(|id| id == "gx-while-down")
+    }));
+    first_appeared.sort();
+    assert_eq!(
+        first_appeared,
+        vec!["gx-saved".to_owned(), "gx-while-down".to_owned()],
+        "first status_follow after failed list() must still filter out unsaved pre-existing agents"
+    );
+
+    sessions.adopt("gx-saved").unwrap();
+    push_second_tx.send(()).unwrap();
+
+    let mut next_appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        next_appeared.extend(sessions.take_external_appeared());
+        next_appeared.iter().any(|id| id == "gx-fresh")
+            && sessions
+                .conn_state("gx-saved")
+                .is_some_and(PanelConnState::is_live)
+            && sessions
+                .screen("gx-saved")
+                .is_some_and(|s| screen_text(s).contains("STATUS-FILTERED"))
+    }));
+    assert!(
+        !next_appeared.iter().any(|id| id == "gx-unsaved"),
+        "unsaved agent parked by first status_follow must remain detached: {next_appeared:?}"
+    );
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}

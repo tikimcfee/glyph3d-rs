@@ -227,7 +227,7 @@ pub(super) struct FeedState {
     pub(super) pending_agent_changes: Vec<BusAgentChange>,
     pub(super) pending_host_alive: Vec<BusHostAlive>,
     pub(super) pending_bus_connected: bool,
-    pub(super) pending_departed_read: bool,
+    pub(super) pending_departed_reads: crate::DepartedReads,
     pub(super) in_flight_reads: usize,
     pub(super) follower_pid: Option<u32>,
     #[cfg(test)]

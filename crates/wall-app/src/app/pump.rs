@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use term_cells::Screen;
-use wall_agents::{BusAgentChange, BusHostAlive};
+use wall_agents::{BusAgentChange, BusHostAlive, DepartedReads};
 use wall_core::bus::AgentsSnapshot;
 use wall_core::status::TermdState;
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
@@ -73,7 +73,7 @@ struct FleetPumpInput<'a> {
     snap: Option<&'a AgentsSnapshot>,
     stale: bool,
     bus_connected: bool,
-    fresh_departed_read: bool,
+    departed_reads: &'a DepartedReads,
     agent_changes: Vec<BusAgentChange>,
     alive_events: &'a [BusHostAlive],
 }
@@ -229,7 +229,7 @@ fn reconcile_fleet_liveness(
     snap: Option<&AgentsSnapshot>,
     stale: bool,
     bus_connected: bool,
-    fresh_departed_read: bool,
+    departed_reads: &DepartedReads,
     alive_events: &[BusHostAlive],
 ) -> FleetLivenessActions {
     let mut actions = FleetLivenessActions::default();
@@ -340,27 +340,28 @@ fn reconcile_fleet_liveness(
 
     let mut seed_hosts: BTreeSet<String> = BTreeSet::new();
 
-    // Gate reconnect/host-back/initial seeds strictly on `fresh_departed_read` (never on
-    // `snap.gen`, so an unrelated status tick before the refresh read cannot consume a seed on
-    // pre-outage rows).
-    if sync.pending_full_seed && fresh_departed_read {
+    // Gate reconnect, host-back, and initial seeds strictly on matching scoped `--departed` reads
+    // (never on `snap.gen`, and never letting a per-host departed read for host X complete host
+    // Y's host-back seed or a fleet-wide reconnect seed).
+    if sync.pending_full_seed && departed_reads.full {
         seed_hosts.extend(healthy_reachable.iter().cloned());
         sync.pending_full_seed = false;
     }
 
     for host in &healthy_reachable {
+        let host_departed = departed_reads.covers_host(host);
         if sync.down_hosts.remove(host) {
             actions.probe_alive = true;
-            if fresh_departed_read {
+            if host_departed {
                 seed_hosts.insert(host.clone());
             } else {
                 sync.pending_host_seed.insert(host.clone());
             }
         }
-        if fresh_departed_read && sync.seeded_hosts.insert(host.clone()) {
+        if host_departed && sync.seeded_hosts.insert(host.clone()) {
             seed_hosts.insert(host.clone());
         }
-        if fresh_departed_read && sync.pending_host_seed.remove(host) {
+        if host_departed && sync.pending_host_seed.remove(host) {
             seed_hosts.insert(host.clone());
         }
     }
@@ -528,7 +529,7 @@ fn apply_fleet_lifecycle_pump(
         input.snap,
         input.stale,
         input.bus_connected,
-        input.fresh_departed_read,
+        input.departed_reads,
         input.alive_events,
     );
 
@@ -1138,10 +1139,10 @@ impl App {
             let agent_changes = agents.drain_agent_changes();
             let alive_events = agents.drain_host_alive();
             let bus_connected = agents.take_bus_connected();
-            let fresh_departed_read = agents.take_departed_read();
+            let departed_reads = agents.take_departed_reads();
             if agents_changed
                 || bus_connected
-                || fresh_departed_read
+                || !departed_reads.is_empty()
                 || !agent_changes.is_empty()
                 || !alive_events.is_empty()
                 || !self.fleet_sync.deferred_changes.is_empty()
@@ -1161,7 +1162,7 @@ impl App {
                         snap: snap.as_ref(),
                         stale,
                         bus_connected,
-                        fresh_departed_read,
+                        departed_reads: &departed_reads,
                         agent_changes,
                         alive_events: &alive_events,
                     },
@@ -1642,6 +1643,16 @@ mod tests {
         let mut pending_attaches: HashMap<String, PendingRemoteFallback> = HashMap::new();
         let mut unmounted: Vec<String> = Vec::new();
 
+        let no_dep = DepartedReads::default();
+        let full_dep = DepartedReads {
+            full: true,
+            hosts: BTreeSet::new(),
+        };
+        let host_dep = |host: &str| DepartedReads {
+            full: false,
+            hosts: [host.to_owned()].into_iter().collect(),
+        };
+
         // Pump 0: events arriving BEFORE `local_host` is known must be buffered, never dropped!
         let p0 = apply_fleet_lifecycle_pump(
             &mut wall,
@@ -1652,7 +1663,7 @@ mod tests {
                 snap: None,
                 stale: false,
                 bus_connected: true,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: vec![agent_ev("peer-empty", "early", "spawned", "")],
                 alive_events: &[],
             },
@@ -1728,7 +1739,7 @@ mod tests {
                 snap: Some(&snap1),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: true,
+                departed_reads: &full_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -1793,7 +1804,7 @@ mod tests {
                 snap: Some(&snap2_replaced_flip),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: vec![
                     agent_ev("host-a", "coder", "removed", "replaced"),
                     agent_ev("peer-b", "worker", "removed", "replaced"),
@@ -1912,7 +1923,7 @@ mod tests {
                 snap: Some(&snap_down),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[BusHostAlive {
                     host: "peer-b".into(),
@@ -1933,7 +1944,7 @@ mod tests {
                 snap: Some(&snap_down),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[BusHostAlive {
                     host: "peer-b".into(),
@@ -1977,6 +1988,38 @@ mod tests {
             }],
             ..AgentsSnapshot::default()
         };
+        // Per-host departed-read isolation: an unrelated per-host departed read for `peer-other`
+        // MUST NOT satisfy `peer-b`'s pending host-back seed on pre-outage rows!
+        let peer_other_dep = host_dep("peer-other");
+        let p_wrong_host_dep = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_back_departed),
+                stale: false,
+                bus_connected: false,
+                departed_reads: &peer_other_dep,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(!p_wrong_host_dep.probe_alive);
+        assert!(
+            fleet_sync.pending_host_seed.contains("peer-b"),
+            "departed read for another host must NOT consume peer-b's pending host-back seed"
+        );
+        assert!(
+            wall.model()
+                .terminal("peer-b/agents/agent-worker")
+                .is_some(),
+            "peer-b panel must wait for a departed read that actually covers peer-b"
+        );
+
+        // Now a per-host departed read for `peer-b` itself completes `peer-b`'s host-back seed:
+        let peer_b_dep = host_dep("peer-b");
         let p_up_snap = apply_fleet_lifecycle_pump(
             &mut wall,
             None,
@@ -1986,7 +2029,7 @@ mod tests {
                 snap: Some(&snap_back_departed),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: true,
+                departed_reads: &peer_b_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2027,7 +2070,7 @@ mod tests {
                 snap: Some(&snap_back_departed),
                 stale: true,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2043,7 +2086,7 @@ mod tests {
                 snap: Some(&snap_back_departed),
                 stale: true,
                 bus_connected: true,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2080,7 +2123,7 @@ mod tests {
                 snap: Some(&snap_status_tick_before_refresh),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2092,7 +2135,31 @@ mod tests {
         );
         assert!(
             fleet_sync.pending_full_seed,
-            "status tick without fresh_departed_read must NOT consume pending_full_seed"
+            "status tick without departed read must NOT consume pending_full_seed"
+        );
+        assert!(wall.model().terminal("gx-coder").is_some());
+
+        // Per-host departed read (`peer-b` only) must NOT consume the fleet-wide reconnect
+        // `pending_full_seed` (which requires `departed_reads.full == true`)!
+        let p_host_only_during_full = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_status_tick_before_refresh),
+                stale: false,
+                bus_connected: false,
+                departed_reads: &peer_b_dep,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(!p_host_only_during_full.probe_alive);
+        assert!(
+            fleet_sync.pending_full_seed,
+            "per-host departed read must NOT consume fleet-wide pending_full_seed"
         );
         assert!(wall.model().terminal("gx-coder").is_some());
 
@@ -2111,7 +2178,7 @@ mod tests {
                 snap: Some(&snap_status_tick_before_refresh),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: vec![agent_ev("peer-b", "reused", "spawned", "")],
                 alive_events: &[],
             },
@@ -2151,7 +2218,7 @@ mod tests {
                 snap: Some(&snap_after_outage),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: true,
+                departed_reads: &full_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2182,7 +2249,7 @@ mod tests {
                 snap: Some(&snap1),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: true,
+                departed_reads: &full_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2198,7 +2265,7 @@ mod tests {
                 snap: Some(&snap1),
                 stale: false,
                 bus_connected: true,
-                fresh_departed_read: false,
+                departed_reads: &no_dep,
                 agent_changes: Vec::new(),
                 alive_events: &[],
             },
@@ -2619,7 +2686,7 @@ mod tests {
                 snap: Some(&snap),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &DepartedReads::default(),
                 agent_changes: vec![BusAgentChange {
                     host: "host-a".into(),
                     agent: "coder".into(),
@@ -2954,7 +3021,7 @@ mod tests {
                 snap: Some(&snap),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &DepartedReads::default(),
                 agent_changes: vec![BusAgentChange {
                     host: "peer-b".into(),
                     agent: "ephemeral".into(),
@@ -3008,7 +3075,7 @@ mod tests {
                 snap: Some(&snap),
                 stale: false,
                 bus_connected: false,
-                fresh_departed_read: false,
+                departed_reads: &DepartedReads::default(),
                 agent_changes: vec![BusAgentChange {
                     host: "peer-b".into(),
                     agent: "ephemeral".into(),
