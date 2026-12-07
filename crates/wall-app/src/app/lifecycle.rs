@@ -215,16 +215,18 @@ impl App {
             }
         });
         // Start `g3d-termd` connect/spawn/list/adopt off the window thread right away so it
-        // overlaps macOS AppKit window creation and never blocks Frame 1.
+        // overlaps macOS AppKit window creation and never blocks Frame 1. Peek saved terminal ids
+        // so boot restores only previously-open `agents`-ns panels instead of adopting every agent.
+        let store = store_dir();
         let pending_termd = opts.namespace.as_ref().map(|ns| {
-            wall_render::startup::PendingTermd::spawn_with_extra(
+            let saved_ids = wall_core::store::WallStore::open(&store, ns).known_terminal_ids();
+            wall_render::startup::PendingTermd::spawn_for_wall(
                 ns.clone(),
                 opts.extra_namespaces.clone(),
+                Some(saved_ids),
                 session_wake.clone(),
             )
         });
-
-        let store = store_dir();
         let window = {
             let _s = wall_render::startup::span("window_create");
             let (win_attrs, restore_fullscreen) =
@@ -438,6 +440,35 @@ impl App {
         self.redraw();
     }
 
+    /// Lazily runs `agent bus status --json` once on a background thread when the wall first needs
+    /// a remote terminal (boot restore or `AttachTerminal`), keeping idle walls at zero `agent`
+    /// invocations while still discovering custom `<rmuxai data dir>/bus/mux.sock` paths.
+    pub(super) fn ensure_mux_discovered(&mut self) {
+        if self.mux_discovery_started || self.exit_after.is_some() {
+            return;
+        }
+        self.mux_discovery_started = true;
+        let Some(prog) = self.agent_program.clone() else {
+            return;
+        };
+        if term_session::default_mux_socket_path(Some(&prog)).is_some_and(|p| p.exists()) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let gate = self.wakes.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("wall-mux-discover".into())
+            .spawn(move || {
+                let path = term_session::discover_mux_socket(Some(&prog));
+                let _ = tx.send(path);
+                if !gate.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = proxy.send_event(crate::wake::Wake);
+                }
+            });
+        self.mux_socket_rx = Some(rx);
+    }
+
     /// Attach `g3d-termd` sessions once the background connect/spawn/list/adopt thread completes.
     pub(super) fn poll_pending_termd(&mut self) -> bool {
         let Some(res) = self.pending_termd.as_ref().and_then(|p| p.try_take()) else {
@@ -448,12 +479,10 @@ impl App {
         match res {
             Ok(mut ready) => {
                 let welcome = ready.sessions.hub().welcome().clone();
-                if let Some(program) = &self.agent_program {
-                    let ns = self.persistent_ns.as_deref().unwrap_or("wall");
-                    match term_session::RemoteBridgeConfig::for_namespace(program.clone(), ns) {
-                        Ok(cfg) => ready.sessions.set_remote_bridge(cfg),
-                        Err(e) => log::warn!("remote mux bridge disabled: {e}"),
-                    }
+                if let Some(path) =
+                    term_session::default_mux_socket_path(self.agent_program.as_deref())
+                {
+                    ready.sessions.set_remote_mux_socket(path);
                 }
                 if let Some(wall) = &self.wall {
                     ready
@@ -493,6 +522,9 @@ impl App {
                     })
                     .unwrap_or_default();
                 let restore_now_ms = epoch_now_ms();
+                if !saved_remote_ids.is_empty() {
+                    self.ensure_mux_discovered();
+                }
                 for remote_id in &saved_remote_ids {
                     live_ids.push(remote_id.clone());
                     match ready.sessions.attach_remote_restored(remote_id) {

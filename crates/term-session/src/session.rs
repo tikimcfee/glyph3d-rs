@@ -250,6 +250,7 @@ struct PublishedSlot {
     screen: Screen,
     meta: PublishedMeta,
     pending_delta: PendingFillDelta,
+    pending_notices: Vec<String>,
 }
 
 pub(crate) struct SessionShared {
@@ -428,6 +429,7 @@ pub struct TerminalSession {
     shared: Arc<SessionShared>,
     front_screen: Screen,
     last_fill_delta: Option<ScreenFillDelta>,
+    last_notices: Vec<String>,
     meta: PublishedMeta,
     display_title: String,
     seen_bells: u64,
@@ -502,6 +504,7 @@ impl TerminalSession {
                 screen: initial_screen,
                 meta: initial_meta.clone(),
                 pending_delta: PendingFillDelta::default(),
+                pending_notices: Vec::new(),
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),
@@ -550,6 +553,7 @@ impl TerminalSession {
             shared,
             front_screen,
             last_fill_delta: None,
+            last_notices: Vec::new(),
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
@@ -753,6 +757,7 @@ impl TerminalSession {
         let screen_changed =
             sync_screen_into(&guard.screen, &guard.screen.title, &mut self.front_screen);
         let fill_delta = guard.pending_delta.take();
+        let notices = std::mem::take(&mut guard.pending_notices);
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         if meta_changed {
             self.meta = guard.meta.clone();
@@ -766,6 +771,10 @@ impl TerminalSession {
             }
         }
         drop(guard);
+        let has_notices = !notices.is_empty();
+        if has_notices {
+            self.last_notices.extend(notices);
+        }
         if let Some(next) = fill_delta {
             match &mut self.last_fill_delta {
                 Some(existing) => {
@@ -779,13 +788,19 @@ impl TerminalSession {
                 None => self.last_fill_delta = Some(next),
             }
         }
-        screen_changed || meta_changed
+        screen_changed || meta_changed || has_notices
     }
 
     /// Takes the accumulated [`ScreenFillDelta`] from every worker fill drained by [`Self::pump`]
     /// since the previous take (`None` when no screen fill occurred).
     pub fn take_fill_delta(&mut self) -> Option<ScreenFillDelta> {
         self.last_fill_delta.take()
+    }
+
+    /// Drains user-visible asynchronous notices (such as a refused `take` before resize)
+    /// collected since the previous call.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_notices)
     }
 
     /// Extracts stream selection text between `(col0, row0)` and `(col1, row1)` (`col` in
@@ -2116,22 +2131,39 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         Ok(new_role) => {
                             let mut guard =
                                 shared.published.lock().expect("published mutex poisoned");
+                            let mut notify_window = false;
                             if guard.meta.role != new_role {
                                 guard.meta.role = new_role;
                                 guard.meta.meta_gen += 1;
-                                drop(guard);
-                                shared.has_news.store(true, Ordering::Release);
-                                wake();
+                                notify_window = true;
                             }
                             if new_role != Role::Own {
                                 log::debug!(
                                     "terminal {id}: take returned {new_role:?}; skipping resize"
                                 );
+                                guard
+                                    .pending_notices
+                                    .push("owned by another viewer".to_owned());
+                                drop(guard);
+                                shared.has_news.store(true, Ordering::Release);
+                                wake();
                                 continue;
+                            }
+                            drop(guard);
+                            if notify_window {
+                                shared.has_news.store(true, Ordering::Release);
+                                wake();
                             }
                         }
                         Err(e) => {
                             log::debug!("terminal {id}: take before resize was refused: {e}");
+                            let notice = format_take_refused(&e);
+                            let mut guard =
+                                shared.published.lock().expect("published mutex poisoned");
+                            guard.pending_notices.push(notice);
+                            drop(guard);
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
                             continue;
                         }
                     }
@@ -2187,6 +2219,16 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
             }
         }
+    }
+}
+
+fn format_take_refused(err: &termd_client::Error) -> String {
+    match err.code() {
+        Some(termd_client::code::NOT_OWNER | termd_client::code::REFUSED) => {
+            "owned by another viewer".to_owned()
+        }
+        Some(termd_client::code::READ_ONLY) => "read-only session".to_owned(),
+        _ => format!("resize refused: {err}"),
     }
 }
 
@@ -2286,6 +2328,7 @@ mod tests {
                     meta_gen: 0,
                 },
                 pending_delta: PendingFillDelta::default(),
+                pending_notices: Vec::new(),
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),

@@ -868,6 +868,10 @@ struct WallCore {
     /// knob): [`WallCore::form_teams`] runs at the end of the change.
     teams_due: bool,
     pending_spawns: VecDeque<PendingSpawn>,
+    /// Named pending attaches keyed by expected terminal id (`<host>/<ns>/<terminal>`), kept
+    /// separate from the anonymous `pending_spawns` FIFO so an unrelated local spawn finishing
+    /// first can never steal an async remote attach's placement or agent-view metadata.
+    pending_named_spawns: VecDeque<(String, PendingSpawn)>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
     field_focus: FieldFocus,
@@ -896,6 +900,7 @@ struct GroupsBridge<'a> {
     fullscreen: &'a WallFullscreen,
     names: &'a mut WallNames,
     needs_fullscreen_refit: bool,
+    allow_non_owner_take: bool,
 }
 
 impl GroupsBridge<'_> {
@@ -978,11 +983,15 @@ impl WallHost for GroupsBridge<'_> {
     }
 
     fn resize_terminal(&mut self, id: &str, cols: u32, rows: u32) {
-        self.model.push_effect(WallEffect::ResizeTerminal {
-            id: id.to_owned(),
-            cols,
-            rows,
-        });
+        if self.allow_non_owner_take {
+            self.model.push_user_resize(id, cols, rows);
+        } else {
+            self.model.push_effect(WallEffect::ResizeTerminal {
+                id: id.to_owned(),
+                cols,
+                rows,
+            });
+        }
     }
 
     fn set_bar_room(&mut self, id: &str, room: Option<f64>) {
@@ -1562,6 +1571,7 @@ impl crate::agent_views::FootprintCanvas for AgentFootprintBridge<'_> {
             fullscreen: self.fullscreen,
             names: self.names,
             needs_fullscreen_refit: false,
+            allow_non_owner_take: false,
         };
         let _ = self.groups.relayout(&mut gb, gid);
         self.needs_fullscreen_refit |= gb.needs_fullscreen_refit;
@@ -1588,6 +1598,7 @@ impl crate::agent_views::FootprintCanvas for AgentFootprintBridge<'_> {
             fullscreen: self.fullscreen,
             names: self.names,
             needs_fullscreen_refit: false,
+            allow_non_owner_take: false,
         };
         let _ = self.groups.move_group(&mut gb, gid, dx, dy);
         self.needs_fullscreen_refit |= gb.needs_fullscreen_refit;
@@ -1698,6 +1709,7 @@ impl WallCore {
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
+            pending_named_spawns: VecDeque::new(),
             close_hold: None,
             palette_open: false,
             field_focus: FieldFocus::None,
@@ -1775,11 +1787,27 @@ impl WallCore {
     }
 
     fn with_groups<R>(&mut self, f: impl FnOnce(&mut Groups, &mut GroupsBridge<'_>) -> R) -> R {
+        self.with_groups_mode(false, f)
+    }
+
+    fn with_groups_user_resize<R>(
+        &mut self,
+        f: impl FnOnce(&mut Groups, &mut GroupsBridge<'_>) -> R,
+    ) -> R {
+        self.with_groups_mode(true, f)
+    }
+
+    fn with_groups_mode<R>(
+        &mut self,
+        allow_non_owner_take: bool,
+        f: impl FnOnce(&mut Groups, &mut GroupsBridge<'_>) -> R,
+    ) -> R {
         let mut bridge = GroupsBridge {
             model: &mut self.model,
             fullscreen: &self.fullscreen,
             names: &mut self.names,
             needs_fullscreen_refit: false,
+            allow_non_owner_take,
         };
         let out = f(&mut self.groups, &mut bridge);
         let refit = bridge.needs_fullscreen_refit;
@@ -1860,6 +1888,7 @@ impl WallCore {
                     fullscreen: &self.fullscreen,
                     names: &mut self.names,
                     needs_fullscreen_refit: false,
+                    allow_non_owner_take: false,
                 };
                 let _ = self.groups.relayout(&mut bridge, &gid);
                 next_refit |= bridge.needs_fullscreen_refit;
@@ -2037,6 +2066,13 @@ impl WallCore {
                 id.strip_prefix("gx-")
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
+            })
+            .or_else(|| {
+                let (host, ns, term) = crate::conn::parse_remote_terminal_id(id)?;
+                (ns == "agents")
+                    .then(|| term.strip_prefix("agent-").filter(|s| !s.is_empty()))
+                    .flatten()
+                    .map(|agent_name| format!("{agent_name}@{host}"))
             });
         let agent_status = attached_agent
             .as_deref()
@@ -2586,13 +2622,17 @@ impl WallCore {
             });
         }
         let zoom = self.model.camera().zoom();
-        self.pending_spawns.push_back(PendingSpawn {
-            window_top_left: None,
-            zoom_when_asked: zoom,
-            split: None,
-            attach_target: attach_agent_target,
-            open_agent_view,
-        });
+        self.pending_named_spawns.retain(|(k, _)| k != remote_id);
+        self.pending_named_spawns.push_back((
+            remote_id.to_owned(),
+            PendingSpawn {
+                window_top_left: None,
+                zoom_when_asked: zoom,
+                split: None,
+                attach_target: attach_agent_target,
+                open_agent_view,
+            },
+        ));
         let (cols, rows) = self.new_terminal_cells();
         self.model.push_effect(WallEffect::AttachTerminal {
             id: remote_id.to_owned(),
@@ -2673,9 +2713,14 @@ impl WallCore {
     fn terminal_appeared(&mut self, info: TerminalAppeared) -> LandedAs {
         let id = info.id;
         let pending = if info.adopted {
+            self.pending_named_spawns.retain(|(k, _)| k != &id);
             None
+        } else if let Some(pos) = self.pending_named_spawns.iter().position(|(k, _)| k == &id) {
+            self.pending_named_spawns.remove(pos).map(|(_, p)| p)
+        } else if let Some(anon) = self.pending_spawns.pop_front() {
+            Some(anon)
         } else {
-            self.pending_spawns.pop_front()
+            self.pending_named_spawns.pop_front().map(|(_, p)| p)
         };
         let track_flow = pending
             .as_ref()
@@ -2834,7 +2879,7 @@ impl WallCore {
         LandedAs::Canvas
     }
 
-    fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
+    fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) -> bool {
         // Only an answer to the wall's own canvas ask moves the durable size the
         // history keeps; another viewer's take and fullscreen refits do not
         // (multiview SPEC §3.2). termd may round or clamp an ask, so a size
@@ -2847,19 +2892,26 @@ impl WallCore {
                 || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS
                     && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
         });
+        let answers_take_ask = self.model.terminal(id).is_some_and(TerminalEntry::is_owner)
+            && self.model.pending_take_resize(id).is_some_and(|(c, r)| {
+                c.abs_diff(cols) <= ASK_ROUNDING_CELLS && r.abs_diff(rows) <= ASK_ROUNDING_CELLS
+            });
+        if answers_take_ask {
+            self.model.take_pending_take_resize(id);
+        }
         let in_fullscreen =
             self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
         // A late answer to an older ask: the newer ask is on its way, and
         // taking this one would undo it with nothing left to ask again.
         if !self.model.take_resize_answer(id, cols, rows) {
-            return;
+            return false;
         }
         let prev = self.model.terminal(id).map(|t| (t.cols, t.rows));
         if !self.model.set_terminal_size_raw(id, cols, rows) {
-            return;
+            return false;
         }
         if !in_fullscreen {
-            if answers_an_ask {
+            if answers_an_ask || answers_take_ask {
                 self.durable_sizes.insert(id.to_owned(), (cols, rows));
             } else if let Some(ask) = newest_ask {
                 self.durable_sizes.insert(id.to_owned(), ask);
@@ -2879,6 +2931,7 @@ impl WallCore {
         }
         self.apply_z_order();
         self.model.notify_changed();
+        !in_fullscreen && answers_take_ask
     }
 
     fn terminal_screen_filled(
@@ -3033,6 +3086,65 @@ impl WallCore {
 
     fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
         self.model.set_terminal_role(id, role)
+    }
+
+    /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
+    /// it was holding a dismissible `[exited]` card), collapsing empty nested groups cleanly
+    /// without emitting `KillTerminal` or `DismissTerminal`.
+    fn release_terminal(&mut self, id: &str) -> bool {
+        let gid = self.groups.group_of(id);
+        let existed = self.model.terminal(id).is_some();
+        let in_store = self.model.store().known_terminal_ids().contains(id);
+        if !existed && !in_store && gid.is_none() {
+            return false;
+        }
+        self.closing_group = if self.model.focused_id() == Some(id) {
+            gid.clone()
+        } else {
+            None
+        };
+        self.model.store_mut().forget(id);
+        self.groups.forget_terminal(id);
+        self.sync_groups_to_store();
+        self.selections.remove(id);
+        self.selection_text_cache.remove(id);
+        self.last_screen_titles.remove(id);
+        self.agent_stick_bottom.remove(id);
+        if self.hovered_label_id.as_deref() == Some(id) {
+            self.hovered_label_id = None;
+        }
+        if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
+            self.set_hovered_link(None);
+        }
+        if self
+            .pending_link_click
+            .as_ref()
+            .is_some_and(|(tid, _, _)| tid == id)
+        {
+            self.pending_link_click = None;
+        }
+        self.model.deselect_one_raw(id);
+        if self.fullscreen.active() {
+            let owned = id.to_owned();
+            self.with_fullscreen(|fs, host| fs.gone(host, &owned));
+        }
+        let (_, was_focused) = self.model.unmount_terminal_raw(id);
+        self.durable_sizes.remove(id);
+        self.names.prune(|tid| self.model.terminal(tid).is_some());
+        if let Some(ref g) = gid {
+            if self.groups.group(g).is_some() {
+                let _ = self.with_groups(|grps, host| grps.relayout(host, g));
+            }
+        }
+        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
+        if was_focused {
+            let pref = self.closing_group.clone().or(gid);
+            self.restore_focus_after(id, pref.as_deref());
+        }
+        self.closing_group = None;
+        self.apply_z_order();
+        self.model.notify_changed();
+        true
     }
 
     fn terminal_ended(&mut self, id: &str) {
@@ -4139,11 +4251,30 @@ impl WallCore {
             }
         }
         let existing = self.groups.team_of(&lead);
-        if existing.is_none() && (place.is_empty() || place.len() + nest.len() < 2) {
+        // When a sub-lead was previously placed directly inside an ancestor's team group (before
+        // it had any children of its own) and now spawns its first child, promote the sub-lead
+        // into its own nested sub-team inside that ancestor team group (never overriding a human
+        // move out to the canvas or into a non-team group).
+        let promote_from_team = if existing.is_none() && (place.len() + nest.len() >= 1) {
+            lead_terminal.as_ref().and_then(|lt| {
+                if place.contains(lt) {
+                    return None;
+                }
+                let anc_gid = self.groups.group_of(lt)?;
+                let anc = self.groups.group(&anc_gid)?;
+                (anc.team.is_some() && anc.layout != GroupLayout::Split).then_some(anc_gid)
+            })
+        } else {
+            None
+        };
+        if existing.is_none()
+            && promote_from_team.is_none()
+            && (place.is_empty() || place.len() + nest.len() < 2)
+        {
             return None;
         }
         let mut marks = seen;
-        let acted = !place.is_empty() || !nest.is_empty();
+        let acted = !place.is_empty() || !nest.is_empty() || promote_from_team.is_some();
         let gid = match existing {
             Some(gid) => gid,
             None => {
@@ -4153,13 +4284,29 @@ impl WallCore {
                     layout: Some(GroupLayout::Tile),
                     ..CreateGroupOptions::default()
                 };
-                let first = place.clone();
+                let mut first = Vec::new();
+                let promoted_lt = promote_from_team
+                    .as_ref()
+                    .and_then(|_| lead_terminal.clone());
+                if let Some(ref lt) = promoted_lt {
+                    first.push(lt.clone());
+                }
+                first.extend(place.iter().cloned());
                 let made = self.with_groups(|g, host| {
+                    if let Some(ref lt) = promoted_lt {
+                        let _ = g.remove(host, &[lt.as_str()]);
+                    }
                     let gid = g.create(host, &first, options)?;
                     g.set_team(&gid, Some(&lead))?;
+                    if let Some(ref anc_gid) = promote_from_team {
+                        let _ = g.nest(host, &gid, anc_gid);
+                    }
                     Ok::<_, crate::groups::GroupError>(gid)
                 });
                 let gid = made.ok()?;
+                if promote_from_team.is_some() {
+                    marks.push(format!("team:{lead}"));
+                }
                 marks.append(&mut place);
                 gid
             }
@@ -5855,6 +6002,12 @@ impl WallApi for WallCore {
         let outcome = self.attach_agent(target)?;
         if outcome.existing {
             self.agent_set_open(&outcome.id, "open")?;
+        } else if let Some((_, pending)) = self
+            .pending_named_spawns
+            .iter_mut()
+            .find(|(k, _)| k == &outcome.id)
+        {
+            pending.open_agent_view = true;
         } else if self.pending_spawns.len() > asked_before {
             // The terminal is on its way: its view opens when it lands.
             if let Some(pending) = self.pending_spawns.back_mut() {
@@ -6068,11 +6221,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                     Some(json!({ "id": id, "ignored": true })),
                 ));
             }
-            core.model.push_effect(WallEffect::ResizeTerminal {
-                id: id.clone(),
-                cols,
-                rows,
-            });
+            core.model.push_user_resize(id, cols, rows);
             core.model.notify_changed();
             Ok(CommandReply::ok(
                 format!("resized {id} to {cols}x{rows}"),
@@ -6830,7 +6979,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let _ = self
             .router
             .context
-            .with_groups(|g, host| g.drag_divider(host, &gid, &path_vec, coord));
+            .with_groups_user_resize(|g, host| g.drag_divider(host, &gid, &path_vec, coord));
     }
 
     fn resize_split(&mut self, group_id: &str, rect: Rect) {
@@ -6838,7 +6987,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let _ = self
             .router
             .context
-            .with_groups(|g, host| g.resize_split(host, &gid, rect));
+            .with_groups_user_resize(|g, host| g.resize_split(host, &gid, rect));
     }
 
     fn group_frame_rect(&self, group_id: &str) -> Option<Rect> {
@@ -8243,11 +8392,17 @@ impl Wall {
 
     /// Notify the wall that terminal `id`'s grid size changed (`EVENT size` / `Repaint`).
     pub fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
-        self.router.context.terminal_resized(id, cols, rows);
+        let confirmed_take = self.router.context.terminal_resized(id, cols, rows);
         self.sync_pointer_flags();
-        self.router
-            .context
-            .record_layout("termd answered a size", Source::System("termd"));
+        if confirmed_take {
+            self.router
+                .context
+                .record_layout("terminal.resize", Source::Input);
+        } else {
+            self.router
+                .context
+                .record_layout("termd answered a size", Source::System("termd"));
+        }
     }
 
     /// Notify the wall that terminal `id`'s OSC window title changed.
@@ -8317,10 +8472,50 @@ impl Wall {
         self.run(["terminal.attach", remote_id])
     }
 
-    /// Discard the oldest unfulfilled pending spawn metadata when the host fails to spawn or
-    /// attach a requested terminal so it cannot bleed onto a later unrelated spawn.
+    /// Discard the oldest unfulfilled anonymous pending spawn metadata when the host fails to
+    /// spawn a requested terminal so it cannot bleed onto a later unrelated spawn.
     pub fn cancel_pending_spawn(&mut self) {
         let _ = self.router.context.pending_spawns.pop_front();
+    }
+
+    /// Discard pending spawn metadata keyed by `id` (used when an async named attach fails).
+    pub fn cancel_pending_spawn_for(&mut self, id: &str) {
+        self.router
+            .context
+            .pending_named_spawns
+            .retain(|(k, _)| k != id);
+    }
+
+    /// Re-key a named pending attach's placement/agent-view metadata onto `fallback_id` when a
+    /// remote attach falls back to a local shell wrapper terminal.
+    pub fn rekey_pending_spawn(&mut self, id: &str, fallback_id: &str) {
+        if let Some(pos) = self
+            .router
+            .context
+            .pending_named_spawns
+            .iter()
+            .position(|(k, _)| k == id)
+        {
+            if let Some((_, pending)) = self.router.context.pending_named_spawns.remove(pos) {
+                self.router
+                    .context
+                    .pending_named_spawns
+                    .push_back((fallback_id.to_owned(), pending));
+            }
+        }
+    }
+
+    /// Releases a cleaned-up agent's panel from the canvas, durable store, and any nested group
+    /// (including a kept `[exited]` card), collapsing empty groups without killing any process.
+    pub fn release_terminal(&mut self, id: &str) -> bool {
+        let released = self.router.context.release_terminal(id);
+        if released {
+            self.sync_pointer_flags();
+            self.router
+                .context
+                .record_layout("an agent was cleaned up", Source::System("terminals"));
+        }
+        released
     }
 
     /// Notify the wall that terminal `id` ended or closed on the daemon.

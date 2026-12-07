@@ -7879,6 +7879,11 @@ fn a_team_chips_hover_lets_go_and_stays_with_its_task() {
 #[test]
 fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     let mut h = Harness::new();
+    assert!(
+        h.wall.config().agent_teams,
+        "agentTeams defaults to true so newly spawned agents land in nested groups"
+    );
+    h.run_ok("wall.agents.teams off");
     let log = HistoryLog::default();
     h.wall.set_history(Box::new(log.clone()));
     for name in ["lead", "ui", "ui-helper", "solo"] {
@@ -9131,5 +9136,366 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
             .iter()
             .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == w1)),
         "Watch panel must never emit ResizeTerminal: {watch_effs:?}"
+    );
+}
+
+#[test]
+fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit() {
+    use wall_core::conn::PanelRole;
+
+    // 1. Build a split group holding `t1` (Own) and `gx-agent` (Attach), then persist its store.
+    let storage = SharedStorage::default();
+    let mut h1 = Harness::with_storage(storage.clone(), "split-attach", WallOptions::default());
+    h1.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_role(PanelRole::Own));
+    h1.wall
+        .terminal_appeared(TerminalAppeared::new("gx-agent", 80, 24).with_role(PanelRole::Attach));
+    h1.wall.drain_effects();
+    let reply = h1.wall.run("wall.group t1 gx-agent");
+    assert!(!reply.is_err(), "{}", reply.text);
+    let gid = h1.wall.store().group_of("gx-agent").unwrap().to_owned();
+    let reply = h1.wall.run(format!("wall.group.layout {gid} split"));
+    assert!(!reply.is_err(), "{}", reply.text);
+    let split_effs = h1.wall.drain_effects();
+    assert!(
+        !split_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "gx-agent")),
+        "passive split creation/relayout must never steal an Attach pane: {split_effs:?}"
+    );
+
+    // 2. Boot a fresh wall from the persisted store and adopt both panes (with `gx-agent` at a
+    //    different real grid `(90, 28)` than the split pane rect): boot/adopt MUST NOT emit
+    //    `ResizeTerminal` for `gx-agent`!
+    let mut h2 = Harness::with_storage(storage, "split-attach", WallOptions::default());
+    let wall = &mut h2.wall;
+    wall.set_viewport(1400.0, 900.0, 1.0);
+    wall.set_live_terminals(&["t1", "gx-agent"]);
+    wall.terminal_appeared(TerminalAppeared::adopted("t1", 80, 24).with_role(PanelRole::Own));
+    wall.terminal_appeared(
+        TerminalAppeared::adopted("gx-agent", 90, 28).with_role(PanelRole::Attach),
+    );
+    let boot_effs = wall.drain_effects();
+    assert!(
+        !boot_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "gx-agent")),
+        "boot/adopt relayout must never emit ResizeTerminal for Attach pane in a split: {boot_effs:?}"
+    );
+    assert_eq!(
+        (
+            wall.model().terminal("gx-agent").unwrap().cols,
+            wall.model().terminal("gx-agent").unwrap().rows,
+        ),
+        (90, 28)
+    );
+
+    // 3. Global font / cell-geometry change (`set_geometry_preserving_panels` and `set_geometry`):
+    //    `t1` (Own) may resize, while `gx-agent` (Attach) must NEVER emit `ResizeTerminal`!
+    let mut larger = wall.model().geometry();
+    larger.stride = Point::new(larger.stride.x * 1.4, larger.stride.y * 1.4);
+    wall.set_geometry_preserving_panels(larger);
+    let font_effs = wall.drain_effects();
+    assert!(
+        !font_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "gx-agent")),
+        "font/geometry change must never steal Attach pane in a split: {font_effs:?}"
+    );
+    assert_eq!(
+        (
+            wall.model().terminal("gx-agent").unwrap().cols,
+            wall.model().terminal("gx-agent").unwrap().rows,
+        ),
+        (90, 28)
+    );
+
+    // 4. Solo AND group fullscreen enter, window resize (refit), and exit restore must NEVER
+    //    emit `ResizeTerminal` for `gx-agent`!
+    let _ = wall.run("wall.fullscreen on gx-agent");
+    wall.set_viewport(1600.0, 1000.0, 1.0);
+    let _ = wall.run("wall.fullscreen off");
+    let _ = wall.run(format!("wall.fullscreen on {gid}"));
+    wall.set_viewport(1280.0, 800.0, 1.0);
+    let _ = wall.run("wall.fullscreen off");
+    let fs_effs = wall.drain_effects();
+    assert!(
+        !fs_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "gx-agent")),
+        "fullscreen enter/refit/restore must never emit ResizeTerminal for Attach pane: {fs_effs:?}"
+    );
+    assert_eq!(
+        (
+            wall.model().terminal("gx-agent").unwrap().cols,
+            wall.model().terminal("gx-agent").unwrap().rows,
+        ),
+        (90, 28)
+    );
+
+    // 5. Direct user `terminal.resize` DOES emit `ResizeTerminal` (for host `take` + `resize`).
+    let _ = wall.run("terminal.resize gx-agent 100 32");
+    let user_effs = wall.drain_effects();
+    assert!(
+        user_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal {
+                id,
+                cols: 100,
+                rows: 32
+            } if id == "gx-agent"
+        )),
+        "explicit user resize must still emit ResizeTerminal for Attach pane: {user_effs:?}"
+    );
+}
+
+#[test]
+fn confirmed_take_resize_updates_durable_size_and_undo_history() {
+    use wall_core::conn::PanelRole;
+    use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
+
+    struct RecordedUndo {
+        steps: Vec<(LayoutProjection, bool)>,
+    }
+    impl LayoutHistory for RecordedUndo {
+        fn record(&mut self, layout: &LayoutProjection, _what: &str, by: &Actor) -> bool {
+            if self.steps.last().map(|(l, _)| l) == Some(layout) {
+                return false;
+            }
+            let undoable = !matches!(by, Actor::System(_));
+            self.steps.push((layout.clone(), undoable));
+            true
+        }
+        fn undo(&mut self) -> Result<Option<Undone>, String> {
+            let Some((_, true)) = self.steps.last() else {
+                return Ok(None);
+            };
+            self.steps.pop();
+            let prev = self.steps.last().map(|(l, _)| l.clone());
+            Ok(prev.map(|layout| Undone {
+                layout,
+                said: "undo".into(),
+            }))
+        }
+        fn redo(&mut self) -> Result<Option<Undone>, String> {
+            Ok(None)
+        }
+        fn begin(&mut self, _by: &Actor) -> Result<(), String> {
+            Ok(())
+        }
+        fn end(&mut self) {}
+        fn depth(&self) -> (usize, usize) {
+            (self.steps.iter().filter(|(_, u)| *u).count(), 0)
+        }
+        fn log(&self, _n: usize, _by: Option<&str>) -> Vec<HistoryEntry> {
+            Vec::new()
+        }
+    }
+
+    let mut h = Harness::new();
+    h.wall
+        .set_history(Box::new(RecordedUndo { steps: Vec::new() }));
+    let id = "gx-alpha";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(id, 80, 24).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+
+    // User asks to resize Attach panel: no premature undo step before termd confirms take+resize.
+    h.run_ok("terminal.resize gx-alpha 110 34");
+    h.wall.drain_effects();
+    let premature_undo = h.wall.run("wall.undo");
+    assert!(
+        premature_undo.text.contains("nothing") || premature_undo.is_err(),
+        "unconfirmed Attach resize must not create an undo step yet: {}",
+        premature_undo.text
+    );
+
+    // termd confirms ownership (`Role::Own`) + confirmed size (`110x34`).
+    assert!(h.wall.terminal_role(id, PanelRole::Own));
+    h.wall.terminal_resized(id, 110, 34);
+    h.wall.drain_effects();
+    assert_eq!(
+        (
+            h.wall.model().terminal(id).unwrap().cols,
+            h.wall.model().terminal(id).unwrap().rows,
+        ),
+        (110, 34)
+    );
+
+    // Now `wall.undo` reverts back to the pre-take durable size (80x24)!
+    let undo_reply = h.wall.run("wall.undo");
+    assert!(!undo_reply.is_err(), "{}", undo_reply.text);
+    let undo_effs = h.wall.drain_effects();
+    assert!(
+        undo_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal {
+                id: tid,
+                cols: 80,
+                rows: 24
+            } if tid == id
+        )),
+        "undo after confirmed take+resize must restore prior durable size 80x24: {undo_effs:?}"
+    );
+}
+
+#[test]
+fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            dirs: Vec::new(),
+            agents: vec![AgentRecord {
+                name: "worker".into(),
+                host: Some("host-b".into()),
+                live: true,
+                attached: Some(true),
+                status: Some("idle".into()),
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+    // Start an async remote agent attach with agent-view open (`pending_named_spawns`).
+    let reply = h.wall.run("wall.attach worker@host-b view");
+    assert!(!reply.is_err(), "{}", reply.text);
+    let _ = h.wall.drain_effects();
+
+    // Concurrently request a plain local spawn (`pending_spawns` FIFO), and deliver it FIRST.
+    let spawn_reply = h.wall.run("terminal.spawn");
+    assert!(!spawn_reply.is_err(), "{}", spawn_reply.text);
+    let _ = h.wall.drain_effects();
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+    assert!(
+        h.wall.store().agent_view("t1").is_none(),
+        "local spawn finishing first must NOT steal pending remote attach's open_agent_view"
+    );
+
+    // Now deliver the remote panel: it must receive its own `open_agent_view` metadata!
+    h.wall.terminal_appeared(
+        TerminalAppeared::new("host-b/agents/agent-worker", 80, 24).with_role(PanelRole::Attach),
+    );
+    assert!(
+        h.wall
+            .store()
+            .agent_view("host-b/agents/agent-worker")
+            .is_some_and(|v| v.open),
+        "remote panel must still receive its own pending agent-view metadata"
+    );
+
+    // Cancelling a second named pending attach must NOT pop an unrelated local spawn from FIFO.
+    let _ = h.wall.run("terminal.attach host-b/rs-wall/missing");
+    let _ = h.wall.run("wall.spawn 300 400");
+    let _ = h.wall.drain_effects();
+    h.wall.cancel_pending_spawn_for("host-b/rs-wall/missing");
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+    let pos_t2 = h.wall.model().terminal("t2").unwrap().position;
+    assert!(
+        (pos_t2.x - 300.0).abs() < 1e-3,
+        "cancel_pending_spawn_for must leave local spawn placement intact (got {pos_t2:?})"
+    );
+}
+
+#[test]
+fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group() {
+    use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+
+    let mut h = Harness::new();
+    assert!(h.wall.config().agent_teams);
+    let lead_id = "gx-lead";
+    let remote_sub_id = "peer-b/agents/agent-sub";
+    let remote_leaf_id = "peer-b/agents/agent-leaf";
+
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            dirs: Vec::new(),
+            agents: vec![
+                AgentRecord {
+                    name: "lead".into(),
+                    host: Some("host-a".into()),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "sub".into(),
+                    host: Some("peer-b".into()),
+                    parent: "lead@host-a".into(),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "leaf".into(),
+                    host: Some("peer-b".into()),
+                    parent: "sub@peer-b".into(),
+                    live: true,
+                    status: Some("processing".into()),
+                    ..AgentRecord::default()
+                },
+            ],
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(lead_id, 80, 24).with_role(PanelRole::Attach));
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(remote_sub_id, 80, 24).with_role(PanelRole::Attach),
+    );
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(PanelRole::Attach),
+    );
+    h.wall.drain_effects();
+
+    // Direct `<host>/agents/agent-<name>` ids are recognized by `title_parts` and land in their
+    // nested parent->child groups automatically because `agentTeams` defaults to true!
+    let sub_gid = h
+        .wall
+        .groups()
+        .group_of(remote_leaf_id)
+        .expect("leaf should be grouped under sub's team");
+    let lead_gid = h
+        .wall
+        .groups()
+        .group_of(lead_id)
+        .expect("lead should have outer team group");
+    assert_eq!(
+        h.wall.groups().parent_of(&sub_gid),
+        Some(lead_gid.as_str()),
+        "remote sub-team must nest inside local lead's team"
+    );
+
+    // Even when `remote_leaf_id` holds a dismissible `[exited]` card, `release_terminal`
+    // (called on `agent cleanup`) unmounts it, forgets it from the store, and cleans up its group.
+    h.wall.terminal_conn_state(
+        remote_leaf_id,
+        PanelConnState::Ended {
+            exit: Some(PanelExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+            ended_at_ms: Some(1_796_662_800_000),
+            ended_at_approx: false,
+            dismissible: true,
+        },
+    );
+    assert!(h.wall.release_terminal(remote_leaf_id));
+    assert!(h.wall.model().terminal(remote_leaf_id).is_none());
+    assert!(!h.wall.store().known_terminal_ids().contains(remote_leaf_id));
+    assert!(h.wall.release_terminal(remote_sub_id));
+    assert!(
+        h.wall.groups().group(&sub_gid).is_none(),
+        "empty nested sub-team group must collapse when its members are released"
     );
 }

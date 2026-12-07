@@ -24,6 +24,7 @@ pub mod code {
     pub const ALT_SCREEN: &str = "alt_screen";
     pub const SPAWN_FAILED: &str = "spawn_failed";
     pub const TOO_LARGE: &str = "too_large";
+    pub const TOO_MANY: &str = "too_many";
     pub const BUSY: &str = "busy";
     pub const UNSAFE_PASTE: &str = "unsafe_paste";
     pub const PASTE_TIMEOUT: &str = "paste_timeout";
@@ -310,7 +311,7 @@ pub struct LinkExit {
     pub signal: Option<String>,
 }
 
-/// Connection state carried by a per-handle `EVENT link` frame (e.g. from `agent screen --mux`).
+/// Connection state carried by a per-handle `EVENT link` frame (e.g. from the bus `mux.sock`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LinkState {

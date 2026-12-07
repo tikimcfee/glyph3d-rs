@@ -27,7 +27,10 @@ pub use coalesce::{
 };
 pub use glyph_vt::Theme;
 pub use hub::{DaemonEvent, DaemonState, HubOptions, SessionHub, SpawnOptions};
-pub use remote::{RemoteAttachError, RemoteBridgeConfig};
+pub use remote::{
+    default_mux_socket_path, discover_mux_socket, parse_mux_socket_from_bus_status,
+    RemoteAttachError,
+};
 pub use session::{ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats, TerminalSession};
 pub use sessions::{wall_id_for_extra, News, RemoteAttachOutcome, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};

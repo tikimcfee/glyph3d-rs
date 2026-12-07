@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use term_cells::Cell;
 use term_session::{
     code, Flow, HubOptions, Key, LostReason, Mode, News, PanelConnState, PanelExitInfo,
-    ReconnectReason, RemoteAttachError, RemoteAttachOutcome, RemoteBridgeConfig, Role, SessionHub,
-    Sessions, Subscribe, Target,
+    ReconnectReason, RemoteAttachError, RemoteAttachOutcome, Role, SessionHub, Sessions, Subscribe,
+    Target,
 };
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 use termd_client::{Welcome, WireError};
@@ -1753,20 +1753,6 @@ fn retry_terminal_requests_repaint_when_pending_live_missed_repaint() {
     server.join().unwrap();
 }
 
-fn locate_python3() -> PathBuf {
-    for candidate in [
-        "/usr/bin/python3",
-        "/usr/local/bin/python3",
-        "/opt/homebrew/bin/python3",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from("python3")
-}
-
 /// Starts a minimal local primary `g3d-termd` mock socket that accepts connections and serves an
 /// empty terminal list (so `Sessions::open_with` succeeds while tests exercise the remote mux).
 fn spawn_idle_primary(
@@ -1804,195 +1790,236 @@ fn spawn_idle_primary(
     (handle, stop)
 }
 
-const MOCK_MUX_PY: &str = r#"
-import json, os, select, socket, struct, subprocess, sys
+struct MockMuxHandle {
+    drop_tx: mpsc::Sender<()>,
+    join: Option<thread::JoinHandle<()>>,
+    sock: PathBuf,
+}
 
-TY_HELLO = 0x01
-TY_REQUEST = 0x02
-TY_WELCOME = 0x81
-TY_REPLY = 0x82
-TY_EVENT = 0x84
-TY_REPAINT = 0x85
+impl MockMuxHandle {
+    /// Simulates `agent bus run` restarting (drops active connection, removes `mux.sock`, joins).
+    fn stop_and_unlink(mut self) {
+        let _ = self.drop_tx.send(());
+        let _ = fs::remove_file(&self.sock);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
 
-def encode_frame(ty, stream, payload):
-    return struct.pack('<IBBHI', 8 + len(payload), ty, 0, 0, stream) + payload
+impl Drop for MockMuxHandle {
+    fn drop(&mut self) {
+        let _ = self.drop_tx.send(());
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
 
-def send_json(conn, ty, stream, obj):
-    conn.sendall(encode_frame(ty, stream, json.dumps(obj).encode('utf-8')))
+type RecordedMuxOps = Arc<Mutex<Vec<(u64, String, Option<String>)>>>;
 
-def send_repaint(conn, handle, cols, rows, text):
-    head = struct.pack('<QHHI', 1, cols, rows, 0)
-    conn.sendall(encode_frame(TY_REPAINT, handle, head + text.encode('utf-8')))
+/// Spawns an in-process Rust mock `agent bus run` mux server on `sock` (no python3, zero sleeps).
+fn spawn_mock_mux(sock: PathBuf, gen: u64, recorded_ops: RecordedMuxOps) -> MockMuxHandle {
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (drop_tx, drop_rx) = mpsc::channel::<()>();
+    let join = thread::spawn(move || {
+        // Wait for one client connection or shutdown.
+        let mut s = loop {
+            if drop_rx.try_recv().is_ok() {
+                return;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::yield_now();
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = s.set_nonblocking(false);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        // Wait for HELLO.
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        while !got_hello {
+            if drop_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    dec.feed(&buf[..n]);
+                    if dec.next_frame().unwrap().is_some() {
+                        got_hello = true;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+        // Agreed v1 mux WELCOME (deliberately omits `"engine"`).
+        let welcome = serde_json::json!({
+            "proto": [1, 8],
+            "daemon": "agent-bus/mock",
+            "features": ["raw", "view", "status", "mux", "link_state"],
+            "max_frame": 16 << 20,
+            "instance": format!("mux-gen-{gen}"),
+            "generation": gen,
+        });
+        let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
 
-def recv_exact(conn, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
+        let mut next_handle: u32 = 1;
+        let mut handles: std::collections::BTreeMap<u32, String> =
+            std::collections::BTreeMap::new();
 
-def read_frame(conn):
-    hdr = recv_exact(conn, 12)
-    if hdr is None:
-        return None
-    length, ty, flags, _res, stream = struct.unpack('<IBBHI', hdr)
-    payload = recv_exact(conn, length - 8)
-    if payload is None:
-        return None
-    return ty, stream, payload
+        loop {
+            if drop_rx.try_recv().is_ok() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            let frame_opt = loop {
+                if let Some(f) = dec.next_frame().unwrap() {
+                    break Some(f);
+                }
+                if drop_rx.try_recv().is_ok() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                match s.read(&mut buf) {
+                    Ok(0) => break None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break None,
+                }
+            };
+            let Some(f) = frame_opt else {
+                return;
+            };
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+            let req = v["req"].as_u64().unwrap_or(0);
+            let op = v["op"].as_str().unwrap_or("").to_owned();
+            let detail = v["id"]
+                .as_str()
+                .or_else(|| v["reason"].as_str())
+                .map(str::to_owned);
+            recorded_ops.lock().unwrap().push((gen, op.clone(), detail));
 
-args = sys.argv[1:]
-state_dir = os.environ['MOCK_MUX_STATE_DIR']
-sock_path = args[args.index('--socket') + 1]
-
-gen_file = os.path.join(state_dir, 'gen.txt')
-gen = 1
-if os.path.exists(gen_file):
-    with open(gen_file, 'r') as f:
-        gen = int(f.read().strip() or '0') + 1
-with open(gen_file, 'w') as f:
-    f.write(str(gen))
-
-with open(os.path.join(state_dir, f'argv-{gen}.json'), 'w') as f:
-    json.dump(args, f)
-with open(os.path.join(state_dir, f'pid-{gen}.txt'), 'w') as f:
-    f.write(str(os.getpid()))
-
-gc_file = os.environ.get('MOCK_MUX_GRANDCHILD_PID_FILE', '')
-if gc_file:
-    # Spawn a grandchild that explicitly inherits stderr (simulating macOS spawn_disclaimed).
-    gc = subprocess.Popen(['/bin/sleep', '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=False)
-    with open(gc_file, 'w') as f:
-        f.write(str(gc.pid))
-
-if os.environ.get('MOCK_MUX_EXIT_IMMEDIATELY') == '1':
-    sys.stderr.write('early exit with grandchild\n')
-    sys.stderr.flush()
-    sys.exit(3)
-
-ops_log = os.path.join(state_dir, 'ops.jsonl')
-def log_op(entry):
-    with open(ops_log, 'a') as f:
-        f.write(json.dumps(entry) + '\n')
-
-if os.path.exists(sock_path):
-    os.unlink(sock_path)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(sock_path)
-os.chmod(sock_path, 0o600)
-srv.listen(8)
-
-try:
-    conn, _ = srv.accept()
-    if os.environ.get('MOCK_MUX_BROKEN_HANDSHAKE') == '1':
-        conn.close()
-        # Stay alive holding stdin open to prove the client does NOT loop back to watcher.wait().
-        while True:
-            data = os.read(sys.stdin.fileno(), 64)
-            if not data:
-                break
-        sys.exit(0)
-    frame = read_frame(conn)
-    if frame is None:
-        sys.exit(0)
-    send_json(conn, TY_WELCOME, 0, {
-        'proto': [1, 8],
-        'daemon': 'mock-agent-screen-mux/1',
-        'instance': f'mux-gen-{gen}',
-        'generation': gen,
-        'features': ['raw', 'key', 'paste', 'mouse', 'view', 'link_state', 'mux'],
-        'max_frame': 16777216,
-    })
-    if os.environ.get('MOCK_MUX_CRASH_AFTER_WELCOME_GEN') == str(gen):
-        conn.close()
-        sys.exit(1)
-    next_handle = 100 * gen
-    active_handles = []
-    while True:
-        r, _, _ = select.select([conn, sys.stdin], [], [])
-        if sys.stdin in r:
-            data = os.read(sys.stdin.fileno(), 64)
-            if not data:
-                break
-        if conn not in r:
-            continue
-        frame = read_frame(conn)
-        if frame is None:
-            break
-        ty, stream, payload = frame
-        if ty != TY_REQUEST:
-            continue
-        req_obj = json.loads(payload.decode('utf-8'))
-        req = req_obj.get('req', 0)
-        op = req_obj.get('op', '')
-        log_op({'gen': gen, 'op': op, 'id': req_obj.get('id'), 'role': req_obj.get('role'), 'flow': req_obj.get('flow'), 'handle': req_obj.get('handle')})
-        if op == 'subscribe':
-            tid = req_obj.get('id', '')
-            if tid.startswith('unlinked/'):
-                send_json(conn, TY_REPLY, 0, {'req': req, 'ok': False, 'error': {'code': 'no_host', 'message': 'host not linked'}})
-            elif tid.endswith('/missing'):
-                send_json(conn, TY_REPLY, 0, {'req': req, 'ok': False, 'error': {'code': 'no_terminal', 'message': 'no such terminal'}})
-            elif '/secret/' in tid:
-                send_json(conn, TY_REPLY, 0, {'req': req, 'ok': False, 'error': {'code': 'refused', 'message': 'namespace refused'}})
-            else:
-                next_handle += 1
-                h = next_handle
-                active_handles.append(h)
-                host, ns, term = tid.split('/', 2)
-                send_json(conn, TY_REPLY, 0, {
-                    'req': req, 'ok': True, 'handle': h, 'role': 'attach',
-                    'seq': 1, 'cols': 80, 'rows': 24,
-                    'instance': f'{host}-inst', 'generation': gen,
-                })
-                if term == 'agent-done':
-                    send_json(conn, TY_EVENT, h, {
-                        'ev': 'link', 'state': 'ended', 'host': host, 'ns': ns, 'terminal': term,
-                        'ended_at_ms': 1796662800000, 'ended_at_approx': False, 'exit': {'code': 0},
-                    })
-                else:
-                    send_json(conn, TY_EVENT, h, {
-                        'ev': 'link', 'state': 'live', 'host': host, 'ns': ns, 'terminal': term,
-                        'instance': f'{host}-inst', 'generation': gen,
-                    })
-                    send_repaint(conn, h, 80, 24, f'BRIDGE-GEN-{gen}:{tid}')
-        elif op == 'list':
-            send_json(conn, TY_REPLY, 0, {
-                'req': req, 'ok': True,
-                'terminals': [
-                    {'ns': 'rs-wall', 'id': 't1', 'title': 'shell-one', 'cols': 80, 'rows': 24, 'exited': False},
-                    {'ns': 'agents', 'id': 'agent-lead', 'title': 'lead', 'cols': 100, 'rows': 30, 'exited': False},
-                ],
-            })
-        elif op == 'probe':
-            send_json(conn, TY_REPLY, 0, {'req': req, 'ok': True})
-        elif op == 'unsubscribe':
-            unsub_h = req_obj.get('handle')
-            if unsub_h in active_handles:
-                active_handles.remove(unsub_h)
-            send_json(conn, TY_REPLY, 0, {'req': req, 'ok': True})
-            for other_h in active_handles:
-                send_json(conn, TY_EVENT, other_h, {'ev': 'title', 'title': 'UNSUB-SEEN'})
-        else:
-            send_json(conn, TY_REPLY, 0, {'req': req, 'ok': True})
-finally:
-    try:
-        srv.close()
-    except Exception:
-        pass
-    if os.path.exists(sock_path):
-        try:
-            os.unlink(sock_path)
-        except Exception:
-            pass
-"#;
+            match op.as_str() {
+                "subscribe" => {
+                    let tid = v["id"].as_str().unwrap_or("");
+                    let parts: Vec<&str> = tid.split('/').collect();
+                    let err_code = if parts.first() == Some(&"unlinked") {
+                        Some(("no_host", "host unlinked is not on the bus"))
+                    } else if parts.get(1) == Some(&"secret") {
+                        Some(("refused", "namespace secret is not served"))
+                    } else if parts.get(1) == Some(&"capped") {
+                        Some(("too_many", "peer-a already serves 48 input sessions"))
+                    } else if parts.get(2) == Some(&"missing") {
+                        Some(("no_terminal", "no terminal missing"))
+                    } else {
+                        None
+                    };
+                    if let Some((code_str, msg)) = err_code {
+                        let err = serde_json::json!({
+                            "req": req,
+                            "ok": false,
+                            "error": { "code": code_str, "message": msg }
+                        });
+                        let _ = s.write_all(&frame::encode_json(ty::REPLY, 0, &err));
+                        continue;
+                    }
+                    let h = next_handle;
+                    next_handle += 1;
+                    handles.insert(h, tid.to_owned());
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": h,
+                            "role": "attach",
+                            "seq": 1,
+                            "cols": 80,
+                            "rows": 24,
+                            "instance": format!("mux-gen-{gen}"),
+                            "generation": gen
+                        }),
+                    );
+                    send_repaint(&mut s, h, 80, 24, format!("MUX-GEN-{gen}:{tid}").as_bytes());
+                    if tid.ends_with("/agent-done") {
+                        send_link(
+                            &mut s,
+                            h,
+                            serde_json::json!({
+                                "ev": "link",
+                                "state": "ended",
+                                "exit": { "code": 0 },
+                                "ended_at_ms": 1_796_662_800_000u64,
+                            }),
+                        );
+                    }
+                }
+                "list" => {
+                    let host = v["host"].as_str().unwrap_or("");
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "host": host,
+                            "terminals": [
+                                {"ns": "rs-wall", "id": "t1", "cols": 80, "rows": 24, "title": "sh"},
+                                {"ns": "agents", "id": "agent-lead", "cols": 80, "rows": 24, "title": "lead"}
+                            ]
+                        }),
+                    );
+                }
+                "unsubscribe" => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    handles.remove(&h);
+                    send_reply(&mut s, req, serde_json::json!({}));
+                    for &other_h in handles.keys() {
+                        send_link(
+                            &mut s,
+                            other_h,
+                            serde_json::json!({"ev": "title", "title": "UNSUB-SEEN"}),
+                        );
+                    }
+                }
+                "probe" => {
+                    send_reply(&mut s, req, serde_json::json!({}));
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+    MockMuxHandle {
+        drop_tx,
+        join: Some(join),
+        sock,
+    }
+}
 
 #[test]
-fn remote_mux_subprocess_early_exit_and_multi_host_lifecycle() {
-    let scratch = ScratchDir::new("muxsub");
+fn remote_mux_dial_attach_errors_list_and_unsub_sentinel() {
+    let scratch = ScratchDir::new("muxdial");
     let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
     let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let recorded_ops = Arc::new(Mutex::new(Vec::new()));
+    let _mux = spawn_mock_mux(mux_sock.clone(), 1, Arc::clone(&recorded_ops));
 
     let wake = Arc::new(WakeSignal::default());
     let mut sessions = Sessions::open_with(
@@ -2001,58 +2028,9 @@ fn remote_mux_subprocess_early_exit_and_multi_host_lifecycle() {
         wake.waker(),
     )
     .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
 
-    // Part A: early-exiting stub CLI returns `Pending` immediately (never blocking caller), then
-    // delivers `News::RemoteAttachFailed(BridgeUnavailable)` with `allows_unlinked_fallback() == true`.
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/bin/sh"),
-        prefix_args: vec![
-            "-c".into(),
-            "echo 'unknown flag --mux' >&2; exit 2".into(),
-            "stub-agent".into(),
-        ],
-        socket_path: scratch.socket("early.sock"),
-    });
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    let mut early_err: Option<RemoteAttachError> = None;
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        let (_, news) = sessions.pump();
-        for n in news {
-            if let News::RemoteAttachFailed { id, error, .. } = n {
-                if id == "peer-a/rs-wall/t1" {
-                    early_err = Some(error);
-                }
-            }
-        }
-        early_err.is_some()
-    }));
-    let err = early_err.unwrap();
-    assert!(
-        matches!(&err, RemoteAttachError::BridgeUnavailable(msg) if msg.contains("exited")),
-        "expected BridgeUnavailable, got {err:?}"
-    );
-    assert!(err.allows_unlinked_fallback());
-
-    // Part B: real mock `agent screen --mux` subprocess spawned lazily off-thread on first attach.
-    let script_path = scratch.0.join("mock_mux.py");
-    fs::write(&script_path, MOCK_MUX_PY).unwrap();
-    let mux_sock = scratch.socket("mux.sock");
-    let py = locate_python3();
-    let state_dir = scratch.0.clone();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", state_dir.display()).into(),
-            py.into_os_string(),
-            script_path.into_os_string(),
-        ],
-        socket_path: mux_sock.clone(),
-    });
-
-    // Queue BOTH a plain remote shell and a remote agent while the single bridge spawns off-thread.
+    // Non-blocking attach to two distinct remote hosts through the single `mux.sock`.
     assert_eq!(
         sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
         RemoteAttachOutcome::Pending
@@ -2061,28 +2039,21 @@ fn remote_mux_subprocess_early_exit_and_multi_host_lifecycle() {
         sessions.attach_remote("peer-b/agents/agent-lead").unwrap(),
         RemoteAttachOutcome::Pending
     );
-
-    let mut attached_ids = Vec::new();
+    let mut attached = Vec::new();
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
         for n in news {
-            if let News::RemoteAttached { id, role, .. } = n {
-                assert_eq!(role, Role::Attach);
-                attached_ids.push(id);
+            if let News::RemoteAttached { id, .. } = n {
+                attached.push(id);
             }
         }
         sessions
             .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-a/rs-wall/t1"))
+            .is_some_and(|s| screen_text(s).contains("MUX-GEN-1:peer-a/rs-wall/t1"))
             && sessions
                 .screen("peer-b/agents/agent-lead")
-                .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-b/agents/agent-lead"))
+                .is_some_and(|s| screen_text(s).contains("MUX-GEN-1:peer-b/agents/agent-lead"))
     }));
-    assert!(attached_ids.iter().any(|id| id == "peer-a/rs-wall/t1"));
-    assert!(attached_ids
-        .iter()
-        .any(|id| id == "peer-b/agents/agent-lead"));
-
     assert_eq!(
         sessions.default_title_for("peer-a/rs-wall/t1").as_deref(),
         Some("t1@peer-a")
@@ -2094,100 +2065,106 @@ fn remote_mux_subprocess_early_exit_and_multi_host_lifecycle() {
         Some("lead@peer-b")
     );
 
-    // Verify exact subprocess argv and single-child spawn count.
-    assert_eq!(fs::read_to_string(state_dir.join("gen.txt")).unwrap(), "1");
-    let argv: Vec<String> =
-        serde_json::from_str(&fs::read_to_string(state_dir.join("argv-1.json")).unwrap()).unwrap();
-    assert_eq!(argv[0], "screen");
-    assert_eq!(argv[1], "--mux");
-    assert_eq!(argv[2], "--socket");
-    assert_eq!(argv[3], mux_sock.to_string_lossy());
-    assert_eq!(argv[4], "--parent-pid");
-    assert_eq!(argv[5], std::process::id().to_string());
+    // Error classification (all non-blocking off-thread): only `NoHost` allows SSH fallback;
+    // `NoTerminal`, `Refused`, and `TooMany` are hard errors.
+    for id in [
+        "unlinked/rs-wall/t1",
+        "peer-a/rs-wall/missing",
+        "peer-a/secret/t1",
+        "peer-a/capped/t1",
+    ] {
+        assert_eq!(
+            sessions.attach_remote(id).unwrap(),
+            RemoteAttachOutcome::Pending
+        );
+    }
+    let mut errs: std::collections::BTreeMap<String, RemoteAttachError> =
+        std::collections::BTreeMap::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::RemoteAttachFailed { id, error, .. } = n {
+                errs.insert(id, error);
+            }
+        }
+        errs.len() == 4
+    }));
+    assert!(matches!(
+        errs["unlinked/rs-wall/t1"],
+        RemoteAttachError::NoHost(_)
+    ));
+    assert!(errs["unlinked/rs-wall/t1"].allows_unlinked_fallback());
+    assert!(matches!(
+        errs["peer-a/rs-wall/missing"],
+        RemoteAttachError::NoTerminal(_)
+    ));
+    assert!(!errs["peer-a/rs-wall/missing"].allows_unlinked_fallback());
+    assert!(matches!(
+        errs["peer-a/secret/t1"],
+        RemoteAttachError::Refused(_)
+    ));
+    assert!(!errs["peer-a/secret/t1"].allows_unlinked_fallback());
+    assert!(matches!(
+        errs["peer-a/capped/t1"],
+        RemoteAttachError::TooMany(_)
+    ));
+    assert!(!errs["peer-a/capped/t1"].allows_unlinked_fallback());
 
-    // Error classification (immediate once bridge hub is live): only `NoHost` permits fallback.
-    let no_host = sessions.attach_remote("unlinked/rs-wall/t1").unwrap_err();
-    assert!(matches!(no_host, RemoteAttachError::NoHost(_)));
-    assert!(no_host.allows_unlinked_fallback());
-    let no_term = sessions
-        .attach_remote("peer-a/rs-wall/missing")
-        .unwrap_err();
-    assert!(matches!(no_term, RemoteAttachError::NoTerminal(_)));
-    assert!(!no_term.allows_unlinked_fallback());
-    let refused = sessions.attach_remote("peer-a/secret/t1").unwrap_err();
-    assert!(matches!(refused, RemoteAttachError::Refused(_)));
-    assert!(!refused.allows_unlinked_fallback());
-
-    // `list_remote` enumerates remote terminals through the same mux child.
+    // `list_remote` enumerates remote terminals over the same mux socket.
     let listed = sessions.list_remote("peer-a", "*").unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].ns, "rs-wall");
-    assert_eq!(listed[0].id, "t1");
-    assert_eq!(listed[1].ns, "agents");
     assert_eq!(listed[1].id, "agent-lead");
 
-    // Non-owning `Role::Attach` remote panels never send `resize`, and `kill` only unsubscribes.
-    // Wait on the mock's FIFO `"UNSUB-SEEN"` title sentinel on the sibling handle (zero spin!).
+    // Remote resize emits a user notice and sends zero wire `resize`; `kill` only unsubscribes.
     sessions.resize("peer-a/rs-wall/t1", 120, 40);
     sessions.kill("peer-a/rs-wall/t1");
+    let mut saw_notice = false;
     let mut saw_unsub_sentinel = false;
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
-        if news.iter().any(|n| {
-            matches!(n, News::Title { id, title } if id == "peer-b/agents/agent-lead" && title == "UNSUB-SEEN")
-        }) {
-            saw_unsub_sentinel = true;
+        for n in news {
+            match n {
+                News::Notice { id, .. } if id == "peer-a/rs-wall/t1" => saw_notice = true,
+                News::Title { id, title }
+                    if id == "peer-b/agents/agent-lead" && title == "UNSUB-SEEN" =>
+                {
+                    saw_unsub_sentinel = true;
+                }
+                _ => {}
+            }
         }
-        saw_unsub_sentinel
+        saw_notice && saw_unsub_sentinel
     }));
-    let ops: Vec<serde_json::Value> = fs::read_to_string(state_dir.join("ops.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert!(
-        ops.iter().any(|o| {
-            o["op"] == "subscribe"
-                && o["id"] == "peer-a/rs-wall/t1"
-                && o["role"] == "attach"
-                && o["flow"] == "lossy"
-        }),
-        "expected Role::Attach + Flow::Lossy subscribe in {ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|o| o["op"] == "resize"),
-        "remote Role::Attach panel must never send resize: {ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|o| o["op"] == "kill"),
-        "closing a remote panel must never kill the remote terminal: {ops:?}"
-    );
-    assert!(
-        ops.iter().any(|o| o["op"] == "unsubscribe"),
-        "closing a remote panel must unsubscribe its handle: {ops:?}"
-    );
+    let ops = recorded_ops.lock().unwrap().clone();
+    assert!(!ops.iter().any(|(_, op, _)| op == "resize"));
+    assert!(ops.iter().any(|(_, op, _)| op == "unsubscribe"));
 
-    // Dropping `Sessions` terminates and reaps the bridge child and removes its socket file.
+    // Stream-0 probes forward wake/network/alive reasons over `mux.sock`.
+    sessions.probe_with_reason(Some("alive"));
+    sessions.probe_with_reason(Some("wake"));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let ops = recorded_ops.lock().unwrap();
+        ops.iter()
+            .any(|(_, op, r)| op == "probe" && r.as_deref() == Some("alive"))
+            && ops
+                .iter()
+                .any(|(_, op, r)| op == "probe" && r.as_deref() == Some("wake"))
+    }));
+
     drop(sessions);
-    assert!(
-        !mux_sock.exists(),
-        "mux socket should be removed on Sessions drop"
-    );
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
 
 #[test]
-fn remote_mux_bridge_crash_respawns_and_preserves_exited_cards() {
-    let scratch = ScratchDir::new("muxrsp");
+fn remote_mux_bus_restart_eof_clears_preserves_exited_and_redials_via_fs_watch() {
+    let scratch = ScratchDir::new("muxeof");
     let primary_sock = scratch.socket("primary.sock");
-    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
-
-    let script_path = scratch.0.join("mock_mux.py");
-    fs::write(&script_path, MOCK_MUX_PY).unwrap();
     let mux_sock = scratch.socket("mux.sock");
-    let py = locate_python3();
-    let state_dir = scratch.0.clone();
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let recorded_ops = Arc::new(Mutex::new(Vec::new()));
+    let mux1 = spawn_mock_mux(mux_sock.clone(), 1, Arc::clone(&recorded_ops));
 
     let wake = Arc::new(WakeSignal::default());
     let mut sessions = Sessions::open_with(
@@ -2196,98 +2173,266 @@ fn remote_mux_bridge_crash_respawns_and_preserves_exited_cards() {
         wake.waker(),
     )
     .unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", state_dir.display()).into(),
-            py.into_os_string(),
-            script_path.into_os_string(),
-        ],
-        socket_path: mux_sock,
-    });
+    sessions.set_remote_mux_socket(mux_sock.clone());
 
     sessions.attach_remote("peer-a/rs-wall/t1").unwrap();
     sessions.attach_remote("peer-b/agents/agent-done").unwrap();
-
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
         sessions
             .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-a/rs-wall/t1"))
+            .is_some_and(|s| screen_text(s).contains("MUX-GEN-1:peer-a/rs-wall/t1"))
             && sessions
                 .conn_state("peer-b/agents/agent-done")
                 .is_some_and(PanelConnState::is_dismissible_ended)
     }));
 
-    // Kill generation 1 of the mux child abruptly (`SIGKILL`).
-    let pid1: i32 = fs::read_to_string(state_dir.join("pid-1.txt"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid1` is the child spawned by this test and still held unreaped by `Sessions`.
-    unsafe {
-        libc::kill(pid1, libc::SIGKILL);
-    }
+    // Simulate `agent bus run` restart: drop connections and remove `mux.sock`.
+    mux1.stop_and_unlink();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state("peer-a/rs-wall/t1"),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                host: Some(h),
+            }) if h == "peer-a"
+        ) && is_screen_completely_blank(sessions.screen("peer-a/rs-wall/t1").unwrap())
+    }));
+    // Kept `[exited]` card must remain untouched across bus restart!
+    assert!(sessions
+        .conn_state("peer-b/agents/agent-done")
+        .is_some_and(PanelConnState::is_dismissible_ended));
 
-    // Live panel clears to `Reconnecting { BusDropped }`, kept `[exited]` card stays untouched,
-    // and `Sessions` automatically respawns generation 2 and repaints `peer-a/rs-wall/t1`.
-    let mut saw_cleared_bus_dropped = false;
-    assert!(wake.wait_until(Duration::from_secs(10), || {
-        let (_, news) = sessions.pump();
-        if news.iter().any(|n| {
-            matches!(
-                n,
-                News::ConnState {
-                    id,
-                    state: PanelConnState::Reconnecting {
-                        reason: ReconnectReason::BusDropped,
-                        host: Some(h),
-                    }
-                } if id == "peer-a/rs-wall/t1" && h == "peer-a"
-            )
-        }) {
-            saw_cleared_bus_dropped = true;
-        }
-        // Kept `[exited]` card must NEVER transition out of dismissible `Ended`.
-        assert!(
-            sessions
-                .conn_state("peer-b/agents/agent-done")
-                .is_some_and(|s| matches!(
-                    s,
-                    PanelConnState::Ended {
-                        ended_at_ms: Some(1796662800000),
-                        dismissible: true,
-                        ..
-                    }
-                )),
-            "bridge crash must not disturb kept [exited] card: {:?}",
-            sessions.conn_state("peer-b/agents/agent-done")
-        );
+    // New `agent bus run` binds `mux.sock` again -> `SocketWatcher` wakes, redials, and
+    // re-subscribes ONLY the non-ended remote panel.
+    let _mux2 = spawn_mock_mux(mux_sock, 2, Arc::clone(&recorded_ops));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
         sessions
             .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-2:peer-a/rs-wall/t1"))
+            .is_some_and(|s| screen_text(s).contains("MUX-GEN-2:peer-a/rs-wall/t1"))
             && sessions
                 .conn_state("peer-a/rs-wall/t1")
                 .is_some_and(PanelConnState::is_live)
     }));
-    assert!(
-        saw_cleared_bus_dropped,
-        "expected Reconnecting(BusDropped) transition when mux bridge crashed"
-    );
-    assert_eq!(fs::read_to_string(state_dir.join("gen.txt")).unwrap(), "2");
-
-    // Verify generation 2 only re-subscribed the live panel and NOT the kept `[exited]` card.
-    let ops_text = fs::read_to_string(state_dir.join("ops.jsonl")).unwrap();
-    let gen2_subs: Vec<String> = ops_text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|o| o["gen"] == 2 && o["op"] == "subscribe")
-        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+    assert!(sessions
+        .conn_state("peer-b/agents/agent-done")
+        .is_some_and(PanelConnState::is_dismissible_ended));
+    let gen2_subs: Vec<String> = recorded_ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(g, op, _)| *g == 2 && op == "subscribe")
+        .filter_map(|(_, _, id)| id.clone())
         .collect();
     assert_eq!(gen2_subs, vec!["peer-a/rs-wall/t1".to_owned()]);
 
     drop(sessions);
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn remote_mux_missing_socket_is_bus_down_and_recovers_when_bus_starts() {
+    let scratch = ScratchDir::new("muxdown");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let recorded_ops = Arc::new(Mutex::new(Vec::new()));
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    // Point at a `mux.sock` that does NOT exist yet (bus is down).
+    sessions.set_remote_mux_socket(mux_sock.clone());
+    assert_eq!(
+        sessions
+            .attach_remote_restored("peer-a/rs-wall/t1")
+            .unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+
+    // Missing socket reports `BridgeUnavailable` once for the restored panel while staying queued
+    // on `SocketWatcher` (zero spawns!).
+    let mut saw_bus_down = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(
+                n,
+                News::RemoteAttachFailed {
+                    id,
+                    error: RemoteAttachError::BridgeUnavailable(_),
+                    restored: true,
+                } if id == "peer-a/rs-wall/t1"
+            )
+        }) {
+            saw_bus_down = true;
+        }
+        saw_bus_down
+    }));
+
+    // Now `agent bus run` starts and binds `mux.sock` -> `SocketWatcher` connects automatically
+    // and delivers `News::RemoteAttached { restored: true }`!
+    let _mux = spawn_mock_mux(mux_sock, 1, Arc::clone(&recorded_ops));
+    let mut saw_attached = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(
+                n,
+                News::RemoteAttached {
+                    id,
+                    restored: true,
+                    ..
+                } if id == "peer-a/rs-wall/t1"
+            )
+        }) {
+            saw_attached = true;
+        }
+        saw_attached
+            && sessions
+                .screen("peer-a/rs-wall/t1")
+                .is_some_and(|s| screen_text(s).contains("MUX-GEN-1:peer-a/rs-wall/t1"))
+    }));
+
+    // Retry untracked boot-restored ids while mux hub is ALREADY up -> delivers both
+    // `RemoteAttached` and `RemoteAttachFailed` (never silently dropped!).
+    sessions.retry_terminal("peer-b/agents/agent-lead");
+    sessions.retry_terminal("peer-a/rs-wall/missing");
+    let mut saw_retry_ok = false;
+    let mut saw_retry_err = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            match n {
+                News::RemoteAttached {
+                    id, restored: true, ..
+                } if id == "peer-b/agents/agent-lead" => saw_retry_ok = true,
+                News::RemoteAttachFailed {
+                    id,
+                    error: RemoteAttachError::NoTerminal(_),
+                    restored: true,
+                } if id == "peer-a/rs-wall/missing" => saw_retry_err = true,
+                _ => {}
+            }
+        }
+        saw_retry_ok && saw_retry_err
+    }));
+
+    drop(sessions);
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn boot_list_for_boot_restores_only_saved_extra_agents_and_adopts_new_spawns() {
+    use std::collections::BTreeSet;
+
+    let scratch = ScratchDir::new("bootag");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+    let (push_status_tx, push_status_rx) = mpsc::channel::<()>();
+
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "agents-inst", 1, false);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("status_follow") => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                Some("list") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"terminals": [
+                            {"id": "agent-saved", "handle": 1, "pid": 1001, "argv": ["sh"],
+                             "cwd": "/", "cols": 80, "rows": 24, "title": "saved", "alt": false,
+                             "seq": 1, "created_at": 1, "subscribers": {"own": 0, "attach": 0, "watch": 0}},
+                            {"id": "agent-unsaved", "handle": 2, "pid": 1002, "argv": ["sh"],
+                             "cwd": "/", "cols": 80, "rows": 24, "title": "unsaved", "alt": false,
+                             "seq": 1, "created_at": 1, "subscribers": {"own": 0, "attach": 0, "watch": 0}}
+                        ]}),
+                    );
+                }
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": 1, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s, 1, 80, 24, b"SAVED-AGENT");
+                    // Wait until main thread finishes boot check, then push status_follow containing
+                    // pre-existing `agent-unsaved` plus a newly spawned `agent-fresh`.
+                    if push_status_rx.recv().is_ok() {
+                        send_link(
+                            &mut s,
+                            0,
+                            serde_json::json!({
+                                "ev": "status",
+                                "terminals": [
+                                    {"id": "agent-saved"},
+                                    {"id": "agent-unsaved"},
+                                    {"id": "agent-fresh"}
+                                ]
+                            }),
+                        );
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    let saved: BTreeSet<String> = ["gx-saved".to_owned()].into_iter().collect();
+    let boot_ids = sessions.list_for_boot(&saved).unwrap();
+    assert_eq!(
+        boot_ids,
+        vec!["gx-saved".to_owned()],
+        "boot must restore ONLY saved agents panels and skip pre-existing unsaved agents"
+    );
+    sessions.adopt("gx-saved").unwrap();
+    push_status_tx.send(()).unwrap();
+
+    // `status_follow` must NOT surface `gx-unsaved`, and MUST surface newly spawned `gx-fresh`!
+    let mut appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        appeared.extend(sessions.take_external_appeared());
+        appeared.iter().any(|id| id == "gx-fresh")
+    }));
+    assert!(
+        !appeared.iter().any(|id| id == "gx-unsaved"),
+        "pre-existing unsaved agent must stay detached across status_follow: {appeared:?}"
+    );
+
+    drop(sessions);
+    let _ = extra_server.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
@@ -2822,329 +2967,6 @@ fn event_closed_preserves_dismissible_ended_card() {
 }
 
 #[test]
-fn remote_mux_broken_existing_socket_fails_fast_and_attach_during_respawn_is_single_flight() {
-    let scratch = ScratchDir::new("muxsf");
-    let primary_sock = scratch.socket("primary.sock");
-    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
-    let script_path = scratch.0.join("mock_mux.py");
-    fs::write(&script_path, MOCK_MUX_PY).unwrap();
-    let py = locate_python3();
-
-    let wake = Arc::new(WakeSignal::default());
-    let mut sessions = Sessions::open_with(
-        &Target::socket(&primary_sock),
-        HubOptions::default(),
-        wake.waker(),
-    )
-    .unwrap();
-
-    // Part A (Fix #3): bridge binds socket, accepts, and closes without WELCOME while staying
-    // alive. Must fail fast as `BridgeUnavailable` instead of looping back to `watcher.wait()`.
-    let bad_dir = scratch.0.join("bad");
-    fs::create_dir_all(&bad_dir).unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", bad_dir.display()).into(),
-            "MOCK_MUX_BROKEN_HANDSHAKE=1".into(),
-            py.clone().into_os_string(),
-            script_path.clone().into_os_string(),
-        ],
-        socket_path: scratch.socket("bad.sock"),
-    });
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    let mut saw_failed = false;
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        let (_, news) = sessions.pump();
-        if news.iter().any(|n| {
-            matches!(
-                n,
-                News::RemoteAttachFailed {
-                    id,
-                    error: RemoteAttachError::BridgeUnavailable(_),
-                    ..
-                } if id == "peer-a/rs-wall/t1"
-            )
-        }) {
-            saw_failed = true;
-        }
-        saw_failed
-    }));
-
-    // Part B (Fix #2): attaching a second remote terminal WHILE a crash respawn is in flight
-    // shares the single respawn child (`gen.txt == 2`), never spawning a second colliding bridge.
-    let good_dir = scratch.0.join("good");
-    fs::create_dir_all(&good_dir).unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", good_dir.display()).into(),
-            py.into_os_string(),
-            script_path.into_os_string(),
-        ],
-        socket_path: scratch.socket("good.sock"),
-    });
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        sessions
-            .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-a/rs-wall/t1"))
-    }));
-
-    let pid1: i32 = fs::read_to_string(good_dir.join("pid-1.txt"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid1` is the mock bridge child spawned by this test and still unreaped by `Sessions`.
-    unsafe {
-        libc::kill(pid1, libc::SIGKILL);
-    }
-
-    // Pump until the bridge drop starts the respawn, then attach `peer-c/rs-wall/t3` mid-respawn.
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        let (_, news) = sessions.pump();
-        news.iter().any(|n| {
-            matches!(
-                n,
-                News::ConnState {
-                    id,
-                    state: PanelConnState::Reconnecting {
-                        reason: ReconnectReason::BusDropped,
-                        ..
-                    }
-                } if id == "peer-a/rs-wall/t1"
-            )
-        })
-    }));
-    let second_outcome = sessions.attach_remote("peer-c/rs-wall/t3").unwrap();
-    assert!(matches!(
-        second_outcome,
-        RemoteAttachOutcome::Pending | RemoteAttachOutcome::Attached { .. }
-    ));
-
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        sessions
-            .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-2:peer-a/rs-wall/t1"))
-            && sessions
-                .screen("peer-c/rs-wall/t3")
-                .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-2:peer-c/rs-wall/t3"))
-    }));
-    assert_eq!(
-        fs::read_to_string(good_dir.join("gen.txt")).unwrap(),
-        "2",
-        "attaching during respawn must share the single respawn child (never spawn gen 3)"
-    );
-
-    drop(sessions);
-    primary_stop.store(true, Ordering::Release);
-    let _ = primary_server.join();
-}
-
-#[test]
-fn remote_mux_grandchild_inheriting_stderr_does_not_hang_exit_or_drop() {
-    let scratch = ScratchDir::new("muxgc");
-    let primary_sock = scratch.socket("primary.sock");
-    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
-    let script_path = scratch.0.join("mock_mux.py");
-    fs::write(&script_path, MOCK_MUX_PY).unwrap();
-    let py = locate_python3();
-
-    let kill_pid_file = |path: &PathBuf| {
-        if let Ok(text) = fs::read_to_string(path) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
-                // SAFETY: `pid` is the `sleep 60` grandchild spawned by this test.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    };
-
-    let wake = Arc::new(WakeSignal::default());
-    let mut sessions = Sessions::open_with(
-        &Target::socket(&primary_sock),
-        HubOptions::default(),
-        wake.waker(),
-    )
-    .unwrap();
-
-    // Part A: bridge spawns a grandchild inheriting stderr, then exits early -> must NOT hang!
-    let gc_early = scratch.0.join("gc-early.pid");
-    let early_dir = scratch.0.join("early");
-    fs::create_dir_all(&early_dir).unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", early_dir.display()).into(),
-            format!("MOCK_MUX_GRANDCHILD_PID_FILE={}", gc_early.display()).into(),
-            "MOCK_MUX_EXIT_IMMEDIATELY=1".into(),
-            py.clone().into_os_string(),
-            script_path.clone().into_os_string(),
-        ],
-        socket_path: scratch.socket("gc-early.sock"),
-    });
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    let mut saw_early_fail = false;
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        let (_, news) = sessions.pump();
-        if news.iter().any(|n| {
-            matches!(
-                n,
-                News::RemoteAttachFailed {
-                    id,
-                    error: RemoteAttachError::BridgeUnavailable(_),
-                    ..
-                } if id == "peer-a/rs-wall/t1"
-            )
-        }) {
-            saw_early_fail = true;
-        }
-        saw_early_fail
-    }));
-    kill_pid_file(&gc_early);
-
-    // Part B: live bridge spawns a grandchild inheriting stderr, then `Sessions` drops -> Drop
-    // must NOT hang waiting on stderr EOF!
-    let gc_live = scratch.0.join("gc-live.pid");
-    let live_dir = scratch.0.join("live");
-    fs::create_dir_all(&live_dir).unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", live_dir.display()).into(),
-            format!("MOCK_MUX_GRANDCHILD_PID_FILE={}", gc_live.display()).into(),
-            py.into_os_string(),
-            script_path.into_os_string(),
-        ],
-        socket_path: scratch.socket("gc-live.sock"),
-    });
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        sessions
-            .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-a/rs-wall/t1"))
-    }));
-
-    // Drop while the grandchild is still alive holding the stderr pipe open: completes at once.
-    drop(sessions);
-    kill_pid_file(&gc_live);
-    primary_stop.store(true, Ordering::Release);
-    let _ = primary_server.join();
-}
-
-#[test]
-fn remote_mux_crash_loop_marks_lost_bridge_failed_until_retry() {
-    let scratch = ScratchDir::new("muxcl");
-    let primary_sock = scratch.socket("primary.sock");
-    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
-    let script_path = scratch.0.join("mock_mux.py");
-    fs::write(&script_path, MOCK_MUX_PY).unwrap();
-    let py = locate_python3();
-    let state_dir = scratch.0.clone();
-
-    let wake = Arc::new(WakeSignal::default());
-    let mut sessions = Sessions::open_with(
-        &Target::socket(&primary_sock),
-        HubOptions::default(),
-        wake.waker(),
-    )
-    .unwrap();
-    sessions.set_remote_bridge(RemoteBridgeConfig {
-        agent_program: PathBuf::from("/usr/bin/env"),
-        prefix_args: vec![
-            format!("MOCK_MUX_STATE_DIR={}", state_dir.display()).into(),
-            "MOCK_MUX_CRASH_AFTER_WELCOME_GEN=2".into(),
-            py.into_os_string(),
-            script_path.into_os_string(),
-        ],
-        socket_path: scratch.socket("mux.sock"),
-    });
-
-    // Gen 1 becomes Live.
-    assert_eq!(
-        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
-        RemoteAttachOutcome::Pending
-    );
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        sessions
-            .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-1:peer-a/rs-wall/t1"))
-    }));
-
-    // Kill Gen 1 -> Gen 2 respawns, sends WELCOME, and crashes BEFORE any panel paints Live.
-    // Must break the crash loop: mark `Lost(BridgeFailed)` and stay at gen 2!
-    let pid1: i32 = fs::read_to_string(state_dir.join("pid-1.txt"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid1` is generation 1 of the mock bridge spawned by this test.
-    unsafe {
-        libc::kill(pid1, libc::SIGKILL);
-    }
-
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        matches!(
-            sessions.conn_state("peer-a/rs-wall/t1"),
-            Some(PanelConnState::Lost {
-                reason: LostReason::BridgeFailed,
-                host: Some(h),
-                ..
-            }) if h == "peer-a"
-        )
-    }));
-    assert!(is_screen_completely_blank(
-        sessions.screen("peer-a/rs-wall/t1").unwrap()
-    ));
-    assert_eq!(
-        fs::read_to_string(state_dir.join("gen.txt")).unwrap(),
-        "2",
-        "crash-loop breaker must stop respawning after gen 2 died before Live"
-    );
-
-    // Passive `probe()` must respect the crash-loop halt and NOT respawn on its own.
-    sessions.probe();
-    sessions.pump();
-    assert_eq!(fs::read_to_string(state_dir.join("gen.txt")).unwrap(), "2");
-
-    // Explicit `retry_terminal` clears the halt, spawns Gen 3, and restores Live pixels!
-    sessions.retry_terminal("peer-a/rs-wall/t1");
-    assert!(wake.wait_until(Duration::from_secs(5), || {
-        sessions.pump();
-        sessions
-            .screen("peer-a/rs-wall/t1")
-            .is_some_and(|s| screen_text(s).contains("BRIDGE-GEN-3:peer-a/rs-wall/t1"))
-            && sessions
-                .conn_state("peer-a/rs-wall/t1")
-                .is_some_and(PanelConnState::is_live)
-    }));
-    assert_eq!(fs::read_to_string(state_dir.join("gen.txt")).unwrap(), "3");
-
-    drop(sessions);
-    primary_stop.store(true, Ordering::Release);
-    let _ = primary_server.join();
-}
-
-#[test]
 fn local_attach_resize_sends_take_then_resize_and_confirms_role_and_size() {
     let scratch = ScratchDir::new("takerez");
     let primary_target = Target::namespace_in(&scratch.0, "prim");
@@ -3268,6 +3090,153 @@ fn local_attach_resize_sends_take_then_resize_and_confirms_role_and_size() {
     assert!(
         take_idx < resize_idx,
         "take must precede resize on the wire: {ops:?}"
+    );
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn stalled_mux_subscribe_never_blocks_attach_remote_or_drop() {
+    let scratch = ScratchDir::new("muxstall");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let mux_listener = UnixListener::bind(&mux_sock).unwrap();
+    let (sub_seen_tx, sub_seen_rx) = mpsc::channel::<()>();
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = mux_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "mux-stall", 1, true);
+        // Receive subscribe and deliberately NEVER reply (simulates a stalled bus hop),
+        // waiting until client closes the socket on Drop!
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+            if v["op"].as_str() == Some("subscribe") {
+                let _ = sub_seen_tx.send(());
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.connect_remote_socket(mux_sock).unwrap();
+
+    // Even with a live mux hub whose subscribe handler stalls forever, `attach_remote` returns
+    // `Pending` immediately without blocking the window thread!
+    assert_eq!(
+        sessions.attach_remote("peer-a/rs-wall/t1").unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    sub_seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mux worker should send subscribe frame off-thread");
+
+    // Dropping `Sessions` shuts down the mux hub and wakes the stalled worker immediately.
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn refused_take_before_resize_emits_user_notice_and_sends_no_resize() {
+    let scratch = ScratchDir::new("takeref");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+    let recorded_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded_ops);
+
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "agents-inst", 1, false);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+            let req = v["req"].as_u64().unwrap_or(0);
+            let op = v["op"].as_str().unwrap_or("").to_owned();
+            recorded_bg.lock().unwrap().push(op.clone());
+            match op.as_str() {
+                "status_follow" => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                "subscribe" => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": 9, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s, 9, 80, 24, b"OWNED-ELSEWHERE");
+                }
+                "take" => {
+                    let err_reply = serde_json::json!({
+                        "req": req,
+                        "ok": false,
+                        "error": {"code": "not_owner", "message": "owned by another viewer"}
+                    });
+                    let frame =
+                        frame::encode(ty::REPLY, 0, &serde_json::to_vec(&err_reply).unwrap());
+                    let _ = s.write_all(&frame);
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.adopt("gx-beta").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("gx-beta")
+            .is_some_and(|s| screen_text(s).contains("OWNED-ELSEWHERE"))
+    }));
+
+    sessions.resize("gx-beta", 120, 40);
+    let mut saw_notice = None;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Notice { id, message } = n {
+                if id == "gx-beta" {
+                    saw_notice = Some(message);
+                }
+            }
+        }
+        saw_notice.is_some()
+    }));
+    assert!(
+        saw_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("owned by another viewer")),
+        "expected refused-take notice, got {saw_notice:?}"
+    );
+    let ops = recorded_ops.lock().unwrap().clone();
+    assert!(ops.iter().any(|o| o == "take"), "expected take op: {ops:?}");
+    assert!(
+        !ops.iter().any(|o| o == "resize"),
+        "refused take must not send resize: {ops:?}"
     );
 
     drop(sessions);

@@ -212,6 +212,7 @@ impl App {
                         cols,
                         rows,
                     } => {
+                        let need_discover = !self.mux_discovery_started;
                         match sessions.attach_remote(&id) {
                             Ok(term_session::RemoteAttachOutcome::Attached {
                                 cols: c,
@@ -257,6 +258,7 @@ impl App {
                                         rows.min(u32::from(u16::MAX)) as u16,
                                     ) {
                                         Ok((spawn_id, c, r)) => {
+                                            wall.rekey_pending_spawn(&id, &spawn_id);
                                             wall.terminal_appeared(TerminalAppeared::new(
                                                 spawn_id,
                                                 u32::from(c),
@@ -264,7 +266,7 @@ impl App {
                                             ));
                                         }
                                         Err(spawn_err) => {
-                                            wall.cancel_pending_spawn();
+                                            wall.cancel_pending_spawn_for(&id);
                                             log::error!(
                                                 "the wall could not attach terminal {id}: {spawn_err}"
                                             );
@@ -274,19 +276,22 @@ impl App {
                                         }
                                     }
                                 } else {
-                                    wall.cancel_pending_spawn();
+                                    wall.cancel_pending_spawn_for(&id);
                                     log::warn!("could not attach remote terminal {id}: {err}");
                                     wall.notify(&format!("could not attach {id}: {err}"));
                                 }
                             }
                             Err(err) => {
                                 self.pending_remote_attaches.remove(&id);
-                                wall.cancel_pending_spawn();
+                                wall.cancel_pending_spawn_for(&id);
                                 log::warn!("could not attach remote terminal {id}: {err}");
                                 wall.notify(&format!("could not attach {id}: {err}"));
                             }
                         }
                         self.refresh_termd_status();
+                        if need_discover {
+                            self.ensure_mux_discovered();
+                        }
                     }
                     WallEffect::KillTerminal { id } => {
                         self.pending_remote_attaches.remove(&id);

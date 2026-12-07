@@ -485,6 +485,30 @@ impl SessionHub {
         self.inner.termd_handle()
     }
 
+    /// Cheap internal handle clone for background remote subscribe workers.
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Closes the underlying `termd` connection immediately, waking any in-flight RPCs on
+    /// background workers with [`Error::Closed`] without waiting for every `Arc<HubInner>` clone
+    /// to drop first.
+    pub(crate) fn shutdown(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+        self.inner.async_queue.close();
+        if let Ok(table) = self.inner.routing.lock() {
+            for inbox in table.inboxes.values() {
+                inbox.close();
+            }
+        }
+        if let Ok(mut owner) = self.inner.termd_owner.lock() {
+            drop(owner.take());
+        }
+        self.inner.termd_handle().close();
+    }
+
     /// Current default [`Theme`] used for newly spawned or adopted terminals.
     pub fn theme(&self) -> Theme {
         self.inner.current_theme()
@@ -770,7 +794,7 @@ fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
                 dispatch_wire_event(&inner, ev);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if weak.strong_count() == 0 {
+                if weak.upgrade().is_none_or(|inner| inner.is_closing()) {
                     break;
                 }
             }

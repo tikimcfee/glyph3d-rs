@@ -1238,14 +1238,18 @@ impl WallFullscreen {
             host.resize_terminal(id, cols, rows);
         }
 
-        let left = area.left + ((area.width - f64::from(cols) * cell_w - frame_x) / 2.0).max(0.0);
-        let top = area.top + ((area.height - f64::from(rows) * cell_h - frame_y) / 2.0).max(0.0);
+        let (actual_cols, actual_rows) =
+            host.terminal(id).map_or((cols, rows), |t| (t.cols, t.rows));
+        let left =
+            area.left + ((area.width - f64::from(actual_cols) * cell_w - frame_x) / 2.0).max(0.0);
+        let top =
+            area.top + ((area.height - f64::from(actual_rows) * cell_h - frame_y) / 2.0).max(0.0);
         host.ease_camera(CameraPose {
             x: rect.min_x + (view.w / 2.0 - left) / zoom,
             y: rect.max_y - (view.h / 2.0 - top) / zoom,
             zoom,
         });
-        Some(GridSize::new(cols, rows))
+        Some(GridSize::new(actual_cols, actual_rows))
     }
 
     fn refit_group(

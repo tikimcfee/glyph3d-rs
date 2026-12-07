@@ -1,8 +1,10 @@
 //! The per-wake pump: terminal news, termd state and the agent feeds into the wall.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use term_cells::Screen;
+use wall_core::bus::AgentsSnapshot;
 use wall_core::status::TermdState;
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
 
@@ -13,6 +15,150 @@ use super::{
     lifecycle::{adopt_returned_termd, revive_gone_termd},
     map_panel_role, restored_remote_failure_state, App, Terminals,
 };
+
+/// Tracks live agents and host reachability across `BusSnapshot` updates so:
+/// - pre-existing agents at boot (or on a host's first reachable snapshot) are seeded without
+///   flooding the canvas;
+/// - newly spawned remote agents on already-seeded reachable hosts auto-open a panel;
+/// - cleaned-up agents (`!live` or removed from a reachable host) release their panel on every
+///   host, including kept `[exited]` cards;
+/// - a host transitioning to reachable (or fleet leaving stale) triggers an `Alive` mux probe.
+#[derive(Default, Debug)]
+pub(super) struct FleetAgentSync {
+    seeded_hosts: BTreeSet<String>,
+    live_targets: BTreeSet<String>,
+    reachable_hosts: BTreeSet<String>,
+    was_stale: bool,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FleetSyncActions {
+    probe_alive: bool,
+    auto_attach_remote: Vec<String>,
+    release_cleaned_up: Vec<String>,
+}
+
+fn canonical_agent_target(name: &str, host: &str) -> String {
+    format!("{name}@{host}")
+}
+
+fn agent_identity_of_panel(panel_id: &str, local_host: &str) -> Option<(String, String)> {
+    if let Some(name) = panel_id.strip_prefix("gx-").filter(|s| !s.is_empty()) {
+        if !local_host.is_empty() {
+            return Some((name.to_owned(), local_host.to_owned()));
+        }
+        return None;
+    }
+    let (host, ns, term) = wall_core::conn::parse_remote_terminal_id(panel_id)?;
+    if ns == "agents" {
+        if let Some(name) = term.strip_prefix("agent-").filter(|s| !s.is_empty()) {
+            return Some((name.to_owned(), host.to_owned()));
+        }
+    }
+    None
+}
+
+fn reconcile_fleet_agents(
+    wall: &Wall,
+    sync: &mut FleetAgentSync,
+    snap: &AgentsSnapshot,
+    stale: bool,
+) -> FleetSyncActions {
+    let mut actions = FleetSyncActions::default();
+    if stale {
+        sync.was_stale = true;
+        return actions;
+    }
+    if sync.was_stale {
+        sync.was_stale = false;
+        actions.probe_alive = true;
+    }
+
+    let local_host = snap.host.as_deref().unwrap_or("");
+    let unreachable: BTreeSet<&str> = snap
+        .unreachable_hosts
+        .iter()
+        .map(|h| h.host.as_str())
+        .collect();
+
+    // Collect every reachable host represented in this snapshot (always include local_host when
+    // known, plus every agent's host that is reachable and not listed in `unreachable_hosts`).
+    let mut current_reachable: BTreeSet<String> = BTreeSet::new();
+    if !local_host.is_empty() && !unreachable.contains(local_host) {
+        current_reachable.insert(local_host.to_owned());
+    }
+    for a in &snap.agents {
+        let host = a.host.as_deref().unwrap_or(local_host);
+        if !host.is_empty() && a.host_reachable && !unreachable.contains(host) {
+            current_reachable.insert(host.to_owned());
+        }
+    }
+
+    // Any host that just became reachable after being absent/unreachable triggers an `Alive` probe.
+    for host in &current_reachable {
+        if !sync.reachable_hosts.contains(host) && !sync.seeded_hosts.is_empty() {
+            actions.probe_alive = true;
+        }
+    }
+    sync.reachable_hosts = current_reachable.clone();
+
+    let mut current_live_on_reachable: BTreeSet<String> = BTreeSet::new();
+    let mut explicitly_departed_on_reachable: BTreeSet<String> = BTreeSet::new();
+    for a in &snap.agents {
+        let host = a.host.as_deref().unwrap_or(local_host);
+        if host.is_empty() || !current_reachable.contains(host) {
+            continue;
+        }
+        let target = canonical_agent_target(&a.name, host);
+        if a.live {
+            current_live_on_reachable.insert(target.clone());
+            // Auto-open a panel for newly spawned remote agents on already-seeded reachable hosts.
+            if host != local_host
+                && sync.seeded_hosts.contains(host)
+                && !sync.live_targets.contains(&target)
+            {
+                let remote_id = format!("{host}/agents/agent-{}", a.name);
+                if wall.model().terminal(&remote_id).is_none()
+                    && !actions.auto_attach_remote.contains(&remote_id)
+                {
+                    actions.auto_attach_remote.push(remote_id);
+                }
+            }
+        } else {
+            explicitly_departed_on_reachable.insert(target);
+        }
+    }
+
+    // Release mounted agent panels (local OR remote, including `[exited]` cards) when their
+    // reachable host reports the agent was cleaned up (`!live` or vanished after being seen live).
+    for panel_id in wall.model().order() {
+        let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
+            continue;
+        };
+        if !current_reachable.contains(&host) {
+            continue;
+        }
+        let target = canonical_agent_target(&name, &host);
+        let cleaned_up = explicitly_departed_on_reachable.contains(&target)
+            || (sync.seeded_hosts.contains(&host)
+                && sync.live_targets.contains(&target)
+                && !current_live_on_reachable.contains(&target));
+        if cleaned_up && !current_live_on_reachable.contains(&target) {
+            actions.release_cleaned_up.push(panel_id.clone());
+        }
+    }
+
+    // Update `live_targets` ONLY for hosts that are reachable right now (preserving targets for
+    // temporarily unreachable hosts so reconnecting never triggers false "newly spawned" floods).
+    sync.live_targets.retain(|target| {
+        let host = target.rsplit_once('@').map_or("", |(_, h)| h);
+        !current_reachable.contains(host) || current_live_on_reachable.contains(target)
+    });
+    sync.live_targets.extend(current_live_on_reachable);
+    sync.seeded_hosts.extend(current_reachable);
+
+    actions
+}
 
 struct RemoteAttachedItem {
     id: String,
@@ -42,6 +188,7 @@ fn apply_session_news<'a>(
     wall: &mut Wall,
     news: Vec<News>,
     now_ms: u64,
+    agents_extra_connected: bool,
     screen_for: impl Fn(&str) -> Option<&'a Screen>,
     mut on_scrolled: impl FnMut(&str, u32, bool, bool, bool),
     mut on_unmounted: impl FnMut(&str),
@@ -128,9 +275,15 @@ fn apply_session_news<'a>(
                 out.ended_any = true;
             }
             News::Ended { id } => {
-                wall.terminal_ended(&id);
-                // Remote dismissible `[exited]` cards stay mounted until explicitly dismissed;
-                // only release renderer resources when the panel actually unmounted.
+                if agents_extra_connected && id.starts_with("gx-") {
+                    // Local agent terminal exited while the `agents` daemon is still up (cleaned
+                    // up): release its panel, store entry, and nested group cell immediately.
+                    wall.release_terminal(&id);
+                } else {
+                    wall.terminal_ended(&id);
+                }
+                // Remote dismissible `[exited]` cards stay mounted until explicitly dismissed or
+                // cleaned up in the fleet; only release renderer resources when actually unmounted.
                 if wall.model().terminal(&id).is_none() {
                     on_unmounted(&id);
                 }
@@ -207,6 +360,12 @@ fn apply_session_news<'a>(
                 out.heard = true;
                 out.ui_heard = true;
             }
+            News::Notice { id, message } => {
+                let label = wall.model().name_of(&id);
+                wall.notify(&format!("{label}: {message}"));
+                out.heard = true;
+                out.ui_heard = true;
+            }
         }
     }
     out
@@ -221,6 +380,14 @@ impl App {
         let mut ui_heard = false;
         let mut ended_any = false;
         if let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &mut self.terms) {
+            if let Some(ref rx) = self.mux_socket_rx {
+                if let Ok(found) = rx.try_recv() {
+                    self.mux_socket_rx = None;
+                    if let Some(path) = found {
+                        sessions.set_remote_mux_socket(path);
+                    }
+                }
+            }
             sessions.set_live_status_updates(wall.store().status_window().open);
             let (sess_changed, news) = sessions.pump();
             changed = sess_changed;
@@ -268,10 +435,12 @@ impl App {
                 }
             }
             let now_ms = epoch_now_ms();
+            let agents_extra_connected = sessions.is_extra_connected("agents");
             let news_out = apply_session_news(
                 wall,
                 news,
                 now_ms,
+                agents_extra_connected,
                 |id| sessions.screen(id),
                 |id, scrolled_top, resized, within_margins, alt_screen| {
                     if let Some(agents) = &mut self.agents {
@@ -358,6 +527,7 @@ impl App {
                             rows.min(u32::from(u16::MAX)) as u16,
                         ) {
                             Ok((spawn_id, c, r)) => {
+                                wall.rekey_pending_spawn(&item.id, &spawn_id);
                                 wall.terminal_appeared(TerminalAppeared::new(
                                     spawn_id,
                                     u32::from(c),
@@ -365,7 +535,7 @@ impl App {
                                 ));
                             }
                             Err(spawn_err) => {
-                                wall.cancel_pending_spawn();
+                                wall.cancel_pending_spawn_for(&item.id);
                                 log::error!(
                                     "the wall could not attach terminal {}: {spawn_err}",
                                     item.id
@@ -373,8 +543,33 @@ impl App {
                                 wall.notify(&format!("could not attach {}: {spawn_err}", item.id));
                             }
                         }
+                    } else if matches!(
+                        item.error,
+                        term_session::RemoteAttachError::BridgeUnavailable(_)
+                    ) {
+                        // Direct `terminal.attach <host>/<ns>/<terminal>` while `agent bus run` is
+                        // down: missing `mux.sock` is a link state, never a dead failure. Mount in
+                        // `Reconnecting(BusDropped)` and keep queued on `SocketWatcher`.
+                        let host = wall_core::conn::parse_remote_terminal_id(&item.id)
+                            .map(|(h, _, _)| h.to_owned());
+                        let recon = wall_core::conn::PanelConnState::Reconnecting {
+                            reason: wall_core::conn::ReconnectReason::BusDropped,
+                            host,
+                        };
+                        if wall.model().terminal(&item.id).is_some() {
+                            wall.terminal_conn_state(&item.id, recon);
+                        } else {
+                            let mut appeared = TerminalAppeared::new(item.id.clone(), 80, 24)
+                                .with_role(wall_core::conn::PanelRole::Attach)
+                                .with_conn_state(recon);
+                            if let Some(title) = sessions.default_title_for(&item.id) {
+                                appeared = appeared.with_title(title);
+                            }
+                            wall.terminal_appeared(appeared);
+                        }
+                        let _ = sessions.attach_remote_restored(&item.id);
                     } else {
-                        wall.cancel_pending_spawn();
+                        wall.cancel_pending_spawn_for(&item.id);
                         log::warn!(
                             "could not attach remote terminal {}: {}",
                             item.id,
@@ -383,7 +578,7 @@ impl App {
                         wall.notify(&format!("could not attach {}: {}", item.id, item.error));
                     }
                 } else {
-                    wall.cancel_pending_spawn();
+                    wall.cancel_pending_spawn_for(&item.id);
                     log::warn!(
                         "could not attach remote terminal {}: {}",
                         item.id,
@@ -448,6 +643,30 @@ impl App {
                 wall.notify(&msg);
             }
             if agents_changed {
+                if let Some(snap) = wall.bus_snapshot().cloned() {
+                    let stale = wall.bus_stale().is_some();
+                    let sync_actions =
+                        reconcile_fleet_agents(wall, &mut self.fleet_sync, &snap, stale);
+                    if sync_actions.probe_alive {
+                        if let Some(Terminals::Live(sessions)) = &self.terms {
+                            sessions.probe_with_reason(Some("alive"));
+                        }
+                    }
+                    for id in sync_actions.release_cleaned_up {
+                        if wall.release_terminal(&id) {
+                            if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                                sessions.dismiss(&id);
+                            }
+                            self.render_ids
+                                .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                            ui_heard = true;
+                        }
+                    }
+                    for remote_id in sync_actions.auto_attach_remote {
+                        let _ = wall.attach_terminal(&remote_id);
+                        ui_heard = true;
+                    }
+                }
                 agents_ui_relevant = wall.store().sidebar().open
                     || wall.palette_open()
                     || wall.fleet_panel().open
@@ -635,6 +854,7 @@ mod tests {
                 },
             ],
             2_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -677,6 +897,7 @@ mod tests {
                 },
             ],
             3_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -705,6 +926,7 @@ mod tests {
                 },
             ],
             4_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -742,6 +964,7 @@ mod tests {
                 },
             ],
             5_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -773,6 +996,7 @@ mod tests {
                 message: "unsafe socket dir".into(),
             }],
             6_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -789,6 +1013,7 @@ mod tests {
                 owner: None,
             }],
             7_000,
+            true,
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
@@ -822,5 +1047,187 @@ mod tests {
                 ..
             }
         ));
+
+        // 7. `News::Notice` surfaces a user-visible notice (e.g. refused `take` before resize).
+        apply_session_news(
+            &mut wall,
+            vec![News::Notice {
+                id: "t1".into(),
+                message: "owned by another viewer".into(),
+            }],
+            8_000,
+            true,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(
+            wall.snapshot()
+                .notice
+                .as_deref()
+                .is_some_and(|s| s.contains("owned by another viewer")),
+            "News::Notice must surface in wall notice: {:?}",
+            wall.snapshot().notice
+        );
+
+        // 8. Missing `mux.sock` (`BridgeUnavailable`) restores as a link state
+        //    `Reconnecting(BusDropped)`, never a fatal `Lost` card.
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::BridgeUnavailable("bus down".into()),
+                8_000,
+            ),
+            PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                host: Some(h),
+            } if h == "peer-a"
+        ));
+    }
+
+    #[test]
+    fn fleet_agent_sync_seeds_boot_auto_opens_new_remote_and_releases_cleaned_up() {
+        use wall_core::bus::{AgentRecord, HostUnreachable};
+        use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let agent = |name: &str, host: &str, live: bool, status: &str| AgentRecord {
+            name: name.into(),
+            host: Some(host.into()),
+            live,
+            status: Some(status.into()),
+            host_reachable: true,
+            ..AgentRecord::default()
+        };
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "fleet-sync"),
+            WallOptions::default(),
+        );
+        // Saved remote panel from before boot (already mounted).
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("peer-b/agents/agent-saved", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+        wall.drain_effects();
+        let mut sync = FleetAgentSync::default();
+
+        // 1. First snapshot seeds pre-existing agents (`old-peer` on `peer-b`) without auto-opening!
+        let snap1 = AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            agents: vec![
+                agent("saved", "peer-b", true, "idle"),
+                agent("old-peer", "peer-b", true, "idle"),
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let a1 = reconcile_fleet_agents(&wall, &mut sync, &snap1, false);
+        assert!(a1.auto_attach_remote.is_empty());
+        assert!(a1.release_cleaned_up.is_empty());
+        assert!(!a1.probe_alive);
+
+        // 2. Newly spawned remote agent `fresh` on already-seeded `peer-b` auto-opens!
+        let snap2 = AgentsSnapshot {
+            gen: 2,
+            host: Some("host-a".into()),
+            agents: vec![
+                agent("saved", "peer-b", true, "idle"),
+                agent("old-peer", "peer-b", true, "idle"),
+                agent("fresh", "peer-b", true, "processing"),
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let a2 = reconcile_fleet_agents(&wall, &mut sync, &snap2, false);
+        assert_eq!(a2.auto_attach_remote, vec!["peer-b/agents/agent-fresh"]);
+        assert!(a2.release_cleaned_up.is_empty());
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-b/agents/agent-fresh", 80, 24).with_role(PanelRole::Attach),
+        );
+
+        // 3. `fresh` process exits (`live: true, status: "ended"`) BEFORE `agent cleanup`:
+        //    its `[exited]` card MUST stay mounted!
+        wall.terminal_conn_state(
+            "peer-b/agents/agent-fresh",
+            PanelConnState::Ended {
+                exit: Some(PanelExitInfo {
+                    code: Some(0),
+                    signal: None,
+                }),
+                ended_at_ms: Some(1_796_662_800_000),
+                ended_at_approx: false,
+                dismissible: true,
+            },
+        );
+        let snap3 = AgentsSnapshot {
+            gen: 3,
+            host: Some("host-a".into()),
+            agents: vec![
+                agent("saved", "peer-b", true, "idle"),
+                agent("old-peer", "peer-b", true, "idle"),
+                agent("fresh", "peer-b", true, "ended"),
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let a3 = reconcile_fleet_agents(&wall, &mut sync, &snap3, false);
+        assert!(
+            a3.release_cleaned_up.is_empty(),
+            "exited-but-uncleaned agent must keep its [exited] card: {a3:?}"
+        );
+
+        // 4. `peer-b` goes unreachable while sleeping: MUST NOT release panels!
+        let snap4 = AgentsSnapshot {
+            gen: 4,
+            host: Some("host-a".into()),
+            agents: Vec::new(),
+            unreachable_hosts: vec![HostUnreachable {
+                host: "peer-b".into(),
+                error: Some("offline".into()),
+            }],
+            ..AgentsSnapshot::default()
+        };
+        let a4 = reconcile_fleet_agents(&wall, &mut sync, &snap4, false);
+        assert!(a4.release_cleaned_up.is_empty());
+        assert!(a4.auto_attach_remote.is_empty());
+
+        // 5. `peer-b` wakes up (`Alive`): triggers `probe_alive`, does NOT falsely re-spawn
+        //    `old-peer`, and DOES release `fresh` now that it was cleaned up (`live: false`)!
+        let snap5 = AgentsSnapshot {
+            gen: 5,
+            host: Some("host-a".into()),
+            agents: vec![
+                agent("saved", "peer-b", true, "idle"),
+                agent("old-peer", "peer-b", true, "idle"),
+                agent("fresh", "peer-b", false, "ended"),
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let a5 = reconcile_fleet_agents(&wall, &mut sync, &snap5, false);
+        assert!(
+            a5.probe_alive,
+            "host returning to reachable must trigger Alive probe"
+        );
+        assert!(
+            a5.auto_attach_remote.is_empty(),
+            "host returning reachable must not flood existing agents: {a5:?}"
+        );
+        assert_eq!(
+            a5.release_cleaned_up,
+            vec!["peer-b/agents/agent-fresh"],
+            "cleaned-up remote agent must release its kept [exited] card"
+        );
+        assert!(wall.release_terminal("peer-b/agents/agent-fresh"));
+        assert!(wall.model().terminal("peer-b/agents/agent-fresh").is_none());
     }
 }

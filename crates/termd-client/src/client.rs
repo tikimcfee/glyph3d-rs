@@ -810,7 +810,7 @@ impl TermdHandle {
     }
 
     /// Triggers an immediate remote-link health check (`op: "probe"`, e.g. on OS wake or network
-    /// path change) on a bridge that supports it (`agent screen --mux`).
+    /// path change) on a bus mux socket that supports it (`mux.sock`).
     pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
         let _: EmptyReply = self.request(WireOp::Probe { reason })?;
         Ok(())
@@ -837,6 +837,26 @@ impl TermdHandle {
             let _ = stream.shutdown(Shutdown::Both);
         }
         true
+    }
+
+    /// Immediately closes this client connection without waiting for [`Termd`] to drop, waking any
+    /// in-flight RPCs on other threads with a disconnect error.
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.shared.reader_ctl.lock() {
+            self.shared.closed_by_client.store(true, Ordering::SeqCst);
+            if let Some(stream) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        } else {
+            self.shared.closed_by_client.store(true, Ordering::SeqCst);
+        }
+        self.shared.conn_cv.notify_all();
+        if let Ok(mut guard) = self.shared.writer.lock() {
+            if let Some(stream) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        fail_all_pending(&self.shared, false, None, "client closed", true);
     }
 
     /// Kills every terminal in the connected namespace and stops the daemon.

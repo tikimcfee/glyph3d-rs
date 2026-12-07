@@ -438,11 +438,17 @@ pub fn length(points: &[Point]) -> f64 {
 /// The point `frac` of the way along `points` by length (`0` its start, `1` its end).
 pub fn along(points: &[Point], frac: f64) -> Option<Point> {
     let first = *points.first()?;
+    if frac <= 0.0 {
+        return Some(first);
+    }
+    if frac >= 1.0 {
+        return points.last().copied();
+    }
     let total = length(points);
     if total <= 0.0 {
         return Some(first);
     }
-    let mut left = frac.clamp(0.0, 1.0) * total;
+    let mut left = frac * total;
     for w in points.windows(2) {
         let seg = len(sub(w[1], w[0]));
         if left <= seg && seg > 0.0 {

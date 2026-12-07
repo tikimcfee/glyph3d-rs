@@ -299,9 +299,9 @@ pub enum WallEffect {
         rows: u32,
     },
     /// Ask the host to attach a bus-addressed remote terminal `<host>/<ns>/<terminal>` (plain
-    /// shell or agent) over the wall-owned `agent screen --mux` bridge (`Role::Attach` +
-    /// `Flow::Lossy`). When `unlinked_fallback_argv` is `Some(...)` and the host is unlinked
-    /// (`no_host`) or the bridge is unavailable, the host may spawn that minimal local wrapper.
+    /// shell or agent) over the bus service's `mux.sock` (`Role::Attach` + `Flow::Lossy`). When
+    /// `unlinked_fallback_argv` is `Some(...)` and the host is unlinked (`no_host`), the host may
+    /// spawn that minimal local wrapper.
     AttachTerminal {
         id: String,
         unlinked_fallback_argv: Option<Vec<String>>,
@@ -510,6 +510,10 @@ pub struct WallModel {
     /// Latest `(cols, rows)` deferred while a terminal was non-`Live` (fullscreen restore,
     /// geometry rescale, undo, or split relayout), reapplied once it returns to `Live`.
     deferred_resizes: HashMap<String, (u32, u32)>,
+    /// Latest direct user resize `(cols, rows)` requested on a `PanelRole::Attach` panel (which
+    /// sends `take` + `resize` without mutating local `cols`/`rows` or `resize_asks` until `termd`
+    /// confirms `Role::Own` + `EVENT size`). Used to update durable layout history on confirmation.
+    pending_take_resizes: HashMap<String, (u32, u32)>,
 }
 
 /// One unanswered resize ask sent to termd; fullscreen-machinery resizes
@@ -578,6 +582,7 @@ impl WallModel {
             effects: Vec::new(),
             resize_asks: HashMap::new(),
             deferred_resizes: HashMap::new(),
+            pending_take_resizes: HashMap::new(),
         }
     }
 
@@ -949,6 +954,7 @@ impl WallModel {
         if !role.is_owner() {
             self.resize_asks.remove(id);
             self.deferred_resizes.remove(id);
+            self.pending_take_resizes.remove(id);
         }
         self.emit_change();
         true
@@ -1152,23 +1158,19 @@ impl WallModel {
     pub fn push_effect(&mut self, effect: WallEffect) {
         if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
             if let Some(entry) = self.terminals.get(id) {
-                if entry.role == PanelRole::Watch {
+                // Passive/layout resizes (split relayout, font/geometry rescale, undo, deferred
+                // Live reapply) NEVER steal a non-owner (`Attach`/`Watch`) PTY; only an explicit
+                // user resize (`Self::push_user_resize`) may send `take` + `resize` for `Attach`.
+                if !entry.role.is_owner() {
                     return;
                 }
                 if !entry.conn_state.is_live() {
-                    if entry.role.is_owner() {
-                        self.deferred_resizes.insert(id.clone(), (*cols, *rows));
-                    }
-                    return;
-                }
-                if !entry.role.is_owner() {
-                    // Non-owner (`Attach`): ask the host to `take` then `resize`, but never mutate
-                    // `entry.cols`/`entry.rows` locally — wait for `termd`'s confirmed `EVENT size`.
-                    self.effects.push(effect);
+                    self.deferred_resizes.insert(id.clone(), (*cols, *rows));
                     return;
                 }
             }
             self.deferred_resizes.remove(id);
+            self.pending_take_resizes.remove(id);
             self.note_resize_ask(id, *cols, *rows, false);
             if let Some(entry) = self.terminals.get_mut(id) {
                 if (entry.cols, entry.rows) != (*cols, *rows) {
@@ -1181,11 +1183,16 @@ impl WallModel {
         self.effects.push(effect);
     }
 
-    /// Queue a [`WallEffect::ResizeTerminal`] on behalf of fullscreen (refit or
-    /// restore): updates the live grid and guards against stale answers like
-    /// [`Self::push_effect`], but tags the ask so it never becomes a durable
-    /// canvas size in the layout history.
-    pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
+    /// Queue a direct user-initiated [`WallEffect::ResizeTerminal`] (border drag, split
+    /// divider/frame drag, `terminal.resize` verb).
+    ///
+    /// - `PanelRole::Own`: updates the live grid and records a canvas resize ask via
+    ///   [`Self::push_effect`].
+    /// - `PanelRole::Attach` (when `Live`): asks the host to `take` + `resize` without mutating
+    ///   `entry.cols`/`entry.rows` locally, recording the ask in `pending_take_resizes` so
+    ///   durable layout history updates once `termd` confirms `Role::Own` + `EVENT size`.
+    /// - `PanelRole::Watch` or non-`Live` non-owner: ignored.
+    pub fn push_user_resize(&mut self, id: &str, cols: u32, rows: u32) {
         if let Some(entry) = self.terminals.get(id) {
             if entry.role == PanelRole::Watch {
                 return;
@@ -1197,11 +1204,35 @@ impl WallModel {
                 return;
             }
             if !entry.role.is_owner() {
+                self.pending_take_resizes
+                    .insert(id.to_owned(), (cols, rows));
                 self.effects.push(WallEffect::ResizeTerminal {
                     id: id.to_owned(),
                     cols,
                     rows,
                 });
+                return;
+            }
+        }
+        self.push_effect(WallEffect::ResizeTerminal {
+            id: id.to_owned(),
+            cols,
+            rows,
+        });
+    }
+
+    /// Queue a [`WallEffect::ResizeTerminal`] on behalf of fullscreen (refit or
+    /// restore): updates the live grid and guards against stale answers like
+    /// [`Self::push_effect`], but tags the ask so it never becomes a durable
+    /// canvas size in the layout history. Non-owner panels (`Attach` / `Watch`)
+    /// are never resized by fullscreen refit or restore — they keep their real grid.
+    pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
+        if let Some(entry) = self.terminals.get(id) {
+            if !entry.role.is_owner() {
+                return;
+            }
+            if !entry.conn_state.is_live() {
+                self.deferred_resizes.insert(id.to_owned(), (cols, rows));
                 return;
             }
         }
@@ -1219,6 +1250,16 @@ impl WallModel {
             cols,
             rows,
         });
+    }
+
+    /// Latest unconfirmed direct user resize asked on a `PanelRole::Attach` panel, if any.
+    pub(crate) fn pending_take_resize(&self, id: &str) -> Option<(u32, u32)> {
+        self.pending_take_resizes.get(id).copied()
+    }
+
+    /// Consumes any unconfirmed direct user `take+resize` ask recorded for `id`.
+    pub(crate) fn take_pending_take_resize(&mut self, id: &str) -> Option<(u32, u32)> {
+        self.pending_take_resizes.remove(id)
     }
 
     /// Drains any `(cols, rows)` resize deferred while terminal `id` was non-`Live`.
@@ -1344,6 +1385,9 @@ impl WallModel {
         };
         if entry.conn_state == state {
             return false;
+        }
+        if !state.is_live() {
+            self.pending_take_resizes.remove(id);
         }
         entry.conn_state = state;
         self.emit_change();
@@ -1482,6 +1526,7 @@ impl WallModel {
     /// group relayout or focus restoration. Returns `(existed, was_focused)`.
     pub(crate) fn unmount_terminal_raw(&mut self, id: &str) -> (bool, bool) {
         self.deferred_resizes.remove(id);
+        self.pending_take_resizes.remove(id);
         let existed = self.terminals.remove(id).is_some();
         if self.store.agent_view(id).is_none() {
             self.agent_views.forget_terminal(id);
@@ -3114,7 +3159,7 @@ impl WallModel {
                     let Some(entry) = self.terminals.get_mut(id) else {
                         continue;
                     };
-                    if entry.conn_state.is_live() && entry.role != PanelRole::Watch {
+                    if entry.conn_state.is_live() && entry.role.is_owner() {
                         let cols = MIN_PANE_COLS.max(
                             ((pr.width() - 2.0 * self.geometry.padding.x) / self.geometry.stride.x
                                 + EDGE_EPS)
@@ -3127,10 +3172,8 @@ impl WallModel {
                                 .floor() as u32,
                         );
                         if entry.cols != cols || entry.rows != rows {
-                            if entry.role.is_owner() {
-                                entry.cols = cols;
-                                entry.rows = rows;
-                            }
+                            entry.cols = cols;
+                            entry.rows = rows;
                             resizes.push((id.to_owned(), cols, rows));
                         }
                     }

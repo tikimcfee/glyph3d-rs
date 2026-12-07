@@ -186,7 +186,7 @@ pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn:
 }
 
 /// Optional unlinked-host SSH fallback remembered while an async remote mux attach is waiting for
-/// the wall-owned `agent screen --mux` bridge to finish starting.
+/// the bus `mux.sock` connection to come up or complete its subscribe RPC.
 #[derive(Clone, Debug)]
 pub(super) struct PendingRemoteFallback {
     pub unlinked_fallback_argv: Option<Vec<String>>,
@@ -196,6 +196,10 @@ pub(super) struct PendingRemoteFallback {
 
 /// Maps a boot-restored remote attach failure into the non-live card state kept at the panel's
 /// saved canvas position so `store.prune` never deletes saved layout metadata.
+///
+/// Missing/stopped `agent bus run` (`BridgeUnavailable`) is a link state
+/// (`Reconnecting(BusDropped)`), never a fatal error — `Sessions`'s passive `SocketWatcher`
+/// auto-attaches the panel as soon as `mux.sock` reappears.
 pub(super) fn restored_remote_failure_state(
     remote_id: &str,
     err: &term_session::RemoteAttachError,
@@ -219,10 +223,16 @@ pub(super) fn restored_remote_failure_state(
             host,
             detail: err.to_string(),
         },
-        term_session::RemoteAttachError::BridgeUnavailable(_)
+        term_session::RemoteAttachError::BridgeUnavailable(_) => {
+            wall_core::conn::PanelConnState::Reconnecting {
+                reason: wall_core::conn::ReconnectReason::BusDropped,
+                host,
+            }
+        }
+        term_session::RemoteAttachError::TooMany(_)
         | term_session::RemoteAttachError::BadRequest(_)
         | term_session::RemoteAttachError::Other(_) => wall_core::conn::PanelConnState::Lost {
-            reason: wall_core::conn::LostReason::BridgeFailed,
+            reason: wall_core::conn::LostReason::Failed,
             host,
             detail: err.to_string(),
         },
@@ -242,12 +252,20 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     wall: Option<Wall>,
     terms: Option<Terminals>,
-    /// Resolved `agent` CLI program from `WallAgentsOptions`, shared with `Sessions` for spawning
-    /// the wall-owned `agent screen --mux` bridge on demand.
+    /// Resolved `agent` CLI program from `WallAgentsOptions`, used to discover `agent bus run`'s
+    /// mux socket path (`<rmuxai data dir>/bus/mux.sock`).
     agent_program: Option<PathBuf>,
+    /// One-shot background `agent bus status --json` discovery result for the mux socket path
+    /// (started lazily on first remote attach/restore so an idle wall spawns zero `agent` commands).
+    mux_socket_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    mux_discovery_started: bool,
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
-    /// while the remote mux bridge starts or respawns in the background.
+    /// while `mux.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
+    /// Tracks fleet host reachability and seen live agents so newly spawned remote agents
+    /// auto-open, cleaned-up agents release their panels on every host, and host `Alive`
+    /// transitions nudge `Sessions::probe_with_reason(Some("alive"))`.
+    fleet_sync: pump::FleetAgentSync,
     agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
     /// through [`crate::agents_panel::WallAgentsPanel`].
@@ -930,7 +948,10 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agent_program: None,
+        mux_socket_rx: None,
+        mux_discovery_started: false,
         pending_remote_attaches: HashMap::new(),
+        fleet_sync: pump::FleetAgentSync::default(),
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),

@@ -495,7 +495,7 @@ const ATTACH_RESET: &str = "\\030\\033\\\\\\033[?2026l\\033[!p\\033[r\\033[?7h\\
 /// Build the minimal unlinked-host `sh -c` fallback argv when no direct bus/termd transport is
 /// available (`WallBus.attachArgv`).
 ///
-/// Bus-linked hosts attach through the multiplexed `agent screen --mux` bridge instead of this
+/// Bus-linked hosts attach through the bus service's `mux.sock` instead of this
 /// wrapper. Validated with [`is_bus_target`] first; `target` is passed exclusively as positional
 /// `$1` and `agent_program` as positional `$2`, never interpolated into the shell script text.
 ///

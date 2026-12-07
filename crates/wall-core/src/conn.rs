@@ -409,7 +409,7 @@ pub fn format_utc_hhmm(epoch_ms: u64) -> String {
 }
 
 /// Reports whether `seg` is a valid `g3d-termd` namespace or terminal id segment
-/// (`[A-Za-z0-9._-]{1,64}`, excluding `.` and `..`, matching `agent screen --mux` agreed v1).
+/// (`[A-Za-z0-9._-]{1,64}`, excluding `.` and `..`, matching the bus mux protocol v1).
 pub fn is_valid_termd_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg != "."
