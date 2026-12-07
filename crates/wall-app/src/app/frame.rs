@@ -121,10 +121,13 @@ fn ui_frame_matches(
                 x.id == y.id
                     && x.focused == y.focused
                     && x.close_hold_progress == y.close_hold_progress
+                    && x.conn_state == y.conn_state
             })
             && a.title_bars.len() == b.title_bars.len()
             && a.title_bars.iter().zip(&b.title_bars).all(|(x, y)| {
-                x.terminal_id == y.terminal_id && (canvas_moving || x.hovered == y.hovered)
+                x.terminal_id == y.terminal_id
+                    && x.conn_state == y.conn_state
+                    && (canvas_moving || x.hovered == y.hovered)
             })
     }
 }
@@ -269,6 +272,12 @@ impl App {
         g.renderer.style_mut().panel_corner_radius_px =
             (described.corner_radius * f64::from(sf)) as f32;
         for (t, (_, render_id)) in described.terminals.iter().zip(&ids) {
+            // Non-`Live` panels (`Reconnecting`, `Lost`, `Ended`) render as cleared state overlays
+            // or `[exited]` cards in `describe_frame_chrome_full` — never draw stale terminal cells
+            // or cursors behind them.
+            if !t.conn_state.is_live() {
+                continue;
+            }
             let Some(screen) = terms.screen(&t.id) else {
                 continue;
             };
@@ -314,6 +323,7 @@ impl App {
         let mut shapes: Vec<Shape> = Vec::new();
         let mut labels: Vec<Label<'static>> = Vec::new();
         let mut pill_hits: Vec<wall_render::describe::ScrollbackPillHit> = Vec::new();
+        let mut conn_action_hits: Vec<wall_render::describe::ConnActionHit> = Vec::new();
         if described.notice.is_none() {
             described.notice = self
                 .starting_termd
@@ -328,7 +338,11 @@ impl App {
                 g.renderer.glyphs_mut().atlas_mut(),
                 family,
             );
-            let paper = wall_render::describe::describe_frame_chrome_with_options(
+            let hovered_conn = self
+                .hovered_conn_action
+                .as_ref()
+                .map(|(id, kind)| (id.as_str(), *kind));
+            let paper = wall_render::describe::describe_frame_chrome_full(
                 &described,
                 &camera,
                 viewport,
@@ -339,11 +353,18 @@ impl App {
                 |id| terms.scrollback(id),
                 self.hovered_scrollback_pill.as_deref(),
                 &mut pill_hits,
+                hovered_conn,
+                &mut conn_action_hits,
+                Some(&crate::os_events::format_local_hhmm),
                 !cfg!(feature = "egui-ui"),
             );
             if !ime_in_panel {
                 if let Some(preedit_text) = ime_preedit.as_deref() {
-                    if let Some(focused) = described.terminals.iter().find(|t| t.focused) {
+                    if let Some(focused) = described
+                        .terminals
+                        .iter()
+                        .find(|t| t.focused && t.conn_state.is_live())
+                    {
                         if let Some(screen) = terms.screen(&focused.id) {
                             let scale = g.cell_scale * focused.scale as f32;
                             let cell_size =
@@ -389,6 +410,15 @@ impl App {
             }
         }
         self.scrollback_pills = pill_hits;
+        if let Some((ref hid, hkind)) = self.hovered_conn_action {
+            if !conn_action_hits
+                .iter()
+                .any(|h| h.terminal_id == *hid && h.kind == hkind)
+            {
+                self.hovered_conn_action = None;
+            }
+        }
+        self.conn_actions = conn_action_hits;
         let t_chromed = Instant::now();
         let wall_frame = WallFrame {
             paper: Some(&paper),

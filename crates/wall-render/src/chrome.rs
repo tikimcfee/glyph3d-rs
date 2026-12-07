@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use glam::Vec2;
 use glyph_font::{FamilyId, FontAtlas};
 use term_cells::{attrs, rgb, Cursor, CursorShape, Screen};
+use wall_core::conn::{PanelConnOverlay, PanelOverlayAction, PanelOverlayTone};
 use wall_core::labels::{
     place_labels, Candidate, LabelItem, LabelView, Leader, Placement, ScreenBox,
 };
@@ -415,6 +416,11 @@ pub struct TitleBarDesc<'a> {
     pub max_world_height: Option<f32>,
     /// Reserve right-hand space for hover bar buttons (`true` reserves `style.title_hover_reserve_bars * bar_h`; automatically enabled when `hovered`).
     pub reserve_button_room: bool,
+    /// Optional non-`Live` connection-state badge rendered on the right of the title bar
+    /// `(label, tone, clickable)`. `None` for live terminals.
+    pub conn_pill: Option<(&'a str, PanelOverlayTone, bool)>,
+    /// Whether the pointer currently hovers this title bar's clickable connection badge.
+    pub conn_pill_hovered: bool,
 }
 
 impl<'a> TitleBarDesc<'a> {
@@ -431,6 +437,8 @@ impl<'a> TitleBarDesc<'a> {
             prev_fits: true,
             max_world_height: None,
             reserve_button_room: false,
+            conn_pill: None,
+            conn_pill_hovered: false,
         }
     }
 }
@@ -446,6 +454,8 @@ pub struct TitleBarLayoutOut {
     pub text_world_height: f32,
     /// Whether the full title fits at or above `min_text_px` (with `fit_hysteresis`).
     pub name_fits: bool,
+    /// World rectangle of the clickable non-`Live` title-bar badge, when emitted and clickable.
+    pub conn_pill_rect: Option<WorldRect>,
 }
 
 /// Compute a title bar's world height (`min(title_bar_px * scale_factor / zoom, max_world)`).
@@ -481,6 +491,7 @@ pub fn push_title_bar(
             window_rect: desc.body_rect,
             text_world_height: 0.0,
             name_fits: false,
+            conn_pill_rect: None,
         };
     }
 
@@ -522,7 +533,62 @@ pub fn push_title_bar(
     } else {
         0.0
     };
-    let room = (strip.width() - 2.0 * inset - reserve).max(0.0);
+
+    // Optional compact non-`Live` connection-state badge placed left of the hover-button reserve.
+    let mut conn_pill_reserve = 0.0_f32;
+    let mut conn_pill_rect = None;
+    if let Some((pill_text, tone, clickable)) = desc.conn_pill {
+        let pill_text_h = bar_h * 0.50;
+        let pill_h = bar_h * 0.72;
+        let pill_pad_x = bar_h * 0.30;
+        let text_w = measure_label_width(
+            fonts.metrics,
+            fonts.atlas,
+            fonts.family,
+            pill_text,
+            pill_text_h,
+        );
+        let pill_w = text_w + 2.0 * pill_pad_x;
+        let avail_for_pill = (strip.width() - reserve - 2.0 * inset).max(0.0);
+        if desc.name_visible && pill_w > 0.0 && pill_w <= avail_for_pill {
+            let gap = bar_h * 0.30;
+            let pill_max_x = strip.max.x - reserve - gap;
+            let pill_min_x = pill_max_x - pill_w;
+            let pill_mid_y = strip.center().y;
+            let rect = WorldRect::new(
+                Vec2::new(pill_min_x, pill_mid_y - 0.5 * pill_h),
+                Vec2::new(pill_max_x, pill_mid_y + 0.5 * pill_h),
+            );
+            let (p_fill, p_border, p_text) = conn_tone_colors(tone, desc.conn_pill_hovered);
+            let z_pill = desc.z + 0.01;
+            shapes.push(Shape::Rect(RectShape {
+                rect,
+                z: z_pill,
+                fill: Some(p_fill),
+                stroke: Some(p_border),
+                stroke_px: view.phys_px(1.0),
+                dash: DashStyle::SOLID,
+                corner_radius_px: view.phys_px(3.0),
+                corners: Corners::ALL,
+            }));
+            labels.push(
+                Label::new(
+                    pill_text.to_string(),
+                    Vec2::new(rect.min.x + pill_pad_x, pill_mid_y + 0.5 * pill_text_h),
+                    LabelHeight::World(pill_text_h),
+                    p_text,
+                    z_pill,
+                )
+                .with_clip(rect),
+            );
+            conn_pill_reserve = pill_w + gap;
+            if clickable {
+                conn_pill_rect = Some(rect);
+            }
+        }
+    }
+
+    let room = (strip.width() - 2.0 * inset - reserve - conn_pill_reserve).max(0.0);
     let natural_h = bar_h * style.title_text_fraction;
     let full_w = measure_label_width(
         fonts.metrics,
@@ -553,7 +619,10 @@ pub fn push_title_bar(
         let top_y = strip.center().y + 0.5 * text_h;
         let clip_rect = WorldRect::new(
             Vec2::new(strip.min.x, strip.min.y),
-            Vec2::new((strip.max.x - reserve).max(strip.min.x), strip.max.y),
+            Vec2::new(
+                (strip.max.x - reserve - conn_pill_reserve).max(strip.min.x),
+                strip.max.y,
+            ),
         );
         if let Some(st) = desc.agent_status {
             let suffix = format!(" · {}", st.word());
@@ -613,6 +682,7 @@ pub fn push_title_bar(
         window_rect: desc.body_rect.union(strip),
         text_world_height: text_h,
         name_fits,
+        conn_pill_rect,
     }
 }
 
@@ -1762,6 +1832,263 @@ pub fn push_scrollback_indicator(
     );
 
     Some(pill_rect)
+}
+
+/// Palette tuple `(fill, border, text)` for a connection-state badge, card border, or button.
+fn conn_tone_colors(tone: PanelOverlayTone, hovered: bool) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    match tone {
+        PanelOverlayTone::Amber => (
+            srgb_hex(if hovered { 0x563e18 } else { 0x3d2c12 }, 0.96),
+            srgb_hex(0xe3b341, 0.95),
+            srgb_hex(0xf2cc60, 1.0),
+        ),
+        PanelOverlayTone::Red => (
+            srgb_hex(if hovered { 0x572126 } else { 0x3d171a }, 0.96),
+            srgb_hex(0xe5534b, 0.95),
+            srgb_hex(0xff8b85, 1.0),
+        ),
+        PanelOverlayTone::Muted => (
+            srgb_hex(if hovered { 0x323b4c } else { 0x242b38 }, 0.95),
+            srgb_hex(0x637085, 0.90),
+            srgb_hex(0xd6dde8, 1.0),
+        ),
+    }
+}
+
+/// Plain-data description of a non-`Live` cleared panel overlay or dismissible `[exited]` card.
+///
+/// All text, tone, and action choices come straight from `wall_core::conn::PanelConnState::overlay`;
+/// this builder carries zero connection-state logic so every renderer stays thin and consistent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConnOverlayDesc<'a> {
+    /// World rectangle of the cleared terminal body panel.
+    pub body_rect: WorldRect,
+    /// World depth of the terminal.
+    pub z: f32,
+    /// Precomputed overlay copy, tone, and optional action from `wall-core`.
+    pub overlay: &'a PanelConnOverlay,
+    /// Whether the pointer currently hovers the overlay's action button (`Retry` / `Dismiss`).
+    pub action_hovered: bool,
+    /// Bottom corner radius of the panel in logical CSS px (`described.corner_radius`).
+    pub corner_radius_px: f32,
+    /// True when the panel sits under a title bar (keeps top corners square).
+    pub square_top: bool,
+}
+
+/// Append a cleared dark panel surface, tone-colored border, centered status/exit card, and
+/// optional clickable `Retry` / `Dismiss` button inside `desc.body_rect`.
+///
+/// Returns the clickable button's world rectangle when emitted.
+pub fn push_conn_overlay(
+    shapes: &mut Vec<Shape>,
+    labels: &mut Vec<Label<'static>>,
+    fonts: &mut ChromeFonts<'_>,
+    view: ChromeView,
+    desc: &ConnOverlayDesc<'_>,
+) -> Option<WorldRect> {
+    if desc.body_rect.width() <= 0.0 || desc.body_rect.height() <= 0.0 {
+        return None;
+    }
+
+    let (_, accent_border, heading_color) = conn_tone_colors(desc.overlay.tone, false);
+    let panel_corners = if desc.square_top {
+        Corners::BOTTOM
+    } else {
+        Corners::ALL
+    };
+    let z_panel = desc.z + 0.01;
+    // Solid dark cleared panel surface + tone accent border (zero faded ghost text).
+    shapes.push(Shape::Rect(RectShape {
+        rect: desc.body_rect,
+        z: z_panel,
+        fill: Some(srgb_hex(0x0d1016, 0.96)),
+        stroke: Some([accent_border[0], accent_border[1], accent_border[2], 0.80]),
+        stroke_px: view.phys_px(1.5),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(desc.corner_radius_px),
+        corners: panel_corners,
+    }));
+
+    let zoom = view.safe_zoom();
+    let sf = view.safe_scale();
+    let body_w_css = desc.body_rect.width() * zoom / sf;
+    let body_h_css = desc.body_rect.height() * zoom / sf;
+    if body_w_css < 90.0 || body_h_css < 48.0 {
+        return None;
+    }
+
+    let margin_w = view.css_to_world(12.0);
+    let max_card_w = (desc.body_rect.width() - 2.0 * margin_w).max(0.0);
+    let max_card_h = (desc.body_rect.height() - 2.0 * margin_w).max(0.0);
+    if max_card_w <= 1e-4 || max_card_h <= 1e-4 {
+        return None;
+    }
+
+    let pad_x = view.css_to_world(16.0);
+    let pad_y = view.css_to_world(12.0);
+    let gap_y = view.css_to_world(6.0);
+    let head_natural = view.css_to_world(13.0);
+    let detail_natural = view.css_to_world(11.0);
+    let btn_text_h = view.css_to_world(11.0);
+    let btn_h = view.css_to_world(22.0);
+    let btn_pad_x = view.css_to_world(12.0);
+
+    let head_w_nat = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        &desc.overlay.heading,
+        head_natural,
+    );
+    let detail_w_nat = if desc.overlay.detail.is_empty() {
+        0.0
+    } else {
+        measure_label_width(
+            fonts.metrics,
+            fonts.atlas,
+            fonts.family,
+            &desc.overlay.detail,
+            detail_natural,
+        )
+    };
+    let btn_label = desc.overlay.action.map(|a| match a {
+        PanelOverlayAction::Retry => "Retry",
+        PanelOverlayAction::Dismiss => "Dismiss",
+    });
+    let btn_w = btn_label.map_or(0.0, |lbl| {
+        measure_label_width(fonts.metrics, fonts.atlas, fonts.family, lbl, btn_text_h)
+            + 2.0 * btn_pad_x
+    });
+
+    let desired_inner_w = head_w_nat
+        .max(detail_w_nat)
+        .max(btn_w)
+        .max(view.css_to_world(120.0));
+    let card_w = (desired_inner_w + 2.0 * pad_x).min(max_card_w);
+    let inner_w = (card_w - 2.0 * pad_x).max(1e-4);
+
+    let head_h = if head_w_nat > inner_w && head_w_nat > 1e-6 {
+        head_natural * (inner_w / head_w_nat)
+    } else {
+        head_natural
+    };
+    let detail_h = if desc.overlay.detail.is_empty() {
+        0.0
+    } else if detail_w_nat > inner_w && detail_w_nat > 1e-6 {
+        detail_natural * (inner_w / detail_w_nat)
+    } else {
+        detail_natural
+    };
+    let show_detail = !desc.overlay.detail.is_empty()
+        && detail_h > 1e-5
+        && (head_h + gap_y + detail_h + 2.0 * pad_y <= max_card_h);
+    let base_h = head_h + if show_detail { gap_y + detail_h } else { 0.0 };
+    let show_btn = btn_label.is_some()
+        && body_h_css >= 76.0
+        && btn_w <= inner_w
+        && (base_h + gap_y * 1.4 + btn_h + 2.0 * pad_y <= max_card_h);
+
+    let mut content_h = base_h;
+    if show_btn {
+        content_h += gap_y * 1.4 + btn_h;
+    }
+    let card_h = (content_h + 2.0 * pad_y).min(max_card_h);
+    let center = desc.body_rect.center();
+    let card_rect = WorldRect::new(
+        Vec2::new(center.x - 0.5 * card_w, center.y - 0.5 * card_h),
+        Vec2::new(center.x + 0.5 * card_w, center.y + 0.5 * card_h),
+    );
+    let z_card = desc.z + 0.02;
+    shapes.push(Shape::Rect(RectShape {
+        rect: card_rect,
+        z: z_card,
+        fill: Some(srgb_hex(0x131822, 0.96)),
+        stroke: Some([accent_border[0], accent_border[1], accent_border[2], 0.55]),
+        stroke_px: view.phys_px(1.0),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(6.0),
+        corners: Corners::ALL,
+    }));
+
+    let mut cursor_y = center.y + 0.5 * content_h;
+    let head_w = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        &desc.overlay.heading,
+        head_h,
+    );
+    labels.push(
+        Label::new(
+            desc.overlay.heading.clone(),
+            Vec2::new(center.x - 0.5 * head_w, cursor_y),
+            LabelHeight::World(head_h),
+            heading_color,
+            z_card + 0.01,
+        )
+        .with_clip(card_rect),
+    );
+    cursor_y -= head_h;
+
+    if show_detail {
+        cursor_y -= gap_y;
+        let det_w = measure_label_width(
+            fonts.metrics,
+            fonts.atlas,
+            fonts.family,
+            &desc.overlay.detail,
+            detail_h,
+        );
+        labels.push(
+            Label::new(
+                desc.overlay.detail.clone(),
+                Vec2::new(center.x - 0.5 * det_w, cursor_y),
+                LabelHeight::World(detail_h),
+                srgb_hex(0x9aa5b5, 1.0),
+                z_card + 0.01,
+            )
+            .with_clip(card_rect),
+        );
+        cursor_y -= detail_h;
+    }
+
+    if let (true, Some(lbl)) = (show_btn, btn_label) {
+        cursor_y -= gap_y * 1.4;
+        let btn_rect = WorldRect::new(
+            Vec2::new(center.x - 0.5 * btn_w, cursor_y - btn_h),
+            Vec2::new(center.x + 0.5 * btn_w, cursor_y),
+        );
+        let (btn_fill, btn_border, btn_text) =
+            conn_tone_colors(desc.overlay.tone, desc.action_hovered);
+        let z_btn = z_card + 0.015;
+        shapes.push(Shape::Rect(RectShape {
+            rect: btn_rect,
+            z: z_btn,
+            fill: Some(btn_fill),
+            stroke: Some(btn_border),
+            stroke_px: view.phys_px(1.0),
+            dash: DashStyle::SOLID,
+            corner_radius_px: view.phys_px(4.0),
+            corners: Corners::ALL,
+        }));
+        let lbl_w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, lbl, btn_text_h);
+        labels.push(
+            Label::new(
+                lbl.to_string(),
+                Vec2::new(
+                    center.x - 0.5 * lbl_w,
+                    btn_rect.center().y + 0.5 * btn_text_h,
+                ),
+                LabelHeight::World(btn_text_h),
+                btn_text,
+                z_btn + 0.005,
+            )
+            .with_clip(btn_rect),
+        );
+        return Some(btn_rect);
+    }
+
+    None
 }
 
 /// Plain-data description of an active inline IME composition preview drawn at

@@ -386,6 +386,14 @@ impl WallAgents {
         self.visible
     }
 
+    /// Trigger one coalesced fresh read of active fleet slices after an OS wake or network change
+    /// (zero subprocesses started when idle or hidden).
+    pub fn probe_refresh(&mut self) {
+        if self.visible {
+            self.visible_gen = self.visible_gen.wrapping_add(1);
+        }
+    }
+
     /// Update the wall's `agent_hosts` filter at runtime (forwarding to `Model::set_hosts`,
     /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view` when
     /// active; zero subprocesses are started while idle).

@@ -879,9 +879,35 @@ fn apply_session_news<'a>(
 }
 
 impl App {
+    /// Drains any OS wake (`PrepareForSleep` / IOKit) or network-change (`AF_NETLINK` /
+    /// `NWPathMonitor`) events queued by [`crate::os_events::OsEventListeners`], aborting any
+    /// blocked dials, sending an immediate stream-0 `probe`, and nudging an active fleet feed.
+    fn drain_os_events(&mut self) {
+        let reasons: Vec<crate::os_events::OsEventReason> = {
+            let Ok(mut guard) = self.os_event_queue.lock() else {
+                return;
+            };
+            if guard.is_empty() {
+                return;
+            }
+            guard.drain(..).collect()
+        };
+        for reason in reasons {
+            let tag = reason.as_probe_str();
+            log::info!("OS {tag} event: probing terminal links and fleet");
+            if let Some(Terminals::Live(sessions)) = &self.terms {
+                sessions.probe_with_reason(Some(tag));
+            }
+            if let Some(agents) = &mut self.agents {
+                agents.probe_refresh();
+            }
+        }
+    }
+
     /// Take in what the terminals' reader thread queued.
     pub(super) fn pump(&mut self, request_redraw: bool) {
         let _perf = self.perf.pump_scope();
+        self.drain_os_events();
         let mut changed = false;
         let mut heard = false;
         let mut ui_heard = false;

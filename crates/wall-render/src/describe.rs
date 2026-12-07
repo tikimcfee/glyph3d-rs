@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use glam::Vec2;
+use wall_core::conn::PanelOverlayAction;
 use wall_core::geom::{Point, Rect};
 use wall_core::labels::{Candidate, Placement};
 use wall_core::layout::BAR_ROOM;
@@ -12,13 +13,13 @@ use wall_core::wall::{TerminalFrame, WallFrame as DescribedFrame};
 
 use super::camera::WallCamera;
 use super::chrome::{
-    push_clip, push_drop_preview, push_fullscreen_veil, push_graph_edge, push_group_frame,
-    push_lasso, push_map_label, push_message_flight, push_notice, push_scrollback_indicator,
-    push_selection_outline, push_team_chips, push_tie_line, push_tie_mark, push_title_bar,
-    ChromeFonts, ChromeStyle, ChromeView, ClipDesc, DropPreviewDesc, FullscreenVeilDesc,
-    GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry,
-    MessageFlightDesc, NoticeDesc, NoticeKind, ScrollbackIndicatorDesc, SelectionOutlineDesc,
-    TeamChipDesc, TitleBarDesc,
+    push_clip, push_conn_overlay, push_drop_preview, push_fullscreen_veil, push_graph_edge,
+    push_group_frame, push_lasso, push_map_label, push_message_flight, push_notice,
+    push_scrollback_indicator, push_selection_outline, push_team_chips, push_tie_line,
+    push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, ClipDesc, ConnOverlayDesc,
+    DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc,
+    MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind,
+    ScrollbackIndicatorDesc, SelectionOutlineDesc, TeamChipDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -40,6 +41,44 @@ pub struct ScrollbackPillHit {
 
 impl ScrollbackPillHit {
     /// Whether logical screen point `(x, y)` lies inside this pill's hit rect.
+    pub fn contains_screen(&self, x: f64, y: f64) -> bool {
+        let [x0, y0, x1, y1] = self.screen_rect;
+        x >= x0 && x <= x1 && y >= y0 && y <= y1
+    }
+}
+
+/// Click action attached to a non-`Live` title-bar badge or centered overlay card button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnActionKind {
+    /// Explicit reconnect / probe retry (`terminal.retry <id>`).
+    Retry,
+    /// Explicit card dismissal (`terminal.dismiss <id>`).
+    Dismiss,
+}
+
+impl From<PanelOverlayAction> for ConnActionKind {
+    fn from(value: PanelOverlayAction) -> Self {
+        match value {
+            PanelOverlayAction::Retry => Self::Retry,
+            PanelOverlayAction::Dismiss => Self::Dismiss,
+        }
+    }
+}
+
+/// Hit region of a clickable non-`Live` connection badge or overlay button, in both world units
+/// and logical CSS screen pixels (`[min_x, min_y, max_x, max_y]`, Y down), ordered back-to-front
+/// by terminal `z`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnActionHit {
+    pub terminal_id: String,
+    pub kind: ConnActionKind,
+    pub z: f32,
+    pub world_rect: WorldRect,
+    pub screen_rect: [f64; 4],
+}
+
+impl ConnActionHit {
+    /// Whether logical screen point `(x, y)` lies inside this action's hit rect.
     pub fn contains_screen(&self, x: f64, y: f64) -> bool {
         let [x0, y0, x1, y1] = self.screen_rect;
         x >= x0 && x <= x1 && y >= y0 && y <= y1
@@ -230,6 +269,47 @@ pub fn describe_frame_chrome_with_options(
     pill_hits: &mut Vec<ScrollbackPillHit>,
     draw_status_notice: bool,
 ) -> PaperStyle {
+    let mut unused_conn_hits = Vec::new();
+    describe_frame_chrome_full(
+        described,
+        camera,
+        viewport,
+        scale_factor,
+        fonts,
+        shapes,
+        labels,
+        scrollback,
+        hovered_pill,
+        pill_hits,
+        None,
+        &mut unused_conn_hits,
+        None,
+        draw_status_notice,
+    )
+}
+
+/// Full chrome description including clickable non-`Live` title-bar badges, cleared panel
+/// `Reconnecting` / `Lost` overlays, and dismissible `[exited]` cards with local clock formatting.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single entry point translating WallFrame chrome, scrollback pills, and conn-state cards"
+)]
+pub fn describe_frame_chrome_full(
+    described: &DescribedFrame,
+    camera: &WallCamera,
+    viewport: (u32, u32),
+    scale_factor: f32,
+    fonts: &mut ChromeFonts<'_>,
+    shapes: &mut Vec<Shape>,
+    labels: &mut Vec<Label<'static>>,
+    scrollback: impl Fn(&str) -> Option<TerminalScrollback>,
+    hovered_pill: Option<&str>,
+    pill_hits: &mut Vec<ScrollbackPillHit>,
+    hovered_conn_action: Option<(&str, ConnActionKind)>,
+    conn_action_hits: &mut Vec<ConnActionHit>,
+    format_clock: Option<&dyn Fn(u64) -> String>,
+    draw_status_notice: bool,
+) -> PaperStyle {
     let view = ChromeView::new(camera.zoom, scale_factor);
     let mut style = ChromeStyle {
         bar_max_world: BAR_ROOM as f32,
@@ -251,6 +331,16 @@ pub fn describe_frame_chrome_with_options(
         .terminals
         .iter()
         .map(|t| (t.id.as_str(), t))
+        .collect();
+    let bar_by_id: HashMap<&str, (&str, bool)> = described
+        .title_bars
+        .iter()
+        .map(|b| {
+            (
+                b.terminal_id.as_str(),
+                (b.name.as_str(), b.rect.height() > 0.0),
+            )
+        })
         .collect();
 
     // 1. Group frames & headers (behind member terminals), culled to visible world bounds.
@@ -302,6 +392,18 @@ pub fn describe_frame_chrome_with_options(
         }
     }
 
+    let inv_sf = 1.0 / f64::from(view.safe_scale());
+    let project_screen_rect = |world_rect: WorldRect| -> [f64; 4] {
+        let tl = camera.world_to_screen(Vec2::new(world_rect.min.x, world_rect.max.y), viewport);
+        let br = camera.world_to_screen(Vec2::new(world_rect.max.x, world_rect.min.y), viewport);
+        [
+            f64::from(tl.x) * inv_sf,
+            f64::from(tl.y) * inv_sf,
+            f64::from(br.x) * inv_sf,
+            f64::from(br.y) * inv_sf,
+        ]
+    };
+
     // 2. Terminal title bars (always reserving `BAR_BUTTON_ROOM` on the right, matching `WallNames.js`).
     for bar in &described.title_bars {
         let strip_world = to_world_rect(bar.rect);
@@ -327,14 +429,71 @@ pub fn describe_frame_chrome_with_options(
         desc.name_visible = bar.text_visible;
         desc.max_world_height = Some(bar.rect.height() as f32);
         desc.reserve_button_room = true;
-        push_title_bar(shapes, labels, fonts, &style, view, &desc);
+        let conn_badge_action = if !bar.conn_state.is_live() {
+            let ov = bar.conn_state.overlay(&bar.name, format_clock);
+            let kind = ov.as_ref().and_then(|o| o.action).map(ConnActionKind::from);
+            if let (Some(pill_text), Some(overlay)) = (bar.conn_state.title_pill(), ov.as_ref()) {
+                desc.conn_pill = Some((pill_text, overlay.tone, kind.is_some()));
+                desc.conn_pill_hovered = kind
+                    .is_some_and(|k| hovered_conn_action == Some((bar.terminal_id.as_str(), k)));
+            }
+            kind
+        } else {
+            None
+        };
+        let layout = push_title_bar(shapes, labels, fonts, &style, view, &desc);
+        if let (Some(world_rect), Some(kind)) = (layout.conn_pill_rect, conn_badge_action) {
+            conn_action_hits.push(ConnActionHit {
+                terminal_id: bar.terminal_id.clone(),
+                kind,
+                z: bar.z as f32,
+                world_rect,
+                screen_rect: project_screen_rect(world_rect),
+            });
+        }
     }
 
-    // 2b. Per-terminal scrolled-back indicators (silent on live or off-screen terminals).
-    let inv_sf = 1.0 / f64::from(view.safe_scale());
+    // 2b. Per-terminal cleared non-`Live` overlays / `[exited]` cards, or scrolled-back indicators
+    //     on live terminals (silent on live bottom or off-screen terminals).
     for term in &described.terminals {
         let body_rect = to_world_rect(term.body_rect);
         if !body_rect.intersects(visible) {
+            continue;
+        }
+        if !term.conn_state.is_live() {
+            let (label, square_top) = bar_by_id
+                .get(term.id.as_str())
+                .copied()
+                .unwrap_or((term.id.as_str(), false));
+            if let Some(overlay) = term.conn_state.overlay(label, format_clock) {
+                let kind = overlay.action.map(ConnActionKind::from);
+                let action_hovered =
+                    kind.is_some_and(|k| hovered_conn_action == Some((term.id.as_str(), k)));
+                if let Some(world_rect) = push_conn_overlay(
+                    shapes,
+                    labels,
+                    fonts,
+                    view,
+                    &ConnOverlayDesc {
+                        body_rect,
+                        z: term.z as f32,
+                        overlay: &overlay,
+                        action_hovered,
+                        corner_radius_px: described.corner_radius as f32,
+                        square_top,
+                    },
+                ) {
+                    if let Some(kind) = kind {
+                        conn_action_hits.push(ConnActionHit {
+                            terminal_id: term.id.clone(),
+                            kind,
+                            z: term.z as f32,
+                            world_rect,
+                            screen_rect: project_screen_rect(world_rect),
+                        });
+                    }
+                }
+            }
             continue;
         }
         if let Some(sb) = scrollback(&term.id) {
@@ -355,24 +514,16 @@ pub fn describe_frame_chrome_with_options(
                         hovered: hovered_pill == Some(term.id.as_str()),
                     },
                 ) {
-                    let tl = camera
-                        .world_to_screen(Vec2::new(world_rect.min.x, world_rect.max.y), viewport);
-                    let br = camera
-                        .world_to_screen(Vec2::new(world_rect.max.x, world_rect.min.y), viewport);
                     pill_hits.push(ScrollbackPillHit {
                         terminal_id: term.id.clone(),
                         world_rect,
-                        screen_rect: [
-                            f64::from(tl.x) * inv_sf,
-                            f64::from(tl.y) * inv_sf,
-                            f64::from(br.x) * inv_sf,
-                            f64::from(br.y) * inv_sf,
-                        ],
+                        screen_rect: project_screen_rect(world_rect),
                     });
                 }
             }
         }
     }
+    conn_action_hits.sort_by(|a, b| a.z.total_cmp(&b.z));
 
     // 3. Multi-terminal selection outlines (`3px` outside each visible selected window).
     let sel_pad = (style.selection_gap_px + style.selection_stroke_px) * view.safe_scale()
@@ -987,5 +1138,180 @@ mod tests {
             sel_shapes, 1,
             "offscreen terminal's selection outline must be culled"
         );
+    }
+
+    #[test]
+    fn describe_conn_state_live_is_neutral_and_non_live_emits_cards_badges_and_click_hits() {
+        use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+
+        let (metrics, mut atlas, family) = load_test_fonts();
+        let mut wall = make_wall(metrics);
+        wall.set_viewport(1400.0, 900.0, 2.0);
+        wall.terminal_appeared(TerminalAppeared::new("t-live", 80, 24).with_title("shell"));
+        let _ = wall.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+        let live_frame = wall.frame();
+        let sf = 2.0_f32;
+        let vp = (2800, 1800);
+        let cam = WallCamera::new(
+            Vec2::new(live_frame.camera.x as f32, live_frame.camera.y as f32),
+            live_frame.camera.zoom as f32 * sf,
+        );
+
+        // 1. Live panel: `describe_frame_chrome_full` produces exact same shapes/labels as
+        //    `describe_frame_chrome` and ZERO connection action hits (golden-neutral).
+        let (mut shapes_base, mut labels_base) = (Vec::new(), Vec::new());
+        let (mut shapes_full, mut labels_full, mut pills, mut conn_hits) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome(
+                &live_frame,
+                &cam,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes_base,
+                &mut labels_base,
+            );
+            describe_frame_chrome_full(
+                &live_frame,
+                &cam,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes_full,
+                &mut labels_full,
+                |_| None,
+                None,
+                &mut pills,
+                None,
+                &mut conn_hits,
+                None,
+                true,
+            );
+        }
+        assert_eq!(shapes_full, shapes_base);
+        assert_eq!(labels_full, labels_base);
+        assert!(conn_hits.is_empty());
+
+        // 2. Non-live states (`Reconnecting`, `Lost(BrainFailed)`, dismissible `[exited]` card):
+        //    each emits cleared panel overlay + card + title-bar pill + clickable hit rects,
+        //    and the `[exited]` card uses the supplied clock formatter.
+        let mut wall2 = make_wall(metrics);
+        wall2.set_viewport(1400.0, 900.0, 2.0);
+        wall2.terminal_appeared(
+            TerminalAppeared::new("peer-a/rs-wall/t1", 80, 24)
+                .with_title("t1")
+                .with_conn_state(PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    host: Some("peer-a".into()),
+                }),
+        );
+        wall2.terminal_appeared(
+            TerminalAppeared::new("t-brain", 80, 24)
+                .with_title("brain")
+                .with_conn_state(PanelConnState::Lost {
+                    reason: LostReason::BrainFailed,
+                    host: None,
+                    detail: "engine crashed".into(),
+                }),
+        );
+        wall2.terminal_appeared(
+            TerminalAppeared::new("peer-a/agents/agent-done", 80, 24)
+                .with_title("done")
+                .with_conn_state(PanelConnState::Ended {
+                    exit: Some(PanelExitInfo {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                    ended_at_ms: Some(1_796_662_800_000),
+                    ended_at_approx: false,
+                    dismissible: true,
+                }),
+        );
+        let _ = wall2.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall2.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+        let non_live_frame = wall2.frame();
+        let cam2 = WallCamera::new(
+            Vec2::new(
+                non_live_frame.camera.x as f32,
+                non_live_frame.camera.y as f32,
+            ),
+            non_live_frame.camera.zoom as f32 * sf,
+        );
+        let (mut shapes2, mut labels2, mut pills2, mut hits2) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let fixed_clock = |_ms: u64| "14:25".to_string();
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome_full(
+                &non_live_frame,
+                &cam2,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes2,
+                &mut labels2,
+                |_| {
+                    // Scrollback indicators must be suppressed on non-live panels.
+                    Some(TerminalScrollback {
+                        offset: 10,
+                        max: 50,
+                        viewing: true,
+                    })
+                },
+                None,
+                &mut pills2,
+                Some(("peer-a/agents/agent-done", ConnActionKind::Dismiss)),
+                &mut hits2,
+                Some(&fixed_clock),
+                true,
+            );
+        }
+        assert!(
+            pills2.is_empty(),
+            "non-live panels must suppress scrollback jump pills"
+        );
+        // Each of the 3 non-live panels has at least one clickable action target (title pill
+        // and/or card button) with valid ordered screen coordinates.
+        assert!(hits2
+            .iter()
+            .any(|h| h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::Retry));
+        assert!(hits2
+            .iter()
+            .any(|h| h.terminal_id == "t-brain" && h.kind == ConnActionKind::Retry));
+        assert!(hits2
+            .iter()
+            .any(|h| h.terminal_id == "peer-a/agents/agent-done"
+                && h.kind == ConnActionKind::Dismiss));
+        for h in &hits2 {
+            let [x0, y0, x1, y1] = h.screen_rect;
+            assert!(x0 < x1 && y0 < y1, "bad hit rect: {h:?}");
+            assert!(h.contains_screen(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
+        }
+        assert!(
+            labels2.iter().any(|l| l.text == "offline"),
+            "expected offline title-bar pill"
+        );
+        assert!(
+            labels2.iter().any(|l| l.text == "brain failed"),
+            "expected brain failed title-bar pill"
+        );
+        assert!(
+            labels2.iter().any(|l| l.text == "exited"),
+            "expected exited title-bar pill"
+        );
+        assert!(
+            labels2.iter().any(|l| l.text.contains("14:25")),
+            "expected formatted local clock in [exited] card detail: {:?}",
+            labels2.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(labels2.iter().any(|l| l.text == "Retry"));
+        assert!(labels2.iter().any(|l| l.text == "Dismiss"));
     }
 }

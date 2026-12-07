@@ -8,9 +8,11 @@ use wall_core::geom::Point;
 use wall_core::input::{Button, Mods, Platform};
 use wall_core::menu::Verdict;
 use wall_core::pointer::{Buttons, GestureKind, PointerEvent, WheelEvent, DRAG_SLOP_PX};
+use wall_core::router::CommandReply;
 use wall_core::scroll::DeltaMode;
 use wall_core::store::FullscreenMode;
-use wall_core::wall::{screen_lookup, WallFrame as Described};
+use wall_core::wall::{screen_lookup, Wall, WallFrame as Described};
+use wall_render::describe::{ConnActionHit, ConnActionKind};
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase};
 
@@ -242,6 +244,40 @@ fn middle_paste_target_at(described: &Described, pt: Point) -> Option<String> {
     best.map(|(_, id)| id.to_string())
 }
 
+/// Executes a clicked non-`Live` panel overlay/badge action (`Retry` or `Dismiss`) against `wall`.
+pub(super) fn apply_conn_action(wall: &mut Wall, tid: &str, kind: ConnActionKind) -> CommandReply {
+    match kind {
+        ConnActionKind::Retry => wall.retry_terminal(tid),
+        ConnActionKind::Dismiss => wall.dismiss_terminal(tid),
+    }
+}
+
+/// Resolves a clickable non-`Live` badge/button at logical screen point `(x, y)` while ensuring an
+/// overlapping higher-Z panel (including a live terminal) cannot click through to an occluded card.
+fn hit_conn_action_at<'a>(
+    wall: Option<&Wall>,
+    hits: &'a [ConnActionHit],
+    x: f64,
+    y: f64,
+) -> Option<(&'a str, ConnActionKind)> {
+    let frontmost = wall.and_then(|w| {
+        let world = w.camera().to_world(Point::new(x, y));
+        match w.hit(world) {
+            Some(wall_core::pointer::CanvasHit::Terminal { id, .. }) => Some(id),
+            _ => None,
+        }
+    });
+    hits.iter()
+        .rev()
+        .find(|h| {
+            h.contains_screen(x, y)
+                && frontmost
+                    .as_deref()
+                    .is_none_or(|top_id| top_id == h.terminal_id)
+        })
+        .map(|h| (h.terminal_id.as_str(), h.kind))
+}
+
 impl App {
     pub(super) fn pointer(&self, button: Option<Button>) -> PointerEvent {
         PointerEvent {
@@ -280,6 +316,10 @@ impl App {
             .map(|p| p.terminal_id.as_str())
     }
 
+    fn hit_conn_action(&self, x: f64, y: f64) -> Option<(&str, ConnActionKind)> {
+        hit_conn_action_at(self.wall.as_ref(), &self.conn_actions, x, y)
+    }
+
     pub(super) fn move_cursor(&mut self, x: f64, y: f64) {
         self.cursor = Point::new(x, y);
         if self.buttons == 0 {
@@ -301,20 +341,39 @@ impl App {
             }
             return;
         }
+        if let Some((pressed_tid, pressed_kind)) = self.pressed_conn_action.as_ref() {
+            let pressed_tid = pressed_tid.as_str();
+            let pressed_kind = *pressed_kind;
+            let over = (self.hit_conn_action(x, y) == Some((pressed_tid, pressed_kind)))
+                .then(|| (pressed_tid.to_owned(), pressed_kind));
+            if over != self.hovered_conn_action {
+                self.hovered_conn_action = over;
+                self.redraw();
+            }
+            return;
+        }
         let hovered_pill = if self.buttons == 0 {
             self.hit_scrollback_pill(x, y).map(str::to_owned)
         } else {
             None
         };
-        let pill_hover_changed = hovered_pill != self.hovered_scrollback_pill;
+        let hovered_conn = if self.buttons == 0 {
+            self.hit_conn_action(x, y)
+                .map(|(id, kind)| (id.to_owned(), kind))
+        } else {
+            None
+        };
+        let pill_hover_changed = hovered_pill != self.hovered_scrollback_pill
+            || hovered_conn != self.hovered_conn_action;
         self.hovered_scrollback_pill = hovered_pill;
+        self.hovered_conn_action = hovered_conn;
         let ev = self.pointer(None);
         if let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) {
             let lookup = screen_lookup(|id| terms.screen(id));
             wall.pointer_move(&ev, &lookup);
         }
         self.apply_effects();
-        if self.hovered_scrollback_pill.is_some() {
+        if self.hovered_scrollback_pill.is_some() || self.hovered_conn_action.is_some() {
             if let Some(g) = &self.gfx {
                 g.window.set_cursor(winit::window::CursorIcon::Pointer);
             }
@@ -326,6 +385,9 @@ impl App {
 
     pub(super) fn cursor_left(&mut self) {
         let mut changed = self.hovered_scrollback_pill.take().is_some();
+        if self.hovered_conn_action.take().is_some() {
+            changed = true;
+        }
         if let Some(wall) = &mut self.wall {
             if wall.pointer_leave() {
                 changed = true;
@@ -452,6 +514,13 @@ impl App {
                     self.pressed_scrollback_pill = Some(tid);
                     return;
                 }
+                if let Some((tid, kind)) = self
+                    .hit_conn_action(ev.x, ev.y)
+                    .map(|(id, k)| (id.to_owned(), k))
+                {
+                    self.pressed_conn_action = Some((tid, kind));
+                    return;
+                }
             } else if let Some(pressed_tid) = self.pressed_scrollback_pill.take() {
                 let still_inside =
                     self.hit_scrollback_pill(ev.x, ev.y) == Some(pressed_tid.as_str());
@@ -464,6 +533,19 @@ impl App {
                         );
                     }
                     self.hovered_scrollback_pill = None;
+                    self.apply_effects();
+                    self.redraw();
+                }
+                return;
+            } else if let Some((pressed_tid, pressed_kind)) = self.pressed_conn_action.take() {
+                let still_inside =
+                    self.hit_conn_action(ev.x, ev.y) == Some((pressed_tid.as_str(), pressed_kind));
+                if still_inside {
+                    if let Some(wall) = &mut self.wall {
+                        let _ = apply_conn_action(wall, &pressed_tid, pressed_kind);
+                    }
+                    self.hovered_conn_action = None;
+                    self.ui_epoch += 1;
                     self.apply_effects();
                     self.redraw();
                 }
@@ -1017,6 +1099,126 @@ mod pointer_fidelity_tests {
         assert_eq!(
             middle_paste_target_at(&described, Point::new(20.0, 20.0)),
             None
+        );
+    }
+
+    #[test]
+    fn apply_conn_action_dispatches_retry_and_dismiss_cleanly() {
+        use wall_core::conn::{PanelConnState, PanelExitInfo, ReconnectReason};
+        use wall_core::model::WallEffect;
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/rs-wall/t1", 80, 24).with_conn_state(
+                PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    host: Some("peer-a".into()),
+                },
+            ),
+        );
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/agents/agent-done", 80, 24).with_conn_state(
+                PanelConnState::Ended {
+                    exit: Some(PanelExitInfo {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                    ended_at_ms: Some(1_796_662_800_000),
+                    ended_at_approx: false,
+                    dismissible: true,
+                },
+            ),
+        );
+        wall.drain_effects();
+
+        // Clicking `Retry` on a Reconnecting panel emits `RetryTerminal` without unmounting.
+        let r_retry = apply_conn_action(&mut wall, "peer-a/rs-wall/t1", ConnActionKind::Retry);
+        assert!(!r_retry.is_err(), "{}", r_retry.text);
+        let eff_retry = wall.drain_effects();
+        assert!(eff_retry.contains(&WallEffect::RetryTerminal {
+            id: "peer-a/rs-wall/t1".into(),
+        }));
+        assert!(wall.model().terminal("peer-a/rs-wall/t1").is_some());
+
+        // Clicking `Dismiss` on a dismissible `[exited]` card emits `DismissTerminal` (never
+        // `KillTerminal`) and cleanly unmounts the card.
+        let r_dismiss = apply_conn_action(
+            &mut wall,
+            "peer-a/agents/agent-done",
+            ConnActionKind::Dismiss,
+        );
+        assert!(!r_dismiss.is_err(), "{}", r_dismiss.text);
+        let eff_dismiss = wall.drain_effects();
+        assert!(eff_dismiss.contains(&WallEffect::DismissTerminal {
+            id: "peer-a/agents/agent-done".into(),
+        }));
+        assert!(!eff_dismiss
+            .iter()
+            .any(|e| matches!(e, WallEffect::KillTerminal { .. })));
+        assert!(wall.model().terminal("peer-a/agents/agent-done").is_none());
+    }
+
+    #[test]
+    fn hit_conn_action_at_respects_frontmost_terminal_occlusion() {
+        use glam::Vec2;
+        use wall_core::conn::{PanelConnState, ReconnectReason};
+        use wall_render::metrics::WorldRect;
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.set_viewport(1200.0, 800.0, 1.0);
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/rs-wall/t1", 80, 24).with_conn_state(
+                PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    host: Some("peer-a".into()),
+                },
+            ),
+        );
+        let _ = wall.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+        let body = wall.model().terminal_rect("peer-a/rs-wall/t1").unwrap();
+        let center_world = Point::new(
+            0.5 * (body.min_x + body.max_x),
+            0.5 * (body.min_y + body.max_y),
+        );
+        let center_screen = wall.camera().to_screen(center_world);
+        let hits = vec![ConnActionHit {
+            terminal_id: "peer-a/rs-wall/t1".into(),
+            kind: ConnActionKind::Retry,
+            z: 1.0,
+            world_rect: WorldRect::new(
+                Vec2::new(center_world.x as f32 - 5.0, center_world.y as f32 - 2.0),
+                Vec2::new(center_world.x as f32 + 5.0, center_world.y as f32 + 2.0),
+            ),
+            screen_rect: [
+                center_screen.x - 40.0,
+                center_screen.y - 12.0,
+                center_screen.x + 40.0,
+                center_screen.y + 12.0,
+            ],
+        }];
+
+        // Unoccluded non-Live card hits its Retry button cleanly.
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &hits, center_screen.x, center_screen.y),
+            Some(("peer-a/rs-wall/t1", ConnActionKind::Retry))
+        );
+
+        // Place a higher-Z Live panel directly on top of the exact same position: must NOT
+        // click through to the occluded Retry button underneath!
+        wall.terminal_appeared(TerminalAppeared::new("t-live-top", 80, 24));
+        let pos = wall.model().terminal("peer-a/rs-wall/t1").unwrap().position;
+        assert!(wall
+            .run(format!("terminal.move t-live-top {} {}", pos.x, pos.y))
+            .text
+            .starts_with("OK"));
+        assert!(wall.run("terminal.focus t-live-top").text.starts_with("OK"));
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &hits, center_screen.x, center_screen.y),
+            None,
+            "higher-Z Live panel must block clicks from reaching an occluded Retry button"
         );
     }
 }

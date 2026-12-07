@@ -4806,6 +4806,7 @@ version = "0.1.0"
 dependencies = [
  "agent-feed",
  "arboard",
+ "block2 0.6.2",
  "egui",
  "glam",
  "glyph-config",
@@ -4814,6 +4815,7 @@ dependencies = [
  "glyph-gpu",
  "glyph-text",
  "image",
+ "libc",
  "log",
  "serde",
  "serde_json",

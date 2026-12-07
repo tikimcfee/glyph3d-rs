@@ -240,10 +240,26 @@ impl App {
                     continue;
                 }
                 Some("app.probe") => {
+                    let reason = match argv.get(1).map(String::as_str) {
+                        None => None,
+                        Some("wake") if argv.len() == 2 => Some("wake"),
+                        Some("network") if argv.len() == 2 => Some("network"),
+                        _ => {
+                            responder.send("ERR: usage: app.probe [wake|network]");
+                            continue;
+                        }
+                    };
                     let reply = match &self.terms {
                         Some(Terminals::Live(sessions)) => {
-                            sessions.probe();
-                            "OK: probed".to_string()
+                            sessions.probe_with_reason(reason);
+                            if let Some(agents) = &mut self.agents {
+                                agents.probe_refresh();
+                            }
+                            ran = true;
+                            match reason {
+                                Some(r) => format!("OK: probed {r}"),
+                                None => "OK: probed".to_string(),
+                            }
                         }
                         _ => "ERR: the wall has no live sessions".to_string(),
                     };

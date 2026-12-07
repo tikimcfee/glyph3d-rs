@@ -327,6 +327,12 @@ struct App {
     agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState,
     /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
     focus_publisher: Option<crate::focus_publish::FocusPublisher>,
+    /// OS wake (`PrepareForSleep` / IOKit) and network-change (`AF_NETLINK` / `NWPathMonitor`)
+    /// listeners that nudge immediate link and fleet probes (zero timers).
+    os_events: Option<crate::os_events::OsEventListeners>,
+    /// Queued OS wake/network events waiting for the next event-loop pump.
+    os_event_queue:
+        Arc<std::sync::Mutex<std::collections::VecDeque<crate::os_events::OsEventReason>>>,
     /// Keypress-to-glyph timing (`app.latency`).
     latency: crate::latency::KeyLatency,
     /// The socket `wallctl` reaches this wall by; None if it could not bind
@@ -387,6 +393,13 @@ struct App {
     hovered_scrollback_pill: Option<String>,
     /// Terminal whose scrolled-back pill received a primary press (released click runs jump-live).
     pressed_scrollback_pill: Option<String>,
+    /// Last drawn non-`Live` connection-state action targets (`Retry` / `Dismiss` buttons and
+    /// clickable title-bar badges, back-to-front by Z).
+    conn_actions: Vec<wall_render::describe::ConnActionHit>,
+    /// Connection-state action currently under the pointer.
+    hovered_conn_action: Option<(String, wall_render::describe::ConnActionKind)>,
+    /// Connection-state action that received a primary press (released click runs retry/dismiss).
+    pressed_conn_action: Option<(String, wall_render::describe::ConnActionKind)>,
     /// Last seen scrollback state per live terminal so async `ViewReply` / `status_follow`
     /// metadata updates trigger a redraw even when `screen.generation` did not change.
     scrollback_snapshot: HashMap<String, wall_render::describe::TerminalScrollback>,
@@ -821,6 +834,7 @@ impl ApplicationHandler<Wake> for App {
         // The egui layer, the surface and the window go while the event
         // loop's display connection is still alive (see `Gfx`).
         timed("clearing the GPU probes", || self.perf.clear_gpu());
+        timed("stopping OS event listeners", || self.os_events = None);
         timed("stopping the agent feeds", || self.agents = None);
         timed("dropping the window and renderer", || self.gfx = None);
     }
@@ -1010,6 +1024,8 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),
         focus_publisher: None,
+        os_events: None,
+        os_event_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         latency: crate::latency::KeyLatency::default(),
         control: None,
         pending_shot: None,
@@ -1043,6 +1059,9 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         scrollback_pills: Vec::new(),
         hovered_scrollback_pill: None,
         pressed_scrollback_pill: None,
+        conn_actions: Vec::new(),
+        hovered_conn_action: None,
+        pressed_conn_action: None,
         scrollback_snapshot: HashMap::new(),
         win: crate::window::WindowLifecycle::new(),
         termd_tick_at: None,

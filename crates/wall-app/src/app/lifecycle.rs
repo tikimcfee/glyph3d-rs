@@ -432,6 +432,24 @@ impl App {
                 ns.clone(),
                 Arc::clone(&session_wake),
             ));
+            let os_queue = Arc::clone(&self.os_event_queue);
+            let proxy_os = self.proxy.clone();
+            let gate_os = Arc::clone(&self.wakes);
+            self.os_events = Some(crate::os_events::OsEventListeners::start(Arc::new(
+                move |reason| {
+                    if let Ok(mut guard) = os_queue.lock() {
+                        if guard.back() != Some(&reason) {
+                            guard.push_back(reason);
+                        }
+                    }
+                    if !gate_os
+                        .pending
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = proxy_os.send_event(Wake);
+                    }
+                },
+            )));
         }
         self.agents = Some(wall_agents::WallAgents::with_options(
             agent_opts,

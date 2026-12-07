@@ -42,6 +42,14 @@ serde_json = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = "0.7"
 
+# Local wall-clock formatting (`localtime_r`) plus Linux `AF_NETLINK` / `poll` wake listeners.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Apple C blocks ABI for `NWPathMonitor` update/cancel handlers (already in workspace Cargo.lock).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+
 [dev-dependencies]
 termd-client = { path = "../termd-client" }
 

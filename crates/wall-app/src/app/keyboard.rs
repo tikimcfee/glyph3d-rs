@@ -347,6 +347,8 @@ impl App {
             self.ime_preedit = None;
             self.hovered_files.clear();
             self.pressed_scrollback_pill = None;
+            self.pressed_conn_action = None;
+            self.hovered_conn_action = None;
             self.script_ime_preedit = None;
             self.buttons = 0;
             if let Some(wall) = &mut self.wall {

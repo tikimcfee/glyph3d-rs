@@ -11,6 +11,7 @@ pub mod app;
 pub mod focus_publish;
 pub mod keys;
 pub mod latency;
+pub mod os_events;
 pub mod perf;
 pub mod run_mode;
 pub mod script;
