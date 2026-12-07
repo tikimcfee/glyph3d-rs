@@ -67,6 +67,24 @@ mod worker;
 use exec::cap_prune_preview_output;
 use host::WallHostAdapter;
 pub use options::{LiveTerminalMeta, WallAgentsOptions};
+
+/// Explicit agent lifecycle event plumbed directly from `rmuxai`'s `BusEvent::Agent`
+/// (`agent events --all-hosts --json --all-kinds`), driving panel auto-open (`spawned`) and
+/// release (`removed` + `cleanup` / `failed_spawn`) with zero snapshot-absence heuristics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusAgentChange {
+    pub host: String,
+    pub agent: String,
+    pub change: String,
+    pub reason: String,
+}
+
+/// Explicit peer host liveness transition plumbed from `rmuxai`'s `BusEvent::Alive` (`agent events`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusHostAlive {
+    pub host: String,
+    pub up: bool,
+}
 use projection::{
     agent_side_str, bus_stale_at, fleet_snapshot_to_bus, session_info_to_agent_session,
 };
@@ -290,6 +308,41 @@ impl WallAgents {
     /// alternate screen), if any.
     pub fn take_notice(&mut self) -> Option<String> {
         self.last_notice.take()
+    }
+
+    /// Drains explicit `BusEvent::Agent` lifecycle events received from `agent events` since the
+    /// last call (zero snapshot-absence heuristics).
+    pub fn drain_agent_changes(&mut self) -> Vec<BusAgentChange> {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        if state.pending_agent_changes.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut state.pending_agent_changes)
+        }
+    }
+
+    /// Drains explicit `BusEvent::Alive` host transitions received from `agent events` since the
+    /// last call.
+    pub fn drain_host_alive(&mut self) -> Vec<BusHostAlive> {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        if state.pending_host_alive.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut state.pending_host_alive)
+        }
+    }
+
+    /// Returns `true` if `BusLine::Connected` arrived from `agent events` since the last call
+    /// (signaling initial bus connect or reconnect after a bus outage).
+    pub fn take_bus_connected(&mut self) -> bool {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        std::mem::take(&mut state.pending_bus_connected)
+    }
+
+    /// Returns `true` if a `--departed` view/host read succeeded since the last call.
+    pub fn take_departed_read(&mut self) -> bool {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        std::mem::take(&mut state.pending_departed_read)
     }
 
     /// Explicitly request that the `rmuxai` fleet follower start (e.g. before headless `wall.bus`

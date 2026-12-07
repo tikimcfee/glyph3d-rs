@@ -308,10 +308,16 @@ impl App {
                     WallEffect::RetryTerminal { id } => {
                         sessions.retry_terminal(&id);
                     }
-                    WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(
+                    WallEffect::ResizeTerminal {
+                        id,
+                        cols,
+                        rows,
+                        take,
+                    } => sessions.resize_with_take(
                         &id,
                         cols.min(u32::from(u16::MAX)) as u16,
                         rows.min(u32::from(u16::MAX)) as u16,
+                        take,
                     ),
                     WallEffect::SendKey { id, key } => {
                         if key.action != wall_core::keymap::TerminalKeyAction::Release {

@@ -398,15 +398,17 @@ impl App {
                 wall.set_run_mode(info.clone());
             }
             if let Some(Terminals::Live(sessions)) = &self.terms {
+                let import_now_ms = epoch_now_ms();
                 let welcome = sessions.hub().welcome();
                 wall.on_termd_welcome(
                     welcome.instance.as_deref().unwrap_or(""),
                     &welcome.features,
-                    epoch_now_ms(),
+                    import_now_ms,
                 );
                 let live_ids: Vec<String> = sessions.ids().map(str::to_string).collect();
-                if !live_ids.is_empty() {
-                    wall.set_live_terminals(&live_ids);
+                let preserve_ids = super::preserved_live_ids(&wall, &live_ids);
+                if !preserve_ids.is_empty() {
+                    wall.set_live_terminals(&preserve_ids);
                 }
                 for id in &live_ids {
                     let (cols, rows, title, modes) = sessions.screen(id).map_or(
@@ -425,11 +427,26 @@ impl App {
                             )
                         },
                     );
-                    wall.terminal_appeared(
-                        TerminalAppeared::adopted(id.clone(), cols, rows)
-                            .with_title(title)
-                            .with_modes(modes),
-                    );
+                    let mut appeared = TerminalAppeared::adopted(id.clone(), cols, rows)
+                        .with_title(title)
+                        .with_modes(modes);
+                    if let Some(state) = sessions.conn_state(id) {
+                        appeared = appeared.with_conn_state(state.clone());
+                    }
+                    if let Some(role) = sessions.role(id) {
+                        appeared = appeared.with_role(super::map_panel_role(role));
+                    }
+                    wall.terminal_appeared(appeared);
+                }
+                for id in &preserve_ids {
+                    if !live_ids.iter().any(|live| live == id) && super::is_local_agent_panel_id(id)
+                    {
+                        wall.terminal_appeared(super::restored_local_exited_appeared(
+                            id,
+                            sessions,
+                            import_now_ms,
+                        ));
+                    }
                 }
                 wall.set_connected(was_connected);
             }

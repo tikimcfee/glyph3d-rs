@@ -317,7 +317,16 @@ pub enum WallEffect {
     /// terminal `id` (zero timers).
     RetryTerminal { id: String },
     /// Ask `termd` to resize terminal `id` to `cols × rows` cells.
-    ResizeTerminal { id: String, cols: u32, rows: u32 },
+    ///
+    /// `take` is `true` ONLY for direct user-initiated resizes (`WallModel::push_user_resize`);
+    /// passive layout/relayout/fullscreen/undo resizes always set `take: false` so the host
+    /// never steals PTY ownership on a non-owner (`Attach`) panel even if roles momentarily differ.
+    ResizeTerminal {
+        id: String,
+        cols: u32,
+        rows: u32,
+        take: bool,
+    },
     /// Ask `termd` to deliver a key event to terminal `id`.
     SendKey { id: String, key: TerminalKey },
     /// Ask `termd` to paste `text` into terminal `id`.
@@ -711,7 +720,12 @@ impl WallModel {
             self.deferred_resizes.insert(id, (cols, rows));
         }
         for (id, cols, rows) in resizes {
-            self.push_effect(WallEffect::ResizeTerminal { id, cols, rows });
+            self.push_effect(WallEffect::ResizeTerminal {
+                id,
+                cols,
+                rows,
+                take: false,
+            });
         }
         self.relayout_all_groups();
         self.apply_z_order();
@@ -1156,7 +1170,7 @@ impl WallModel {
     /// so a late answer to an older ask cannot undo it
     /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
-        if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
+        if let WallEffect::ResizeTerminal { id, cols, rows, .. } = &effect {
             if let Some(entry) = self.terminals.get(id) {
                 // Passive/layout resizes (split relayout, font/geometry rescale, undo, deferred
                 // Live reapply) NEVER steal a non-owner (`Attach`/`Watch`) PTY; only an explicit
@@ -1210,6 +1224,7 @@ impl WallModel {
                     id: id.to_owned(),
                     cols,
                     rows,
+                    take: true,
                 });
                 return;
             }
@@ -1218,6 +1233,7 @@ impl WallModel {
             id: id.to_owned(),
             cols,
             rows,
+            take: true,
         });
     }
 
@@ -1249,6 +1265,7 @@ impl WallModel {
             id: id.to_owned(),
             cols,
             rows,
+            take: false,
         });
     }
 
@@ -3184,7 +3201,12 @@ impl WallModel {
                     self.remember_position(id);
                 }
                 for (id, cols, rows) in resizes {
-                    self.push_effect(WallEffect::ResizeTerminal { id, cols, rows });
+                    self.push_effect(WallEffect::ResizeTerminal {
+                        id,
+                        cols,
+                        rows,
+                        take: false,
+                    });
                 }
             }
         }
@@ -3942,6 +3964,7 @@ mod tests {
             id: "t1".to_owned(),
             cols: 50,
             rows: 15,
+            take: false,
         }));
 
         // Line-height increase (stride.y * 1.5, stride.x unchanged) keeps cols and trims rows.

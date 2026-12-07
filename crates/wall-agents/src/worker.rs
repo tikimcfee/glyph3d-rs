@@ -8,9 +8,10 @@ use std::thread::{self};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_feed::{
-    read_transcript_window, BusFollower, BusLine, Ended, FleetAgent, FleetMessage, FleetModel,
-    FleetSnapshot, Follow, HostFilter, HostRead, ItemAnswer, ItemKind, ItemRead, LineFollower,
-    ManagerAgentCli, SessionInfo, Slice, TranscriptWindow, View, ViewRead, WindowParams,
+    read_transcript_window, BusFollower, BusLine, Ended, FleetAgent, FleetHostError,
+    FleetHostStatus, FleetMessage, FleetModel, FleetSnapshot, Follow, HostFilter, HostRead,
+    ItemAnswer, ItemKind, ItemRead, LineFollower, ManagerAgentCli, SessionInfo, Slice,
+    TranscriptWindow, View, ViewRead, WindowParams,
 };
 use wall_core::fleet::{AgentOffers, FleetPanelData, FleetWork};
 use wall_core::router::CommandReply;
@@ -19,6 +20,7 @@ use super::exec::{format_action_control_reply, run_action_process, ActionExecMod
 use super::options::WallAgentsOptions;
 use super::reads::{run_view_bounded, InFlightRead, ViewReadSpec};
 use super::verbs::{validate_parsed_fleet_action, ActionValidationContext, ParsedFleetAction};
+use super::{BusAgentChange, BusHostAlive};
 #[cfg(not(test))]
 use super::{MUTATION_ACTION_TIMEOUT, MUTATION_TERM_GRACE};
 
@@ -194,6 +196,15 @@ pub(super) struct WorkerInbox {
     pub(super) events: VecDeque<WorkerEvent>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PublishedSnapBody {
+    pub(super) host: Option<String>,
+    pub(super) dirs: Vec<String>,
+    pub(super) agents: Vec<FleetAgent>,
+    pub(super) hosts: Vec<FleetHostStatus>,
+    pub(super) unreachable_hosts: Vec<FleetHostError>,
+}
+
 #[derive(Default)]
 pub(super) struct FeedState {
     pub(super) active: bool,
@@ -213,6 +224,10 @@ pub(super) struct FeedState {
     pub(super) error: Option<String>,
     pub(super) down_since: Option<SystemTime>,
     pub(super) pending_messages: Vec<(FleetMessage, bool)>,
+    pub(super) pending_agent_changes: Vec<BusAgentChange>,
+    pub(super) pending_host_alive: Vec<BusHostAlive>,
+    pub(super) pending_bus_connected: bool,
+    pub(super) pending_departed_read: bool,
     pub(super) in_flight_reads: usize,
     pub(super) follower_pid: Option<u32>,
     #[cfg(test)]
@@ -295,10 +310,12 @@ pub(super) struct WorkerState {
     pub(super) work_fresh: bool,
     pub(super) session_gen: u64,
     pub(super) snap_gen: u64,
-    pub(super) last_published_body: Option<(Option<String>, Vec<String>, Vec<FleetAgent>)>,
+    pub(super) last_published_body: Option<PublishedSnapBody>,
     pub(super) last_published_offers: Option<HashMap<(String, String), AgentOffers>>,
     pub(super) last_published_work: Option<FleetWork>,
     pub(super) last_published_panel_data: Option<FleetPanelData>,
+    pub(super) pending_unfiltered_changes: Vec<BusAgentChange>,
+    pub(super) pending_unfiltered_alive: Vec<BusHostAlive>,
     pub(super) awaiting_bus_connected: bool,
     pub(super) reconnect_at: Option<Instant>,
     pub(super) reconnect_delay: Duration,
@@ -364,6 +381,8 @@ impl WorkerState {
             last_published_offers: None,
             last_published_work: None,
             last_published_panel_data: None,
+            pending_unfiltered_changes: Vec::new(),
+            pending_unfiltered_alive: Vec::new(),
             awaiting_bus_connected: false,
             reconnect_at: None,
             reconnect_delay: initial_backoff,

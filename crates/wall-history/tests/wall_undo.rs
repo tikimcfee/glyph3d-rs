@@ -28,7 +28,7 @@ fn asked(wall: &mut Wall) -> Vec<(String, u32, u32)> {
     wall.drain_effects()
         .into_iter()
         .filter_map(|e| match e {
-            WallEffect::ResizeTerminal { id, cols, rows } => Some((id, cols, rows)),
+            WallEffect::ResizeTerminal { id, cols, rows, .. } => Some((id, cols, rows)),
             _ => None,
         })
         .collect()
@@ -959,6 +959,7 @@ fn bare_agent_names_tie_once_the_bus_is_read_or_when_the_graph_has_them() {
 /// linked, then unlinked on purpose, then back as a spawn and drawn.
 fn agents_forgotten_then_back() -> (Wall, wall_core::geom::Point) {
     let mut wall = wall_with(&["gx-lead", "gx-ui"]);
+    ok(&mut wall, "wall.agents.teams off");
     ok(&mut wall, "terminal.move gx-ui 300 0");
     fleet(&mut wall, 1, "");
     ok(&mut wall, "wall.graph.link lead@m2 ui@m2");

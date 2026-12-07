@@ -2116,8 +2116,11 @@ fn remote_mux_dial_attach_errors_list_and_unsub_sentinel() {
     assert_eq!(listed[0].ns, "rs-wall");
     assert_eq!(listed[1].id, "agent-lead");
 
-    // Remote resize emits a user notice and sends zero wire `resize`; `kill` only unsubscribes.
+    // Passive remote resize (`take = false`) is silent; explicit user resize (`take = true`)
+    // emits one deduplicated notice and sends zero wire `resize`; `kill` only unsubscribes.
     sessions.resize("peer-a/rs-wall/t1", 120, 40);
+    sessions.resize_with_take("peer-a/rs-wall/t1", 120, 40, true);
+    sessions.resize_with_take("peer-a/rs-wall/t1", 121, 40, true);
     sessions.kill("peer-a/rs-wall/t1");
     let mut saw_notice = false;
     let mut saw_unsub_sentinel = false;
@@ -2326,6 +2329,113 @@ fn remote_mux_missing_socket_is_bus_down_and_recovers_when_bus_starts() {
     }));
 
     drop(sessions);
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn boot_list_for_boot_restores_only_saved_extra_agents_and_adopts_new_spawns() {
+    use std::collections::BTreeSet;
+
+    let scratch = ScratchDir::new("bootag");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+    let (push_status_tx, push_status_rx) = mpsc::channel::<()>();
+
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "agents-inst", 1, false);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("status_follow") => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                Some("list") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"terminals": [
+                            {"id": "agent-saved", "handle": 1, "pid": 1001, "argv": ["sh"],
+                             "cwd": "/", "cols": 80, "rows": 24, "title": "saved", "alt": false,
+                             "seq": 1, "created_at": 1, "subscribers": {"own": 0, "attach": 0, "watch": 0}},
+                            {"id": "agent-unsaved", "handle": 2, "pid": 1002, "argv": ["sh"],
+                             "cwd": "/", "cols": 80, "rows": 24, "title": "unsaved", "alt": false,
+                             "seq": 1, "created_at": 1, "subscribers": {"own": 0, "attach": 0, "watch": 0}}
+                        ]}),
+                    );
+                }
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": 1, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s, 1, 80, 24, b"SAVED-AGENT");
+                    // Wait until main thread finishes boot check, then push status_follow containing
+                    // pre-existing `agent-unsaved` plus a newly spawned `agent-fresh`.
+                    if push_status_rx.recv().is_ok() {
+                        send_link(
+                            &mut s,
+                            0,
+                            serde_json::json!({
+                                "ev": "status",
+                                "terminals": [
+                                    {"id": "agent-saved"},
+                                    {"id": "agent-unsaved"},
+                                    {"id": "agent-fresh"}
+                                ]
+                            }),
+                        );
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    let saved: BTreeSet<String> = ["gx-saved".to_owned()].into_iter().collect();
+    let boot_ids = sessions.list_for_boot(&saved).unwrap();
+    assert_eq!(
+        boot_ids,
+        vec!["gx-saved".to_owned()],
+        "boot must restore ONLY saved agents panels and skip pre-existing unsaved agents"
+    );
+    sessions.adopt("gx-saved").unwrap();
+    push_status_tx.send(()).unwrap();
+
+    // `status_follow` must NOT surface `gx-unsaved`, and MUST surface newly spawned `gx-fresh`!
+    let mut appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        appeared.extend(sessions.take_external_appeared());
+        appeared.iter().any(|id| id == "gx-fresh")
+    }));
+    assert!(
+        !appeared.iter().any(|id| id == "gx-unsaved"),
+        "pre-existing unsaved agent must stay detached across status_follow: {appeared:?}"
+    );
+
+    drop(sessions);
+    let _ = extra_server.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
@@ -2945,9 +3055,23 @@ fn local_attach_resize_sends_take_then_resize_and_confirms_role_and_size() {
             .is_some_and(|s| screen_text(s).contains("ATTACH-EXTRA"))
     }));
 
-    // User resizes attached extra-ns panel: must send `take` BEFORE `resize`, then confirm
-    // `News::Role(Own)` and `News::Resized(110, 35)`.
-    sessions.resize("gx-alpha", 110, 35);
+    // Passive resize (`take = false`) on an attached extra-ns panel MUST NOT send `take` or
+    // `resize` even if called directly!
+    sessions.resize("gx-alpha", 90, 28);
+    sessions.pump();
+    assert!(
+        !recorded_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|o| o == "take" || o == "resize"),
+        "passive resize on Role::Attach must never steal ownership: {:?}",
+        recorded_ops.lock().unwrap()
+    );
+
+    // Explicit user resize (`take = true`) on attached extra-ns panel: must send `take` BEFORE
+    // `resize`, then confirm `News::Role(Own)` and `News::Resized(110, 35)`.
+    sessions.resize_with_take("gx-alpha", 110, 35, true);
     let mut saw_own = false;
     let mut saw_resized = false;
     assert!(wake.wait_until(Duration::from_secs(5), || {
@@ -3106,7 +3230,7 @@ fn refused_take_before_resize_emits_user_notice_and_sends_no_resize() {
             .is_some_and(|s| screen_text(s).contains("OWNED-ELSEWHERE"))
     }));
 
-    sessions.resize("gx-beta", 120, 40);
+    sessions.resize_with_take("gx-beta", 120, 40, true);
     let mut saw_notice = None;
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
@@ -3131,6 +3255,379 @@ fn refused_take_before_resize_emits_user_notice_and_sends_no_resize() {
         !ops.iter().any(|o| o == "resize"),
         "refused take must not send resize: {ops:?}"
     );
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+/// Local `agents` extra-ns `gx-*` panels behave consistently with remote agents when their
+/// process exits: `Event::Closed` clears `front_screen` and keeps the session mounted as a
+/// dismissible `[exited]` card until explicit cleanup or Dismiss, and a subsequent resume/revive
+/// swaps the session back to `Live` in place.
+#[test]
+fn local_agents_extra_ns_keeps_dismissible_exited_card_and_swaps_in_place_on_resume() {
+    let scratch = ScratchDir::new("gxexited");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+
+    let (close_tx, close_rx) = mpsc::channel::<()>();
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let hello = read_frame(&mut s, &mut dec).unwrap();
+        assert_eq!(hello.ty, ty::HELLO);
+        send_welcome(&mut s, "extra-agents-inst", 1, false);
+
+        let mut next_handle: u32 = 10;
+        let mut sub_count: usize = 0;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let doc: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = doc["req"].as_u64().unwrap();
+            match doc["op"].as_str().unwrap_or("") {
+                "list" => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"terminals": [{"id": "agent-coder", "cols": 80, "rows": 24}]}),
+                    );
+                }
+                "status_follow" => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                "subscribe" => {
+                    sub_count += 1;
+                    let h = next_handle;
+                    next_handle += 1;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    if sub_count == 1 {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-AGENT-BEFORE-EXIT");
+                        if close_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                            let exit_f = frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(
+                                    &serde_json::json!({"ev": "exit", "code": 0, "seq": 2}),
+                                )
+                                .unwrap(),
+                            );
+                            let closed_f = frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(&serde_json::json!({"ev": "closed"})).unwrap(),
+                            );
+                            let _ = s.write_all(&exit_f);
+                            let _ = s.write_all(&closed_f);
+                        }
+                    } else {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-AGENT-RESUMED-IN-PLACE");
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.adopt("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("gx-coder")
+            .is_some_and(|s| screen_text(s).contains("LOCAL-AGENT-BEFORE-EXIT"))
+    }));
+
+    // Trigger local agent process exit (`Event::Exit` + `Event::Closed`):
+    // MUST stay mounted in `sessions` as a cleared dismissible `[exited]` card (NOT removed!).
+    close_tx.send(()).unwrap();
+    let mut saw_ended_news = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if matches!(n, News::Ended { ref id } if id == "gx-coder") {
+                saw_ended_news = true;
+            }
+        }
+        matches!(
+            sessions.conn_state("gx-coder"),
+            Some(PanelConnState::Ended {
+                dismissible: true,
+                exit: Some(PanelExitInfo {
+                    code: Some(0),
+                    signal: None,
+                }),
+                ..
+            })
+        )
+    }));
+    assert!(
+        !saw_ended_news,
+        "dismissible local gx-* [exited] card must stay mounted in Sessions"
+    );
+    assert!(
+        is_screen_completely_blank(sessions.screen("gx-coder").unwrap()),
+        "exited local gx-* panel must clear stale text completely"
+    );
+
+    // Resuming the agent (`reattach("gx-coder")`) swaps the `[exited]` card back to `Live` in place.
+    sessions.reattach("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_live)
+            && sessions
+                .screen("gx-coder")
+                .is_some_and(|s| screen_text(s).contains("LOCAL-AGENT-RESUMED-IN-PLACE"))
+    }));
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+/// Local `gx-*` `[exited]` card resumes via `agents` termd `status_follow` even when the ended
+/// session stays in `self.live` (regression for `take_external_appeared` dropping ids present in
+/// `self.live`), AND a clean non-`brain_failed` stop of `agents` extra-ns termd transitions
+/// mounted `gx-*` sessions into cleared dismissible `[exited]` cards (never unmounting via
+/// `News::Ended`) and swaps them back to `Live` when `agents` termd returns.
+#[test]
+fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_card() {
+    let scratch = ScratchDir::new("gxstat");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+
+    let (phase_tx, phase_rx) = mpsc::channel::<&'static str>();
+    let extra_sock_bg = extra_sock.clone();
+    let extra_server = thread::spawn(move || {
+        // Generation 1 of `agents` termd: mount `agent-coder`, exit it, then announce resumed
+        // `agent-coder` over `status_follow`, then cleanly disconnect (non-`brain_failed`).
+        {
+            let (mut s, _) = extra_listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec).unwrap();
+            send_welcome(&mut s, "extra-gen-1", 1, false);
+
+            let mut sub_count = 0usize;
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = doc["req"].as_u64().unwrap();
+                match doc["op"].as_str().unwrap_or("") {
+                    "status_follow" => {
+                        send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                    }
+                    "list" => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({"terminals": [{"id": "agent-coder", "cols": 80, "rows": 24}]}),
+                        );
+                    }
+                    "subscribe" => {
+                        sub_count += 1;
+                        let h = 10 + sub_count as u32;
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({"handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                        );
+                        if sub_count == 1 {
+                            send_repaint(&mut s, h, 80, 24, b"GEN1-LIVE");
+                            assert_eq!(phase_rx.recv_timeout(Duration::from_secs(5)), Ok("exit"));
+                            let _ = s.write_all(&frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(
+                                    &serde_json::json!({"ev": "exit", "code": 0, "seq": 2}),
+                                )
+                                .unwrap(),
+                            ));
+                            let _ = s.write_all(&frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(&serde_json::json!({"ev": "closed"})).unwrap(),
+                            ));
+                            assert_eq!(
+                                phase_rx.recv_timeout(Duration::from_secs(5)),
+                                Ok("status_resume")
+                            );
+                            send_link(
+                                &mut s,
+                                0,
+                                serde_json::json!({
+                                    "ev": "status",
+                                    "terminals": [{"id": "agent-coder"}]
+                                }),
+                            );
+                        } else {
+                            send_repaint(&mut s, h, 80, 24, b"GEN1-RESUMED-VIA-STATUS");
+                            assert_eq!(
+                                phase_rx.recv_timeout(Duration::from_secs(5)),
+                                Ok("drop_extra")
+                            );
+                            // Clean EOF without `brain_failed`.
+                            break;
+                        }
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+        drop(extra_listener);
+        let _ = std::fs::remove_file(&extra_sock_bg);
+
+        // Wait until client verified the `[exited]` card on extra-ns drop, then restart `agents`
+        // termd with `agent-coder` alive again.
+        assert_eq!(
+            phase_rx.recv_timeout(Duration::from_secs(5)),
+            Ok("restart_extra")
+        );
+        let listener2 = UnixListener::bind(&extra_sock_bg).unwrap();
+        let (mut s2, _) = listener2.accept().unwrap();
+        let mut dec2 = FrameDecoder::default();
+        let _ = read_frame(&mut s2, &mut dec2).unwrap();
+        send_welcome(&mut s2, "extra-gen-2", 2, false);
+        while let Some(f) = read_frame(&mut s2, &mut dec2) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let doc: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = doc["req"].as_u64().unwrap();
+            match doc["op"].as_str().unwrap_or("") {
+                "status_follow" => {
+                    send_reply(&mut s2, req, serde_json::json!({"interval_ms": 500}));
+                }
+                "list" => {
+                    send_reply(
+                        &mut s2,
+                        req,
+                        serde_json::json!({"terminals": [{
+                            "id": "agent-coder", "handle": 31, "pid": 1001, "argv": ["sh"],
+                            "cwd": "/", "cols": 80, "rows": 24, "title": "coder", "alt": false,
+                            "seq": 1, "created_at": 1, "subscribers": {"own": 0, "attach": 0, "watch": 0}
+                        }]}),
+                    );
+                }
+                "subscribe" => {
+                    send_reply(
+                        &mut s2,
+                        req,
+                        serde_json::json!({"handle": 31, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s2, 31, 80, 24, b"GEN2-RECOVERED");
+                }
+                _ => send_reply(&mut s2, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.adopt("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("gx-coder")
+            .is_some_and(|s| screen_text(s).contains("GEN1-LIVE"))
+    }));
+
+    // 1. Process exits -> stays mounted as cleared dismissible `[exited]` card.
+    phase_tx.send("exit").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_dismissible_ended)
+    }));
+
+    // 2. `status_follow` announces live `agent-coder` while `[exited]` card is still in `self.live`:
+    //    `take_external_appeared()` MUST return `gx-coder` so host can adopt & swap in place!
+    phase_tx.send("status_resume").unwrap();
+    let mut appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        appeared.extend(sessions.take_external_appeared());
+        appeared.iter().any(|id| id == "gx-coder")
+    }));
+    sessions.adopt("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_live)
+            && sessions
+                .screen("gx-coder")
+                .is_some_and(|s| screen_text(s).contains("GEN1-RESUMED-VIA-STATUS"))
+    }));
+
+    // 3. Clean non-`brain_failed` disconnect of `agents` extra-ns termd:
+    //    MUST NOT emit `News::Ended` or remove `gx-coder`; MUST clear and transition to a
+    //    dismissible `[exited]` card!
+    phase_tx.send("drop_extra").unwrap();
+    let mut saw_ended = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if matches!(n, News::Ended { ref id } if id == "gx-coder") {
+                saw_ended = true;
+            }
+        }
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_dismissible_ended)
+    }));
+    assert!(
+        !saw_ended,
+        "agents extra-ns disconnect must keep [exited] card instead of emitting News::Ended"
+    );
+    assert!(is_screen_completely_blank(
+        sessions.screen("gx-coder").unwrap()
+    ));
+
+    // 4. `agents` termd comes back -> automatically re-adopts `gx-coder` back to `Live` in place!
+    phase_tx.send("restart_extra").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_live)
+            && sessions
+                .screen("gx-coder")
+                .is_some_and(|s| screen_text(s).contains("GEN2-RECOVERED"))
+    }));
 
     drop(sessions);
     let _ = extra_server.join();

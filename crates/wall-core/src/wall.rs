@@ -990,6 +990,7 @@ impl WallHost for GroupsBridge<'_> {
                 id: id.to_owned(),
                 cols,
                 rows,
+                take: false,
             });
         }
     }
@@ -2064,6 +2065,7 @@ impl WallCore {
             .map(str::to_owned)
             .or_else(|| {
                 id.strip_prefix("gx-")
+                    .or_else(|| id.strip_prefix("agents/agent-"))
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             })
@@ -3036,7 +3038,6 @@ impl WallCore {
         } else if !was_live && self.model.terminal(id).is_some_and(TerminalEntry::is_owner) {
             // Returning to `Live` as PTY owner: reapply any fullscreen fit, split relayout, or
             // deferred canvas resize that was suppressed while this panel was non-`Live`.
-            // resize that was suppressed while this panel was non-`Live`.
             let in_fs = self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
             if in_fs {
                 self.model.clear_deferred_resize(id);
@@ -3061,6 +3062,7 @@ impl WallCore {
                             id: id.to_owned(),
                             cols,
                             rows,
+                            take: false,
                         });
                         let _ = self.with_groups(|g, host| g.relayout(host, &gid));
                     }
@@ -3075,6 +3077,7 @@ impl WallCore {
                         id: id.to_owned(),
                         cols,
                         rows,
+                        take: false,
                     });
                 }
             }
@@ -3084,6 +3087,65 @@ impl WallCore {
 
     fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
         self.model.set_terminal_role(id, role)
+    }
+
+    /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
+    /// it was holding a dismissible `[exited]` card), collapsing empty nested groups cleanly
+    /// without emitting `KillTerminal` or `DismissTerminal`.
+    fn release_terminal(&mut self, id: &str) -> bool {
+        let gid = self.groups.group_of(id);
+        let existed = self.model.terminal(id).is_some();
+        let in_store = self.model.store().known_terminal_ids().contains(id);
+        if !existed && !in_store && gid.is_none() {
+            return false;
+        }
+        self.closing_group = if self.model.focused_id() == Some(id) {
+            gid.clone()
+        } else {
+            None
+        };
+        self.model.store_mut().forget(id);
+        self.groups.forget_terminal(id);
+        self.sync_groups_to_store();
+        self.selections.remove(id);
+        self.selection_text_cache.remove(id);
+        self.last_screen_titles.remove(id);
+        self.agent_stick_bottom.remove(id);
+        if self.hovered_label_id.as_deref() == Some(id) {
+            self.hovered_label_id = None;
+        }
+        if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
+            self.set_hovered_link(None);
+        }
+        if self
+            .pending_link_click
+            .as_ref()
+            .is_some_and(|(tid, _, _)| tid == id)
+        {
+            self.pending_link_click = None;
+        }
+        self.model.deselect_one_raw(id);
+        if self.fullscreen.active() {
+            let owned = id.to_owned();
+            self.with_fullscreen(|fs, host| fs.gone(host, &owned));
+        }
+        let (_, was_focused) = self.model.unmount_terminal_raw(id);
+        self.durable_sizes.remove(id);
+        self.names.prune(|tid| self.model.terminal(tid).is_some());
+        if let Some(ref g) = gid {
+            if self.groups.group(g).is_some() {
+                let _ = self.with_groups(|grps, host| grps.relayout(host, g));
+            }
+        }
+        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
+        if was_focused {
+            let pref = self.closing_group.clone().or(gid);
+            self.restore_focus_after(id, pref.as_deref());
+        }
+        self.closing_group = None;
+        self.apply_z_order();
+        self.model.notify_changed();
+        true
     }
 
     fn terminal_ended(&mut self, id: &str) {
@@ -4190,11 +4252,30 @@ impl WallCore {
             }
         }
         let existing = self.groups.team_of(&lead);
-        if existing.is_none() && (place.is_empty() || place.len() + nest.len() < 2) {
+        // When a sub-lead was previously placed directly inside an ancestor's team group (before
+        // it had any children of its own) and now spawns its first child, promote the sub-lead
+        // into its own nested sub-team inside that ancestor team group (never overriding a human
+        // move out to the canvas or into a non-team group).
+        let promote_from_team = if existing.is_none() && (place.len() + nest.len() >= 1) {
+            lead_terminal.as_ref().and_then(|lt| {
+                if place.contains(lt) {
+                    return None;
+                }
+                let anc_gid = self.groups.group_of(lt)?;
+                let anc = self.groups.group(&anc_gid)?;
+                (anc.team.is_some() && anc.layout != GroupLayout::Split).then_some(anc_gid)
+            })
+        } else {
+            None
+        };
+        if existing.is_none()
+            && promote_from_team.is_none()
+            && (place.is_empty() || place.len() + nest.len() < 2)
+        {
             return None;
         }
         let mut marks = seen;
-        let acted = !place.is_empty() || !nest.is_empty();
+        let acted = !place.is_empty() || !nest.is_empty() || promote_from_team.is_some();
         let gid = match existing {
             Some(gid) => gid,
             None => {
@@ -4204,13 +4285,29 @@ impl WallCore {
                     layout: Some(GroupLayout::Tile),
                     ..CreateGroupOptions::default()
                 };
-                let first = place.clone();
+                let mut first = Vec::new();
+                let promoted_lt = promote_from_team
+                    .as_ref()
+                    .and_then(|_| lead_terminal.clone());
+                if let Some(ref lt) = promoted_lt {
+                    first.push(lt.clone());
+                }
+                first.extend(place.iter().cloned());
                 let made = self.with_groups(|g, host| {
+                    if let Some(ref lt) = promoted_lt {
+                        let _ = g.remove(host, &[lt.as_str()]);
+                    }
                     let gid = g.create(host, &first, options)?;
                     g.set_team(&gid, Some(&lead))?;
+                    if let Some(ref anc_gid) = promote_from_team {
+                        let _ = g.nest(host, &gid, anc_gid);
+                    }
                     Ok::<_, crate::groups::GroupError>(gid)
                 });
                 let gid = made.ok()?;
+                if promote_from_team.is_some() {
+                    marks.push(format!("team:{lead}"));
+                }
                 marks.append(&mut place);
                 gid
             }
@@ -7238,6 +7335,7 @@ impl WallCore {
                     id: id.clone(),
                     cols: t.cols,
                     rows: t.rows,
+                    take: false,
                 });
             }
             if self.model.store().name(id) != t.name.as_deref() {
@@ -8407,6 +8505,19 @@ impl Wall {
                     .push_back((fallback_id.to_owned(), pending));
             }
         }
+    }
+
+    /// Releases a cleaned-up agent's panel from the canvas, durable store, and any nested group
+    /// (including a kept `[exited]` card), collapsing empty groups without killing any process.
+    pub fn release_terminal(&mut self, id: &str) -> bool {
+        let released = self.router.context.release_terminal(id);
+        if released {
+            self.sync_pointer_flags();
+            self.router
+                .context
+                .record_layout("an agent was cleaned up", Source::System("terminals"));
+        }
+        released
     }
 
     /// Notify the wall that terminal `id` ended or closed on the daemon.

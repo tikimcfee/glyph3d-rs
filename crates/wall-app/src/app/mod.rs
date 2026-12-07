@@ -185,6 +185,61 @@ pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn:
     }
 }
 
+/// Returns `true` if `id` is a local `agents` extra-namespace panel id (`gx-<name>` or
+/// `agents/agent-<name>` for unclean or >61-char names).
+pub(super) fn is_local_agent_panel_id(id: &str) -> bool {
+    id.strip_prefix("gx-").is_some_and(|s| !s.is_empty())
+        || id
+            .strip_prefix("agents/agent-")
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// Canonical canvas terminal id for local agent `name` in the `"agents"` extra namespace,
+/// matching [`term_session::wall_id_for_extra`] verbatim (even for unclean or >61-char names).
+pub(super) fn local_agent_panel_id(name: &str) -> String {
+    term_session::wall_id_for_extra("agents", &format!("agent-{name}"))
+}
+
+/// Builds a dismissible `[exited]` card [`wall_core::wall::TerminalAppeared`] for a saved local
+/// agent panel whose PTY is not currently running in `agents` termd at boot or import, preserving
+/// its durable position and group until explicit cleanup, resume, or user Dismiss.
+pub(super) fn restored_local_exited_appeared(
+    id: &str,
+    sessions: &term_session::Sessions,
+    now_ms: u64,
+) -> wall_core::wall::TerminalAppeared {
+    let mut appeared = wall_core::wall::TerminalAppeared::adopted(id.to_owned(), 80, 24)
+        .with_role(wall_core::conn::PanelRole::Attach)
+        .with_conn_state(wall_core::conn::PanelConnState::Ended {
+            exit: None,
+            ended_at_ms: Some(now_ms),
+            ended_at_approx: true,
+            dismissible: true,
+        });
+    if let Some(title) = sessions.default_title_for(id) {
+        appeared = appeared.with_title(title);
+    }
+    appeared
+}
+
+/// Extends `base_live_ids` with every saved remote `<host>/<ns>/<terminal>` and saved local agent
+/// (`gx-*` / `agents/agent-*`) panel id in `wall.store()` so `Wall::set_live_terminals` never
+/// prunes saved agent or remote layout, groups, or `[exited]` cards by absence.
+pub(super) fn preserved_live_ids(
+    wall: &wall_core::wall::Wall,
+    base_live_ids: &[String],
+) -> Vec<String> {
+    let mut out = base_live_ids.to_vec();
+    for id in wall.store().known_terminal_ids() {
+        if (wall_core::conn::is_remote_terminal_id(&id) || is_local_agent_panel_id(&id))
+            && !out.iter().any(|existing| existing == &id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Optional unlinked-host SSH fallback remembered while an async remote mux attach is waiting for
 /// the bus `mux.sock` connection to come up or complete its subscribe RPC.
 #[derive(Clone, Debug)]
@@ -262,6 +317,9 @@ struct App {
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
     /// while `mux.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
+    /// Tracks fleet host reachability transitions so a host returning `Alive` (or the fleet
+    /// leaving stale) nudges `Sessions::probe_with_reason(Some("alive"))`.
+    fleet_sync: pump::FleetHostSync,
     agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
     /// through [`crate::agents_panel::WallAgentsPanel`].
@@ -947,6 +1005,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         mux_socket_rx: None,
         mux_discovery_started: false,
         pending_remote_attaches: HashMap::new(),
+        fleet_sync: pump::FleetHostSync::default(),
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),

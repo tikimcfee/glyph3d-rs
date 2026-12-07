@@ -717,7 +717,7 @@ mod tests {
             reply.text
         );
         for effect in wall.drain_effects() {
-            if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows } = effect {
+            if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows, .. } = effect {
                 wall.terminal_resized(&id, cols, rows);
             }
         }

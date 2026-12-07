@@ -806,6 +806,31 @@ impl Sessions {
         self.attach_remote_inner(remote_id, true)
     }
 
+    /// Replaces any existing tracked remote session for `remote_id` in place (used when an agent
+    /// is resumed/revived via `removed(replaced)` + `spawned` while its panel or `[exited]` card
+    /// is still mounted or pending boot restore), queuing a fresh off-thread mux subscribe without
+    /// disturbing canvas layout.
+    pub fn replace_remote(
+        &mut self,
+        remote_id: &str,
+        restored: bool,
+    ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        self.live.remove(remote_id);
+        self.remote.pending_attaches.retain(|p| p.id != remote_id);
+        self.remote.in_flight_attaches.remove(remote_id);
+        self.remote.in_flight_resubs.remove(remote_id);
+        self.attach_remote_inner(remote_id, restored)
+    }
+
+    /// Clears any stale detach marker for extra-namespace terminal `id` (used when an explicit
+    /// bus `spawned` event beats `agents` termd publishing `agent-<name>` so `status_follow`
+    /// adopts or resumes it in place as soon as the PTY appears).
+    pub fn allow_extra_appear(&mut self, id: &str) {
+        if let Some((idx, raw_id)) = self.resolve_extra_id(id) {
+            self.extras[idx].detached_raw_ids.remove(&raw_id);
+        }
+    }
+
     fn attach_remote_inner(
         &mut self,
         remote_id: &str,
@@ -1095,6 +1120,21 @@ impl Sessions {
                 SessionOrigin::Primary => {}
             }
         }
+        if let Some(name) = id.strip_prefix("gx-").filter(|s| !s.is_empty()) {
+            return Some(name.to_owned());
+        }
+        if let Some(name) = id.strip_prefix("agents/agent-").filter(|s| !s.is_empty()) {
+            return Some(name.to_owned());
+        }
+        if let Some((host, ns, terminal)) = parse_remote_terminal_id(id) {
+            if ns == "agents" {
+                if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
+                {
+                    return Some(format!("{agent_name}@{host}"));
+                }
+            }
+            return Some(format!("{terminal}@{host}"));
+        }
         None
     }
 
@@ -1192,13 +1232,18 @@ impl Sessions {
     }
 
     /// Drains terminal ids that appeared externally in the primary or any extra namespace
-    /// (discovered via `status_follow` or extra-daemon connect) and are not yet adopted in
-    /// `self.live`.
+    /// (discovered via `status_follow` or extra-daemon connect) and are either not yet in
+    /// `self.live` or currently holding a dismissible `[exited]` card waiting to be resumed in
+    /// place.
     pub fn take_external_appeared(&mut self) -> Vec<String> {
         let ids: Vec<String> = self
             .external_appeared
             .iter()
-            .filter(|id| !self.live.contains_key(*id))
+            .filter(|id| {
+                self.live
+                    .get(*id)
+                    .is_none_or(|t| t.session.conn_state().is_ended())
+            })
             .cloned()
             .collect();
         self.external_appeared.clear();
@@ -1476,6 +1521,38 @@ impl Sessions {
         Ok(ids)
     }
 
+    /// Boot-time terminal list: returns all live primary-namespace terminals plus ONLY those
+    /// extra-namespace (`agents`, etc.) terminals whose wall id appears in `saved_ids` (restoring
+    /// what was open from saved state instead of adopting every running agent at boot). Any other
+    /// extra-namespace terminals already running at boot are seeded into `detached_raw_ids` so
+    /// `status_follow` does not flood the canvas, while newly spawned agents after boot appear
+    /// automatically via [`Self::take_external_appeared`].
+    pub fn list_for_boot(&mut self, saved_ids: &BTreeSet<String>) -> Result<Vec<String>, String> {
+        let mut ids: Vec<String> = self
+            .primary_list()?
+            .into_iter()
+            .filter(|id| !self.primary_detached_ids.contains(id))
+            .collect();
+        for extra in &mut self.extras {
+            let Some(ref ehub) = extra.hub else {
+                continue;
+            };
+            if let Ok(terms) = ehub.list() {
+                for t in terms {
+                    let wall_id = wall_id_for_extra(&extra.name, &t.id);
+                    if saved_ids.contains(&wall_id) && !extra.detached_raw_ids.contains(&t.id) {
+                        ids.push(wall_id);
+                    } else {
+                        extra.detached_raw_ids.insert(t.id);
+                    }
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// The ids of the terminals this `Sessions` instance is currently drawing.
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.live.keys().map(String::as_str)
@@ -1504,6 +1581,9 @@ impl Sessions {
                     rows: None,
                 })
                 .map_err(|e| format!("termd ({ns_name}) subscribe {raw_id}: {e}"))?;
+            if ns_name == "agents" {
+                session.set_dismissible_on_close(true);
+            }
             let dims = (session.screen().cols, session.screen().rows);
             let mut next = TrackedSession::new(session, SessionOrigin::Extra { idx, raw_id });
             if let Some(prev) = self.live.get(id) {
@@ -1792,8 +1872,51 @@ impl Sessions {
                         if alive_raw.contains(&raw) {
                             if let Err(err) = self.adopt(&wid) {
                                 log::warn!("extra termd ({ns_name}) re-adopt {wid} failed: {err}");
-                                self.live.remove(&wid);
-                                news.push(News::Ended { id: wid });
+                                if ns_name == "agents" {
+                                    let ended = PanelConnState::Ended {
+                                        exit: None,
+                                        ended_at_ms: Some(epoch_now_ms()),
+                                        ended_at_approx: true,
+                                        dismissible: true,
+                                    };
+                                    if let Some(tracked) = self.live.get_mut(&wid) {
+                                        if !tracked.session.conn_state().is_ended() {
+                                            if tracked
+                                                .session
+                                                .set_conn_state_and_clear(ended.clone())
+                                            {
+                                                // screen cleared on transition to Ended card
+                                            }
+                                            tracked.reported_conn_state = ended.clone();
+                                            news.push(News::ConnState {
+                                                id: wid,
+                                                state: ended,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    self.live.remove(&wid);
+                                    news.push(News::Ended { id: wid });
+                                }
+                            }
+                        } else if ns_name == "agents" {
+                            // Local agent exited while `agents` termd was down: keep it mounted
+                            // as a dismissible `[exited]` card until cleanup or explicit Dismiss.
+                            let ended = PanelConnState::Ended {
+                                exit: None,
+                                ended_at_ms: Some(epoch_now_ms()),
+                                ended_at_approx: true,
+                                dismissible: true,
+                            };
+                            if let Some(tracked) = self.live.get_mut(&wid) {
+                                if !tracked.session.conn_state().is_ended() {
+                                    let _ = tracked.session.set_conn_state_and_clear(ended.clone());
+                                    tracked.reported_conn_state = ended.clone();
+                                    news.push(News::ConnState {
+                                        id: wid,
+                                        state: ended,
+                                    });
+                                }
                             }
                         } else {
                             self.live.remove(&wid);
@@ -1805,7 +1928,11 @@ impl Sessions {
                             continue;
                         }
                         let wall_id = wall_id_for_extra(&ns_name, &t.id);
-                        if !self.live.contains_key(&wall_id) {
+                        if self
+                            .live
+                            .get(&wall_id)
+                            .is_none_or(|tr| tr.session.conn_state().is_ended())
+                        {
                             self.external_appeared.insert(wall_id);
                         }
                     }
@@ -1849,7 +1976,13 @@ impl Sessions {
                                     alive_raw.insert(raw_id.to_owned());
                                     let wall_id = wall_id_for_extra(&ns_name, raw_id);
                                     if let Some(tracked) = self.live.get_mut(&wall_id) {
-                                        if let Some(sb_rows) =
+                                        if tracked.session.conn_state().is_ended() {
+                                            // Agent resumed/revived with the same `agent-<name>`
+                                            // id while its `[exited]` card was mounted: clear any
+                                            // stale detach mark and swap back to Live in place.
+                                            self.extras[idx].detached_raw_ids.remove(raw_id);
+                                            self.external_appeared.insert(wall_id);
+                                        } else if let Some(sb_rows) =
                                             item.get("scrollback_rows").and_then(|v| v.as_u64())
                                         {
                                             tracked.session.note_status_scrollback(sb_rows);
@@ -2244,6 +2377,7 @@ impl Sessions {
         }
         if let Some(msg) = remote_mux_gone {
             log::info!("remote mux socket dropped ({msg}); watching for bus reconnect");
+            self.remote.hub_gen = self.remote.hub_gen.wrapping_add(1);
             self.remote.mux_tx = None;
             if let Some(prev) = self.remote.hub.take() {
                 prev.shutdown();
@@ -2311,6 +2445,34 @@ impl Sessions {
                     }
                 }
                 self.start_extra_reconnect_watcher(idx, true);
+            } else if self.extras[idx].name == "agents" {
+                // Non-`brain_failed` stop of `agents` extra-ns termd: keep mounted agent panels
+                // as cleared dismissible `[exited]` cards until explicit cleanup, user Dismiss,
+                // or `agents` termd returning with those sessions alive.
+                let ended = PanelConnState::Ended {
+                    exit: None,
+                    ended_at_ms: Some(epoch_now_ms()),
+                    ended_at_approx: true,
+                    dismissible: true,
+                };
+                for (id, tracked) in &mut self.live {
+                    if !matches!(tracked.origin, SessionOrigin::Extra { idx: i, .. } if i == idx) {
+                        continue;
+                    }
+                    if !tracked.session.conn_state().is_ended() {
+                        if tracked.session.set_conn_state_and_clear(ended.clone()) {
+                            any_screen_changed = true;
+                        }
+                        if tracked.reported_conn_state != ended {
+                            tracked.reported_conn_state = ended.clone();
+                            news.push(News::ConnState {
+                                id: id.clone(),
+                                state: ended.clone(),
+                            });
+                        }
+                    }
+                }
+                self.start_extra_reconnect_watcher(idx, false);
             } else {
                 let lingering: Vec<String> = self
                     .live
@@ -2434,29 +2596,47 @@ impl Sessions {
         self.hub.send_kill(id);
     }
 
+    /// Requests terminal `id` to resize to `cols` by `rows` on behalf of passive/owner layout
+    /// (`take = false`); non-owner (`Attach`/`Watch`) panels are ignored so passive layout never
+    /// steals PTY ownership.
+    pub fn resize(&mut self, id: &str, cols: u16, rows: u16) {
+        self.resize_with_take(id, cols, rows, false);
+    }
+
     /// Requests terminal `id` to resize to `cols` by `rows`; the new size arrives as
     /// [`News::Resized`].
     ///
     /// - Local/extra `Role::Own`: sends `resize` directly.
-    /// - Local/extra `Role::Attach`: sends `take` followed by `resize` on the FIFO IO worker so
-    ///   user resize takes ownership cleanly before resizing.
-    /// - Remote mux handles (Phase 1 `take`/`resize` unsupported) and `Role::Watch`: ignored.
-    pub fn resize(&mut self, id: &str, cols: u16, rows: u16) {
+    /// - Local/extra `Role::Attach`: sends `take` followed by `resize` ONLY when `take == true`
+    ///   (an explicit user resize); passive resizes (`take == false`) are dropped even if
+    ///   `wall-core` and `term-session` roles momentarily disagree.
+    /// - Remote mux handles (Phase 1 `take`/`resize` unsupported): ignored on passive resizes;
+    ///   surfaces one deduplicated user notice on explicit user resize (`take == true`).
+    /// - `Role::Watch`: always ignored.
+    pub fn resize_with_take(&mut self, id: &str, cols: u16, rows: u16, take: bool) {
         let Some(tracked) = self.live.get(id) else {
             return;
         };
         if matches!(tracked.origin, SessionOrigin::Remote { .. }) {
-            self.pending_news.push(News::Notice {
-                id: id.to_owned(),
-                message: "remote resize is not supported yet".to_owned(),
-            });
-            (self.wake)();
+            if take {
+                let already_queued = self
+                    .pending_news
+                    .iter()
+                    .any(|n| matches!(n, News::Notice { id: nid, .. } if nid == id));
+                if !already_queued {
+                    self.pending_news.push(News::Notice {
+                        id: id.to_owned(),
+                        message: "remote resize is not supported yet".to_owned(),
+                    });
+                    (self.wake)();
+                }
+            }
             return;
         }
         match tracked.session.role() {
             Role::Own => tracked.session.send_resize(cols, rows),
-            Role::Attach => tracked.session.send_take_and_resize(cols, rows),
-            Role::Watch => {}
+            Role::Attach if take => tracked.session.send_take_and_resize(cols, rows),
+            Role::Attach | Role::Watch => {}
         }
     }
 

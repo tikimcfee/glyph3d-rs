@@ -267,6 +267,10 @@ pub(crate) struct SessionShared {
     /// `true` while `Event::Reconnected` or `EVENT link { state: "live" }` has armed a return
     /// to `Live` that is still awaiting its authoritative `REPAINT`.
     pending_live: AtomicBool,
+    /// When `true` (e.g. local extra-ns `agents` / `gx-*` sessions), `Event::Closed` keeps the
+    /// panel mounted as a cleared dismissible `[exited]` card until explicit `removed+cleanup` or
+    /// user Dismiss (matching remote agents).
+    dismissible_on_close: AtomicBool,
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
@@ -513,6 +517,7 @@ impl TerminalSession {
             repaints_sent: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
+            dismissible_on_close: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -660,6 +665,15 @@ impl TerminalSession {
     /// `true` when the panel is connected (`PanelConnState::Live`) and not ended.
     pub fn is_live(&self) -> bool {
         self.meta.conn_state.is_live() && !self.is_ended()
+    }
+
+    /// Configures whether `Event::Closed` keeps this session mounted as a cleared dismissible
+    /// `[exited]` card (used for local `agents` extra-ns `gx-*` panels so process exit matches
+    /// remote agents until explicit cleanup).
+    pub fn set_dismissible_on_close(&self, yes: bool) {
+        self.shared
+            .dismissible_on_close
+            .store(yes, Ordering::Release);
     }
 
     /// `true` when a return-to-`Live` signal (`Event::Reconnected` or `EVENT link { state: "live" }`)
@@ -1305,6 +1319,7 @@ fn session_worker_loop(
                         // `Event::Closed` from bridge cleanup or `NO_TERMINAL` re-subscribe never
                         // downgrades `dismissible: true` to `false` and unmounts a kept card.
                         if !conn_state.is_ended() {
+                            let dismissible = shared.dismissible_on_close.load(Ordering::Acquire);
                             conn_state = PanelConnState::Ended {
                                 exit: exit_info.as_ref().map(|e| PanelExitInfo {
                                     code: e.code,
@@ -1312,8 +1327,21 @@ fn session_worker_loop(
                                 }),
                                 ended_at_ms: Some(epoch_now_ms()),
                                 ended_at_approx: false,
-                                dismissible: false,
+                                dismissible,
                             };
+                            if dismissible {
+                                clear_session_on_leave_live(
+                                    &vt_mutex,
+                                    &mut working_screen,
+                                    &theme,
+                                    &mut clear_awaits_frame,
+                                    &mut grow_repaint_due,
+                                    &mut viewing_scrollback,
+                                    &mut view_offset_zeroed,
+                                    &mut screen_cleared,
+                                    &mut cleared_for_delta,
+                                );
+                            }
                         }
                         meta_dirty = true;
                         coalescer.mark_immediate();
@@ -2337,6 +2365,7 @@ mod tests {
             repaints_sent: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
+            dismissible_on_close: AtomicBool::new(false),
         })
     }
 

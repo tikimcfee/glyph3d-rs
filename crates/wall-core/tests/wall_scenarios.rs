@@ -170,7 +170,7 @@ impl Harness {
                         self.wall
                             .terminal_appeared(TerminalAppeared::new(id, cols, rows));
                     }
-                    WallEffect::ResizeTerminal { id, cols, rows } => {
+                    WallEffect::ResizeTerminal { id, cols, rows, .. } => {
                         self.resizes.push((id.clone(), cols, rows));
                         if let Some(screen) = self.screens.get_mut(&id) {
                             screen.resize(cols as u16, rows as u16);
@@ -6976,7 +6976,7 @@ fn a_late_resize_answer_does_not_undo_a_newer_ask() {
             h.now_ms += 16.0;
             let _ = h.wall.tick(0.016, h.now_ms);
             for e in h.wall.drain_effects() {
-                if let WallEffect::ResizeTerminal { id, cols, rows } = e {
+                if let WallEffect::ResizeTerminal { id, cols, rows, .. } = e {
                     held.push((id, cols, rows));
                 }
             }
@@ -7879,6 +7879,11 @@ fn a_team_chips_hover_lets_go_and_stays_with_its_task() {
 #[test]
 fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     let mut h = Harness::new();
+    assert!(
+        h.wall.config().agent_teams,
+        "agentTeams defaults to true so newly spawned agents land in nested groups"
+    );
+    h.run_ok("wall.agents.teams off");
     let log = HistoryLog::default();
     h.wall.set_history(Box::new(log.clone()));
     for name in ["lead", "ui", "ui-helper", "solo"] {
@@ -8841,7 +8846,12 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     let (fs_cols, fs_rows) = fs_effs
         .iter()
         .find_map(|e| match e {
-            WallEffect::ResizeTerminal { id, cols, rows } if id == t1 => Some((*cols, *rows)),
+            WallEffect::ResizeTerminal {
+                id,
+                cols,
+                rows,
+                take: false,
+            } if id == t1 => Some((*cols, *rows)),
             _ => None,
         })
         .expect("entering fullscreen should resize live t1");
@@ -8883,7 +8893,8 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
             WallEffect::ResizeTerminal {
                 id,
                 cols: 80,
-                rows: 24
+                rows: 24,
+                take: false,
             } if id == t1
         )),
         "returning to Live must replay deferred fullscreen restore resize (80x24): {on_live:?}"
@@ -8921,7 +8932,12 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     let (new_cols, new_rows) = geom_live
         .iter()
         .find_map(|e| match e {
-            WallEffect::ResizeTerminal { id, cols, rows } if id == t1 => Some((*cols, *rows)),
+            WallEffect::ResizeTerminal {
+                id,
+                cols,
+                rows,
+                take: false,
+            } if id == t1 => Some((*cols, *rows)),
             _ => None,
         })
         .expect("returning to Live must replay deferred geometry resize");
@@ -9017,7 +9033,8 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
             WallEffect::ResizeTerminal {
                 id,
                 cols: 120,
-                rows: 40
+                rows: 40,
+                take: true,
             } if id == t1
         )),
         "explicit resize on Attach panel must ask host to take+resize: {effs:?}"
@@ -9237,7 +9254,8 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
             WallEffect::ResizeTerminal {
                 id,
                 cols: 100,
-                rows: 32
+                rows: 32,
+                take: true,
             } if id == "gx-agent"
         )),
         "explicit user resize must still emit ResizeTerminal for Attach pane: {user_effs:?}"
@@ -9327,7 +9345,8 @@ fn confirmed_take_resize_updates_durable_size_and_undo_history() {
             WallEffect::ResizeTerminal {
                 id: tid,
                 cols: 80,
-                rows: 24
+                rows: 24,
+                take: false,
             } if tid == id
         )),
         "undo after confirmed take+resize must restore prior durable size 80x24: {undo_effs:?}"
@@ -9395,5 +9414,102 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
     assert!(
         (pos_t2.x - 300.0).abs() < 1e-3,
         "cancel_pending_spawn_for must leave local spawn placement intact (got {pos_t2:?})"
+    );
+}
+
+#[test]
+fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group() {
+    use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+
+    let mut h = Harness::new();
+    assert!(h.wall.config().agent_teams);
+    let lead_id = "gx-lead";
+    let remote_sub_id = "peer-b/agents/agent-sub";
+    let remote_leaf_id = "peer-b/agents/agent-leaf";
+
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            dirs: Vec::new(),
+            agents: vec![
+                AgentRecord {
+                    name: "lead".into(),
+                    host: Some("host-a".into()),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "sub".into(),
+                    host: Some("peer-b".into()),
+                    parent: "lead@host-a".into(),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "leaf".into(),
+                    host: Some("peer-b".into()),
+                    parent: "sub@peer-b".into(),
+                    live: true,
+                    status: Some("processing".into()),
+                    ..AgentRecord::default()
+                },
+            ],
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(lead_id, 80, 24).with_role(PanelRole::Attach));
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(remote_sub_id, 80, 24).with_role(PanelRole::Attach),
+    );
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(PanelRole::Attach),
+    );
+    h.wall.drain_effects();
+
+    // Direct `<host>/agents/agent-<name>` ids are recognized by `title_parts` and land in their
+    // nested parent->child groups automatically because `agentTeams` defaults to true!
+    let sub_gid = h
+        .wall
+        .groups()
+        .group_of(remote_leaf_id)
+        .expect("leaf should be grouped under sub's team");
+    let lead_gid = h
+        .wall
+        .groups()
+        .group_of(lead_id)
+        .expect("lead should have outer team group");
+    assert_eq!(
+        h.wall.groups().parent_of(&sub_gid),
+        Some(lead_gid.as_str()),
+        "remote sub-team must nest inside local lead's team"
+    );
+
+    // Even when `remote_leaf_id` holds a dismissible `[exited]` card, `release_terminal`
+    // (called on `agent cleanup`) unmounts it, forgets it from the store, and cleans up its group.
+    h.wall.terminal_conn_state(
+        remote_leaf_id,
+        PanelConnState::Ended {
+            exit: Some(PanelExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+            ended_at_ms: Some(1_796_662_800_000),
+            ended_at_approx: false,
+            dismissible: true,
+        },
+    );
+    assert!(h.wall.release_terminal(remote_leaf_id));
+    assert!(h.wall.model().terminal(remote_leaf_id).is_none());
+    assert!(!h.wall.store().known_terminal_ids().contains(remote_leaf_id));
+    assert!(h.wall.release_terminal(remote_sub_id));
+    assert!(
+        h.wall.groups().group(&sub_gid).is_none(),
+        "empty nested sub-team group must collapse when its members are released"
     );
 }

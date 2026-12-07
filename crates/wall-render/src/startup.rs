@@ -6,7 +6,7 @@
 //! When enabled, each phase writes one line to stderr with wall-clock time since
 //! `process_start` (`t=+...ms`) and phase duration (`dt=...ms`) for spans.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 #[cfg(feature = "wgpu")]
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -180,11 +180,25 @@ impl PendingTermd {
         extra_namespaces: Vec<String>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::spawn_for_wall(ns, extra_namespaces, None, wake)
+    }
+
+    /// Connects to primary `ns` plus `extra_namespaces`, restoring ONLY those extra-namespace
+    /// (`agents`, etc.) terminals whose wall ids appear in `saved_ids` when `Some` (seeding any
+    /// other already-running extra terminals into `detached_raw_ids` so boot never floods the
+    /// canvas while newly spawned agents still appear automatically).
+    pub fn spawn_for_wall(
+        ns: String,
+        extra_namespaces: Vec<String>,
+        saved_ids: Option<BTreeSet<String>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("wall-termd-connect".to_string())
             .spawn(move || {
-                let res = connect_and_adopt(&ns, &extra_namespaces, wake.clone());
+                let res =
+                    connect_and_adopt(&ns, &extra_namespaces, saved_ids.as_ref(), wake.clone());
                 let _ = tx.send(res);
                 wake();
             });
@@ -200,6 +214,7 @@ impl PendingTermd {
 fn connect_and_adopt(
     ns: &str,
     extra_namespaces: &[String],
+    saved_ids: Option<&BTreeSet<String>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<TermdReady, String> {
     let mut sessions = {
@@ -209,7 +224,10 @@ fn connect_and_adopt(
     };
     let live_ids = {
         let _s = span("termd_list");
-        sessions.list().map_err(|e| e.to_string())?
+        match saved_ids {
+            Some(saved) => sessions.list_for_boot(saved).map_err(|e| e.to_string())?,
+            None => sessions.list().map_err(|e| e.to_string())?,
+        }
     };
     let mut adopted = Vec::with_capacity(live_ids.len());
     {

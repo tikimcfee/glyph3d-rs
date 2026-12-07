@@ -197,7 +197,7 @@ fn settle_resizes(wall: &mut Wall, fixtures: &mut [TermFixture]) {
             .drain_effects()
             .into_iter()
             .filter_map(|e| match e {
-                WallEffect::ResizeTerminal { id, cols, rows } => Some((id, cols, rows)),
+                WallEffect::ResizeTerminal { id, cols, rows, .. } => Some((id, cols, rows)),
                 _ => None,
             })
             .collect();

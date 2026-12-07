@@ -4820,6 +4820,7 @@ dependencies = [
  "smithay-clipboard",
  "term-cells",
  "term-session",
+ "termd-client",
  "wall-agents",
  "wall-control",
  "wall-core",

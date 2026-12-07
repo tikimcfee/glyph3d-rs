@@ -13,7 +13,8 @@ use agent_feed::{
 
 use super::projection::{project_agent_offers, project_fleet_panel_data, view_to_fleet_work};
 use super::reads::{run_view_bounded, ViewReadSpec};
-use super::worker::{WorkerEvent, WorkerMsg, WorkerState};
+use super::worker::{PublishedSnapBody, WorkerEvent, WorkerMsg, WorkerState};
+use super::{BusAgentChange, BusHostAlive};
 
 impl WorkerState {
     pub(super) fn dispatch_effect(&mut self, effect: ModelEffect) {
@@ -143,7 +144,13 @@ impl WorkerState {
             })
             .collect();
         self.last_known_model.retain(|k, _| live_keys.contains(k));
-        let body = (snap.host.clone(), snap.dirs.clone(), snap.agents.clone());
+        let body = PublishedSnapBody {
+            host: snap.host.clone(),
+            dirs: snap.dirs.clone(),
+            agents: snap.agents.clone(),
+            hosts: snap.hosts.clone(),
+            unreachable_hosts: snap.unreachable_hosts.clone(),
+        };
         let body_changed = self.snap_gen == 0 || self.last_published_body.as_ref() != Some(&body);
         if body_changed {
             self.snap_gen = self.snap_gen.saturating_add(1).max(1);
@@ -151,6 +158,40 @@ impl WorkerState {
         }
         snap.gen = self.snap_gen;
         (snap, body_changed)
+    }
+
+    fn effective_local_host(&self) -> String {
+        let from_view = local_host_of(&self.model.view);
+        if !from_view.is_empty() {
+            from_view.to_owned()
+        } else {
+            self.local_host.clone().unwrap_or_default()
+        }
+    }
+
+    fn flush_pending_bus_events(&mut self) -> bool {
+        if self.pending_unfiltered_changes.is_empty() && self.pending_unfiltered_alive.is_empty() {
+            return false;
+        }
+        let local_host = self.effective_local_host();
+        if local_host.is_empty() && !matches!(self.opts.host_filter, HostFilter::All) {
+            return false;
+        }
+        let changes: Vec<BusAgentChange> = std::mem::take(&mut self.pending_unfiltered_changes)
+            .into_iter()
+            .filter(|ev| self.opts.host_filter.includes(&ev.host, &local_host))
+            .collect();
+        let alives: Vec<BusHostAlive> = std::mem::take(&mut self.pending_unfiltered_alive)
+            .into_iter()
+            .filter(|ev| self.opts.host_filter.includes(&ev.host, &local_host))
+            .collect();
+        if changes.is_empty() && alives.is_empty() {
+            return false;
+        }
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        state.pending_agent_changes.extend(changes);
+        state.pending_host_alive.extend(alives);
+        true
     }
 
     /// Publish the latest projected snapshot and fleet work into `feed_state`, returning `true`
@@ -280,6 +321,8 @@ impl WorkerState {
         self.last_published_offers = None;
         self.last_published_work = None;
         self.last_published_panel_data = None;
+        self.pending_unfiltered_changes.clear();
+        self.pending_unfiltered_alive.clear();
         self.probing_local_host = false;
         self.local_only_view = false;
         self.awaiting_bus_connected = false;
@@ -566,6 +609,51 @@ impl WorkerState {
                     }
                 }
                 let mut should_wake = self.drain_model_messages();
+                let local_host = self.effective_local_host();
+                let need_local_host_for_filter =
+                    local_host.is_empty() && !matches!(self.opts.host_filter, HostFilter::All);
+                match &line {
+                    BusLine::Agent {
+                        host,
+                        agent,
+                        change,
+                        reason,
+                    } => {
+                        let ev = BusAgentChange {
+                            host: host.clone(),
+                            agent: agent.clone(),
+                            change: change.clone(),
+                            reason: reason.clone(),
+                        };
+                        if need_local_host_for_filter {
+                            self.pending_unfiltered_changes.push(ev);
+                        } else if self.opts.host_filter.includes(host, &local_host) {
+                            self.feed_state
+                                .lock()
+                                .expect("feed state mutex poisoned")
+                                .pending_agent_changes
+                                .push(ev);
+                            should_wake = true;
+                        }
+                    }
+                    BusLine::Alive { host, up } => {
+                        let ev = BusHostAlive {
+                            host: host.clone(),
+                            up: *up,
+                        };
+                        if need_local_host_for_filter {
+                            self.pending_unfiltered_alive.push(ev);
+                        } else if self.opts.host_filter.includes(host, &local_host) {
+                            self.feed_state
+                                .lock()
+                                .expect("feed state mutex poisoned")
+                                .pending_host_alive
+                                .push(ev);
+                            should_wake = true;
+                        }
+                    }
+                    _ => {}
+                }
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
@@ -581,6 +669,11 @@ impl WorkerState {
                         self.reconnect_delay = self.initial_backoff();
                         self.retry_read_at = None;
                         self.retry_read_delay = self.initial_backoff();
+                        self.feed_state
+                            .lock()
+                            .expect("feed state mutex poisoned")
+                            .pending_bus_connected = true;
+                        should_wake = true;
                     }
                     BusLine::Status(_) | BusLine::Agent { .. } | BusLine::Alive { .. } => {
                         if self.model.has_view {
@@ -711,6 +804,14 @@ impl WorkerState {
                                 follow_eff = Self::force_effect_fresh(follow_eff);
                             }
                             let mut should_wake = self.drain_model_messages();
+                            should_wake |= self.flush_pending_bus_events();
+                            if self.manager_cli.departed {
+                                self.feed_state
+                                    .lock()
+                                    .expect("feed state mutex poisoned")
+                                    .pending_departed_read = true;
+                                should_wake = true;
+                            }
                             should_wake |= self.publish_snapshot(true);
                             if had_sessions && self.active_want_sessions {
                                 self.sessions_loaded = true;
@@ -808,6 +909,16 @@ impl WorkerState {
                     self.retry_read_at = None;
                     self.retry_read_delay = self.initial_backoff();
                     let mut should_wake = self.drain_model_messages();
+                    should_wake |= self.flush_pending_bus_events();
+                    if self.manager_cli.departed
+                        && (is_all_slices(&read.slices) || read.slices.contains(&Slice::Agents))
+                    {
+                        self.feed_state
+                            .lock()
+                            .expect("feed state mutex poisoned")
+                            .pending_departed_read = true;
+                        should_wake = true;
+                    }
                     should_wake |= self.publish_snapshot(true);
                     if had_sessions && self.active_want_sessions {
                         self.sessions_loaded = true;
@@ -862,6 +973,14 @@ impl WorkerState {
                 let eff = self.model.host_read_done(&read, result, Utc::now());
                 if ok && self.model.has_view {
                     let mut should_wake = self.drain_model_messages();
+                    should_wake |= self.flush_pending_bus_events();
+                    if self.manager_cli.departed && read.departed {
+                        self.feed_state
+                            .lock()
+                            .expect("feed state mutex poisoned")
+                            .pending_departed_read = true;
+                        should_wake = true;
+                    }
                     should_wake |= self.publish_snapshot(false);
                     if had_sessions && self.active_want_sessions {
                         self.sessions_loaded = true;

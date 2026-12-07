@@ -21,8 +21,9 @@ use wall_render::style::WallStyle;
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;
 use super::{
-    epoch_now_ms, frame::RenderIds, map_panel_role, panel_pad, restored_remote_failure_state, App,
-    Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
+    epoch_now_ms, frame::RenderIds, is_local_agent_panel_id, map_panel_role, panel_pad,
+    preserved_live_ids, restored_local_exited_appeared, restored_remote_failure_state, App, Gfx,
+    Terminals, Wake, WORLD_CELL_HEIGHT,
 };
 
 /// A daemon answers on the wall's namespace again (one the passive watcher found, or the
@@ -45,13 +46,15 @@ pub(super) fn adopt_returned_termd(
         epoch_now_ms(),
     );
     wall.dismiss_termd_lost();
-    if !live_ids.is_empty() {
-        wall.set_live_terminals(&live_ids);
+    let preserve_ids = preserved_live_ids(wall, &live_ids);
+    if !preserve_ids.is_empty() {
+        wall.set_live_terminals(&preserve_ids);
     }
-    let keep_render_ids: Vec<String> = live_ids
+    let keep_render_ids: Vec<String> = preserve_ids
         .iter()
         .cloned()
         .chain(sessions.ids().map(str::to_owned))
+        .chain(wall.model().order().iter().cloned())
         .collect();
     render_ids.retain_live(&keep_render_ids, renderer);
     for id in &live_ids {
@@ -215,16 +218,18 @@ impl App {
             }
         });
         // Start `g3d-termd` connect/spawn/list/adopt off the window thread right away so it
-        // overlaps macOS AppKit window creation and never blocks Frame 1.
+        // overlaps macOS AppKit window creation and never blocks Frame 1. Peek saved terminal ids
+        // so boot restores only previously-open `agents`-ns panels instead of adopting every agent.
+        let store = store_dir();
         let pending_termd = opts.namespace.as_ref().map(|ns| {
-            wall_render::startup::PendingTermd::spawn_with_extra(
+            let saved_ids = wall_core::store::WallStore::open(&store, ns).known_terminal_ids();
+            wall_render::startup::PendingTermd::spawn_for_wall(
                 ns.clone(),
                 opts.extra_namespaces.clone(),
+                Some(saved_ids),
                 session_wake.clone(),
             )
         });
-
-        let store = store_dir();
         let window = {
             let _s = wall_render::startup::span("window_create");
             let (win_attrs, restore_fullscreen) =
@@ -504,6 +509,33 @@ impl App {
                     }
                     appeared_list.push(appeared);
                 }
+                let restore_now_ms = epoch_now_ms();
+                // Preserve saved local `agents` extra-ns panels (`gx-*` / `agents/agent-*`) whose
+                // PTY is not currently running at boot: include them in `live_ids` so `store.prune`
+                // never drops their layout/group, and mount them as dismissible `[exited]` cards
+                // until explicit cleanup seed, resume, or user Dismiss (matching saved remote cards).
+                let saved_local_agent_ids: Vec<String> = self
+                    .wall
+                    .as_ref()
+                    .map(|w| {
+                        w.store()
+                            .known_terminal_ids()
+                            .into_iter()
+                            .filter(|id| {
+                                is_local_agent_panel_id(id)
+                                    && !live_ids.iter().any(|live| live == id)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for local_id in &saved_local_agent_ids {
+                    live_ids.push(local_id.clone());
+                    appeared_list.push(restored_local_exited_appeared(
+                        local_id,
+                        &ready.sessions,
+                        restore_now_ms,
+                    ));
+                }
                 // Restore any saved remote `<host>/<ns>/<terminal>` panels non-blockingly through
                 // the single-flight mux bridge. Always include saved remote ids in `live_ids` so
                 // `store.prune` never deletes saved positions, names, or groups while the bridge is
@@ -519,7 +551,6 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
-                let restore_now_ms = epoch_now_ms();
                 if !saved_remote_ids.is_empty() {
                     self.ensure_mux_discovered();
                 }

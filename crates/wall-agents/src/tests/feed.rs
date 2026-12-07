@@ -2146,3 +2146,208 @@ fn completing_read_joins_thread_deterministically_even_when_teardown_lags_notify
     );
     agents.shutdown();
 }
+
+/// Explicit `BusEvent::Agent` (`spawned`, `removed` with `cleanup`/`failed_spawn`/`replaced`) and
+/// `BusEvent::Alive` (`up: false`/`up: true`) lines from `agent events` are plumbed verbatim out
+/// of `WallAgents::drain_agent_changes` / `drain_host_alive` (and respect `host_filter`).
+#[test]
+fn explicit_agent_change_and_alive_events_are_plumbed_through_wall_agents() {
+    let scratch = Scratch::new("explicit-bus-events");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let events = scratch.0.join("events.jsonl");
+
+    fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+    fs::write(
+        &events,
+        concat!(
+            "{\"kind\":\"connected\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"peer-b\",\"agent\":\"worker\",\"change\":\"spawned\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"peer-b\",\"agent\":\"worker\",\"change\":\"removed\",\"reason\":\"replaced\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"peer-b\",\"agent\":\"worker\",\"change\":\"spawned\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"peer-b\",\"agent\":\"boom\",\"change\":\"removed\",\"reason\":\"failed_spawn\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"laptop-2\",\"agent\":\"coder\",\"change\":\"removed\",\"reason\":\"cleanup\"}\n",
+            "{\"kind\":\"alive\",\"host\":\"peer-b\",\"up\":false}\n",
+            "{\"kind\":\"alive\",\"host\":\"peer-b\",\"up\":true}\n",
+        ),
+    )
+    .unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{}' ;;\n\
+               events) exec tail -n +1 -f '{}' ;;\n\
+             esac\n",
+            view_agents.display(),
+            events.display(),
+        ),
+    );
+
+    let mut wall = Wall::in_memory(RulesOptions::default());
+    let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
+    assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+
+    let mut seen_changes = Vec::new();
+    let mut seen_alive = Vec::new();
+    let mut saw_connected = false;
+    let mut saw_departed_read = false;
+    assert!(
+        wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            seen_changes.extend(agents.drain_agent_changes());
+            seen_alive.extend(agents.drain_host_alive());
+            saw_connected |= agents.take_bus_connected();
+            saw_departed_read |= agents.take_departed_read();
+            seen_changes.len() >= 5 && seen_alive.len() >= 2 && saw_connected && saw_departed_read
+        }),
+        "expected 5 agent change events, 2 alive events, connected & departed_read; got changes={seen_changes:?} alive={seen_alive:?} connected={saw_connected} dep={saw_departed_read}"
+    );
+    assert_eq!(
+        seen_changes,
+        vec![
+            crate::BusAgentChange {
+                host: "peer-b".into(),
+                agent: "worker".into(),
+                change: "spawned".into(),
+                reason: String::new(),
+            },
+            crate::BusAgentChange {
+                host: "peer-b".into(),
+                agent: "worker".into(),
+                change: "removed".into(),
+                reason: "replaced".into(),
+            },
+            crate::BusAgentChange {
+                host: "peer-b".into(),
+                agent: "worker".into(),
+                change: "spawned".into(),
+                reason: String::new(),
+            },
+            crate::BusAgentChange {
+                host: "peer-b".into(),
+                agent: "boom".into(),
+                change: "removed".into(),
+                reason: "failed_spawn".into(),
+            },
+            crate::BusAgentChange {
+                host: "laptop-2".into(),
+                agent: "coder".into(),
+                change: "removed".into(),
+                reason: "cleanup".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        seen_alive,
+        vec![
+            crate::BusHostAlive {
+                host: "peer-b".into(),
+                up: false,
+            },
+            crate::BusHostAlive {
+                host: "peer-b".into(),
+                up: true,
+            },
+        ]
+    );
+    agents.shutdown();
+}
+
+/// Under `HostFilter::LocalOnly` / `HostFilter::Only`, events that arrive before `local_host` is
+/// populated in `model.view` must be buffered (never dropped) and flushed once the view read
+/// supplies `local_host`, while projecting real departed `ended_at` timestamps onto `AgentRecord`.
+#[test]
+fn bus_events_before_local_host_known_are_buffered_and_ended_at_is_projected() {
+    let scratch = Scratch::new("buf-early-events");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let events = scratch.0.join("events.jsonl");
+
+    fs::write(
+        &view_agents,
+        serde_json::json!({
+            "at": "2026-12-07T10:00:00Z",
+            "host": "laptop-2",
+            "hosts": [{
+                "host": "laptop-2",
+                "local": true,
+                "reachable": true,
+                "slices": ["agents"],
+                "agents": [{
+                    "name": "cleaned",
+                    "backend": "claude",
+                    "session": "cleaned",
+                    "namespace": "agents",
+                    "created_at": "2026-12-07T08:00:00Z",
+                    "ended_at": "2026-12-07T09:30:00Z",
+                    "live": false,
+                    "attached": false,
+                    "status": "ended",
+                    "end_reason": "cleanup"
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &events,
+        concat!(
+            "{\"kind\":\"connected\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"laptop-2\",\"agent\":\"fresh\",\"change\":\"spawned\"}\n",
+            "{\"kind\":\"agent\",\"host\":\"unlisted-host\",\"agent\":\"ignored\",\"change\":\"spawned\"}\n",
+        ),
+    )
+    .unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{}' ;;\n\
+               events) exec tail -n +1 -f '{}' ;;\n\
+             esac\n",
+            view_agents.display(),
+            events.display(),
+        ),
+    );
+
+    let mut wall = Wall::in_memory(RulesOptions::default());
+    let mut opts = fast_fleet_options(&stub);
+    opts.host_filter = HostFilter::LocalOnly;
+    let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
+    assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
+
+    let mut seen_changes = Vec::new();
+    assert!(
+        wait_until(STUB_WAIT, || {
+            let _ = agents.pump(&mut wall, 0.0);
+            seen_changes.extend(agents.drain_agent_changes());
+            !seen_changes.is_empty() && wall.bus_snapshot().is_some()
+        }),
+        "expected buffered local spawned event and departed snapshot, got {seen_changes:?}"
+    );
+    assert_eq!(
+        seen_changes,
+        vec![crate::BusAgentChange {
+            host: "laptop-2".into(),
+            agent: "fresh".into(),
+            change: "spawned".into(),
+            reason: String::new(),
+        }],
+        "local event must be delivered after local_host discovery while unlisted host stays filtered"
+    );
+    let snap = wall.bus_snapshot().expect("bus snapshot");
+    let cleaned = snap
+        .agents
+        .iter()
+        .find(|a| a.name == "cleaned")
+        .expect("departed agent row");
+    assert!(!cleaned.live);
+    assert_eq!(cleaned.ended_at, "2026-12-07T09:30:00Z");
+    agents.shutdown();
+}

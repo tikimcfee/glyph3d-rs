@@ -1,18 +1,644 @@
 //! The per-wake pump: terminal news, termd state and the agent feeds into the wall.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use term_cells::Screen;
+use wall_agents::{BusAgentChange, BusHostAlive};
+use wall_core::bus::AgentsSnapshot;
 use wall_core::status::TermdState;
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
 
-use term_session::News;
+use term_session::{News, Sessions};
 
 use super::{
     epoch_now_ms,
     lifecycle::{adopt_returned_termd, revive_gone_termd},
-    map_panel_role, restored_remote_failure_state, App, Terminals,
+    local_agent_panel_id, map_panel_role, restored_remote_failure_state, App,
+    PendingRemoteFallback, Terminals,
 };
+
+/// Tracks fleet host reachability, initial/reconnect/host-back seed gates, and early events
+/// drained before `local_host` is known.
+///
+/// Zero heuristics:
+/// - Live auto-open and panel release are driven strictly by explicit `BusEvent::Agent`
+///   (`BusAgentChange`) events (`spawned`, `removed` + `cleanup` / `failed_spawn` / `replaced`).
+/// - Routine snapshots NEVER release panels (neither by absence nor by `agent-manager-core`'s
+///   in-place `live = false` flip on `removed(replaced)`).
+/// - ONLY explicit departed rows (`!a.live && !a.ended_at.is_empty()` from a `--departed` read)
+///   during an initial connect seed, a `BusLine::Connected` reconnect seed, or a host-back seed
+///   release panels whose agents were cleaned up while the wall was off or disconnected.
+#[derive(Default, Debug)]
+pub(super) struct FleetHostSync {
+    down_hosts: BTreeSet<String>,
+    seeded_hosts: BTreeSet<String>,
+    has_connected_once: bool,
+    was_stale: bool,
+    probed_reconnect: bool,
+    last_seen_gen: u64,
+    pending_full_seed_gen: Option<u64>,
+    pending_host_seed_gen: BTreeMap<String, u64>,
+    deferred_changes: Vec<BusAgentChange>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct AgentChangeActions {
+    auto_attach_remote: Vec<String>,
+    /// `(remote_id, restored)`: `restored == true` when replacing a pending boot restore present
+    /// in `WallStore` before it has mounted in `WallModel`.
+    replace_remote: Vec<(String, bool)>,
+    reattach_local: Vec<String>,
+    allow_local_appear: Vec<String>,
+    release_cleaned_up: Vec<String>,
+    close_failed_spawn: Vec<String>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FleetLivenessActions {
+    probe_alive: bool,
+    release_cleaned_up: Vec<String>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FleetPumpResult {
+    mutated: bool,
+    probe_alive: bool,
+}
+
+struct FleetPumpInput<'a> {
+    snap: Option<&'a AgentsSnapshot>,
+    stale: bool,
+    bus_connected: bool,
+    fresh_departed_read: bool,
+    agent_changes: Vec<BusAgentChange>,
+    alive_events: &'a [BusHostAlive],
+}
+
+fn canonical_agent_target(name: &str, host: &str) -> String {
+    format!("{name}@{host}")
+}
+
+fn agent_identity_of_panel(panel_id: &str, local_host: &str) -> Option<(String, String)> {
+    if let Some(name) = panel_id
+        .strip_prefix("gx-")
+        .or_else(|| panel_id.strip_prefix("agents/agent-"))
+        .filter(|s| !s.is_empty())
+    {
+        if !local_host.is_empty() {
+            return Some((name.to_owned(), local_host.to_owned()));
+        }
+        return None;
+    }
+    let (host, ns, term) = wall_core::conn::parse_remote_terminal_id(panel_id)?;
+    if ns == "agents" {
+        if let Some(name) = term.strip_prefix("agent-").filter(|s| !s.is_empty()) {
+            return Some((name.to_owned(), host.to_owned()));
+        }
+    }
+    None
+}
+
+fn has_non_empty_err(err: Option<&str>) -> bool {
+    err.is_some_and(|s| !s.trim().is_empty())
+}
+
+fn push_unique(list: &mut Vec<String>, id: String) {
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
+fn push_unique_replace(list: &mut Vec<(String, bool)>, id: String, restored: bool) {
+    if let Some(existing) = list.iter_mut().find(|(k, _)| k == &id) {
+        existing.1 |= restored;
+    } else {
+        list.push((id, restored));
+    }
+}
+
+/// Maps explicit `BusEvent::Agent` lifecycle events onto panel actions with zero heuristics:
+/// - Events arriving before `local_host` is known are buffered in `sync.deferred_changes` and
+///   flushed in order as soon as `local_host` arrives (never dropped).
+/// - `change == "spawned"`: remote agents auto-open (or swap in place when already in `WallModel`,
+///   `WallStore`, or `pending_remote_attaches`); local agents reattach/swap in place (or clear any
+///   stale detach mark via `allow_local_appear` so `status_follow` opens/swaps them when termd
+///   publishes `agent-<name>`).
+/// - `change == "removed"` + `reason == "cleanup"`: release the panel, pending attach, and
+///   store/group entry on every host (local and remote, including kept `[exited]` cards).
+/// - `change == "removed"` + `reason == "failed_spawn"`: cancel/close the pending or mounted
+///   panel on every host.
+/// - `change == "removed"` + `reason == "replaced"`: swap in place (keep panel, store, and group
+///   untouched for the incoming `spawned` run, even across separate pumps).
+fn plan_agent_change_events(
+    wall: &Wall,
+    local_host: &str,
+    sync: &mut FleetHostSync,
+    pending_remote_attaches: &HashMap<String, PendingRemoteFallback>,
+    changes: Vec<BusAgentChange>,
+) -> AgentChangeActions {
+    let mut actions = AgentChangeActions::default();
+    if local_host.is_empty() {
+        sync.deferred_changes.extend(changes);
+        return actions;
+    }
+    let known_store = wall.store().known_terminal_ids();
+    let ordered = std::mem::take(&mut sync.deferred_changes)
+        .into_iter()
+        .chain(changes);
+    for ev in ordered {
+        if ev.host.is_empty() || ev.agent.is_empty() {
+            continue;
+        }
+        let is_local = ev.host == local_host;
+        let panel_id = if is_local {
+            local_agent_panel_id(&ev.agent)
+        } else {
+            format!("{}/agents/agent-{}", ev.host, ev.agent)
+        };
+        let in_model = wall.model().terminal(&panel_id).is_some();
+        let in_store = known_store.contains(&panel_id);
+        match ev.change.as_str() {
+            "spawned" => {
+                actions.release_cleaned_up.retain(|x| x != &panel_id);
+                actions.close_failed_spawn.retain(|x| x != &panel_id);
+                if is_local {
+                    if in_model || in_store {
+                        push_unique(&mut actions.reattach_local, panel_id);
+                    } else {
+                        push_unique(&mut actions.allow_local_appear, panel_id);
+                    }
+                } else if in_model {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    push_unique_replace(&mut actions.replace_remote, panel_id, false);
+                } else if in_store {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    push_unique_replace(&mut actions.replace_remote, panel_id, true);
+                } else if pending_remote_attaches.contains_key(&panel_id) {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    push_unique_replace(&mut actions.replace_remote, panel_id, false);
+                } else {
+                    push_unique(&mut actions.auto_attach_remote, panel_id);
+                }
+            }
+            "removed" => match ev.reason.as_str() {
+                "cleanup" => {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    actions.replace_remote.retain(|(x, _)| x != &panel_id);
+                    actions.reattach_local.retain(|x| x != &panel_id);
+                    actions.allow_local_appear.retain(|x| x != &panel_id);
+                    push_unique(&mut actions.release_cleaned_up, panel_id);
+                }
+                "failed_spawn" => {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    actions.replace_remote.retain(|(x, _)| x != &panel_id);
+                    actions.reattach_local.retain(|x| x != &panel_id);
+                    actions.allow_local_appear.retain(|x| x != &panel_id);
+                    push_unique(&mut actions.close_failed_spawn, panel_id);
+                }
+                "replaced" => {
+                    // Resume or revive closed the old run before opening the next: keep panel,
+                    // position, and group in place for the incoming `spawned` event.
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Reconciles explicit `BusLine::Connected`, `BusEvent::Alive` host transitions, and seed
+/// snapshots:
+/// - Fires a single deduplicated `probe_alive` when a down host returns online or the bus
+///   reconnects after an outage.
+/// - Seeds departed agents ONLY on initial host connect, `BusLine::Connected` reconnect, or
+///   host-back recovery, and ONLY from explicit departed rows (`!a.live && !a.ended_at.is_empty()`)
+///   returned by a `--departed` read on a healthy, error-free host.
+/// - NEVER acts on routine snapshots, absence, or `agent-manager-core`'s in-place `live = false`
+///   flip (which leaves `ended_at` empty on `removed(replaced)`).
+fn reconcile_fleet_liveness(
+    wall: &Wall,
+    sync: &mut FleetHostSync,
+    snap: Option<&AgentsSnapshot>,
+    stale: bool,
+    bus_connected: bool,
+    fresh_departed_read: bool,
+    alive_events: &[BusHostAlive],
+) -> FleetLivenessActions {
+    let mut actions = FleetLivenessActions::default();
+
+    if bus_connected {
+        if sync.has_connected_once {
+            actions.probe_alive = true;
+            sync.probed_reconnect = true;
+            sync.pending_full_seed_gen = Some(sync.last_seen_gen);
+        } else {
+            sync.has_connected_once = true;
+        }
+    }
+
+    for ev in alive_events {
+        if ev.host.is_empty() {
+            continue;
+        }
+        if ev.up {
+            if sync.down_hosts.remove(&ev.host) {
+                actions.probe_alive = true;
+                sync.pending_host_seed_gen
+                    .insert(ev.host.clone(), sync.last_seen_gen);
+            }
+        } else {
+            sync.down_hosts.insert(ev.host.clone());
+            sync.pending_host_seed_gen.remove(&ev.host);
+        }
+    }
+
+    if stale {
+        sync.was_stale = true;
+        return actions;
+    }
+    if sync.was_stale {
+        sync.was_stale = false;
+        if !std::mem::take(&mut sync.probed_reconnect) {
+            actions.probe_alive = true;
+        }
+    } else {
+        sync.probed_reconnect = false;
+    }
+
+    let Some(snap) = snap else {
+        return actions;
+    };
+    sync.has_connected_once = true;
+    let local_host = snap.host.as_deref().unwrap_or("");
+    let mut known_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut errored_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut unreachable_in_snap: BTreeSet<String> = BTreeSet::new();
+
+    if !local_host.is_empty() {
+        known_hosts.insert(local_host.to_owned());
+    }
+    for u in &snap.unreachable_hosts {
+        if !u.host.is_empty() {
+            known_hosts.insert(u.host.clone());
+            errored_hosts.insert(u.host.clone());
+            unreachable_in_snap.insert(u.host.clone());
+        }
+    }
+    for h in &snap.hosts {
+        if h.host.is_empty() {
+            continue;
+        }
+        known_hosts.insert(h.host.clone());
+        if !h.reachable {
+            errored_hosts.insert(h.host.clone());
+            unreachable_in_snap.insert(h.host.clone());
+        } else if has_non_empty_err(h.error.as_deref()) {
+            errored_hosts.insert(h.host.clone());
+        }
+    }
+    for a in &snap.agents {
+        let host = a.host.as_deref().unwrap_or(local_host);
+        if host.is_empty() {
+            continue;
+        }
+        known_hosts.insert(host.to_owned());
+        if !a.host_reachable {
+            errored_hosts.insert(host.to_owned());
+            unreachable_in_snap.insert(host.to_owned());
+        } else if has_non_empty_err(a.host_error.as_deref()) {
+            errored_hosts.insert(host.to_owned());
+        }
+    }
+
+    // Do not re-mark a host down from a stale pre-read snapshot while `BusHostAlive { up: true }`
+    // already brought it back and armed its host-back seed (avoids probing twice).
+    for host in &unreachable_in_snap {
+        if !sync.pending_host_seed_gen.contains_key(host) {
+            sync.down_hosts.insert(host.clone());
+        }
+    }
+
+    let healthy_reachable: BTreeSet<String> = known_hosts
+        .iter()
+        .filter(|h| !errored_hosts.contains(h.as_str()))
+        .cloned()
+        .collect();
+
+    let mut seed_hosts: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(armed_gen) = sync.pending_full_seed_gen {
+        if snap.gen != armed_gen || fresh_departed_read {
+            seed_hosts.extend(healthy_reachable.iter().cloned());
+            sync.pending_full_seed_gen = None;
+        }
+    }
+
+    for host in &healthy_reachable {
+        if sync.down_hosts.remove(host) {
+            actions.probe_alive = true;
+            seed_hosts.insert(host.clone());
+        }
+        if sync.seeded_hosts.insert(host.clone()) {
+            seed_hosts.insert(host.clone());
+        }
+        if let Some(&armed_gen) = sync.pending_host_seed_gen.get(host) {
+            if snap.gen != armed_gen || fresh_departed_read {
+                seed_hosts.insert(host.clone());
+                sync.pending_host_seed_gen.remove(host);
+            }
+        }
+    }
+
+    sync.last_seen_gen = snap.gen;
+
+    if seed_hosts.is_empty() {
+        return actions;
+    }
+
+    // Explicit departed seed (connect / BusConnected reconnect / host-back ONLY):
+    // requires BOTH `!a.live` AND non-empty `a.ended_at` from a real `--departed` read so
+    // `agent-manager-core`'s in-place `live = false` flip on `removed(replaced)` can never release
+    // a panel.
+    let mut live_on_seed: BTreeSet<String> = BTreeSet::new();
+    let mut departed_with_ended_at: BTreeSet<String> = BTreeSet::new();
+    for a in &snap.agents {
+        let host = a.host.as_deref().unwrap_or(local_host);
+        if host.is_empty() || !seed_hosts.contains(host) {
+            continue;
+        }
+        let target = canonical_agent_target(&a.name, host);
+        if a.live {
+            live_on_seed.insert(target);
+        } else if !a.ended_at.trim().is_empty() {
+            departed_with_ended_at.insert(target);
+        }
+    }
+
+    let mut candidate_panels: BTreeSet<String> = wall.model().order().iter().cloned().collect();
+    candidate_panels.extend(wall.store().known_terminal_ids());
+    for panel_id in &candidate_panels {
+        let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
+            continue;
+        };
+        if !seed_hosts.contains(&host) {
+            continue;
+        }
+        let target = canonical_agent_target(&name, &host);
+        if departed_with_ended_at.contains(&target) && !live_on_seed.contains(&target) {
+            push_unique(&mut actions.release_cleaned_up, panel_id.clone());
+        }
+    }
+
+    actions
+}
+
+/// Applies completed remote attach items onto `wall` (swapping in place if already mounted, else
+/// mounting as `adopted` or `new`), clearing any remembered unlinked fallback entry.
+fn apply_remote_attached_items(
+    wall: &mut Wall,
+    sessions: &Sessions,
+    pending_remote_attaches: &mut HashMap<String, PendingRemoteFallback>,
+    items: Vec<RemoteAttachedItem>,
+) -> bool {
+    let mut any = false;
+    for item in items {
+        pending_remote_attaches.remove(&item.id);
+        if wall.model().terminal(&item.id).is_some() {
+            wall.terminal_role(&item.id, map_panel_role(item.role));
+            wall.terminal_conn_state(&item.id, item.conn_state);
+            wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
+        } else {
+            let mut appeared = if item.restored {
+                TerminalAppeared::adopted(
+                    item.id.clone(),
+                    u32::from(item.cols),
+                    u32::from(item.rows),
+                )
+            } else {
+                TerminalAppeared::new(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
+            }
+            .with_conn_state(item.conn_state)
+            .with_role(map_panel_role(item.role));
+            if let Some(title) = sessions.default_title_for(&item.id) {
+                appeared = appeared.with_title(title);
+            }
+            wall.terminal_appeared(appeared);
+        }
+        any = true;
+    }
+    any
+}
+
+/// Drains externally appeared terminals from `sessions` (including resumed local `[exited]` cards
+/// discovered via `agents` termd `status_follow`) and adopts/swaps them onto `wall`.
+fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
+    let mut any = false;
+    for id in sessions.take_external_appeared() {
+        match sessions.adopt(&id) {
+            Ok((cols, rows)) => {
+                if wall.model().terminal(&id).is_some() {
+                    // Swap in place (e.g. local `gx-*` `[exited]` card resumed/revived)
+                    // without disturbing its canvas position or group cell.
+                    if let Some(role) = sessions.role(&id) {
+                        wall.terminal_role(&id, map_panel_role(role));
+                    }
+                    if let Some(state) = sessions.conn_state(&id) {
+                        wall.terminal_conn_state(&id, state.clone());
+                    }
+                    wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
+                } else {
+                    let mut appeared =
+                        TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
+                    if let Some(title) = sessions.default_title_for(&id) {
+                        appeared = appeared.with_title(title);
+                    }
+                    if let Some(state) = sessions.conn_state(&id) {
+                        appeared = appeared.with_conn_state(state.clone());
+                    }
+                    if let Some(role) = sessions.role(&id) {
+                        appeared = appeared.with_role(map_panel_role(role));
+                    }
+                    wall.terminal_appeared(appeared);
+                }
+                any = true;
+            }
+            Err(e) => log::error!("{e}"),
+        }
+    }
+    any
+}
+
+/// Executes one fleet lifecycle pump step against `wall` and `sessions` (shared directly between
+/// [`App::pump`] and multi-pump integration tests).
+fn apply_fleet_lifecycle_pump(
+    wall: &mut Wall,
+    mut sessions: Option<&mut Sessions>,
+    fleet_sync: &mut FleetHostSync,
+    pending_remote_attaches: &mut HashMap<String, PendingRemoteFallback>,
+    input: FleetPumpInput<'_>,
+    mut on_unmounted: impl FnMut(&str),
+) -> FleetPumpResult {
+    let mut out = FleetPumpResult::default();
+    let local_host = input.snap.and_then(|s| s.host.as_deref()).unwrap_or("");
+
+    let change_actions = plan_agent_change_events(
+        wall,
+        local_host,
+        fleet_sync,
+        pending_remote_attaches,
+        input.agent_changes,
+    );
+    let liveness_actions = reconcile_fleet_liveness(
+        wall,
+        fleet_sync,
+        input.snap,
+        input.stale,
+        input.bus_connected,
+        input.fresh_departed_read,
+        input.alive_events,
+    );
+
+    if liveness_actions.probe_alive {
+        out.probe_alive = true;
+        if let Some(sessions) = sessions.as_deref() {
+            sessions.probe_with_reason(Some("alive"));
+        }
+    }
+
+    let spawned_now: BTreeSet<String> = change_actions
+        .auto_attach_remote
+        .iter()
+        .chain(change_actions.replace_remote.iter().map(|(id, _)| id))
+        .chain(change_actions.reattach_local.iter())
+        .chain(change_actions.allow_local_appear.iter())
+        .cloned()
+        .collect();
+
+    // Unconditionally cancel pending attaches, named spawn metadata, and in-flight mux subscribes
+    // for BOTH `cleanup` and `failed_spawn` — even when `release_terminal` returns `false` because
+    // the remote panel had not mounted yet (preventing a late `RemoteAttached` ghost panel).
+    for id in change_actions
+        .release_cleaned_up
+        .into_iter()
+        .chain(
+            liveness_actions
+                .release_cleaned_up
+                .into_iter()
+                .filter(|id| !spawned_now.contains(id)),
+        )
+        .chain(change_actions.close_failed_spawn)
+    {
+        pending_remote_attaches.remove(&id);
+        wall.cancel_pending_spawn_for(&id);
+        if let Some(sessions) = sessions.as_deref_mut() {
+            sessions.dismiss(&id);
+        }
+        if wall.release_terminal(&id) {
+            on_unmounted(&id);
+            out.mutated = true;
+        }
+    }
+
+    for (remote_id, restored) in change_actions.replace_remote {
+        if let Some(sessions) = sessions.as_deref_mut() {
+            match sessions.replace_remote(&remote_id, restored) {
+                Ok(term_session::RemoteAttachOutcome::Attached {
+                    cols,
+                    rows,
+                    conn_state,
+                    role,
+                }) => {
+                    if wall.model().terminal(&remote_id).is_some() {
+                        wall.terminal_role(&remote_id, map_panel_role(role));
+                        wall.terminal_conn_state(&remote_id, conn_state);
+                        wall.terminal_resized(&remote_id, u32::from(cols), u32::from(rows));
+                    } else {
+                        let mut appeared = if restored {
+                            TerminalAppeared::adopted(
+                                remote_id.clone(),
+                                u32::from(cols),
+                                u32::from(rows),
+                            )
+                        } else {
+                            TerminalAppeared::new(
+                                remote_id.clone(),
+                                u32::from(cols),
+                                u32::from(rows),
+                            )
+                        }
+                        .with_conn_state(conn_state)
+                        .with_role(map_panel_role(role));
+                        if let Some(title) = sessions.default_title_for(&remote_id) {
+                            appeared = appeared.with_title(title);
+                        }
+                        wall.terminal_appeared(appeared);
+                    }
+                    out.mutated = true;
+                }
+                Ok(term_session::RemoteAttachOutcome::Pending) => {}
+                Err(err) => {
+                    log::warn!("could not replace remote agent {remote_id}: {err}");
+                }
+            }
+        }
+    }
+
+    for local_id in change_actions.reattach_local {
+        if let Some(sessions) = sessions.as_deref_mut() {
+            match sessions.reattach(&local_id) {
+                Ok((cols, rows)) => {
+                    if wall.model().terminal(&local_id).is_some() {
+                        if let Some(role) = sessions.role(&local_id) {
+                            wall.terminal_role(&local_id, map_panel_role(role));
+                        }
+                        if let Some(state) = sessions.conn_state(&local_id) {
+                            wall.terminal_conn_state(&local_id, state.clone());
+                        }
+                        wall.terminal_resized(&local_id, u32::from(cols), u32::from(rows));
+                    } else {
+                        let mut appeared = TerminalAppeared::adopted(
+                            local_id.clone(),
+                            u32::from(cols),
+                            u32::from(rows),
+                        );
+                        if let Some(title) = sessions.default_title_for(&local_id) {
+                            appeared = appeared.with_title(title);
+                        }
+                        if let Some(state) = sessions.conn_state(&local_id) {
+                            appeared = appeared.with_conn_state(state.clone());
+                        }
+                        if let Some(role) = sessions.role(&local_id) {
+                            appeared = appeared.with_role(map_panel_role(role));
+                        }
+                        wall.terminal_appeared(appeared);
+                    }
+                    out.mutated = true;
+                }
+                Err(_) => {
+                    // Bus `spawned` beat `agents` termd creating `agent-<name>`: ensure the raw id
+                    // is not blocked in `detached_raw_ids` so `status_follow` adopts/swaps it in
+                    // place as soon as the PTY appears.
+                    sessions.allow_extra_appear(&local_id);
+                }
+            }
+        }
+    }
+
+    for local_id in change_actions.allow_local_appear {
+        if let Some(sessions) = sessions.as_deref_mut() {
+            sessions.allow_extra_appear(&local_id);
+        }
+    }
+
+    for remote_id in change_actions.auto_attach_remote {
+        let _ = wall.attach_terminal(&remote_id);
+        out.mutated = true;
+    }
+
+    out
+}
 
 struct RemoteAttachedItem {
     id: String,
@@ -128,6 +754,10 @@ fn apply_session_news<'a>(
                 out.ended_any = true;
             }
             News::Ended { id } => {
+                // `g3d-termd` `Ended` means the program exited (not that an agent was cleaned up).
+                // Route through `terminal_ended` so local `gx-` agents keep their store position
+                // and group if resumed, and remote dismissible `[exited]` cards stay mounted until
+                // explicitly dismissed or released by `reconcile_fleet_agents` on cleanup.
                 wall.terminal_ended(&id);
                 if wall.model().terminal(&id).is_none() {
                     on_unmounted(&id);
@@ -304,33 +934,12 @@ impl App {
             heard |= news_out.heard;
             ui_heard |= news_out.ui_heard;
             ended_any |= news_out.ended_any;
-            for item in news_out.remote_attached {
-                self.pending_remote_attaches.remove(&item.id);
-                if wall.model().terminal(&item.id).is_some() {
-                    wall.terminal_role(&item.id, map_panel_role(item.role));
-                    wall.terminal_conn_state(&item.id, item.conn_state);
-                    wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
-                } else {
-                    let mut appeared = if item.restored {
-                        TerminalAppeared::adopted(
-                            item.id.clone(),
-                            u32::from(item.cols),
-                            u32::from(item.rows),
-                        )
-                    } else {
-                        TerminalAppeared::new(
-                            item.id.clone(),
-                            u32::from(item.cols),
-                            u32::from(item.rows),
-                        )
-                    }
-                    .with_conn_state(item.conn_state)
-                    .with_role(map_panel_role(item.role));
-                    if let Some(title) = sessions.default_title_for(&item.id) {
-                        appeared = appeared.with_title(title);
-                    }
-                    wall.terminal_appeared(appeared);
-                }
+            if apply_remote_attached_items(
+                wall,
+                sessions,
+                &mut self.pending_remote_attaches,
+                news_out.remote_attached,
+            ) {
                 ended_any = true;
             }
             for item in news_out.remote_attach_failed {
@@ -441,26 +1050,9 @@ impl App {
                 ui_heard = true;
                 ended_any = true;
             }
-            for id in sessions.take_external_appeared() {
-                match sessions.adopt(&id) {
-                    Ok((cols, rows)) => {
-                        let mut appeared =
-                            TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
-                        if let Some(title) = sessions.default_title_for(&id) {
-                            appeared = appeared.with_title(title);
-                        }
-                        if let Some(state) = sessions.conn_state(&id) {
-                            appeared = appeared.with_conn_state(state.clone());
-                        }
-                        if let Some(role) = sessions.role(&id) {
-                            appeared = appeared.with_role(map_panel_role(role));
-                        }
-                        wall.terminal_appeared(appeared);
-                        heard = true;
-                        ui_heard = true;
-                    }
-                    Err(e) => log::error!("{e}"),
-                }
+            if apply_external_appeared(wall, sessions) {
+                heard = true;
+                ui_heard = true;
             }
         }
         if ended_any {
@@ -485,7 +1077,45 @@ impl App {
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
             }
-            if agents_changed {
+            let agent_changes = agents.drain_agent_changes();
+            let alive_events = agents.drain_host_alive();
+            let bus_connected = agents.take_bus_connected();
+            let fresh_departed_read = agents.take_departed_read();
+            if agents_changed
+                || bus_connected
+                || fresh_departed_read
+                || !agent_changes.is_empty()
+                || !alive_events.is_empty()
+                || !self.fleet_sync.deferred_changes.is_empty()
+            {
+                let snap = wall.bus_snapshot().cloned();
+                let stale = wall.bus_stale().is_some();
+                let live_sessions = match &mut self.terms {
+                    Some(Terminals::Live(sessions)) => Some(sessions.as_mut()),
+                    _ => None,
+                };
+                let fleet_out = apply_fleet_lifecycle_pump(
+                    wall,
+                    live_sessions,
+                    &mut self.fleet_sync,
+                    &mut self.pending_remote_attaches,
+                    FleetPumpInput {
+                        snap: snap.as_ref(),
+                        stale,
+                        bus_connected,
+                        fresh_departed_read,
+                        agent_changes,
+                        alive_events: &alive_events,
+                    },
+                    |id| {
+                        self.render_ids
+                            .remove_from(id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                    },
+                );
+                if fleet_out.mutated {
+                    agents_changed = true;
+                    ui_heard = true;
+                }
                 agents_ui_relevant = wall.store().sidebar().open
                     || wall.palette_open()
                     || wall.fleet_panel().open
@@ -895,5 +1525,1452 @@ mod tests {
                 host: Some(h),
             } if h == "peer-a"
         ));
+    }
+
+    #[test]
+    fn multi_pump_replaced_across_pumps_bus_reconnect_early_events_and_deduped_probe() {
+        use wall_core::bus::{AgentRecord, BusHostStatus, HostUnreachable};
+        use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+        use wall_core::model::WallEffect;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let agent_ev = |host: &str, agent: &str, change: &str, reason: &str| BusAgentChange {
+            host: host.into(),
+            agent: agent.into(),
+            change: change.into(),
+            reason: reason.into(),
+        };
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "multi-pump"),
+            WallOptions::default(),
+        );
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("peer-b/agents/agent-saved-gone", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("gx-saved-gone", 80, 24).with_role(PanelRole::Attach),
+        );
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("gx-coder", 80, 24).with_role(PanelRole::Attach),
+        );
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("peer-b/agents/agent-worker", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
+        let coder_group = wall
+            .groups()
+            .group_of("gx-coder")
+            .expect("gx-coder grouped")
+            .to_owned();
+        let coder_pos = wall.model().terminal("gx-coder").unwrap().position;
+        wall.drain_effects();
+
+        let mut fleet_sync = FleetHostSync::default();
+        let mut pending_attaches: HashMap<String, PendingRemoteFallback> = HashMap::new();
+        let mut unmounted: Vec<String> = Vec::new();
+
+        // Pump 0: events arriving BEFORE `local_host` is known must be buffered, never dropped!
+        let p0 = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: None,
+                stale: false,
+                bus_connected: true,
+                fresh_departed_read: false,
+                agent_changes: vec![agent_ev("peer-empty", "early", "spawned", "")],
+                alive_events: &[],
+            },
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(!p0.mutated && !p0.probe_alive);
+        assert_eq!(fleet_sync.deferred_changes.len(), 1);
+
+        // Pump 1 (initial connect seed): supplies `local_host = "host-a"`, flushes the buffered
+        // `early` spawn, and seeds explicit departed rows (`!live && !ended_at.is_empty()`),
+        // releasing `gx-saved-gone` and `peer-b/agents/agent-saved-gone` while keeping `gx-coder`
+        // and `peer-b/agents/agent-worker` untouched.
+        let snap1 = AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            hosts: vec![
+                BusHostStatus {
+                    host: "host-a".into(),
+                    reachable: true,
+                    error: None,
+                },
+                BusHostStatus {
+                    host: "peer-b".into(),
+                    reachable: true,
+                    error: None,
+                },
+                BusHostStatus {
+                    host: "peer-empty".into(),
+                    reachable: true,
+                    error: None,
+                },
+            ],
+            agents: vec![
+                AgentRecord {
+                    name: "saved-gone".into(),
+                    host: Some("host-a".into()),
+                    live: false,
+                    ended_at: "2026-12-07T09:00:00Z".into(),
+                    status: Some("ended".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "saved-gone".into(),
+                    host: Some("peer-b".into()),
+                    live: false,
+                    ended_at: "2026-12-07T09:01:00Z".into(),
+                    status: Some("ended".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "coder".into(),
+                    host: Some("host-a".into()),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "worker".into(),
+                    host: Some("peer-b".into()),
+                    live: true,
+                    status: Some("idle".into()),
+                    ..AgentRecord::default()
+                },
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let p1 = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap1),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: true,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(p1.mutated);
+        assert!(
+            !p1.probe_alive,
+            "initial seed must not fire a spurious reconnect probe"
+        );
+        assert!(fleet_sync.deferred_changes.is_empty());
+        assert!(wall.model().terminal("gx-saved-gone").is_none());
+        assert!(wall
+            .model()
+            .terminal("peer-b/agents/agent-saved-gone")
+            .is_none());
+        let p1_effs = wall.drain_effects();
+        assert!(
+            p1_effs.iter().any(|e| matches!(
+                e,
+                WallEffect::AttachTerminal { id, .. } if id == "peer-empty/agents/agent-early"
+            )),
+            "buffered pre-local_host spawn must auto-attach once local_host arrives: {p1_effs:?}"
+        );
+
+        // Pump 2 (BLOCKING-1 regression): `removed(replaced)` arrives in Pump 2 TOGETHER WITH
+        // `agent-manager-core`'s in-place `live = false` flip (empty `ended_at`!), while the
+        // matching `spawned` does NOT arrive until Pump 3. Neither local `gx-coder` nor remote
+        // `peer-b/agents/agent-worker` may be released or lose its group/position!
+        let snap2_replaced_flip = AgentsSnapshot {
+            gen: 2,
+            host: Some("host-a".into()),
+            hosts: snap1.hosts.clone(),
+            agents: vec![
+                AgentRecord {
+                    name: "coder".into(),
+                    host: Some("host-a".into()),
+                    live: false,
+                    ended_at: String::new(),
+                    status: Some("ended".into()),
+                    end_reason: Some("replaced".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "worker".into(),
+                    host: Some("peer-b".into()),
+                    live: false,
+                    ended_at: String::new(),
+                    status: Some("ended".into()),
+                    end_reason: Some("replaced".into()),
+                    ..AgentRecord::default()
+                },
+            ],
+            ..AgentsSnapshot::default()
+        };
+        let p2 = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap2_replaced_flip),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: vec![
+                    agent_ev("host-a", "coder", "removed", "replaced"),
+                    agent_ev("peer-b", "worker", "removed", "replaced"),
+                ],
+                alive_events: &[],
+            },
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(!p2.mutated);
+        assert!(
+            wall.model().terminal("gx-coder").is_some(),
+            "in-place live=false flip on removed(replaced) must NEVER release local gx-coder"
+        );
+        assert_eq!(
+            wall.groups().group_of("gx-coder").as_deref(),
+            Some(coder_group.as_str())
+        );
+        assert_eq!(
+            wall.model().terminal("gx-coder").unwrap().position,
+            coder_pos
+        );
+        assert!(
+            wall.model()
+                .terminal("peer-b/agents/agent-worker")
+                .is_some(),
+            "in-place live=false flip on removed(replaced) must NEVER release remote worker"
+        );
+
+        // Pump 3: `spawned` arrives in a separate pump -> plans in-place replace/reattach (NOT
+        // auto_attach_remote!).
+        let a3 = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &mut fleet_sync,
+            &pending_attaches,
+            vec![
+                agent_ev("host-a", "coder", "spawned", ""),
+                agent_ev("peer-b", "worker", "spawned", ""),
+            ],
+        );
+        assert_eq!(a3.reattach_local, vec!["gx-coder"]);
+        assert_eq!(
+            a3.replace_remote,
+            vec![("peer-b/agents/agent-worker".to_owned(), false)]
+        );
+        assert!(a3.auto_attach_remote.is_empty());
+
+        // Nit 3: `spawned` for a panel present in `wall.store()` (pending boot restore, NOT yet
+        // mounted in `wall.model()`) routes through `replace_remote(..., restored = true)` instead
+        // of `auto_attach_remote`.
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("peer-b/agents/agent-pending-boot", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+        wall.terminal_ended("peer-b/agents/agent-pending-boot"); // unmounts from model, keeps store
+        assert!(wall
+            .model()
+            .terminal("peer-b/agents/agent-pending-boot")
+            .is_none());
+        assert!(wall
+            .store()
+            .known_terminal_ids()
+            .contains("peer-b/agents/agent-pending-boot"));
+        let a_pending = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &mut fleet_sync,
+            &pending_attaches,
+            vec![agent_ev("peer-b", "pending-boot", "spawned", "")],
+        );
+        assert_eq!(
+            a_pending.replace_remote,
+            vec![("peer-b/agents/agent-pending-boot".to_owned(), true)]
+        );
+        assert!(a_pending.auto_attach_remote.is_empty());
+
+        // Pump 4 & 5 (Nit 2 + host-back seed): `peer-b` goes down (`Alive { up: false }` +
+        // unreachable snapshot), then returns via `Alive { up: true }` BEFORE its fresh host read
+        // lands, then the fresh host read lands with `worker` departed (`ended_at` non-empty).
+        // `probe_alive` must fire EXACTLY ONCE (not on both Alive and snapshot!), and `worker`
+        // must be released ONLY once the fresh healthy snapshot lands!
+        let snap_down = AgentsSnapshot {
+            gen: 3,
+            host: Some("host-a".into()),
+            hosts: vec![
+                BusHostStatus {
+                    host: "host-a".into(),
+                    reachable: true,
+                    error: None,
+                },
+                BusHostStatus {
+                    host: "peer-b".into(),
+                    reachable: false,
+                    error: Some("offline".into()),
+                },
+            ],
+            unreachable_hosts: vec![HostUnreachable {
+                host: "peer-b".into(),
+                error: Some("offline".into()),
+            }],
+            agents: vec![AgentRecord {
+                name: "worker".into(),
+                host: Some("peer-b".into()),
+                live: true,
+                host_reachable: false,
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        };
+        let p_down = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_down),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[BusHostAlive {
+                    host: "peer-b".into(),
+                    up: false,
+                }],
+            },
+            |_| {},
+        );
+        assert!(!p_down.probe_alive);
+
+        // `Alive { up: true }` arrives while snapshot is STILL the stale `snap_down` (gen 3):
+        let p_up_event = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_down),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[BusHostAlive {
+                    host: "peer-b".into(),
+                    up: true,
+                }],
+            },
+            |_| {},
+        );
+        assert!(
+            p_up_event.probe_alive,
+            "host returning Alive must probe once"
+        );
+        assert!(wall
+            .model()
+            .terminal("peer-b/agents/agent-worker")
+            .is_some());
+
+        // Now the fresh host-back snapshot (gen 4) arrives with `worker` cleaned up while down:
+        let snap_back_departed = AgentsSnapshot {
+            gen: 4,
+            host: Some("host-a".into()),
+            hosts: vec![
+                BusHostStatus {
+                    host: "host-a".into(),
+                    reachable: true,
+                    error: None,
+                },
+                BusHostStatus {
+                    host: "peer-b".into(),
+                    reachable: true,
+                    error: None,
+                },
+            ],
+            agents: vec![AgentRecord {
+                name: "worker".into(),
+                host: Some("peer-b".into()),
+                live: false,
+                ended_at: "2026-12-07T10:15:00Z".into(),
+                status: Some("ended".into()),
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        };
+        let p_up_snap = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_back_departed),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: true,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            !p_up_snap.probe_alive,
+            "fresh snapshot after Alive(up:true) must NOT fire a duplicate probe_alive"
+        );
+        assert!(
+            wall.model()
+                .terminal("peer-b/agents/agent-worker")
+                .is_none(),
+            "host-back departed seed with ended_at must release agent cleaned up while offline"
+        );
+
+        // Pump 6 & 7 (Should-Fix 5: BusLine::Connected after bus outage):
+        // Mount `gx-coder` as `[exited]`, simulate bus outage (`stale: true`), then `bus_connected`
+        // (fires `probe_alive` ONCE), then fresh departed read releasing `gx-coder` cleanly!
+        wall.terminal_conn_state(
+            "gx-coder",
+            PanelConnState::Ended {
+                exit: Some(PanelExitInfo {
+                    code: Some(0),
+                    signal: None,
+                }),
+                ended_at_ms: Some(1_796_662_800_000),
+                ended_at_approx: false,
+                dismissible: true,
+            },
+        );
+        let p_stale = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_back_departed),
+                stale: true,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(!p_stale.probe_alive);
+        let p_reconn = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_back_departed),
+                stale: true,
+                bus_connected: true,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            p_reconn.probe_alive,
+            "BusLine::Connected after prior session must fire probe_alive once"
+        );
+        assert!(wall.model().terminal("gx-coder").is_some());
+
+        let snap_after_outage = AgentsSnapshot {
+            gen: 5,
+            host: Some("host-a".into()),
+            hosts: snap_back_departed.hosts.clone(),
+            agents: vec![AgentRecord {
+                name: "coder".into(),
+                host: Some("host-a".into()),
+                live: false,
+                ended_at: "2026-12-07T10:20:00Z".into(),
+                status: Some("ended".into()),
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        };
+        let p_reconn_snap = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_after_outage),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: true,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            !p_reconn_snap.probe_alive,
+            "clearing stale after BusLine::Connected must NOT fire a second probe_alive"
+        );
+        assert!(
+            wall.model().terminal("gx-coder").is_none(),
+            "BusConnected departed seed with ended_at must release card cleaned up during bus outage"
+        );
+
+        // Nit 1: unclean and >61-char local agent names agree identically with `wall_id_for_extra`.
+        let long_name = "a".repeat(70);
+        let long_id = local_agent_panel_id(&long_name);
+        assert_eq!(
+            long_id,
+            term_session::wall_id_for_extra("agents", &format!("agent-{long_name}"))
+        );
+        assert_eq!(
+            agent_identity_of_panel(&long_id, "host-a"),
+            Some((long_name.clone(), "host-a".to_owned()))
+        );
+        let unclean_id = local_agent_panel_id("bad name/1");
+        assert_eq!(unclean_id, "agents/agent-bad name/1");
+        assert_eq!(
+            agent_identity_of_panel(&unclean_id, "host-a"),
+            Some(("bad name/1".to_owned(), "host-a".to_owned()))
+        );
+    }
+
+    /// End-to-end multi-pump integration test through real Unix-socket mock `primary` + `agents`
+    /// extra-ns `Sessions` + `Wall`:
+    /// 1. Local `gx-coder` exits -> stays mounted in its group as a cleared dismissible `[exited]`
+    ///    card.
+    /// 2. Pump 1: bus `spawned` arrives BEFORE `agents` termd has created `agent-coder` (`reattach`
+    ///    fails with `no_terminal`); `apply_fleet_lifecycle_pump` clears `detached_raw_ids` via
+    ///    `allow_extra_appear` and keeps the card & group intact.
+    /// 3. Pump 2: `agents` termd creates `agent-coder` and pushes `status_follow` -> real
+    ///    `Sessions::pump` + `apply_external_appeared` adopts `gx-coder` via
+    ///    `take_external_appeared` and swaps the `[exited]` card back to `Live` IN PLACE at its
+    ///    exact saved position and group!
+    #[test]
+    fn multi_pump_local_spawned_beats_termd_then_status_follow_resumes_exited_card_in_place() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        use term_session::{Sessions, Target};
+        use termd_client::frame::{self, ty, Frame, FrameDecoder};
+        use wall_core::bus::{AgentRecord, BusHostStatus};
+        use wall_core::conn::PanelConnState;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct WakeSig {
+            pair: (Mutex<u64>, Condvar),
+        }
+        impl WakeSig {
+            fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+                let s = Arc::clone(self);
+                Arc::new(move || {
+                    let (m, cv) = &s.pair;
+                    *m.lock().unwrap() += 1;
+                    cv.notify_all();
+                })
+            }
+            fn wait_until(&self, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + timeout;
+                let (m, cv) = &self.pair;
+                loop {
+                    let seen = *m.lock().unwrap();
+                    if pred() {
+                        return true;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return pred();
+                    }
+                    let g = m.lock().unwrap();
+                    if *g != seen {
+                        continue;
+                    }
+                    let _ = cv.wait_timeout(g, rem.min(Duration::from_millis(50)));
+                }
+            }
+        }
+
+        fn read_frame(
+            s: &mut std::os::unix::net::UnixStream,
+            dec: &mut FrameDecoder,
+        ) -> Option<Frame> {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(f) = dec.next_frame().ok().flatten() {
+                    return Some(f);
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                }
+            }
+        }
+
+        fn send_json(
+            s: &mut std::os::unix::net::UnixStream,
+            fty: u8,
+            h: u32,
+            v: serde_json::Value,
+        ) {
+            let _ = s.write_all(&frame::encode(fty, h, &serde_json::to_vec(&v).unwrap()));
+        }
+
+        fn send_repaint(s: &mut std::os::unix::net::UnixStream, h: u32, text: &[u8]) {
+            let _ = s.write_all(&frame::encode_repaint(
+                h,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                text,
+            ));
+        }
+
+        fn send_welcome(
+            s: &mut std::os::unix::net::UnixStream,
+            instance: &str,
+            generation: u64,
+            mux: bool,
+        ) {
+            let mut features = vec![
+                "raw".to_string(),
+                "status_follow".to_string(),
+                "role".to_string(),
+            ];
+            if mux {
+                features.push("mux".to_string());
+                features.push("link_state".to_string());
+            }
+            let welcome = termd_client::Welcome {
+                proto: [1, 8],
+                daemon: if mux {
+                    "agent-screen-mux/test".into()
+                } else {
+                    "g3d-termd/mock".into()
+                },
+                engine: "mock-vt".into(),
+                ns: (!mux).then(|| "mock".into()),
+                pid: Some(std::process::id()),
+                features,
+                max_frame: 16 << 20,
+                instance: Some(instance.into()),
+                generation: Some(generation),
+                holder: None,
+            };
+            let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "g3d-mp-loc-{}-{}",
+            std::process::id(),
+            epoch_now_ms() % 100_000
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let prim_target = Target::namespace_in(&dir, "prim");
+        let extra_target = Target::namespace_in(&dir, "agents");
+        let prim_sock = prim_target.resolve_socket().unwrap();
+        let extra_sock = extra_target.resolve_socket().unwrap();
+
+        let prim_listener = UnixListener::bind(&prim_sock).unwrap();
+        let prim_stop = Arc::new(AtomicBool::new(false));
+        let prim_stop_bg = Arc::clone(&prim_stop);
+        let prim_server = std::thread::spawn(move || {
+            prim_listener.set_nonblocking(true).ok();
+            let mut stream = loop {
+                if prim_stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                match prim_listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).ok();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut stream, &mut dec);
+            send_welcome(&mut stream, "prim-1", 1, false);
+            while let Some(f) = read_frame(&mut stream, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("list") => send_json(
+                        &mut stream,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "terminals": []}),
+                    ),
+                    Some("status_follow") => send_json(
+                        &mut stream,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "interval_ms": 500}),
+                    ),
+                    _ => send_json(
+                        &mut stream,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true}),
+                    ),
+                }
+            }
+        });
+
+        let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+        let (phase_tx, phase_rx) = mpsc::channel::<&'static str>();
+        let extra_server = std::thread::spawn(move || {
+            let (mut s, _) = extra_listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec);
+            send_welcome(&mut s, "ag-1", 1, false);
+            let mut sub_calls = 0usize;
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("status_follow") => send_json(
+                        &mut s,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "interval_ms": 500}),
+                    ),
+                    Some("list") => send_json(
+                        &mut s,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "terminals": [{"id": "agent-coder", "cols": 80, "rows": 24}]}),
+                    ),
+                    Some("subscribe") => {
+                        sub_calls += 1;
+                        if sub_calls == 1 {
+                            send_json(
+                                &mut s,
+                                ty::REPLY,
+                                0,
+                                serde_json::json!({"req": req, "ok": true, "handle": 11, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                            );
+                            send_repaint(&mut s, 11, b"RUN-1-LIVE");
+                            assert_eq!(phase_rx.recv_timeout(Duration::from_secs(5)), Ok("exit"));
+                            send_json(
+                                &mut s,
+                                ty::EVENT,
+                                11,
+                                serde_json::json!({"ev": "exit", "code": 0, "seq": 2}),
+                            );
+                            send_json(&mut s, ty::EVENT, 11, serde_json::json!({"ev": "closed"}));
+                        } else if sub_calls == 2 {
+                            // Bus `spawned` beat `agents` termd creating `agent-coder`: return NO_TERMINAL!
+                            send_json(
+                                &mut s,
+                                ty::REPLY,
+                                0,
+                                serde_json::json!({"req": req, "ok": false, "error": {"code": "no_terminal", "message": "not created yet"}}),
+                            );
+                            assert_eq!(
+                                phase_rx.recv_timeout(Duration::from_secs(5)),
+                                Ok("publish_status")
+                            );
+                            send_json(
+                                &mut s,
+                                ty::EVENT,
+                                0,
+                                serde_json::json!({"ev": "status", "terminals": [{"id": "agent-coder"}]}),
+                            );
+                        } else {
+                            // `status_follow` triggered re-adopt via `take_external_appeared`!
+                            send_json(
+                                &mut s,
+                                ty::REPLY,
+                                0,
+                                serde_json::json!({"req": req, "ok": true, "handle": 12, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                            );
+                            send_repaint(&mut s, 12, b"RUN-2-RESUMED-IN-PLACE");
+                        }
+                    }
+                    _ => send_json(
+                        &mut s,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true}),
+                    ),
+                }
+            }
+        });
+
+        let wake = Arc::new(WakeSig::default());
+        let mut sessions = Sessions::open_targets(
+            &prim_target,
+            &[("agents".to_owned(), extra_target)],
+            wake.waker(),
+        )
+        .unwrap();
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "mp-local"),
+            WallOptions::default(),
+        );
+        let (cols, rows) = sessions.adopt("gx-coder").unwrap();
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("gx-coder", u32::from(cols), u32::from(rows))
+                .with_role(map_panel_role(sessions.role("gx-coder").unwrap())),
+        );
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
+        let saved_gid = wall.groups().group_of("gx-coder").unwrap().to_owned();
+        let saved_pos = wall.model().terminal("gx-coder").unwrap().position;
+        wall.drain_effects();
+
+        let screen_contains = |s: &Screen, needle: &str| {
+            let text: String = s
+                .cells
+                .iter()
+                .map(|c| {
+                    if c.width == 0 || c.content == 0 {
+                        std::borrow::Cow::Borrowed(" ")
+                    } else {
+                        s.content_str(c)
+                    }
+                })
+                .collect();
+            text.contains(needle)
+        };
+
+        // Wait for Run 1 repaint.
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            let (_, news) = sessions.pump();
+            apply_session_news(
+                &mut wall,
+                news,
+                1_000,
+                |id| sessions.screen(id),
+                |_, _, _, _, _| {},
+                |_| {},
+            );
+            sessions
+                .screen("gx-coder")
+                .is_some_and(|s| screen_contains(s, "RUN-1-LIVE"))
+        }));
+
+        // Exit Run 1 -> wall holds dismissible `[exited]` card in its group.
+        phase_tx.send("exit").unwrap();
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            let (_, news) = sessions.pump();
+            apply_session_news(
+                &mut wall,
+                news,
+                2_000,
+                |id| sessions.screen(id),
+                |_, _, _, _, _| {},
+                |_| {},
+            );
+            wall.model()
+                .terminal("gx-coder")
+                .is_some_and(|t| t.conn_state.is_dismissible_ended())
+        }));
+
+        // Pump 1: Bus `spawned` arrives BEFORE termd creates `agent-coder` (`reattach` gets
+        // `no_terminal`); card stays `[exited]` in its group and `detached_raw_ids` stays clear.
+        let mut fleet_sync = FleetHostSync::default();
+        let mut pending_attaches = HashMap::new();
+        let snap = AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            hosts: vec![BusHostStatus {
+                host: "host-a".into(),
+                reachable: true,
+                error: None,
+            }],
+            agents: vec![AgentRecord {
+                name: "coder".into(),
+                host: Some("host-a".into()),
+                live: true,
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        };
+        apply_fleet_lifecycle_pump(
+            &mut wall,
+            Some(&mut sessions),
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: vec![BusAgentChange {
+                    host: "host-a".into(),
+                    agent: "coder".into(),
+                    change: "spawned".into(),
+                    reason: String::new(),
+                }],
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(wall
+            .model()
+            .terminal("gx-coder")
+            .is_some_and(|t| t.conn_state.is_dismissible_ended()));
+
+        // Pump 2: `agents` termd now publishes `status_follow` with live `agent-coder` ->
+        // real `apply_external_appeared` adopts it and swaps `gx-coder` back to `Live` IN PLACE!
+        phase_tx.send("publish_status").unwrap();
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            let (_, news) = sessions.pump();
+            apply_session_news(
+                &mut wall,
+                news,
+                3_000,
+                |id| sessions.screen(id),
+                |_, _, _, _, _| {},
+                |_| {},
+            );
+            apply_external_appeared(&mut wall, &mut sessions);
+            wall.model()
+                .terminal("gx-coder")
+                .is_some_and(|t| t.conn_state.is_live())
+                && sessions
+                    .screen("gx-coder")
+                    .is_some_and(|s| screen_contains(s, "RUN-2-RESUMED-IN-PLACE"))
+        }));
+        assert_eq!(
+            wall.groups().group_of("gx-coder").as_deref(),
+            Some(saved_gid.as_str()),
+            "resumed local gx-coder must stay in its exact saved group"
+        );
+        assert_eq!(
+            wall.model().terminal("gx-coder").unwrap().position,
+            saved_pos,
+            "resumed local gx-coder must stay at its exact saved position"
+        );
+        assert_eq!(
+            wall.model()
+                .order()
+                .iter()
+                .filter(|id| *id == "gx-coder")
+                .count(),
+            1,
+            "resume must swap in place with no duplicate panel"
+        );
+        assert!(matches!(
+            wall.model().terminal("gx-coder").unwrap().conn_state,
+            PanelConnState::Live { .. }
+        ));
+
+        drop(sessions);
+        let _ = extra_server.join();
+        prim_stop.store(true, Ordering::Release);
+        let _ = prim_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end multi-pump integration test (Should-Fix 3):
+    /// `spawned` starts an async remote mux attach whose subscribe reply is still in flight;
+    /// `removed(cleanup)` arrives BEFORE `RemoteAttached` mounts on `wall`.
+    /// Unconditional cleanup cancels `pending_remote_attaches`, `pending_named_spawns`, and
+    /// `sessions.dismiss` so when the mock mux finally replies, ZERO ghost panel mounts on `wall`!
+    #[test]
+    fn multi_pump_cleanup_before_remote_attach_mounts_cancels_in_flight_mux_subscribe() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        use term_session::{Sessions, Target};
+        use termd_client::frame::{self, ty, Frame, FrameDecoder};
+        use wall_core::bus::BusHostStatus;
+        use wall_core::model::WallEffect;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct WakeSig {
+            pair: (Mutex<u64>, Condvar),
+        }
+        impl WakeSig {
+            fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+                let s = Arc::clone(self);
+                Arc::new(move || {
+                    let (m, cv) = &s.pair;
+                    *m.lock().unwrap() += 1;
+                    cv.notify_all();
+                })
+            }
+            fn wait_until(&self, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + timeout;
+                let (m, cv) = &self.pair;
+                loop {
+                    let seen = *m.lock().unwrap();
+                    if pred() {
+                        return true;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return pred();
+                    }
+                    let g = m.lock().unwrap();
+                    if *g != seen {
+                        continue;
+                    }
+                    let _ = cv.wait_timeout(g, rem.min(Duration::from_millis(50)));
+                }
+            }
+        }
+
+        fn read_frame(
+            s: &mut std::os::unix::net::UnixStream,
+            dec: &mut FrameDecoder,
+        ) -> Option<Frame> {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(f) = dec.next_frame().ok().flatten() {
+                    return Some(f);
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                }
+            }
+        }
+
+        fn send_json(
+            s: &mut std::os::unix::net::UnixStream,
+            fty: u8,
+            h: u32,
+            v: serde_json::Value,
+        ) {
+            let _ = s.write_all(&frame::encode(fty, h, &serde_json::to_vec(&v).unwrap()));
+        }
+
+        fn send_repaint(s: &mut std::os::unix::net::UnixStream, h: u32, text: &[u8]) {
+            let _ = s.write_all(&frame::encode_repaint(
+                h,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                text,
+            ));
+        }
+
+        fn send_welcome(
+            s: &mut std::os::unix::net::UnixStream,
+            instance: &str,
+            generation: u64,
+            mux: bool,
+        ) {
+            let mut features = vec![
+                "raw".to_string(),
+                "status_follow".to_string(),
+                "role".to_string(),
+            ];
+            if mux {
+                features.push("mux".to_string());
+                features.push("link_state".to_string());
+            }
+            let welcome = termd_client::Welcome {
+                proto: [1, 8],
+                daemon: if mux {
+                    "agent-screen-mux/test".into()
+                } else {
+                    "g3d-termd/mock".into()
+                },
+                engine: "mock-vt".into(),
+                ns: (!mux).then(|| "mock".into()),
+                pid: Some(std::process::id()),
+                features,
+                max_frame: 16 << 20,
+                instance: Some(instance.into()),
+                generation: Some(generation),
+                holder: None,
+            };
+            let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "g3d-mp-rem-{}-{}",
+            std::process::id(),
+            epoch_now_ms() % 100_000
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let prim_target = Target::namespace_in(&dir, "prim");
+        let prim_sock = prim_target.resolve_socket().unwrap();
+        let mux_sock = dir.join("mux.sock");
+
+        let prim_listener = UnixListener::bind(&prim_sock).unwrap();
+        let prim_stop = Arc::new(AtomicBool::new(false));
+        let prim_stop_bg = Arc::clone(&prim_stop);
+        let prim_server = std::thread::spawn(move || {
+            prim_listener.set_nonblocking(true).ok();
+            let mut stream = loop {
+                if prim_stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                match prim_listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).ok();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut stream, &mut dec);
+            send_welcome(&mut stream, "prim-2", 1, false);
+            while let Some(f) = read_frame(&mut stream, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+                let req = v["req"].as_u64().unwrap_or(0);
+                send_json(
+                    &mut stream,
+                    ty::REPLY,
+                    0,
+                    serde_json::json!({"req": req, "ok": true, "terminals": [], "interval_ms": 500}),
+                );
+            }
+        });
+
+        let mux_listener = UnixListener::bind(&mux_sock).unwrap();
+        let (sub_seen_tx, sub_seen_rx) = mpsc::channel::<()>();
+        let (release_reply_tx, release_reply_rx) = mpsc::channel::<()>();
+        let mux_server = std::thread::spawn(move || {
+            let (mut s, _) = mux_listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec);
+            send_welcome(&mut s, "mux-1", 1, true);
+            let mut next_h = 20u32;
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+                let req = v["req"].as_u64().unwrap_or(0);
+                if v["op"].as_str() == Some("subscribe") {
+                    let tid = v["id"].as_str().unwrap_or("");
+                    if tid == "peer-b/agents/agent-ephemeral" {
+                        let _ = sub_seen_tx.send(());
+                        // Hold subscribe reply until after `removed(cleanup)` runs on Pump 2!
+                        let _ = release_reply_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    let h = next_h;
+                    next_h += 1;
+                    send_json(
+                        &mut s,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24, "instance": "inst", "generation": 1}),
+                    );
+                    send_repaint(&mut s, h, tid.as_bytes());
+                } else {
+                    send_json(
+                        &mut s,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true}),
+                    );
+                }
+            }
+        });
+
+        let wake = Arc::new(WakeSig::default());
+        let mut sessions = Sessions::open_targets(&prim_target, &[], wake.waker()).unwrap();
+        sessions.set_remote_mux_socket(mux_sock);
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "mp-remote-cleanup"),
+            WallOptions::default(),
+        );
+        let mut fleet_sync = FleetHostSync::default();
+        let mut pending_attaches: HashMap<String, PendingRemoteFallback> = HashMap::new();
+        let snap = AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".into()),
+            hosts: vec![
+                BusHostStatus {
+                    host: "host-a".into(),
+                    reachable: true,
+                    error: None,
+                },
+                BusHostStatus {
+                    host: "peer-b".into(),
+                    reachable: true,
+                    error: None,
+                },
+            ],
+            ..AgentsSnapshot::default()
+        };
+
+        // Pump 1: `spawned` queues `AttachTerminal`, dispatched to real `sessions.attach_remote`
+        // (subscribe stalls on mock mux before `RemoteAttached` ever arrives).
+        apply_fleet_lifecycle_pump(
+            &mut wall,
+            Some(&mut sessions),
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: vec![BusAgentChange {
+                    host: "peer-b".into(),
+                    agent: "ephemeral".into(),
+                    change: "spawned".into(),
+                    reason: String::new(),
+                }],
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        for eff in wall.drain_effects() {
+            if let WallEffect::AttachTerminal {
+                id,
+                unlinked_fallback_argv,
+                cols,
+                rows,
+            } = eff
+            {
+                let res = sessions.attach_remote(&id).unwrap();
+                assert!(matches!(res, term_session::RemoteAttachOutcome::Pending));
+                pending_attaches.insert(
+                    id,
+                    PendingRemoteFallback {
+                        unlinked_fallback_argv,
+                        cols,
+                        rows,
+                    },
+                );
+            }
+        }
+        // Pump until mux connects and mock mux receives the stalled subscribe request.
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            sessions.pump();
+            sub_seen_rx.try_recv().is_ok()
+        }));
+        assert!(wall
+            .model()
+            .terminal("peer-b/agents/agent-ephemeral")
+            .is_none());
+        assert!(pending_attaches.contains_key("peer-b/agents/agent-ephemeral"));
+
+        // Pump 2: `removed(cleanup)` arrives BEFORE the panel mounted (`wall.release_terminal`
+        // returns false): MUST STILL remove `pending_remote_attaches`, cancel pending spawn, and
+        // call `sessions.dismiss`!
+        apply_fleet_lifecycle_pump(
+            &mut wall,
+            Some(&mut sessions),
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: vec![BusAgentChange {
+                    host: "peer-b".into(),
+                    agent: "ephemeral".into(),
+                    change: "removed".into(),
+                    reason: "cleanup".into(),
+                }],
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            !pending_attaches.contains_key("peer-b/agents/agent-ephemeral"),
+            "cleanup before mount must clear pending_remote_attaches unconditionally"
+        );
+
+        // Pump 3: Release the stalled subscribe reply AND attach a second FIFO sentinel remote
+        // panel `peer-b/agents/agent-sentinel`. Once sentinel mounts, the late outcome for
+        // `ephemeral` has already been processed and MUST NOT have mounted any ghost panel!
+        release_reply_tx.send(()).unwrap();
+        let _ = sessions.attach_remote("peer-b/agents/agent-sentinel");
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            let (_, news) = sessions.pump();
+            let news_out = apply_session_news(
+                &mut wall,
+                news,
+                4_000,
+                |id| sessions.screen(id),
+                |_, _, _, _, _| {},
+                |_| {},
+            );
+            apply_remote_attached_items(
+                &mut wall,
+                &sessions,
+                &mut pending_attaches,
+                news_out.remote_attached,
+            );
+            wall.model()
+                .terminal("peer-b/agents/agent-sentinel")
+                .is_some()
+        }));
+        assert!(
+            wall.model()
+                .terminal("peer-b/agents/agent-ephemeral")
+                .is_none(),
+            "late RemoteAttached after pre-mount cleanup must never mount a ghost panel"
+        );
+        assert!(
+            sessions.screen("peer-b/agents/agent-ephemeral").is_none(),
+            "dismissed in-flight remote session must not remain in Sessions"
+        );
+
+        drop(sessions);
+        let _ = mux_server.join();
+        prim_stop.store(true, Ordering::Release);
+        let _ = prim_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should-Fix 6: Boot, primary reconnect (`adopt_returned_termd`), and `wall.import` must
+    /// never prune saved local `gx-*` / `agents/agent-*` or remote ids from `WallStore` when
+    /// calling `Wall::set_live_terminals`.
+    #[test]
+    fn preserved_live_ids_never_prunes_saved_local_agents_or_remote_panels() {
+        use std::sync::{Arc, Mutex};
+        use wall_core::conn::PanelRole;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        #[derive(Clone, Default)]
+        struct MemStorage(Arc<Mutex<Option<Vec<u8>>>>);
+        impl Storage for MemStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn save(&self, _scope: &str, bytes: &[u8]) -> std::io::Result<()> {
+                *self.0.lock().unwrap() = Some(bytes.to_vec());
+                Ok(())
+            }
+        }
+
+        let mem = MemStorage::default();
+        let long_local_id = local_agent_panel_id(&"x".repeat(70));
+        {
+            let mut wall = Wall::new(
+                WallStore::with_storage(Box::new(mem.clone()), "boot-preserve"),
+                WallOptions::default(),
+            );
+            wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+            wall.terminal_appeared(TerminalAppeared::new("t_dead", 80, 24));
+            wall.terminal_appeared(
+                TerminalAppeared::new("gx-saved", 80, 24).with_role(PanelRole::Attach),
+            );
+            wall.terminal_appeared(
+                TerminalAppeared::new(&long_local_id, 80, 24).with_role(PanelRole::Attach),
+            );
+            wall.terminal_appeared(
+                TerminalAppeared::new("peer-b/agents/agent-rem", 80, 24)
+                    .with_role(PanelRole::Attach),
+            );
+            assert!(wall.run("wall.group gx-saved t1").text.starts_with("OK"));
+            wall.drain_effects();
+        }
+
+        // Reboot with ONLY primary `t1` live (`t_dead` gone; `gx-saved`, `long_local_id`, and
+        // `peer-b/agents/agent-rem` not currently running in termd).
+        let mut wall2 = Wall::new(
+            WallStore::with_storage(Box::new(mem), "boot-preserve"),
+            WallOptions::default(),
+        );
+        let preserve = super::super::preserved_live_ids(&wall2, &["t1".to_owned()]);
+        let pruned = wall2.set_live_terminals(&preserve);
+        assert!(
+            pruned.iter().any(|id| id == "t_dead"),
+            "dead primary shell t_dead should still prune: {pruned:?}"
+        );
+        assert!(
+            !pruned.iter().any(|id| id == "gx-saved"),
+            "saved local gx-saved must never be pruned by absence: {pruned:?}"
+        );
+        assert!(
+            !pruned.iter().any(|id| id == &long_local_id),
+            "saved long local agent id must never be pruned by absence: {pruned:?}"
+        );
+        assert!(
+            !pruned.iter().any(|id| id == "peer-b/agents/agent-rem"),
+            "saved remote panel must never be pruned by absence: {pruned:?}"
+        );
+        assert!(wall2.store().known_terminal_ids().contains("gx-saved"));
+        assert!(wall2.store().known_terminal_ids().contains(&long_local_id));
+        assert!(wall2
+            .store()
+            .known_terminal_ids()
+            .contains("peer-b/agents/agent-rem"));
+        assert!(
+            wall2.store().group_of("gx-saved").is_some(),
+            "saved group containing gx-saved must remain intact across boot prune"
+        );
     }
 }
