@@ -879,10 +879,26 @@ fn apply_session_news<'a>(
     out
 }
 
+/// Collapses a drained batch of OS wake/network events into at most one probe reason, preferring
+/// [`OsEventReason::Wake`] when wake and network notifications arrive together.
+fn collapse_os_events(
+    reasons: &[crate::os_events::OsEventReason],
+) -> Option<crate::os_events::OsEventReason> {
+    if reasons.is_empty() {
+        return None;
+    }
+    if reasons.contains(&crate::os_events::OsEventReason::Wake) {
+        Some(crate::os_events::OsEventReason::Wake)
+    } else {
+        Some(crate::os_events::OsEventReason::Network)
+    }
+}
+
 impl App {
     /// Drains any OS wake (`PrepareForSleep` / IOKit) or network-change (`AF_NETLINK` /
     /// `NWPathMonitor`) events queued by [`crate::os_events::OsEventListeners`], aborting any
-    /// blocked dials, sending an immediate stream-0 `probe`, and nudging an active fleet feed.
+    /// blocked dials, sending one immediate stream-0 `probe` (preferring `"wake"` over
+    /// `"network"`), and nudging an active fleet feed.
     fn drain_os_events(&mut self) {
         let reasons: Vec<crate::os_events::OsEventReason> = {
             let Ok(mut guard) = self.os_event_queue.lock() else {
@@ -893,15 +909,16 @@ impl App {
             }
             guard.drain(..).collect()
         };
-        for reason in reasons {
-            let tag = reason.as_probe_str();
-            log::info!("OS {tag} event: probing terminal links and fleet");
-            if let Some(Terminals::Live(sessions)) = &self.terms {
-                sessions.probe_with_reason(Some(tag));
-            }
-            if let Some(agents) = &mut self.agents {
-                agents.probe_refresh();
-            }
+        let Some(reason) = collapse_os_events(&reasons) else {
+            return;
+        };
+        let tag = reason.as_probe_str();
+        log::info!("OS {tag} event: probing terminal links and fleet");
+        if let Some(Terminals::Live(sessions)) = &self.terms {
+            sessions.probe_with_reason(Some(tag));
+        }
+        if let Some(agents) = &mut self.agents {
+            agents.probe_refresh();
         }
     }
 
@@ -3212,6 +3229,25 @@ mod tests {
         assert!(
             wall2.store().group_of("gx-saved").is_some(),
             "saved group containing gx-saved must remain intact across boot prune"
+        );
+    }
+
+    #[test]
+    fn collapse_os_events_emits_one_probe_preferring_wake() {
+        use crate::os_events::OsEventReason;
+
+        assert_eq!(collapse_os_events(&[]), None);
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Network, OsEventReason::Network]),
+            Some(OsEventReason::Network)
+        );
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Network, OsEventReason::Wake]),
+            Some(OsEventReason::Wake)
+        );
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Wake, OsEventReason::Network]),
+            Some(OsEventReason::Wake)
         );
     }
 }
