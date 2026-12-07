@@ -1,9 +1,10 @@
 //! The per-wake pump: terminal news, termd state and the agent feeds into the wall.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use term_cells::Screen;
+use wall_agents::{BusAgentChange, BusHostAlive};
 use wall_core::bus::AgentsSnapshot;
 use wall_core::status::TermdState;
 use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
@@ -16,36 +17,30 @@ use super::{
     map_panel_role, restored_remote_failure_state, App, Terminals,
 };
 
-/// Tracks live agents and host reachability across `BusSnapshot` updates so:
-/// - pre-existing agents at boot (or on a host's first healthy snapshot) are seeded without
-///   flooding the canvas, including reachable hosts that currently have zero agents;
-/// - newly spawned remote agents on already-seeded healthy hosts auto-open a panel;
-/// - cleaned-up agents (`live: false`, or absent across two consecutive healthy snapshots on a
-///   reachable error-free host, or a boot-restored `[exited]` card absent on its healthy host)
-///   release their panel and saved store/group entry on every host;
-/// - a host transitioning to reachable (or fleet leaving stale) triggers an `Alive` mux probe.
+/// Tracks fleet host down/stale state so returning hosts fire an `Alive` mux probe.
+///
+/// Zero heuristics: agent auto-open and panel release are driven strictly by explicit
+/// `BusEvent::Agent` (`BusAgentChange`) events (`spawned`, `removed` + `cleanup` /
+/// `failed_spawn` / `replaced`). Snapshots seed host reachability and only release a panel
+/// when a reachable, error-free host explicitly reports `live: false` (never by absence).
 #[derive(Default, Debug)]
-pub(super) struct FleetAgentSync {
-    /// Every host observed in any snapshot (`hosts`, `unreachable_hosts`, `local_host`, `agents`).
-    seen_hosts: BTreeSet<String>,
-    /// Hosts that have produced at least one healthy (reachable, error-free) snapshot, including
-    /// hosts with zero agents.
-    seeded_hosts: BTreeSet<String>,
-    /// Live targets (`name@host`) currently known on each host (preserved across unreachable/errored
-    /// snapshots and single-snapshot vanish glitches).
-    live_targets: BTreeSet<String>,
-    /// Hosts currently reachable and error-free.
-    reachable_hosts: BTreeSet<String>,
-    /// Consecutive healthy snapshots on which `name@host` was completely absent from `snap.agents`
-    /// (counted, zero timers; requires `>= 2` before releasing an active/previously-seen panel).
-    absent_strikes: HashMap<String, u8>,
+pub(super) struct FleetHostSync {
+    down_hosts: BTreeSet<String>,
     was_stale: bool,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
-struct FleetSyncActions {
-    probe_alive: bool,
+struct AgentChangeActions {
     auto_attach_remote: Vec<String>,
+    replace_remote: Vec<String>,
+    reattach_local: Vec<String>,
+    release_cleaned_up: Vec<String>,
+    close_failed_spawn: Vec<String>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FleetLivenessActions {
+    probe_alive: bool,
     release_cleaned_up: Vec<String>,
 }
 
@@ -73,13 +68,108 @@ fn has_non_empty_err(err: Option<&str>) -> bool {
     err.is_some_and(|s| !s.trim().is_empty())
 }
 
-fn reconcile_fleet_agents(
+fn push_unique(list: &mut Vec<String>, id: String) {
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
+/// Maps explicit `BusEvent::Agent` lifecycle events onto panel actions with zero heuristics:
+/// - `change == "spawned"`: remote agents auto-open (or swap in place when their panel is
+///   already mounted, e.g. right after `reason == "replaced"`); already-mounted local `gx-*`
+///   panels swap in place.
+/// - `change == "removed"` + `reason == "cleanup"`: release the panel and store/group entry on
+///   every host (local and remote, including kept `[exited]` cards).
+/// - `change == "removed"` + `reason == "failed_spawn"`: cancel/close the pending or mounted
+///   panel on every host.
+/// - `change == "removed"` + `reason == "replaced"`: swap in place (keep panel, store, and group
+///   untouched for the incoming `spawned` run).
+fn plan_agent_change_events(
     wall: &Wall,
-    sync: &mut FleetAgentSync,
-    snap: &AgentsSnapshot,
+    local_host: &str,
+    changes: &[BusAgentChange],
+) -> AgentChangeActions {
+    let mut actions = AgentChangeActions::default();
+    if local_host.is_empty() {
+        return actions;
+    }
+    for ev in changes {
+        if ev.host.is_empty() || ev.agent.is_empty() {
+            continue;
+        }
+        let is_local = ev.host == local_host;
+        let panel_id = if is_local {
+            wall_core::bus::agent_screen_id(&ev.agent)
+        } else {
+            format!("{}/agents/agent-{}", ev.host, ev.agent)
+        };
+        match ev.change.as_str() {
+            "spawned" => {
+                actions.release_cleaned_up.retain(|x| x != &panel_id);
+                actions.close_failed_spawn.retain(|x| x != &panel_id);
+                if is_local {
+                    if wall.model().terminal(&panel_id).is_some() {
+                        push_unique(&mut actions.reattach_local, panel_id);
+                    }
+                } else if wall.model().terminal(&panel_id).is_some() {
+                    push_unique(&mut actions.replace_remote, panel_id);
+                } else {
+                    push_unique(&mut actions.auto_attach_remote, panel_id);
+                }
+            }
+            "removed" => match ev.reason.as_str() {
+                "cleanup" => {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    actions.replace_remote.retain(|x| x != &panel_id);
+                    actions.reattach_local.retain(|x| x != &panel_id);
+                    push_unique(&mut actions.release_cleaned_up, panel_id);
+                }
+                "failed_spawn" => {
+                    actions.auto_attach_remote.retain(|x| x != &panel_id);
+                    actions.replace_remote.retain(|x| x != &panel_id);
+                    actions.reattach_local.retain(|x| x != &panel_id);
+                    push_unique(&mut actions.close_failed_spawn, panel_id);
+                }
+                "replaced" => {
+                    // Resume or revive closed the old run before opening the next: keep panel,
+                    // position, and group in place for the incoming `spawned` event.
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Reconciles explicit `BusEvent::Alive` host transitions and fresh snapshots:
+/// - Tracks down/stale hosts and triggers an `Alive` mux probe whenever a down host comes back
+///   online or a stale fleet recovers.
+/// - Releases a panel ONLY when a reachable, error-free host explicitly reports `live: false`
+///   for that agent (e.g. a boot-restored `[exited]` card cleaned up while the wall was off).
+/// - NEVER decides spawn or removal by absence in a snapshot.
+fn reconcile_fleet_liveness(
+    wall: &Wall,
+    sync: &mut FleetHostSync,
+    snap: Option<&AgentsSnapshot>,
     stale: bool,
-) -> FleetSyncActions {
-    let mut actions = FleetSyncActions::default();
+    alive_events: &[BusHostAlive],
+) -> FleetLivenessActions {
+    let mut actions = FleetLivenessActions::default();
+
+    for ev in alive_events {
+        if ev.host.is_empty() {
+            continue;
+        }
+        if ev.up {
+            if sync.down_hosts.remove(&ev.host) {
+                actions.probe_alive = true;
+            }
+        } else {
+            sync.down_hosts.insert(ev.host.clone());
+        }
+    }
+
     if stale {
         sync.was_stale = true;
         return actions;
@@ -89,6 +179,9 @@ fn reconcile_fleet_agents(
         actions.probe_alive = true;
     }
 
+    let Some(snap) = snap else {
+        return actions;
+    };
     let local_host = snap.host.as_deref().unwrap_or("");
     let mut known_hosts: BTreeSet<String> = BTreeSet::new();
     let mut errored_hosts: BTreeSet<String> = BTreeSet::new();
@@ -100,6 +193,7 @@ fn reconcile_fleet_agents(
         if !u.host.is_empty() {
             known_hosts.insert(u.host.clone());
             errored_hosts.insert(u.host.clone());
+            sync.down_hosts.insert(u.host.clone());
         }
     }
     for h in &snap.hosts {
@@ -107,7 +201,10 @@ fn reconcile_fleet_agents(
             continue;
         }
         known_hosts.insert(h.host.clone());
-        if !h.reachable || has_non_empty_err(h.error.as_deref()) {
+        if !h.reachable {
+            errored_hosts.insert(h.host.clone());
+            sync.down_hosts.insert(h.host.clone());
+        } else if has_non_empty_err(h.error.as_deref()) {
             errored_hosts.insert(h.host.clone());
         }
     }
@@ -117,7 +214,10 @@ fn reconcile_fleet_agents(
             continue;
         }
         known_hosts.insert(host.to_owned());
-        if !a.host_reachable || has_non_empty_err(a.host_error.as_deref()) {
+        if !a.host_reachable {
+            errored_hosts.insert(host.to_owned());
+            sync.down_hosts.insert(host.to_owned());
+        } else if has_non_empty_err(a.host_error.as_deref()) {
             errored_hosts.insert(host.to_owned());
         }
     }
@@ -128,62 +228,32 @@ fn reconcile_fleet_agents(
         .cloned()
         .collect();
 
-    // Any host transitioning into `healthy_reachable` after boot (including one previously seen in
-    // `unreachable_hosts`) triggers an `Alive` mux probe.
     for host in &healthy_reachable {
-        if !sync.reachable_hosts.contains(host)
-            && (!sync.seen_hosts.is_empty() || !sync.seeded_hosts.is_empty())
-        {
+        if sync.down_hosts.remove(host) {
             actions.probe_alive = true;
         }
     }
-    sync.seen_hosts.extend(known_hosts.iter().cloned());
-    sync.reachable_hosts = healthy_reachable.clone();
 
-    let mut current_live_on_healthy: BTreeSet<String> = BTreeSet::new();
-    let mut explicitly_departed_on_healthy: BTreeSet<String> = BTreeSet::new();
+    // Explicit departed state (`live: false`) on a reachable, error-free host releases a mounted
+    // panel or saved store entry (for example a boot-restored `[exited]` card whose agent was
+    // cleaned up while the wall was off). Never removes by absence.
+    let mut live_on_healthy: BTreeSet<String> = BTreeSet::new();
+    let mut departed_on_healthy: BTreeSet<String> = BTreeSet::new();
     for a in &snap.agents {
         let host = a.host.as_deref().unwrap_or(local_host);
         if host.is_empty() || !healthy_reachable.contains(host) {
             continue;
         }
         let target = canonical_agent_target(&a.name, host);
-        sync.absent_strikes.remove(&target);
         if a.live {
-            current_live_on_healthy.insert(target.clone());
-            // Auto-open a panel for newly spawned remote agents on already-seeded healthy hosts.
-            if host != local_host
-                && sync.seeded_hosts.contains(host)
-                && !sync.live_targets.contains(&target)
-            {
-                let remote_id = format!("{host}/agents/agent-{}", a.name);
-                if wall.model().terminal(&remote_id).is_none()
-                    && !actions.auto_attach_remote.contains(&remote_id)
-                {
-                    actions.auto_attach_remote.push(remote_id);
-                }
-            }
+            live_on_healthy.insert(target);
         } else {
-            explicitly_departed_on_healthy.insert(target);
+            departed_on_healthy.insert(target);
         }
     }
 
-    // Collect every mounted agent panel plus any unmounted saved agent id in the store (e.g. a
-    // local `gx-` agent whose process exited via `terminal_ended` and is later cleaned up).
     let mut candidate_panels: BTreeSet<String> = wall.model().order().iter().cloned().collect();
     candidate_panels.extend(wall.store().known_terminal_ids());
-
-    // Track targets we need to advance vanish counts for on `healthy_reachable` hosts.
-    let mut absent_targets_on_healthy: BTreeSet<String> = BTreeSet::new();
-    for target in &sync.live_targets {
-        let host = target.rsplit_once('@').map_or("", |(_, h)| h);
-        if healthy_reachable.contains(host)
-            && !current_live_on_healthy.contains(target)
-            && !explicitly_departed_on_healthy.contains(target)
-        {
-            absent_targets_on_healthy.insert(target.clone());
-        }
-    }
     for panel_id in &candidate_panels {
         let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
             continue;
@@ -192,64 +262,10 @@ fn reconcile_fleet_agents(
             continue;
         }
         let target = canonical_agent_target(&name, &host);
-        if !current_live_on_healthy.contains(&target)
-            && !explicitly_departed_on_healthy.contains(&target)
-        {
-            absent_targets_on_healthy.insert(target);
+        if departed_on_healthy.contains(&target) && !live_on_healthy.contains(&target) {
+            push_unique(&mut actions.release_cleaned_up, panel_id.clone());
         }
     }
-    for target in &absent_targets_on_healthy {
-        let count = sync.absent_strikes.entry(target.clone()).or_insert(0);
-        *count = count.saturating_add(1);
-    }
-
-    // Release mounted panels and saved store entries on healthy reachable hosts when:
-    // 1. The fleet explicitly reported `live: false` (cleaned up), OR
-    // 2. The target was absent across two consecutive healthy snapshots (protecting against a
-    //    single truncated/empty snapshot glitch), OR
-    // 3. The panel is a boot-restored dismissible `[exited]` card (`NoTerminal`) never seen live
-    //    in this session and completely absent from its healthy, error-free host.
-    for panel_id in &candidate_panels {
-        let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
-            continue;
-        };
-        if !healthy_reachable.contains(&host) {
-            continue;
-        }
-        let target = canonical_agent_target(&name, &host);
-        if current_live_on_healthy.contains(&target) {
-            continue;
-        }
-        let strikes = sync.absent_strikes.get(&target).copied().unwrap_or(0);
-        let restored_ended_never_live = !sync.live_targets.contains(&target)
-            && wall
-                .model()
-                .terminal(panel_id)
-                .is_some_and(|t| t.conn_state.is_dismissible_ended());
-        let cleaned_up = explicitly_departed_on_healthy.contains(&target)
-            || strikes >= 2
-            || restored_ended_never_live;
-        if cleaned_up {
-            actions.release_cleaned_up.push(panel_id.clone());
-        }
-    }
-
-    // Update `live_targets` ONLY for healthy reachable hosts, and never drop a live target on a
-    // single transient empty snapshot (require explicit `live: false` or `absent_strikes >= 2`).
-    sync.live_targets.retain(|target| {
-        let host = target.rsplit_once('@').map_or("", |(_, h)| h);
-        if !healthy_reachable.contains(host) || current_live_on_healthy.contains(target) {
-            return true;
-        }
-        if explicitly_departed_on_healthy.contains(target) {
-            return false;
-        }
-        sync.absent_strikes.get(target).copied().unwrap_or(0) < 2
-    });
-    sync.live_targets.extend(current_live_on_healthy);
-    sync.absent_strikes
-        .retain(|target, count| *count < 2 || sync.live_targets.contains(target));
-    sync.seeded_hosts.extend(healthy_reachable);
 
     actions
 }
@@ -688,18 +704,33 @@ impl App {
             for id in sessions.take_external_appeared() {
                 match sessions.adopt(&id) {
                     Ok((cols, rows)) => {
-                        let mut appeared =
-                            TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
-                        if let Some(title) = sessions.default_title_for(&id) {
-                            appeared = appeared.with_title(title);
+                        if wall.model().terminal(&id).is_some() {
+                            // Swap in place (e.g. local `gx-*` `[exited]` card resumed/revived)
+                            // without disturbing its canvas position or group cell.
+                            if let Some(role) = sessions.role(&id) {
+                                wall.terminal_role(&id, map_panel_role(role));
+                            }
+                            if let Some(state) = sessions.conn_state(&id) {
+                                wall.terminal_conn_state(&id, state.clone());
+                            }
+                            wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
+                        } else {
+                            let mut appeared = TerminalAppeared::adopted(
+                                id.clone(),
+                                u32::from(cols),
+                                u32::from(rows),
+                            );
+                            if let Some(title) = sessions.default_title_for(&id) {
+                                appeared = appeared.with_title(title);
+                            }
+                            if let Some(state) = sessions.conn_state(&id) {
+                                appeared = appeared.with_conn_state(state.clone());
+                            }
+                            if let Some(role) = sessions.role(&id) {
+                                appeared = appeared.with_role(map_panel_role(role));
+                            }
+                            wall.terminal_appeared(appeared);
                         }
-                        if let Some(state) = sessions.conn_state(&id) {
-                            appeared = appeared.with_conn_state(state.clone());
-                        }
-                        if let Some(role) = sessions.role(&id) {
-                            appeared = appeared.with_role(map_panel_role(role));
-                        }
-                        wall.terminal_appeared(appeared);
                         heard = true;
                         ui_heard = true;
                     }
@@ -729,30 +760,105 @@ impl App {
             if let Some(msg) = agents.take_notice() {
                 wall.notify(&msg);
             }
-            if agents_changed {
-                if let Some(snap) = wall.bus_snapshot().cloned() {
-                    let stale = wall.bus_stale().is_some();
-                    let sync_actions =
-                        reconcile_fleet_agents(wall, &mut self.fleet_sync, &snap, stale);
-                    if sync_actions.probe_alive {
-                        if let Some(Terminals::Live(sessions)) = &self.terms {
-                            sessions.probe_with_reason(Some("alive"));
+            let agent_changes = agents.drain_agent_changes();
+            let alive_events = agents.drain_host_alive();
+            if agents_changed || !agent_changes.is_empty() || !alive_events.is_empty() {
+                let snap = wall.bus_snapshot().cloned();
+                let stale = wall.bus_stale().is_some();
+                let local_host = snap.as_ref().and_then(|s| s.host.as_deref()).unwrap_or("");
+
+                let change_actions = plan_agent_change_events(wall, local_host, &agent_changes);
+                let liveness_actions = reconcile_fleet_liveness(
+                    wall,
+                    &mut self.fleet_sync,
+                    snap.as_ref(),
+                    stale,
+                    &alive_events,
+                );
+
+                if liveness_actions.probe_alive {
+                    if let Some(Terminals::Live(sessions)) = &self.terms {
+                        sessions.probe_with_reason(Some("alive"));
+                    }
+                }
+                let spawned_now: BTreeSet<String> = change_actions
+                    .auto_attach_remote
+                    .iter()
+                    .chain(change_actions.replace_remote.iter())
+                    .chain(change_actions.reattach_local.iter())
+                    .cloned()
+                    .collect();
+                for id in change_actions.release_cleaned_up.into_iter().chain(
+                    liveness_actions
+                        .release_cleaned_up
+                        .into_iter()
+                        .filter(|id| !spawned_now.contains(id)),
+                ) {
+                    if wall.release_terminal(&id) {
+                        self.pending_remote_attaches.remove(&id);
+                        if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                            sessions.dismiss(&id);
+                        }
+                        self.render_ids
+                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                        agents_changed = true;
+                        ui_heard = true;
+                    }
+                }
+                for id in change_actions.close_failed_spawn {
+                    self.pending_remote_attaches.remove(&id);
+                    wall.cancel_pending_spawn_for(&id);
+                    if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                        sessions.dismiss(&id);
+                    }
+                    if wall.release_terminal(&id) {
+                        self.render_ids
+                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                        agents_changed = true;
+                        ui_heard = true;
+                    }
+                }
+                for remote_id in change_actions.replace_remote {
+                    if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                        match sessions.replace_remote(&remote_id) {
+                            Ok(term_session::RemoteAttachOutcome::Attached {
+                                cols,
+                                rows,
+                                conn_state,
+                                role,
+                            }) => {
+                                wall.terminal_role(&remote_id, map_panel_role(role));
+                                wall.terminal_conn_state(&remote_id, conn_state);
+                                wall.terminal_resized(&remote_id, u32::from(cols), u32::from(rows));
+                                agents_changed = true;
+                                ui_heard = true;
+                            }
+                            Ok(term_session::RemoteAttachOutcome::Pending) => {}
+                            Err(err) => {
+                                log::warn!("could not replace remote agent {remote_id}: {err}");
+                            }
                         }
                     }
-                    for id in sync_actions.release_cleaned_up {
-                        if wall.release_terminal(&id) {
-                            if let Some(Terminals::Live(sessions)) = &mut self.terms {
-                                sessions.dismiss(&id);
+                }
+                for local_id in change_actions.reattach_local {
+                    if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                        if let Ok((cols, rows)) = sessions.reattach(&local_id) {
+                            if let Some(role) = sessions.role(&local_id) {
+                                wall.terminal_role(&local_id, map_panel_role(role));
                             }
-                            self.render_ids
-                                .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                            if let Some(state) = sessions.conn_state(&local_id) {
+                                wall.terminal_conn_state(&local_id, state.clone());
+                            }
+                            wall.terminal_resized(&local_id, u32::from(cols), u32::from(rows));
+                            agents_changed = true;
                             ui_heard = true;
                         }
                     }
-                    for remote_id in sync_actions.auto_attach_remote {
-                        let _ = wall.attach_terminal(&remote_id);
-                        ui_heard = true;
-                    }
+                }
+                for remote_id in change_actions.auto_attach_remote {
+                    let _ = wall.attach_terminal(&remote_id);
+                    agents_changed = true;
+                    ui_heard = true;
                 }
                 agents_ui_relevant = wall.store().sidebar().open
                     || wall.palette_open()
@@ -1166,8 +1272,9 @@ mod tests {
     }
 
     #[test]
-    fn fleet_agent_sync_seeds_boot_auto_opens_new_remote_and_releases_cleaned_up() {
-        use wall_core::bus::{AgentRecord, HostUnreachable};
+    fn explicit_agent_change_events_drive_spawn_replace_failed_spawn_and_cleanup_with_zero_heuristics(
+    ) {
+        use wall_core::bus::{AgentRecord, BusHostStatus, HostUnreachable};
         use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
         use wall_core::store::{Storage, WallStore};
         use wall_core::wall::{Wall, WallOptions};
@@ -1182,257 +1289,229 @@ mod tests {
             }
         }
 
-        let agent = |name: &str, host: &str, live: bool, status: &str| AgentRecord {
-            name: name.into(),
-            host: Some(host.into()),
-            live,
-            status: Some(status.into()),
-            host_reachable: true,
-            ..AgentRecord::default()
+        let agent_ev = |host: &str, agent: &str, change: &str, reason: &str| BusAgentChange {
+            host: host.into(),
+            agent: agent.into(),
+            change: change.into(),
+            reason: reason.into(),
         };
 
         let mut wall = Wall::new(
-            WallStore::with_storage(Box::new(NullStorage), "fleet-sync"),
+            WallStore::with_storage(Box::new(NullStorage), "explicit-events"),
             WallOptions::default(),
         );
-        // Saved remote panel from before boot (already mounted).
+        // Saved remote panel plus local `gx-coder` panel in a group.
         wall.terminal_appeared(
             TerminalAppeared::adopted("peer-b/agents/agent-saved", 80, 24)
                 .with_role(PanelRole::Attach),
         );
-        wall.drain_effects();
-        let mut sync = FleetAgentSync::default();
-
-        // 1. First snapshot seeds pre-existing agents (`old-peer` on `peer-b`) without auto-opening!
-        let snap1 = AgentsSnapshot {
-            gen: 1,
-            host: Some("host-a".into()),
-            agents: vec![
-                agent("saved", "peer-b", true, "idle"),
-                agent("old-peer", "peer-b", true, "idle"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a1 = reconcile_fleet_agents(&wall, &mut sync, &snap1, false);
-        assert!(a1.auto_attach_remote.is_empty());
-        assert!(a1.release_cleaned_up.is_empty());
-        assert!(!a1.probe_alive);
-
-        // 2. Newly spawned remote agent `fresh` on already-seeded `peer-b` auto-opens!
-        let snap2 = AgentsSnapshot {
-            gen: 2,
-            host: Some("host-a".into()),
-            agents: vec![
-                agent("saved", "peer-b", true, "idle"),
-                agent("old-peer", "peer-b", true, "idle"),
-                agent("fresh", "peer-b", true, "processing"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a2 = reconcile_fleet_agents(&wall, &mut sync, &snap2, false);
-        assert_eq!(a2.auto_attach_remote, vec!["peer-b/agents/agent-fresh"]);
-        assert!(a2.release_cleaned_up.is_empty());
         wall.terminal_appeared(
-            TerminalAppeared::new("peer-b/agents/agent-fresh", 80, 24).with_role(PanelRole::Attach),
-        );
-
-        // 3. `fresh` process exits (`live: true, status: "ended"`) BEFORE `agent cleanup`:
-        //    its `[exited]` card MUST stay mounted!
-        wall.terminal_conn_state(
-            "peer-b/agents/agent-fresh",
-            PanelConnState::Ended {
-                exit: Some(PanelExitInfo {
-                    code: Some(0),
-                    signal: None,
-                }),
-                ended_at_ms: Some(1_796_662_800_000),
-                ended_at_approx: false,
-                dismissible: true,
-            },
-        );
-        let snap3 = AgentsSnapshot {
-            gen: 3,
-            host: Some("host-a".into()),
-            agents: vec![
-                agent("saved", "peer-b", true, "idle"),
-                agent("old-peer", "peer-b", true, "idle"),
-                agent("fresh", "peer-b", true, "ended"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a3 = reconcile_fleet_agents(&wall, &mut sync, &snap3, false);
-        assert!(
-            a3.release_cleaned_up.is_empty(),
-            "exited-but-uncleaned agent must keep its [exited] card: {a3:?}"
-        );
-
-        // 4. `peer-b` goes unreachable while sleeping: MUST NOT release panels!
-        let snap4 = AgentsSnapshot {
-            gen: 4,
-            host: Some("host-a".into()),
-            agents: Vec::new(),
-            unreachable_hosts: vec![HostUnreachable {
-                host: "peer-b".into(),
-                error: Some("offline".into()),
-            }],
-            ..AgentsSnapshot::default()
-        };
-        let a4 = reconcile_fleet_agents(&wall, &mut sync, &snap4, false);
-        assert!(a4.release_cleaned_up.is_empty());
-        assert!(a4.auto_attach_remote.is_empty());
-
-        // 5. `peer-b` wakes up (`Alive`): triggers `probe_alive`, does NOT falsely re-spawn
-        //    `old-peer`, and DOES release `fresh` now that it was cleaned up (`live: false`)!
-        let snap5 = AgentsSnapshot {
-            gen: 5,
-            host: Some("host-a".into()),
-            agents: vec![
-                agent("saved", "peer-b", true, "idle"),
-                agent("old-peer", "peer-b", true, "idle"),
-                agent("fresh", "peer-b", false, "ended"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a5 = reconcile_fleet_agents(&wall, &mut sync, &snap5, false);
-        assert!(
-            a5.probe_alive,
-            "host returning to reachable must trigger Alive probe"
-        );
-        assert!(
-            a5.auto_attach_remote.is_empty(),
-            "host returning reachable must not flood existing agents: {a5:?}"
-        );
-        assert_eq!(
-            a5.release_cleaned_up,
-            vec!["peer-b/agents/agent-fresh"],
-            "cleaned-up remote agent must release its kept [exited] card"
-        );
-        assert!(wall.release_terminal("peer-b/agents/agent-fresh"));
-        assert!(wall.model().terminal("peer-b/agents/agent-fresh").is_none());
-    }
-
-    #[test]
-    fn local_gx_ended_preserves_store_and_group_until_fleet_cleanup() {
-        use wall_core::bus::{AgentRecord, BusHostStatus};
-        use wall_core::conn::PanelRole;
-        use wall_core::store::{Storage, WallStore};
-        use wall_core::wall::{Wall, WallOptions};
-
-        struct NullStorage;
-        impl Storage for NullStorage {
-            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
-                Ok(None)
-            }
-            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut wall = Wall::new(
-            WallStore::with_storage(Box::new(NullStorage), "gx-ended-keep"),
-            WallOptions::default(),
-        );
-        wall.terminal_appeared(
-            TerminalAppeared::new("gx-coder", 80, 24).with_role(PanelRole::Attach),
+            TerminalAppeared::adopted("gx-coder", 80, 24).with_role(PanelRole::Attach),
         );
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
-        assert!(wall
-            .run("terminal.move gx-coder 250 180")
-            .text
-            .starts_with("OK"));
         assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
         let saved_group = wall
             .groups()
             .group_of("gx-coder")
             .expect("gx-coder grouped")
             .to_owned();
-        let saved_pos = wall.model().terminal("gx-coder").unwrap().position;
         wall.drain_effects();
 
-        // 1. `News::Ended` means the local agent process exited (NOT cleaned up):
-        //    must unmount cleanly WITHOUT erasing the store entry or group membership.
-        let mut unmounted = Vec::new();
+        // 1. Explicit `spawned` on a remote host auto-opens even if that host had zero prior agents!
+        let a_spawn = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &[agent_ev("peer-empty", "first", "spawned", "")],
+        );
+        assert_eq!(
+            a_spawn.auto_attach_remote,
+            vec!["peer-empty/agents/agent-first"]
+        );
+        assert!(a_spawn.release_cleaned_up.is_empty());
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-empty/agents/agent-first", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+
+        // 2. Local `gx-coder` AND remote `peer-empty/agents/agent-first` exit without cleanup:
+        //    both hold dismissible `[exited]` cards and stay mounted across `News::Ended`.
+        let ended_card = PanelConnState::Ended {
+            exit: Some(PanelExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+            ended_at_ms: Some(1_796_662_800_000),
+            ended_at_approx: false,
+            dismissible: true,
+        };
         apply_session_news(
             &mut wall,
-            vec![News::Ended {
-                id: "gx-coder".into(),
-            }],
+            vec![
+                News::ConnState {
+                    id: "gx-coder".into(),
+                    state: ended_card.clone(),
+                },
+                News::Ended {
+                    id: "gx-coder".into(),
+                },
+                News::ConnState {
+                    id: "peer-empty/agents/agent-first".into(),
+                    state: ended_card,
+                },
+                News::Ended {
+                    id: "peer-empty/agents/agent-first".into(),
+                },
+            ],
             1_000,
             |_| None,
             |_, _, _, _, _| {},
-            |id| unmounted.push(id.to_owned()),
+            |_| {},
         );
-        assert_eq!(unmounted, vec!["gx-coder"]);
-        assert!(wall.model().terminal("gx-coder").is_none());
-        assert!(
-            wall.store().known_terminal_ids().contains("gx-coder"),
-            "store entry must survive local process exit"
+        assert!(wall.model().terminal("gx-coder").is_some());
+        assert!(wall
+            .model()
+            .terminal("peer-empty/agents/agent-first")
+            .is_some());
+
+        // 3. `removed` with `reason: "replaced"` + `spawned` (resume/revive):
+        //    MUST NOT release layout/group; MUST swap in place on BOTH local and remote!
+        let a_replace = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &[
+                agent_ev("host-a", "coder", "removed", "replaced"),
+                agent_ev("host-a", "coder", "spawned", ""),
+                agent_ev("peer-empty", "first", "removed", "replaced"),
+                agent_ev("peer-empty", "first", "spawned", ""),
+            ],
         );
+        assert!(a_replace.release_cleaned_up.is_empty());
+        assert!(a_replace.close_failed_spawn.is_empty());
+        assert!(a_replace.auto_attach_remote.is_empty());
+        assert_eq!(a_replace.reattach_local, vec!["gx-coder"]);
         assert_eq!(
-            wall.groups().group_of("gx-coder").as_deref(),
-            Some(saved_group.as_str()),
-            "group membership must survive local process exit"
-        );
-
-        // 2. Fleet snapshot reports `coder` still `live: true, status: "ended"` (uncleaned):
-        //    reconcile MUST NOT release its saved layout!
-        let mut sync = FleetAgentSync::default();
-        let snap_exited = AgentsSnapshot {
-            gen: 1,
-            host: Some("host-a".into()),
-            hosts: vec![BusHostStatus {
-                host: "host-a".into(),
-                reachable: true,
-                error: None,
-            }],
-            agents: vec![AgentRecord {
-                name: "coder".into(),
-                host: Some("host-a".into()),
-                live: true,
-                status: Some("ended".into()),
-                host_reachable: true,
-                ..AgentRecord::default()
-            }],
-            ..AgentsSnapshot::default()
-        };
-        let a1 = reconcile_fleet_agents(&wall, &mut sync, &snap_exited, false);
-        assert!(a1.release_cleaned_up.is_empty());
-
-        // 3. Resuming `gx-coder` returns it to its saved group and position.
-        wall.terminal_appeared(
-            TerminalAppeared::adopted("gx-coder", 80, 24).with_role(PanelRole::Attach),
+            a_replace.replace_remote,
+            vec!["peer-empty/agents/agent-first"]
         );
         assert_eq!(
             wall.groups().group_of("gx-coder").as_deref(),
             Some(saved_group.as_str())
         );
-        let resumed_pos = wall.model().terminal("gx-coder").unwrap().position;
-        assert!((resumed_pos.x - saved_pos.x).abs() < 1e-3);
-        assert!((resumed_pos.y - saved_pos.y).abs() < 1e-3);
 
-        // 4. Process exits again, then `agent cleanup` marks `live: false`:
-        //    `reconcile_fleet_agents` releases the unmounted saved store entry & group!
-        apply_session_news(
-            &mut wall,
-            vec![News::Ended {
-                id: "gx-coder".into(),
-            }],
-            2_000,
-            |_| None,
-            |_, _, _, _, _| {},
-            |_| {},
+        // 4. `spawned` followed by `removed` with `reason: "failed_spawn"` in the same batch:
+        //    cancels the auto-open and closes the pending panel.
+        let a_fail = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &[
+                agent_ev("peer-b", "boom", "spawned", ""),
+                agent_ev("peer-b", "boom", "removed", "failed_spawn"),
+            ],
         );
-        let snap_cleaned = AgentsSnapshot {
-            gen: 2,
+        assert!(a_fail.auto_attach_remote.is_empty());
+        assert_eq!(a_fail.close_failed_spawn, vec!["peer-b/agents/agent-boom"]);
+
+        // 5. `removed` with `reason: "cleanup"` releases on EVERY host (local & remote, including
+        //    kept `[exited]` cards!).
+        let a_cleanup = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &[
+                agent_ev("host-a", "coder", "removed", "cleanup"),
+                agent_ev("peer-empty", "first", "removed", "cleanup"),
+            ],
+        );
+        assert_eq!(
+            a_cleanup.release_cleaned_up,
+            vec!["gx-coder", "peer-empty/agents/agent-first"]
+        );
+        for id in &a_cleanup.release_cleaned_up {
+            assert!(wall.release_terminal(id));
+        }
+        assert!(wall.model().terminal("gx-coder").is_none());
+        assert!(wall.groups().group_of("gx-coder").is_none());
+        assert!(wall
+            .model()
+            .terminal("peer-empty/agents/agent-first")
+            .is_none());
+
+        // 6. Snapshots NEVER remove by absence — even ten consecutive empty snapshots on a
+        //    reachable host release ZERO panels!
+        let mut host_sync = FleetHostSync::default();
+        let empty_snap = AgentsSnapshot {
+            gen: 1,
             host: Some("host-a".into()),
             hosts: vec![BusHostStatus {
-                host: "host-a".into(),
+                host: "peer-b".into(),
                 reachable: true,
                 error: None,
             }],
+            agents: Vec::new(),
+            ..AgentsSnapshot::default()
+        };
+        for _ in 0..10 {
+            let liveness =
+                reconcile_fleet_liveness(&wall, &mut host_sync, Some(&empty_snap), false, &[]);
+            assert!(
+                liveness.release_cleaned_up.is_empty(),
+                "snapshots must never remove panels by absence"
+            );
+        }
+
+        // 7. Explicit `BusHostAlive { up: false }` followed by `up: true` fires `probe_alive`
+        //    (while initial `up: true` on connect does NOT spuriously probe).
+        let init_alive = reconcile_fleet_liveness(
+            &wall,
+            &mut host_sync,
+            None,
+            false,
+            &[BusHostAlive {
+                host: "peer-b".into(),
+                up: true,
+            }],
+        );
+        assert!(!init_alive.probe_alive);
+        let down_alive = reconcile_fleet_liveness(
+            &wall,
+            &mut host_sync,
+            None,
+            false,
+            &[BusHostAlive {
+                host: "peer-b".into(),
+                up: false,
+            }],
+        );
+        assert!(!down_alive.probe_alive);
+        let back_alive = reconcile_fleet_liveness(
+            &wall,
+            &mut host_sync,
+            None,
+            false,
+            &[BusHostAlive {
+                host: "peer-b".into(),
+                up: true,
+            }],
+        );
+        assert!(back_alive.probe_alive);
+
+        // 8. Explicit `live: false` in a healthy snapshot releases a boot-restored `[exited]`
+        //    card cleaned up while the wall was off, while skipping hosts with `error.is_some()`
+        //    or in `unreachable_hosts`.
+        let errored_snap = AgentsSnapshot {
+            gen: 2,
+            host: Some("host-a".into()),
+            hosts: vec![BusHostStatus {
+                host: "peer-b".into(),
+                reachable: true,
+                error: Some("read error".into()),
+            }],
+            unreachable_hosts: vec![HostUnreachable {
+                host: "peer-down".into(),
+                error: Some("offline".into()),
+            }],
             agents: vec![AgentRecord {
-                name: "coder".into(),
-                host: Some("host-a".into()),
+                name: "saved".into(),
+                host: Some("peer-b".into()),
                 live: false,
                 status: Some("ended".into()),
                 host_reachable: true,
@@ -1440,230 +1519,33 @@ mod tests {
             }],
             ..AgentsSnapshot::default()
         };
-        let a2 = reconcile_fleet_agents(&wall, &mut sync, &snap_cleaned, false);
-        assert_eq!(a2.release_cleaned_up, vec!["gx-coder"]);
-        assert!(wall.release_terminal("gx-coder"));
-        assert!(!wall.store().known_terminal_ids().contains("gx-coder"));
-        assert!(wall.groups().group_of("gx-coder").is_none());
-    }
+        let err_act =
+            reconcile_fleet_liveness(&wall, &mut host_sync, Some(&errored_snap), false, &[]);
+        assert!(err_act.release_cleaned_up.is_empty());
 
-    #[test]
-    fn fleet_sync_guards_single_snapshot_vanish_host_errors_zero_agent_hosts_and_restored_cleanup()
-    {
-        use wall_core::bus::{AgentRecord, BusHostStatus, HostUnreachable};
-        use wall_core::conn::{PanelConnState, PanelRole};
-        use wall_core::store::{Storage, WallStore};
-        use wall_core::wall::{Wall, WallOptions};
-
-        struct NullStorage;
-        impl Storage for NullStorage {
-            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
-                Ok(None)
-            }
-            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let agent = |name: &str, host: &str, live: bool, status: &str| AgentRecord {
-            name: name.into(),
-            host: Some(host.into()),
-            live,
-            status: Some(status.into()),
-            host_reachable: true,
-            ..AgentRecord::default()
-        };
-
-        let mut wall = Wall::new(
-            WallStore::with_storage(Box::new(NullStorage), "fleet-guards"),
-            WallOptions::default(),
-        );
-        // Active remote panel on `peer-b`, plus a boot-restored `[exited]` card (`NoTerminal`)
-        // for an agent that was cleaned up while the wall was off, plus one for an uncleaned
-        // exited agent.
-        wall.terminal_appeared(
-            TerminalAppeared::adopted("peer-b/agents/agent-live", 80, 24)
-                .with_role(PanelRole::Attach),
-        );
-        wall.terminal_appeared(
-            TerminalAppeared::adopted("peer-b/agents/agent-gone-while-off", 80, 24)
-                .with_role(PanelRole::Attach)
-                .with_conn_state(PanelConnState::Ended {
-                    exit: None,
-                    ended_at_ms: Some(1_000),
-                    ended_at_approx: true,
-                    dismissible: true,
-                }),
-        );
-        wall.terminal_appeared(
-            TerminalAppeared::adopted("peer-b/agents/agent-exited-uncleaned", 80, 24)
-                .with_role(PanelRole::Attach)
-                .with_conn_state(PanelConnState::Ended {
-                    exit: None,
-                    ended_at_ms: Some(1_000),
-                    ended_at_approx: true,
-                    dismissible: true,
-                }),
-        );
-        let mut sync = FleetAgentSync::default();
-
-        // 1. Boot snapshot:
-        //    - `peer-empty` is reachable with ZERO agents -> MUST be seeded on snapshot 1!
-        //    - `peer-down` is in `unreachable_hosts`.
-        //    - `peer-b` is reachable and error-free: `agent-gone-while-off` is absent -> MUST
-        //      release immediately, while `agent-exited-uncleaned` (`live: true`) stays mounted!
-        let snap1 = AgentsSnapshot {
-            gen: 1,
-            host: Some("host-a".into()),
-            hosts: vec![
-                BusHostStatus {
-                    host: "host-a".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-b".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-empty".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-down".into(),
-                    reachable: false,
-                    error: Some("offline".into()),
-                },
-            ],
-            unreachable_hosts: vec![HostUnreachable {
-                host: "peer-down".into(),
-                error: Some("offline".into()),
-            }],
-            agents: vec![
-                agent("live", "peer-b", true, "idle"),
-                agent("exited-uncleaned", "peer-b", true, "ended"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a1 = reconcile_fleet_agents(&wall, &mut sync, &snap1, false);
-        assert_eq!(
-            a1.release_cleaned_up,
-            vec!["peer-b/agents/agent-gone-while-off"]
-        );
-        assert!(wall.release_terminal("peer-b/agents/agent-gone-while-off"));
-        assert!(wall
-            .model()
-            .terminal("peer-b/agents/agent-exited-uncleaned")
-            .is_some());
-
-        // 2. First agent spawns on previously-empty `peer-empty` -> MUST auto-open immediately!
-        //    Also `peer-down` comes online -> MUST trigger `probe_alive`!
-        let snap2 = AgentsSnapshot {
-            gen: 2,
-            host: Some("host-a".into()),
-            hosts: vec![
-                BusHostStatus {
-                    host: "host-a".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-b".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-empty".into(),
-                    reachable: true,
-                    error: None,
-                },
-                BusHostStatus {
-                    host: "peer-down".into(),
-                    reachable: true,
-                    error: None,
-                },
-            ],
-            agents: vec![
-                agent("live", "peer-b", true, "idle"),
-                agent("exited-uncleaned", "peer-b", true, "ended"),
-                agent("first-ever", "peer-empty", true, "processing"),
-            ],
-            ..AgentsSnapshot::default()
-        };
-        let a2 = reconcile_fleet_agents(&wall, &mut sync, &snap2, false);
-        assert_eq!(
-            a2.auto_attach_remote,
-            vec!["peer-empty/agents/agent-first-ever"],
-            "first agent on a zero-agent remote host must auto-open"
-        );
-        assert!(
-            a2.probe_alive,
-            "unreachable host returning must probe alive"
-        );
-
-        // 3. Host read error (`reachable: true` with non-empty `error`) and empty agent list on
-        //    `peer-b`: MUST NOT release panels or advance vanish count!
-        let snap3 = AgentsSnapshot {
+        let healthy_departed = AgentsSnapshot {
             gen: 3,
             host: Some("host-a".into()),
             hosts: vec![BusHostStatus {
                 host: "peer-b".into(),
                 reachable: true,
-                error: Some("store read hiccup".into()),
-            }],
-            agents: Vec::new(),
-            ..AgentsSnapshot::default()
-        };
-        let a3 = reconcile_fleet_agents(&wall, &mut sync, &snap3, false);
-        assert!(
-            a3.release_cleaned_up.is_empty(),
-            "host with non-empty error must never release panels: {a3:?}"
-        );
-
-        // 4. Single transient truncated/empty healthy snapshot on `peer-b`:
-        //    MUST NOT release panels (strike 1 < 2) AND MUST preserve `live_targets`!
-        let snap4 = AgentsSnapshot {
-            gen: 4,
-            host: Some("host-a".into()),
-            hosts: vec![BusHostStatus {
-                host: "peer-b".into(),
-                reachable: true,
                 error: None,
             }],
-            agents: Vec::new(),
-            ..AgentsSnapshot::default()
-        };
-        let a4 = reconcile_fleet_agents(&wall, &mut sync, &snap4, false);
-        assert!(
-            a4.release_cleaned_up.is_empty(),
-            "single truncated snapshot must not erase arranged panels: {a4:?}"
-        );
-
-        // 5. Recovery snapshot restores `live` (resetting strike to 0, zero false auto-open),
-        //    while `exited-uncleaned` is absent for the 2nd consecutive healthy snapshot ->
-        //    releases ONLY `exited-uncleaned`!
-        let snap5 = AgentsSnapshot {
-            gen: 5,
-            host: Some("host-a".into()),
-            hosts: vec![BusHostStatus {
-                host: "peer-b".into(),
-                reachable: true,
-                error: None,
+            agents: vec![AgentRecord {
+                name: "saved".into(),
+                host: Some("peer-b".into()),
+                live: false,
+                status: Some("ended".into()),
+                host_reachable: true,
+                ..AgentRecord::default()
             }],
-            agents: vec![agent("live", "peer-b", true, "idle")],
             ..AgentsSnapshot::default()
         };
-        let a5 = reconcile_fleet_agents(&wall, &mut sync, &snap5, false);
-        assert!(
-            a5.auto_attach_remote.is_empty(),
-            "single glitch must not lose live_targets and trigger false auto-open: {a5:?}"
-        );
+        let dep_act =
+            reconcile_fleet_liveness(&wall, &mut host_sync, Some(&healthy_departed), false, &[]);
         assert_eq!(
-            a5.release_cleaned_up,
-            vec!["peer-b/agents/agent-exited-uncleaned"],
-            "two consecutive healthy absent snapshots must release the gone panel"
+            dep_act.release_cleaned_up,
+            vec!["peer-b/agents/agent-saved"]
         );
     }
 }

@@ -3244,3 +3244,147 @@ fn refused_take_before_resize_emits_user_notice_and_sends_no_resize() {
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
+
+/// Local `agents` extra-ns `gx-*` panels behave consistently with remote agents when their
+/// process exits: `Event::Closed` clears `front_screen` and keeps the session mounted as a
+/// dismissible `[exited]` card until explicit cleanup or Dismiss, and a subsequent resume/revive
+/// swaps the session back to `Live` in place.
+#[test]
+fn local_agents_extra_ns_keeps_dismissible_exited_card_and_swaps_in_place_on_resume() {
+    let scratch = ScratchDir::new("gxexited");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let extra_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let extra_sock = extra_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+    let extra_listener = UnixListener::bind(&extra_sock).unwrap();
+
+    let (close_tx, close_rx) = mpsc::channel::<()>();
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = extra_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let hello = read_frame(&mut s, &mut dec).unwrap();
+        assert_eq!(hello.ty, ty::HELLO);
+        send_welcome(&mut s, "extra-agents-inst", 1, false);
+
+        let mut next_handle: u32 = 10;
+        let mut sub_count: usize = 0;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let doc: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = doc["req"].as_u64().unwrap();
+            match doc["op"].as_str().unwrap_or("") {
+                "list" => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"terminals": [{"id": "agent-coder", "cols": 80, "rows": 24}]}),
+                    );
+                }
+                "status_follow" => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                "subscribe" => {
+                    sub_count += 1;
+                    let h = next_handle;
+                    next_handle += 1;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    if sub_count == 1 {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-AGENT-BEFORE-EXIT");
+                        if close_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                            let exit_f = frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(
+                                    &serde_json::json!({"ev": "exit", "code": 0, "seq": 2}),
+                                )
+                                .unwrap(),
+                            );
+                            let closed_f = frame::encode(
+                                ty::EVENT,
+                                h,
+                                &serde_json::to_vec(&serde_json::json!({"ev": "closed"})).unwrap(),
+                            );
+                            let _ = s.write_all(&exit_f);
+                            let _ = s.write_all(&closed_f);
+                        }
+                    } else {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-AGENT-RESUMED-IN-PLACE");
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &primary_target,
+        &[("agents".to_owned(), extra_target)],
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.adopt("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("gx-coder")
+            .is_some_and(|s| screen_text(s).contains("LOCAL-AGENT-BEFORE-EXIT"))
+    }));
+
+    // Trigger local agent process exit (`Event::Exit` + `Event::Closed`):
+    // MUST stay mounted in `sessions` as a cleared dismissible `[exited]` card (NOT removed!).
+    close_tx.send(()).unwrap();
+    let mut saw_ended_news = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if matches!(n, News::Ended { ref id } if id == "gx-coder") {
+                saw_ended_news = true;
+            }
+        }
+        matches!(
+            sessions.conn_state("gx-coder"),
+            Some(PanelConnState::Ended {
+                dismissible: true,
+                exit: Some(PanelExitInfo {
+                    code: Some(0),
+                    signal: None,
+                }),
+                ..
+            })
+        )
+    }));
+    assert!(
+        !saw_ended_news,
+        "dismissible local gx-* [exited] card must stay mounted in Sessions"
+    );
+    assert!(
+        is_screen_completely_blank(sessions.screen("gx-coder").unwrap()),
+        "exited local gx-* panel must clear stale text completely"
+    );
+
+    // Resuming the agent (`reattach("gx-coder")`) swaps the `[exited]` card back to `Live` in place.
+    sessions.reattach("gx-coder").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state("gx-coder")
+            .is_some_and(PanelConnState::is_live)
+            && sessions
+                .screen("gx-coder")
+                .is_some_and(|s| screen_text(s).contains("LOCAL-AGENT-RESUMED-IN-PLACE"))
+    }));
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}

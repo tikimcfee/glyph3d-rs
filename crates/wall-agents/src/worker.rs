@@ -19,6 +19,7 @@ use super::exec::{format_action_control_reply, run_action_process, ActionExecMod
 use super::options::WallAgentsOptions;
 use super::reads::{run_view_bounded, InFlightRead, ViewReadSpec};
 use super::verbs::{validate_parsed_fleet_action, ActionValidationContext, ParsedFleetAction};
+use super::{BusAgentChange, BusHostAlive};
 #[cfg(not(test))]
 use super::{MUTATION_ACTION_TIMEOUT, MUTATION_TERM_GRACE};
 
@@ -213,6 +214,8 @@ pub(super) struct FeedState {
     pub(super) error: Option<String>,
     pub(super) down_since: Option<SystemTime>,
     pub(super) pending_messages: Vec<(FleetMessage, bool)>,
+    pub(super) pending_agent_changes: Vec<BusAgentChange>,
+    pub(super) pending_host_alive: Vec<BusHostAlive>,
     pub(super) in_flight_reads: usize,
     pub(super) follower_pid: Option<u32>,
     #[cfg(test)]

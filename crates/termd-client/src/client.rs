@@ -2658,6 +2658,7 @@ mod tests {
     fn unexpected_drop_reconnects_resubscribes_repaints_and_emits_reconnected() {
         let scratch = ScratchDir::new("reconn");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
 
         let server = thread::spawn(move || {
             // Generation 1: accept, subscribe `t1` on handle 4, then drop abruptly!
@@ -2683,6 +2684,10 @@ mod tests {
                 }),
             ))
             .unwrap();
+            // Wait until the client thread finishes recording the subscription in `shared.subs`
+            // before dropping `s1`, avoiding a race where EOF triggers reconnect before
+            // `subscribe_with` inserts the handle.
+            drop_s1_rx.recv().unwrap();
             drop(s1); // Simulate unexpected brain crash!
 
             // Generation 2: accept reconnect, expect re-subscribe and push initial REPAINT
@@ -2748,6 +2753,7 @@ mod tests {
             .subscribe("t1", Role::Own, Some((80, 24)), 0)
             .unwrap();
         assert_eq!(sub.handle, 4);
+        drop_s1_tx.send(()).unwrap();
 
         let ev0 = client
             .events()

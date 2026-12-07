@@ -14,6 +14,7 @@ use agent_feed::{
 use super::projection::{project_agent_offers, project_fleet_panel_data, view_to_fleet_work};
 use super::reads::{run_view_bounded, ViewReadSpec};
 use super::worker::{WorkerEvent, WorkerMsg, WorkerState};
+use super::{BusAgentChange, BusHostAlive};
 
 impl WorkerState {
     pub(super) fn dispatch_effect(&mut self, effect: ModelEffect) {
@@ -566,6 +567,41 @@ impl WorkerState {
                     }
                 }
                 let mut should_wake = self.drain_model_messages();
+                let local_host = local_host_of(&self.model.view).to_string();
+                match &line {
+                    BusLine::Agent {
+                        host,
+                        agent,
+                        change,
+                        reason,
+                    } if self.opts.host_filter.includes(host, &local_host) => {
+                        self.feed_state
+                            .lock()
+                            .expect("feed state mutex poisoned")
+                            .pending_agent_changes
+                            .push(BusAgentChange {
+                                host: host.clone(),
+                                agent: agent.clone(),
+                                change: change.clone(),
+                                reason: reason.clone(),
+                            });
+                        should_wake = true;
+                    }
+                    BusLine::Alive { host, up }
+                        if self.opts.host_filter.includes(host, &local_host) =>
+                    {
+                        self.feed_state
+                            .lock()
+                            .expect("feed state mutex poisoned")
+                            .pending_host_alive
+                            .push(BusHostAlive {
+                                host: host.clone(),
+                                up: *up,
+                            });
+                        should_wake = true;
+                    }
+                    _ => {}
+                }
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
