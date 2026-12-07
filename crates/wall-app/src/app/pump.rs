@@ -1,6 +1,6 @@
 //! The per-wake pump: terminal news, termd state and the agent feeds into the wall.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use term_cells::Screen;
@@ -36,9 +36,12 @@ pub(super) struct FleetHostSync {
     has_connected_once: bool,
     was_stale: bool,
     probed_reconnect: bool,
-    last_seen_gen: u64,
-    pending_full_seed_gen: Option<u64>,
-    pending_host_seed_gen: BTreeMap<String, u64>,
+    pending_full_seed: bool,
+    pending_host_seed: BTreeSet<String>,
+    /// Panel ids that received an explicit `BusAgentChange { change: "spawned" }` and have not yet
+    /// appeared as `live: true` in a snapshot (or been cleaned up), so an older in-flight
+    /// `--departed` seed for a reused name cannot release the newly spawned panel.
+    spawned_awaiting_live: BTreeSet<String>,
     deferred_changes: Vec<BusAgentChange>,
 }
 
@@ -160,6 +163,7 @@ fn plan_agent_change_events(
         let in_store = known_store.contains(&panel_id);
         match ev.change.as_str() {
             "spawned" => {
+                sync.spawned_awaiting_live.insert(panel_id.clone());
                 actions.release_cleaned_up.retain(|x| x != &panel_id);
                 actions.close_failed_spawn.retain(|x| x != &panel_id);
                 if is_local {
@@ -183,6 +187,7 @@ fn plan_agent_change_events(
             }
             "removed" => match ev.reason.as_str() {
                 "cleanup" => {
+                    sync.spawned_awaiting_live.remove(&panel_id);
                     actions.auto_attach_remote.retain(|x| x != &panel_id);
                     actions.replace_remote.retain(|(x, _)| x != &panel_id);
                     actions.reattach_local.retain(|x| x != &panel_id);
@@ -190,6 +195,7 @@ fn plan_agent_change_events(
                     push_unique(&mut actions.release_cleaned_up, panel_id);
                 }
                 "failed_spawn" => {
+                    sync.spawned_awaiting_live.remove(&panel_id);
                     actions.auto_attach_remote.retain(|x| x != &panel_id);
                     actions.replace_remote.retain(|(x, _)| x != &panel_id);
                     actions.reattach_local.retain(|x| x != &panel_id);
@@ -232,7 +238,7 @@ fn reconcile_fleet_liveness(
         if sync.has_connected_once {
             actions.probe_alive = true;
             sync.probed_reconnect = true;
-            sync.pending_full_seed_gen = Some(sync.last_seen_gen);
+            sync.pending_full_seed = true;
         } else {
             sync.has_connected_once = true;
         }
@@ -245,12 +251,11 @@ fn reconcile_fleet_liveness(
         if ev.up {
             if sync.down_hosts.remove(&ev.host) {
                 actions.probe_alive = true;
-                sync.pending_host_seed_gen
-                    .insert(ev.host.clone(), sync.last_seen_gen);
+                sync.pending_host_seed.insert(ev.host.clone());
             }
         } else {
             sync.down_hosts.insert(ev.host.clone());
-            sync.pending_host_seed_gen.remove(&ev.host);
+            sync.pending_host_seed.remove(&ev.host);
         }
     }
 
@@ -270,7 +275,6 @@ fn reconcile_fleet_liveness(
     let Some(snap) = snap else {
         return actions;
     };
-    sync.has_connected_once = true;
     let local_host = snap.host.as_deref().unwrap_or("");
     let mut known_hosts: BTreeSet<String> = BTreeSet::new();
     let mut errored_hosts: BTreeSet<String> = BTreeSet::new();
@@ -304,6 +308,14 @@ fn reconcile_fleet_liveness(
             continue;
         }
         known_hosts.insert(host.to_owned());
+        if a.live && !a.name.is_empty() {
+            let panel_id = if host == local_host {
+                local_agent_panel_id(&a.name)
+            } else {
+                format!("{host}/agents/agent-{}", a.name)
+            };
+            sync.spawned_awaiting_live.remove(&panel_id);
+        }
         if !a.host_reachable {
             errored_hosts.insert(host.to_owned());
             unreachable_in_snap.insert(host.to_owned());
@@ -315,7 +327,7 @@ fn reconcile_fleet_liveness(
     // Do not re-mark a host down from a stale pre-read snapshot while `BusHostAlive { up: true }`
     // already brought it back and armed its host-back seed (avoids probing twice).
     for host in &unreachable_in_snap {
-        if !sync.pending_host_seed_gen.contains_key(host) {
+        if !sync.pending_host_seed.contains(host) {
             sync.down_hosts.insert(host.clone());
         }
     }
@@ -328,30 +340,30 @@ fn reconcile_fleet_liveness(
 
     let mut seed_hosts: BTreeSet<String> = BTreeSet::new();
 
-    if let Some(armed_gen) = sync.pending_full_seed_gen {
-        if snap.gen != armed_gen || fresh_departed_read {
-            seed_hosts.extend(healthy_reachable.iter().cloned());
-            sync.pending_full_seed_gen = None;
-        }
+    // Gate reconnect/host-back/initial seeds strictly on `fresh_departed_read` (never on
+    // `snap.gen`, so an unrelated status tick before the refresh read cannot consume a seed on
+    // pre-outage rows).
+    if sync.pending_full_seed && fresh_departed_read {
+        seed_hosts.extend(healthy_reachable.iter().cloned());
+        sync.pending_full_seed = false;
     }
 
     for host in &healthy_reachable {
         if sync.down_hosts.remove(host) {
             actions.probe_alive = true;
-            seed_hosts.insert(host.clone());
-        }
-        if sync.seeded_hosts.insert(host.clone()) {
-            seed_hosts.insert(host.clone());
-        }
-        if let Some(&armed_gen) = sync.pending_host_seed_gen.get(host) {
-            if snap.gen != armed_gen || fresh_departed_read {
+            if fresh_departed_read {
                 seed_hosts.insert(host.clone());
-                sync.pending_host_seed_gen.remove(host);
+            } else {
+                sync.pending_host_seed.insert(host.clone());
             }
         }
+        if fresh_departed_read && sync.seeded_hosts.insert(host.clone()) {
+            seed_hosts.insert(host.clone());
+        }
+        if fresh_departed_read && sync.pending_host_seed.remove(host) {
+            seed_hosts.insert(host.clone());
+        }
     }
-
-    sync.last_seen_gen = snap.gen;
 
     if seed_hosts.is_empty() {
         return actions;
@@ -379,6 +391,9 @@ fn reconcile_fleet_liveness(
     let mut candidate_panels: BTreeSet<String> = wall.model().order().iter().cloned().collect();
     candidate_panels.extend(wall.store().known_terminal_ids());
     for panel_id in &candidate_panels {
+        if sync.spawned_awaiting_live.contains(panel_id) {
+            continue;
+        }
         let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
             continue;
         };
@@ -482,6 +497,23 @@ fn apply_fleet_lifecycle_pump(
 ) -> FleetPumpResult {
     let mut out = FleetPumpResult::default();
     let local_host = input.snap.and_then(|s| s.host.as_deref()).unwrap_or("");
+
+    // Pre-outage `spawned_awaiting_live` guards must not outlive a bus disconnect/reconnect or a
+    // host outage (otherwise an agent spawned right before an outage and cleaned up during it
+    // would skip the post-outage departed seed). Clearing before `plan_agent_change_events` keeps
+    // any `spawned` arriving in this pump on the live connection protected.
+    if input.stale || (input.bus_connected && fleet_sync.has_connected_once) {
+        fleet_sync.spawned_awaiting_live.clear();
+    } else {
+        for ev in input.alive_events {
+            if !ev.up && !ev.host.is_empty() {
+                fleet_sync.spawned_awaiting_live.retain(|panel_id| {
+                    agent_identity_of_panel(panel_id, local_host)
+                        .is_none_or(|(_, host)| host != ev.host)
+                });
+            }
+        }
+    }
 
     let change_actions = plan_agent_change_events(
         wall,
@@ -1997,18 +2029,91 @@ mod tests {
         );
         assert!(wall.model().terminal("gx-coder").is_some());
 
-        let snap_after_outage = AgentsSnapshot {
+        // Fix (A): an ordinary status-only snapshot advancing `snap.gen` BEFORE the fresh
+        // `--departed` read lands (`fresh_departed_read: false`) MUST NOT consume the reconnect
+        // seed on pre-outage rows!
+        let snap_status_tick_before_refresh = AgentsSnapshot {
             gen: 5,
             host: Some("host-a".into()),
             hosts: snap_back_departed.hosts.clone(),
             agents: vec![AgentRecord {
                 name: "coder".into(),
                 host: Some("host-a".into()),
-                live: false,
-                ended_at: "2026-12-07T10:20:00Z".into(),
-                status: Some("ended".into()),
+                live: true,
+                status: Some("processing".into()),
                 ..AgentRecord::default()
             }],
+            ..AgentsSnapshot::default()
+        };
+        let p_mid_tick = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_status_tick_before_refresh),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            !p_mid_tick.probe_alive,
+            "clearing stale after BusLine::Connected must NOT fire a second probe_alive"
+        );
+        assert!(
+            fleet_sync.pending_full_seed,
+            "status tick without fresh_departed_read must NOT consume pending_full_seed"
+        );
+        assert!(wall.model().terminal("gx-coder").is_some());
+
+        // Nit 2: a newly spawned agent reusing a previously cleaned-up name right before an older
+        // departed seed arrives must NOT be released by the old departed row.
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-b/agents/agent-reused", 80, 24)
+                .with_role(PanelRole::Attach),
+        );
+        let _ = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap_status_tick_before_refresh),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: false,
+                agent_changes: vec![agent_ev("peer-b", "reused", "spawned", "")],
+                alive_events: &[],
+            },
+            |_| {},
+        );
+
+        let snap_after_outage = AgentsSnapshot {
+            gen: 6,
+            host: Some("host-a".into()),
+            hosts: snap_back_departed.hosts.clone(),
+            agents: vec![
+                AgentRecord {
+                    name: "coder".into(),
+                    host: Some("host-a".into()),
+                    live: false,
+                    ended_at: "2026-12-07T10:20:00Z".into(),
+                    status: Some("ended".into()),
+                    ..AgentRecord::default()
+                },
+                AgentRecord {
+                    name: "reused".into(),
+                    host: Some("peer-b".into()),
+                    live: false,
+                    ended_at: "2026-12-07T10:19:00Z".into(),
+                    status: Some("ended".into()),
+                    ..AgentRecord::default()
+                },
+            ],
             ..AgentsSnapshot::default()
         };
         let p_reconn_snap = apply_fleet_lifecycle_pump(
@@ -2028,11 +2133,54 @@ mod tests {
         );
         assert!(
             !p_reconn_snap.probe_alive,
-            "clearing stale after BusLine::Connected must NOT fire a second probe_alive"
+            "fresh departed read after BusLine::Connected must NOT fire a duplicate probe_alive"
         );
         assert!(
             wall.model().terminal("gx-coder").is_none(),
             "BusConnected departed seed with ended_at must release card cleaned up during bus outage"
+        );
+        assert!(
+            wall.model().terminal("peer-b/agents/agent-reused").is_some(),
+            "newly spawned panel awaiting its live row must NOT be released by an older departed seed"
+        );
+
+        // Nit 1 (snapshot before first BusLine::Connected): initial snapshot arriving before the
+        // first BusLine::Connected must NOT arm a spurious reconnect probe or re-seed.
+        let mut fresh_sync = FleetHostSync::default();
+        let snap_first = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fresh_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap1),
+                stale: false,
+                bus_connected: false,
+                fresh_departed_read: true,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(!snap_first.probe_alive);
+        let first_bus_conn = apply_fleet_lifecycle_pump(
+            &mut wall,
+            None,
+            &mut fresh_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap1),
+                stale: false,
+                bus_connected: true,
+                fresh_departed_read: false,
+                agent_changes: Vec::new(),
+                alive_events: &[],
+            },
+            |_| {},
+        );
+        assert!(
+            !first_bus_conn.probe_alive && !fresh_sync.pending_full_seed,
+            "first BusLine::Connected after an initial snapshot must not spuriously probe or re-seed"
         );
 
         // Nit 1: unclean and >61-char local agent names agree identically with `wall_id_for_extra`.

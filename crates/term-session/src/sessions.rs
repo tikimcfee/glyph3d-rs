@@ -231,6 +231,11 @@ struct ExtraNamespace {
     watching_reconnect: Arc<AtomicBool>,
     watch_wake: Arc<Mutex<Option<WatchWake>>>,
     detached_raw_ids: BTreeSet<String>,
+    /// Saved wall ids recorded by [`Sessions::list_for_boot`] when this extra namespace was
+    /// unreachable at boot (e.g. `agents` termd mid-upgrade or stopped). Applied once on the
+    /// first successful connect so pre-existing unsaved agents are parked in `detached_raw_ids`
+    /// instead of flooding the canvas.
+    boot_saved_wall_ids: Option<BTreeSet<String>>,
 }
 
 /// Maps an extra namespace name and its raw `g3d-termd` terminal id onto a collision-free canvas
@@ -400,6 +405,7 @@ impl Sessions {
                 watching_reconnect: Arc::new(AtomicBool::new(false)),
                 watch_wake: Arc::new(Mutex::new(None)),
                 detached_raw_ids: BTreeSet::new(),
+                boot_saved_wall_ids: None,
             });
         }
 
@@ -824,10 +830,15 @@ impl Sessions {
 
     /// Clears any stale detach marker for extra-namespace terminal `id` (used when an explicit
     /// bus `spawned` event beats `agents` termd publishing `agent-<name>` so `status_follow`
-    /// adopts or resumes it in place as soon as the PTY appears).
+    /// adopts or resumes it in place as soon as the PTY appears). If this extra namespace is still
+    /// awaiting its first post-boot connect filter, also allowlists `id` so the newly spawned
+    /// agent is never parked detached when the daemon comes up.
     pub fn allow_extra_appear(&mut self, id: &str) {
         if let Some((idx, raw_id)) = self.resolve_extra_id(id) {
             self.extras[idx].detached_raw_ids.remove(&raw_id);
+            if let Some(ref mut saved) = self.extras[idx].boot_saved_wall_ids {
+                saved.insert(id.to_owned());
+            }
         }
     }
 
@@ -1535,16 +1546,26 @@ impl Sessions {
             .collect();
         for extra in &mut self.extras {
             let Some(ref ehub) = extra.hub else {
+                // Extra daemon wasn't reachable at boot (e.g. mid-upgrade or stopped): defer the
+                // saved-only boot filter until its first successful connect so pre-existing
+                // unsaved agents never flood the canvas when it comes up.
+                extra.boot_saved_wall_ids = Some(saved_ids.clone());
                 continue;
             };
-            if let Ok(terms) = ehub.list() {
-                for t in terms {
-                    let wall_id = wall_id_for_extra(&extra.name, &t.id);
-                    if saved_ids.contains(&wall_id) && !extra.detached_raw_ids.contains(&t.id) {
-                        ids.push(wall_id);
-                    } else {
-                        extra.detached_raw_ids.insert(t.id);
+            match ehub.list() {
+                Ok(terms) => {
+                    extra.boot_saved_wall_ids = None;
+                    for t in terms {
+                        let wall_id = wall_id_for_extra(&extra.name, &t.id);
+                        if saved_ids.contains(&wall_id) && !extra.detached_raw_ids.contains(&t.id) {
+                            ids.push(wall_id);
+                        } else {
+                            extra.detached_raw_ids.insert(t.id);
+                        }
                     }
+                }
+                Err(_) => {
+                    extra.boot_saved_wall_ids = Some(saved_ids.clone());
                 }
             }
         }
@@ -1851,6 +1872,7 @@ impl Sessions {
                 let alive_terms = new_hub.list().ok();
                 self.extras[idx].hub = Some(new_hub);
                 if let Some(terms) = alive_terms {
+                    let boot_saved = self.extras[idx].boot_saved_wall_ids.take();
                     let alive_raw: BTreeSet<String> = terms.iter().map(|t| t.id.clone()).collect();
                     self.extras[idx]
                         .detached_raw_ids
@@ -1928,6 +1950,12 @@ impl Sessions {
                             continue;
                         }
                         let wall_id = wall_id_for_extra(&ns_name, &t.id);
+                        if let Some(ref saved) = boot_saved {
+                            if !saved.contains(&wall_id) && !self.live.contains_key(&wall_id) {
+                                self.extras[idx].detached_raw_ids.insert(t.id);
+                                continue;
+                            }
+                        }
                         if self
                             .live
                             .get(&wall_id)
