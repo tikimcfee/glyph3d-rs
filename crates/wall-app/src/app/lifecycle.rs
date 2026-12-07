@@ -56,6 +56,9 @@ pub(super) fn adopt_returned_termd(
                 if let Some(title) = sessions.default_title_for(id) {
                     appeared = appeared.with_title(title);
                 }
+                if let Some(state) = sessions.conn_state(id) {
+                    appeared = appeared.with_conn_state(state.clone());
+                }
                 wall.terminal_appeared(appeared);
             }
             Err(e) => log::error!("{e}"),

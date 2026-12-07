@@ -645,6 +645,10 @@ impl WallModel {
 
         let mut resizes: Vec<(String, u32, u32)> = Vec::new();
         for (id, entry) in &mut self.terminals {
+            // Non-live panels keep their last synced grid so they cannot drift from termd.
+            if !entry.conn_state.is_live() {
+                continue;
+            }
             // Split panes are re-wrapped against their exact split rect in `relayout_all_groups`.
             if split_members.contains(id) {
                 continue;
@@ -1091,6 +1095,13 @@ impl WallModel {
     /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
         if let WallEffect::ResizeTerminal { id, cols, rows } = &effect {
+            if self
+                .terminals
+                .get(id)
+                .is_some_and(|t| !t.conn_state.is_live())
+            {
+                return;
+            }
             self.note_resize_ask(id, *cols, *rows, false);
             if let Some(entry) = self.terminals.get_mut(id) {
                 if (entry.cols, entry.rows) != (*cols, *rows) {
@@ -1108,6 +1119,13 @@ impl WallModel {
     /// [`Self::push_effect`], but tags the ask so it never becomes a durable
     /// canvas size in the layout history.
     pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
+        if self
+            .terminals
+            .get(id)
+            .is_some_and(|t| !t.conn_state.is_live())
+        {
+            return;
+        }
         self.note_resize_ask(id, cols, rows, true);
         if let Some(entry) = self.terminals.get_mut(id) {
             if (entry.cols, entry.rows) != (cols, rows) {
@@ -3002,21 +3020,23 @@ impl WallModel {
                     let Some(entry) = self.terminals.get_mut(id) else {
                         continue;
                     };
-                    let cols = MIN_PANE_COLS.max(
-                        ((pr.width() - 2.0 * self.geometry.padding.x) / self.geometry.stride.x
-                            + EDGE_EPS)
-                            .floor() as u32,
-                    );
-                    let rows = MIN_PANE_ROWS.max(
-                        ((pr.height() - room - 2.0 * self.geometry.padding.y)
-                            / self.geometry.stride.y
-                            + EDGE_EPS)
-                            .floor() as u32,
-                    );
-                    if entry.cols != cols || entry.rows != rows {
-                        entry.cols = cols;
-                        entry.rows = rows;
-                        resizes.push((id.to_owned(), cols, rows));
+                    if entry.conn_state.is_live() {
+                        let cols = MIN_PANE_COLS.max(
+                            ((pr.width() - 2.0 * self.geometry.padding.x) / self.geometry.stride.x
+                                + EDGE_EPS)
+                                .floor() as u32,
+                        );
+                        let rows = MIN_PANE_ROWS.max(
+                            ((pr.height() - room - 2.0 * self.geometry.padding.y)
+                                / self.geometry.stride.y
+                                + EDGE_EPS)
+                                .floor() as u32,
+                        );
+                        if entry.cols != cols || entry.rows != rows {
+                            entry.cols = cols;
+                            entry.rows = rows;
+                            resizes.push((id.to_owned(), cols, rows));
+                        }
                     }
                     entry.position = Point::new(pr.min_x, pr.max_y - room);
                     entry.bar_room_override = Some(room);

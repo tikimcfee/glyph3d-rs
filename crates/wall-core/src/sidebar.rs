@@ -222,6 +222,8 @@ pub struct BusSnapshot {
     pub reason: String,
     /// Raw agent list (both live and ended).
     pub agents: Vec<BusAgentInput>,
+    /// Linked hosts reported unreachable (`reachable: false`), including hosts with zero agents.
+    pub unreachable_hosts: Vec<crate::bus::HostUnreachable>,
     /// `Some` while the feed that fills `agents` is down ([`BusStale`]).
     pub stale: Option<BusStale>,
 }
@@ -558,6 +560,10 @@ pub struct SectionRow {
     pub count_short: String,
     /// [`SectionKind::Host`]: whether the host is this machine.
     pub local: bool,
+    /// [`SectionKind::Host`]: `true` when the bus reported `reachable: false` for this host.
+    pub offline: bool,
+    /// Diagnostic error string from an unreachable host, if any.
+    pub error: Option<String>,
 }
 
 /// The group a row belongs to, as a coloured chip.
@@ -1124,7 +1130,16 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
         });
     }
 
-    let mut rows = Vec::with_capacity(drafts.len() + input.groups.len() + 1);
+    let unreachable_by_host: HashMap<&str, Option<&str>> = input
+        .bus
+        .unreachable_hosts
+        .iter()
+        .map(|u| (u.host.as_str(), u.error.as_deref()))
+        .collect();
+
+    let mut rows = Vec::with_capacity(
+        drafts.len() + input.groups.len() + input.bus.unreachable_hosts.len() + 1,
+    );
     match input.mode {
         SidebarMode::Group => {
             for (gi, g) in input.groups.iter().enumerate() {
@@ -1162,8 +1177,38 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
                     count_short: count_short(rest.len(), &hosts),
                     hosts,
                     local: false,
+                    offline: false,
+                    error: None,
                 }));
                 rows.extend(rest.into_iter().map(|d| SidebarRow::Entry(d.row.clone())));
+            }
+            // Surface unreachable hosts that have zero agents/terminals on the wall so an offline
+            // host never disappears silently in group mode.
+            let mut empty_offline: Vec<&crate::bus::HostUnreachable> = input
+                .bus
+                .unreachable_hosts
+                .iter()
+                .filter(|u| !drafts.iter().any(|d| d.row.host == u.host))
+                .collect();
+            empty_offline.sort_by(|a, b| {
+                let a_local = a.host == local_host;
+                let b_local = b.host == local_host;
+                (!a_local, a.host.as_str()).cmp(&(!b_local, b.host.as_str()))
+            });
+            empty_offline.dedup_by(|a, b| a.host == b.host);
+            for u in empty_offline {
+                rows.push(SidebarRow::Section(SectionRow {
+                    kind: SectionKind::Host,
+                    host: u.host.clone(),
+                    label: host_label(&u.host),
+                    count: 0,
+                    hosts: Vec::new(),
+                    count_label: "offline".to_string(),
+                    count_short: "offline".to_string(),
+                    local: u.host == local_host,
+                    offline: true,
+                    error: u.error.clone(),
+                }));
             }
         }
         SidebarMode::Host => {
@@ -1175,17 +1220,46 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
                     .then(a.member.cmp(&b.member))
                     .then(a.seq.cmp(&b.seq))
             });
-            for host in host_counts(&all) {
+            let mut hosts = host_counts(&all);
+            for u in &input.bus.unreachable_hosts {
+                if !hosts.iter().any(|h| h.host == u.host) {
+                    hosts.push(HostCount {
+                        host: u.host.clone(),
+                        label: host_label(&u.host),
+                        count: 0,
+                    });
+                }
+            }
+            hosts.sort_by(|a, b| {
+                let a_local = a.host == local_host;
+                let b_local = b.host == local_host;
+                (!a_local, a.host.as_str()).cmp(&(!b_local, b.host.as_str()))
+            });
+            for host in hosts {
                 let local = host.host == local_host;
+                let offline_entry = unreachable_by_host.get(host.host.as_str());
+                let offline = offline_entry.is_some();
+                let error = offline_entry.and_then(|e| *e).map(str::to_owned);
+                let (count_label, count_short) = if offline {
+                    if host.count == 0 {
+                        ("offline".to_string(), "offline".to_string())
+                    } else {
+                        (format!("{} · offline", host.count), "offline".to_string())
+                    }
+                } else {
+                    (host.count.to_string(), host.count.to_string())
+                };
                 rows.push(SidebarRow::Section(SectionRow {
                     kind: SectionKind::Host,
                     host: host.host.clone(),
                     label: host.label.clone(),
                     count: host.count,
                     hosts: Vec::new(),
-                    count_label: host.count.to_string(),
-                    count_short: host.count.to_string(),
+                    count_label,
+                    count_short,
                     local,
+                    offline,
+                    error,
                 }));
                 rows.extend(
                     all.iter()
@@ -1264,7 +1338,7 @@ mod tests {
                 agent("a-wait", "box-a", "waiting", true),
                 agent("a-proc", "box-a", "processing", true),
             ],
-            stale: None,
+            ..BusSnapshot::default()
         };
         let hosts = bus_hosts(&snap);
         let host_names: Vec<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
@@ -1371,7 +1445,7 @@ mod tests {
                     agent("zeta", "alpha-box", "idle", true),
                     agent("gone", "laptop-2", "ended", false),
                 ],
-                stale: None,
+                ..BusSnapshot::default()
             },
             mode,
         }
@@ -1624,7 +1698,7 @@ mod tests {
                     agent("a", "box-a", "idle", true),
                     agent("b", "box-b", "idle", true),
                 ],
-                stale: None,
+                ..BusSnapshot::default()
             },
             ..SidebarInput::default()
         };
@@ -1804,7 +1878,7 @@ mod tests {
                 host: String::new(),
                 reason: "agent not in PATH".to_string(),
                 agents: Vec::new(),
-                stale: None,
+                ..BusSnapshot::default()
             },
             ..SidebarInput::default()
         });
@@ -1850,7 +1924,7 @@ mod tests {
                     agent("helper", "", "idle", true),
                     agent("worker", "remote1", "waiting", true),
                 ],
-                stale: None,
+                ..BusSnapshot::default()
             },
             mode: SidebarMode::Host,
             ..SidebarInput::default()
@@ -2094,5 +2168,82 @@ mod tests {
         let helper_agent = helper.agent.as_ref().expect("helper is in the fleet");
         assert_eq!(helper_agent.model_label(), Some("agy"));
         assert!(helper.tooltip.contains("backend: agy"));
+    }
+
+    #[test]
+    fn unreachable_host_with_zero_agents_gets_offline_section_in_host_and_group_modes() {
+        let bus = BusSnapshot {
+            host: "box-a".to_string(),
+            agents: vec![
+                agent("lead", "box-a", "idle", true),
+                agent("cached", "peer-with-agent", "offline", true),
+            ],
+            unreachable_hosts: vec![
+                crate::bus::HostUnreachable {
+                    host: "peer-empty".to_string(),
+                    error: Some("bus timeout".to_string()),
+                },
+                crate::bus::HostUnreachable {
+                    host: "peer-with-agent".to_string(),
+                    error: Some("ssh unreachable".to_string()),
+                },
+            ],
+            ..BusSnapshot::default()
+        };
+
+        let by_host = build_sidebar(&SidebarInput {
+            bus: bus.clone(),
+            mode: SidebarMode::Host,
+            ..SidebarInput::default()
+        });
+        assert_eq!(
+            by_host.tokens(),
+            vec![
+                "h:box-a",
+                "a:lead@box-a",
+                "h:peer-empty",
+                "h:peer-with-agent",
+                "a:cached@peer-with-agent",
+            ]
+        );
+        let empty_sec = by_host
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                SidebarRow::Section(s) if s.host == "peer-empty" => Some(s),
+                _ => None,
+            })
+            .expect("peer-empty section in host mode");
+        assert!(empty_sec.offline);
+        assert_eq!(empty_sec.count, 0);
+        assert_eq!(empty_sec.count_label, "offline");
+        assert_eq!(empty_sec.error.as_deref(), Some("bus timeout"));
+
+        let with_agent_sec = by_host
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                SidebarRow::Section(s) if s.host == "peer-with-agent" => Some(s),
+                _ => None,
+            })
+            .expect("peer-with-agent section in host mode");
+        assert!(with_agent_sec.offline);
+        assert_eq!(with_agent_sec.count, 1);
+        assert_eq!(with_agent_sec.count_label, "1 · offline");
+
+        let by_group = build_sidebar(&SidebarInput {
+            bus,
+            mode: SidebarMode::Group,
+            ..SidebarInput::default()
+        });
+        assert_eq!(
+            by_group.tokens(),
+            vec![
+                "s:none",
+                "a:lead@box-a",
+                "a:cached@peer-with-agent",
+                "h:peer-empty",
+            ]
+        );
     }
 }

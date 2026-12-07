@@ -8412,7 +8412,8 @@ fn terminal_retry_emits_retry_effect_for_non_live_and_rejects_live_or_ended() {
             | WallEffect::KillTerminal { .. }
     )));
 
-    // Reconnecting terminal: `terminal.retry` emits `WallEffect::RetryTerminal`.
+    // Reconnecting local primary terminal: `terminal.retry` emits `WallEffect::RetryTerminal`,
+    // while `terminal.dismiss` refuses because `termd` would immediately re-adopt it.
     h.wall.terminal_conn_state(
         tid,
         PanelConnState::Reconnecting {
@@ -8421,12 +8422,39 @@ fn terminal_retry_emits_retry_effect_for_non_live_and_rejects_live_or_ended() {
         },
     );
     h.wall.drain_effects();
+    assert!(
+        h.wall.run(format!("terminal.dismiss {tid}")).is_err(),
+        "local primary Reconnecting terminal must not be dismissible"
+    );
     let ok = h.wall.run(format!("terminal.retry {tid}"));
     assert!(!ok.is_err(), "{}", ok.text);
     assert!(h
         .wall
         .drain_effects()
         .contains(&WallEffect::RetryTerminal { id: tid.into() }));
+
+    // Remote Reconnecting terminal (`host: Some(...)`) IS dismissible (unsubscribes without kill).
+    let remote_tid = "peer-a/rs-wall/t-off";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(remote_tid, 80, 24));
+    h.wall.terminal_conn_state(
+        remote_tid,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        },
+    );
+    h.wall.drain_effects();
+    let dismiss_remote = h.wall.run(format!("terminal.dismiss {remote_tid}"));
+    assert!(!dismiss_remote.is_err(), "{}", dismiss_remote.text);
+    let eff_remote = h.wall.drain_effects();
+    assert!(eff_remote.contains(&WallEffect::DismissTerminal {
+        id: remote_tid.into(),
+    }));
+    assert!(!eff_remote
+        .iter()
+        .any(|e| matches!(e, WallEffect::KillTerminal { .. })));
+    h.run_ok(&format!("wall.focus {tid}"));
 
     // Lost terminal: `terminal.retry` also works (defaulting to focused terminal when omitted).
     h.wall.terminal_conn_state(
@@ -8485,10 +8513,16 @@ fn unreachable_host_in_bus_snapshot_turns_title_bar_map_label_and_sidebar_offlin
         unreachable_hosts: if reachable {
             Vec::new()
         } else {
-            vec![HostUnreachable {
-                host: "peer-a".into(),
-                error: Some("host unreachable".into()),
-            }]
+            vec![
+                HostUnreachable {
+                    host: "peer-a".into(),
+                    error: Some("host unreachable".into()),
+                },
+                HostUnreachable {
+                    host: "peer-empty".into(),
+                    error: Some("bus timeout".into()),
+                },
+            ]
         },
         ..AgentsSnapshot::default()
     };
@@ -8521,4 +8555,162 @@ fn unreachable_host_in_bus_snapshot_turns_title_bar_map_label_and_sidebar_offlin
     assert_eq!(sb.agents.len(), 1);
     assert_eq!(sb.agents[0].status, "offline");
     assert_eq!(sb.agents[0].detail, "host unreachable");
+    assert_eq!(sb.unreachable_hosts.len(), 2);
+
+    // Zero-agent unreachable host (`peer-empty`) still receives an offline section in both modes.
+    for mode in [
+        wall_core::sidebar::SidebarMode::Host,
+        wall_core::sidebar::SidebarMode::Group,
+    ] {
+        let model = wall_core::sidebar::build_sidebar(&wall_core::sidebar::SidebarInput {
+            bus: sb.clone(),
+            mode,
+            ..wall_core::sidebar::SidebarInput::default()
+        });
+        assert!(
+            model.rows.iter().any(|r| matches!(
+                r,
+                wall_core::sidebar::SidebarRow::Section(s)
+                    if s.host == "peer-empty" && s.offline && s.count == 0 && s.count_label == "offline"
+            )),
+            "zero-agent unreachable host missing in {mode:?}: {:?}",
+            model.tokens()
+        );
+    }
+}
+
+#[test]
+fn non_live_panels_block_all_resize_paths_without_drifting_cols_or_rows() {
+    use wall_core::conn::{PanelConnState, ReconnectReason};
+    use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
+
+    struct SimpleUndo {
+        stack: Vec<LayoutProjection>,
+    }
+    impl LayoutHistory for SimpleUndo {
+        fn record(&mut self, layout: &LayoutProjection, _what: &str, _by: &Actor) -> bool {
+            if self.stack.last() == Some(layout) {
+                return false;
+            }
+            self.stack.push(layout.clone());
+            true
+        }
+        fn undo(&mut self) -> Result<Option<Undone>, String> {
+            if self.stack.len() < 2 {
+                return Ok(None);
+            }
+            self.stack.pop();
+            Ok(Some(Undone {
+                layout: self.stack.last().unwrap().clone(),
+                said: "undo".into(),
+            }))
+        }
+        fn redo(&mut self) -> Result<Option<Undone>, String> {
+            Ok(None)
+        }
+        fn begin(&mut self, _by: &Actor) -> Result<(), String> {
+            Ok(())
+        }
+        fn end(&mut self) {}
+        fn depth(&self) -> (usize, usize) {
+            (self.stack.len().saturating_sub(1), 0)
+        }
+        fn log(&self, _n: usize, _by: Option<&str>) -> Vec<HistoryEntry> {
+            Vec::new()
+        }
+    }
+
+    let mut h = Harness::new();
+    h.wall
+        .set_history(Box::new(SimpleUndo { stack: Vec::new() }));
+    let t1 = "t1";
+    let t2 = "t2";
+    h.wall.terminal_appeared(TerminalAppeared::new(t1, 80, 24));
+    h.wall.terminal_appeared(TerminalAppeared::new(t2, 80, 24));
+    h.wall.drain_effects();
+
+    // Perform one live resize on t1 so undo has a prior size (80x24 -> 100x30) to try reverting.
+    h.run_ok("terminal.resize t1 100 30");
+    h.wall.terminal_resized(t1, 100, 30);
+    h.wall.drain_effects();
+    assert_eq!(
+        (
+            h.wall.model().terminal(t1).unwrap().cols,
+            h.wall.model().terminal(t1).unwrap().rows,
+        ),
+        (100, 30)
+    );
+
+    // Move t1 to Reconnecting: ALL resize paths must freeze its cols/rows at (100, 30) and emit
+    // zero ResizeTerminal effects for t1.
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        },
+    );
+    h.wall.drain_effects();
+    let assert_t1_frozen = |h: &mut Harness, label: &str| {
+        let effs = h.wall.drain_effects();
+        assert!(
+            !effs
+                .iter()
+                .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
+            "{label} emitted ResizeTerminal for non-live t1: {effs:?}"
+        );
+        let entry = h.wall.model().terminal(t1).unwrap();
+        assert_eq!(
+            (entry.cols, entry.rows),
+            (100, 30),
+            "{label} drifted non-live t1 cols/rows"
+        );
+    };
+
+    // 1. Font / geometry change (`set_geometry_preserving_panels`).
+    let mut new_geom = h.wall.model().geometry();
+    new_geom.stride = Point::new(new_geom.stride.x * 1.5, new_geom.stride.y * 1.5);
+    h.wall.set_geometry_preserving_panels(new_geom);
+    assert_t1_frozen(&mut h, "set_geometry_preserving_panels");
+
+    // 2. Fullscreen enter + exit (`push_fullscreen_resize`).
+    h.wall.run(format!("wall.fullscreen {t1}"));
+    assert_t1_frozen(&mut h, "fullscreen enter");
+    h.wall.run("wall.fullscreen off");
+    assert_t1_frozen(&mut h, "fullscreen exit");
+
+    // 3. Undo (`apply_layout`).
+    let _ = h.wall.run("wall.undo");
+    assert_t1_frozen(&mut h, "wall.undo");
+
+    // 4. Pointer border drag on left edge (must neither resize nor shift position).
+    h.wall.run(format!("wall.frame {t1}"));
+    h.wall.tick(1.0, 100.0);
+    h.wall.drain_effects();
+    h.resizes.clear();
+    let pos_before = h.wall.model().terminal(t1).unwrap().position;
+    let rect = h.wall.model().terminal_rect(t1).unwrap();
+    let left_mid = Point::new(rect.min_x, 0.5 * (rect.min_y + rect.max_y));
+    h.drag_world(
+        left_mid,
+        Point::new(left_mid.x - 10.0, left_mid.y),
+        MODS_NONE,
+    );
+    assert!(
+        !h.resizes.iter().any(|(id, _, _)| id == t1),
+        "pointer border drag emitted ResizeTerminal for non-live t1: {:?}",
+        h.resizes
+    );
+    assert_t1_frozen(&mut h, "pointer border drag");
+    assert_eq!(
+        h.wall.model().terminal(t1).unwrap().position,
+        pos_before,
+        "left-edge drag on non-live panel must not shift its position"
+    );
+
+    // 5. Split relayout (`GroupsBridge::resize_terminal` + `model.relayout_group`).
+    let _ = h.wall.run(format!("wall.group {t1} {t2}"));
+    let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
+    let _ = h.wall.run(format!("wall.group.layout {gid} split"));
+    assert_t1_frozen(&mut h, "split relayout");
 }

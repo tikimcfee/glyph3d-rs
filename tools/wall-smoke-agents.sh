@@ -436,6 +436,10 @@ case "\$sub" in
             ghost*)
                 # An agent that was cleaned up, as the real CLI says it.
                 printf 'Error: agent "%s" not found on host workstation (2 agents there: agent list --host workstation)\n' "\${1%%@*}" >&2
+                # Hold while the test observes the spawned terminal and its error text, then exit 1.
+                while [ -f "$D/data/ghost-hold" ]; do
+                    sleep 0.05
+                done
                 exit 1
                 ;;
             *)
@@ -1328,16 +1332,21 @@ fi
 
 # ── 16. An agent that was cleaned up: exits cleanly without Enter stall or retry ──
 # The fleet does not know `ghost`, so the wall tries it, and the CLI answers as the real
-# one does for a cleaned-up agent. The unlinked fallback wrapper resets/clears and exits
-# immediately with no retry and no `read -r` Enter stall.
+# one does for a cleaned-up agent. Prove the attach terminal actually appeared and showed
+# the error text, then release the stub and verify the fallback wrapper exits cleanly on
+# its own with no retry and no `read -r` Enter stall.
 IDS_16="$(term_ids)"
+touch "$D/data/ghost-hold"
 ctl wall.attach ghost@workstation >/dev/null 2>&1
-GHOST_ATTACHES=0
+GHOST_ID=""
 for _ in $(seq 1 120); do
-    GHOST_ATTACHES="$(grep -c '^attach ghost@workstation$' "$INVOCATIONS_LOG" || true)"
-    [[ "$GHOST_ATTACHES" -ge 1 ]] && break
+    GHOST_ID="$(new_term_id "$IDS_16")"
+    [[ -n "$GHOST_ID" ]] && break
     sleep 0.05
 done
+GHOST_SEEN=0
+[[ -n "$GHOST_ID" ]] && wait_for_text "$GHOST_ID" "not found on host workstation" 120 && GHOST_SEEN=1
+rm -f "$D/data/ghost-hold"
 # Wait for the fallback terminal to close on its own (no Enter required).
 GHOST_CLOSED=0
 for _ in $(seq 1 120); do
@@ -1348,10 +1357,10 @@ for _ in $(seq 1 120); do
     sleep 0.05
 done
 GHOST_ATTACHES="$(grep -c '^attach ghost@workstation$' "$INVOCATIONS_LOG" || true)"
-if [[ "$GHOST_ATTACHES" -eq 1 && "$GHOST_CLOSED" -eq 1 ]]; then
-    record_pass "a cleaned-up agent is not retried" "fallback wrapper exited cleanly without stalling on Enter or retrying (1 attach in the stub's log)"
+if [[ -n "$GHOST_ID" && "$GHOST_SEEN" -eq 1 && "$GHOST_ATTACHES" -eq 1 && "$GHOST_CLOSED" -eq 1 ]]; then
+    record_pass "a cleaned-up agent is not retried" "opened $GHOST_ID with error text, then exited cleanly without stalling on Enter or retrying (1 attach in the stub's log)"
 else
-    record_fail "a cleaned-up agent is not retried" "closed=$GHOST_CLOSED attaches=$GHOST_ATTACHES ids='$(term_ids | tr '\n' ' ')'"
+    record_fail "a cleaned-up agent is not retried" "id='${GHOST_ID}' seen=$GHOST_SEEN closed=$GHOST_CLOSED attaches=$GHOST_ATTACHES ids='$(term_ids | tr '\n' ' ')'"
 fi
 
 # ── 17. A cleaned-up agent leaves the list ──────────────────────────────────

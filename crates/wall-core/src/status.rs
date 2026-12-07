@@ -516,13 +516,19 @@ impl TermdStatus {
 
     /// Record a `WELCOME` handshake from `g3d-termd` (`instance` and advertised
     /// `features`), computing whether `key` or `paste` is missing.
-    pub fn on_welcome<S: AsRef<str>>(&mut self, instance: &str, features: &[S], _now_ms: u64) {
+    pub fn on_welcome<S: AsRef<str>>(&mut self, instance: &str, features: &[S], now_ms: u64) {
         self.instance = Some(instance.to_string());
         self.lacks = REQUIRED_INPUT_OPS
             .iter()
             .filter(|&&op| !features.iter().any(|f| f.as_ref() == op))
             .map(|&op| op.to_string())
             .collect();
+        if matches!(
+            self.state,
+            TermdState::Restarting | TermdState::Failed | TermdState::Unreachable
+        ) {
+            self.transition(TermdState::Ok, true, now_ms);
+        }
     }
 
     /// Ingest a raw `serde_json::Value` status event from `g3d-termd`.

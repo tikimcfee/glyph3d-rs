@@ -582,6 +582,11 @@ pub trait PointerHost {
         self.has_terminal(id)
     }
 
+    /// Whether terminal `id` is currently connected (`PanelConnState::Live`) and accepts resize.
+    fn is_terminal_live(&self, _id: &str) -> bool {
+        true
+    }
+
     /// World position `(x, y)` of terminal `id`'s origin.
     fn terminal_position(&self, id: &str) -> Option<Point>;
 
@@ -1629,6 +1634,8 @@ impl WallPointer {
                             }
                             host.focus(Some(id), false);
                         }
+                    } else if !host.is_terminal_live(id) {
+                        host.focus(Some(id), false);
                     } else if let (Some(stride), Some(size)) =
                         (host.terminal_stride(id), host.terminal_size(id))
                     {
@@ -1735,6 +1742,10 @@ impl WallPointer {
                         let freeform = group_layout == GroupLayoutKind::Freeform;
                         if freeform {
                             if let HitPart::Edge(edges) = part {
+                                if !host.is_terminal_live(&id) {
+                                    host.focus(Some(&id), false);
+                                    return;
+                                }
                                 if let (Some(stride), Some(size)) =
                                     (host.terminal_stride(&id), host.terminal_size(&id))
                                 {

@@ -239,6 +239,17 @@ impl App {
                     responder.send(reply);
                     continue;
                 }
+                Some("app.probe") => {
+                    let reply = match &self.terms {
+                        Some(Terminals::Live(sessions)) => {
+                            sessions.probe();
+                            "OK: probed".to_string()
+                        }
+                        _ => "ERR: the wall has no live sessions".to_string(),
+                    };
+                    responder.send(reply);
+                    continue;
+                }
                 Some("app.quit") => {
                     responder.send("OK: quitting");
                     self.quit = true;

@@ -2,11 +2,158 @@
 
 use std::time::Instant;
 
-use wall_core::wall::{ScreenFillDelta, TerminalAppeared};
+use term_cells::Screen;
+use wall_core::status::TermdState;
+use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
 
 use term_session::News;
 
 use super::{epoch_now_ms, lifecycle::adopt_returned_termd, App, Terminals};
+
+#[derive(Default)]
+struct SessionNewsOutcome {
+    heard: bool,
+    ui_heard: bool,
+    ended_any: bool,
+}
+
+fn apply_session_news<'a>(
+    wall: &mut Wall,
+    news: Vec<News>,
+    now_ms: u64,
+    screen_for: impl Fn(&str) -> Option<&'a Screen>,
+    mut on_scrolled: impl FnMut(&str, u32, bool, bool, bool),
+    mut on_unmounted: impl FnMut(&str),
+) -> SessionNewsOutcome {
+    let mut out = SessionNewsOutcome::default();
+    for n in news {
+        match n {
+            News::Filled {
+                id,
+                resized,
+                scrolled_top,
+                within_margins,
+                rewritten_cols,
+            } => {
+                wall_render::startup::mark_once("first_repaint_applied");
+                if let Some(screen) = screen_for(&id) {
+                    on_scrolled(
+                        &id,
+                        scrolled_top,
+                        resized,
+                        within_margins,
+                        screen.modes.alt_screen,
+                    );
+                    let gen_before = wall.model().generation();
+                    let meta_changed = wall.terminal_screen_filled(
+                        &id,
+                        screen,
+                        ScreenFillDelta {
+                            resized,
+                            scrolled_top,
+                            within_margins,
+                            rewritten_cols: &rewritten_cols,
+                        },
+                    );
+                    out.heard |= meta_changed;
+                    if wall.model().generation() != gen_before {
+                        out.ui_heard = true;
+                    }
+                }
+            }
+            News::Resized { id, cols, rows } => {
+                wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
+                out.heard = true;
+                out.ui_heard = true;
+            }
+            News::Title { id, title } => {
+                wall.terminal_title(&id, title);
+                out.heard = true;
+                out.ui_heard = true;
+            }
+            News::Modes { id, modes } => {
+                wall.terminal_modes(&id, modes);
+                out.heard = true;
+            }
+            News::ConnState { id, state } => {
+                if wall.terminal_conn_state(&id, state) {
+                    out.heard = true;
+                    out.ui_heard = true;
+                }
+            }
+            News::Role { id, role, owner } => {
+                log::debug!("terminal {id} role -> {role:?} (owner={owner:?})");
+            }
+            News::Reconnecting { planned, reason } => {
+                log::warn!("termd reconnecting (planned={planned}): {reason}");
+                wall.set_connected(false);
+                if planned {
+                    wall.on_termd_disconnected(true, now_ms);
+                } else {
+                    wall.on_termd_holder_waiting(now_ms);
+                }
+                out.heard = true;
+                out.ui_heard = true;
+            }
+            News::Reconnected { instance, features } => {
+                wall.on_termd_welcome(&instance, &features, now_ms);
+                wall.set_connected(true);
+                out.heard = true;
+                out.ui_heard = true;
+                out.ended_any = true;
+            }
+            News::Ended { id } => {
+                wall.terminal_ended(&id);
+                // Remote dismissible `[exited]` cards stay mounted until explicitly dismissed;
+                // only release renderer resources when the panel actually unmounted.
+                if wall.model().terminal(&id).is_none() {
+                    on_unmounted(&id);
+                }
+                out.heard = true;
+                out.ui_heard = true;
+                out.ended_any = true;
+            }
+            News::Status(doc) => {
+                let status_open = wall.store().status_window().open;
+                let prev_state = wall.termd().state();
+                let prev_terms = wall.termd().doc().map_or(0, |d| d.terminals.len());
+                let prev_errors = wall.termd().doc().map_or(0, |d| d.errors.len());
+                let _ = wall.on_termd_status(doc, now_ms);
+                let next_state = wall.termd().state();
+                if next_state == TermdState::Ok {
+                    wall.set_connected(true);
+                }
+                let next_terms = wall.termd().doc().map_or(0, |d| d.terminals.len());
+                let next_errors = wall.termd().doc().map_or(0, |d| d.errors.len());
+                if status_open
+                    || next_state != prev_state
+                    || next_terms != prev_terms
+                    || next_errors != prev_errors
+                {
+                    out.heard = true;
+                    out.ui_heard = true;
+                }
+            }
+            News::Disconnected { code, message } => {
+                log::error!("termd is gone (code={code:?}): {message}");
+                wall.set_connected(false);
+                match code.as_deref() {
+                    Some(term_session::code::BRAIN_FAILED) => wall.on_termd_brain_failed(now_ms),
+                    Some(term_session::code::HOLDER_LOST) => wall.on_termd_socket_absent(now_ms),
+                    Some(term_session::code::UNAVAILABLE) => {
+                        wall.on_termd_socket_unreachable(now_ms)
+                    }
+                    // A namespace that left on purpose (`exiting`, or close after `daemon.exiting`)
+                    // is distinguished from unexpected loss inside `TermdStatus::on_gone`.
+                    _ => wall.on_termd_gone(now_ms),
+                }
+                out.heard = true;
+                out.ui_heard = true;
+            }
+        }
+    }
+    out
+}
 
 impl App {
     /// Take in what the terminals' reader thread queued.
@@ -63,98 +210,30 @@ impl App {
                     changed = true;
                 }
             }
-            for n in news {
-                match n {
-                    News::Filled {
-                        id,
-                        resized,
-                        scrolled_top,
-                        within_margins,
-                        rewritten_cols,
-                    } => {
-                        wall_render::startup::mark_once("first_repaint_applied");
-                        if let Some(screen) = sessions.screen(&id) {
-                            if let Some(agents) = &mut self.agents {
-                                agents.note_terminal_scrolled(
-                                    &id,
-                                    scrolled_top,
-                                    resized,
-                                    within_margins,
-                                    screen.modes.alt_screen,
-                                );
-                            }
-                            let gen_before = wall.model().generation();
-                            let meta_changed = wall.terminal_screen_filled(
-                                &id,
-                                screen,
-                                ScreenFillDelta {
-                                    resized,
-                                    scrolled_top,
-                                    within_margins,
-                                    rewritten_cols: &rewritten_cols,
-                                },
-                            );
-                            heard |= meta_changed;
-                            if wall.model().generation() != gen_before {
-                                ui_heard = true;
-                            }
-                        }
+            let news_out = apply_session_news(
+                wall,
+                news,
+                epoch_now_ms(),
+                |id| sessions.screen(id),
+                |id, scrolled_top, resized, within_margins, alt_screen| {
+                    if let Some(agents) = &mut self.agents {
+                        agents.note_terminal_scrolled(
+                            id,
+                            scrolled_top,
+                            resized,
+                            within_margins,
+                            alt_screen,
+                        );
                     }
-                    News::Resized { id, cols, rows } => {
-                        wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
-                        heard = true;
-                        ui_heard = true;
-                    }
-                    News::Title { id, title } => {
-                        wall.terminal_title(&id, title);
-                        heard = true;
-                        ui_heard = true;
-                    }
-                    News::Modes { id, modes } => {
-                        wall.terminal_modes(&id, modes);
-                        heard = true;
-                    }
-                    News::ConnState { .. } | News::Role { .. } | News::Reconnecting { .. } => {
-                        // Wired into `Wall` panel state and termd status hooks in t115/t116.
-                    }
-                    News::Ended { id } => {
-                        wall.terminal_ended(&id);
-                        self.render_ids
-                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
-                        heard = true;
-                        ui_heard = true;
-                        ended_any = true;
-                    }
-                    News::Status(doc) => {
-                        let status_open = wall.store().status_window().open;
-                        let prev_state = wall.termd().state();
-                        let prev_terms = wall.termd().doc().map_or(0, |d| d.terminals.len());
-                        let prev_errors = wall.termd().doc().map_or(0, |d| d.errors.len());
-                        let _ = wall.on_termd_status(doc, epoch_now_ms());
-                        let next_state = wall.termd().state();
-                        let next_terms = wall.termd().doc().map_or(0, |d| d.terminals.len());
-                        let next_errors = wall.termd().doc().map_or(0, |d| d.errors.len());
-                        if status_open
-                            || next_state != prev_state
-                            || next_terms != prev_terms
-                            || next_errors != prev_errors
-                        {
-                            heard = true;
-                            ui_heard = true;
-                        }
-                    }
-                    News::Disconnected { message, .. } => {
-                        log::error!("termd is gone: {message}");
-                        wall.set_connected(false);
-                        // A namespace that left on purpose is an outage now, not a
-                        // restart to wait out; its last status document (handed over
-                        // just before this) said which way it left.
-                        wall.on_termd_gone(epoch_now_ms());
-                        heard = true;
-                        ui_heard = true;
-                    }
-                }
-            }
+                },
+                |id| {
+                    self.render_ids
+                        .remove_from(id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                },
+            );
+            heard |= news_out.heard;
+            ui_heard |= news_out.ui_heard;
+            ended_any |= news_out.ended_any;
             if adopt_returned_termd(
                 wall,
                 sessions,
@@ -172,6 +251,9 @@ impl App {
                             TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
                         if let Some(title) = sessions.default_title_for(&id) {
                             appeared = appeared.with_title(title);
+                        }
+                        if let Some(state) = sessions.conn_state(&id) {
+                            appeared = appeared.with_conn_state(state.clone());
                         }
                         wall.terminal_appeared(appeared);
                         heard = true;
@@ -339,5 +421,200 @@ mod tests {
                 "{typo}: {warning}"
             );
         }
+    }
+
+    #[test]
+    fn session_news_wires_conn_state_reconnecting_disconnected_and_dismissible_ended_into_wall() {
+        use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+        use wall_core::model::WallEffect;
+        use wall_core::status::TermdState;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "test"),
+            WallOptions::default(),
+        );
+        wall.set_connected(true);
+        wall.on_termd_welcome("inst-1", &["raw", "key", "paste"], 1_000);
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("peer-a/rs-wall/t2", 80, 24));
+        wall.drain_effects();
+
+        let mut unmounted: Vec<String> = Vec::new();
+        let no_screen = |_: &str| None;
+
+        // 1. Primary reconnect: `News::Reconnecting` + `News::ConnState` drive Wall state so
+        //    `terminal.retry` succeeds, `terminal.dismiss` refuses local primary reconnecting,
+        //    and `termd` enters `Restarting` with `connected == false`.
+        let out = apply_session_news(
+            &mut wall,
+            vec![
+                News::Reconnecting {
+                    planned: true,
+                    reason: "upgrade".into(),
+                },
+                News::ConnState {
+                    id: "t1".into(),
+                    state: PanelConnState::Reconnecting {
+                        reason: ReconnectReason::TermdRestart,
+                        host: None,
+                    },
+                },
+            ],
+            2_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(out.heard && out.ui_heard);
+        assert!(!wall.model().connected());
+        assert_eq!(wall.termd().state(), TermdState::Restarting);
+        assert!(matches!(
+            wall.model().terminal("t1").unwrap().conn_state,
+            PanelConnState::Reconnecting {
+                reason: ReconnectReason::TermdRestart,
+                host: None,
+            }
+        ));
+        wall.drain_effects();
+        let retry_reply = wall.run("terminal.retry t1");
+        assert!(!retry_reply.is_err(), "{}", retry_reply.text);
+        assert!(wall
+            .drain_effects()
+            .contains(&WallEffect::RetryTerminal { id: "t1".into() }));
+        assert!(
+            wall.run("terminal.dismiss t1").is_err(),
+            "local primary Reconnecting terminal must not be dismissed"
+        );
+
+        // 2. Primary recovers: `News::Reconnected` + `News::ConnState(Live)` restore Live state.
+        apply_session_news(
+            &mut wall,
+            vec![
+                News::Reconnected {
+                    instance: "inst-1".into(),
+                    features: vec!["raw".into(), "key".into(), "paste".into()],
+                },
+                News::ConnState {
+                    id: "t1".into(),
+                    state: PanelConnState::Live {
+                        instance: "inst-1".into(),
+                        generation: 2,
+                    },
+                },
+            ],
+            3_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(wall.model().connected());
+        assert_eq!(wall.termd().state(), TermdState::Ok);
+        assert!(wall.model().terminal("t1").unwrap().conn_state.is_live());
+        assert!(wall.run("terminal.retry t1").is_err());
+
+        // 3. `brain_failed`: `News::Disconnected { code: BRAIN_FAILED }` + `News::ConnState(Lost)`
+        //    sets `TermdState::Failed` and keeps `t1` mounted in `Lost(BrainFailed)`.
+        apply_session_news(
+            &mut wall,
+            vec![
+                News::Disconnected {
+                    code: Some(term_session::code::BRAIN_FAILED.into()),
+                    message: "brain crashed 5 times".into(),
+                },
+                News::ConnState {
+                    id: "t1".into(),
+                    state: PanelConnState::Lost {
+                        reason: LostReason::BrainFailed,
+                        host: None,
+                        detail: "brain crashed 5 times".into(),
+                    },
+                },
+            ],
+            4_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(!wall.model().connected());
+        assert_eq!(wall.termd().state(), TermdState::Failed);
+        assert!(matches!(
+            wall.model().terminal("t1").unwrap().conn_state,
+            PanelConnState::Lost {
+                reason: LostReason::BrainFailed,
+                ..
+            }
+        ));
+
+        // 4. Remote `[exited]` card: `News::ConnState(Ended { dismissible: true })` + `News::Ended`
+        //    keeps the panel mounted AND does not invoke `on_unmounted` (keeping render_ids),
+        //    and `wall.close` emits `DismissTerminal` (never `KillTerminal`).
+        apply_session_news(
+            &mut wall,
+            vec![
+                News::ConnState {
+                    id: "peer-a/rs-wall/t2".into(),
+                    state: PanelConnState::Ended {
+                        exit: Some(PanelExitInfo {
+                            code: Some(0),
+                            signal: None,
+                        }),
+                        ended_at_ms: Some(1_796_662_800_000),
+                        ended_at_approx: false,
+                        dismissible: true,
+                    },
+                },
+                News::Ended {
+                    id: "peer-a/rs-wall/t2".into(),
+                },
+            ],
+            5_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(
+            wall.model().terminal("peer-a/rs-wall/t2").is_some(),
+            "dismissible remote [exited] card must stay mounted across News::Ended"
+        );
+        assert!(
+            unmounted.is_empty(),
+            "render_ids must not be freed while dismissible [exited] card remains mounted"
+        );
+        wall.drain_effects();
+        let close_reply = wall.run("wall.close peer-a/rs-wall/t2");
+        assert!(!close_reply.is_err(), "{}", close_reply.text);
+        let eff = wall.drain_effects();
+        assert!(eff.contains(&WallEffect::DismissTerminal {
+            id: "peer-a/rs-wall/t2".into(),
+        }));
+        assert!(!eff
+            .iter()
+            .any(|e| matches!(e, WallEffect::KillTerminal { .. })));
+
+        // 5. `UNAVAILABLE` and `HOLDER_LOST` route to `Unreachable` and `Absent`/`Lost`.
+        apply_session_news(
+            &mut wall,
+            vec![News::Disconnected {
+                code: Some(term_session::code::UNAVAILABLE.into()),
+                message: "unsafe socket dir".into(),
+            }],
+            6_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert_eq!(wall.termd().state(), TermdState::Unreachable);
     }
 }

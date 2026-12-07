@@ -56,6 +56,7 @@ pub(super) fn report_token(row: &SidebarRow) -> String {
         SidebarRow::Group(g) => format!("{}[{}]", row.token(), by_host(&g.hosts)),
         SidebarRow::Section(s) => match s.kind {
             SectionKind::NoGroup => format!("{}[{}]", row.token(), by_host(&s.hosts)),
+            SectionKind::Host if s.offline => format!("{}[{},offline]", row.token(), s.count),
             SectionKind::Host => format!("{}[{}]", row.token(), s.count),
         },
         SidebarRow::Entry(e) => match &e.agent {

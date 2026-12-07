@@ -207,6 +207,8 @@ impl App {
                     }
                     WallEffect::DismissTerminal { id } => {
                         sessions.dismiss(&id);
+                        self.render_ids
+                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
                         self.refresh_termd_status();
                     }
                     WallEffect::RetryTerminal { id } => {

@@ -75,6 +75,11 @@ pub enum News {
     Status(serde_json::Value),
     /// The primary daemon connection dropped recoverably and is dialing the holder directly.
     Reconnecting { planned: bool, reason: String },
+    /// The primary daemon connection recovered after a restart or transient drop.
+    Reconnected {
+        instance: String,
+        features: Vec<String>,
+    },
     /// The daemon connection ended (`code` preserves `brain_failed`, `exiting`, `unavailable`,
     /// `namespace_reset`, `holder_lost`).
     Disconnected {
@@ -369,10 +374,17 @@ impl Sessions {
         }
     }
 
-    /// Triggers an immediate event-driven retry for terminal `id` (zero timers): aborts any
-    /// blocked holder dial via [`SessionHub::redial`], wakes the target's fs reconnect watcher,
-    /// and sends stream-0 `probe` when the hub supports multiplexed remote links.
+    /// Triggers an immediate event-driven retry for terminal `id` (zero timers): if the session
+    /// is armed in `pending_live` (waiting on a missed `REPAINT`), requests a fresh `REPAINT`
+    /// right away; otherwise aborts any blocked holder dial via [`SessionHub::redial`], wakes the
+    /// target's fs reconnect watcher, and sends stream-0 `probe` when the hub supports multiplexed
+    /// remote links.
     pub fn retry_terminal(&self, id: &str) {
+        if let Some(tracked) = self.live.get(id) {
+            if tracked.session.is_pending_live() {
+                tracked.session.send_repaint();
+            }
+        }
         if let Some((idx, _)) = self
             .live
             .get(id)
@@ -1032,8 +1044,15 @@ impl Sessions {
                     log::info!("termd reconnecting (planned: {planned}): {reason}");
                     news.push(News::Reconnecting { planned, reason });
                 }
-                DaemonEvent::Reconnected { restart, .. } => {
+                DaemonEvent::Reconnected {
+                    restart, instance, ..
+                } => {
                     log::info!("termd came back (restart: {restart}); its terminals repaint");
+                    let welcome = self.hub.welcome();
+                    news.push(News::Reconnected {
+                        instance: instance.or(welcome.instance).unwrap_or_default(),
+                        features: welcome.features,
+                    });
                 }
                 DaemonEvent::Gone { code, message, .. } => {
                     daemon_gone = Some((code, message));
@@ -1637,6 +1656,46 @@ fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bo
     let mut buf = vec![0u8; to_read];
     let n = file.read(&mut buf).unwrap_or(0);
     let text = String::from_utf8_lossy(&buf[..n]);
-    let recovered = text.contains("brain started") || text.contains("rescue");
+    let recovered = text.lines().any(is_brain_recovery_log_line);
     (recovered, start + n as u64)
+}
+
+/// Matches the holder's positive brain-ready / restart log lines from `g3d-hold` (`brain started:`,
+/// `holder serving`, `the candidate is ready`), deliberately rejecting failure lines such as
+/// `rescue FAILED`, `upgrade FAILED`, or `brain CRASHED`.
+fn is_brain_recovery_log_line(line: &str) -> bool {
+    line.contains("brain started")
+        || line.contains("holder serving")
+        || line.contains("the candidate is ready")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_brain_recovery_log_line;
+
+    #[test]
+    fn brain_recovery_log_matcher_accepts_start_lines_and_rejects_failures() {
+        assert!(is_brain_recovery_log_line(
+            "2026-12-07T18:00:00Z brain started: pid 4242 (generation 3)"
+        ));
+        assert!(is_brain_recovery_log_line(
+            "0.9.0 holder serving /tmp/g3d/termd-rs-wall.sock"
+        ));
+        assert!(is_brain_recovery_log_line(
+            "upgrade: the candidate is ready; the running brain hands over"
+        ));
+
+        for non_recovery in [
+            "rescue FAILED: binary missing",
+            "rescue aborted by operator",
+            "upgrade FAILED: trial timed out; the running brain carries on",
+            "brain CRASHED: signal 11; the shells keep running",
+            "rejected dial: no_descriptors",
+        ] {
+            assert!(
+                !is_brain_recovery_log_line(non_recovery),
+                "must not treat failure/noise line as recovery: {non_recovery:?}"
+            );
+        }
+    }
 }

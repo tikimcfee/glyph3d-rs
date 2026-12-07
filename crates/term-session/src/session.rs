@@ -263,6 +263,9 @@ pub(crate) struct SessionShared {
     /// redraw can reach the session before termd's `size` does, so the redraw hold
     /// ([`crate::coalesce::Coalescer::note_resize`]) starts at the ask.
     resize_asked: AtomicBool,
+    /// `true` while `Event::Reconnected` or `EVENT link { state: "live" }` has armed a return
+    /// to `Live` that is still awaiting its authoritative `REPAINT`.
+    pending_live: AtomicBool,
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
@@ -495,6 +498,7 @@ impl TerminalSession {
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
+            pending_live: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -641,6 +645,12 @@ impl TerminalSession {
     /// `true` when the panel is connected (`PanelConnState::Live`) and not ended.
     pub fn is_live(&self) -> bool {
         self.meta.conn_state.is_live() && !self.is_ended()
+    }
+
+    /// `true` when a return-to-`Live` signal (`Event::Reconnected` or `EVENT link { state: "live" }`)
+    /// has arrived and this session is waiting for its authoritative `REPAINT`.
+    pub fn is_pending_live(&self) -> bool {
+        self.shared.pending_live.load(Ordering::Acquire)
     }
 
     /// Updates `conn_state` directly on the window thread (e.g. when `DaemonEvent::Gone`
@@ -949,7 +959,7 @@ impl TerminalSession {
 
     /// Queues an explicit `repaint` request without blocking the window thread (deduplicated per handle).
     pub fn send_repaint(&self) {
-        if !self.is_live() {
+        if !self.is_live() && !self.is_pending_live() {
             return;
         }
         self.hub.send_async(AsyncCmd::Repaint {
@@ -1095,12 +1105,11 @@ fn session_worker_loop(
                         bytes,
                         ..
                     } => {
-                        // A late `REPAINT` arriving after `Lost` or `Ended` (with no
-                        // `pending_live` transition) must NOT redraw old cells over a cleared
-                        // card: ignore it so zero ghost text can reappear.
-                        let may_paint = pending_live.is_some()
-                            || conn_state.is_live()
-                            || matches!(conn_state, PanelConnState::Reconnecting { .. });
+                        // A `REPAINT` arriving while not `Live` without an armed `pending_live`
+                        // (`Event::Reconnected` or `EVENT link { state: "live" }` always precedes
+                        // a fresh `REPAINT`) is stale/late and must NOT redraw old cells over a
+                        // cleared card.
+                        let may_paint = pending_live.is_some() || conn_state.is_live();
                         if !may_paint {
                             crate::trace::note(&session_id, || {
                                 format!(
@@ -1125,19 +1134,7 @@ fn session_worker_loop(
                             }
                         }
                         if let Some((instance, generation)) = pending_live.take() {
-                            conn_state = PanelConnState::Live {
-                                instance,
-                                generation,
-                            };
-                            meta_dirty = true;
-                        } else if matches!(conn_state, PanelConnState::Reconnecting { .. }) {
-                            let (instance, generation) = hub_weak
-                                .upgrade()
-                                .map(|h| {
-                                    let w = h.termd_handle().welcome();
-                                    (w.instance.unwrap_or_default(), w.generation.unwrap_or(0))
-                                })
-                                .unwrap_or_default();
+                            shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Live {
                                 instance,
                                 generation,
@@ -1263,6 +1260,7 @@ fn session_worker_loop(
                     Event::Closed { .. } => {
                         closed = true;
                         pending_live = None;
+                        shared.pending_live.store(false, Ordering::Release);
                         conn_state = PanelConnState::Ended {
                             exit: exit_info.as_ref().map(|e| PanelExitInfo {
                                 code: e.code,
@@ -1283,6 +1281,7 @@ fn session_worker_loop(
                     Event::Reconnecting { .. } => {
                         if !conn_state.is_ended() {
                             pending_live = None;
+                            shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Reconnecting {
                                 reason: ReconnectReason::TermdRestart,
                                 host: None,
@@ -1310,11 +1309,13 @@ fn session_worker_loop(
                         if !conn_state.is_ended() {
                             pending_live =
                                 Some((instance.unwrap_or_default(), generation.unwrap_or(0)));
+                            shared.pending_live.store(true, Ordering::Release);
                         }
                     }
                     Event::Disconnected { code, message, .. } => {
                         if !conn_state.is_ended() {
                             pending_live = None;
+                            shared.pending_live.store(false, Ordering::Release);
                             conn_state = match code.as_deref() {
                                 Some(code::BRAIN_FAILED) => PanelConnState::Lost {
                                     reason: LostReason::BrainFailed,
@@ -1383,10 +1384,12 @@ fn session_worker_loop(
                                 // `(instance, generation)` so `REPAINT` swaps state + live cells
                                 // atomically in one publish.
                                 pending_live = Some((inst, gen));
+                                shared.pending_live.store(true, Ordering::Release);
                             }
                         }
                         LinkState::Reconnecting { reason } => {
                             pending_live = None;
+                            shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Reconnecting {
                                 reason: ReconnectReason::from_wire(reason.as_deref()),
                                 host: link.host,
@@ -1407,6 +1410,7 @@ fn session_worker_loop(
                         }
                         LinkState::Lost { reason, message } => {
                             pending_live = None;
+                            shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Lost {
                                 reason: LostReason::from_wire(reason.as_deref()),
                                 host: link.host,
@@ -1432,6 +1436,7 @@ fn session_worker_loop(
                             exit,
                         } => {
                             pending_live = None;
+                            shared.pending_live.store(false, Ordering::Release);
                             let panel_exit = exit
                                 .map(|ex| PanelExitInfo {
                                     code: ex.code,
@@ -2226,6 +2231,7 @@ mod tests {
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
+            pending_live: AtomicBool::new(false),
         })
     }
 

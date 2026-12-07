@@ -674,8 +674,8 @@ pub struct WallFrame {
     /// Transient amber wall notice (e.g. fullscreen reload reminder or clipboard hint).
     pub notice: Option<String>,
     /// Daemon outage / compatibility banner computed via [`crate::status::notice_for`]
-    /// (`tone` is `Amber` for `Restarting` after `restartNoticeMs` or `Red` for `Lost` /
-    /// `Lacks` / `Unreachable` / `Failed`; `dismiss` is `true` for the sticky `Lost` latch).
+    /// (`tone` is `Amber` for `Restarting` or `Red` for `Lost` / `Lacks` / `Unreachable` /
+    /// `Failed`; `dismiss` is `true` for the sticky `Lost` latch).
     pub status_notice: Option<StatusNotice>,
     pub menu: Option<OpenMenu>,
     pub palette_open: bool,
@@ -2521,6 +2521,11 @@ impl WallCore {
         if entry.conn_state.is_live() {
             return CommandReply::err(format!(
                 "terminal '{id}' is still live; use wall.close or terminal.kill"
+            ));
+        }
+        if !entry.conn_state.can_dismiss() {
+            return CommandReply::err(format!(
+                "terminal '{id}' is reconnecting locally; retry with terminal.retry {id} or close with wall.close {id}"
             ));
         }
         self.close_or_dismiss_terminal(id, true)
@@ -6238,6 +6243,14 @@ impl PointerHost for PointerBridge<'_, '_> {
         self.router.context.model.is_shown(id)
     }
 
+    fn is_terminal_live(&self, id: &str) -> bool {
+        self.router
+            .context
+            .model
+            .terminal(id)
+            .is_some_and(|t| t.conn_state.is_live())
+    }
+
     fn terminal_position(&self, id: &str) -> Option<Point> {
         self.router.context.model.terminal(id).map(|t| t.position)
     }
@@ -8677,6 +8690,7 @@ impl Wall {
                 host: String::new(),
                 reason: self.router.context.bus_reason.clone(),
                 agents: Vec::new(),
+                unreachable_hosts: Vec::new(),
                 stale: None,
             };
         };
@@ -8684,6 +8698,7 @@ impl Wall {
             host: snap.host.clone().unwrap_or_default(),
             reason: self.router.context.bus_reason.clone(),
             stale: self.router.context.bus_stale.clone(),
+            unreachable_hosts: snap.unreachable_hosts.clone(),
             agents: snap
                 .agents
                 .iter()

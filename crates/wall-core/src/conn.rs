@@ -213,8 +213,15 @@ impl PanelConnState {
     }
 
     /// Whether closing/dismissing this panel should drop its handle without sending `kill`.
+    ///
+    /// Local primary terminals in `Reconnecting { host: None }` return `false` because dismissing
+    /// them would only cause `termd`'s `status_follow` to immediately re-adopt them once the brain
+    /// finishes restarting; remote `Reconnecting { host: Some(_) }` panels can be dismissed to
+    /// unsubscribe cleanly.
     pub const fn can_dismiss(&self) -> bool {
-        self.is_dismissible_ended() || self.is_lost()
+        self.is_dismissible_ended()
+            || self.is_lost()
+            || matches!(self, Self::Reconnecting { host: Some(_), .. })
     }
 
     /// Compact title-bar status pill when the panel is not [`Self::Live`].
@@ -506,6 +513,12 @@ mod tests {
             host: Some("peer-a".into()),
         };
         assert_eq!(offline.title_pill(), Some("offline"));
+        assert!(offline.can_dismiss());
+        let local_restart = PanelConnState::Reconnecting {
+            reason: ReconnectReason::TermdRestart,
+            host: None,
+        };
+        assert!(!local_restart.can_dismiss());
         let ov = offline.overlay("shell-1", None).unwrap();
         assert_eq!(ov.tone, PanelOverlayTone::Amber);
         assert!(ov.heading.contains("peer-a"));

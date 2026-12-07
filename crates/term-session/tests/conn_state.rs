@@ -919,38 +919,39 @@ fn sessions_brain_failed_keeps_panel_mounted_cleared_and_recovers_via_log_fs_wat
         ));
         drop(s_fail1);
 
-        // Wait until rescue is triggered; refuse any immediate watcher probe before rescue.
-        listener.set_nonblocking(true).unwrap();
-        loop {
-            if rescue_rx.try_recv().is_ok() {
-                break;
-            }
-            if let Ok((mut s, _)) = listener.accept() {
+        // Refuse any immediate watcher probes with `brain_failed` until rescue triggers.
+        let rescued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rescued_bg = Arc::clone(&rescued);
+        let trigger = thread::spawn(move || {
+            rescue_rx.recv().unwrap();
+            rescued_bg.store(true, std::sync::atomic::Ordering::Release);
+            // Simulate `SIGHUP` brain start: write a positive brain-started line to `log_path`
+            // so `inotify`/`kqueue` wakes the watcher immediately without any timer!
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&log_for_server)
+                .unwrap();
+            f.write_all(b"brain started: pid 9999 (generation 2)\n")
+                .unwrap();
+        });
+
+        let (mut s2, mut dec2) = loop {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec);
+            if !rescued.load(std::sync::atomic::Ordering::Acquire) {
                 let _ = s.write_all(&frame::encode_json(
                     ty::ERROR,
                     0,
                     &WireError::new(code::BRAIN_FAILED, "brain crashed 5 times; rescue needed"),
                 ));
-            } else {
-                thread::sleep(Duration::from_millis(5));
+                continue;
             }
-        }
-        listener.set_nonblocking(false).unwrap();
-
-        // Simulate `SIGHUP` brain start: write a line to `log_path` so `inotify`/`kqueue` wakes
-        // the watcher immediately without any timer!
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .open(&log_for_server)
-            .unwrap();
-        f.write_all(b"brain started: pid 9999 (generation 2)\n")
-            .unwrap();
-        drop(f);
+            break (s, dec);
+        };
+        trigger.join().unwrap();
 
         // Connection 2: rescued brain!
-        let (mut s2, _) = listener.accept().unwrap();
-        let mut dec2 = FrameDecoder::default();
-        let _ = read_frame(&mut s2, &mut dec2).unwrap();
         s2.write_all(&frame::encode_json(
             ty::WELCOME,
             0,
@@ -1210,7 +1211,8 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
         );
         send_repaint(&mut stream, 15, 80, 24, b"LIVE-TEXT");
 
-        // Step 1: link drops, then link live arrives followed by premature OUTPUT before REPAINT.
+        // Step 1: link drops; send a stale in-flight REPAINT while still Reconnecting
+        // (with no `link live` / `pending_live` armed) followed by a FIFO sentinel TITLE.
         assert_eq!(step_rx.recv().unwrap(), 1);
         send_link(
             &mut stream,
@@ -1222,7 +1224,15 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
                 "host": "peer-a"
             }),
         );
-        // Step 2: link live + premature OUTPUT (must stay cleared until REPAINT).
+        send_repaint(&mut stream, 15, 80, 24, b"STALE-RECONNECT-GHOST");
+        send_link(
+            &mut stream,
+            15,
+            serde_json::json!({ "ev": "title", "title": "SENTINEL-STALE-REPAINT" }),
+        );
+
+        // Step 2: link live + premature OUTPUT (must stay cleared until REPAINT), followed by
+        // a FIFO sentinel TITLE so the test waits on exact frame order with zero sleeps.
         assert_eq!(step_rx.recv().unwrap(), 2);
         send_link(
             &mut stream,
@@ -1241,12 +1251,18 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
         stream
             .write_all(&frame::encode(ty::OUTPUT, 15, &out_hdr))
             .unwrap();
+        send_link(
+            &mut stream,
+            15,
+            serde_json::json!({ "ev": "title", "title": "SENTINEL-PREMATURE-OUTPUT" }),
+        );
 
         // Step 3: authoritative REPAINT returns to Live cleanly.
         assert_eq!(step_rx.recv().unwrap(), 3);
         send_repaint(&mut stream, 15, 80, 24, b"FRESH-REPAINT");
 
-        // Step 4: link ended, followed by a stray late REPAINT (must NOT redraw ghost text!).
+        // Step 4: link ended, followed by a stray late REPAINT (must NOT redraw ghost text!)
+        // and a FIFO sentinel TITLE.
         assert_eq!(step_rx.recv().unwrap(), 4);
         send_link(
             &mut stream,
@@ -1261,6 +1277,11 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
             }),
         );
         send_repaint(&mut stream, 15, 80, 24, b"GHOST-AFTER-ENDED");
+        send_link(
+            &mut stream,
+            15,
+            serde_json::json!({ "ev": "title", "title": "SENTINEL-LATE-REPAINT" }),
+        );
 
         let _ = read_frame(&mut stream, &mut dec);
     });
@@ -1289,27 +1310,46 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
         screen_text(sess.screen()).contains("LIVE-TEXT")
     }));
 
+    // Stale in-flight REPAINT arriving while Reconnecting without `pending_live` must NOT paint
+    // or flip to Live: wait on the FIFO sentinel title sent right after it.
     step_tx.send(1).unwrap();
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sess.pump();
+        sess.osc_title() == "SENTINEL-STALE-REPAINT"
+    }));
+    assert!(
         matches!(
             sess.conn_state(),
             PanelConnState::Reconnecting {
                 reason: ReconnectReason::HostOffline,
                 ..
             }
-        ) && is_screen_completely_blank(sess.screen())
-    }));
+        ),
+        "stale REPAINT without pending_live must not flip state to Live: {:?}",
+        sess.conn_state()
+    );
+    assert!(
+        is_screen_completely_blank(sess.screen()),
+        "stale REPAINT while Reconnecting redrew ghost text: {:?}",
+        screen_text(sess.screen())
+    );
 
     // Premature OUTPUT while `pending_live` is armed must NOT paint or flip state to Live.
     step_tx.send(2).unwrap();
-    thread::sleep(Duration::from_millis(60));
-    sess.pump();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        sess.osc_title() == "SENTINEL-PREMATURE-OUTPUT"
+    }));
+    assert!(sess.is_pending_live());
     assert!(matches!(
         sess.conn_state(),
         PanelConnState::Reconnecting { .. }
     ));
-    assert!(is_screen_completely_blank(sess.screen()));
+    assert!(
+        is_screen_completely_blank(sess.screen()),
+        "premature OUTPUT while pending_live redrew partial text: {:?}",
+        screen_text(sess.screen())
+    );
 
     // Authoritative REPAINT returns to Live with fresh pixels.
     step_tx.send(3).unwrap();
@@ -1323,15 +1363,15 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
             } if instance == "inst-a"
         ) && screen_text(sess.screen()).contains("FRESH-REPAINT")
     }));
+    assert!(!sess.is_pending_live());
 
-    // Stray REPAINT after `link ended` must be ignored: screen stays blank and state stays Ended.
+    // Stray REPAINT after `link ended` must be ignored: wait on the FIFO sentinel title sent
+    // right after the stray REPAINT and assert screen stays blank and state stays Ended.
     step_tx.send(4).unwrap();
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sess.pump();
-        sess.conn_state().is_dismissible_ended() && is_screen_completely_blank(sess.screen())
+        sess.osc_title() == "SENTINEL-LATE-REPAINT"
     }));
-    thread::sleep(Duration::from_millis(60));
-    sess.pump();
     assert!(sess.conn_state().is_dismissible_ended());
     assert!(
         is_screen_completely_blank(sess.screen()),
@@ -1568,4 +1608,146 @@ fn extra_namespace_brain_failed_keeps_panels_mounted_and_recovers() {
     drop(sessions);
     primary_server.join().unwrap();
     extra_server.join().unwrap();
+}
+
+#[test]
+fn retry_terminal_requests_repaint_when_pending_live_missed_repaint() {
+    let scratch = ScratchDir::new("retry-repaint");
+    let target = Target::namespace_in(&scratch.0, "mux");
+    let sock_path = target.resolve_socket().unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let (repaint_req_tx, repaint_req_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut stream, &mut dec).unwrap();
+        send_welcome(&mut stream, "mux-inst", 1, true);
+
+        loop {
+            let Some(f) = read_frame(&mut stream, &mut dec) else {
+                return;
+            };
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            match v["op"].as_str() {
+                Some("status_follow") => send_reply(
+                    &mut stream,
+                    v["req"].as_u64().unwrap(),
+                    serde_json::json!({"interval_ms": 500}),
+                ),
+                Some("subscribe") => {
+                    send_reply(
+                        &mut stream,
+                        v["req"].as_u64().unwrap(),
+                        serde_json::json!({
+                            "handle": 21,
+                            "role": "own",
+                            "seq": 1,
+                            "cols": 80,
+                            "rows": 24
+                        }),
+                    );
+                    send_repaint(&mut stream, 21, 80, 24, b"BEFORE-DROP");
+                    break;
+                }
+                _ => send_reply(
+                    &mut stream,
+                    v["req"].as_u64().unwrap(),
+                    serde_json::json!({}),
+                ),
+            }
+        }
+
+        // Transition Reconnecting -> link live WITHOUT sending REPAINT, then a FIFO sentinel title.
+        drop_rx.recv().unwrap();
+        send_link(
+            &mut stream,
+            21,
+            serde_json::json!({
+                "ev": "link",
+                "state": "reconnecting",
+                "reason": "host_offline",
+                "host": "peer-a"
+            }),
+        );
+        send_link(
+            &mut stream,
+            21,
+            serde_json::json!({
+                "ev": "link",
+                "state": "live",
+                "host": "peer-a",
+                "instance": "mux-inst",
+                "generation": 3
+            }),
+        );
+        send_link(
+            &mut stream,
+            21,
+            serde_json::json!({ "ev": "title", "title": "PENDING-LIVE-STUCK" }),
+        );
+
+        // Now serve requests from `retry_terminal`: when `repaint` arrives, answer with REPAINT.
+        while let Some(f) = read_frame(&mut stream, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("repaint") => {
+                    let _ = repaint_req_tx.send(v["handle"].as_u64().unwrap_or(0));
+                    send_reply(&mut stream, req, serde_json::json!({}));
+                    send_repaint(&mut stream, 21, 80, 24, b"RECOVERED-BY-RETRY");
+                }
+                _ => send_reply(&mut stream, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(&target, HubOptions::default(), wake.waker()).unwrap();
+    sessions.adopt("t1").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("BEFORE-DROP"))
+    }));
+
+    // Arm `pending_live` with a missed REPAINT and wait for the FIFO sentinel title.
+    drop_tx.send(()).unwrap();
+    let mut saw_sentinel = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news
+            .iter()
+            .any(|n| matches!(n, News::Title { id, title } if id == "t1" && title == "PENDING-LIVE-STUCK"))
+        {
+            saw_sentinel = true;
+        }
+        saw_sentinel
+    }));
+    assert!(matches!(
+        sessions.conn_state("t1"),
+        Some(PanelConnState::Reconnecting { .. })
+    ));
+    assert!(is_screen_completely_blank(sessions.screen("t1").unwrap()));
+
+    // Explicit Retry must send `repaint` for the stuck `pending_live` session and recover to Live.
+    sessions.retry_terminal("t1");
+    assert_eq!(
+        repaint_req_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        21
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state("t1"),
+            Some(PanelConnState::Live { generation: 3, .. })
+        ) && sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("RECOVERED-BY-RETRY"))
+    }));
+
+    drop(sessions);
+    server.join().unwrap();
 }

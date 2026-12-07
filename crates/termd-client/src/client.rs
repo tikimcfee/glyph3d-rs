@@ -1362,20 +1362,12 @@ fn dial_for_reconnect(
         (closed, redial)
     };
 
-    if closed {
-        let _ = sock.shutdown(Shutdown::Both);
-        return Ok(DialOutcome::Closed);
-    }
-
-    let first_frame = match (read_res, write_res) {
-        (Ok(frame), Ok(())) => frame,
-        _ if redial => {
+    let first_frame = match decide_dial_frame(closed, redial, read_res, write_res)? {
+        Ok(frame) => frame,
+        Err(outcome) => {
             let _ = sock.shutdown(Shutdown::Both);
-            return Ok(DialOutcome::Redial);
+            return Ok(outcome);
         }
-        (Err(err @ Error::Wire(_)), _) => return Err(err),
-        (Err(err), Ok(())) => return Err(err),
-        (_, Err(write_err)) => return Err(Error::Io(write_err)),
     };
 
     if first_frame.ty != ty::WELCOME {
@@ -1396,6 +1388,33 @@ fn dial_for_reconnect(
         decoder.set_max_frame(welcome.max_frame as usize);
     }
     Ok(DialOutcome::Connected(Box::new((sock, decoder, welcome))))
+}
+
+fn decide_dial_frame(
+    closed: bool,
+    redial: bool,
+    read_res: Result<Frame, Error>,
+    write_res: io::Result<()>,
+) -> Result<Result<Frame, DialOutcome>, Error> {
+    if closed {
+        return Ok(Err(DialOutcome::Closed));
+    }
+    if redial {
+        return Ok(Err(DialOutcome::Redial));
+    }
+    extract_dial_frame(read_res, write_res).map(Ok)
+}
+
+fn extract_dial_frame(
+    read_res: Result<Frame, Error>,
+    write_res: io::Result<()>,
+) -> Result<Frame, Error> {
+    match (read_res, write_res) {
+        (Ok(frame), Ok(())) => Ok(frame),
+        (Err(err @ Error::Wire(_)), _) => Err(err),
+        (Err(err), Ok(())) => Err(err),
+        (_, Err(write_err)) => Err(Error::Io(write_err)),
+    }
 }
 
 fn read_next_frame(sock: &mut UnixStream, decoder: &mut FrameDecoder) -> Result<Frame, Error> {
@@ -3459,5 +3478,32 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dial_for_reconnect_redial_wins_over_late_welcome_on_shut_down_socket() {
+        let welcome_frame = Frame {
+            ty: ty::WELCOME,
+            flags: 0,
+            stream: 0,
+            payload: serde_json::to_vec(&mock_welcome("inst-race", 2, 0)).unwrap(),
+        };
+        let decision = decide_dial_frame(false, true, Ok(welcome_frame), Ok(())).unwrap();
+        assert!(
+            matches!(decision, Err(DialOutcome::Redial)),
+            "redial() shutting down the socket after read_next_frame returned WELCOME must force Redial, not Connected"
+        );
+
+        let closed_decision = decide_dial_frame(
+            true,
+            true,
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof",
+            ))),
+            Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(closed_decision, Err(DialOutcome::Closed)));
     }
 }

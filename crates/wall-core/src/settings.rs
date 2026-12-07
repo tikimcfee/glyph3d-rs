@@ -1082,23 +1082,6 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
-        "restartNoticeMs",
-        KnobDef {
-            section: "status",
-            label: "Restart notice after",
-            summary: "How long termd must be restarting before a notice appears.",
-            kind: KnobKind::Number {
-                min: Some(0.0),
-                above: None,
-                max: None,
-                step: Some(50.0),
-                whole: false,
-                unit: Some("ms"),
-            },
-            description: "A termd brain restart shows its amber notice only once it has lasted this long; a quick one shows just the chip.",
-        },
-    ),
-    (
         "errorsShown",
         KnobDef {
             section: "status",
@@ -2126,10 +2109,7 @@ mod tests {
                     "clipTieEvery",
                 ],
             ),
-            (
-                "status",
-                &["noticeMs", "restartNoticeMs", "errorsShown", "menuHint"],
-            ),
+            ("status", &["noticeMs", "errorsShown", "menuHint"]),
         ];
         let mut seen: Vec<&str> = Vec::new();
         for (id, keys) in expected {
@@ -2144,7 +2124,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 63);
+        assert_eq!(all.len(), 62);
     }
 
     #[test]
@@ -2172,7 +2152,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 60);
+        assert_eq!(v.matched, 59);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2185,7 +2165,7 @@ mod tests {
                 ("selection", 6),
                 ("input", 3),
                 ("agent", 11),
-                ("status", 3),
+                ("status", 2),
             ]
         );
         let starts: Vec<bool> = v.rows.iter().map(|r| r.starts_section).collect();

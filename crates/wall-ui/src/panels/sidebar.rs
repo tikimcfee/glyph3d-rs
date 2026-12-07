@@ -575,7 +575,7 @@ mod test_support {
                         ..BusAgentInput::default()
                     },
                 ],
-                stale: None,
+                ..BusSnapshot::default()
             },
             mode,
         }

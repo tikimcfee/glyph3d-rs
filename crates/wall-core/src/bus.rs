@@ -485,11 +485,12 @@ pub fn find_departed_bus_agent<'a>(
     })
 }
 
-// Full terminal reset emitted if an unlinked-host SSH fallback exits non-zero:
+// Full terminal mode reset emitted if an unlinked-host SSH fallback exits non-zero:
 // CAN + ST (abort truncated escape), end DEC 2026 sync update, DECSTR soft reset,
 // reset scroll region, autowrap on, reset Kitty keyboard flags, turn off mouse/focus/paste/alt,
-// show cursor, reset SGR, and clear screen (`\033[H\033[2J`).
-const ATTACH_RESET: &str = "\\030\\033\\\\\\033[?2026l\\033[!p\\033[r\\033[?7h\\033[=0;1u\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1004l\\033[?2004l\\033[?1049l\\033[?25h\\033[0m\\033[H\\033[2J";
+// show cursor, and reset SGR. Deliberately omits `\033[H\033[2J` so `agent attach`'s own error
+// output remains readable instead of flashing and vanishing.
+const ATTACH_RESET: &str = "\\030\\033\\\\\\033[?2026l\\033[!p\\033[r\\033[?7h\\033[=0;1u\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1004l\\033[?2004l\\033[?1049l\\033[?25h\\033[0m";
 
 /// Build the minimal unlinked-host `sh -c` fallback argv when no direct bus/termd transport is
 /// available (`WallBus.attachArgv`).
@@ -499,8 +500,9 @@ const ATTACH_RESET: &str = "\\030\\033\\\\\\033[?2026l\\033[!p\\033[r\\033[?7h\\
 /// `$1` and `agent_program` as positional `$2`, never interpolated into the shell script text.
 ///
 /// On a clean detach (`status == 0`) the wrapper exits 0 silently. On any failure it emits a full
-/// terminal reset plus screen clear (`ATTACH_RESET`) and `stty sane`, then exits immediately with
-/// the child's status (no `read -r` Enter stall, no retry loop, no `ServerAliveInterval`).
+/// terminal mode reset (`ATTACH_RESET`, without clearing `agent attach`'s error output) and
+/// `stty sane`, then exits immediately with the child's status (no `read -r` Enter stall, no retry
+/// loop, no `ServerAliveInterval`).
 pub fn attach_argv(target: &str, agent_program: Option<&str>) -> Result<Vec<String>, String> {
     if !is_bus_target(target) {
         return Err(format!(
@@ -797,12 +799,12 @@ mod tests {
     }
 
     #[test]
-    fn attach_program_resets_and_clears_on_failure_without_enter_stall_or_keepalive() {
+    fn attach_program_resets_modes_on_failure_preserving_error_without_enter_stall_or_keepalive() {
         let dir = ScratchDir::new("sh");
         let log_path = dir.0.join("args");
         let agent_path = dir.0.join("agent");
         let stub_script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\nexit \"${{AGENT_EXIT:-0}}\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\n[ \"${{AGENT_EXIT:-0}}\" -ne 0 ] && printf 'Error: agent not found\\n' >&2\nexit \"${{AGENT_EXIT:-0}}\"\n",
             log_path.display()
         );
         fs::write(&agent_path, stub_script).unwrap();
@@ -837,8 +839,8 @@ mod tests {
             "attach\nhelper@workstation\n"
         );
 
-        // Non-zero exit emits full VT reset + clear screen and exits immediately with status 255
-        // even though stdin is open (no `read -r` stall).
+        // Non-zero exit emits full VT mode reset (without wiping `agent attach`'s error output)
+        // and exits immediately with status 255 even though stdin is open (no `read -r` stall).
         let failed = run(255);
         assert_eq!(failed.status.code(), Some(255));
         assert_eq!(
@@ -846,6 +848,11 @@ mod tests {
             "attach\nhelper@workstation\n"
         );
         let out = String::from_utf8_lossy(&failed.stdout);
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            err.contains("Error: agent not found"),
+            "agent attach error output must be preserved: {err:?}"
+        );
         assert!(
             out.starts_with("\x18\x1b\\\x1b[?2026l\x1b[!p\x1b[r\x1b[?7h\x1b[=0;1u"),
             "missing full reset preamble in {out:?}"
@@ -859,8 +866,12 @@ mod tests {
             );
         }
         assert!(
-            out.ends_with("\x1b[H\x1b[2J"),
-            "missing clear-screen suffix in {out:?}"
+            !out.contains("\x1b[2J"),
+            "fallback reset must not clear screen and wipe attach error output: {out:?}"
+        );
+        assert!(
+            out.ends_with("\x1b[0m"),
+            "missing SGR reset suffix in {out:?}"
         );
 
         // When termd's PATH lacks `agent`, `$SHELL -lc` supplies the login PATH.

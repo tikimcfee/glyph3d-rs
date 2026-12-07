@@ -226,6 +226,7 @@ pub(super) fn draw_section_row(ui: &mut egui::Ui, panel_w: f32, s: &SectionRow) 
     let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(panel_w, ROW_H), egui::Sense::hover());
     if ui.is_rect_visible(row_rect) {
         let name_color = match s.kind {
+            SectionKind::Host if s.offline => egui::Color32::from_rgb(0xe3, 0xb3, 0x41),
             SectionKind::Host => FG_HEAD,
             SectionKind::NoGroup => egui::Color32::from_rgb(0x7c, 0x85, 0x96),
         };
@@ -241,6 +242,10 @@ pub(super) fn draw_section_row(ui: &mut egui::Ui, panel_w: f32, s: &SectionRow) 
         );
     }
     let tip = match s.kind {
+        SectionKind::Host if s.offline => match s.error.as_deref().filter(|e| !e.is_empty()) {
+            Some(err) => format!("{} · {} · {err}", s.label, s.count_label),
+            None => format!("{} · {}", s.label, s.count_label),
+        },
         SectionKind::Host if s.local => format!("{} · {} · this machine", s.label, s.count_label),
         _ => format!("{} · {}", s.label, s.count_label),
     };
