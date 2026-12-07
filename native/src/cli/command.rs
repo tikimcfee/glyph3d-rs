@@ -32,7 +32,7 @@ pub enum CliCommand {
         pattern: bool,
         /// The termd namespace its terminals live in.
         namespace: String,
-        /// Extra termd namespaces to attach alongside `namespace` (defaults to `["agents"]`).
+        /// Extra termd namespaces to attach alongside `namespace` (off by default).
         extra_namespaces: Vec<String>,
         /// Exit after this many frames (`--frames`).
         frames: Option<u32>,
@@ -186,13 +186,12 @@ impl Cli {
         }
 
         let emoji_sheet = resolve_emoji_sheet(self.emoji_sheet.as_deref());
-        let wall_extra_ns = resolve_wall_extra_ns(&self.wall_extra_ns, &self.wall_ns);
         if self.wall {
             return CliCommand::Wall {
                 emoji_sheet,
                 pattern: self.wall_test_pattern,
                 namespace: self.wall_ns.clone(),
-                extra_namespaces: wall_extra_ns,
+                extra_namespaces: self.wall_extra_ns.clone(),
                 frames: self.frames,
             };
         }
@@ -246,7 +245,7 @@ impl Cli {
                 emoji_sheet,
                 pattern: false,
                 namespace: self.wall_ns.clone(),
-                extra_namespaces: wall_extra_ns,
+                extra_namespaces: self.wall_extra_ns.clone(),
                 frames: self.frames,
             };
         }
@@ -333,22 +332,4 @@ impl Cli {
             target,
         })
     }
-}
-
-/// Resolves `--wall-extra-ns` against `--wall-ns`: defaults to `["agents"]` (unless the primary
-/// namespace is already `agents`), and filters out explicit `"none"` entries so `--wall-extra-ns none`
-/// disables extra namespaces cleanly.
-fn resolve_wall_extra_ns(raw: &[String], wall_ns: &str) -> Vec<String> {
-    if raw.is_empty() {
-        return if wall_ns == "agents" {
-            Vec::new()
-        } else {
-            vec!["agents".to_string()]
-        };
-    }
-    raw.iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-        .map(str::to_owned)
-        .collect()
 }

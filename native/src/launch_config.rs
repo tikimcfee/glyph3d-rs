@@ -116,8 +116,7 @@ pub struct LaunchConfig {
     pub wall: Option<bool>,
     /// `--wall-ns`: the termd namespace the wall keeps its terminals in.
     pub wall_ns: Option<String>,
-    /// `--wall-extra-ns`: extra termd namespaces the wall also shows (defaults to `["agents"]`;
-    /// pass `["none"]` to disable).
+    /// `--wall-extra-ns`: extra termd namespaces the wall also shows (off by default).
     pub wall_extra_ns: Option<Vec<String>>,
     #[serde(default, with = "value_enum")]
     pub field_mode: Option<GlyphFieldMode>,

@@ -66,8 +66,8 @@ pub struct Cli {
     /// The termd namespace the wall keeps its terminals in
     #[arg(long, value_name = "NAME", default_value = "rs-wall")]
     pub wall_ns: String,
-    /// Extra termd namespaces whose terminals the wall also shows (Role::Attach + Flow::Lossy,
-    /// detached on close; defaults to `agents`; repeatable or comma-separated; pass `none` to disable)
+    /// Extra termd namespaces whose terminals the wall also shows (detached on close,
+    /// lossy flow; e.g. `--wall-extra-ns agents`, repeatable or comma-separated; off by default)
     #[arg(long, value_name = "NAME", value_delimiter = ',', action = ArgAction::Append)]
     pub wall_extra_ns: Vec<String>,
     /// Render the terminal wall test pattern (with --screenshot PATH)
