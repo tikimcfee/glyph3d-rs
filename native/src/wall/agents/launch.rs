@@ -16,9 +16,16 @@ pub fn options_from_launch_config(
         agy_brain_dir: cfg.agy_brain_dir.clone(),
         kimi_sessions_dir: cfg.kimi_sessions_dir.clone(),
     })?;
+    let wall_hosts = cfg
+        .settings
+        .get("wall")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("agent_hosts"))
+        .and_then(|v| v.as_str());
+    let effective_hosts = cfg.agent_hosts.as_deref().or(wall_hosts);
     Ok(WallAgentsOptions {
         cli,
-        host_filter: HostFilter::parse(cfg.agent_hosts.as_deref()),
+        host_filter: HostFilter::parse(effective_hosts),
         ..WallAgentsOptions::default()
     })
 }

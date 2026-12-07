@@ -230,6 +230,9 @@ struct ExtraNamespace {
     reconnected_hub: Arc<Mutex<Option<SessionHub>>>,
     watching_reconnect: Arc<AtomicBool>,
     watch_wake: Arc<Mutex<Option<WatchWake>>>,
+    /// Monotonic withdrawal epoch: bumped on live detach (`detach_extra_namespace`) so any
+    /// background reconnect watcher exits immediately without publishing a stale hub.
+    epoch: Arc<AtomicU64>,
     detached_raw_ids: BTreeSet<String>,
     /// Saved wall ids recorded by [`Sessions::list_for_boot`] when this extra namespace was
     /// unreachable at boot (e.g. `agents` termd mid-upgrade or stopped). Applied once on the
@@ -404,6 +407,7 @@ impl Sessions {
                 reconnected_hub: Arc::new(Mutex::new(None)),
                 watching_reconnect: Arc::new(AtomicBool::new(false)),
                 watch_wake: Arc::new(Mutex::new(None)),
+                epoch: Arc::new(AtomicU64::new(0)),
                 detached_raw_ids: BTreeSet::new(),
                 boot_saved_wall_ids: None,
             });
@@ -461,6 +465,144 @@ impl Sessions {
         self.extras
             .iter()
             .any(|e| e.name == name && e.hub.is_some())
+    }
+
+    /// Names of all currently configured extra namespaces, in attachment order.
+    pub fn extra_namespaces(&self) -> Vec<String> {
+        self.extras.iter().map(|e| e.name.clone()).collect()
+    }
+
+    /// Passively attach an extra namespace (`name` or `role=namespace`) at runtime without
+    /// blocking the caller or starting any daemon (`t120`).
+    ///
+    /// Dials off-thread via the event-driven `SocketWatcher` (connecting immediately if the
+    /// daemon is already up, or watching for its socket if not). Pass `saved_wall_ids = Some(...)`
+    /// for `"agents"` so pre-existing unsaved agents are parked detached instead of flooding the
+    /// canvas; pass `None` to adopt every live terminal in the namespace. Returns `false` if the
+    /// spec is invalid, matches the primary namespace, or is already attached.
+    pub fn attach_extra_namespace(
+        &mut self,
+        spec: &str,
+        saved_wall_ids: Option<BTreeSet<String>>,
+    ) -> bool {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        let (role_name, target_ns) = match trimmed.split_once('=') {
+            Some((role, ns)) if !role.trim().is_empty() && !ns.trim().is_empty() => {
+                (role.trim(), ns.trim())
+            }
+            _ => (trimmed, trimmed),
+        };
+        let target = match &self.target {
+            Target::NamespaceIn { dir, .. } => Target::namespace_in(dir.clone(), target_ns),
+            _ => Target::namespace(target_ns),
+        };
+        self.attach_extra_target(role_name.to_owned(), target, saved_wall_ids)
+    }
+
+    /// Like [`Self::attach_extra_namespace`], accepting an explicit [`Target`].
+    pub fn attach_extra_target(
+        &mut self,
+        name: String,
+        target: Target,
+        saved_wall_ids: Option<BTreeSet<String>>,
+    ) -> bool {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return false;
+        }
+        if let (Ok(primary_sock), Ok(extra_sock)) =
+            (self.target.resolve_socket(), target.resolve_socket())
+        {
+            if primary_sock == extra_sock {
+                return false;
+            }
+        }
+        if self.extras.iter().any(|e| e.name == name) {
+            return false;
+        }
+        let idx = self.extras.len();
+        self.extras.push(ExtraNamespace {
+            name,
+            target,
+            hub: None,
+            reconnected_hub: Arc::new(Mutex::new(None)),
+            watching_reconnect: Arc::new(AtomicBool::new(false)),
+            watch_wake: Arc::new(Mutex::new(None)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            detached_raw_ids: BTreeSet::new(),
+            boot_saved_wall_ids: saved_wall_ids,
+        });
+        self.start_extra_reconnect_watcher(idx, false);
+        true
+    }
+
+    /// Detach an extra namespace (`name` or `role=namespace`) at runtime (`t120`),
+    /// cancelling its background socket watcher and closing its client hub **without killing any
+    /// PTY or daemon**. Returns the canvas wall IDs of every session unmounted from that namespace.
+    pub fn detach_extra_namespace(&mut self, spec: &str) -> Vec<String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let role_name = match trimmed.split_once('=') {
+            Some((role, _)) if !role.trim().is_empty() => role.trim(),
+            _ => trimmed,
+        };
+        let Some(pos) = self.extras.iter().position(|e| e.name == role_name) else {
+            return Vec::new();
+        };
+
+        // 1. Cancel any background reconnect watcher before removing the slot.
+        self.extras[pos].epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.extras[pos].watch_wake.lock() {
+            if let Some(w) = guard.take() {
+                w.trigger();
+            }
+        }
+        if let Ok(mut guard) = self.extras[pos].reconnected_hub.lock() {
+            if let Some(stale) = guard.take() {
+                stale.shutdown();
+            }
+        }
+
+        // 2. Drop queued appearance notifications belonging to this extra namespace.
+        let removed_extra_ref = &self.extras;
+        self.external_appeared.retain(|wid| {
+            !matches!(
+                resolve_extra_id_in(removed_extra_ref, wid),
+                Some((idx, _)) if idx == pos
+            )
+        });
+
+        // 3. Unmount every tracked live session from this namespace (unsubscribe only, never kill).
+        let detached_ids: Vec<String> = self
+            .live
+            .iter()
+            .filter_map(|(wid, t)| match &t.origin {
+                SessionOrigin::Extra { idx, .. } if *idx == pos => Some(wid.clone()),
+                _ => None,
+            })
+            .collect();
+        for wid in &detached_ids {
+            self.live.remove(wid);
+        }
+
+        // 4. Shut down the client hub and remove the extra slot, keeping remaining indices aligned.
+        let removed = self.extras.remove(pos);
+        if let Some(hub) = removed.hub {
+            hub.shutdown();
+        }
+        for tracked in self.live.values_mut() {
+            if let SessionOrigin::Extra { idx, .. } = &mut tracked.origin {
+                if *idx > pos {
+                    *idx -= 1;
+                }
+            }
+        }
+        detached_ids
     }
 
     /// Underlying [`TerminalSession`] for `id`, if currently adopted.
@@ -1289,8 +1431,7 @@ impl Sessions {
             Arc::clone(&extra.watching_reconnect),
             Arc::clone(&extra.watch_wake),
             None,
-            // An extra namespace's watch is never withdrawn: an epoch of its own.
-            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&extra.epoch),
             Arc::clone(&self.dropped),
             watch_log,
         );

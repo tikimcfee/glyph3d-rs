@@ -392,7 +392,13 @@ impl App {
                 .is_none_or(|w| w.model().snapshot().connected);
             let metrics = g.renderer.metrics();
             let sf = g.window.scale_factor();
+            let mut born_config = wall_core::config::WallConfig::default();
+            wall_core::live_config::apply_knobs_to_wall_config(
+                &mut born_config,
+                &self.runtime_config.knobs,
+            );
             let rules = RulesOptions {
+                born_config,
                 geometry: CellGeometry::with_padding(
                     f64::from(metrics.cell_width * g.cell_scale),
                     f64::from(metrics.cell_height * g.cell_scale),

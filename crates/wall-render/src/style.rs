@@ -70,3 +70,23 @@ impl Default for WallStyle {
         Self::from(&glyph_config::settings().wall)
     }
 }
+
+impl WallStyle {
+    /// Hot-apply visual style fields from a live-reloaded [`wall_core::live_config::WallStyleConfig`]
+    /// without disturbing world-space `panel_padding` or `WallConfig`-owned text/paper knobs.
+    pub fn apply_style_config(&mut self, cfg: &wall_core::live_config::WallStyleConfig) {
+        self.clear_color = cfg.clear_color;
+        self.border_width_px = cfg.border_width_px;
+        self.border_focused_scale = cfg.border_focused_scale;
+        self.border_focused_color = cfg.border_focused_color;
+        self.border_unfocused_color = cfg.border_unfocused_color;
+        self.cursor_color = cfg.cursor_color;
+        self.cursor_fill_opacity = cfg.cursor_fill_opacity;
+        self.cursor_border_px = cfg.cursor_border_px;
+        self.underline_y = cfg.underline_y;
+        self.strike_y = cfg.strike_y;
+        self.line_thickness = cfg.line_thickness;
+        self.show_glyphs_px = cfg.show_glyphs_px;
+        self.far_backdrop_gain = cfg.far_backdrop_gain;
+    }
+}

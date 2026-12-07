@@ -8,6 +8,7 @@
 #[cfg(feature = "egui-ui")]
 pub mod agents_panel;
 pub mod app;
+pub mod config_watch;
 pub mod focus_publish;
 pub mod keys;
 pub mod latency;

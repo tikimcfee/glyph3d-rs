@@ -3330,6 +3330,62 @@ impl WallModel {
         Ok(restored)
     }
 
+    /// Apply live-reloaded config-file knob changes (`t120`), updating
+    /// [`Self::born_config`] and applying newly edited values immediately (clearing any older
+    /// per-namespace store entry for an explicitly edited key so a config-file edit takes effect).
+    /// Returns the canonical knob keys whose active value in [`Self::config`] changed.
+    pub fn apply_live_config_delta(
+        &mut self,
+        delta: &crate::live_config::WallConfigDelta,
+    ) -> Vec<String> {
+        let mut changed = Vec::new();
+        let default_cfg = WallConfig::default();
+
+        for (key, val) in &delta.knobs_set {
+            let input = crate::live_config::knob_value_to_input(val);
+            if self.born_config.set(key, input.clone()).is_err() {
+                continue;
+            }
+            // An explicit live edit to the config file supersedes any older stored dialled value
+            // for that key so saving the file visibly updates the running wall.
+            self.store.clear_config(key);
+            let prev = self.config.get(key);
+            if let Ok(checked) = self.config.set(key, input) {
+                if prev.as_ref() != Some(&checked) {
+                    self.effects.push(WallEffect::ConfigKnobChanged {
+                        key: key.clone(),
+                        value: checked,
+                    });
+                    changed.push(key.clone());
+                }
+            }
+        }
+
+        for key in &delta.knobs_removed {
+            if self.born_config.reset_from(key, &default_cfg).is_err() {
+                continue;
+            }
+            if self.store.config().contains_key(key) {
+                continue;
+            }
+            let prev = self.config.get(key);
+            if let Ok(restored) = self.config.reset_from(key, &self.born_config) {
+                if prev.as_ref() != Some(&restored) {
+                    self.effects.push(WallEffect::ConfigKnobChanged {
+                        key: key.clone(),
+                        value: restored,
+                    });
+                    changed.push(key.clone());
+                }
+            }
+        }
+
+        if !changed.is_empty() {
+            self.emit_change();
+        }
+        changed
+    }
+
     pub fn set_sidebar(&mut self, patch: impl Into<SidebarPatch>) {
         self.store.set_sidebar(patch);
         self.emit_change();

@@ -1366,3 +1366,98 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wall_user_settings_come_from_config_and_cli_flags_override_one_run() {
+    use super::args::parse_cli_from_with_user_config;
+    use wall_core::live_config::WallCliOverrides;
+
+    let dir = std::env::temp_dir().join(format!("g3d-cli-user-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let user_cfg = dir.join("config.toml");
+    std::fs::write(
+        &user_cfg,
+        r#"
+[wall]
+namespace = "my-wall"
+extra_namespaces = []
+emoji_sheet = "/cfg/emoji.bin"
+agent_teams = false
+group_nest_depth = 5
+
+[agent_cards]
+deck_window_limit = 33
+desk_revision_limit = 11
+max_file_stacks = 17
+"#,
+    )
+    .unwrap();
+
+    // 1. Bare run inherits user config defaults cleanly (including explicit empty extra_namespaces).
+    let m = Cli::command()
+        .try_get_matches_from(["glyph3d-native"])
+        .unwrap();
+    let cli = parse_cli_from_with_user_config(m, Some(&user_cfg)).unwrap();
+    assert_eq!(cli.wall_cli_overrides, WallCliOverrides::default());
+    assert_eq!(cli.deck_window_limit, 33);
+    assert_eq!(cli.desk_revision_limit, 11);
+    assert_eq!(cli.max_file_stacks, 17);
+    match cli.action() {
+        CliCommand::Wall {
+            namespace,
+            extra_namespaces,
+            emoji_sheet,
+            ..
+        } => {
+            assert_eq!(namespace, "my-wall");
+            assert!(
+                extra_namespaces.is_empty(),
+                "explicit `extra_namespaces = []` in config must disable default agents"
+            );
+            assert_eq!(emoji_sheet, PathBuf::from("/cfg/emoji.bin"));
+        }
+        other => panic!("expected Wall, got {other:?}"),
+    }
+
+    // 2. CLI flags override one run and record `wall_cli_overrides` so live reloads won't clobber them.
+    let m2 = Cli::command()
+        .try_get_matches_from([
+            "glyph3d-native",
+            "--wall-ns",
+            "scratch",
+            "--wall-extra-ns",
+            "ops,agents",
+            "--emoji-sheet",
+            "/cli/emoji.bin",
+            "--deck-window-limit",
+            "7",
+        ])
+        .unwrap();
+    let cli2 = parse_cli_from_with_user_config(m2, Some(&user_cfg)).unwrap();
+    assert_eq!(
+        cli2.wall_cli_overrides,
+        WallCliOverrides {
+            namespace: true,
+            extra_namespaces: true,
+            emoji_sheet: true,
+        }
+    );
+    assert_eq!(cli2.deck_window_limit, 7);
+    assert_eq!(cli2.desk_revision_limit, 11);
+    match cli2.action() {
+        CliCommand::Wall {
+            namespace,
+            extra_namespaces,
+            emoji_sheet,
+            ..
+        } => {
+            assert_eq!(namespace, "scratch");
+            assert_eq!(extra_namespaces, vec!["ops", "agents"]);
+            assert_eq!(emoji_sheet, PathBuf::from("/cli/emoji.bin"));
+        }
+        other => panic!("expected Wall, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

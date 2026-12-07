@@ -17,8 +17,7 @@ use super::keyboard::chord_bypasses_panel_input;
 use super::pointer::pointer_target;
 #[cfg(feature = "egui-ui")]
 use super::pointer::PointerTarget;
-use super::App;
-use super::{panel_pad, pointer::button_of};
+use super::{panel_pad, pointer::button_of, App, Terminals};
 
 impl App {
     /// What a counted run does on its own, so a script can see the wall act:
@@ -395,6 +394,29 @@ impl App {
                         out.push_str(&format!(
                             "\npaper grid_show={} grid_minor={}",
                             described.paper.grid_show, described.paper.grid.grid_minor
+                        ));
+                        let active_extra = match &self.terms {
+                            Some(Terminals::Live(sessions)) => sessions.extra_namespaces(),
+                            _ => self.runtime_config.extra_namespaces.clone(),
+                        };
+                        let extra_str = if active_extra.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            active_extra.join(",")
+                        };
+                        let border_hex = wall_core::live_config::rgba_f32_to_hex(
+                            self.gfx
+                                .as_ref()
+                                .map_or(self.runtime_config.style.border_focused_color, |g| {
+                                    g.renderer.style().border_focused_color
+                                }),
+                        );
+                        out.push_str(&format!(
+                            "\nconfig extra_ns={extra_str} agent_hosts={} border_focused={border_hex}",
+                            self.runtime_config
+                                .agent_hosts
+                                .as_deref()
+                                .unwrap_or("all"),
                         ));
                         // The daemon as the Status window has it: its state, which way a
                         // namespace that left on purpose went, and the window's own words

@@ -309,13 +309,15 @@ impl App {
             (surface, format, config, depth)
         };
 
+        let mut initial_style = WallStyle::default();
+        initial_style.apply_style_config(&opts.initial_config.style);
         let mut renderer = if self.exit_after.is_some() {
             WallRenderer::new(
                 &self.ctx.device,
                 &self.ctx.queue,
                 &opts.emoji_sheet,
                 format,
-                WallStyle::default(),
+                initial_style.clone(),
             )
         } else {
             WallRenderer::new_fast(
@@ -324,7 +326,7 @@ impl App {
                 &self.ctx.adapter,
                 &opts.emoji_sheet,
                 format,
-                WallStyle::default(),
+                initial_style.clone(),
                 control_wake,
             )
         };
@@ -336,14 +338,20 @@ impl App {
         let linux_primary = LinuxPrimaryClipboard::new(&window);
         let sf = self
             .win
-            .finish_open(&window, WallStyle::default(), renderer.style_mut());
+            .finish_open(&window, initial_style, renderer.style_mut());
 
         // The rules, at the renderer's cell size and the window's viewport.
         let namespace = opts
             .namespace
             .clone()
             .unwrap_or_else(|| "pattern".to_string());
+        let mut born_config = wall_core::config::WallConfig::default();
+        wall_core::live_config::apply_knobs_to_wall_config(
+            &mut born_config,
+            &opts.initial_config.knobs,
+        );
         let rules = RulesOptions {
+            born_config,
             geometry: CellGeometry::with_padding(
                 f64::from(metrics.cell_width * cell_scale),
                 f64::from(metrics.cell_height * cell_scale),
@@ -451,6 +459,29 @@ impl App {
                 },
             )));
         }
+        self.runtime_config = opts.initial_config;
+        self.cli_overrides = opts.cli_overrides;
+        self.config_reloader = opts.reload_config;
+        if self.exit_after.is_none()
+            && self.config_reloader.is_some()
+            && !opts.watch_config_paths.is_empty()
+        {
+            let pending = Arc::clone(&self.config_reload_pending);
+            let proxy_cfg = self.proxy.clone();
+            let gate_cfg = Arc::clone(&self.wakes);
+            self.config_watcher = crate::config_watch::ConfigWatcher::start(
+                opts.watch_config_paths,
+                Arc::new(move || {
+                    pending.store(true, std::sync::atomic::Ordering::Release);
+                    if !gate_cfg
+                        .pending
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = proxy_cfg.send_event(Wake);
+                    }
+                }),
+            );
+        }
         self.agents = Some(wall_agents::WallAgents::with_options(
             agent_opts,
             session_wake,
@@ -509,6 +540,30 @@ impl App {
                     ready
                         .sessions
                         .set_bold_is_bright(wall.config().bold_is_bright);
+                }
+                // Reconcile extra namespaces if a live config reload changed them while initial
+                // `g3d-termd` startup was still in flight.
+                if !self.cli_overrides.extra_namespaces {
+                    let active_extra = ready.sessions.extra_namespaces();
+                    let want_extra = &self.runtime_config.extra_namespaces;
+                    for ns in &active_extra {
+                        if !want_extra.contains(ns) {
+                            let _ = ready.sessions.detach_extra_namespace(ns);
+                        }
+                    }
+                    for ns in want_extra {
+                        if !active_extra.contains(ns) {
+                            let role_name = ns
+                                .split_once('=')
+                                .map_or(ns.as_str(), |(role, _)| role.trim());
+                            let saved = if role_name == "agents" {
+                                self.wall.as_ref().map(|w| w.store().known_terminal_ids())
+                            } else {
+                                None
+                            };
+                            ready.sessions.attach_extra_namespace(ns, saved);
+                        }
+                    }
                 }
                 let agents_extra = ready.sessions.is_extra_connected("agents");
                 let mut live_ids = ready.live_ids;

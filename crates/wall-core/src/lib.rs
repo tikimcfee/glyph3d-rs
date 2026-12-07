@@ -35,6 +35,7 @@ pub mod keymap;
 pub mod labels;
 pub mod layout;
 pub mod links;
+pub mod live_config;
 pub mod menu;
 pub mod model;
 pub mod mouse;

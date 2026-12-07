@@ -102,6 +102,15 @@ pub struct WallOptions {
     /// Draw this many frames, one after another, then exit (`--frames`): how
     /// a script checks the window came up and drew.
     pub exit_after: Option<u64>,
+    /// Initial layered wall configuration snapshot (`config/defaults.toml` < user `config.toml`
+    /// < `launch_config.toml`; `t120`).
+    pub initial_config: wall_core::live_config::WallRuntimeConfig,
+    /// Which user settings were explicitly pinned by CLI flags for this one run.
+    pub cli_overrides: wall_core::live_config::WallCliOverrides,
+    /// Configuration files watched via `inotify`/`kqueue` for live reloads.
+    pub watch_config_paths: Vec<PathBuf>,
+    /// Re-reads and validates the layered configuration files on each watch event.
+    pub reload_config: Option<ConfigReloader>,
     /// Builds the agent feeds' options (the host reads its launch config there). Called
     /// once, in `open`, after the first frame is drawn, so that reading stays off the
     /// first paint.
@@ -111,6 +120,11 @@ pub struct WallOptions {
 /// What [`WallOptions::agent_options`] holds: a one-shot builder of the agent feeds'
 /// options, whose error is logged and replaced by the defaults.
 pub type AgentOptionsBuilder = Box<dyn FnOnce() -> Result<wall_agents::WallAgentsOptions, String>>;
+
+/// Re-reads and validates the wall's layered configuration files into a fresh
+/// [`wall_core::live_config::WallRuntimeConfig`] on live config-file changes (`t120`).
+pub type ConfigReloader =
+    Box<dyn Fn() -> Result<wall_core::live_config::WallRuntimeConfig, String> + Send>;
 
 /// Where the wall's terminals come from.
 enum Terminals {
@@ -333,6 +347,16 @@ struct App {
     /// Queued OS wake/network events waiting for the next event-loop pump.
     os_event_queue:
         Arc<std::sync::Mutex<std::collections::VecDeque<crate::os_events::OsEventReason>>>,
+    /// Active layered configuration snapshot (`t120`), diffed on live reload.
+    runtime_config: wall_core::live_config::WallRuntimeConfig,
+    /// One-run CLI overrides that live config reloads never clobber.
+    cli_overrides: wall_core::live_config::WallCliOverrides,
+    /// Re-reads the layered configuration files when [`Self::config_watcher`] fires.
+    config_reloader: Option<ConfigReloader>,
+    /// Coalesced dirty flag set by [`Self::config_watcher`] and drained in `pump()`.
+    config_reload_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Event-driven (`inotify`/`kqueue`) watcher over user/launch config files.
+    config_watcher: Option<crate::config_watch::ConfigWatcher>,
     /// Keypress-to-glyph timing (`app.latency`).
     latency: crate::latency::KeyLatency,
     /// The socket `wallctl` reaches this wall by; None if it could not bind
@@ -1026,6 +1050,11 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         focus_publisher: None,
         os_events: None,
         os_event_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        runtime_config: wall_core::live_config::WallRuntimeConfig::default(),
+        cli_overrides: wall_core::live_config::WallCliOverrides::default(),
+        config_reloader: None,
+        config_reload_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        config_watcher: None,
         latency: crate::latency::KeyLatency::default(),
         control: None,
         pending_shot: None,

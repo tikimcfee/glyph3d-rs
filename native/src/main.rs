@@ -177,6 +177,18 @@ fn main() {
             };
             // The test pattern needs no daemon: one fixed screen.
             let namespace = (!pattern).then_some(namespace);
+            let reload_source = cli.wall_reload_source.clone();
+            let agent_launch_override = cli.launch_config.clone();
+            let reload_config: Option<wall_app::app::ConfigReloader> =
+                reload_source.map(|(user_path, launch_path, require_launch)| {
+                    Box::new(move || {
+                        launch_config::reload_wall_runtime_config(
+                            user_path.as_deref(),
+                            launch_path.as_deref(),
+                            require_launch,
+                        )
+                    }) as wall_app::app::ConfigReloader
+                });
             wall_app::app::run(
                 ctx,
                 wall_app::app::WallOptions {
@@ -184,9 +196,15 @@ fn main() {
                     namespace,
                     extra_namespaces,
                     exit_after: frames.map(u64::from),
-                    agent_options: Box::new(|| {
-                        let launch_cfg = launch_config::LaunchConfig::load_or_default();
-                        wall::agents::options_from_launch_config(&launch_cfg)
+                    initial_config: cli.wall_runtime.clone(),
+                    cli_overrides: cli.wall_cli_overrides,
+                    watch_config_paths: cli.wall_watch_paths.clone(),
+                    reload_config,
+                    agent_options: Box::new(move || {
+                        let loaded = launch_config::load_layered_or_default(
+                            agent_launch_override.as_deref(),
+                        );
+                        wall::agents::options_from_launch_config(&loaded.launch)
                     }),
                 },
             );
