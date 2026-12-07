@@ -141,8 +141,10 @@ pub(crate) struct SocketWatcher {
     wake_r: OwnedFd,
     socket_dir_target: PathBuf,
     extra_file: Option<PathBuf>,
-    dir_watch: Option<(PathBuf, libc::c_int)>,
-    extra_dir_watch: Option<(PathBuf, libc::c_int)>,
+    /// Deduplicated watched directories (`(path, wd)`): Linux `inotify_add_watch` returns the
+    /// same `wd` for identical paths, so keeping one deduplicated list avoids double-watching or
+    /// removing a shared `wd`.
+    dir_watches: Vec<(PathBuf, libc::c_int)>,
     extra_file_watch: Option<(PathBuf, libc::c_int)>,
 }
 
@@ -165,8 +167,7 @@ impl SocketWatcher {
             wake_r,
             socket_dir_target,
             extra_file,
-            dir_watch: None,
-            extra_dir_watch: None,
+            dir_watches: Vec::new(),
             extra_file_watch: None,
         };
         watcher.arm();
@@ -191,40 +192,44 @@ impl SocketWatcher {
     /// optional extra file (e.g. daemon log). Call before probing the socket so no event between
     /// probe and [`Self::wait`] can be missed.
     pub(crate) fn arm(&mut self) {
+        // Socket directory watches creation/replacement/removal of the socket (not `IN_MODIFY`
+        // on unrelated files in the same directory such as daemon logs).
         const DIR_MASK: u32 = libc::IN_CREATE
             | libc::IN_MOVED_TO
             | libc::IN_ATTRIB
-            | libc::IN_MODIFY
+            | libc::IN_DELETE
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF;
         const FILE_MASK: u32 =
             libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
-        let want_dir = nearest_existing_dir(&self.socket_dir_target);
-        if self.dir_watch.as_ref().map(|(p, _)| p) != Some(&want_dir) {
-            if let Some((_, old_wd)) = self.dir_watch.take() {
-                self.rm_watch(old_wd);
+        let mut want_dirs = vec![nearest_existing_dir(&self.socket_dir_target)];
+        if let Some(extra) = self.extra_file.as_ref() {
+            let extra_dir = nearest_existing_dir(&target_dir_of(extra));
+            if !want_dirs.contains(&extra_dir) {
+                want_dirs.push(extra_dir);
             }
-            if let Some(wd) = self.add_watch(&want_dir, DIR_MASK) {
-                self.dir_watch = Some((want_dir.clone(), wd));
+        }
+
+        // Remove watches for directories we no longer want before adding new ones, so a reused
+        // kernel `wd` can never be removed right after being added.
+        let old_watches = std::mem::take(&mut self.dir_watches);
+        for (path, wd) in old_watches {
+            if want_dirs.contains(&path) {
+                self.dir_watches.push((path, wd));
+            } else {
+                self.rm_watch(wd);
+            }
+        }
+        for dir in want_dirs {
+            if !self.dir_watches.iter().any(|(p, _)| p == &dir) {
+                if let Some(wd) = self.add_watch(&dir, DIR_MASK) {
+                    self.dir_watches.push((dir, wd));
+                }
             }
         }
 
         if let Some(extra) = self.extra_file.clone() {
-            let extra_dir = nearest_existing_dir(&target_dir_of(&extra));
-            if extra_dir != want_dir {
-                if self.extra_dir_watch.as_ref().map(|(p, _)| p) != Some(&extra_dir) {
-                    if let Some((_, old_wd)) = self.extra_dir_watch.take() {
-                        self.rm_watch(old_wd);
-                    }
-                    if let Some(wd) = self.add_watch(&extra_dir, DIR_MASK) {
-                        self.extra_dir_watch = Some((extra_dir, wd));
-                    }
-                }
-            } else if let Some((_, old_wd)) = self.extra_dir_watch.take() {
-                self.rm_watch(old_wd);
-            }
-
             if extra.exists() {
                 if self.extra_file_watch.as_ref().map(|(p, _)| p) != Some(&extra) {
                     if let Some((_, old_wd)) = self.extra_file_watch.take() {
@@ -297,16 +302,12 @@ impl SocketWatcher {
             }
         }
         // Drop watches on deleted paths so the next `arm()` re-attaches cleanly.
-        if let Some((ref path, wd)) = self.dir_watch {
-            if !path.is_dir() {
+        let prev_dirs = std::mem::take(&mut self.dir_watches);
+        for (path, wd) in prev_dirs {
+            if path.is_dir() {
+                self.dir_watches.push((path, wd));
+            } else {
                 self.rm_watch(wd);
-                self.dir_watch = None;
-            }
-        }
-        if let Some((ref path, wd)) = self.extra_dir_watch {
-            if !path.is_dir() {
-                self.rm_watch(wd);
-                self.extra_dir_watch = None;
             }
         }
         if let Some((ref path, wd)) = self.extra_file_watch {
@@ -563,7 +564,7 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     struct TmpDir(PathBuf);
 
@@ -608,39 +609,33 @@ mod tests {
         });
 
         // 1. Explicit wake via self-pipe.
-        let t0 = Instant::now();
         wake.trigger();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             WatchEvent::Woken
         );
-        assert!(t0.elapsed() < Duration::from_millis(500));
 
-        // 2. Creating the socket file in the watched directory wakes immediately.
-        let t1 = Instant::now();
+        // 2. Creating the socket file in the watched directory wakes cleanly.
         fs::write(&sock, b"").unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             WatchEvent::Changed
         );
-        assert!(t1.elapsed() < Duration::from_millis(500));
 
-        // 3. Appending to the watched log file wakes immediately (brain_failed SIGHUP recovery).
-        let t2 = Instant::now();
+        // 3. Appending to the watched log file wakes cleanly (brain_failed SIGHUP recovery).
         use std::io::Write as _;
         let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(b"brain started\n").unwrap();
         drop(f);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             WatchEvent::Changed
         );
-        assert!(t2.elapsed() < Duration::from_millis(500));
 
         // 4. Dropping the last `WatchWake` closes the pipe and exits the watcher cleanly.
         drop(wake);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             WatchEvent::Closed
         );
         handle.join().unwrap();

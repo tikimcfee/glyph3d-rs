@@ -301,7 +301,7 @@ impl Sessions {
         };
         for idx in 0..sessions.extras.len() {
             if sessions.extras[idx].hub.is_none() {
-                sessions.start_extra_reconnect_watcher(idx);
+                sessions.start_extra_reconnect_watcher(idx, false);
             }
         }
         Ok(sessions)
@@ -348,21 +348,86 @@ impl Sessions {
         self.live.get(id).map(|t| t.session.role())
     }
 
-    /// Wakes every active reconnect watcher immediately (used on OS wake, network path changes,
-    /// or explicit recovery checks).
+    /// Wakes every active reconnect watcher and aborts any blocked `dial_for_reconnect` immediately
+    /// (used on OS wake, network path changes, or explicit recovery checks).
     pub fn probe(&self) {
+        let _ = self.hub.redial();
         if let Ok(guard) = self.watch_wake.lock() {
             if let Some(w) = guard.as_ref() {
                 w.trigger();
             }
         }
         for extra in &self.extras {
+            if let Some(ref ehub) = extra.hub {
+                let _ = ehub.redial();
+            }
             if let Ok(guard) = extra.watch_wake.lock() {
                 if let Some(w) = guard.as_ref() {
                     w.trigger();
                 }
             }
         }
+    }
+
+    /// Triggers an immediate event-driven retry for terminal `id` (zero timers): aborts any
+    /// blocked holder dial via [`SessionHub::redial`], wakes the target's fs reconnect watcher,
+    /// and sends stream-0 `probe` when the hub supports multiplexed remote links.
+    pub fn retry_terminal(&self, id: &str) {
+        if let Some((idx, _)) = self
+            .live
+            .get(id)
+            .and_then(|t| t.extra_origin.clone())
+            .or_else(|| self.resolve_extra_id(id))
+        {
+            if let Some(ref ehub) = self.extras[idx].hub {
+                let _ = ehub.redial();
+                if ehub
+                    .welcome()
+                    .features
+                    .iter()
+                    .any(|f| f == "mux" || f == "link_state")
+                {
+                    let _ = ehub.probe(Some("retry"));
+                }
+            }
+            if let Ok(guard) = self.extras[idx].watch_wake.lock() {
+                if let Some(w) = guard.as_ref() {
+                    w.trigger();
+                }
+            }
+            return;
+        }
+        let _ = self.hub.redial();
+        if self
+            .hub
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "mux" || f == "link_state")
+        {
+            let _ = self.hub.probe(Some("retry"));
+        }
+        if let Ok(guard) = self.watch_wake.lock() {
+            if let Some(w) = guard.as_ref() {
+                w.trigger();
+            }
+        }
+    }
+
+    /// Drops the local session handle for `id` without sending `kill` to any daemon (used when
+    /// dismissing a remote `[exited]` card or `Lost` panel; dropping `TerminalSession` sends
+    /// `unsubscribe` on mux/extra handles so the bridge frees its handle).
+    pub fn dismiss(&mut self, id: &str) {
+        if let Some((idx, raw_id)) = self
+            .live
+            .get(id)
+            .and_then(|t| t.extra_origin.clone())
+            .or_else(|| self.resolve_extra_id(id))
+        {
+            self.extras[idx].detached_raw_ids.insert(raw_id);
+        }
+        self.external_appeared.remove(id);
+        self.live.remove(id);
     }
 
     /// Initial display title for `id` when adopted onto the wall: its program's `OSC 0`/`2` title
@@ -469,7 +534,7 @@ impl Sessions {
                 }
                 Err(e) => {
                     // Keep watching: a daemon someone starts later is still picked up.
-                    self.start_passive_reconnect_watcher();
+                    self.start_passive_reconnect_watcher(false);
                     return Err(format!("could not start a fresh termd: {e}"));
                 }
             }
@@ -492,7 +557,7 @@ impl Sessions {
         ids
     }
 
-    fn start_passive_reconnect_watcher(&self) {
+    fn start_passive_reconnect_watcher(&self, watch_log: bool) {
         self.reconnect_socket_absent.store(false, Ordering::Release);
         Self::spawn_reconnect_thread(
             "term-reconnect",
@@ -505,10 +570,11 @@ impl Sessions {
             Some(Arc::clone(&self.reconnect_socket_absent)),
             Arc::clone(&self.reconnect_epoch),
             Arc::clone(&self.dropped),
+            watch_log,
         );
     }
 
-    fn start_extra_reconnect_watcher(&self, idx: usize) {
+    fn start_extra_reconnect_watcher(&self, idx: usize, watch_log: bool) {
         let extra = &self.extras[idx];
         Self::spawn_reconnect_thread(
             &format!("term-extra-{}", extra.name),
@@ -522,6 +588,7 @@ impl Sessions {
             // An extra namespace's watch is never withdrawn: an epoch of its own.
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&self.dropped),
+            watch_log,
         );
     }
 
@@ -540,6 +607,7 @@ impl Sessions {
         socket_absent: Option<Arc<AtomicBool>>,
         epoch: Arc<AtomicU64>,
         dropped: Arc<AtomicBool>,
+        watch_log: bool,
     ) {
         if dropped.load(Ordering::Acquire) {
             return;
@@ -554,7 +622,7 @@ impl Sessions {
             watching.store(false, Ordering::Release);
             return;
         };
-        let log_path = target.log_path();
+        let log_path = watch_log.then(|| target.log_path());
         // This watch, of however many this target has had: a later epoch means it was
         // withdrawn (`Sessions::revive`), and whatever it finds is not to be published.
         let mine = epoch.load(Ordering::Acquire);
@@ -563,7 +631,7 @@ impl Sessions {
         let _ = thread::Builder::new()
             .name(thread_label.clone())
             .spawn(move || {
-                let mut watcher = match SocketWatcher::new(socket_path.clone(), Some(log_path)) {
+                let mut watcher = match SocketWatcher::new(socket_path.clone(), log_path.clone()) {
                     Ok((watcher, watch_wake)) => {
                         if let Ok(mut guard) = wake_slot.lock() {
                             if dropped.load(Ordering::Acquire)
@@ -584,6 +652,8 @@ impl Sessions {
                     }
                 };
 
+                let mut log_offset = log_path.as_deref().map(file_len).unwrap_or(0);
+
                 loop {
                     if dropped.load(Ordering::Acquire) {
                         break;
@@ -595,6 +665,10 @@ impl Sessions {
                     // Arm watches BEFORE dialing so any socket creation or log update racing
                     // with `connect_with` stays queued in the kernel fd and wakes `wait()`.
                     watcher.arm();
+                    if let Some(lp) = log_path.as_deref() {
+                        log_offset = file_len(lp);
+                    }
+                    let sock_sig = path_signature(&socket_path);
 
                     let mut attempt = 0u8;
                     let connect_res = loop {
@@ -663,9 +737,40 @@ impl Sessions {
                         }
                     }
 
-                    match watcher.wait() {
-                        WatchEvent::Closed => break,
-                        WatchEvent::Changed | WatchEvent::Woken => {}
+                    // Wait for a genuine recovery event. When watching the daemon log for
+                    // `brain_failed` recovery, ignore unrelated log writes (such as our own
+                    // failed connection being logged) so we never spin on daemon log output.
+                    loop {
+                        match watcher.wait() {
+                            WatchEvent::Closed => {
+                                if epoch.load(Ordering::Acquire) == mine {
+                                    if let Ok(mut guard) = wake_slot.lock() {
+                                        *guard = None;
+                                    }
+                                    watching.store(false, Ordering::Release);
+                                }
+                                return;
+                            }
+                            WatchEvent::Woken => break,
+                            WatchEvent::Changed => {
+                                if path_signature(&socket_path) != sock_sig {
+                                    break;
+                                }
+                                if let Some(lp) = log_path.as_deref() {
+                                    let (saw_recovery, next_off) =
+                                        log_grew_with_brain_recovery(lp, log_offset);
+                                    log_offset = next_off;
+                                    if saw_recovery {
+                                        break;
+                                    }
+                                    // Unrelated log write (or dir noise) while socket stayed the
+                                    // same: re-arm and keep sleeping instead of spinning.
+                                    watcher.arm();
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
                 if epoch.load(Ordering::Acquire) == mine {
@@ -739,10 +844,12 @@ impl Sessions {
                 })
                 .map_err(|e| format!("termd ({ns_name}) subscribe {raw_id}: {e}"))?;
             let dims = (session.screen().cols, session.screen().rows);
-            self.live.insert(
-                id.to_owned(),
-                TrackedSession::new(session, Some((idx, raw_id))),
-            );
+            let mut next = TrackedSession::new(session, Some((idx, raw_id)));
+            if let Some(prev) = self.live.get(id) {
+                next.reported_conn_state = prev.reported_conn_state.clone();
+                next.reported_role = prev.reported_role;
+            }
+            self.live.insert(id.to_owned(), next);
             return Ok(dims);
         }
 
@@ -975,7 +1082,7 @@ impl Sessions {
             None => None,
         };
 
-        let mut extra_gone_indices = Vec::new();
+        let mut extra_gone: Vec<(usize, Option<String>, String)> = Vec::new();
         for idx in 0..self.extras.len() {
             let arrived_hub = self.extras[idx]
                 .reconnected_hub
@@ -984,12 +1091,36 @@ impl Sessions {
                 .take();
             if let Some(new_hub) = arrived_hub {
                 log::info!("extra termd ({}) connected", self.extras[idx].name);
-                if let Ok(terms) = new_hub.list() {
-                    let alive_raw: BTreeSet<&str> = terms.iter().map(|t| t.id.as_str()).collect();
+                let alive_terms = new_hub.list().ok();
+                self.extras[idx].hub = Some(new_hub);
+                if let Some(terms) = alive_terms {
+                    let alive_raw: BTreeSet<String> = terms.iter().map(|t| t.id.clone()).collect();
                     self.extras[idx]
                         .detached_raw_ids
-                        .retain(|r| alive_raw.contains(r.as_str()));
+                        .retain(|r| alive_raw.contains(r));
                     let ns_name = self.extras[idx].name.clone();
+                    // Re-subscribe any preserved extra panels (e.g. across `brain_failed`) that
+                    // survived recovery; drop any that disappeared while the brain was down.
+                    let preserved: Vec<(String, String)> = self
+                        .live
+                        .iter()
+                        .filter_map(|(wid, t)| match &t.extra_origin {
+                            Some((i, raw)) if *i == idx => Some((wid.clone(), raw.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    for (wid, raw) in preserved {
+                        if alive_raw.contains(&raw) {
+                            if let Err(err) = self.adopt(&wid) {
+                                log::warn!("extra termd ({ns_name}) re-adopt {wid} failed: {err}");
+                                self.live.remove(&wid);
+                                news.push(News::Ended { id: wid });
+                            }
+                        } else {
+                            self.live.remove(&wid);
+                            news.push(News::Ended { id: wid });
+                        }
+                    }
                     for t in terms {
                         if self.extras[idx].detached_raw_ids.contains(&t.id) {
                             continue;
@@ -1000,7 +1131,6 @@ impl Sessions {
                         }
                     }
                 }
-                self.extras[idx].hub = Some(new_hub);
             }
 
             let events = match &self.extras[idx].hub {
@@ -1008,7 +1138,7 @@ impl Sessions {
                 None => Vec::new(),
             };
             let ns_name = self.extras[idx].name.clone();
-            let mut this_extra_gone = false;
+            let mut this_extra_gone: Option<(Option<String>, String)> = None;
             for ev in events {
                 match ev {
                     DaemonEvent::Reconnecting {
@@ -1021,9 +1151,9 @@ impl Sessions {
                     DaemonEvent::Reconnected { restart, .. } => {
                         log::info!("extra termd ({ns_name}) came back (restart: {restart})");
                     }
-                    DaemonEvent::Gone { message, .. } => {
+                    DaemonEvent::Gone { code, message, .. } => {
                         log::info!("extra termd ({ns_name}) stopped: {message}");
-                        this_extra_gone = true;
+                        this_extra_gone = Some((code, message));
                     }
                     DaemonEvent::UpgradeFailed { message } => {
                         log::warn!("extra termd ({ns_name}) upgrade failed: {message}");
@@ -1057,9 +1187,9 @@ impl Sessions {
                     }
                 }
             }
-            if this_extra_gone {
+            if let Some((code, message)) = this_extra_gone {
                 self.extras[idx].hub = None;
-                extra_gone_indices.push(idx);
+                extra_gone.push((idx, code, message));
             }
         }
 
@@ -1166,18 +1296,46 @@ impl Sessions {
             self.live.remove(&id);
         }
 
-        for idx in extra_gone_indices {
-            let lingering: Vec<String> = self
-                .live
-                .iter()
-                .filter(|(_, t)| t.extra_origin.as_ref().is_some_and(|(i, _)| *i == idx))
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in lingering {
-                self.live.remove(&id);
-                news.push(News::Ended { id });
+        for (idx, gone_code, gone_msg) in extra_gone {
+            if gone_code.as_deref() == Some(code::BRAIN_FAILED) {
+                let lost_state = PanelConnState::Lost {
+                    reason: LostReason::BrainFailed,
+                    host: None,
+                    detail: gone_msg,
+                };
+                for (id, tracked) in &mut self.live {
+                    if !tracked
+                        .extra_origin
+                        .as_ref()
+                        .is_some_and(|(i, _)| *i == idx)
+                    {
+                        continue;
+                    }
+                    if tracked.session.set_conn_state_and_clear(lost_state.clone()) {
+                        any_screen_changed = true;
+                    }
+                    if tracked.reported_conn_state != lost_state {
+                        tracked.reported_conn_state = lost_state.clone();
+                        news.push(News::ConnState {
+                            id: id.clone(),
+                            state: lost_state.clone(),
+                        });
+                    }
+                }
+                self.start_extra_reconnect_watcher(idx, true);
+            } else {
+                let lingering: Vec<String> = self
+                    .live
+                    .iter()
+                    .filter(|(_, t)| t.extra_origin.as_ref().is_some_and(|(i, _)| *i == idx))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in lingering {
+                    self.live.remove(&id);
+                    news.push(News::Ended { id });
+                }
+                self.start_extra_reconnect_watcher(idx, false);
             }
-            self.start_extra_reconnect_watcher(idx);
         }
 
         if let Some((gone_code, gone_msg)) = daemon_gone {
@@ -1206,7 +1364,7 @@ impl Sessions {
                     }
                 }
                 self.primary_gone = true;
-                self.start_passive_reconnect_watcher();
+                self.start_passive_reconnect_watcher(true);
             } else {
                 // Any remaining primary-namespace sessions whose socket dropped at EOF before
                 // `EVENT closed` arrived belong to the dead primary daemon: unmount them cleanly
@@ -1238,7 +1396,7 @@ impl Sessions {
                     .partition(|n| matches!(n, News::Ended { .. }));
                 news = ended;
                 news.extend(rest);
-                self.start_passive_reconnect_watcher();
+                self.start_passive_reconnect_watcher(false);
             }
         }
 
@@ -1439,4 +1597,46 @@ fn resolve_extra_id_in(extras: &[ExtraNamespace], wall_id: &str) -> Option<(usiz
 
 fn default_wall_hub_options() -> HubOptions {
     HubOptions::default()
+}
+
+fn file_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn path_signature(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn path_signature(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), 0))
+}
+
+/// Inspects bytes appended to `log_path` since `prev_offset`, returning `(saw_recovery, new_offset)`.
+/// Only a line indicating a brain restart/rescue wakes the `brain_failed` reconnect watcher,
+/// avoiding self-triggered hot loops when the daemon logs a rejected dial.
+fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bool, u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (false, 0);
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == prev_offset {
+        return (false, len);
+    }
+    // Truncated/rotated log: scan from 0 (bounded to 64 KiB).
+    let start = if len < prev_offset { 0 } else { prev_offset };
+    let to_read = (len - start).min(64 * 1024) as usize;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (false, len);
+    }
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let recovered = text.contains("brain started") || text.contains("rescue");
+    (recovered, start + n as u64)
 }

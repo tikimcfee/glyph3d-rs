@@ -205,6 +205,13 @@ impl App {
                         sessions.kill(&id);
                         self.refresh_termd_status();
                     }
+                    WallEffect::DismissTerminal { id } => {
+                        sessions.dismiss(&id);
+                        self.refresh_termd_status();
+                    }
+                    WallEffect::RetryTerminal { id } => {
+                        sessions.retry_terminal(&id);
+                    }
                     WallEffect::ResizeTerminal { id, cols, rows } => sessions.resize(
                         &id,
                         cols.min(u32::from(u16::MAX)) as u16,

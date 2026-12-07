@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub enum ReconnectReason {
     TermdRestart,
     HostOffline,
+    #[serde(rename = "bus_down", alias = "bus_dropped")]
     BusDropped,
     Waking,
     NetworkChanged,
@@ -142,9 +143,59 @@ impl Default for PanelConnState {
     }
 }
 
+/// Plain-data text and accent tone for a non-`Live` panel overlay or `[exited]` card.
+///
+/// Computed purely inside `wall-core` so every frontend (wgpu `wall-render`, Makepad, etc.)
+/// presents identical copy and tones without duplicating connection-state logic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelConnOverlay {
+    pub tone: PanelOverlayTone,
+    pub heading: String,
+    pub detail: String,
+    /// Action label when the card offers an explicit user button (`"Retry"` or `"Dismiss"`).
+    pub action: Option<PanelOverlayAction>,
+}
+
+/// Accent tone for a panel connection overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelOverlayTone {
+    /// Transient reconnect (`#e3b341` amber).
+    Amber,
+    /// Unrecoverable / brain-failed error (`#e5534b` red).
+    Red,
+    /// Dismissible exited card (muted slate).
+    Muted,
+}
+
+/// Explicit user action offered on a non-`Live` panel card (zero timers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelOverlayAction {
+    Retry,
+    Dismiss,
+}
+
+impl PanelExitInfo {
+    /// Compact exit summary (`"code 0"` or `"SIGTERM"`), or `None` when unknown.
+    pub fn summary(&self) -> Option<String> {
+        if let Some(sig) = self.signal.as_deref().filter(|s| !s.is_empty()) {
+            Some(sig.to_owned())
+        } else {
+            self.code.map(|c| format!("code {c}"))
+        }
+    }
+}
+
 impl PanelConnState {
     pub const fn is_live(&self) -> bool {
         matches!(self, Self::Live { .. })
+    }
+
+    pub const fn is_reconnecting(&self) -> bool {
+        matches!(self, Self::Reconnecting { .. })
+    }
+
+    pub const fn is_lost(&self) -> bool {
+        matches!(self, Self::Lost { .. })
     }
 
     pub const fn is_ended(&self) -> bool {
@@ -161,12 +212,170 @@ impl PanelConnState {
         )
     }
 
+    /// Whether closing/dismissing this panel should drop its handle without sending `kill`.
+    pub const fn can_dismiss(&self) -> bool {
+        self.is_dismissible_ended() || self.is_lost()
+    }
+
+    /// Compact title-bar status pill when the panel is not [`Self::Live`].
+    pub const fn title_pill(&self) -> Option<&'static str> {
+        match self {
+            Self::Live { .. } => None,
+            Self::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                ..
+            } => Some("offline"),
+            Self::Reconnecting { .. } => Some("reconnecting"),
+            Self::Lost {
+                reason: LostReason::BrainFailed,
+                ..
+            } => Some("brain failed"),
+            Self::Lost { .. } => Some("lost"),
+            Self::Ended { .. } => Some("exited"),
+        }
+    }
+
     pub fn host(&self) -> Option<&str> {
         match self {
             Self::Reconnecting { host, .. } | Self::Lost { host, .. } => host.as_deref(),
             Self::Live { .. } | Self::Ended { .. } => None,
         }
     }
+
+    /// Formats the centered overlay/card copy for any non-`Live` state.
+    ///
+    /// `format_clock` formats a Unix epoch millisecond timestamp as a short wall-clock string
+    /// (e.g. `"10:42"`); when omitted, UTC `HH:MM` is used so pure tests remain deterministic.
+    pub fn overlay(
+        &self,
+        terminal_label: &str,
+        format_clock: Option<&dyn Fn(u64) -> String>,
+    ) -> Option<PanelConnOverlay> {
+        match self {
+            Self::Live { .. } => None,
+            Self::Reconnecting { reason, host } => {
+                let heading = match (reason, host.as_deref().filter(|h| !h.is_empty())) {
+                    (ReconnectReason::HostOffline, Some(h)) => {
+                        format!("Reconnecting to {h} · host offline")
+                    }
+                    (ReconnectReason::HostOffline, None) => "Reconnecting · host offline".into(),
+                    (ReconnectReason::TermdRestart, Some(h)) => {
+                        format!("Reconnecting to {h} · termd restarting")
+                    }
+                    (ReconnectReason::TermdRestart, None) => "termd restarting".into(),
+                    (ReconnectReason::Waking, Some(h)) => format!("Reconnecting to {h} · waking"),
+                    (ReconnectReason::Waking, None) => "Reconnecting · waking".into(),
+                    (ReconnectReason::NetworkChanged, Some(h)) => {
+                        format!("Reconnecting to {h} · network changed")
+                    }
+                    (ReconnectReason::NetworkChanged, None) => {
+                        "Reconnecting · network changed".into()
+                    }
+                    (ReconnectReason::BusDropped, Some(h)) => {
+                        format!("Reconnecting to {h} · bus down")
+                    }
+                    (ReconnectReason::BusDropped, None) => "Reconnecting · bus down".into(),
+                };
+                let detail = match reason {
+                    ReconnectReason::TermdRestart => "Shells are alive; waiting for engine".into(),
+                    ReconnectReason::HostOffline => "Waiting for host to come back online".into(),
+                    ReconnectReason::Waking => "Checking link after wake".into(),
+                    ReconnectReason::NetworkChanged => "Checking link after network change".into(),
+                    ReconnectReason::BusDropped => "Waiting for bus connection".into(),
+                };
+                Some(PanelConnOverlay {
+                    tone: PanelOverlayTone::Amber,
+                    heading,
+                    detail,
+                    action: Some(PanelOverlayAction::Retry),
+                })
+            }
+            Self::Lost {
+                reason,
+                host,
+                detail,
+            } => {
+                let prefix = host
+                    .as_deref()
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!("{h} · "))
+                    .unwrap_or_default();
+                let heading = match reason {
+                    LostReason::BrainFailed => format!("{prefix}termd brain failed"),
+                    LostReason::HolderLost => format!("{prefix}termd stopped"),
+                    LostReason::NamespaceReset => format!("{prefix}namespace restarted"),
+                    LostReason::HostUnreachable => format!("{prefix}host unreachable"),
+                    LostReason::BridgeFailed => format!("{prefix}bridge failed"),
+                    LostReason::Refused => format!("{prefix}connection refused"),
+                    LostReason::Failed => format!("{prefix}connection lost"),
+                };
+                let detail = if !detail.trim().is_empty() {
+                    detail.trim().to_owned()
+                } else {
+                    match reason {
+                        LostReason::BrainFailed => {
+                            "Shells are alive, frozen · run g3d upgrade --rescue".into()
+                        }
+                        LostReason::NamespaceReset => "Previous terminals are gone".into(),
+                        _ => "Link could not recover automatically".into(),
+                    }
+                };
+                let action = match reason {
+                    LostReason::NamespaceReset => Some(PanelOverlayAction::Dismiss),
+                    _ => Some(PanelOverlayAction::Retry),
+                };
+                Some(PanelConnOverlay {
+                    tone: PanelOverlayTone::Red,
+                    heading,
+                    detail,
+                    action,
+                })
+            }
+            Self::Ended {
+                exit,
+                ended_at_ms,
+                ended_at_approx,
+                dismissible,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(ms) = ended_at_ms {
+                    let clock = match format_clock {
+                        Some(f) => f(*ms),
+                        None => format_utc_hhmm(*ms),
+                    };
+                    if *ended_at_approx {
+                        parts.push(format!("ended before {clock}"));
+                    } else {
+                        parts.push(format!("ended {clock}"));
+                    }
+                } else {
+                    parts.push("ended".into());
+                }
+                if let Some(exit_text) = exit.as_ref().and_then(PanelExitInfo::summary) {
+                    parts.push(exit_text);
+                }
+                let heading = if terminal_label.is_empty() {
+                    "[exited]".into()
+                } else {
+                    format!("[exited] {terminal_label}")
+                };
+                Some(PanelConnOverlay {
+                    tone: PanelOverlayTone::Muted,
+                    heading,
+                    detail: parts.join(" · "),
+                    action: dismissible.then_some(PanelOverlayAction::Dismiss),
+                })
+            }
+        }
+    }
+}
+
+/// Formats a Unix epoch millisecond timestamp as UTC `HH:MM`.
+pub fn format_utc_hhmm(epoch_ms: u64) -> String {
+    let secs = epoch_ms / 1_000;
+    let hh = (secs / 3_600) % 24;
+    let mm = (secs / 60) % 60;
+    format!("{hh:02}:{mm:02}")
 }
 
 #[cfg(test)]
@@ -271,5 +480,77 @@ mod tests {
             let decoded: PanelConnState = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, state);
         }
+
+        // `BusDropped` serializes as `"bus_down"` (matching `as_str()`) and still accepts `"bus_dropped"`.
+        let bus_down = serde_json::to_string(&ReconnectReason::BusDropped).unwrap();
+        assert_eq!(bus_down, r#""bus_down""#);
+        assert_eq!(
+            serde_json::from_str::<ReconnectReason>(r#""bus_down""#).unwrap(),
+            ReconnectReason::BusDropped
+        );
+        assert_eq!(
+            serde_json::from_str::<ReconnectReason>(r#""bus_dropped""#).unwrap(),
+            ReconnectReason::BusDropped
+        );
+    }
+
+    #[test]
+    fn title_pills_and_overlay_copy_cover_all_non_live_states() {
+        let live = PanelConnState::default();
+        assert_eq!(live.title_pill(), None);
+        assert_eq!(live.overlay("shell-1", None), None);
+        assert!(!live.can_dismiss());
+
+        let offline = PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        };
+        assert_eq!(offline.title_pill(), Some("offline"));
+        let ov = offline.overlay("shell-1", None).unwrap();
+        assert_eq!(ov.tone, PanelOverlayTone::Amber);
+        assert!(ov.heading.contains("peer-a"));
+        assert_eq!(ov.action, Some(PanelOverlayAction::Retry));
+
+        let brain = PanelConnState::Lost {
+            reason: LostReason::BrainFailed,
+            host: Some("peer-a".into()),
+            detail: String::new(),
+        };
+        assert_eq!(brain.title_pill(), Some("brain failed"));
+        assert!(brain.can_dismiss());
+        let ov = brain.overlay("shell-1", None).unwrap();
+        assert_eq!(ov.tone, PanelOverlayTone::Red);
+        assert!(ov.detail.contains("g3d upgrade --rescue"));
+        assert_eq!(ov.action, Some(PanelOverlayAction::Retry));
+
+        // 10:42:00 UTC on epoch day 0 = 38520s * 1000
+        let exact = PanelConnState::Ended {
+            exit: Some(PanelExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+            ended_at_ms: Some((10 * 3600 + 42 * 60) * 1000),
+            ended_at_approx: false,
+            dismissible: true,
+        };
+        assert_eq!(exact.title_pill(), Some("exited"));
+        assert!(exact.can_dismiss());
+        let ov = exact.overlay("peer-a/rs-wall/t1", None).unwrap();
+        assert_eq!(ov.tone, PanelOverlayTone::Muted);
+        assert_eq!(ov.heading, "[exited] peer-a/rs-wall/t1");
+        assert_eq!(ov.detail, "ended 10:42 · code 0");
+        assert_eq!(ov.action, Some(PanelOverlayAction::Dismiss));
+
+        let approx = PanelConnState::Ended {
+            exit: Some(PanelExitInfo {
+                code: None,
+                signal: Some("SIGTERM".into()),
+            }),
+            ended_at_ms: Some((11 * 3600 + 5 * 60) * 1000),
+            ended_at_approx: true,
+            dismissible: true,
+        };
+        let ov = approx.overlay("peer-a/rs-wall/t2", None).unwrap();
+        assert_eq!(ov.detail, "ended before 11:05 · SIGTERM");
     }
 }

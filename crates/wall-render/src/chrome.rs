@@ -309,6 +309,7 @@ fn agent_status_srgb(status: AgentStatus) -> [f32; 4] {
         AgentStatus::Error => srgb_hex(0xef6f6c, 1.0),
         AgentStatus::Processing => srgb_hex(0x7fb0ff, 1.0),
         AgentStatus::Idle => srgb_hex(0x8ef0b8, 1.0),
+        AgentStatus::Offline => srgb_hex(0xe3b341, 1.0),
         AgentStatus::Unknown => srgb_hex(0x8b95a7, 1.0),
         AgentStatus::Ended => srgb_hex(0x5d6574, 1.0),
     }

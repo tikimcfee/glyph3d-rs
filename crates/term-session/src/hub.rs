@@ -716,6 +716,12 @@ impl SessionHub {
     pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
         self.inner.termd_handle().probe(reason)
     }
+
+    /// Aborts any in-flight reconnect dial (`dial_for_reconnect`) blocked waiting on a silent
+    /// holder so the client immediately dials the socket fresh. No-op when currently connected.
+    pub fn redial(&self) -> bool {
+        self.inner.termd_handle().redial()
+    }
 }
 
 fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {

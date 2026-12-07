@@ -215,7 +215,12 @@ impl Harness {
                     WallEffect::SwitchMode { to, tree } => {
                         self.mode_switches.push((to, tree));
                     }
-                    WallEffect::RefreshTerminal { .. } | WallEffect::Redraw => {}
+                    WallEffect::DismissTerminal { id } => {
+                        self.screens.remove(&id);
+                    }
+                    WallEffect::RetryTerminal { .. }
+                    | WallEffect::RefreshTerminal { .. }
+                    | WallEffect::Redraw => {}
                 }
             }
         }
@@ -3965,29 +3970,31 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
     h.wall.on_termd_status(ok_doc, 200).expect("status ok");
     assert_eq!(h.frame().status_notice, None);
 
-    // Disconnect -> Restarting: hidden during restartNoticeMs (400 ms), then Amber, then escalates to Red Unreachable past 5 s grace.
+    // Disconnect -> Restarting: Amber notice appears immediately (zero 400 ms delay) and stays
+    // Restarting with zero 5 s escalation timer; only an explicit unsafe-socket event enters Unreachable.
     h.wall.on_termd_disconnected(false, 1_000);
-    h.wall.tick(0.2, 1_200.0);
-    assert_eq!(
-        h.frame().status_notice,
-        None,
-        "restarting notice must wait until restartNoticeMs (400 ms)"
-    );
-
-    h.wall.tick(0.3, 1_500.0);
     let restarting = h
         .frame()
         .status_notice
-        .expect("restarting notice should appear past 400 ms");
+        .expect("restarting notice should appear immediately on disconnect");
     assert_eq!(restarting.kind, NoticeKind::Restarting);
     assert_eq!(restarting.tone, StatusTone::Amber);
     assert!(!restarting.dismiss);
 
     h.wall.tick(5.0, 6_500.0);
+    h.wall.tick(5.0, 11_500.0);
+    let still_restarting = h
+        .frame()
+        .status_notice
+        .expect("restarting must not timer-escalate to Unreachable");
+    assert_eq!(still_restarting.kind, NoticeKind::Restarting);
+    assert_eq!(still_restarting.tone, StatusTone::Amber);
+
+    h.wall.on_termd_socket_unreachable(12_000);
     let unreachable = h
         .frame()
         .status_notice
-        .expect("restarting past 5 s grace must escalate to Unreachable");
+        .expect("explicit socket_unreachable enters Unreachable");
     assert_eq!(unreachable.kind, NoticeKind::Unreachable);
     assert_eq!(unreachable.tone, StatusTone::Red);
     assert!(!unreachable.dismiss);
@@ -4049,7 +4056,8 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
     assert!(h.wall.dismiss_termd_lost());
     assert_eq!(h.frame().status_notice, None);
 
-    // Epoch-ms timestamps combined with clamped dt (1/30 s) must advance by real wall-clock delta.
+    // Epoch-ms timestamps combined with clamped dt (1/30 s) must advance by real wall-clock delta
+    // for explicit `Unreachable` spans, while `Restarting` stays Amber with zero timer escalation.
     let epoch_base: u64 = 1_795_000_000_000;
     let ok_doc2 = serde_json::json!({
         "daemon": { "version": "g3d-termd/0.2.0", "engine": "glyph-vt/0.1", "ns": "test", "started_at": epoch_base },
@@ -4059,59 +4067,40 @@ fn frame_status_notice_tracks_termd_lifecycle_independently_of_transient_notice(
         .on_termd_status(ok_doc2, epoch_base)
         .expect("status ok");
     h.wall.on_termd_disconnected(false, epoch_base);
-    // Anchor tick right after disconnect at monotonic t = 10_000 ms.
     h.wall.tick(1.0 / 60.0, 10_000.0);
-    assert_eq!(h.frame().status_notice, None);
-    // Single idle wakeup 500 ms later with clamped dt (33 ms): must still trigger Amber (>= 400 ms).
-    h.wall.tick(1.0 / 30.0, 10_500.0);
     let amber = h
         .frame()
         .status_notice
-        .expect("epoch-ms disconnect must show Amber after 500 ms even with clamped dt");
+        .expect("disconnect must show Amber immediately");
     assert_eq!(amber.kind, NoticeKind::Restarting);
     assert_eq!(amber.tone, StatusTone::Amber);
-    // Single idle wakeup 5 s later with clamped dt: must escalate to Red Unreachable.
     h.wall.tick(1.0 / 30.0, 15_500.0);
-    let red = h
+    let still_amber = h
         .frame()
         .status_notice
-        .expect("epoch-ms disconnect must escalate to Unreachable after 5 s even with clamped dt");
-    assert_eq!(red.kind, NoticeKind::Unreachable);
-    assert_eq!(red.tone, StatusTone::Red);
+        .expect("restarting must never timer-escalate to Unreachable");
+    assert_eq!(still_amber.kind, NoticeKind::Restarting);
 
-    // High-frequency sub-millisecond ticks must not lose fractional ms to rounding drift.
-    let epoch_fast = epoch_base + 100_000;
-    let ok_doc3 = serde_json::json!({
-        "daemon": { "version": "g3d-termd/0.2.0", "engine": "glyph-vt/0.1", "ns": "test", "started_at": epoch_fast },
-        "terminals": [{ "id": t1, "cols": 100, "rows": 30, "flow": "ok", "subscribers": [] }]
-    });
-    h.wall
-        .on_termd_status(ok_doc3, epoch_fast)
-        .expect("status ok");
-    h.wall.on_termd_disconnected(false, epoch_fast);
-    let mut saw_subms_amber = false;
+    // Explicit `Unreachable` tracks elapsed wall-clock delta across clamped and sub-ms ticks.
+    let epoch_unreach = epoch_base + 100_000;
+    h.wall.on_termd_socket_unreachable(epoch_unreach);
     let mut t_ms = 20_000.0_f64;
+    h.wall.tick(1.0 / 60.0, t_ms);
     for _ in 0..20_000 {
         t_ms += 0.3; // 0.3 ms per tick -> 6_000 ms total
         h.wall.tick(0.0003, t_ms);
-        if !saw_subms_amber {
-            if let Some(n) = h.wall.status_notice() {
-                if n.kind == NoticeKind::Restarting && n.tone == StatusTone::Amber {
-                    saw_subms_amber = true;
-                }
-            }
-        }
     }
-    assert!(
-        saw_subms_amber,
-        "sub-ms ticks totaling 6 s must show Amber Restarting before escalating"
-    );
     let red_subms = h
         .frame()
         .status_notice
-        .expect("sub-ms ticks totaling 6 s must escalate to Red Unreachable");
+        .expect("Unreachable notice stays active across sub-ms ticks");
     assert_eq!(red_subms.kind, NoticeKind::Unreachable);
     assert_eq!(red_subms.tone, StatusTone::Red);
+    assert!(
+        red_subms.text.contains("6s"),
+        "expected 6s elapsed span, got {:?}",
+        red_subms.text
+    );
 }
 
 #[test]
@@ -8169,4 +8158,367 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     assert!(!closed.is_err(), "{}", closed.text);
     assert!(!h.wall.fleet_panel().open);
     assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
+}
+
+#[test]
+fn panel_conn_state_projects_onto_entry_frame_and_title_bar_and_blocks_non_live_input() {
+    use wall_core::conn::{LostReason, PanelConnState, ReconnectReason};
+    use wall_core::input::KeyEvent;
+    use wall_core::model::WallEffect;
+    use wall_core::wall::TerminalAppeared;
+
+    let mut h = Harness::new();
+    let tid = "peer-a/rs-wall/t1";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 100, 30).with_title("shell"));
+    h.wall.terminal_preview(tid, "user@peer-a:~$ ls");
+    h.wall.terminal_modes(
+        tid,
+        term_cells::Modes {
+            mouse: term_cells::MouseTracking::Normal,
+            ..term_cells::Modes::default()
+        },
+    );
+    let orig_rect = h.wall.model().terminal(tid).unwrap().position;
+    h.wall.drain_effects();
+
+    // Live panel starts Live and forwards typing/paste/scroll/resize normally.
+    let live_frame = h.frame();
+    let tf = live_frame.terminals.iter().find(|t| t.id == tid).unwrap();
+    assert!(tf.conn_state.is_live());
+    let bar = live_frame
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert!(bar.conn_state.is_live());
+    assert_eq!(bar.text, "shell");
+
+    // Transition to Reconnecting(HostOffline): panel stays mounted at its durable box,
+    // preview clears, title bar shows `offline`, and input effects are ignored.
+    let reconnecting = PanelConnState::Reconnecting {
+        reason: ReconnectReason::HostOffline,
+        host: Some("peer-a".into()),
+    };
+    assert!(h.wall.terminal_conn_state(tid, reconnecting.clone()));
+    assert!(h.wall.model().terminal(tid).is_some());
+    assert_eq!(h.wall.model().terminal(tid).unwrap().position, orig_rect);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().preview, "");
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().conn_state,
+        reconnecting
+    );
+
+    let f_recon = h.frame();
+    let tf = f_recon.terminals.iter().find(|t| t.id == tid).unwrap();
+    assert_eq!(tf.conn_state, reconnecting);
+    let bar = f_recon
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert_eq!(bar.conn_state, reconnecting);
+    assert_eq!(bar.text, "shell · offline");
+
+    h.wall.drain_effects();
+    // Typing is ignored.
+    h.wall.key(
+        &KeyEvent {
+            code: "KeyA".into(),
+            key: "a".into(),
+            text: Some("a".into()),
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+        },
+        &h.screens,
+    );
+    // Paste is ignored.
+    h.wall.paste("hello world");
+    h.wall.deliver_clipboard(tid, "hello world");
+    // Mouse press on body does not forward SendMouse while non-live.
+    let center = Point::new(
+        (tf.body_rect.min_x + tf.body_rect.max_x) * 0.5,
+        (tf.body_rect.min_y + tf.body_rect.max_y) * 0.5,
+    );
+    let screen_pt = h.screen_pt(center);
+    let down = h.ptr(
+        screen_pt,
+        Some(Button::Left),
+        Buttons::LEFT,
+        Mods::default(),
+    );
+    h.wall.pointer_down(&down, &h.screens);
+    let up = h.ptr(
+        screen_pt,
+        Some(Button::Left),
+        Buttons::NONE,
+        Mods::default(),
+    );
+    h.wall.pointer_up(&up, &h.screens);
+    // Scroll / resize / refresh verbs emit no session effects while non-live.
+    let _ = h.wall.run(format!("terminal.scroll {tid} 5"));
+    let _ = h.wall.run(format!("terminal.resize {tid} 120 40"));
+    let _ = h.wall.run(format!("terminal.refresh {tid}"));
+    let effects = h.wall.drain_effects();
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            WallEffect::SendKey { .. }
+                | WallEffect::PasteTerminal { .. }
+                | WallEffect::ReadClipboard { .. }
+                | WallEffect::SendMouse { .. }
+                | WallEffect::ScrollTerminal { .. }
+                | WallEffect::ScrollTerminalLive { .. }
+                | WallEffect::ResizeTerminal { .. }
+                | WallEffect::RefreshTerminal { .. }
+        )),
+        "non-live panel must ignore terminal input effects, got {effects:?}"
+    );
+
+    // Lost(BrainFailed) also stays mounted with title pill `brain failed`.
+    let lost = PanelConnState::Lost {
+        reason: LostReason::BrainFailed,
+        host: Some("peer-a".into()),
+        detail: "engine stopped".into(),
+    };
+    assert!(h.wall.terminal_conn_state(tid, lost.clone()));
+    let f_lost = h.frame();
+    let bar_lost = f_lost
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert_eq!(bar_lost.conn_state, lost);
+    assert_eq!(bar_lost.text, "shell · brain failed");
+
+    // Returning to Live restores input routing and clears the connection pill.
+    let live_again = PanelConnState::Live {
+        instance: "inst-peer".into(),
+        generation: 3,
+    };
+    assert!(h.wall.terminal_conn_state(tid, live_again.clone()));
+    h.wall.drain_effects();
+    h.wall.key(
+        &KeyEvent {
+            code: "KeyB".into(),
+            key: "b".into(),
+            text: Some("b".into()),
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+        },
+        &h.screens,
+    );
+    let live_effects = h.wall.drain_effects();
+    assert!(
+        live_effects
+            .iter()
+            .any(|e| matches!(e, WallEffect::SendKey { id, .. } if id == tid)),
+        "live panel must resume forwarding keys"
+    );
+    let f_back = h.frame();
+    let bar_back = f_back
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert_eq!(bar_back.conn_state, live_again);
+    assert_eq!(bar_back.text, "shell");
+}
+
+#[test]
+fn remote_ended_card_stays_mounted_with_timestamp_until_dismissed_without_kill() {
+    use wall_core::conn::{PanelConnState, PanelExitInfo};
+    use wall_core::model::WallEffect;
+    use wall_core::wall::TerminalAppeared;
+
+    let mut h = Harness::new();
+    let t1 = "peer-a/rs-wall/t1";
+    let t2 = "peer-a/agents/agent-worker";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(t1, 80, 24).with_title("shell-1"));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_title("worker"));
+    let pos1 = h.wall.model().terminal(t1).unwrap().position;
+
+    let ended = PanelConnState::Ended {
+        exit: Some(PanelExitInfo {
+            code: Some(0),
+            signal: None,
+        }),
+        ended_at_ms: Some(1_796_662_800_000),
+        ended_at_approx: false,
+        dismissible: true,
+    };
+    assert!(h.wall.terminal_conn_state(t1, ended.clone()));
+    assert!(h.wall.terminal_conn_state(t2, ended.clone()));
+
+    // A stray `terminal_ended` notification must NOT unmount dismissible `[exited]` cards.
+    h.wall.terminal_ended(t1);
+    assert!(h.wall.model().terminal(t1).is_some());
+    assert_eq!(h.wall.model().terminal(t1).unwrap().position, pos1);
+
+    let frame = h.frame();
+    let tf1 = frame.terminals.iter().find(|t| t.id == t1).unwrap();
+    assert_eq!(tf1.conn_state, ended);
+    let bar1 = frame
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap();
+    assert_eq!(bar1.text, "shell-1 · exited");
+
+    // `terminal.dismiss <id>` unmounts t1 and emits DismissTerminal (never KillTerminal).
+    h.wall.drain_effects();
+    let reply = h.wall.run(format!("terminal.dismiss {t1}"));
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert!(h.wall.model().terminal(t1).is_none());
+    let eff1 = h.wall.drain_effects();
+    assert!(eff1.contains(&WallEffect::DismissTerminal { id: t1.into() }));
+    assert!(!eff1
+        .iter()
+        .any(|e| matches!(e, WallEffect::KillTerminal { .. })));
+
+    // `wall.close <id>` on a dismissible Ended card also emits DismissTerminal (never KillTerminal).
+    let close_reply = h.wall.run(format!("wall.close {t2}"));
+    assert!(!close_reply.is_err(), "{}", close_reply.text);
+    assert!(h.wall.model().terminal(t2).is_none());
+    let eff2 = h.wall.drain_effects();
+    assert!(eff2.contains(&WallEffect::DismissTerminal { id: t2.into() }));
+    assert!(!eff2
+        .iter()
+        .any(|e| matches!(e, WallEffect::KillTerminal { .. })));
+}
+
+#[test]
+fn terminal_retry_emits_retry_effect_for_non_live_and_rejects_live_or_ended() {
+    use wall_core::conn::{LostReason, PanelConnState, ReconnectReason};
+    use wall_core::model::WallEffect;
+    use wall_core::wall::TerminalAppeared;
+
+    let mut h = Harness::new();
+    let tid = "t-retry";
+    h.wall.terminal_appeared(TerminalAppeared::new(tid, 80, 24));
+    h.wall.drain_effects();
+
+    // Live terminal: both `terminal.retry` and `terminal.dismiss` refuse.
+    assert!(h.wall.run(format!("terminal.retry {tid}")).is_err());
+    assert!(h.wall.run(format!("terminal.dismiss {tid}")).is_err());
+    assert!(!h.wall.drain_effects().iter().any(|e| matches!(
+        e,
+        WallEffect::RetryTerminal { .. }
+            | WallEffect::DismissTerminal { .. }
+            | WallEffect::KillTerminal { .. }
+    )));
+
+    // Reconnecting terminal: `terminal.retry` emits `WallEffect::RetryTerminal`.
+    h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::TermdRestart,
+            host: None,
+        },
+    );
+    h.wall.drain_effects();
+    let ok = h.wall.run(format!("terminal.retry {tid}"));
+    assert!(!ok.is_err(), "{}", ok.text);
+    assert!(h
+        .wall
+        .drain_effects()
+        .contains(&WallEffect::RetryTerminal { id: tid.into() }));
+
+    // Lost terminal: `terminal.retry` also works (defaulting to focused terminal when omitted).
+    h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Lost {
+            reason: LostReason::BrainFailed,
+            host: None,
+            detail: "engine down".into(),
+        },
+    );
+    h.wall.drain_effects();
+    let ok_focused = h.wall.run("terminal.retry");
+    assert!(!ok_focused.is_err(), "{}", ok_focused.text);
+    assert!(h
+        .wall
+        .drain_effects()
+        .contains(&WallEffect::RetryTerminal { id: tid.into() }));
+
+    // Ended terminal: `terminal.retry` refuses cleanly (suggesting dismiss).
+    h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Ended {
+            exit: None,
+            ended_at_ms: Some(1_796_662_800_000),
+            ended_at_approx: true,
+            dismissible: true,
+        },
+    );
+    h.wall.drain_effects();
+    assert!(h.wall.run(format!("terminal.retry {tid}")).is_err());
+    assert!(!h
+        .wall
+        .drain_effects()
+        .iter()
+        .any(|e| matches!(e, WallEffect::RetryTerminal { .. })));
+}
+
+#[test]
+fn unreachable_host_in_bus_snapshot_turns_title_bar_map_label_and_sidebar_offline() {
+    use wall_core::bus::{AgentRecord, AgentsSnapshot, HostUnreachable};
+
+    let mut h = Harness::new();
+
+    let make_snap = |reachable: bool| AgentsSnapshot {
+        gen: if reachable { 1 } else { 2 },
+        host: Some("local-box".into()),
+        agents: vec![AgentRecord {
+            name: "worker".into(),
+            host: Some("peer-a".into()),
+            live: true,
+            status: Some("processing".into()),
+            host_reachable: reachable,
+            host_error: (!reachable).then(|| "host unreachable".into()),
+            ..AgentRecord::default()
+        }],
+        unreachable_hosts: if reachable {
+            Vec::new()
+        } else {
+            vec![HostUnreachable {
+                host: "peer-a".into(),
+                error: Some("host unreachable".into()),
+            }]
+        },
+        ..AgentsSnapshot::default()
+    };
+
+    // Reachable host -> attach and check title bar shows `processing`.
+    h.wall.set_bus_snapshot(Some(make_snap(true)), "");
+    h.run_ok("wall.attach worker@peer-a");
+    let tid = h.wall.model().order()[0].clone();
+    let f_ok = h.frame();
+    let bar_ok = f_ok
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert_eq!(bar_ok.agent_status, Some(AgentStatus::Processing));
+    assert_eq!(bar_ok.text, "worker@peer-a · processing");
+
+    // Host drops (`HostView.reachable = false`) -> title bar and sidebar immediately show `offline`.
+    h.wall.set_bus_snapshot(Some(make_snap(false)), "");
+    let f_off = h.frame();
+    let bar_off = f_off
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == tid)
+        .unwrap();
+    assert_eq!(bar_off.agent_status, Some(AgentStatus::Offline));
+    assert_eq!(bar_off.text, "worker@peer-a · offline");
+
+    let sb = h.wall.sidebar_bus_snapshot();
+    assert_eq!(sb.agents.len(), 1);
+    assert_eq!(sb.agents[0].status, "offline");
+    assert_eq!(sb.agents[0].detail, "host unreachable");
 }

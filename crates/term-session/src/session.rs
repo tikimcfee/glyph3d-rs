@@ -1062,14 +1062,9 @@ fn session_worker_loop(
             for event in batch.drain(..) {
                 match event {
                     Event::Output { bytes, .. } => {
-                        if let Some((instance, generation)) = pending_live.take() {
-                            conn_state = PanelConnState::Live {
-                                instance,
-                                generation,
-                            };
-                            screen_cleared = false;
-                            meta_dirty = true;
-                        }
+                        // Only `Event::Repaint` returns a non-live session to `Live` (even while
+                        // `pending_live` is armed), so partial output never draws before the
+                        // authoritative repaint.
                         if !conn_state.is_live() {
                             continue;
                         }
@@ -1100,6 +1095,21 @@ fn session_worker_loop(
                         bytes,
                         ..
                     } => {
+                        // A late `REPAINT` arriving after `Lost` or `Ended` (with no
+                        // `pending_live` transition) must NOT redraw old cells over a cleared
+                        // card: ignore it so zero ghost text can reappear.
+                        let may_paint = pending_live.is_some()
+                            || conn_state.is_live()
+                            || matches!(conn_state, PanelConnState::Reconnecting { .. });
+                        if !may_paint {
+                            crate::trace::note(&session_id, || {
+                                format!(
+                                    "ignore repaint {cols}x{rows} while {:?}",
+                                    conn_state.title_pill()
+                                )
+                            });
+                            continue;
+                        }
                         crate::trace::note(&session_id, || {
                             format!("repaint {cols}x{rows} view={view} {}B", bytes.len())
                         });
@@ -1121,9 +1131,16 @@ fn session_worker_loop(
                             };
                             meta_dirty = true;
                         } else if matches!(conn_state, PanelConnState::Reconnecting { .. }) {
+                            let (instance, generation) = hub_weak
+                                .upgrade()
+                                .map(|h| {
+                                    let w = h.termd_handle().welcome();
+                                    (w.instance.unwrap_or_default(), w.generation.unwrap_or(0))
+                                })
+                                .unwrap_or_default();
                             conn_state = PanelConnState::Live {
-                                instance: String::new(),
-                                generation: 0,
+                                instance,
+                                generation,
                             };
                             meta_dirty = true;
                         }

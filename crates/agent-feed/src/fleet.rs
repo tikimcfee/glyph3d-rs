@@ -110,9 +110,27 @@ impl HostFilter {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Unreachable host record carried on [`FleetSnapshot`] from `agent-manager-core`'s
+/// `HostView { reachable: false, error }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetHostError {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One agent entry in a [`FleetSnapshot`], matching `wall_core::bus::AgentRecord` field-for-field
 /// and in camelCase JSON.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetAgent {
     pub name: String,
@@ -162,6 +180,45 @@ pub struct FleetAgent {
     pub transcript_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_mtime: Option<u64>,
+    /// Whether this agent's host answered (`HostView.reachable`); defaults to `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub host_reachable: bool,
+    /// Host-level reachability error from `HostView.error`, when unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_error: Option<String>,
+}
+
+impl Default for FleetAgent {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: None,
+            parent: String::new(),
+            backend: String::new(),
+            model: None,
+            session: String::new(),
+            namespace: None,
+            data_dir: String::new(),
+            cwd: None,
+            created_at: String::new(),
+            live: false,
+            attached: None,
+            status: None,
+            end_reason: None,
+            event: None,
+            detail: None,
+            tool: None,
+            tool_input: None,
+            status_at: None,
+            session_id: None,
+            transcript: None,
+            harness: None,
+            transcript_size: None,
+            transcript_mtime: None,
+            host_reachable: true,
+            host_error: None,
+        }
+    }
 }
 
 impl FleetAgent {
@@ -186,9 +243,18 @@ impl FleetAgent {
         }
     }
 
+    /// Effective status word: `"offline"` when this agent's host is unreachable, else `self.status`.
+    pub fn effective_status(&self) -> Option<&str> {
+        if !self.host_reachable {
+            Some("offline")
+        } else {
+            self.status.as_deref()
+        }
+    }
+
     /// Display priority rank for sorting within a host (`WallBus.BUS_STATUSES`).
     pub fn status_rank(&self) -> u8 {
-        match self.status.as_deref() {
+        match self.effective_status() {
             Some("waiting") => 0,
             Some("error") => 1,
             Some("processing") => 2,
@@ -219,6 +285,8 @@ impl std::ops::Deref for FleetHostAgent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetHostGroup {
     pub host: String,
+    pub reachable: bool,
+    pub error: Option<String>,
     pub agents: Vec<FleetHostAgent>,
 }
 
@@ -234,6 +302,8 @@ pub struct FleetSnapshot {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub agents: Vec<FleetAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_hosts: Vec<FleetHostError>,
 }
 
 fn locale_like_cmp(a: &str, b: &str) -> Ordering {
@@ -295,9 +365,20 @@ impl FleetSnapshot {
         host_order
             .into_iter()
             .filter_map(|host| {
-                by_host
-                    .remove(&host)
-                    .map(|agents| FleetHostGroup { host, agents })
+                by_host.remove(&host).map(|agents| {
+                    let host_err = self.unreachable_hosts.iter().find(|u| u.host == host);
+                    let reachable =
+                        host_err.is_none() && agents.iter().all(|a| a.agent.host_reachable);
+                    let error = host_err
+                        .and_then(|u| u.error.clone())
+                        .or_else(|| agents.iter().find_map(|a| a.agent.host_error.clone()));
+                    FleetHostGroup {
+                        host,
+                        reachable,
+                        error,
+                        agents,
+                    }
+                })
             })
             .collect()
     }
@@ -368,6 +449,8 @@ pub fn agent_row_to_fleet_agent(
     snap_host: &str,
     data_dir: &str,
     session_model: Option<&str>,
+    host_reachable: bool,
+    host_error: Option<&str>,
 ) -> FleetAgent {
     let mut status = a.status.clone();
     let mut end_reason = a.end_reason.clone();
@@ -432,6 +515,10 @@ pub fn agent_row_to_fleet_agent(
         harness: opt_non_empty(&a.harness),
         transcript_size,
         transcript_mtime,
+        host_reachable,
+        host_error: (!host_reachable)
+            .then(|| host_error.and_then(opt_non_empty))
+            .flatten(),
     }
 }
 
@@ -440,10 +527,17 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
     let local_host = local_host_of(view);
     let mut list: Vec<FleetAgent> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
+    let mut unreachable_hosts: Vec<FleetHostError> = Vec::new();
 
     for hv in &view.hosts {
         if !filter.includes(&hv.host, local_host) {
             continue;
+        }
+        if !hv.reachable {
+            unreachable_hosts.push(FleetHostError {
+                host: hv.host.clone(),
+                error: opt_non_empty(&hv.error),
+            });
         }
         if !hv.data.dir.is_empty() && !dirs.contains(&hv.data.dir) {
             dirs.push(hv.data.dir.clone());
@@ -454,6 +548,7 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
             .filter(|s| !s.session_id.is_empty() && !s.model.is_empty())
             .map(|s| (s.session_id.as_str(), s.model.as_str()))
             .collect();
+        let host_err = opt_non_empty(&hv.error);
         for a in &hv.agents {
             if a.name.is_empty() {
                 continue;
@@ -474,6 +569,8 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
                 local_host,
                 &hv.data.dir,
                 s_model,
+                hv.reachable,
+                host_err.as_deref(),
             ));
         }
     }
@@ -485,12 +582,14 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
             .then_with(|| x.host.cmp(&y.host))
     });
     dirs.sort();
+    unreachable_hosts.sort_by(|a, b| a.host.cmp(&b.host));
 
     FleetSnapshot {
         gen,
         host: opt_non_empty(local_host),
         dirs,
         agents: list,
+        unreachable_hosts,
     }
 }
 
@@ -911,6 +1010,95 @@ mod tests {
                 "workstation".to_string(),
                 "hub".to_string(),
             ])
+        );
+    }
+
+    #[test]
+    fn view_to_fleet_snapshot_propagates_unreachable_host_and_error() {
+        let view = View {
+            host: "local-box".into(),
+            hosts: vec![
+                HostView {
+                    host: "local-box".into(),
+                    reachable: true,
+                    agents: vec![AgentRow {
+                        name: "local-worker".into(),
+                        backend: "claude".into(),
+                        live: true,
+                        status: "idle".into(),
+                        ..AgentRow::default()
+                    }],
+                    ..HostView::default()
+                },
+                HostView {
+                    host: "peer-a".into(),
+                    reachable: false,
+                    error: "host unreachable: peer down".into(),
+                    agents: vec![AgentRow {
+                        name: "remote-worker".into(),
+                        backend: "claude".into(),
+                        live: true,
+                        status: "processing".into(),
+                        ..AgentRow::default()
+                    }],
+                    ..HostView::default()
+                },
+                HostView {
+                    host: "peer-b".into(),
+                    reachable: false,
+                    error: "dial timeout".into(),
+                    agents: Vec::new(),
+                    ..HostView::default()
+                },
+            ],
+            ..View::default()
+        };
+
+        let snap = view_to_fleet_snapshot(&view, &HostFilter::All, 9);
+        assert_eq!(
+            snap.unreachable_hosts,
+            vec![
+                FleetHostError {
+                    host: "peer-a".into(),
+                    error: Some("host unreachable: peer down".into()),
+                },
+                FleetHostError {
+                    host: "peer-b".into(),
+                    error: Some("dial timeout".into()),
+                },
+            ]
+        );
+
+        let local = snap
+            .agents
+            .iter()
+            .find(|a| a.name == "local-worker")
+            .unwrap();
+        assert!(local.host_reachable);
+        assert_eq!(local.host_error, None);
+        assert_eq!(local.effective_status(), Some("idle"));
+
+        let remote = snap
+            .agents
+            .iter()
+            .find(|a| a.name == "remote-worker")
+            .unwrap();
+        assert!(!remote.host_reachable);
+        assert_eq!(
+            remote.host_error.as_deref(),
+            Some("host unreachable: peer down")
+        );
+        assert_eq!(remote.effective_status(), Some("offline"));
+
+        let groups = snap.by_host();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].reachable);
+        assert_eq!(groups[0].error, None);
+        assert_eq!(groups[1].host, "peer-a");
+        assert!(!groups[1].reachable);
+        assert_eq!(
+            groups[1].error.as_deref(),
+            Some("host unreachable: peer down")
         );
     }
 }

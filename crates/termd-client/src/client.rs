@@ -323,6 +323,11 @@ struct Shared {
     conn_cv: Condvar,
     subs: Mutex<SubTable>,
     closed_by_client: AtomicBool,
+    /// `true` strictly while `dial_for_reconnect` owns `reader_ctl` and is waiting on `WELCOME`.
+    dialing: AtomicBool,
+    /// Set by [`TermdHandle::redial`] under `reader_ctl` to abort a hung `dial_for_reconnect`
+    /// and immediately dial `socket_path` fresh.
+    redial_requested: AtomicBool,
     /// A status document said `daemon.exiting: true`: the close that follows is the
     /// namespace leaving, not a restart to ride.
     namespace_exiting: AtomicBool,
@@ -798,6 +803,29 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// Aborts an in-flight reconnect dial (`dial_for_reconnect`) that is blocked waiting on a
+    /// silent holder, causing the reader thread to close that socket and immediately dial
+    /// `socket_path` fresh.
+    ///
+    /// Safe to call at any time (e.g. from OS wake/network hooks or an explicit user Retry
+    /// action): when the client is not currently blocked inside a reconnect dial, this is a
+    /// no-op and returns `false` without disturbing a live connection.
+    pub fn redial(&self) -> bool {
+        let Ok(mut guard) = self.shared.reader_ctl.lock() else {
+            return false;
+        };
+        if !self.shared.dialing.load(Ordering::SeqCst)
+            || self.shared.closed_by_client.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.shared.redial_requested.store(true, Ordering::SeqCst);
+        if let Some(stream) = guard.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        true
+    }
+
     /// Kills every terminal in the connected namespace and stops the daemon.
     pub fn stop(&self) -> Result<(), Error> {
         self.shared.closed_by_client.store(true, Ordering::Release);
@@ -1167,6 +1195,8 @@ impl Termd {
                 status_follow: None,
             }),
             closed_by_client: AtomicBool::new(false),
+            dialing: AtomicBool::new(false),
+            redial_requested: AtomicBool::new(false),
             namespace_exiting: AtomicBool::new(false),
             namespace_exit_reason: Mutex::new(None),
             request_timeout_ms: AtomicU64::new(req_ms),
@@ -1274,17 +1304,24 @@ fn dial_once(
     Ok((sock, decoder, welcome))
 }
 
+enum DialOutcome {
+    Connected(Box<(UnixStream, FrameDecoder, Welcome)>),
+    Closed,
+    Redial,
+}
+
 /// Connects to `socket_path` directly during reconnect recovery with no timeout cliff: while the
 /// holder lives, `connect()` succeeds immediately and `HELLO` blocks in kernel `read()` until the
-/// new brain answers `WELCOME`, the holder answers `ERROR brain_failed`/`exiting`, or
-/// `Termd::drop` shuts down `shared.reader_ctl`.
+/// new brain answers `WELCOME`, the holder answers `ERROR brain_failed`/`exiting`,
+/// [`TermdHandle::redial`] aborts the hung dial to try again, or `Termd::drop` shuts down
+/// `shared.reader_ctl`.
 fn dial_for_reconnect(
     shared: &Shared,
     socket_path: &Path,
     client_name: &str,
-) -> Result<Option<(UnixStream, FrameDecoder, Welcome)>, Error> {
+) -> Result<DialOutcome, Error> {
     if shared.closed_by_client.load(Ordering::Acquire) {
-        return Ok(None);
+        return Ok(DialOutcome::Closed);
     }
     let uid = paths::current_uid();
     paths::check_socket_parent(socket_path, uid)?;
@@ -1299,8 +1336,10 @@ fn dial_for_reconnect(
         let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
         if shared.closed_by_client.load(Ordering::SeqCst) {
             let _ = sock.shutdown(Shutdown::Both);
-            return Ok(None);
+            return Ok(DialOutcome::Closed);
         }
+        shared.redial_requested.store(false, Ordering::SeqCst);
+        shared.dialing.store(true, Ordering::SeqCst);
         *guard = Some(ctl);
     }
 
@@ -1312,13 +1351,28 @@ fn dial_for_reconnect(
     let mut decoder = FrameDecoder::default();
     let read_res = read_next_frame(&mut sock, &mut decoder);
 
-    if shared.closed_by_client.load(Ordering::Acquire) {
+    let (closed, redial) = {
+        let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+        shared.dialing.store(false, Ordering::SeqCst);
+        let redial = shared.redial_requested.swap(false, Ordering::SeqCst);
+        let closed = shared.closed_by_client.load(Ordering::SeqCst);
+        if closed || redial {
+            *guard = None;
+        }
+        (closed, redial)
+    };
+
+    if closed {
         let _ = sock.shutdown(Shutdown::Both);
-        return Ok(None);
+        return Ok(DialOutcome::Closed);
     }
 
     let first_frame = match (read_res, write_res) {
         (Ok(frame), Ok(())) => frame,
+        _ if redial => {
+            let _ = sock.shutdown(Shutdown::Both);
+            return Ok(DialOutcome::Redial);
+        }
         (Err(err @ Error::Wire(_)), _) => return Err(err),
         (Err(err), Ok(())) => return Err(err),
         (_, Err(write_err)) => return Err(Error::Io(write_err)),
@@ -1341,7 +1395,7 @@ fn dial_for_reconnect(
     if welcome.max_frame > 0 {
         decoder.set_max_frame(welcome.max_frame as usize);
     }
-    Ok(Some((sock, decoder, welcome)))
+    Ok(DialOutcome::Connected(Box::new((sock, decoder, welcome))))
 }
 
 fn read_next_frame(sock: &mut UnixStream, decoder: &mut FrameDecoder) -> Result<Frame, Error> {
@@ -1703,8 +1757,13 @@ fn reconnect_and_restore(
     let mut eof_retries = 0usize;
     let (mut new_sock, mut new_decoder, welcome) = loop {
         match dial_for_reconnect(shared, &socket_path, client_name) {
-            Ok(None) => return Ok(None),
-            Ok(Some((sock, dec, welcome))) => {
+            Ok(DialOutcome::Closed) => return Ok(None),
+            Ok(DialOutcome::Redial) => {
+                eof_retries = 0;
+                continue;
+            }
+            Ok(DialOutcome::Connected(conn)) => {
+                let (sock, dec, welcome) = *conn;
                 if let Some(expected) = prev_instance {
                     if welcome.instance.as_deref() != Some(expected) {
                         let _ = sock.shutdown(Shutdown::Both);
@@ -3324,6 +3383,76 @@ mod tests {
                 handle: 11,
                 cols: 100,
                 rows: 30,
+                ..
+            }
+        ));
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn redial_aborts_blocked_holder_dial_and_reconnects_fresh() {
+        let scratch = ScratchDir::new("redial-hung");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (hung_tx, hung_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // Connection 1: live, then unplanned EOF to trigger direct reconnect.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-redial", 1, 0),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Connection 2: silent holder that accepts and reads HELLO, then blocks forever.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            hung_tx.send(()).unwrap();
+
+            // Connection 3: fresh dial after `redial()` answers WELCOME immediately.
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut dec3 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            s3.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-redial", 2, 0),
+            ))
+            .unwrap();
+            // Keep both alive until the client drops.
+            let _ = read_raw_frame(&mut s3, &mut dec3);
+            drop(s2);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        // Calling `redial()` on a live connection is a no-op.
+        assert!(!client.handle().redial());
+
+        // Wait until connection 1 dropped and connection 2 is hung inside `dial_for_reconnect`.
+        let ev1 = client
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(ev1, Event::Reconnecting { .. }));
+        hung_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // `redial()` aborts the hung dial and immediately connects on connection 3.
+        assert!(client.handle().redial());
+        let ev2 = client
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(
+            ev2,
+            Event::Reconnected {
+                generation: Some(2),
                 ..
             }
         ));

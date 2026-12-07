@@ -66,8 +66,8 @@ pub use events::{
 };
 pub use fleet::{
     agent_row_to_fleet_agent, local_host_of, local_sessions_from_view, message_matches_filter,
-    session_row_to_info, view_to_fleet_snapshot, FleetAgent, FleetHostAgent, FleetHostGroup,
-    FleetMessage, FleetSnapshot, HostFilter,
+    session_row_to_info, view_to_fleet_snapshot, FleetAgent, FleetHostAgent, FleetHostError,
+    FleetHostGroup, FleetMessage, FleetSnapshot, HostFilter,
 };
 pub use sessions::{nest_subagents, resolve_session_in_list, session_shape, ResolveError};
 pub use transcript::{

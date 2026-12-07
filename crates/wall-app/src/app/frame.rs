@@ -207,7 +207,6 @@ impl App {
         let termd_state = wall.termd().state();
         self.animating = moving || described.animating;
         self.termd_tick_at = match termd_state {
-            TermdState::Restarting => Some(Instant::now() + std::time::Duration::from_millis(200)),
             TermdState::Unreachable => Some(Instant::now() + std::time::Duration::from_secs(1)),
             _ => None,
         };

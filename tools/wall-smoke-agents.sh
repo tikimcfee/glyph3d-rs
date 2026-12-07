@@ -1326,50 +1326,32 @@ else
 fi
 [[ -n "$ATT_ID" ]] && ctl wall.close "$ATT_ID" >/dev/null
 
-# ── 16. An agent that was cleaned up: said once, never retried ──────────────
+# ── 16. An agent that was cleaned up: exits cleanly without Enter stall or retry ──
 # The fleet does not know `ghost`, so the wall tries it, and the CLI answers as the real
-# one does for a cleaned-up agent. The terminal says so, offers no retry, and Enter closes.
+# one does for a cleaned-up agent. The unlinked fallback wrapper resets/clears and exits
+# immediately with no retry and no `read -r` Enter stall.
 IDS_16="$(term_ids)"
 ctl wall.attach ghost@workstation >/dev/null 2>&1
-GHOST_ID=""
-for _ in $(seq 1 100); do
-    GHOST_ID="$(new_term_id "$IDS_16")"
-    [[ -n "$GHOST_ID" ]] && break
+GHOST_ATTACHES=0
+for _ in $(seq 1 120); do
+    GHOST_ATTACHES="$(grep -c '^attach ghost@workstation$' "$INVOCATIONS_LOG" || true)"
+    [[ "$GHOST_ATTACHES" -ge 1 ]] && break
     sleep 0.05
 done
-GONE_NOTE="[ghost@workstation is not an agent any more (it was cleaned up), so there is nothing to attach to. Enter closes.]"
-# The note is longer than the terminal is wide, so it wraps: compare with all whitespace out.
-GHOST_SAID=0
-GHOST_TEXT=""
+# Wait for the fallback terminal to close on its own (no Enter required).
+GHOST_CLOSED=0
 for _ in $(seq 1 120); do
-    GHOST_TEXT="$(ctl app.text "${GHOST_ID:-none}" 2>/dev/null || true)"
-    if [[ "$(tr -d '[:space:]' <<<"$GHOST_TEXT")" == *"$(tr -d '[:space:]' <<<"$GONE_NOTE")"* ]]; then
-        GHOST_SAID=1
+    if [[ "$(term_ids)" == "$IDS_16" ]]; then
+        GHOST_CLOSED=1
         break
     fi
     sleep 0.05
 done
-GHOST_RETRY=0
-[[ "$(tr -d '[:space:]' <<<"$GHOST_TEXT")" == *"Enterattachesagain"* ]] && GHOST_RETRY=1
-GHOST_CLOSED=0
-if [[ -n "$GHOST_ID" ]]; then
-    ctl terminal.focus "$GHOST_ID" >/dev/null
-    ctl app.key enter >/dev/null
-    for _ in $(seq 1 100); do
-        if ! grep -qw "$GHOST_ID" <<<"$(term_ids)"; then
-            GHOST_CLOSED=1
-            break
-        fi
-        sleep 0.05
-    done
-fi
-GHOST_ATTACHES="$(grep -c '^attach ghost@workstation$' "$INVOCATIONS_LOG")"
-GHOST_ASKED="$(grep -c '^status ghost@workstation$' "$INVOCATIONS_LOG")"
-if [[ "$GHOST_SAID" -eq 1 && "$GHOST_RETRY" -eq 0 && "$GHOST_CLOSED" -eq 1 \
-    && "$GHOST_ATTACHES" -eq 1 && "$GHOST_ASKED" -eq 1 ]]; then
-    record_pass "a cleaned-up agent is not retried" "$GHOST_ID said it once, offered no retry, and closed on Enter (1 attach, 1 status in the stub's log)"
+GHOST_ATTACHES="$(grep -c '^attach ghost@workstation$' "$INVOCATIONS_LOG" || true)"
+if [[ "$GHOST_ATTACHES" -eq 1 && "$GHOST_CLOSED" -eq 1 ]]; then
+    record_pass "a cleaned-up agent is not retried" "fallback wrapper exited cleanly without stalling on Enter or retrying (1 attach in the stub's log)"
 else
-    record_fail "a cleaned-up agent is not retried" "id='${GHOST_ID}' said=$GHOST_SAID retry_offered=$GHOST_RETRY closed=$GHOST_CLOSED attaches=$GHOST_ATTACHES status=$GHOST_ASKED text='$(tr '\n' ' ' <<<"$GHOST_TEXT" | cut -c1-240)'"
+    record_fail "a cleaned-up agent is not retried" "closed=$GHOST_CLOSED attaches=$GHOST_ATTACHES ids='$(term_ids | tr '\n' ' ')'"
 fi
 
 # ── 17. A cleaned-up agent leaves the list ──────────────────────────────────

@@ -19,12 +19,11 @@
 //!   status documents (`StatusDoc`, parsed from `serde_json::Value`).
 //! - [`TermdState::Restarting`]: a connection to a live non-exiting daemon
 //!   closed (`ERROR restart` or brain crash EOF), or the holder accepted the
-//!   socket while no brain has answered `WELCOME` yet, within the restart grace
-//!   window ([`DEFAULT_RESTART_GRACE_MS`], 5 s). Keeps the last `StatusDoc`
-//!   (marked stale) because the holder keeps all shells alive.
-//! - [`TermdState::Unreachable`]: `Restarting` has lasted past the grace window
-//!   without a brain answering `WELCOME`, or the socket path/permissions are
-//!   unsafe (`EACCES`).
+//!   socket while no brain has answered `WELCOME` yet. Stays `Restarting` until
+//!   `WELCOME`, `ERROR brain_failed`, or `socket_absent` (zero escalation timer).
+//!   Keeps the last `StatusDoc` (marked stale) because the holder keeps all shells alive.
+//! - [`TermdState::Unreachable`]: the socket path/permissions are unsafe or
+//!   inaccessible (`EACCES` / bad owner).
 //! - [`TermdState::Failed`]: the holder accepted the socket and sent
 //!   `ERROR {"code": "brain_failed"}` (brain crash-loop; shells alive, frozen).
 //!   Keeps the last `StatusDoc`.
@@ -38,14 +37,6 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Grace period (milliseconds) before [`TermdState::Restarting`] escalates to
-/// [`TermdState::Unreachable`] (`termdStatusGrace` = 5 s).
-pub const DEFAULT_RESTART_GRACE_MS: u64 = 5_000;
-
-/// Default delay (milliseconds) before a brain restart shows an amber banner
-/// (`WALL_CONFIG.restartNoticeMs` = 400 ms).
-pub const DEFAULT_RESTART_NOTICE_MS: u64 = 400;
 
 /// Input operations required by the wall for typing and pasting (`protocol 1.2`).
 pub const REQUIRED_INPUT_OPS: &[&str] = &["key", "paste"];
@@ -641,18 +632,6 @@ impl TermdStatus {
         self.transition(TermdState::Unreachable, false, now_ms);
     }
 
-    /// Escalate [`TermdState::Restarting`] to [`TermdState::Unreachable`] once
-    /// `now_ms - since_ms >= grace_ms` (pass [`DEFAULT_RESTART_GRACE_MS`]).
-    /// Returns `true` if the state flipped.
-    pub fn tick_grace(&mut self, now_ms: u64, grace_ms: u64) -> bool {
-        if self.state == TermdState::Restarting && now_ms.saturating_sub(self.since_ms) >= grace_ms
-        {
-            self.transition(TermdState::Unreachable, true, now_ms);
-            return true;
-        }
-        false
-    }
-
     /// Apply a combined status update (`TermdStatus.update({ relay, status })`).
     pub fn update(&mut self, meta: StatusViewMeta, doc: Option<StatusDoc>) {
         self.ns = meta.ns;
@@ -829,16 +808,10 @@ pub struct StatusNotice {
 
 /// Decide whether to display a topbar `termd` notice (`noticeFor` in `StatusWindow.jsx`).
 ///
-/// `since_ms` is when the current brain outage started (`status.since_ms()`),
-/// `now_ms` is the current wall-clock time in milliseconds, and
-/// `restart_notice_ms` is the grace before a brief brain restart shows an amber
-/// banner (`WALL_CONFIG.restartNoticeMs`, default `400`).
-pub fn notice_for(
-    status: &TermdStatus,
-    since_ms: u64,
-    now_ms: u64,
-    restart_notice_ms: u64,
-) -> Option<StatusNotice> {
+/// `since_ms` is when the current outage started (`status.since_ms()`) and
+/// `now_ms` is the current wall-clock time in milliseconds. `Restarting` surfaces
+/// immediately on disconnect without a delay timer and never escalates on a timer.
+pub fn notice_for(status: &TermdStatus, since_ms: u64, now_ms: u64) -> Option<StatusNotice> {
     if let Some(lost) = status.lost() {
         return Some(StatusNotice {
             kind: NoticeKind::Lost,
@@ -873,7 +846,7 @@ pub fn notice_for(
     }
     let elapsed = now_ms.saturating_sub(since_ms);
     match status.state() {
-        TermdState::Restarting => (elapsed >= restart_notice_ms).then(|| StatusNotice {
+        TermdState::Restarting => Some(StatusNotice {
             kind: NoticeKind::Restarting,
             tone: StatusTone::Amber,
             dismiss: false,
@@ -1165,7 +1138,7 @@ mod tests {
             Some(doc),
         );
         assert_eq!(status.lacks(), &["key".to_string(), "paste".to_string()]);
-        let notice = notice_for(&status, 0, 0, DEFAULT_RESTART_NOTICE_MS).unwrap();
+        let notice = notice_for(&status, 0, 0).unwrap();
         assert_eq!(notice.kind, NoticeKind::Lacks);
         assert!(notice.text.contains("key or paste"));
         assert!(notice.text.contains("g3d upgrade"));
@@ -1181,7 +1154,7 @@ mod tests {
             },
             Some(StatusDoc::default()),
         );
-        assert_eq!(notice_for(&status, 0, 0, DEFAULT_RESTART_NOTICE_MS), None);
+        assert_eq!(notice_for(&status, 0, 0), None);
 
         status.update(
             StatusViewMeta {
@@ -1318,22 +1291,26 @@ mod tests {
             .unwrap();
         assert_eq!(status.state(), TermdState::Ok);
 
-        // Brain crashes (disconnect without exiting): restarting keeps doc; no notice before 400 ms,
-        // amber notice at 400 ms, escalates to unreachable at 5000 ms.
+        // Brain crashes (disconnect without exiting): restarting keeps doc and shows the amber
+        // notice immediately (zero 400 ms wait and zero 5 s escalation timer).
         status.on_disconnected(false, 3_000);
         assert_eq!(status.state(), TermdState::Restarting);
         assert!(status.is_stale());
         assert_eq!(status.terminals().len(), 1);
-        assert_eq!(notice_for(&status, status.since_ms(), 3_200, 400), None);
         assert_eq!(
-            notice_for(&status, status.since_ms(), 3_400, 400)
-                .unwrap()
-                .kind,
+            notice_for(&status, status.since_ms(), 3_000).unwrap().kind,
             NoticeKind::Restarting
         );
-        assert!(status.tick_grace(8_000, DEFAULT_RESTART_GRACE_MS));
+        assert_eq!(
+            notice_for(&status, status.since_ms(), 53_000).unwrap().kind,
+            NoticeKind::Restarting
+        );
+        assert_eq!(status.state(), TermdState::Restarting);
+
+        // Explicit unsafe/inaccessible socket path enters Unreachable (never via timer).
+        status.on_socket_unreachable(8_000);
         assert_eq!(status.state(), TermdState::Unreachable);
-        let unreach = notice_for(&status, status.since_ms(), 53_000, 400).unwrap();
+        let unreach = notice_for(&status, status.since_ms(), 53_000).unwrap();
         assert_eq!(unreach.kind, NoticeKind::Unreachable);
         assert!(unreach.text.contains("45s"));
 
@@ -1341,9 +1318,7 @@ mod tests {
         status.on_brain_failed(60_000);
         assert_eq!(status.state(), TermdState::Failed);
         assert_eq!(
-            notice_for(&status, status.since_ms(), 60_000, 400)
-                .unwrap()
-                .kind,
+            notice_for(&status, status.since_ms(), 60_000).unwrap().kind,
             NoticeKind::Failed
         );
 
@@ -1368,7 +1343,7 @@ mod tests {
         status.on_socket_absent(81_000);
         assert_eq!(status.state(), TermdState::Lost);
         assert!(status.doc().is_none());
-        let lost_notice = notice_for(&status, status.since_ms(), 81_000, 400).unwrap();
+        let lost_notice = notice_for(&status, status.since_ms(), 81_000).unwrap();
         assert_eq!(lost_notice.kind, NoticeKind::Lost);
         assert!(lost_notice.dismiss);
 
@@ -1381,13 +1356,11 @@ mod tests {
             .unwrap();
         assert_eq!(status.state(), TermdState::Ok);
         assert_eq!(
-            notice_for(&status, status.since_ms(), 85_000, 400)
-                .unwrap()
-                .kind,
+            notice_for(&status, status.since_ms(), 85_000).unwrap().kind,
             NoticeKind::Lost
         );
         assert!(status.dismiss_lost());
-        assert_eq!(notice_for(&status, status.since_ms(), 85_000, 400), None);
+        assert_eq!(notice_for(&status, status.since_ms(), 85_000), None);
     }
 
     #[test]
@@ -1426,11 +1399,10 @@ mod tests {
             status.on_status_json(live(&["t1", "t2"]), 10_000).unwrap();
             assert_eq!(status.left(), None);
             status.on_status_json(exiting(why), 30_000).unwrap();
-            assert!(notice_for(&status, status.since_ms(), 30_000, 400).is_none());
+            assert!(notice_for(&status, status.since_ms(), 30_000).is_none());
             status.on_gone(30_001);
             assert_eq!(status.state(), TermdState::Lost, "{why:?}");
-            let lost =
-                notice_for(&status, status.since_ms(), 30_001, 400).expect("the outage notice");
+            let lost = notice_for(&status, status.since_ms(), 30_001).expect("the outage notice");
             assert_eq!(lost.kind, NoticeKind::Lost);
             assert_eq!(lost.tone, StatusTone::Red);
             assert!(lost.dismiss);
@@ -1441,7 +1413,7 @@ mod tests {
                 format!("{phrase} — the next terminal starts one · ns rs-wall")
             );
             assert!(status.dismiss_lost());
-            assert!(notice_for(&status, status.since_ms(), 31_000, 400).is_none());
+            assert!(notice_for(&status, status.since_ms(), 31_000).is_none());
 
             // A daemon answers again: what the last one left by is over.
             status.on_status_json(live(&["t9"]), 40_000).unwrap();
@@ -1472,7 +1444,7 @@ mod tests {
         status.on_gone(312_001);
         assert_eq!(status.state(), TermdState::Absent);
         assert!(status.lost().is_none());
-        assert!(notice_for(&status, status.since_ms(), 312_001, 400).is_none());
+        assert!(notice_for(&status, status.since_ms(), 312_001).is_none());
         assert_eq!(
             empty_daemon_message(&status),
             "termd closed after idling — the next terminal starts one · ns rs-wall"
@@ -1488,7 +1460,7 @@ mod tests {
             .unwrap();
         status.on_gone(11_001);
         assert_eq!(status.state(), TermdState::Absent);
-        assert!(notice_for(&status, status.since_ms(), 11_001, 400).is_none());
+        assert!(notice_for(&status, status.since_ms(), 11_001).is_none());
 
         // A stop of a namespace that held nothing is no outage either.
         let mut status = TermdStatus::default();
@@ -1498,7 +1470,7 @@ mod tests {
             .unwrap();
         status.on_gone(20_001);
         assert_eq!(status.state(), TermdState::Absent);
-        assert!(notice_for(&status, status.since_ms(), 20_001, 400).is_none());
+        assert!(notice_for(&status, status.since_ms(), 20_001).is_none());
         assert_eq!(
             empty_daemon_message(&status),
             "termd stopped — the next terminal starts one · ns rs-wall"
@@ -1513,7 +1485,7 @@ mod tests {
         assert!(status.lost().is_none());
         status.on_socket_absent(20_500);
         assert_eq!(status.state(), TermdState::Lost);
-        let plain = notice_for(&status, status.since_ms(), 20_500, 400).unwrap();
+        let plain = notice_for(&status, status.since_ms(), 20_500).unwrap();
         assert_eq!(
             plain.text,
             "termd lost: the shells in namespace \"rs-wall\" are gone · a new terminal starts a fresh termd"

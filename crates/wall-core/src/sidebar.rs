@@ -39,6 +39,8 @@ pub enum AgentStatus {
     Processing,
     /// Ready and waiting for instructions (`rank = 3`, `#8ef0b8`).
     Idle,
+    /// Host unreachable (`rank = 4`, `#e3b341` amber).
+    Offline,
     /// Unrecognized or unreported status (`rank = 4`, `#8b95a7`).
     #[default]
     Unknown,
@@ -55,6 +57,7 @@ impl AgentStatus {
             "error" => Self::Error,
             "processing" => Self::Processing,
             "idle" => Self::Idle,
+            "offline" => Self::Offline,
             "ended" => Self::Ended,
             _ => Self::Unknown,
         }
@@ -67,6 +70,7 @@ impl AgentStatus {
             Self::Error => 1,
             Self::Processing => 2,
             Self::Idle => 3,
+            Self::Offline => 4,
             Self::Unknown => 4,
             Self::Ended => 5,
         }
@@ -79,6 +83,7 @@ impl AgentStatus {
             Self::Error => "#ef6f6c",
             Self::Processing => "#7fb0ff",
             Self::Idle => "#8ef0b8",
+            Self::Offline => "#e3b341",
             Self::Unknown => "#8b95a7",
             Self::Ended => "#5d6574",
         }
@@ -91,6 +96,7 @@ impl AgentStatus {
             Self::Error => "error",
             Self::Processing => "processing",
             Self::Idle => "idle",
+            Self::Offline => "offline",
             Self::Unknown => "unknown",
             Self::Ended => "ended",
         }

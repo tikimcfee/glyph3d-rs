@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::camera::{CameraPose, WallCamera};
 use crate::config::{CopyOnSelect, GroupLayout, WallConfig};
+use crate::conn::PanelConnState;
 use crate::dock::dock_layout;
 use crate::geom::{Point, Rect};
 use crate::keymap::TerminalKey;
@@ -155,6 +156,7 @@ pub struct TerminalSpec {
     pub cols: u32,
     pub rows: u32,
     pub shell_title: String,
+    pub conn_state: PanelConnState,
 }
 
 impl TerminalSpec {
@@ -164,6 +166,7 @@ impl TerminalSpec {
             cols,
             rows,
             shell_title: String::new(),
+            conn_state: PanelConnState::default(),
         }
     }
 }
@@ -192,9 +195,15 @@ pub struct TerminalEntry {
     pub modes: term_cells::Modes,
     /// Split-pane title-bar room override (`None` = `BAR_ROOM`, `Some(0.0)` = hidden bar).
     pub bar_room_override: Option<f64>,
+    /// Connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
+    pub conn_state: PanelConnState,
 }
 
 impl TerminalEntry {
+    /// Whether this terminal's transport is currently [`PanelConnState::Live`].
+    pub const fn is_live(&self) -> bool {
+        self.conn_state.is_live()
+    }
     /// Top-left corner of cell `(0, 0)` in world space (inside `geometry.padding`).
     pub fn cell_origin(&self, geometry: CellGeometry) -> Point {
         let s = self.scale;
@@ -282,6 +291,12 @@ pub enum WallEffect {
     },
     /// Ask `termd` to kill terminal `id` (its store state has already been forgotten).
     KillTerminal { id: String },
+    /// Ask the host to drop/unsubscribe terminal `id` without sending `kill` (used when
+    /// dismissing a remote `[exited]` card or `Lost` panel).
+    DismissTerminal { id: String },
+    /// Ask the host to trigger an immediate event-driven retry/redial/probe for non-`Live`
+    /// terminal `id` (zero timers).
+    RetryTerminal { id: String },
     /// Ask `termd` to resize terminal `id` to `cols × rows` cells.
     ResizeTerminal { id: String, cols: u32, rows: u32 },
     /// Ask `termd` to deliver a key event to terminal `id`.
@@ -1212,6 +1227,30 @@ impl WallModel {
         true
     }
 
+    /// Update terminal `id`'s connection lifecycle state ([`PanelConnState`]). Returns `true`
+    /// when `id` exists and its state changed.
+    pub fn set_terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
+        let Some(entry) = self.terminals.get_mut(id) else {
+            return false;
+        };
+        if entry.conn_state == state {
+            return false;
+        }
+        entry.conn_state = state;
+        self.emit_change();
+        true
+    }
+
+    /// Current [`PanelConnState`] for terminal `id`, if mounted.
+    pub fn terminal_conn_state(&self, id: &str) -> Option<&PanelConnState> {
+        self.terminals.get(id).map(|t| &t.conn_state)
+    }
+
+    /// Whether terminal `id` is mounted and currently [`PanelConnState::Live`].
+    pub fn is_terminal_live(&self, id: &str) -> bool {
+        self.terminals.get(id).is_some_and(TerminalEntry::is_live)
+    }
+
     /// Update terminal `id`'s emulator modes (mouse tracking, alternate screen, etc.).
     pub fn set_terminal_modes(&mut self, id: &str, modes: term_cells::Modes) -> bool {
         let Some(entry) = self.terminals.get_mut(id) else {
@@ -1317,6 +1356,7 @@ impl WallModel {
             mouse_reporting: modes.mouse != term_cells::MouseTracking::Off,
             modes,
             bar_room_override: None,
+            conn_state: spec.conn_state,
         };
         self.terminals.insert(id.clone(), entry);
         if !self.order.contains(&id) {
@@ -1665,6 +1705,7 @@ impl WallModel {
             mouse_reporting: false,
             modes: term_cells::Modes::default(),
             bar_room_override: None,
+            conn_state: spec.conn_state,
         };
         self.terminals.insert(id.clone(), entry);
         if !self.order.contains(&id) {

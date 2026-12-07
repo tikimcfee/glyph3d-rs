@@ -52,6 +52,14 @@ pub const BUS_STATUSES: &[(&str, BusStatusInfo)] = &[
         },
     ),
     (
+        "offline",
+        BusStatusInfo {
+            rank: 4,
+            colour: "#e3b341",
+            word: "offline",
+        },
+    ),
+    (
         "unknown",
         BusStatusInfo {
             rank: 4,
@@ -101,9 +109,26 @@ pub fn is_bus_target(s: &str) -> bool {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Unreachable host record projected from `agent-feed`'s `HostView { reachable: false, error }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUnreachable {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One agent entry in an [`AgentsSnapshot`] (folded from `Agent` in rmuxai's
 /// `crates/agent-export/src/export.rs`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRecord {
     pub name: String,
@@ -153,11 +178,62 @@ pub struct AgentRecord {
     pub transcript_size: Option<u64>,
     #[serde(default)]
     pub transcript_mtime: Option<u64>,
+    /// Whether this agent's host is currently reachable (`HostView.reachable`); defaults to `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub host_reachable: bool,
+    /// Host-level reachability error from `HostView.error`, when unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_error: Option<String>,
     /// Manager-computed action offers (`resume`, `revive`, `cleanup`, `logs`, `approve`, `deny`),
     /// projected by `crates/wall-agents/src/projection.rs` from
     /// `agent_manager_core::commands::agent_offers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<crate::fleet::AgentOffers>,
+}
+
+impl Default for AgentRecord {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: None,
+            parent: String::new(),
+            backend: String::new(),
+            model: None,
+            session: String::new(),
+            namespace: None,
+            data_dir: String::new(),
+            cwd: None,
+            created_at: String::new(),
+            live: false,
+            attached: None,
+            status: None,
+            end_reason: None,
+            event: None,
+            detail: None,
+            tool: None,
+            tool_input: None,
+            status_at: None,
+            session_id: None,
+            transcript: None,
+            harness: None,
+            transcript_size: None,
+            transcript_mtime: None,
+            host_reachable: true,
+            host_error: None,
+            offers: None,
+        }
+    }
+}
+
+impl AgentRecord {
+    /// Effective status word: `"offline"` when this agent's host is unreachable, else `self.status`.
+    pub fn effective_status(&self) -> Option<&str> {
+        if !self.host_reachable {
+            Some("offline")
+        } else {
+            self.status.as_deref()
+        }
+    }
 }
 
 /// Snapshot of rmuxai agents across one or more hosts, plus projected fleet work
@@ -172,6 +248,8 @@ pub struct AgentsSnapshot {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_hosts: Vec<HostUnreachable>,
     #[serde(default)]
     pub work: crate::fleet::FleetWork,
 }
@@ -247,6 +325,8 @@ impl std::ops::Deref for BusAgent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusHostGroup {
     pub host: String,
+    pub reachable: bool,
+    pub error: Option<String>,
     pub agents: Vec<BusAgent>,
 }
 
@@ -292,9 +372,9 @@ pub fn bus_hosts(snap: Option<&AgentsSnapshot>) -> Vec<BusHostGroup> {
 
     for list in by_host.values_mut() {
         list.sort_by(|x, y| {
-            bus_status(x.status.as_deref())
+            bus_status(x.effective_status())
                 .rank
-                .cmp(&bus_status(y.status.as_deref()).rank)
+                .cmp(&bus_status(y.effective_status()).rank)
                 .then_with(|| locale_like_cmp(&x.name, &y.name))
         });
     }
@@ -312,9 +392,19 @@ pub fn bus_hosts(snap: Option<&AgentsSnapshot>) -> Vec<BusHostGroup> {
     host_order
         .into_iter()
         .filter_map(|host| {
-            by_host
-                .remove(&host)
-                .map(|agents| BusHostGroup { host, agents })
+            by_host.remove(&host).map(|agents| {
+                let host_err = snap.unreachable_hosts.iter().find(|u| u.host == host);
+                let reachable = host_err.is_none() && agents.iter().all(|a| a.agent.host_reachable);
+                let error = host_err
+                    .and_then(|u| u.error.clone())
+                    .or_else(|| agents.iter().find_map(|a| a.agent.host_error.clone()));
+                BusHostGroup {
+                    host,
+                    reachable,
+                    error,
+                    agents,
+                }
+            })
         })
         .collect()
 }
@@ -395,35 +485,22 @@ pub fn find_departed_bus_agent<'a>(
     })
 }
 
-const ATTACH_RESET: &str = "\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1004l\\033[?2004l\\033[?1049l\\033[?25h\\033[0m";
+// Full terminal reset emitted if an unlinked-host SSH fallback exits non-zero:
+// CAN + ST (abort truncated escape), end DEC 2026 sync update, DECSTR soft reset,
+// reset scroll region, autowrap on, reset Kitty keyboard flags, turn off mouse/focus/paste/alt,
+// show cursor, reset SGR, and clear screen (`\033[H\033[2J`).
+const ATTACH_RESET: &str = "\\030\\033\\\\\\033[?2026l\\033[!p\\033[r\\033[?7h\\033[=0;1u\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1004l\\033[?2004l\\033[?1049l\\033[?25h\\033[0m\\033[H\\033[2J";
 
-/// What the attach terminal says, once, when its agent is not an agent any more. `%s` is the
-/// target.
-pub const ATTACH_GONE_NOTE: &str =
-    "[%s is not an agent any more (it was cleaned up), so there is nothing to attach to. Enter closes.]";
-
-/// Build the `sh -c` argv a remote `wall.attach <name>@<host>` terminal runs (`WallBus.attachArgv`).
+/// Build the minimal unlinked-host `sh -c` fallback argv when no direct bus/termd transport is
+/// available (`WallBus.attachArgv`).
 ///
-/// Validated with [`is_bus_target`] first; `target` is passed exclusively as positional `$1`,
-/// never interpolated into the shell script text. `agent_program` is passed as `$2` in the
-/// same way.
+/// Bus-linked hosts attach through the multiplexed `agent screen --mux` bridge instead of this
+/// wrapper. Validated with [`is_bus_target`] first; `target` is passed exclusively as positional
+/// `$1` and `agent_program` as positional `$2`, never interpolated into the shell script text.
 ///
-/// **Which `agent`.** `agent_program` is the binary the wall's own fleet feed runs, when the
-/// wall resolved one to a path: the terminal then runs that same binary and looks nowhere
-/// else. The agents it lists and the agents it attaches come from one CLI and one store, a
-/// configured `agent_binary` is honoured here too, and a test's stub CLI is the only one its
-/// terminals can reach. Until 2026-11-27 the script always looked `agent` up itself: termd
-/// gives a terminal `PATH=/usr/bin:/bin`, so it took the login shell's PATH, and a smoke
-/// whose wall was fed by a stub attached with the REAL CLI. With `None` (the wall found no
-/// binary) the script still looks it up that way.
-///
-/// **When it ends.** A clean detach closes the terminal. A failed attach offers another try,
-/// since most failures pass (the bus or ssh was down, the agent's session is gone until it
-/// is resumed). One does not: the agent was cleaned up. Until 2026-11-27 that looped: every
-/// Enter ran `agent attach` again, which said `agent "x" not found` again. `agent attach`
-/// exits 1 for every failure, so after one the script asks `agent status` (which needs no
-/// terminal) and, when the answer is that there is no such agent, says so and closes on the
-/// next Enter.
+/// On a clean detach (`status == 0`) the wrapper exits 0 silently. On any failure it emits a full
+/// terminal reset plus screen clear (`ATTACH_RESET`) and `stty sane`, then exits immediately with
+/// the child's status (no `read -r` Enter stall, no retry loop, no `ServerAliveInterval`).
 pub fn attach_argv(target: &str, agent_program: Option<&str>) -> Result<Vec<String>, String> {
     if !is_bus_target(target) {
         return Err(format!(
@@ -436,22 +513,11 @@ pub fn attach_argv(target: &str, agent_program: Option<&str>) -> Result<Vec<Stri
         "  command -v agent >/dev/null 2>&1 || PATH=\"$(\"${SHELL:-/bin/sh}\" -lc 'printf %s \"$PATH\"' 2>/dev/null):$PATH\"".to_string(),
         "  A=agent".to_string(),
         "fi".to_string(),
-        "n=\"${1%%@*}\"".to_string(),
-        "while :; do".to_string(),
-        "  \"$A\" attach \"$1\"; s=$?".to_string(),
-        "  [ \"$s\" -eq 0 ] && exit 0".to_string(),
-        format!("  printf '{ATTACH_RESET}'"),
-        "  stty sane 2>/dev/null".to_string(),
-        // Both agent CLIs (Go and Rust) word a missing agent `agent "<name>" not found`.
-        "  w=\"$(\"$A\" status \"$1\" 2>&1 </dev/null)\"".to_string(),
-        "  case \"$w\" in *\"agent \\\"$n\\\" not found\"*)".to_string(),
-        format!("    printf '\\r\\n{ATTACH_GONE_NOTE}\\r\\n' \"$1\""),
-        "    read -r a; exit 0;;".to_string(),
-        "  esac".to_string(),
-        "  printf '\\r\\n[agent attach %s ended with status %d. Enter attaches again; q then Enter closes.]\\r\\n' \"$1\" \"$s\"".to_string(),
-        "  read -r a || exit 0".to_string(),
-        "  [ \"$a\" = q ] && exit 0".to_string(),
-        "done".to_string(),
+        "\"$A\" attach \"$1\"; s=$?".to_string(),
+        "[ \"$s\" -eq 0 ] && exit 0".to_string(),
+        format!("printf '{ATTACH_RESET}'"),
+        "stty sane 2>/dev/null".to_string(),
+        "exit \"$s\"".to_string(),
     ]
     .join("\n");
     let mut argv = vec![
@@ -470,7 +536,6 @@ pub fn attach_argv(target: &str, agent_program: Option<&str>) -> Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -681,7 +746,7 @@ mod tests {
             ),
         );
 
-        let run = |program: Option<&str>, path: String| -> String {
+        let run = |program: Option<&str>, path: String| -> (Option<i32>, String) {
             let _ = fs::remove_file(&log_path);
             let argv = attach_argv("helper@workstation", program).unwrap();
             let out = Command::new(&argv[0])
@@ -693,72 +758,78 @@ mod tests {
                 .stderr(Stdio::piped())
                 .output()
                 .unwrap();
-            assert_eq!(out.status.code(), Some(0));
-            fs::read_to_string(&log_path).unwrap_or_default()
+            (
+                out.status.code(),
+                fs::read_to_string(&log_path).unwrap_or_default(),
+            )
         };
         let decoy_first = format!("{}:/usr/bin:/bin", on_path.parent().unwrap().display());
 
         // Named: that binary, though another `agent` is first on PATH, and no login shell.
         assert_eq!(
             run(Some(named.to_str().unwrap()), decoy_first.clone()),
-            "named attach helper@workstation\n"
+            (Some(0), "named attach helper@workstation\n".into())
         );
         // And with no `agent` on PATH at all, still no login shell asked.
         assert_eq!(
             run(Some(named.to_str().unwrap()), "/usr/bin:/bin".to_string()),
-            "named attach helper@workstation\n"
+            (Some(0), "named attach helper@workstation\n".into())
         );
         // Not named: looked up as before, PATH first, then the login shell's.
         assert_eq!(
             run(None, decoy_first),
-            "on-path attach helper@workstation\n"
+            (Some(0), "on-path attach helper@workstation\n".into())
         );
         assert_eq!(
             run(None, "/usr/bin:/bin".to_string()),
-            "login-shell\nlogin attach helper@workstation\n"
+            (
+                Some(0),
+                "login-shell\nlogin attach helper@workstation\n".into()
+            )
         );
 
-        // A failed attach asks the SAME binary whether the agent is still there.
+        // A failed attach exits immediately with the child's status (no retry or Enter stall).
         write(&named, script_for("named", 1));
         assert_eq!(
             run(Some(named.to_str().unwrap()), "/usr/bin:/bin".to_string()),
-            "named attach helper@workstation\nnamed status helper@workstation\n"
+            (Some(1), "named attach helper@workstation\n".into())
         );
     }
 
     #[test]
-    fn attach_program_exits_on_clean_detach_resets_terminal_on_failure_and_retries_on_enter() {
+    fn attach_program_resets_and_clears_on_failure_without_enter_stall_or_keepalive() {
         let dir = ScratchDir::new("sh");
         let log_path = dir.0.join("args");
         let agent_path = dir.0.join("agent");
-        // `attach` exits `$AGENT_EXIT`; `status` answers a live agent.
         let stub_script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\n[ \"$1\" = status ] && {{ echo 'helper: idle'; exit 0; }}\nexit \"${{AGENT_EXIT:-0}}\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\nexit \"${{AGENT_EXIT:-0}}\"\n",
             log_path.display()
         );
         fs::write(&agent_path, stub_script).unwrap();
         fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let run = |exit_code: i32, input: &str| -> std::process::Output {
+        let argv = attach_argv("helper@workstation", None).unwrap();
+        let script = &argv[2];
+        assert!(!script.contains("read -r"), "must not stall on Enter");
+        assert!(
+            !script.contains("ServerAliveInterval"),
+            "must not add SSH keepalive timers"
+        );
+
+        let run = |exit_code: i32| -> std::process::Output {
             let _ = fs::remove_file(&log_path);
-            let argv = attach_argv("helper@workstation", None).unwrap();
-            let mut child = Command::new(&argv[0])
+            Command::new(&argv[0])
                 .args(&argv[1..])
                 .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
                 .env("AGENT_EXIT", exit_code.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            {
-                let mut stdin = child.stdin.take().unwrap();
-                stdin.write_all(input.as_bytes()).unwrap();
-            }
-            child.wait_with_output().unwrap()
+                .output()
+                .unwrap()
         };
 
-        let ok = run(0, "");
+        let ok = run(0);
         assert_eq!(ok.status.code(), Some(0));
         assert_eq!(String::from_utf8_lossy(&ok.stdout), "");
         assert_eq!(
@@ -766,37 +837,31 @@ mod tests {
             "attach\nhelper@workstation\n"
         );
 
-        let reason =
-            "[agent attach helper@workstation ended with status 255. Enter attaches again; q then Enter closes.]";
-        let closed = run(255, "q\n");
-        assert_eq!(closed.status.code(), Some(0));
-        let closed_out = String::from_utf8_lossy(&closed.stdout);
-        assert_eq!(closed_out.matches(reason).count(), 1);
-        // After a failed attach the script asks once whether the agent still exists.
+        // Non-zero exit emits full VT reset + clear screen and exits immediately with status 255
+        // even though stdin is open (no `read -r` stall).
+        let failed = run(255);
+        assert_eq!(failed.status.code(), Some(255));
         assert_eq!(
             fs::read_to_string(&log_path).unwrap(),
-            "attach\nhelper@workstation\nstatus\nhelper@workstation\n"
+            "attach\nhelper@workstation\n"
         );
-        let reason_pos = closed_out.find(reason).unwrap();
-        let before = &closed_out[..reason_pos];
+        let out = String::from_utf8_lossy(&failed.stdout);
+        assert!(
+            out.starts_with("\x18\x1b\\\x1b[?2026l\x1b[!p\x1b[r\x1b[?7h\x1b[=0;1u"),
+            "missing full reset preamble in {out:?}"
+        );
         for off in [
             "?1000l", "?1002l", "?1003l", "?1006l", "?1004l", "?2004l", "?1049l", "?25h",
         ] {
             assert!(
-                before.contains(&format!("\x1b[{off}")),
-                "missing reset sequence {off} before reason"
+                out.contains(&format!("\x1b[{off}")),
+                "missing reset sequence {off} in {out:?}"
             );
         }
-
-        // Enter attaches again; EOF closes.
-        let again = run(1, "\n");
-        assert_eq!(again.status.code(), Some(0));
-        assert_eq!(
-            fs::read_to_string(&log_path).unwrap(),
-            "attach\nhelper@workstation\nstatus\nhelper@workstation\nattach\nhelper@workstation\nstatus\nhelper@workstation\n"
+        assert!(
+            out.ends_with("\x1b[H\x1b[2J"),
+            "missing clear-screen suffix in {out:?}"
         );
-        let again_out = String::from_utf8_lossy(&again.stdout);
-        assert_eq!(again_out.matches("ended with status 1.").count(), 2);
 
         // When termd's PATH lacks `agent`, `$SHELL -lc` supplies the login PATH.
         let bin = ScratchDir::new("login-sh");
@@ -811,112 +876,18 @@ mod tests {
         .unwrap();
         fs::set_permissions(&login_sh, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_file(&log_path);
-        let argv = attach_argv("helper", None).unwrap();
-        let child = Command::new(&argv[0])
-            .args(&argv[1..])
+        let argv_local = attach_argv("helper", None).unwrap();
+        let via_login = Command::new(&argv_local[0])
+            .args(&argv_local[1..])
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &login_sh)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        let via_login = child.wait_with_output().unwrap();
         assert_eq!(via_login.status.code(), Some(0));
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "attach\nhelper\n");
-    }
-
-    /// The bug of 2026-11-27: a row for a cleaned-up agent was clicked, and its terminal
-    /// printed `agent "x" not found` and "Enter attaches again" for as long as Enter was
-    /// pressed. A missing agent is said once and never tried again; any other failure still
-    /// offers the retry.
-    #[test]
-    fn attach_program_never_retries_an_agent_that_is_gone_and_still_retries_other_failures() {
-        let dir = ScratchDir::new("gone");
-        let log_path = dir.0.join("args");
-        let agent_path = dir.0.join("agent");
-        // `attach` always fails, printing `$AGENT_SAYS` as the real CLI prints its error;
-        // `status` prints the same and fails too.
-        let stub_script = format!(
-            "#!/bin/sh\nprintf '%s ' \"$@\" >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nprintf '%s\\n' \"$AGENT_SAYS\" >&2\nexit 1\n",
-            log = log_path.display()
-        );
-        fs::write(&agent_path, stub_script).unwrap();
-        fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let run = |target: &str, says: &str, input: &str| -> (String, String) {
-            let _ = fs::remove_file(&log_path);
-            let argv = attach_argv(target, None).unwrap();
-            let mut child = Command::new(&argv[0])
-                .args(&argv[1..])
-                .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
-                .env("AGENT_SAYS", says)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            {
-                let mut stdin = child.stdin.take().unwrap();
-                stdin.write_all(input.as_bytes()).unwrap();
-            }
-            let out = child.wait_with_output().unwrap();
-            assert_eq!(
-                out.status.code(),
-                Some(0),
-                "the wrapper itself always ends cleanly"
-            );
-            (
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                fs::read_to_string(&log_path).unwrap(),
-            )
-        };
-        let gone_note = |target: &str| ATTACH_GONE_NOTE.replace("%s", target);
-        let retry = "Enter attaches again";
-
-        // Another host's agent, as the Rust CLI words it. Three Enters: one attach, no more.
-        let (out, log) = run(
-            "helper@workstation",
-            r#"Error: agent "helper" not found on host workstation (3 agents there: agent list --host workstation)"#,
-            "\n\n\n",
-        );
-        assert_eq!(
-            log,
-            "attach helper@workstation \nstatus helper@workstation \n"
-        );
-        assert_eq!(
-            out.matches(&gone_note("helper@workstation")).count(),
-            1,
-            "{out}"
-        );
-        assert!(
-            !out.contains(retry),
-            "a missing agent offers no retry: {out}"
-        );
-
-        // This host's, as the Go CLI words it (no host), and `q` closes it as well.
-        let (out, log) = run("helper", r#"Error: agent "helper" not found"#, "q\n");
-        assert_eq!(log, "attach helper \nstatus helper \n");
-        assert_eq!(out.matches(&gone_note("helper")).count(), 1, "{out}");
-        assert!(!out.contains(retry));
-
-        // The terminal going away (EOF) closes it too.
-        let (out, log) = run("helper", r#"Error: agent "helper" not found"#, "");
-        assert_eq!(log.matches("attach").count(), 1);
-        assert!(out.contains(&gone_note("helper")));
-
-        // Anything else can pass, so Enter tries again: the bus down, the session gone
-        // until `agent resume`, and a not-found that names ANOTHER agent.
-        for says in [
-            "Error: asking workstation where its agent binary is: the bus is not running",
-            "Error: helper has ended (quit): its session agent-helper is gone, so there is nothing to attach to. agent resume helper --attach starts it again",
-            r#"Error: agent "helper-2" not found on host workstation"#,
-        ] {
-            let (out, log) = run("helper@workstation", says, "\n");
-            assert_eq!(log.matches("attach helper@workstation").count(), 2, "{says}: {log}");
-            assert_eq!(out.matches(retry).count(), 2, "{says}: {out}");
-            assert!(!out.contains("is not an agent any more"), "{says}: {out}");
-        }
     }
 
     #[test]

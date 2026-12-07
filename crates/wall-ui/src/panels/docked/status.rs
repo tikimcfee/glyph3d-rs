@@ -10,7 +10,7 @@ use wall_core::input::Platform;
 use wall_core::status::{
     chip_look, empty_daemon_message, format_bytes, format_name_version, format_span, notice_for,
     terminal_rows, DaemonStatus, LeftoverStatus, StatusError, StatusNotice, StatusTerminalRow,
-    TermdState, TermdStatus, DEFAULT_RESTART_NOTICE_MS,
+    TermdState, TermdStatus,
 };
 use wall_core::store::{PanelSide, StatusWindowState as StatusPlacement};
 
@@ -36,8 +36,6 @@ pub struct StatusInput {
     pub wall_names: BTreeMap<String, String>,
     /// Current wall-clock timestamp in epoch milliseconds, used for uptime, idle, and notice spans.
     pub now_ms: u64,
-    /// Grace in milliseconds before `Restarting` shows an amber notice (`WallConfig::restart_notice_ms`, `400`).
-    pub restart_notice_ms: u64,
     /// Maximum number of recent daemon errors shown (`WallConfig::errors_shown`, `3`).
     pub errors_shown: usize,
     /// Screen-space rectangle assigned by `wall_core::dock` when docked `Left` or `Right`.
@@ -64,7 +62,6 @@ impl Default for StatusInput {
             rows: None,
             wall_names: BTreeMap::new(),
             now_ms: 0,
-            restart_notice_ms: DEFAULT_RESTART_NOTICE_MS,
             errors_shown: 3,
             dock_rect: None,
             chip_pos: Some(egui::pos2(12.0, 10.0)),
@@ -173,12 +170,7 @@ pub fn show(
         state.trouble_since_ms.unwrap_or(input.now_ms)
     };
     if input.show_notice {
-        if let Some(notice) = notice_for(
-            &input.status,
-            since_ms,
-            input.now_ms,
-            input.restart_notice_ms,
-        ) {
+        if let Some(notice) = notice_for(&input.status, since_ms, input.now_ms) {
             state.notice_dismiss_rect = show_notice_impl(ctx, &notice, input.chrome_inset, out);
         }
     }

@@ -51,6 +51,7 @@ use crate::commands::{
     WallSnapshot as CmdWallSnapshot,
 };
 use crate::config::{AgentSide, GroupLayout, WallConfig, WALL_CONFIG_KEYS};
+use crate::conn::PanelConnState;
 use crate::dock::{dock_layout, DockLayout, DockSide, DockState, PanelSize};
 use crate::fullscreen::{
     dock_state_from_store, EnterOptions, FullscreenArea, FullscreenConfig, FullscreenHost,
@@ -88,7 +89,7 @@ use crate::settings::{KnobInput, KnobValue};
 use crate::sidebar::{AgentStatus, SidebarMode};
 use crate::snap::{grid_levels, snap_step, snap_to, GridLevels, GridSpec};
 use crate::split::{self, BranchSide, Direction, PaneMap};
-use crate::status::{self, StatusNotice, TermdStatus, DEFAULT_RESTART_GRACE_MS};
+use crate::status::{self, StatusNotice, TermdStatus};
 use crate::store::{
     AgentViewState, FullscreenMode, FullscreenState, HelpPanelPatch, HelpPanelState,
     SettingsPanelPatch, SettingsPanelState, SidebarPatch, SidebarState, StatusWindowPatch,
@@ -290,6 +291,8 @@ pub struct TerminalAppeared {
     pub rows: u32,
     pub title: String,
     pub modes: Modes,
+    /// Initial connection lifecycle state (defaults to [`PanelConnState::Live`]).
+    pub conn_state: PanelConnState,
     /// `false` for a newly spawned terminal (consumes a pending spawn/split and
     /// lands focused + framed); `true` for a pre-existing session adopted on
     /// connect or restart (restores its saved spot and fullscreen state).
@@ -305,6 +308,7 @@ impl TerminalAppeared {
             rows,
             title: String::new(),
             modes: Modes::default(),
+            conn_state: PanelConnState::default(),
             adopted: false,
         }
     }
@@ -324,6 +328,11 @@ impl TerminalAppeared {
 
     pub fn with_modes(mut self, modes: Modes) -> Self {
         self.modes = modes;
+        self
+    }
+
+    pub fn with_conn_state(mut self, conn_state: PanelConnState) -> Self {
+        self.conn_state = conn_state;
         self
     }
 }
@@ -455,6 +464,8 @@ pub struct TerminalFrame {
     pub fullscreen: bool,
     /// Fill fraction (`0.0..=1.0`) while hold-to-close is active on this terminal.
     pub close_hold_progress: Option<f64>,
+    /// Per-panel connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
+    pub conn_state: PanelConnState,
 }
 
 /// One terminal title bar in world space.
@@ -464,12 +475,14 @@ pub struct TitleBarFrame {
     pub rect: Rect,
     /// Resolved display name without any `" · <status>"` agent suffix.
     pub name: String,
-    /// Full display text (`name`, or `"<name> · <status>"` when `agent_status` is `Some`).
+    /// Full display text (`name`, or `"<name> · <status>"` when a status pill applies).
     pub text: String,
     /// Attached rmuxai agent target (`name` or `name@host`) from the store, if any.
     pub attached_agent: Option<String>,
     /// Live rmuxai agent status when attached and present in the bus snapshot.
     pub agent_status: Option<AgentStatus>,
+    /// Per-panel connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
+    pub conn_state: PanelConnState,
     /// `false` when the terminal's name has been handed off to its map label.
     pub text_visible: bool,
     pub text_left: f64,
@@ -2018,8 +2031,19 @@ impl WallCore {
         let agent_status = attached_agent
             .as_deref()
             .and_then(|target| self.find_bus_agent_fast(target))
-            .map(|a| AgentStatus::parse(a.status.as_deref().unwrap_or("")));
-        let text = names::bar_title(&name, agent_status.map(AgentStatus::word));
+            .map(|a| {
+                if !a.host_reachable {
+                    AgentStatus::Offline
+                } else {
+                    AgentStatus::parse(a.status.as_deref().unwrap_or(""))
+                }
+            });
+        let conn_pill = self
+            .model
+            .terminal(id)
+            .and_then(|entry| entry.conn_state.title_pill());
+        let suffix = conn_pill.or_else(|| agent_status.map(AgentStatus::word));
+        let text = names::bar_title(&name, suffix);
         (name, attached_agent, agent_status, text)
     }
 
@@ -2076,14 +2100,8 @@ impl WallCore {
     }
 
     fn status_notice(&self) -> Option<StatusNotice> {
-        let restart_notice_ms = self.model.config().restart_notice_ms.max(0.0).round() as u64;
         let now_ms = self.effective_termd_now_ms();
-        status::notice_for(
-            &self.termd,
-            self.termd.since_ms(),
-            now_ms,
-            restart_notice_ms,
-        )
+        status::notice_for(&self.termd, self.termd.since_ms(), now_ms)
     }
 
     fn advance_termd_clock(&mut self, dt_secs: f64, now_ms: f64) {
@@ -2109,10 +2127,8 @@ impl WallCore {
                 self.termd_epoch_anchor = None;
             }
         }
-        let effective = self.effective_termd_now_ms();
-        let escalated = self.termd.tick_grace(effective, DEFAULT_RESTART_GRACE_MS);
         let next_notice = self.status_notice();
-        if escalated || next_notice != prev_notice {
+        if next_notice != prev_notice {
             self.model.notify_changed();
         }
     }
@@ -2491,6 +2507,44 @@ impl WallCore {
     }
 
     fn close_terminal(&mut self, id: &str) -> CommandReply {
+        let dismiss_only = self
+            .model
+            .terminal(id)
+            .is_some_and(|t| t.conn_state.can_dismiss());
+        self.close_or_dismiss_terminal(id, dismiss_only)
+    }
+
+    fn dismiss_terminal(&mut self, id: &str) -> CommandReply {
+        let Some(entry) = self.model.terminal(id) else {
+            return CommandReply::err(format!("no terminal '{id}'"));
+        };
+        if entry.conn_state.is_live() {
+            return CommandReply::err(format!(
+                "terminal '{id}' is still live; use wall.close or terminal.kill"
+            ));
+        }
+        self.close_or_dismiss_terminal(id, true)
+    }
+
+    fn retry_terminal(&mut self, id: &str) -> CommandReply {
+        let Some(entry) = self.model.terminal(id) else {
+            return CommandReply::err(format!("no terminal '{id}'"));
+        };
+        if entry.conn_state.is_live() {
+            return CommandReply::err(format!("terminal '{id}' is already live"));
+        }
+        if entry.conn_state.is_ended() {
+            return CommandReply::err(format!(
+                "terminal '{id}' has ended; dismiss it with terminal.dismiss {id}"
+            ));
+        }
+        self.model
+            .push_effect(WallEffect::RetryTerminal { id: id.to_owned() });
+        self.model.notify_changed();
+        CommandReply::ok(format!("retrying {id}"), Some(json!({ "id": id })))
+    }
+
+    fn close_or_dismiss_terminal(&mut self, id: &str, dismiss_only: bool) -> CommandReply {
         let gid = self.groups.group_of(id);
         self.closing_group = if self.model.focused_id() == Some(id) {
             gid.clone()
@@ -2508,12 +2562,16 @@ impl WallCore {
         if self.hovered_label_id.as_deref() == Some(id) {
             self.hovered_label_id = None;
         }
+        if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
+            self.set_hovered_link(None);
+        }
         self.model.deselect_one_raw(id);
         if self.fullscreen.active() {
             let owned = id.to_owned();
             self.with_fullscreen(|fs, host| fs.gone(host, &owned));
         }
         let (_, was_focused) = self.model.unmount_terminal_raw(id);
+        self.durable_sizes.remove(id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
         if let Some(ref g) = gid {
             if self.groups.group(g).is_some() {
@@ -2528,10 +2586,20 @@ impl WallCore {
         }
         self.closing_group = None;
         self.apply_z_order();
-        self.model
-            .push_effect(WallEffect::KillTerminal { id: id.to_owned() });
+        if dismiss_only {
+            self.model
+                .push_effect(WallEffect::DismissTerminal { id: id.to_owned() });
+        } else {
+            self.model
+                .push_effect(WallEffect::KillTerminal { id: id.to_owned() });
+        }
         self.model.notify_changed();
-        if existed {
+        if dismiss_only {
+            CommandReply::ok(
+                format!("dismissed {id}"),
+                Some(json!({ "id": id, "dismissed": true })),
+            )
+        } else if existed {
             CommandReply::ok(format!("closed {id}"), Some(json!({ "id": id })))
         } else {
             CommandReply::ok(format!("forgotten {id}"), Some(json!({ "id": id })))
@@ -2583,6 +2651,7 @@ impl WallCore {
             cols: info.cols,
             rows: info.rows,
             shell_title: info.title,
+            conn_state: info.conn_state,
         };
         self.model.mount_terminal_with_taken(
             spec,
@@ -2828,7 +2897,36 @@ impl WallCore {
         changed || preview_changed
     }
 
+    fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
+        let leaving_live = !state.is_live();
+        let changed = self.model.set_terminal_conn_state(id, state);
+        if leaving_live {
+            self.clear_text_selection(id);
+            if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
+                self.set_hovered_link(None);
+            }
+            if self
+                .pending_link_click
+                .as_ref()
+                .is_some_and(|(tid, _, _)| tid == id)
+            {
+                self.pending_link_click = None;
+            }
+            self.model.set_terminal_preview(id, "");
+        }
+        changed
+    }
+
     fn terminal_ended(&mut self, id: &str) {
+        // Remote panels in dismissible `[exited]` card state stay mounted at their durable box
+        // until explicitly dismissed via `wall.close` or `terminal.dismiss <id>`.
+        if self
+            .model
+            .terminal(id)
+            .is_some_and(|t| t.conn_state.is_dismissible_ended())
+        {
+            return;
+        }
         let prev_group = self.groups.group_of(id);
         let (existed, was_focused) = self.model.unmount_terminal_raw(id);
         if !existed {
@@ -3539,6 +3637,7 @@ impl WallCore {
                         .map(|(_, link)| link.clone()),
                     fullscreen: elevated_set.contains(id.as_str()),
                     close_hold_progress,
+                    conn_state: entry.conn_state.clone(),
                 })
             })
             .collect();
@@ -3553,7 +3652,12 @@ impl WallCore {
             let Some(layout) = bar.layout else {
                 continue;
             };
-            let z = self.model.terminal(&bar.id).map_or(0.0, |t| t.z);
+            let (z, conn_state) = self
+                .model
+                .terminal(&bar.id)
+                .map_or((0.0, PanelConnState::default()), |t| {
+                    (t.z, t.conn_state.clone())
+                });
             let (fill_color, text_color) = self.names.bar(&bar.id).map_or(
                 (
                     names::TERMINAL_BAR_STYLE.fill_idle,
@@ -3572,6 +3676,7 @@ impl WallCore {
                 text: bar.name.clone(),
                 attached_agent,
                 agent_status,
+                conn_state,
                 text_visible: bar.name_visible,
                 text_left: layout.text_left,
                 text_height: layout.line_height,
@@ -4711,6 +4816,9 @@ impl WallApi for WallCore {
     }
 
     fn request_clipboard_paste(&mut self, id: &str) -> Result<Option<String>, String> {
+        if !self.model.is_terminal_live(id) {
+            return Ok(None);
+        }
         self.model.push_effect(WallEffect::ReadClipboard {
             target: id.to_owned(),
         });
@@ -4718,7 +4826,7 @@ impl WallApi for WallCore {
     }
 
     fn paste_into_terminal(&mut self, id: &str, text: &str) -> Result<bool, String> {
-        if self.model.terminal(id).is_none() {
+        if !self.model.is_terminal_live(id) {
             return Ok(false);
         }
         if self.model.config().selection_clear_on_typing {
@@ -5815,6 +5923,12 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 Some(r) if r >= 1 => r,
                 _ => return Ok(CommandReply::err("rows must be a positive integer")),
             };
+            if !core.model.is_terminal_live(id) {
+                return Ok(CommandReply::ok(
+                    format!("ignored resize for non-live terminal {id}"),
+                    Some(json!({ "id": id, "ignored": true })),
+                ));
+            }
             core.model.push_effect(WallEffect::ResizeTerminal {
                 id: id.clone(),
                 cols,
@@ -5841,6 +5955,12 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
             };
             if core.model.terminal(id).is_none() {
                 return Ok(CommandReply::err(format!("no terminal '{id}'")));
+            }
+            if !core.model.is_terminal_live(id) {
+                return Ok(CommandReply::ok(
+                    format!("ignored scroll for non-live terminal {id}"),
+                    Some(json!({ "id": id, "ignored": true })),
+                ));
             }
             if args.get(1).map(String::as_str) == Some("live") {
                 core.model
@@ -5989,12 +6109,58 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
             if core.model.terminal(id).is_none() {
                 return Ok(CommandReply::err(format!("no terminal '{id}'")));
             }
+            if !core.model.is_terminal_live(id) {
+                return Ok(CommandReply::ok(
+                    format!("ignored refresh for non-live terminal {id}"),
+                    Some(json!({ "id": id, "ignored": true })),
+                ));
+            }
             core.model
                 .push_effect(WallEffect::RefreshTerminal { id: id.clone() });
             Ok(CommandReply::ok(
                 format!("refreshed {id}"),
                 Some(json!({ "id": id })),
             ))
+        },
+    );
+
+    router.register(
+        "terminal.dismiss",
+        RegisterMeta {
+            description: "Dismiss an ended or lost terminal card without sending kill",
+            usage: "[id]",
+            returns: "",
+        },
+        |args, core, _meta| {
+            let target = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| core.model.focused_id().map(str::to_owned));
+            let Some(id) = target else {
+                return Ok(CommandReply::err("name a terminal"));
+            };
+            Ok(core.dismiss_terminal(&id))
+        },
+    );
+
+    router.register(
+        "terminal.retry",
+        RegisterMeta {
+            description: "Trigger an immediate reconnect/probe retry on a non-live terminal",
+            usage: "[id]",
+            returns: "",
+        },
+        |args, core, _meta| {
+            let target = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| core.model.focused_id().map(str::to_owned));
+            let Some(id) = target else {
+                return Ok(CommandReply::err("name a terminal"));
+            };
+            Ok(core.retry_terminal(&id))
         },
     );
 }
@@ -6110,6 +6276,9 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn mouse_tracking(&self, id: &str) -> MouseTracking {
+        if !self.router.context.model.is_terminal_live(id) {
+            return MouseTracking::None;
+        }
         self.router.context.model.mouse_tracking(id)
     }
 
@@ -6371,6 +6540,9 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn send_mouse(&mut self, id: &str, event: TerminalMouseEvent) {
+        if !self.router.context.model.is_terminal_live(id) {
+            return;
+        }
         self.router
             .context
             .model
@@ -7796,13 +7968,15 @@ impl Wall {
                 clear_selection,
                 ..
             } => {
-                if *clear_selection {
-                    self.router.context.clear_text_selection(terminal);
+                if self.router.context.model.is_terminal_live(terminal) {
+                    if *clear_selection {
+                        self.router.context.clear_text_selection(terminal);
+                    }
+                    self.router.context.model.push_effect(WallEffect::SendKey {
+                        id: terminal.clone(),
+                        key: key.clone(),
+                    });
                 }
-                self.router.context.model.push_effect(WallEffect::SendKey {
-                    id: terminal.clone(),
-                    key: key.clone(),
-                });
             }
             KeyDecision::Pass { .. } => {
                 // Native paste chord (Cmd+V on macOS, Ctrl+Shift+V elsewhere) asks the host
@@ -7813,8 +7987,10 @@ impl Wall {
                     && is_paste_chord(core.platform, event)
                 {
                     if let Some(focused) = core.model.focused_id().map(str::to_owned) {
-                        core.model
-                            .push_effect(WallEffect::ReadClipboard { target: focused });
+                        if core.model.is_terminal_live(&focused) {
+                            core.model
+                                .push_effect(WallEffect::ReadClipboard { target: focused });
+                        }
                     }
                 }
             }
@@ -7849,15 +8025,15 @@ impl Wall {
 
     /// Answer a [`WallEffect::ReadClipboard`] request for terminal `target_id`.
     pub fn deliver_clipboard(&mut self, target_id: &str, text: &str) {
+        if !self.router.context.model.is_terminal_live(target_id) {
+            return;
+        }
         if text.is_empty() {
             let now = self.router.context.now_ms;
             self.router
                 .context
                 .model
                 .notify("paste: the clipboard holds no text", now);
-            return;
-        }
-        if self.router.context.model.terminal(target_id).is_none() {
             return;
         }
         if self.router.context.model.config().selection_clear_on_typing {
@@ -7933,8 +8109,36 @@ impl Wall {
             .terminal_screen_filled(id, screen, delta)
     }
 
+    /// Update terminal `id`'s connection lifecycle state ([`PanelConnState`]).
+    ///
+    /// Leaving `Live` clears text selection, hovered link, and preview while keeping the panel
+    /// mounted at its durable position and box size.
+    pub fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
+        self.router.context.terminal_conn_state(id, state)
+    }
+
+    /// Dismiss a non-live (`Ended` or `Lost`) terminal card without sending `kill`, recording
+    /// the layout change in history.
+    pub fn dismiss_terminal(&mut self, id: &str) -> CommandReply {
+        self.run(["terminal.dismiss", id])
+    }
+
+    /// Trigger an immediate event-driven reconnect/probe retry on a non-live, non-ended terminal.
+    pub fn retry_terminal(&mut self, id: &str) -> CommandReply {
+        self.run(["terminal.retry", id])
+    }
+
     /// Notify the wall that terminal `id` ended or closed on the daemon.
     pub fn terminal_ended(&mut self, id: &str) {
+        if self
+            .router
+            .context
+            .model
+            .terminal(id)
+            .is_some_and(|t| t.conn_state.is_dismissible_ended())
+        {
+            return;
+        }
         self.router.context.terminal_ended(id);
         self.router.context.durable_sizes.remove(id);
         self.sync_pointer_flags();
@@ -8054,6 +8258,7 @@ impl Wall {
             if prev.host == next.host
                 && prev.agents == next.agents
                 && prev.dirs == next.dirs
+                && prev.unreachable_hosts == next.unreachable_hosts
                 && self.router.context.bus_reason == reason
             {
                 prev.gen = next.gen;
@@ -8486,10 +8691,19 @@ impl Wall {
                     name: a.name.clone(),
                     host: a.host.clone().unwrap_or_default(),
                     live: a.live,
-                    status: a.status.clone().unwrap_or_default(),
+                    status: if !a.host_reachable {
+                        "offline".to_owned()
+                    } else {
+                        a.status.clone().unwrap_or_default()
+                    },
                     end_reason: a.end_reason.clone().unwrap_or_default(),
                     attached: a.attached,
-                    detail: a.detail.clone().unwrap_or_default(),
+                    detail: a
+                        .detail
+                        .clone()
+                        .filter(|d| !d.is_empty())
+                        .or_else(|| (!a.host_reachable).then(|| a.host_error.clone()).flatten())
+                        .unwrap_or_default(),
                     cwd: a.cwd.clone().unwrap_or_default(),
                     backend: a.backend.clone(),
                     model: a.model.clone().unwrap_or_default(),

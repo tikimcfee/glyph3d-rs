@@ -488,7 +488,6 @@ impl Panels {
             .map(|r| egui::pos2(r.min.x, r.min.y + ((r.height() - 22.0) * 0.5).max(0.0)));
 
         let now_ms = epoch_now_ms();
-        let restart_ms = wall.config().restart_notice_ms.max(0.0).round() as u64;
         let status_window_or_notice =
             described.panels.status_window.open || described.status_notice.is_some();
 
@@ -597,7 +596,6 @@ impl Panels {
                 rows: None,
                 wall_names,
                 now_ms,
-                restart_notice_ms: restart_ms,
                 errors_shown: wall.config().errors_shown as usize,
                 dock_rect: dock_rect(viewport, st.side, dock.status, dock.widths.status),
                 chip_pos,

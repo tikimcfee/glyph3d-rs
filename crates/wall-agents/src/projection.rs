@@ -10,7 +10,7 @@ use agent_feed::{
     ManagerOffer, SessionInfo, Slice, TaskDetail, TaskRow, Utc, View,
 };
 use wall_core::agent_view::AgentSession;
-use wall_core::bus::{AgentRecord, AgentsSnapshot};
+use wall_core::bus::{AgentRecord, AgentsSnapshot, HostUnreachable};
 use wall_core::config::AgentSide;
 use wall_core::fleet::{
     AgentOffers, FleetDataLine, FleetDecision, FleetDecisionDetail, FleetDecisionNote,
@@ -61,6 +61,8 @@ fn fleet_agent_to_bus(
         harness: a.harness.clone(),
         transcript_size: a.transcript_size,
         transcript_mtime: a.transcript_mtime,
+        host_reachable: a.host_reachable,
+        host_error: a.host_error.clone(),
         offers,
     }
 }
@@ -538,6 +540,14 @@ pub(super) fn fleet_snapshot_to_bus(
             .agents
             .iter()
             .map(|a| fleet_agent_to_bus(a, offers))
+            .collect(),
+        unreachable_hosts: snap
+            .unreachable_hosts
+            .iter()
+            .map(|u| HostUnreachable {
+                host: u.host.clone(),
+                error: u.error.clone(),
+            })
             .collect(),
         work,
     }
