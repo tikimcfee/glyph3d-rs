@@ -322,6 +322,9 @@ pub(crate) enum AsyncCmd {
     Unsubscribe {
         handle: u32,
     },
+    Probe {
+        reason: Option<String>,
+    },
 }
 
 struct AsyncQueueState {
@@ -1261,15 +1264,21 @@ fn session_worker_loop(
                         closed = true;
                         pending_live = None;
                         shared.pending_live.store(false, Ordering::Release);
-                        conn_state = PanelConnState::Ended {
-                            exit: exit_info.as_ref().map(|e| PanelExitInfo {
-                                code: e.code,
-                                signal: e.signal.clone(),
-                            }),
-                            ended_at_ms: Some(epoch_now_ms()),
-                            ended_at_approx: false,
-                            dismissible: false,
-                        };
+                        // Preserve an existing `Ended` state (for example a remote dismissible
+                        // `[exited]` card with exact `ended_at_ms` / `exit`) so a subsequent
+                        // `Event::Closed` from bridge cleanup or `NO_TERMINAL` re-subscribe never
+                        // downgrades `dismissible: true` to `false` and unmounts a kept card.
+                        if !conn_state.is_ended() {
+                            conn_state = PanelConnState::Ended {
+                                exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                                    code: e.code,
+                                    signal: e.signal.clone(),
+                                }),
+                                ended_at_ms: Some(epoch_now_ms()),
+                                ended_at_approx: false,
+                                dismissible: false,
+                            };
+                        }
                         meta_dirty = true;
                         coalescer.mark_immediate();
                     }
@@ -2123,6 +2132,11 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             AsyncCmd::Unsubscribe { handle } => {
                 active_pastes.remove(&handle);
                 let _ = termd.unsubscribe(handle);
+            }
+            AsyncCmd::Probe { reason } => {
+                if let Err(e) = termd.probe(reason.as_deref()) {
+                    log::debug!("termd probe ({reason:?}) failed: {e}");
+                }
             }
         }
     }

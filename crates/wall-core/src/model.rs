@@ -289,6 +289,16 @@ pub enum WallEffect {
         cols: u32,
         rows: u32,
     },
+    /// Ask the host to attach a bus-addressed remote terminal `<host>/<ns>/<terminal>` (plain
+    /// shell or agent) over the wall-owned `agent screen --mux` bridge (`Role::Attach` +
+    /// `Flow::Lossy`). When `unlinked_fallback_argv` is `Some(...)` and the host is unlinked
+    /// (`no_host`) or the bridge is unavailable, the host may spawn that minimal local wrapper.
+    AttachTerminal {
+        id: String,
+        unlinked_fallback_argv: Option<Vec<String>>,
+        cols: u32,
+        rows: u32,
+    },
     /// Ask `termd` to kill terminal `id` (its store state has already been forgotten).
     KillTerminal { id: String },
     /// Ask the host to drop/unsubscribe terminal `id` without sending `kill` (used when
@@ -488,6 +498,9 @@ pub struct WallModel {
     /// Per terminal, the sizes asked of termd it has not answered yet, oldest
     /// first ([`Self::push_effect`], [`Self::push_fullscreen_resize`], [`Self::take_resize_answer`]).
     resize_asks: HashMap<String, Vec<ResizeAsk>>,
+    /// Latest `(cols, rows)` deferred while a terminal was non-`Live` (fullscreen restore,
+    /// geometry rescale, undo, or split relayout), reapplied once it returns to `Live`.
+    deferred_resizes: HashMap<String, (u32, u32)>,
 }
 
 /// One unanswered resize ask sent to termd; fullscreen-machinery resizes
@@ -555,6 +568,7 @@ impl WallModel {
             dirty: false,
             effects: Vec::new(),
             resize_asks: HashMap::new(),
+            deferred_resizes: HashMap::new(),
         }
     }
 
@@ -644,11 +658,8 @@ impl WallModel {
             .collect();
 
         let mut resizes: Vec<(String, u32, u32)> = Vec::new();
+        let mut deferred: Vec<(String, u32, u32)> = Vec::new();
         for (id, entry) in &mut self.terminals {
-            // Non-live panels keep their last synced grid so they cannot drift from termd.
-            if !entry.conn_state.is_live() {
-                continue;
-            }
             // Split panes are re-wrapped against their exact split rect in `relayout_all_groups`.
             if split_members.contains(id) {
                 continue;
@@ -661,6 +672,14 @@ impl WallModel {
             let new_rows = MIN_PANE_ROWS.max(
                 ((panel_h - 2.0 * geometry.padding.y) / geometry.stride.y.max(1e-9)).round() as u32,
             );
+            // Non-live panels keep their last synced grid while disconnected so they cannot drift
+            // from termd, recording the target size to reapply once they return to `Live`.
+            if !entry.conn_state.is_live() {
+                if entry.cols != new_cols || entry.rows != new_rows {
+                    deferred.push((id.clone(), new_cols, new_rows));
+                }
+                continue;
+            }
             if entry.cols != new_cols || entry.rows != new_rows {
                 entry.cols = new_cols;
                 entry.rows = new_rows;
@@ -669,6 +688,9 @@ impl WallModel {
         }
 
         self.geometry = geometry;
+        for (id, cols, rows) in deferred {
+            self.deferred_resizes.insert(id, (cols, rows));
+        }
         for (id, cols, rows) in resizes {
             self.push_effect(WallEffect::ResizeTerminal { id, cols, rows });
         }
@@ -1100,8 +1122,10 @@ impl WallModel {
                 .get(id)
                 .is_some_and(|t| !t.conn_state.is_live())
             {
+                self.deferred_resizes.insert(id.clone(), (*cols, *rows));
                 return;
             }
+            self.deferred_resizes.remove(id);
             self.note_resize_ask(id, *cols, *rows, false);
             if let Some(entry) = self.terminals.get_mut(id) {
                 if (entry.cols, entry.rows) != (*cols, *rows) {
@@ -1124,8 +1148,10 @@ impl WallModel {
             .get(id)
             .is_some_and(|t| !t.conn_state.is_live())
         {
+            self.deferred_resizes.insert(id.to_owned(), (cols, rows));
             return;
         }
+        self.deferred_resizes.remove(id);
         self.note_resize_ask(id, cols, rows, true);
         if let Some(entry) = self.terminals.get_mut(id) {
             if (entry.cols, entry.rows) != (cols, rows) {
@@ -1139,6 +1165,17 @@ impl WallModel {
             cols,
             rows,
         });
+    }
+
+    /// Drains any `(cols, rows)` resize deferred while terminal `id` was non-`Live`.
+    pub(crate) fn take_deferred_resize(&mut self, id: &str) -> Option<(u32, u32)> {
+        self.deferred_resizes.remove(id)
+    }
+
+    /// Drops any deferred resize recorded for `id` (used when fullscreen refit or split relayout
+    /// computes `id`'s fresh size directly on return to `Live`).
+    pub(crate) fn clear_deferred_resize(&mut self, id: &str) {
+        self.deferred_resizes.remove(id);
     }
 
     fn note_resize_ask(&mut self, id: &str, cols: u32, rows: u32, fullscreen: bool) {
@@ -1389,6 +1426,7 @@ impl WallModel {
     /// Unmount `id` from the live maps and prune focus history without running inline
     /// group relayout or focus restoration. Returns `(existed, was_focused)`.
     pub(crate) fn unmount_terminal_raw(&mut self, id: &str) -> (bool, bool) {
+        self.deferred_resizes.remove(id);
         let existed = self.terminals.remove(id).is_some();
         if self.store.agent_view(id).is_none() {
             self.agent_views.forget_terminal(id);

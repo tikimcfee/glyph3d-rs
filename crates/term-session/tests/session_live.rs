@@ -2028,37 +2028,27 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     );
 
     // Verify on the daemon status document that extra-namespace subscriptions use
-    // `role: "own"` AND `flow: "lossy"` (never blocking an agent's PTY!).
+    // `role: "attach"` AND `flow: "lossy"` (never stealing PTY size or blocking an agent's PTY!).
     let ag_status = agents_hub.status().expect("agents status");
     let sub_json = &ag_status["terminals"][0]["subscribers"][0];
-    assert_eq!(sub_json["role"].as_str(), Some("own"));
+    assert_eq!(sub_json["role"].as_str(), Some("attach"));
     assert_eq!(
         sub_json["flow"].as_str(),
         Some("lossy"),
         "extra-namespace subscription must use flow=lossy: {sub_json}"
     );
 
-    // Verify typing (`paste`) and `resize` work on extra-namespace terminals.
+    // Verify typing (`paste`) works on extra-namespace terminals without changing PTY size.
     sessions.paste("gx-planner", "hello-agent");
-    sessions.resize("gx-planner", 88, 22);
-    let mut saw_gx_resized = false;
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
-            let (_, news) = sessions.pump();
-            if news.contains(&News::Resized {
-                id: "gx-planner".into(),
-                cols: 88,
-                rows: 22,
-            }) {
-                saw_gx_resized = true;
-            }
-            saw_gx_resized
-                && sessions
-                    .text("gx-planner", 0, 0, 88, 21)
-                    .unwrap_or_default()
-                    .contains("AGENT_PLANNER>hello-agent")
+            let _ = sessions.pump();
+            sessions
+                .text("gx-planner", 0, 0, 70, 15)
+                .unwrap_or_default()
+                .contains("AGENT_PLANNER>hello-agent")
         }),
-        "typing and resize on gx-planner did not take effect"
+        "typing on gx-planner did not take effect"
     );
 
     // Verify `Sessions::kill("gx-planner")` DETACHES on the wall (`News::Ended` emitted, suppressed
@@ -2098,19 +2088,19 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     assert!(sessions.is_extra_connected("agents"));
 
     // Verify `Sessions::reattach("gx-planner")` removes `agent-planner` from `detached_raw_ids`
-    // and re-subscribes directly (`Role::Own`, `Flow::Lossy`) with its preserved screen!
+    // and re-subscribes directly (`Role::Attach`, `Flow::Lossy`) with its untouched size & screen!
     assert_eq!(
         sessions
             .reattach("gx-planner")
             .expect("reattach gx-planner"),
-        (88, 22)
+        (70, 16)
     );
     seen = wake.current();
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(5), || {
             let _ = sessions.pump();
             sessions
-                .text("gx-planner", 0, 0, 88, 21)
+                .text("gx-planner", 0, 0, 70, 15)
                 .unwrap_or_default()
                 .contains("AGENT_PLANNER>hello-agent")
         }),

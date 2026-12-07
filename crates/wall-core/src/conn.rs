@@ -385,6 +385,59 @@ pub fn format_utc_hhmm(epoch_ms: u64) -> String {
     format!("{hh:02}:{mm:02}")
 }
 
+/// Reports whether `seg` is a valid `g3d-termd` namespace or terminal id segment
+/// (`[A-Za-z0-9._-]{1,64}`, matching `agent screen --mux` agreed v1).
+pub fn is_valid_termd_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Reports whether `host` is a valid host segment in `<host>/<ns>/<terminal>`.
+pub fn is_valid_host_segment(host: &str) -> bool {
+    let mut bytes = host.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    host.len() <= 64
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parses a canonical bus-addressed remote terminal id `<host>/<ns>/<terminal>`.
+pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
+    let (host, rest) = id.split_once('/')?;
+    let (ns, terminal) = rest.split_once('/')?;
+    if terminal.contains('/') {
+        return None;
+    }
+    (is_valid_host_segment(host) && is_valid_termd_segment(ns) && is_valid_termd_segment(terminal))
+        .then_some((host, ns, terminal))
+}
+
+/// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
+pub fn is_remote_terminal_id(id: &str) -> bool {
+    parse_remote_terminal_id(id).is_some()
+}
+
+/// Builds a validated `<host>/<ns>/<terminal>` remote terminal id.
+pub fn remote_terminal_id(host: &str, ns: &str, terminal: &str) -> Option<String> {
+    (is_valid_host_segment(host) && is_valid_termd_segment(ns) && is_valid_termd_segment(terminal))
+        .then(|| format!("{host}/{ns}/{terminal}"))
+}
+
+/// Builds the canonical `<host>/agents/agent-<name>` remote terminal id for an rmuxai agent,
+/// layering agent session naming on top of [`remote_terminal_id`].
+pub fn remote_agent_terminal_id(host: &str, agent_name: &str) -> Option<String> {
+    if agent_name.is_empty() {
+        return None;
+    }
+    let terminal = format!("agent-{agent_name}");
+    remote_terminal_id(host, "agents", &terminal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +618,45 @@ mod tests {
         };
         let ov = approx.overlay("peer-a/rs-wall/t2", None).unwrap();
         assert_eq!(ov.detail, "ended before 11:05 · SIGTERM");
+    }
+
+    #[test]
+    fn remote_terminal_id_parses_generic_shells_and_agents_and_rejects_bad_inputs() {
+        assert_eq!(
+            parse_remote_terminal_id("peer-a/rs-wall/t1"),
+            Some(("peer-a", "rs-wall", "t1"))
+        );
+        assert_eq!(
+            parse_remote_terminal_id("box.1/agents/agent-lead_2"),
+            Some(("box.1", "agents", "agent-lead_2"))
+        );
+        assert!(is_remote_terminal_id("peer-a/default/shell-1"));
+        assert_eq!(
+            remote_terminal_id("peer-a", "rs-wall", "t1").as_deref(),
+            Some("peer-a/rs-wall/t1")
+        );
+        assert_eq!(
+            remote_agent_terminal_id("peer-a", "lead").as_deref(),
+            Some("peer-a/agents/agent-lead")
+        );
+
+        for bad in [
+            "",
+            "t1",
+            "agents/t1",
+            "peer-a/rs-wall/t1/extra",
+            "-badhost/rs-wall/t1",
+            "peer-a//t1",
+            "peer-a/rs-wall/",
+            "peer-a/rs-wall/bad space",
+            "peer-a/rs-wall/bad;cmd",
+        ] {
+            assert_eq!(
+                parse_remote_terminal_id(bad),
+                None,
+                "expected invalid remote id: {bad:?}"
+            );
+        }
+        assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
     }
 }

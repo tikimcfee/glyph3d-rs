@@ -188,6 +188,9 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     wall: Option<Wall>,
     terms: Option<Terminals>,
+    /// Resolved `agent` CLI program from `WallAgentsOptions`, shared with `Sessions` for spawning
+    /// the wall-owned `agent screen --mux` bridge on demand.
+    agent_program: Option<PathBuf>,
     agents: Option<wall_agents::WallAgents>,
     /// The Agent View panel's retained state (cards, drags, side outputs), drawn and applied
     /// through [`crate::agents_panel::WallAgentsPanel`].
@@ -869,6 +872,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         proxy: event_loop.create_proxy(),
         wall: None,
         terms: None,
+        agent_program: None,
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),

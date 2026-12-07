@@ -163,7 +163,8 @@ impl Harness {
                         self.wall
                             .terminal_appeared(TerminalAppeared::new(id, cols, rows));
                     }
-                    WallEffect::ReattachTerminal { id, cols, rows, .. } => {
+                    WallEffect::ReattachTerminal { id, cols, rows, .. }
+                    | WallEffect::AttachTerminal { id, cols, rows, .. } => {
                         self.screens
                             .insert(id.clone(), Screen::new(cols as u16, rows as u16));
                         self.wall
@@ -5536,10 +5537,15 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
     assert!(!r_remote.is_err(), "{}", r_remote.text);
     let effs_remote = h2.wall.drain_effects();
     assert!(
-        effs_remote
-            .iter()
-            .any(|e| matches!(e, WallEffect::SpawnTerminal { argv: Some(_), .. })),
-        "remote host attach must still emit SpawnTerminal shell wrapper: {effs_remote:?}"
+        effs_remote.iter().any(|e| matches!(
+            e,
+            WallEffect::AttachTerminal {
+                id,
+                unlinked_fallback_argv: Some(_),
+                ..
+            } if id == "workstation/agents/agent-linux-gate"
+        )),
+        "remote host attach must emit AttachTerminal with canonical bus id + unlinked fallback: {effs_remote:?}"
     );
 }
 
@@ -8674,9 +8680,17 @@ fn non_live_panels_block_all_resize_paths_without_drifting_cols_or_rows() {
     assert_t1_frozen(&mut h, "set_geometry_preserving_panels");
 
     // 2. Fullscreen enter + exit (`push_fullscreen_resize`).
-    h.wall.run(format!("wall.fullscreen {t1}"));
+    let fs_on = h.wall.run(format!("wall.fullscreen on {t1}"));
+    assert!(!fs_on.is_err(), "wall.fullscreen on failed: {}", fs_on.text);
+    assert!(h.wall.fullscreen().active());
     assert_t1_frozen(&mut h, "fullscreen enter");
-    h.wall.run("wall.fullscreen off");
+    let fs_off = h.wall.run("wall.fullscreen off");
+    assert!(
+        !fs_off.is_err(),
+        "wall.fullscreen off failed: {}",
+        fs_off.text
+    );
+    assert!(!h.wall.fullscreen().active());
     assert_t1_frozen(&mut h, "fullscreen exit");
 
     // 3. Undo (`apply_layout`).
@@ -8713,4 +8727,267 @@ fn non_live_panels_block_all_resize_paths_without_drifting_cols_or_rows() {
     let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
     let _ = h.wall.run(format!("wall.group.layout {gid} split"));
     assert_t1_frozen(&mut h, "split relayout");
+}
+
+#[test]
+fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
+    use wall_core::conn::{PanelConnState, ReconnectReason};
+    use wall_core::sidebar::{build_sidebar, SidebarInput, SidebarMode, SidebarRow};
+
+    let mut h = Harness::new();
+
+    // Invalid remote id is refused at the command boundary.
+    let bad = h.wall.attach_terminal("not-a-remote-id");
+    assert!(bad.is_err(), "malformed remote id must fail: {}", bad.text);
+
+    // `terminal.attach <host>/<ns>/<terminal>` emits `AttachTerminal` with no SSH fallback.
+    let ok = h.wall.attach_terminal("peer-a/rs-wall/t1");
+    assert!(!ok.is_err(), "terminal.attach failed: {}", ok.text);
+    let effs = h.wall.drain_effects();
+    assert!(
+        effs.iter().any(|e| matches!(
+            e,
+            WallEffect::AttachTerminal {
+                id,
+                unlinked_fallback_argv: None,
+                ..
+            } if id == "peer-a/rs-wall/t1"
+        )),
+        "expected AttachTerminal for plain remote shell: {effs:?}"
+    );
+
+    // Mount the remote plain shell in offline `Reconnecting` state (like wall restore while peer sleeps).
+    h.wall.terminal_appeared(
+        TerminalAppeared::new("peer-a/rs-wall/t1", 80, 24)
+            .with_title("t1@peer-a")
+            .with_conn_state(PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                host: Some("peer-a".into()),
+            }),
+    );
+    h.wall.drain_effects();
+
+    // Re-attaching an already mounted remote shell via `wall.attach` focuses it without re-subscribing.
+    let dup = h.wall.run("wall.attach peer-a/rs-wall/t1");
+    assert!(!dup.is_err(), "duplicate wall.attach failed: {}", dup.text);
+    let dup_effs = h.wall.drain_effects();
+    assert!(
+        !dup_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
+        "duplicate attach must focus existing panel without emitting AttachTerminal: {dup_effs:?}"
+    );
+    assert_eq!(h.wall.focused_id(), Some("peer-a/rs-wall/t1"));
+
+    // Plain remote shell appears in the sidebar grouped under its remote host (`peer-a`).
+    let sb = build_sidebar(&SidebarInput {
+        terminals: vec![wall_core::sidebar::SidebarTerminal {
+            id: "peer-a/rs-wall/t1".into(),
+            name: "t1@peer-a".into(),
+            hidden: false,
+            group: None,
+            attached: None,
+            agent_view_open: false,
+        }],
+        mode: SidebarMode::Host,
+        ..SidebarInput::default()
+    });
+    assert!(
+        sb.rows
+            .iter()
+            .any(|r| matches!(r, SidebarRow::Section(s) if s.host == "peer-a" && s.count == 1)),
+        "plain remote shell should group under peer-a in sidebar: {:?}",
+        sb.tokens()
+    );
+
+    // `wall.attach <name>@<host>` uses the same `AttachTerminal` path with `<host>/agents/agent-<name>`
+    // and carries the unlinked-host SSH fallback argv.
+    let agent_reply = h.wall.run("wall.attach lead@peer-b");
+    assert!(
+        !agent_reply.is_err(),
+        "wall.attach lead@peer-b failed: {}",
+        agent_reply.text
+    );
+    let agent_effs = h.wall.drain_effects();
+    assert!(
+        agent_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::AttachTerminal {
+                id,
+                unlinked_fallback_argv: Some(argv),
+                ..
+            } if id == "peer-b/agents/agent-lead" && argv.iter().any(|a| a.contains("lead@peer-b"))
+        )),
+        "remote agent attach should emit AttachTerminal with fallback argv: {agent_effs:?}"
+    );
+}
+
+#[test]
+fn deferred_resizes_reapply_automatically_on_return_to_live() {
+    use wall_core::conn::{PanelConnState, ReconnectReason};
+
+    let mut h = Harness::new();
+    let t1 = "t1";
+    let t2 = "t2";
+    h.wall.terminal_appeared(TerminalAppeared::new(t1, 80, 24));
+    h.wall.terminal_appeared(TerminalAppeared::new(t2, 80, 24));
+    h.wall.drain_effects();
+
+    // 1. Fullscreen exit while non-Live: restore resize is deferred until Live returns.
+    let fs_on = h.wall.run(format!("wall.fullscreen on {t1}"));
+    assert!(!fs_on.is_err(), "wall.fullscreen on failed: {}", fs_on.text);
+    assert!(h.wall.fullscreen().active());
+    let fs_effs = h.wall.drain_effects();
+    let (fs_cols, fs_rows) = fs_effs
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, rows } if id == t1 => Some((*cols, *rows)),
+            _ => None,
+        })
+        .expect("entering fullscreen should resize live t1");
+    assert_ne!((fs_cols, fs_rows), (80, 24));
+    h.wall.terminal_resized(t1, fs_cols, fs_rows);
+    h.wall.drain_effects();
+
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        },
+    );
+    h.wall.drain_effects();
+
+    // Exit fullscreen while t1 is down: restore resize must NOT fire while down.
+    h.wall.run("wall.fullscreen off");
+    let while_down = h.wall.drain_effects();
+    assert!(
+        !while_down
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
+        "fullscreen exit must not resize non-live t1: {while_down:?}"
+    );
+
+    // Return to Live: deferred restore resize back to (80, 24) fires automatically!
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 2,
+        },
+    );
+    let on_live = h.wall.drain_effects();
+    assert!(
+        on_live.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal {
+                id,
+                cols: 80,
+                rows: 24
+            } if id == t1
+        )),
+        "returning to Live must replay deferred fullscreen restore resize (80x24): {on_live:?}"
+    );
+    h.wall.terminal_resized(t1, 80, 24);
+    h.wall.drain_effects();
+
+    // 2. Geometry change while non-Live: deferred size fires on return to Live.
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        },
+    );
+    h.wall.drain_effects();
+    let mut wider_geom = h.wall.model().geometry();
+    wider_geom.stride = Point::new(wider_geom.stride.x * 1.5, wider_geom.stride.y * 1.5);
+    h.wall.set_geometry_preserving_panels(wider_geom);
+    let geom_down = h.wall.drain_effects();
+    assert!(
+        !geom_down
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
+        "geometry change must not resize non-live t1: {geom_down:?}"
+    );
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 3,
+        },
+    );
+    let geom_live = h.wall.drain_effects();
+    let (new_cols, new_rows) = geom_live
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, rows } if id == t1 => Some((*cols, *rows)),
+            _ => None,
+        })
+        .expect("returning to Live must replay deferred geometry resize");
+    assert!(
+        new_cols < 80 && new_rows < 24,
+        "wider stride should shrink cols/rows on replay, got ({new_cols}, {new_rows})"
+    );
+    h.wall.terminal_resized(t1, new_cols, new_rows);
+    h.wall.drain_effects();
+
+    // 3. Split divider drag while t1 is non-Live: t2 resizes, t1 stays frozen while down,
+    //    and returning to Live reruns split relayout to widen t1 into its new pane.
+    let _ = h.wall.run(format!("wall.group {t1} {t2}"));
+    let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
+    let _ = h.wall.run(format!("wall.group.layout {gid} split"));
+    h.run_ok("wall.fit");
+    h.settle();
+    h.wall.drain_effects();
+
+    let r1_before = h.wall.terminal_rect(t1).expect("r1");
+    let r2_before = h.wall.terminal_rect(t2).expect("r2");
+    let cols1_before = h.wall.model().terminal(t1).unwrap().cols;
+    let divider_pt = Point::new(
+        (r1_before.max_x + r2_before.min_x) * 0.5,
+        (r1_before.min_y + r1_before.max_y) * 0.5,
+    );
+    let delta_x = (r1_before.max_x - r1_before.min_x) * 0.25;
+
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        },
+    );
+    h.wall.drain_effects();
+    h.resizes.clear();
+    h.drag_world(
+        divider_pt,
+        Point::new(divider_pt.x + delta_x, divider_pt.y),
+        MODS_NONE,
+    );
+    assert!(
+        !h.resizes.iter().any(|(id, _, _)| id == t1),
+        "split divider drag must not resize non-live t1: {:?}",
+        h.resizes
+    );
+    assert_eq!(h.wall.model().terminal(t1).unwrap().cols, cols1_before);
+
+    h.wall.terminal_conn_state(
+        t1,
+        PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 4,
+        },
+    );
+    let split_live = h.wall.drain_effects();
+    let widened_cols = split_live
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, .. } if id == t1 => Some(*cols),
+            _ => None,
+        })
+        .expect("returning to Live must rerun split relayout and resize t1");
+    assert!(
+        widened_cols > cols1_before,
+        "returning to Live after rightward divider drag should widen t1 ({cols1_before} -> {widened_cols})"
+    );
 }

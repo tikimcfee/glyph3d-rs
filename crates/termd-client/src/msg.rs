@@ -68,6 +68,7 @@ pub struct Hello {
 pub struct Welcome {
     pub proto: [u32; 2],
     pub daemon: String,
+    #[serde(default)]
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ns: Option<String>,
@@ -206,6 +207,22 @@ pub struct SubscriberCounts {
     pub own: u32,
     pub attach: u32,
     pub watch: u32,
+}
+
+/// One terminal entry returned by stream-0 remote `list` on a multiplexed bridge
+/// (`{"op":"list","host":"...","ns":"..."}` — agreed v1 mux protocol).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTermInfo {
+    pub ns: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_hint: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub exited: bool,
 }
 
 /// Output delivery mode of a subscription.
@@ -653,7 +670,12 @@ pub(crate) struct WireRequest<'a> {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum WireOp<'a> {
-    List,
+    List {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ns: Option<&'a str>,
+    },
     Create(&'a Create),
     Subscribe(&'a Subscribe),
     Unsubscribe {
@@ -730,7 +752,7 @@ pub(crate) enum WireOp<'a> {
 impl WireOp<'_> {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            WireOp::List => "list",
+            WireOp::List { .. } => "list",
             WireOp::Create(_) => "create",
             WireOp::Subscribe(_) => "subscribe",
             WireOp::Unsubscribe { .. } => "unsubscribe",
@@ -765,6 +787,11 @@ pub(crate) struct ReplyHead {
 #[derive(Deserialize)]
 pub(crate) struct ListReply {
     pub terminals: Vec<TermInfo>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RemoteListReply {
+    pub terminals: Vec<RemoteTermInfo>,
 }
 
 #[derive(Deserialize)]
@@ -1017,5 +1044,43 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bare, serde_json::json!({"req": 10, "op": "probe"}));
+    }
+
+    #[test]
+    fn list_request_serializes_local_bare_and_remote_with_host_ns() {
+        let local = serde_json::to_value(WireRequest {
+            req: 1,
+            op: WireOp::List {
+                host: None,
+                ns: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(local, serde_json::json!({"req": 1, "op": "list"}));
+
+        let remote = serde_json::to_value(WireRequest {
+            req: 2,
+            op: WireOp::List {
+                host: Some("peer-a"),
+                ns: Some("rs-wall"),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            remote,
+            serde_json::json!({"req": 2, "op": "list", "host": "peer-a", "ns": "rs-wall"})
+        );
+
+        let reply: RemoteListReply = serde_json::from_str(
+            r#"{"terminals":[{"ns":"rs-wall","id":"t1","title":"zsh","cols":120,"rows":40},{"ns":"agents","id":"agent-lead","handle_hint":3,"cols":80,"rows":24,"exited":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.terminals.len(), 2);
+        assert_eq!(reply.terminals[0].ns, "rs-wall");
+        assert_eq!(reply.terminals[0].id, "t1");
+        assert_eq!(reply.terminals[0].title.as_deref(), Some("zsh"));
+        assert!(!reply.terminals[0].exited);
+        assert_eq!(reply.terminals[1].handle_hint, Some(3));
+        assert!(reply.terminals[1].exited);
     }
 }

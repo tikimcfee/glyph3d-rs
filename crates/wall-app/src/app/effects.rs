@@ -149,6 +149,7 @@ impl App {
                                 ));
                             }
                             Err(e) => {
+                                wall.cancel_pending_spawn();
                                 log::error!("the wall could not start a terminal: {e}");
                                 wall.notify(&format!("could not start a terminal: {e}"));
                             }
@@ -193,10 +194,74 @@ impl App {
                                         ));
                                     }
                                     Err(err) => {
+                                        wall.cancel_pending_spawn();
                                         log::error!("the wall could not attach terminal: {err}");
                                         wall.notify(&format!("could not start a terminal: {err}"));
                                     }
                                 }
+                            }
+                        }
+                        self.refresh_termd_status();
+                    }
+                    WallEffect::AttachTerminal {
+                        id,
+                        unlinked_fallback_argv,
+                        cols,
+                        rows,
+                    } => {
+                        match sessions.attach_remote(&id) {
+                            Ok((c, r, conn_state)) => {
+                                let mut appeared =
+                                    TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r))
+                                        .with_conn_state(conn_state);
+                                if let Some(title) = sessions.default_title_for(&id) {
+                                    appeared = appeared.with_title(title);
+                                }
+                                wall.terminal_appeared(appeared);
+                            }
+                            Err(err) if err.allows_unlinked_fallback() => {
+                                if let Some(fallback_argv) = unlinked_fallback_argv {
+                                    log::info!(
+                                        "remote mux attach of {id} unavailable ({err}); falling back to unlinked attach shell"
+                                    );
+                                    revive_gone_termd(
+                                        wall,
+                                        sessions,
+                                        &mut self.render_ids,
+                                        self.gfx.as_mut().map(|g| &mut g.renderer),
+                                    );
+                                    match sessions.spawn(
+                                        Some(fallback_argv),
+                                        cols.min(u32::from(u16::MAX)) as u16,
+                                        rows.min(u32::from(u16::MAX)) as u16,
+                                    ) {
+                                        Ok((spawn_id, c, r)) => {
+                                            wall.terminal_appeared(TerminalAppeared::new(
+                                                spawn_id,
+                                                u32::from(c),
+                                                u32::from(r),
+                                            ));
+                                        }
+                                        Err(spawn_err) => {
+                                            wall.cancel_pending_spawn();
+                                            log::error!(
+                                                "the wall could not attach terminal {id}: {spawn_err}"
+                                            );
+                                            wall.notify(&format!(
+                                                "could not attach {id}: {spawn_err}"
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    wall.cancel_pending_spawn();
+                                    log::warn!("could not attach remote terminal {id}: {err}");
+                                    wall.notify(&format!("could not attach {id}: {err}"));
+                                }
+                            }
+                            Err(err) => {
+                                wall.cancel_pending_spawn();
+                                log::warn!("could not attach remote terminal {id}: {err}");
+                                wall.notify(&format!("could not attach {id}: {err}"));
                             }
                         }
                         self.refresh_termd_status();

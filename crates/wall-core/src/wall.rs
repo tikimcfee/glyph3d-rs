@@ -2549,6 +2549,55 @@ impl WallCore {
         CommandReply::ok(format!("retrying {id}"), Some(json!({ "id": id })))
     }
 
+    /// Reusable terminal-first remote attach seam: attaches any `<host>/<ns>/<terminal>` panel
+    /// (plain shell or agent) over the wall-owned mux bridge, optionally layering an agent target,
+    /// an unlinked-host SSH fallback, or an Agent View auto-open on top (also reused by `t118`).
+    fn attach_remote_terminal(
+        &mut self,
+        remote_id: &str,
+        attach_agent_target: Option<String>,
+        unlinked_fallback_argv: Option<Vec<String>>,
+        open_agent_view: bool,
+    ) -> Result<AttachOutcome, String> {
+        if !crate::conn::is_remote_terminal_id(remote_id) {
+            return Err(format!(
+                "'{remote_id}' isn't a remote terminal id (<host>/<ns>/<terminal>)"
+            ));
+        }
+        if self.model.terminal(remote_id).is_some() {
+            self.show_terminal(remote_id);
+            self.focus(Some(remote_id), true);
+            if open_agent_view {
+                let _ = WallApi::agent_set_open(self, remote_id, "open");
+            }
+            return Ok(AttachOutcome {
+                id: remote_id.to_owned(),
+                existing: true,
+            });
+        }
+        let zoom = self.model.camera().zoom();
+        self.pending_spawns.push_back(PendingSpawn {
+            window_top_left: None,
+            zoom_when_asked: zoom,
+            split: None,
+            attach_target: attach_agent_target,
+            open_agent_view,
+        });
+        let (cols, rows) = self.new_terminal_cells();
+        self.model.push_effect(WallEffect::AttachTerminal {
+            id: remote_id.to_owned(),
+            unlinked_fallback_argv,
+            cols,
+            rows,
+        });
+        self.termd.dismiss_lost();
+        self.model.notify_changed();
+        Ok(AttachOutcome {
+            id: remote_id.to_owned(),
+            existing: false,
+        })
+    }
+
     fn close_or_dismiss_terminal(&mut self, id: &str, dismiss_only: bool) -> CommandReply {
         let gid = self.groups.group_of(id);
         self.closing_group = if self.model.focused_id() == Some(id) {
@@ -2903,6 +2952,10 @@ impl WallCore {
     }
 
     fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
+        let was_live = self
+            .model
+            .terminal(id)
+            .is_some_and(|t| t.conn_state.is_live());
         let leaving_live = !state.is_live();
         let changed = self.model.set_terminal_conn_state(id, state);
         if leaving_live {
@@ -2918,6 +2971,50 @@ impl WallCore {
                 self.pending_link_click = None;
             }
             self.model.set_terminal_preview(id, "");
+        } else if !was_live {
+            // Returning to `Live`: reapply any fullscreen fit, split relayout, or deferred canvas
+            // resize that was suppressed while this panel was non-`Live`.
+            let in_fs = self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
+            if in_fs {
+                self.model.clear_deferred_resize(id);
+                self.with_fullscreen(|fs, host| {
+                    fs.refit(host);
+                });
+            } else if let Some(gid) = self.groups.group_of(id) {
+                let is_split = self
+                    .groups
+                    .group(&gid)
+                    .is_some_and(|g| g.layout == GroupLayout::Split);
+                if is_split {
+                    self.model.clear_deferred_resize(id);
+                    let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+                } else if let Some((cols, rows)) = self.model.take_deferred_resize(id) {
+                    if self
+                        .model
+                        .terminal(id)
+                        .is_some_and(|t| (t.cols, t.rows) != (cols, rows))
+                    {
+                        self.model.push_effect(WallEffect::ResizeTerminal {
+                            id: id.to_owned(),
+                            cols,
+                            rows,
+                        });
+                        let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+                    }
+                }
+            } else if let Some((cols, rows)) = self.model.take_deferred_resize(id) {
+                if self
+                    .model
+                    .terminal(id)
+                    .is_some_and(|t| (t.cols, t.rows) != (cols, rows))
+                {
+                    self.model.push_effect(WallEffect::ResizeTerminal {
+                        id: id.to_owned(),
+                        cols,
+                        rows,
+                    });
+                }
+            }
         }
         changed
     }
@@ -5619,12 +5716,23 @@ impl WallApi for WallCore {
     }
 
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String> {
+        // Terminal-first: `wall.attach <host>/<ns>/<terminal>` attaches any remote shell directly.
+        if crate::conn::is_remote_terminal_id(target) {
+            return self.attach_remote_terminal(target, None, None, false);
+        }
         if !is_bus_target(target) {
             return Err(format!(
-                "'{target}' isn't an agent name (name or name@host)"
+                "'{target}' isn't an agent name (name, name@host, or <host>/<ns>/<terminal>)"
             ));
         }
         let local_name = local_bus_name(target, self.bus.as_ref()).map(str::to_owned);
+        let remote_id = if local_name.is_none() {
+            target
+                .split_once('@')
+                .and_then(|(name, host)| crate::conn::remote_agent_terminal_id(host, name))
+        } else {
+            None
+        };
         let mut aliases = vec![target.to_owned()];
         if let Some(ref ln) = local_name {
             aliases.push(ln.clone());
@@ -5641,6 +5749,12 @@ impl WallApi for WallCore {
                     .as_deref()
                     .map(agent_screen_id)
                     .filter(|gx| self.model.terminal(gx).is_some())
+            })
+            .or_else(|| {
+                remote_id
+                    .as_ref()
+                    .filter(|rid| self.model.terminal(rid).is_some())
+                    .cloned()
             });
         if let Some(id) = open {
             self.show_terminal(&id);
@@ -5673,8 +5787,11 @@ impl WallApi for WallCore {
             ));
         }
         let argv = attach_argv(target, self.agent_program.as_deref())?;
-        let zoom = self.model.camera().zoom();
         let canonical_target = found.map(|a| a.target).unwrap_or_else(|| target.to_owned());
+        if let Some(ref rid) = remote_id {
+            return self.attach_remote_terminal(rid, Some(canonical_target), Some(argv), false);
+        }
+        let zoom = self.model.camera().zoom();
         self.pending_spawns.push_back(PendingSpawn {
             window_top_left: None,
             zoom_when_asked: zoom,
@@ -6146,6 +6263,36 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 return Ok(CommandReply::err("name a terminal"));
             };
             Ok(core.dismiss_terminal(&id))
+        },
+    );
+
+    router.register(
+        "terminal.attach",
+        RegisterMeta {
+            description: "Attach a remote terminal <host>/<ns>/<terminal> over the bus mux bridge",
+            usage: "<host>/<ns>/<terminal>",
+            returns: "",
+        },
+        |args, core, _meta| {
+            let Some(remote_id) = args.first().filter(|s| !s.is_empty()) else {
+                return Ok(CommandReply::err(
+                    "usage: terminal.attach <host>/<ns>/<terminal>",
+                ));
+            };
+            match core.attach_remote_terminal(remote_id, None, None, false) {
+                Ok(out) => {
+                    let text = if out.existing {
+                        format!("focused {}", out.id)
+                    } else {
+                        format!("attaching {}", out.id)
+                    };
+                    Ok(CommandReply::ok(
+                        text,
+                        Some(json!({ "id": out.id, "existing": out.existing })),
+                    ))
+                }
+                Err(msg) => Ok(CommandReply::err(msg)),
+            }
         },
     );
 
@@ -8139,6 +8286,18 @@ impl Wall {
     /// Trigger an immediate event-driven reconnect/probe retry on a non-live, non-ended terminal.
     pub fn retry_terminal(&mut self, id: &str) -> CommandReply {
         self.run(["terminal.retry", id])
+    }
+
+    /// Attach any bus-addressed remote terminal `<host>/<ns>/<terminal>` (plain shell or agent)
+    /// over the wall-owned mux bridge, focusing it if already mounted.
+    pub fn attach_terminal(&mut self, remote_id: &str) -> CommandReply {
+        self.run(["terminal.attach", remote_id])
+    }
+
+    /// Discard the oldest unfulfilled pending spawn metadata when the host fails to spawn or
+    /// attach a requested terminal so it cannot bleed onto a later unrelated spawn.
+    pub fn cancel_pending_spawn(&mut self) {
+        let _ = self.router.context.pending_spawns.pop_front();
     }
 
     /// Notify the wall that terminal `id` ended or closed on the daemon.

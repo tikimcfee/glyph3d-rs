@@ -994,7 +994,7 @@ fn cli_action_dispatch_variants() {
             assert_eq!(pat_a, pat_b);
             assert_eq!(ns_a, "rs-wall");
             assert_eq!(ns_a, ns_b);
-            assert!(extra_a.is_empty());
+            assert_eq!(extra_a, vec!["agents"]);
             assert_eq!(extra_a, extra_b);
             assert_eq!(frames_a, None);
             assert_eq!(frames_a, frames_b);
@@ -1002,7 +1002,8 @@ fn cli_action_dispatch_variants() {
         other => panic!("expected Wall for both bare and --wall, got {other:?}"),
     }
 
-    // 9b. --wall-extra-ns accepts comma-separated and repeated names (off by default)
+    // 9b. --wall-extra-ns accepts comma-separated and repeated names, defaults to `agents`
+    // (unless `--wall-ns agents`), and `--wall-extra-ns none` disables extra namespaces.
     let with_extra = parse(&[
         "--wall",
         "--wall-ns",
@@ -1022,6 +1023,30 @@ fn cli_action_dispatch_variants() {
             assert_eq!(extra_namespaces, vec!["probe2", "probe3", "agents"]);
         }
         other => panic!("expected Wall with extra_namespaces, got {other:?}"),
+    }
+    let with_none = parse(&["--wall", "--wall-extra-ns", "none"]);
+    match with_none.action() {
+        CliCommand::Wall {
+            extra_namespaces, ..
+        } => {
+            assert!(
+                extra_namespaces.is_empty(),
+                "`--wall-extra-ns none` must disable default extra namespaces"
+            );
+        }
+        other => panic!("expected Wall with no extra_namespaces, got {other:?}"),
+    }
+    let primary_agents = parse(&["--wall", "--wall-ns", "agents"]);
+    match primary_agents.action() {
+        CliCommand::Wall {
+            extra_namespaces, ..
+        } => {
+            assert!(
+                extra_namespaces.is_empty(),
+                "`--wall-ns agents` must not duplicate `agents` as an extra namespace"
+            );
+        }
+        other => panic!("expected Wall on agents ns, got {other:?}"),
     }
 
     // 10. Windowed glyph scene when a scene flag IS given (`--render-file` with `--frames`)

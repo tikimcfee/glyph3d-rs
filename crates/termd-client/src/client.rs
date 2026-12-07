@@ -382,7 +382,20 @@ impl TermdHandle {
 
     /// Lists all live terminals in the connected namespace.
     pub fn list(&self) -> Result<Vec<TermInfo>, Error> {
-        let reply: ListReply = self.request(WireOp::List)?;
+        let reply: ListReply = self.request(WireOp::List {
+            host: None,
+            ns: None,
+        })?;
+        Ok(reply.terminals)
+    }
+
+    /// Lists terminals in `(host, ns)` (including `"*"` for all served namespaces) through a
+    /// multiplexed bridge (`WELCOME.features` containing `"mux"`).
+    pub fn list_remote(&self, host: &str, ns: &str) -> Result<Vec<RemoteTermInfo>, Error> {
+        let reply: RemoteListReply = self.request(WireOp::List {
+            host: Some(host),
+            ns: Some(ns),
+        })?;
         Ok(reply.terminals)
     }
 
@@ -3505,5 +3518,54 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(closed_decision, Err(DialOutcome::Closed)));
+    }
+
+    #[test]
+    fn list_remote_round_trips_host_and_ns_against_mux_bridge() {
+        let scratch = ScratchDir::new("list-remote");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+            let mut welcome = mock_welcome("mux-inst", 1, 0);
+            welcome.ns = None;
+            welcome.features.push("mux".into());
+            welcome.features.push("link_state".into());
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                .unwrap();
+
+            let req = read_raw_frame(&mut s, &mut dec).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&req.payload).unwrap();
+            assert_eq!(v["op"], "list");
+            assert_eq!(v["host"], "peer-a");
+            assert_eq!(v["ns"], "rs-wall");
+            s.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v["req"],
+                    "ok": true,
+                    "terminals": [
+                        {"ns": "rs-wall", "id": "t1", "title": "shell", "cols": 120, "rows": 40},
+                        {"ns": "rs-wall", "id": "t2", "cols": 80, "rows": 24, "exited": false}
+                    ]
+                }),
+            ))
+            .unwrap();
+            let _ = read_raw_frame(&mut s, &mut dec);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let terms = client.handle().list_remote("peer-a", "rs-wall").unwrap();
+        assert_eq!(terms.len(), 2);
+        assert_eq!(terms[0].id, "t1");
+        assert_eq!(terms[0].title.as_deref(), Some("shell"));
+        assert_eq!((terms[0].cols, terms[0].rows), (120, 40));
+        assert_eq!(terms[1].id, "t2");
+
+        drop(client);
+        server.join().unwrap();
     }
 }

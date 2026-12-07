@@ -1032,14 +1032,9 @@ impl WallStore {
         changed
     }
 
-    /// Forget every known terminal not in `live` and delete any groups left with no members,
-    /// returning the forgotten terminal ids.
-    pub fn prune<I, S>(&mut self, live: I) -> Vec<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let live_set: BTreeSet<String> = live.into_iter().map(|s| s.as_ref().to_string()).collect();
+    /// Every terminal id referenced by any persisted map (positions, names, attached targets,
+    /// groups, fullscreen, agent views, etc.).
+    pub fn known_terminal_ids(&self) -> BTreeSet<String> {
         let mut known: BTreeSet<String> = BTreeSet::new();
         known.extend(self.positions.keys().cloned());
         known.extend(self.names.keys().cloned());
@@ -1066,6 +1061,18 @@ impl WallStore {
         for group in self.groups.values() {
             known.extend(group.members.iter().cloned());
         }
+        known
+    }
+
+    /// Forget every known terminal not in `live` and delete any groups left with no members,
+    /// returning the forgotten terminal ids.
+    pub fn prune<I, S>(&mut self, live: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let live_set: BTreeSet<String> = live.into_iter().map(|s| s.as_ref().to_string()).collect();
+        let known = self.known_terminal_ids();
 
         let gone: Vec<String> = known
             .into_iter()

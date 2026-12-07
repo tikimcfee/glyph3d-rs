@@ -47,7 +47,12 @@ pub(super) fn adopt_returned_termd(
     if !live_ids.is_empty() {
         wall.set_live_terminals(&live_ids);
     }
-    render_ids.retain_live(&live_ids, renderer);
+    let keep_render_ids: Vec<String> = live_ids
+        .iter()
+        .cloned()
+        .chain(sessions.ids().map(str::to_owned))
+        .collect();
+    render_ids.retain_live(&keep_render_ids, renderer);
     for id in &live_ids {
         match sessions.adopt(id) {
             Ok((cols, rows)) => {
@@ -398,6 +403,7 @@ impl App {
             log::warn!("{e}");
             wall_agents::WallAgentsOptions::default()
         });
+        self.agent_program = Some(agent_opts.cli.program.clone());
         // An attach terminal runs the `agent` this wall's own feed runs, when that is a
         // binary the wall found: one CLI and one store for what is listed and what is
         // attached (a configured `agent_binary` included), and a test's stub CLI the only
@@ -438,12 +444,20 @@ impl App {
         match res {
             Ok(mut ready) => {
                 let welcome = ready.sessions.hub().welcome().clone();
+                if let Some(program) = &self.agent_program {
+                    let ns = self.persistent_ns.as_deref().unwrap_or("wall");
+                    match term_session::RemoteBridgeConfig::for_namespace(program.clone(), ns) {
+                        Ok(cfg) => ready.sessions.set_remote_bridge(cfg),
+                        Err(e) => log::warn!("remote mux bridge disabled: {e}"),
+                    }
+                }
                 if let Some(wall) = &self.wall {
                     ready
                         .sessions
                         .set_bold_is_bright(wall.config().bold_is_bright);
                 }
                 let agents_extra = ready.sessions.is_extra_connected("agents");
+                let mut live_ids = ready.live_ids;
                 let mut appeared_list = Vec::with_capacity(ready.adopted.len());
                 for (id, cols, rows) in ready.adopted {
                     let mut appeared =
@@ -451,7 +465,46 @@ impl App {
                     if let Some(title) = ready.sessions.default_title_for(&id) {
                         appeared = appeared.with_title(title);
                     }
+                    if let Some(state) = ready.sessions.conn_state(&id) {
+                        appeared = appeared.with_conn_state(state.clone());
+                    }
                     appeared_list.push(appeared);
+                }
+                // Restore any saved remote `<host>/<ns>/<terminal>` panels through the wall-owned
+                // mux bridge (even if the remote host is currently offline: `attach_remote` returns
+                // `Reconnecting { HostOffline }` and clears the panel until the host returns).
+                let saved_remote_ids: Vec<String> = self
+                    .wall
+                    .as_ref()
+                    .map(|w| {
+                        w.store()
+                            .known_terminal_ids()
+                            .into_iter()
+                            .filter(|id| wall_core::conn::is_remote_terminal_id(id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for remote_id in saved_remote_ids {
+                    match ready.sessions.attach_remote(&remote_id) {
+                        Ok((cols, rows, conn_state)) => {
+                            live_ids.push(remote_id.clone());
+                            let mut appeared = TerminalAppeared::adopted(
+                                remote_id.clone(),
+                                u32::from(cols),
+                                u32::from(rows),
+                            )
+                            .with_conn_state(conn_state);
+                            if let Some(title) = ready.sessions.default_title_for(&remote_id) {
+                                appeared = appeared.with_title(title);
+                            }
+                            appeared_list.push(appeared);
+                        }
+                        Err(err) => {
+                            log::info!(
+                                "skipping saved remote terminal {remote_id} on restore: {err}"
+                            );
+                        }
+                    }
                 }
                 self.terms = Some(Terminals::Live(Box::new(ready.sessions)));
                 if let Some(wall) = &mut self.wall {
@@ -461,12 +514,12 @@ impl App {
                         &welcome.features,
                         epoch_now_ms(),
                     );
-                    wall.set_live_terminals(&ready.live_ids);
+                    wall.set_live_terminals(&live_ids);
                     for appeared in appeared_list {
                         wall.terminal_appeared(appeared);
                     }
                     wall.set_connected(true);
-                    if ready.live_ids.is_empty() {
+                    if live_ids.is_empty() {
                         wall.run("wall.spawn");
                     }
                 }

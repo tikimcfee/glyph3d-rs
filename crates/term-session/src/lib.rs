@@ -16,6 +16,7 @@ pub mod coalesce;
 mod fs_watch;
 mod hub;
 mod inbox;
+pub mod remote;
 mod session;
 pub mod sessions;
 pub mod trace;
@@ -26,12 +27,13 @@ pub use coalesce::{
 };
 pub use glyph_vt::Theme;
 pub use hub::{DaemonEvent, DaemonState, HubOptions, SessionHub, SpawnOptions};
+pub use remote::{RemoteAttachError, RemoteBridgeConfig};
 pub use session::{ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats, TerminalSession};
 pub use sessions::{wall_id_for_extra, News, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
     code, Capture, CaptureFormat, CaptureReply, Colors, ConnectOptions, Error, Flow, IfExists, Key,
     KeyAction, LinkEvent, LinkExit, LinkState, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt,
-    Role, Subscribe, Target, TermInfo, View, ViewReply, Welcome, WireError,
+    RemoteTermInfo, Role, Subscribe, Target, TermInfo, View, ViewReply, Welcome, WireError,
 };
 pub use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};

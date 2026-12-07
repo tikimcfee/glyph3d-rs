@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
-    Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, Role, Subscribe,
-    Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
+    Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, RemoteTermInfo, Role,
+    Subscribe, Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
 };
 use wall_core::conn::{PanelConnState, ReconnectReason};
 
@@ -521,6 +521,11 @@ impl SessionHub {
         self.inner.termd_handle().list()
     }
 
+    /// Lists terminals in remote `(host, ns)` through a multiplexed bridge.
+    pub fn list_remote(&self, host: &str, ns: &str) -> Result<Vec<RemoteTermInfo>, Error> {
+        self.inner.termd_handle().list_remote(host, ns)
+    }
+
     /// Subscribes to existing terminal `id` as [`Role::Own`] (optionally resizing to `size`) and
     /// starts its dedicated session thread.
     pub fn attach_owner(
@@ -583,12 +588,13 @@ impl SessionHub {
         } else {
             // Mux subscribe while the remote host is offline omits cols/rows; start blank in
             // `Reconnecting(HostOffline)` with a safe placeholder grid until `EVENT link` + `REPAINT`.
+            let host = wall_core::conn::parse_remote_terminal_id(id).map(|(h, _, _)| h.to_owned());
             (
                 80,
                 24,
                 PanelConnState::Reconnecting {
                     reason: ReconnectReason::HostOffline,
-                    host: None,
+                    host,
                 },
             )
         };
@@ -712,9 +718,17 @@ impl SessionHub {
         self.inner.termd_handle().stop()
     }
 
-    /// Sends an immediate link health `probe` on a mux bridge connection.
+    /// Sends an immediate link health `probe` on a mux bridge connection synchronously.
     pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
         self.inner.termd_handle().probe(reason)
+    }
+
+    /// Queues an immediate stream-0 `probe` on the background IO thread (never blocking the
+    /// window event loop).
+    pub fn send_probe(&self, reason: Option<&str>) {
+        self.inner.send_async(AsyncCmd::Probe {
+            reason: reason.map(str::to_owned),
+        });
     }
 
     /// Aborts any in-flight reconnect dial (`dial_for_reconnect`) blocked waiting on a silent
