@@ -121,8 +121,8 @@ pub enum RemoteAttachOutcome {
         conn_state: PanelConnState,
         role: Role,
     },
-    /// The wall-owned mux bridge is starting or respawning on a background thread; completion
-    /// arrives via [`News::RemoteAttached`] or [`News::RemoteAttachFailed`].
+    /// The bus `mux.sock` connection or off-thread subscribe RPC is in flight; completion arrives
+    /// via [`News::RemoteAttached`] or [`News::RemoteAttachFailed`].
     Pending,
 }
 
@@ -500,6 +500,11 @@ impl Sessions {
             prev.shutdown();
         }
         self.remote.in_flight_resubs.clear();
+        for (_, req) in std::mem::take(&mut self.remote.in_flight_attaches) {
+            if !self.remote.pending_attaches.iter().any(|p| p.id == req.id) {
+                self.remote.pending_attaches.push(req);
+            }
+        }
         hub.set_theme(self.options.theme.clone());
         self.remote.hub_gen = self.remote.hub_gen.wrapping_add(1);
         if let Ok(mut guard) = self.remote.sub_outcomes.lock() {
@@ -603,6 +608,18 @@ impl Sessions {
             .lock()
             .expect("remote socket_path mutex poisoned") = Some(socket_path);
         self.install_remote_hub(hub);
+        let pending = std::mem::take(&mut self.remote.pending_attaches);
+        for req in pending {
+            if !self.live.contains_key(&req.id) {
+                if let Err(err) = self.enqueue_mux_attach(req.clone()) {
+                    self.pending_news.push(News::RemoteAttachFailed {
+                        id: req.id,
+                        error: err,
+                        restored: req.restored,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -699,6 +716,7 @@ impl Sessions {
                     }
                     // Arm directory watch BEFORE dialing so a concurrent bind stays queued.
                     watcher.arm();
+                    let sock_sig = path_signature(&current_path);
                     match connect_mux_socket(
                         &Target::socket(&current_path),
                         options.clone(),
@@ -729,9 +747,28 @@ impl Sessions {
                         }
                     }
 
-                    match watcher.wait() {
-                        WatchEvent::Closed => break,
-                        WatchEvent::Woken | WatchEvent::Changed => {}
+                    // Sleep in the kernel until `mux.sock` appears/changes or an explicit event
+                    // (`wake`, `network`, `alive`, `retry`, new attach) nudges us. On platforms
+                    // whose directory watch has no child filename (macOS kqueue), ignore sibling
+                    // bus-dir churn while `mux.sock` itself is still absent.
+                    loop {
+                        match watcher.wait() {
+                            WatchEvent::Closed => {
+                                if let Ok(mut guard) = watch_wake_slot.lock() {
+                                    *guard = None;
+                                }
+                                watching.store(false, Ordering::Release);
+                                return;
+                            }
+                            WatchEvent::Woken => break,
+                            WatchEvent::Changed => {
+                                if sock_sig.is_none() && path_signature(&current_path).is_none() {
+                                    watcher.arm();
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
                 if let Ok(mut guard) = watch_wake_slot.lock() {

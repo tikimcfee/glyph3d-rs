@@ -140,7 +140,10 @@ pub(crate) struct SocketWatcher {
     inotify_fd: OwnedFd,
     wake_r: OwnedFd,
     socket_dir_target: PathBuf,
+    socket_name: Option<Vec<u8>>,
     extra_file: Option<PathBuf>,
+    extra_file_name: Option<Vec<u8>>,
+    extra_in_socket_dir: bool,
     /// Deduplicated watched directories (`(path, wd)`): Linux `inotify_add_watch` returns the
     /// same `wd` for identical paths, so keeping one deduplicated list avoids double-watching or
     /// removing a shared `wd`.
@@ -162,11 +165,22 @@ impl SocketWatcher {
         let inotify_fd = OwnedFd(fd);
         let (wake_r, wake) = make_wake_pipe()?;
         let socket_dir_target = target_dir_of(&socket_path);
+        let socket_name = socket_path.file_name().map(|n| n.as_bytes().to_vec());
+        let extra_file_name = extra_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.as_bytes().to_vec());
+        let extra_in_socket_dir = extra_file
+            .as_ref()
+            .is_some_and(|p| target_dir_of(p) == socket_dir_target);
         let mut watcher = Self {
             inotify_fd,
             wake_r,
             socket_dir_target,
+            socket_name,
             extra_file,
+            extra_file_name,
+            extra_in_socket_dir,
             dir_watches: Vec::new(),
             extra_file_watch: None,
         };
@@ -277,14 +291,36 @@ impl SocketWatcher {
                 return WatchEvent::Woken;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.drain_inotify();
-                return WatchEvent::Changed;
+                if self.drain_inotify() {
+                    return WatchEvent::Changed;
+                }
+                // Only unrelated sibling files changed in the directory (e.g. `bus.log` or
+                // `bus.sock` beside `mux.sock`): re-arm any dropped watches and keep sleeping.
+                self.arm();
             }
         }
     }
 
-    fn drain_inotify(&mut self) {
+    fn drain_inotify(&mut self) -> bool {
         let mut buf = [0u8; 4096];
+        let socket_dir_wd = self
+            .dir_watches
+            .iter()
+            .find(|(p, _)| *p == self.socket_dir_target)
+            .map(|(_, wd)| *wd);
+        let extra_dir_wd = self
+            .extra_file
+            .as_ref()
+            .filter(|_| !self.extra_in_socket_dir)
+            .and_then(|p| {
+                let target = target_dir_of(p);
+                self.dir_watches
+                    .iter()
+                    .find(|(dir, _)| *dir == target)
+                    .map(|(_, wd)| *wd)
+            });
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        let mut relevant = false;
         loop {
             // SAFETY: `inotify_fd` is non-blocking and `buf` is writable.
             let n = unsafe {
@@ -299,6 +335,47 @@ impl SocketWatcher {
                     continue;
                 }
                 break;
+            }
+            let len = n as usize;
+            let mut offset = 0usize;
+            while offset + hdr_size <= len {
+                // SAFETY: `offset + hdr_size <= len` and `read_unaligned` has no alignment requirement.
+                let ev: libc::inotify_event = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::inotify_event>())
+                };
+                let name_len = ev.len as usize;
+                let next_offset = offset.saturating_add(hdr_size).saturating_add(name_len);
+                if next_offset > len {
+                    relevant = true;
+                    break;
+                }
+                let name = if name_len > 0 {
+                    let raw = &buf[offset + hdr_size..next_offset];
+                    raw.split(|&b| b == 0).next().unwrap_or(&[])
+                } else {
+                    &[]
+                };
+                if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
+                    != 0
+                {
+                    relevant = true;
+                } else if Some(ev.wd) == socket_dir_wd && !name.is_empty() {
+                    if self.socket_name.as_deref() == Some(name)
+                        || (self.extra_in_socket_dir
+                            && self.extra_file_name.as_deref() == Some(name))
+                    {
+                        relevant = true;
+                    }
+                } else if Some(ev.wd) == extra_dir_wd && !name.is_empty() {
+                    if self.extra_file_name.as_deref() == Some(name) {
+                        relevant = true;
+                    }
+                } else {
+                    // Event on `extra_file_watch` itself or an ancestor directory while waiting
+                    // for `socket_dir_target` to be created.
+                    relevant = true;
+                }
+                offset = next_offset;
             }
         }
         // Drop watches on deleted paths so the next `arm()` re-attaches cleanly.
@@ -316,6 +393,7 @@ impl SocketWatcher {
                 self.extra_file_watch = None;
             }
         }
+        relevant
     }
 }
 
@@ -633,6 +711,52 @@ mod tests {
         );
 
         // 4. Dropping the last `WatchWake` closes the pipe and exits the watcher cleanly.
+        drop(wake);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Closed
+        );
+        handle.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fs_watch_ignores_unrelated_sibling_files_in_socket_dir() {
+        let dir = TmpDir::new("sibling-filter");
+        let sock = dir.0.join("mux.sock");
+        let unrelated = dir.0.join("bus.log");
+
+        let (mut watcher, wake) = SocketWatcher::new(sock.clone(), None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || loop {
+            watcher.arm();
+            let ev = watcher.wait();
+            let stop = ev == WatchEvent::Closed;
+            let _ = tx.send(ev);
+            if stop {
+                break;
+            }
+        });
+
+        // Creating, modifying, and deleting sibling files beside `mux.sock` must NOT wake
+        // `SocketWatcher::wait()`, so bus log churn never triggers spurious dials.
+        fs::write(&unrelated, b"line 1\n").unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        // Prove the watcher processed those events silently by triggering an explicit wake
+        // afterwards: `Woken` arrives first (zero `Changed` events queued ahead of it!).
+        wake.trigger();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Woken
+        );
+
+        // Creating the target `mux.sock` itself MUST wake with `Changed` immediately.
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Changed
+        );
+
         drop(wake);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),

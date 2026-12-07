@@ -2717,10 +2717,8 @@ impl WallCore {
             None
         } else if let Some(pos) = self.pending_named_spawns.iter().position(|(k, _)| k == &id) {
             self.pending_named_spawns.remove(pos).map(|(_, p)| p)
-        } else if let Some(anon) = self.pending_spawns.pop_front() {
-            Some(anon)
         } else {
-            self.pending_named_spawns.pop_front().map(|(_, p)| p)
+            self.pending_spawns.pop_front()
         };
         let track_flow = pending
             .as_ref()

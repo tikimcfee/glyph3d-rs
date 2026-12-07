@@ -1760,9 +1760,10 @@ mod tests {
             }),
             "",
         );
-        // `gate` is attached from another host: the wall asks for a terminal
-        // (no process runs here), and the one that appears is its attach terminal.
+        // `gate` is attached from another host: simulate an unlinked-host SSH fallback
+        // rekeying the pending attach onto a local shell `t9`.
         assert!(wall.run("wall.attach gate@far-host").text.starts_with("OK"));
+        wall.rekey_pending_spawn("far-host/agents/agent-gate", "t9");
         wall.terminal_appeared(TerminalAppeared::new("t9", 100, 30));
         let _ = wall.drain_effects();
         assert_eq!(wall.store().attached("t9"), Some("gate@far-host"));

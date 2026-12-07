@@ -290,6 +290,17 @@ pub struct FleetHostGroup {
     pub agents: Vec<FleetHostAgent>,
 }
 
+/// Per-host reachability and error summary inside a [`FleetSnapshot`] (present even when the host
+/// currently has zero agents).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FleetHostStatus {
+    pub host: String,
+    #[serde(default = "default_true")]
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Published fleet snapshot projected from [`agent_manage::View`] (matching
 /// `wall_core::bus::AgentsSnapshot`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -302,6 +313,8 @@ pub struct FleetSnapshot {
     pub dirs: Vec<String>,
     #[serde(default)]
     pub agents: Vec<FleetAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<FleetHostStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_hosts: Vec<FleetHostError>,
 }
@@ -527,16 +540,25 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
     let local_host = local_host_of(view);
     let mut list: Vec<FleetAgent> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
+    let mut hosts: Vec<FleetHostStatus> = Vec::new();
     let mut unreachable_hosts: Vec<FleetHostError> = Vec::new();
 
     for hv in &view.hosts {
         if !filter.includes(&hv.host, local_host) {
             continue;
         }
+        let host_err = opt_non_empty(&hv.error);
+        if !hv.host.is_empty() {
+            hosts.push(FleetHostStatus {
+                host: hv.host.clone(),
+                reachable: hv.reachable,
+                error: host_err.clone(),
+            });
+        }
         if !hv.reachable {
             unreachable_hosts.push(FleetHostError {
                 host: hv.host.clone(),
-                error: opt_non_empty(&hv.error),
+                error: host_err.clone(),
             });
         }
         if !hv.data.dir.is_empty() && !dirs.contains(&hv.data.dir) {
@@ -548,7 +570,6 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
             .filter(|s| !s.session_id.is_empty() && !s.model.is_empty())
             .map(|s| (s.session_id.as_str(), s.model.as_str()))
             .collect();
-        let host_err = opt_non_empty(&hv.error);
         for a in &hv.agents {
             if a.name.is_empty() {
                 continue;
@@ -582,6 +603,7 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
             .then_with(|| x.host.cmp(&y.host))
     });
     dirs.sort();
+    hosts.sort_by(|a, b| a.host.cmp(&b.host));
     unreachable_hosts.sort_by(|a, b| a.host.cmp(&b.host));
 
     FleetSnapshot {
@@ -589,6 +611,7 @@ pub fn view_to_fleet_snapshot(view: &View, filter: &HostFilter, gen: u64) -> Fle
         host: opt_non_empty(local_host),
         dirs,
         agents: list,
+        hosts,
         unreachable_hosts,
     }
 }
