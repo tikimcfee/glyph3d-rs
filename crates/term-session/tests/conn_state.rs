@@ -7916,17 +7916,26 @@ fn offline_watch_resubscribe_and_read_only_recall_refusal_clear_cached_lease() {
                 .is_some_and(|l| l.lease == "lease-race-ro")
     }));
 
-    // Drop gen-1 mux so both panels enter BusDown and preserve `prev_lease`.
+    // Drop gen-1 mux and unlink `mux.sock` BEFORE waiting for `BusDropped`, so `SocketWatcher` is
+    // already watching the empty path when gen-2 binds `mux.sock`.
     let _ = drop1_tx.send(());
+    let _ = std::fs::remove_file(&mux_sock);
     let _ = mux1.join();
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
-        !sessions
-            .conn_state(tid_off)
-            .is_some_and(PanelConnState::is_live)
-            && !sessions
-                .conn_state(tid_race)
-                .is_some_and(PanelConnState::is_live)
+        matches!(
+            sessions.conn_state(tid_off),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        ) && matches!(
+            sessions.conn_state(tid_race),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
     }));
 
     // Gen 2:
@@ -7936,7 +7945,6 @@ fn offline_watch_resubscribe_and_read_only_recall_refusal_clear_cached_lease() {
     // - `t-race-ro` subscribes as live `Attach`, dispatches recall `take`, and receives
     //   `code: "read_only"` with NO separate `EVENT role watch`: `AsyncCmd::Take` must still
     //   clear `cached_lease`.
-    let _ = std::fs::remove_file(&mux_sock);
     let listener2 = UnixListener::bind(&mux_sock).unwrap();
     let takes_srv = Arc::clone(&recorded_gen2_takes);
     let mux2 = thread::spawn(move || {

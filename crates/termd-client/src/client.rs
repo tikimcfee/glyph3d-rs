@@ -5460,8 +5460,12 @@ mod tests {
                 .unwrap();
             }
 
-            // 3. Planned restart: reconnect MUST subscribe as `watch` (proving `not_owner` never
-            //    promoted `tracked.role` to `attach`).
+            // 3. Wait for `ping` barrier (so the client checks `handle_role_seq` before restart),
+            //    then trigger planned restart: reconnect MUST subscribe as `watch` (proving
+            //    `not_owner` never promoted `tracked.role` to `attach`).
+            let f_gate = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v_gate: serde_json::Value = serde_json::from_slice(&f_gate.payload).unwrap();
+            assert_eq!(v_gate["op"], "ping");
             s1.write_all(&frame::encode_json(
                 ty::ERROR,
                 0,
@@ -5534,6 +5538,10 @@ mod tests {
         assert!(err.is_code(code::NOT_OWNER));
         assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
         assert_eq!(client.handle_role_seq(sub.handle), seq_at_watch);
+
+        // Trigger the planned restart now that `handle_role_seq` has been verified.
+        let err = client.ping().unwrap_err();
+        assert!(matches!(err, Error::Disconnected { restart: true, .. }));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
