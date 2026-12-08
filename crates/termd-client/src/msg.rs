@@ -51,6 +51,8 @@ pub mod code {
     pub const NO_DESCRIPTORS: &str = "no_descriptors";
     /// Remote bridge / screen relay could not reach the target host or handle is not live.
     pub const UNAVAILABLE: &str = "unavailable";
+    /// Remote bridge / screen relay hit a transient failure on a live handle (retry or resubscribe).
+    pub const FAILED: &str = "failed";
     /// Mux bridge target host is not linked on the bus.
     pub const NO_HOST: &str = "no_host";
     /// Remote host refused to serve the requested namespace.

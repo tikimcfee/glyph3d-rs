@@ -5090,9 +5090,18 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
                             .unwrap();
                         }
                     } else {
-                        // Second repaint races a transient non-live handle (`unavailable`): must
-                        // NOT trigger a resubscribe or latch `repaint_unsupported`; link recovery
-                        // `EVENT link live` + `REPAINT` restores it cleanly.
+                        // Second repaint races a non-live handle (`EVENT link reconnecting`
+                        // precedes `REPLY unavailable` in wire order, matching `screen_mux`):
+                        // must NOT trigger a resubscribe or latch `repaint_unsupported`; link
+                        // recovery `EVENT link live` + `REPAINT` restores it cleanly.
+                        send_link(
+                            &mut s,
+                            handle,
+                            serde_json::json!({
+                                "ev": "link", "state": "reconnecting", "reason": "host_offline",
+                                "host": "peer-a", "ns": "rs-wall", "terminal": "t1"
+                            }),
+                        );
                         s.write_all(&frame::encode_json(
                             ty::REPLY,
                             0,
@@ -5102,14 +5111,6 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
                             }),
                         ))
                         .unwrap();
-                        send_link(
-                            &mut s,
-                            handle,
-                            serde_json::json!({
-                                "ev": "link", "state": "reconnecting", "reason": "host_offline",
-                                "host": "peer-a", "ns": "rs-wall", "terminal": "t1"
-                            }),
-                        );
                         send_link(
                             &mut s,
                             handle,
@@ -5824,6 +5825,1197 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
     assert!(
         sessions.cached_lease(tid_hid).is_none(),
         "hidden panel must not retain a stale cached lease after bus restart"
+    );
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn release_non_not_owner_wire_errors_clear_cached_lease_and_respect_transient_flag() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("relerr");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let release_calls_srv = Arc::clone(&release_calls);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "inst-relerr",
+            1,
+            &[
+                "raw",
+                "take_if_vacant",
+                "release",
+                "transient_take",
+                "lease_recall",
+            ],
+        );
+        let mut take_seq = 0usize;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 11, "role": "attach", "seq": 1, "cols": 80, "rows": 24
+                        }),
+                    );
+                    send_repaint(&mut s, 11, 80, 24, b"RELERR-INIT");
+                }
+                Some("take") => {
+                    take_seq += 1;
+                    let lease = format!("L-{take_seq}");
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 60, "rows": 20, "transient": true,
+                            "generation": 1, "lease": lease
+                        }),
+                    );
+                }
+                Some("release") => {
+                    let n = release_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    match n {
+                        1 => {
+                            // `too_large`: rejected without demoting -> must clear `cached_lease`
+                            // while preserving `transient_own = true`.
+                            s.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &serde_json::json!({
+                                    "req": req, "ok": false,
+                                    "error": {"code": "too_large", "message": "restore too large"}
+                                }),
+                            ))
+                            .unwrap();
+                        }
+                        2 => {
+                            // `unsupported`: non-`too_large`/`busy` wire error -> must clear both
+                            // `cached_lease` and `transient_own`.
+                            s.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &serde_json::json!({
+                                    "req": req, "ok": false,
+                                    "error": {"code": "unsupported", "message": "release unsupported"}
+                                }),
+                            ))
+                            .unwrap();
+                        }
+                        _ => {
+                            // Round-4 `release-fail-close`: `EVENT role attach` precedes
+                            // `REPLY(release, err=unavailable)` in one burst -> must clear
+                            // `cached_lease`/`transient_own` AND still apply `EVENT role attach`.
+                            let mut burst = frame::encode_json(
+                                ty::EVENT,
+                                11,
+                                &serde_json::json!({"ev": "role", "role": "attach"}),
+                            );
+                            burst.extend_from_slice(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &serde_json::json!({
+                                    "req": req, "ok": false,
+                                    "error": {"code": "unavailable", "message": "restore failed"}
+                                }),
+                            ));
+                            s.write_all(&burst).unwrap();
+                        }
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let hub = SessionHub::connect_with(&Target::socket(&sock), HubOptions::default(), wake.waker())
+        .unwrap();
+    let mut sess = hub
+        .attach_with_options(&Subscribe::raw("t1", Role::Attach))
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        screen_text(sess.screen()).contains("RELERR-INIT")
+    }));
+
+    // 1. `too_large` via async `send_release`: clears `cached_lease`, preserves `transient_own`.
+    sess.send_take(TakeOptions {
+        size: Some((60, 20)),
+        transient: true,
+        ..TakeOptions::default()
+    });
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        sess.role() == Role::Own
+            && sess.is_transient_owner()
+            && sess.cached_lease().map(|l| l.lease.as_str()) == Some("L-1")
+    }));
+    sess.send_release(Some((200, 80)));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        release_calls.load(Ordering::Acquire) == 1 && sess.cached_lease().is_none()
+    }));
+    assert_eq!(sess.role(), Role::Own);
+    assert!(
+        sess.is_transient_owner(),
+        "too_large release refusal must preserve transient_own so owner is not escalated"
+    );
+
+    // 2. `unsupported` via sync `release`: clears both `cached_lease` and `transient_own`.
+    let _ = sess
+        .take(&TakeOptions {
+            size: Some((60, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        })
+        .unwrap();
+    assert_eq!(sess.cached_lease().map(|l| l.lease.as_str()), Some("L-2"));
+    assert!(sess.is_transient_owner());
+    let err = sess.release(None).unwrap_err();
+    assert!(err.is_code(code::UNSUPPORTED));
+    assert!(
+        sess.cached_lease().is_none(),
+        "non-not_owner wire error on release must clear cached_lease"
+    );
+    assert!(
+        !sess.is_transient_owner(),
+        "unsupported wire error on release must clear transient_own"
+    );
+
+    // 3. `EVENT role attach` followed by `REPLY(release, err=unavailable)`: must apply demotion
+    //    even if `release` error runs before the worker drains `Event::Role`.
+    let _ = sess
+        .take(&TakeOptions {
+            size: Some((60, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        })
+        .unwrap();
+    assert_eq!(sess.cached_lease().map(|l| l.lease.as_str()), Some("L-3"));
+    let err = sess.release(None).unwrap_err();
+    assert!(err.is_code(code::UNAVAILABLE));
+    assert!(sess.cached_lease().is_none());
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        sess.role() == Role::Attach && !sess.is_transient_owner() && sess.cached_lease().is_none()
+    }));
+
+    drop(sess);
+    drop(hub);
+    let _ = server.join();
+}
+
+#[test]
+fn queued_older_role_attach_never_clobbers_newer_take_reply() {
+    let scratch = ScratchDir::new("revrace");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "inst-revrace",
+            1,
+            &["raw", "take_if_vacant", "release", "transient_take"],
+        );
+        let mut round = 0u64;
+        let heavy_chunk = vec![b'X'; 8192];
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 12, "role": "attach", "seq": 1, "cols": 80, "rows": 24
+                        }),
+                    );
+                    send_repaint(&mut s, 12, 80, 24, b"REVRACE-INIT");
+                }
+                Some("take") => {
+                    round += 1;
+                    // Write heavy output + older `EVENT role attach` + newer `REPLY(take ok)` +
+                    // FIFO title barrier in a single burst so the worker thread is still busy
+                    // feeding output when `take` writes `Role::Own`, then drains the older
+                    // `EVENT role attach` afterwards.
+                    let mut burst = Vec::new();
+                    for chunk_idx in 0..8u64 {
+                        burst.extend_from_slice(&frame::encode_output(
+                            12,
+                            round * 100 + chunk_idx,
+                            &heavy_chunk,
+                        ));
+                    }
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::EVENT,
+                        12,
+                        &serde_json::json!({"ev": "role", "role": "attach", "reason": "taken"}),
+                    ));
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": true, "role": "own",
+                            "cols": 60, "rows": 20, "transient": true,
+                            "generation": 1, "lease": format!("L-REV-{round}")
+                        }),
+                    ));
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::EVENT,
+                        12,
+                        &serde_json::json!({"ev": "title", "title": format!("REV-DONE-{round}")}),
+                    ));
+                    s.write_all(&burst).unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let hub = SessionHub::connect_with(&Target::socket(&sock), HubOptions::default(), wake.waker())
+        .unwrap();
+    let mut sess = hub
+        .attach_with_options(&Subscribe::raw("t1", Role::Attach))
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        screen_text(sess.screen()).contains("REVRACE-INIT")
+    }));
+
+    for round in 1..=6u64 {
+        let opts = TakeOptions {
+            size: Some((60, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        };
+        if round % 2 == 1 {
+            let reply = sess.take(&opts).unwrap();
+            assert_eq!(reply.role, Role::Own);
+        } else {
+            sess.send_take(opts);
+        }
+        let marker = format!("REV-DONE-{round}");
+        let expected_lease = format!("L-REV-{round}");
+        assert!(wake.wait_until(Duration::from_secs(5), || {
+            sess.pump();
+            sess.osc_title() == marker
+        }));
+        // After the worker drained the older `EVENT role attach` AND the FIFO title barrier,
+        // the newer `REPLY(take ok)` must still be intact.
+        assert_eq!(
+            sess.role(),
+            Role::Own,
+            "older queued Event::Role(Attach) clobbered newer take reply on round {round}"
+        );
+        assert!(sess.is_transient_owner());
+        assert_eq!(
+            sess.cached_lease().map(|l| l.lease.as_str()),
+            Some(expected_lease.as_str())
+        );
+    }
+
+    drop(sess);
+    drop(hub);
+    let _ = server.join();
+}
+
+#[test]
+fn local_primary_refused_repaint_unsubscribes_first_and_never_feeds_pre_gap_vt() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("locref");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let already_sub_hits = Arc::new(AtomicUsize::new(0));
+    let already_sub_srv = Arc::clone(&already_sub_hits);
+    let unsub_count = Arc::new(AtomicUsize::new(0));
+    let unsub_srv = Arc::clone(&unsub_count);
+    let sub_roles = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sub_roles_srv = Arc::clone(&sub_roles);
+    let repaint_calls = Arc::new(AtomicUsize::new(0));
+    let repaint_calls_srv = Arc::clone(&repaint_calls);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "inst-locref",
+            1,
+            &["raw", "take_if_vacant", "release", "transient_take"],
+        );
+        // Enforce `g3d-termd` PROTOCOL.md single-subscription-per-terminal-per-connection rule.
+        let mut active_by_id: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let mut id_by_handle: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut next_handle = 30u32;
+
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    let id = v["id"].as_str().unwrap_or("").to_owned();
+                    let role = v["role"].as_str().unwrap_or("attach").to_owned();
+                    sub_roles_srv
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), role.clone()));
+                    if active_by_id.contains_key(&id) {
+                        already_sub_srv.fetch_add(1, Ordering::AcqRel);
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "already_subscribed", "message": "already subscribed"}
+                            }),
+                        ))
+                        .unwrap();
+                        continue;
+                    }
+                    next_handle += 1;
+                    let h = next_handle;
+                    active_by_id.insert(id.clone(), h);
+                    id_by_handle.insert(h, id.clone());
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": h, "role": role, "seq": 1, "cols": 80, "rows": 24
+                        }),
+                    );
+                    if h == 31 {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-BEFORE-HIDE");
+                        if step_rx.recv().ok() == Some("send_hidden_output") {
+                            s.write_all(&frame::encode_output(h, 2, b"\r\nHIDDEN-SKIPPED"))
+                                .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                h,
+                                &serde_json::json!({"ev": "title", "title": "LOC-HIDDEN-DONE"}),
+                            ))
+                            .unwrap();
+                        }
+                    } else {
+                        send_repaint(&mut s, h, 80, 24, b"LOCAL-CLEAN-REPAINT");
+                        s.write_all(&frame::encode_output(h, 10, b"\r\nLOCAL-LIVE-AFTER"))
+                            .unwrap();
+                        if step_rx.recv().ok() == Some("send_second_hidden") {
+                            s.write_all(&frame::encode_output(h, 11, b"\r\nSECOND-HIDDEN-LIVE"))
+                                .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                h,
+                                &serde_json::json!({"ev": "title", "title": "LOC-HIDDEN-2-DONE"}),
+                            ))
+                            .unwrap();
+                        }
+                    }
+                }
+                Some("unsubscribe") => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    if let Some(id) = id_by_handle.remove(&h) {
+                        active_by_id.remove(&id);
+                    }
+                    unsub_srv.fetch_add(1, Ordering::AcqRel);
+                    send_reply(&mut s, req, serde_json::json!({}));
+                }
+                Some("repaint") => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    repaint_calls_srv.fetch_add(1, Ordering::AcqRel);
+                    // Refuse `repaint` AND immediately push post-gap output on the old handle
+                    // before unsubscribe arrives: the old handle MUST stay paused (never feeding
+                    // `POST-GAP-CORRUPT` into the pre-gap `Vt`).
+                    let mut burst = frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": false,
+                            "error": {"code": "unsupported", "message": "repaint unsupported"}
+                        }),
+                    );
+                    burst.extend_from_slice(&frame::encode_output(h, 3, b"\r\nPOST-GAP-CORRUPT"));
+                    s.write_all(&burst).unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions =
+        Sessions::open_with(&Target::socket(&sock), HubOptions::default(), wake.waker()).unwrap();
+    let _ = sessions.adopt("t1").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("LOCAL-BEFORE-HIDE"))
+    }));
+
+    sessions.set_panel_visible("t1", false);
+    step_tx.send("send_hidden_output").unwrap();
+    let mut saw_hidden_done = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == "t1" && title == "LOC-HIDDEN-DONE"),
+        ) {
+            saw_hidden_done = true;
+        }
+        saw_hidden_done
+    }));
+
+    // Show: `repaint` is refused -> old handle must NEVER feed `POST-GAP-CORRUPT` into pre-gap Vt;
+    // `Sessions::pump` synchronously unsubscribes handle 31 BEFORE subscribing handle 32!
+    let mut saw_corrupt = false;
+    sessions.set_panel_visible("t1", true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        if let Some(scr) = sessions.screen("t1") {
+            let txt = screen_text(scr);
+            if txt.contains("POST-GAP-CORRUPT") {
+                saw_corrupt = true;
+            }
+            txt.contains("LOCAL-CLEAN-REPAINT") && txt.contains("LOCAL-LIVE-AFTER")
+        } else {
+            false
+        }
+    }));
+    assert!(
+        !saw_corrupt,
+        "post-gap output must never be fed into the pre-gap Vt while resubscribe is pending"
+    );
+    assert_eq!(
+        already_sub_hits.load(Ordering::Acquire),
+        0,
+        "local Primary resubscribe must unsubscribe old handle synchronously before re-subscribing"
+    );
+    assert_eq!(unsub_count.load(Ordering::Acquire), 1);
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+
+    // Second hide/show inherits `repaint_unsupported`: feeds silently while hidden and flushes on
+    // show with ZERO further `repaint` or resubscribe.
+    sessions.set_panel_visible("t1", false);
+    step_tx.send("send_second_hidden").unwrap();
+    let mut saw_hidden_2 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(n, News::Title { id, title } if id == "t1" && title == "LOC-HIDDEN-2-DONE")
+        }) {
+            saw_hidden_2 = true;
+        }
+        saw_hidden_2
+    }));
+    sessions.set_panel_visible("t1", true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("SECOND-HIDDEN-LIVE"))
+    }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+    assert_eq!(sub_roles.lock().unwrap().len(), 2);
+
+    drop(sessions);
+    let _ = server.join();
+}
+
+#[test]
+fn local_extra_transient_lessee_refused_repaint_never_escalates_to_durable_own() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("loctr");
+    let primary_sock = scratch.socket("primary.sock");
+    let extra_sock = scratch.socket("agents.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let listener = UnixListener::bind(&extra_sock).unwrap();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let already_sub_hits = Arc::new(AtomicUsize::new(0));
+    let already_sub_srv = Arc::clone(&already_sub_hits);
+    let sub_roles = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sub_roles_srv = Arc::clone(&sub_roles);
+
+    let extra_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "inst-extra-tr",
+            1,
+            &[
+                "raw",
+                "take_if_vacant",
+                "release",
+                "transient_take",
+                "lease_recall",
+            ],
+        );
+        let mut active_handle: Option<u32> = None;
+        let mut next_h = 50u32;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("list") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"terminals": [{"id": "agent-a1", "cols": 80, "rows": 24}]}),
+                    );
+                }
+                Some("subscribe") => {
+                    let role = v["role"].as_str().unwrap_or("attach").to_owned();
+                    sub_roles_srv.lock().unwrap().push(role.clone());
+                    if active_handle.is_some() {
+                        already_sub_srv.fetch_add(1, Ordering::AcqRel);
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "already_subscribed", "message": "already subscribed"}
+                            }),
+                        ))
+                        .unwrap();
+                        continue;
+                    }
+                    next_h += 1;
+                    let h = next_h;
+                    active_handle = Some(h);
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": h, "role": role, "seq": 1, "cols": 80, "rows": 24
+                        }),
+                    );
+                    let banner = if h == 51 {
+                        b"EXTRA-INIT".as_slice()
+                    } else {
+                        b"EXTRA-RESUB-ATTACH".as_slice()
+                    };
+                    send_repaint(&mut s, h, 80, 24, banner);
+                }
+                Some("unsubscribe") => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    if active_handle == Some(h) {
+                        active_handle = None;
+                    }
+                    send_reply(&mut s, req, serde_json::json!({}));
+                }
+                Some("take") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 60, "rows": 20, "transient": true,
+                            "generation": 1, "lease": "L-EX-1"
+                        }),
+                    );
+                }
+                Some("release") => {
+                    // Refuse release with `too_large` so the handle stays a transient lessee while
+                    // hidden (testing that resubscribe never escalates it to durable `Role::Own`).
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": false,
+                            "error": {"code": "too_large", "message": "restore refused"}
+                        }),
+                    ))
+                    .unwrap();
+                    if step_rx.recv().ok() == Some("send_hidden_out") {
+                        let h = active_handle.unwrap();
+                        s.write_all(&frame::encode_output(h, 2, b"\r\nEXTRA-SKIPPED"))
+                            .unwrap();
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "title", "title": "EX-HID-DONE"}),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("repaint") => {
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": false,
+                            "error": {"code": "busy", "message": "repaint busy"}
+                        }),
+                    ))
+                    .unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_targets(
+        &Target::socket(&primary_sock),
+        &[("agents".to_owned(), Target::socket(&extra_sock))],
+        wake.waker(),
+    )
+    .unwrap();
+    let wid = "gx-a1";
+    let _ = sessions.adopt(wid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid)
+            .is_some_and(|s| screen_text(s).contains("EXTRA-INIT"))
+    }));
+
+    // Take a transient lease on `agents/a1`, then hide (release returns `too_large`, so it stays
+    // transient owner with cleared lease!).
+    sessions.take(
+        wid,
+        TakeOptions {
+            size: Some((60, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_transient_owner(wid) && sessions.cached_lease(wid).is_some()
+    }));
+
+    sessions.set_panel_visible(wid, false);
+    step_tx.send("send_hidden_out").unwrap();
+    let mut saw_hid = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news
+            .iter()
+            .any(|n| matches!(n, News::Title { id, title } if id == wid && title == "EX-HID-DONE"))
+        {
+            saw_hid = true;
+        }
+        saw_hid && sessions.cached_lease(wid).is_none()
+    }));
+    assert!(sessions.is_transient_owner(wid));
+
+    // Show -> `repaint` returns `busy` -> resubscribe must unsubscribe first (zero
+    // `already_subscribed`) AND re-subscribe as `role: "attach"` (never escalating to durable Own!).
+    sessions.set_panel_visible(wid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid)
+            .is_some_and(|s| screen_text(s).contains("EXTRA-RESUB-ATTACH"))
+    }));
+    assert_eq!(already_sub_hits.load(Ordering::Acquire), 0);
+    assert_eq!(
+        sub_roles.lock().unwrap().as_slice(),
+        &["attach".to_owned(), "attach".to_owned()],
+        "transient lessee resubscribe must never escalate to durable Role::Own"
+    );
+    assert_eq!(sessions.role(wid), Some(Role::Attach));
+
+    drop(sessions);
+    let _ = extra_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn mux_live_repaint_failed_and_unavailable_resubscribe_without_latching_unsupported() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("muxfl");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let sub_count = Arc::new(AtomicUsize::new(0));
+    let sub_count_srv = Arc::clone(&sub_count);
+    let repaint_calls = Arc::new(AtomicUsize::new(0));
+    let repaint_calls_srv = Arc::clone(&repaint_calls);
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-fl", 1, &["mux", "release", "repaint"]);
+        let mut next_h = 80u32;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    let n = sub_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    next_h += 1;
+                    let h = next_h;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24,
+                            "generation": 1
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        h,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1", "generation": 1
+                        }),
+                    );
+                    let banner = match n {
+                        1 => "INIT-SUB-1",
+                        2 => "RECOVERED-LIVE-UNAVAIL",
+                        _ => "RECOVERED-LIVE-FAILED",
+                    };
+                    send_repaint(&mut s, h, 80, 24, banner.as_bytes());
+                    let expected = match n {
+                        1 => "hide_1",
+                        2 => "hide_2",
+                        _ => "hide_3",
+                    };
+                    if step_rx.recv().ok() == Some(expected) {
+                        s.write_all(&frame::encode_output(h, 2, b"\r\nSKIPPED-OUTPUT"))
+                            .unwrap();
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "title", "title": format!("HID-DONE-{n}")}),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("repaint") => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    let n = repaint_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    match n {
+                        1 => {
+                            // Transient `unavailable` on a STILL-LIVE handle (no `EVENT link`
+                            // transition): must resubscribe without unfreezing pre-gap `Vt` and
+                            // WITHOUT latching `repaint_unsupported`.
+                            let mut burst = frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &serde_json::json!({
+                                    "req": req, "ok": false,
+                                    "error": {"code": "unavailable", "message": "transient bus timeout"}
+                                }),
+                            );
+                            burst.extend_from_slice(&frame::encode_output(
+                                h,
+                                3,
+                                b"\r\nPRE-GAP-LEAK-1",
+                            ));
+                            s.write_all(&burst).unwrap();
+                        }
+                        2 => {
+                            // Transient `failed` on a live handle: must resubscribe without
+                            // unfreezing pre-gap `Vt` and WITHOUT latching `repaint_unsupported`.
+                            let mut burst = frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &serde_json::json!({
+                                    "req": req, "ok": false,
+                                    "error": {"code": "failed", "message": "serving host busy"}
+                                }),
+                            );
+                            burst.extend_from_slice(&frame::encode_output(
+                                h,
+                                3,
+                                b"\r\nPRE-GAP-LEAK-2",
+                            ));
+                            s.write_all(&burst).unwrap();
+                        }
+                        _ => {
+                            // Third hide/show still tries `op: "repaint"` and succeeds directly!
+                            send_reply(&mut s, req, serde_json::json!({}));
+                            send_repaint(&mut s, h, 80, 24, b"THIRD-REPAINT-OK");
+                        }
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("INIT-SUB-1"))
+    }));
+
+    // Round 1: `unavailable` while still `Live` -> resubscribes cleanly, never leaks pre-gap Vt.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("hide_1").unwrap();
+    let mut saw_h1 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news
+            .iter()
+            .any(|n| matches!(n, News::Title { id, title } if id == tid && title == "HID-DONE-1"))
+        {
+            saw_h1 = true;
+        }
+        saw_h1
+    }));
+    let mut saw_leak = false;
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        if let Some(scr) = sessions.screen(tid) {
+            let txt = screen_text(scr);
+            if txt.contains("PRE-GAP-LEAK-1") {
+                saw_leak = true;
+            }
+            txt.contains("RECOVERED-LIVE-UNAVAIL")
+        } else {
+            false
+        }
+    }));
+    assert!(
+        !saw_leak,
+        "post-gap output leaked into pre-gap Vt on round 1"
+    );
+    assert_eq!(sub_count.load(Ordering::Acquire), 2);
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+
+    // Round 2: `failed` while `Live` -> still sends `op: "repaint"`, resubscribes cleanly, never
+    // leaks pre-gap Vt.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("hide_2").unwrap();
+    let mut saw_h2 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news
+            .iter()
+            .any(|n| matches!(n, News::Title { id, title } if id == tid && title == "HID-DONE-2"))
+        {
+            saw_h2 = true;
+        }
+        saw_h2
+    }));
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        if let Some(scr) = sessions.screen(tid) {
+            let txt = screen_text(scr);
+            if txt.contains("PRE-GAP-LEAK-2") {
+                saw_leak = true;
+            }
+            txt.contains("RECOVERED-LIVE-FAILED")
+        } else {
+            false
+        }
+    }));
+    assert!(
+        !saw_leak,
+        "post-gap output leaked into pre-gap Vt on round 2"
+    );
+    assert_eq!(sub_count.load(Ordering::Acquire), 3);
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 2);
+
+    // Round 3: `repaint_unsupported` was NEVER latched, so third hide/show uses `op: "repaint"`
+    // directly with zero further resubscribe.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("hide_3").unwrap();
+    let mut saw_h3 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news
+            .iter()
+            .any(|n| matches!(n, News::Title { id, title } if id == tid && title == "HID-DONE-3"))
+        {
+            saw_h3 = true;
+        }
+        saw_h3
+    }));
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("THIRD-REPAINT-OK"))
+    }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 3);
+    assert_eq!(sub_count.load(Ordering::Acquire), 3);
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn hiding_panel_with_armed_pending_recall_immediately_clears_cached_lease() {
+    let scratch = ScratchDir::new("hidrec");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        loop {
+            if drop1_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-hr-1",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 91, "role": "attach", "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 5
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            91,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t1", "generation": 5
+                            }),
+                        );
+                        send_repaint(&mut s, 91, 80, 24, b"HR-GEN1");
+                    }
+                    Some("take") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 64, "rows": 20, "transient": true,
+                                "generation": 5, "lease": "L-ARMED"
+                            }),
+                        );
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock.clone());
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("HR-GEN1"))
+    }));
+
+    sessions.take(
+        tid,
+        TakeOptions {
+            size: Some((64, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.cached_lease(tid).is_some()
+    }));
+
+    // Drop gen-1 mux and bring up gen-2 mux that answers offline (`Reconnecting(HostOffline)`,
+    // no `EVENT link live` yet), so `MuxSubKind::Resubscribe` arms `pending_recall` on the worker.
+    let _ = drop1_tx.send(());
+    let _ = fs::remove_file(&mux_sock);
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-hr-2",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        // Offline subscribe (no cols/rows, no `EVENT link live` yet): stays in
+                        // `Reconnecting(HostOffline)` with `pending_recall` armed and NO further
+                        // wire frames arriving.
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 92, "role": "attach", "seq": 0
+                            }),
+                        );
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                ..
+            })
+        ) && sessions.cached_lease(tid).is_some()
+    }));
+
+    // Hide while `pending_recall` is armed with ZERO further wire events: worker must immediately
+    // publish the cleared `cached_lease` without waiting for any other frame.
+    sessions.set_panel_visible(tid, false);
+    assert!(
+        wake.wait_until(Duration::from_secs(5), || {
+            sessions.pump();
+            sessions.cached_lease(tid).is_none()
+        }),
+        "hiding a panel with armed pending_recall must immediately publish cleared cached_lease"
     );
 
     let _ = drop2_tx.send(());
