@@ -142,6 +142,24 @@ fn send_welcome(sock: &mut UnixStream, instance: &str, generation: u64, mux: boo
     .unwrap();
 }
 
+fn send_welcome_with_features(
+    sock: &mut UnixStream,
+    instance: &str,
+    generation: u64,
+    extra_features: &[&str],
+) {
+    let mux = extra_features.contains(&"mux");
+    let mut welcome = mock_welcome(instance, generation, mux);
+    welcome.proto = [1, 9];
+    for &feat in extra_features {
+        if !welcome.features.iter().any(|f| f == feat) {
+            welcome.features.push(feat.to_owned());
+        }
+    }
+    sock.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+        .unwrap();
+}
+
 fn send_reply(sock: &mut UnixStream, req: u64, mut body: serde_json::Value) {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("req".into(), serde_json::json!(req));
@@ -4980,6 +4998,837 @@ fn remote_mux_non_live_release_release_fail_close_and_resize_refusals() {
 
     drop(sessions);
     let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("muxrep");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+
+    let sub_count = Arc::new(AtomicUsize::new(0));
+    let sub_count_srv = Arc::clone(&sub_count);
+    let repaint_calls = Arc::new(AtomicUsize::new(0));
+    let repaint_calls_srv = Arc::clone(&repaint_calls);
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        // Matches real rmuxai mux (t141): supports per-handle `op: "repaint"` without adding a
+        // separate `"repaint"` token to WELCOME.features.
+        send_welcome_with_features(&mut s, "mux-repaint-ok", 1, &["mux", "take", "release"]);
+        let mut handle = 0u32;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    sub_count_srv.fetch_add(1, Ordering::AcqRel);
+                    handle = 11;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": handle, "role": "attach", "seq": 1,
+                            "cols": 80, "rows": 24, "generation": 1
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        handle,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1", "generation": 1
+                        }),
+                    );
+                    send_repaint(&mut s, handle, 80, 24, b"INIT-VISIBLE");
+                    if step_rx.recv().ok() == Some("send_hidden_1") {
+                        s.write_all(&frame::encode_output(
+                            handle,
+                            2,
+                            b"\r\nDROPPED-WHILE-HIDDEN",
+                        ))
+                        .unwrap();
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            handle,
+                            &serde_json::json!({"ev": "title", "title": "HIDDEN-1-DONE"}),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("repaint") => {
+                    let n = repaint_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        send_reply(&mut s, req, serde_json::json!({}));
+                        send_repaint(&mut s, handle, 96, 30, b"FRESH-MUX-REPAINT-96x30");
+                        s.write_all(&frame::encode_output(handle, 3, b"\r\nPOST-SHOW-OK"))
+                            .unwrap();
+                        if step_rx.recv().ok() == Some("send_hidden_2") {
+                            s.write_all(&frame::encode_output(
+                                handle,
+                                4,
+                                b"\r\nHIDDEN-2-BEFORE-DROP",
+                            ))
+                            .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                handle,
+                                &serde_json::json!({"ev": "title", "title": "HIDDEN-2-DONE"}),
+                            ))
+                            .unwrap();
+                        }
+                    } else {
+                        // Second repaint races a transient non-live handle (`unavailable`): must
+                        // NOT trigger a resubscribe or latch `repaint_unsupported`; link recovery
+                        // `EVENT link live` + `REPAINT` restores it cleanly.
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "unavailable", "message": "terminal handle is not live"}
+                            }),
+                        ))
+                        .unwrap();
+                        send_link(
+                            &mut s,
+                            handle,
+                            serde_json::json!({
+                                "ev": "link", "state": "reconnecting", "reason": "host_offline",
+                                "host": "peer-a", "ns": "rs-wall", "terminal": "t1"
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            handle,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t1", "generation": 1
+                            }),
+                        );
+                        send_repaint(&mut s, handle, 96, 30, b"RECOVERED-AFTER-UNAVAILABLE");
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("INIT-VISIBLE"))
+    }));
+
+    // 1. Hide -> output is skipped while hidden -> show sends `op: "repaint"` -> fresh REPAINT
+    //    and live output arrive with zero resubscribe.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("send_hidden_1").unwrap();
+    let mut saw_t1 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-1-DONE"),
+        ) {
+            saw_t1 = true;
+        }
+        saw_t1
+    }));
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.screen(tid).is_some_and(|s| {
+            let txt = screen_text(s);
+            s.cols == 96
+                && s.rows == 30
+                && txt.contains("FRESH-MUX-REPAINT-96x30")
+                && txt.contains("POST-SHOW-OK")
+        })
+    }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+    assert_eq!(sub_count.load(Ordering::Acquire), 1);
+
+    // 2. Second hide/show where `op: "repaint"` returns `unavailable` (handle briefly non-live):
+    //    recovers via `EVENT link live` + `REPAINT` with zero resubscribe.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("send_hidden_2").unwrap();
+    let mut saw_t2 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-2-DONE"),
+        ) {
+            saw_t2 = true;
+        }
+        saw_t2
+    }));
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("RECOVERED-AFTER-UNAVAILABLE"))
+    }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        sub_count.load(Ordering::Acquire),
+        1,
+        "unavailable reply on non-live repaint must not trigger redundant resubscribe"
+    );
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn refused_repaint_on_panel_shown_recovers_via_resubscribe_and_unfreezes() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("muxref");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+
+    let sub_count = Arc::new(AtomicUsize::new(0));
+    let sub_count_srv = Arc::clone(&sub_count);
+    let repaint_calls = Arc::new(AtomicUsize::new(0));
+    let repaint_calls_srv = Arc::clone(&repaint_calls);
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        // Older mux or older serving host behind mux refuses `op: "repaint"` with `unsupported`.
+        send_welcome_with_features(&mut s, "mux-refuse-repaint", 1, &["mux", "take", "release"]);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    let n = sub_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let active_handle = 20 + n as u32;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": active_handle, "role": "attach", "seq": n,
+                            "cols": 80, "rows": 24, "generation": 1
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        active_handle,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1", "generation": 1
+                        }),
+                    );
+                    let banner = if n == 1 {
+                        b"FIRST-SUB".as_slice()
+                    } else {
+                        b"RESUB-FRESH-REPAINT".as_slice()
+                    };
+                    send_repaint(&mut s, active_handle, 80, 24, banner);
+                    if n == 1 {
+                        // Wait until test hides the panel, then push output + title marker.
+                        if step_rx.recv().ok() == Some("send_hidden_1") {
+                            s.write_all(&frame::encode_output(
+                                active_handle,
+                                2,
+                                b"\r\nDROPPED-WHILE-HIDDEN",
+                            ))
+                            .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                active_handle,
+                                &serde_json::json!({"ev": "title", "title": "HIDDEN-1-SENT"}),
+                            ))
+                            .unwrap();
+                        }
+                    } else if n == 2 {
+                        // After resubscribe recovery, send live output + test a second hide/show
+                        // cycle where `repaint_unsupported` is now latched so no second `repaint`
+                        // RPC is attempted.
+                        s.write_all(&frame::encode_output(
+                            active_handle,
+                            3,
+                            b"\r\nLIVE-AFTER-RESUB",
+                        ))
+                        .unwrap();
+                        if step_rx.recv().ok() == Some("send_hidden_2") {
+                            s.write_all(&frame::encode_output(
+                                active_handle,
+                                4,
+                                b"\r\nSECOND-HIDE-KEPT-FEEDING",
+                            ))
+                            .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                active_handle,
+                                &serde_json::json!({"ev": "title", "title": "HIDDEN-2-SENT"}),
+                            ))
+                            .unwrap();
+                        }
+                    }
+                }
+                Some("repaint") => {
+                    repaint_calls_srv.fetch_add(1, Ordering::AcqRel);
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": false,
+                            "error": {"code": "unsupported", "message": "unsupported op repaint"}
+                        }),
+                    ))
+                    .unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("FIRST-SUB"))
+    }));
+
+    // 1. Hide -> server sends output (skipped because peer advertised `"repaint"`) + title marker.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("send_hidden_1").unwrap();
+    let mut saw_t1 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-1-SENT"),
+        ) {
+            saw_t1 = true;
+        }
+        saw_t1
+    }));
+
+    // 2. Show -> `op: "repaint"` is refused -> `Sessions` resubscribes -> receives fresh REPAINT
+    //    and unfreezes live output!
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.screen(tid).is_some_and(|s| {
+            let txt = screen_text(s);
+            txt.contains("RESUB-FRESH-REPAINT") && txt.contains("LIVE-AFTER-RESUB")
+        })
+    }));
+    assert_eq!(sub_count.load(Ordering::Acquire), 2);
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+
+    // 3. Second hide/show cycle: `repaint_unsupported` stayed latched across resubscribe, so the
+    //    session keeps feeding `Vt` while hidden and makes zero extra `repaint` or `subscribe` RPCs.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("send_hidden_2").unwrap();
+    let mut saw_t2 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-2-SENT"),
+        ) {
+            saw_t2 = true;
+        }
+        saw_t2
+    }));
+    sessions.set_panel_visible(tid, true);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("SECOND-HIDE-KEPT-FEEDING"))
+    }));
+    assert_eq!(sub_count.load(Ordering::Acquire), 2);
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn take_reply_raced_by_role_attach_never_clobbers_session_meta() {
+    let scratch = ScratchDir::new("takerace");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-race", 1, &["mux", "take", "release"]);
+        let mut handle = 0u32;
+        let mut take_round = 0u64;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    handle = 31;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": handle, "role": "attach", "seq": 1,
+                            "cols": 80, "rows": 24, "generation": 1
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        handle,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1", "generation": 1
+                        }),
+                    );
+                    send_repaint(&mut s, handle, 80, 24, b"RACE-READY");
+                }
+                Some("take") => {
+                    take_round += 1;
+                    // Write REPLY(take ok, transient, lease) and immediately-following
+                    // EVENT role attach + EVENT owner in a single write burst so the client's
+                    // reader thread delivers EVENT role attach right alongside the REPLY wake.
+                    let mut burst = frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": true, "role": "own",
+                            "cols": 80, "rows": 24, "transient": true,
+                            "generation": 1, "lease": format!("lease-race-{take_round}")
+                        }),
+                    );
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::EVENT,
+                        handle,
+                        &serde_json::json!({
+                            "ev": "role", "role": "attach", "reason": "taken_by_other"
+                        }),
+                    ));
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::EVENT,
+                        handle,
+                        &serde_json::json!({
+                            "ev": "owner",
+                            "owner": {"conn": 99, "client": "g3d", "transient": false}
+                        }),
+                    ));
+                    burst.extend_from_slice(&frame::encode_json(
+                        ty::EVENT,
+                        handle,
+                        &serde_json::json!({
+                            "ev": "title", "title": format!("ROUND-{take_round}")
+                        }),
+                    ));
+                    s.write_all(&burst).unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("RACE-READY"))
+    }));
+
+    // Run 10 rapid back-to-back rounds of async `take` raced by `EVENT role attach`:
+    // final authoritative state after every round MUST be `Role::Attach` with NO cached lease.
+    for round in 1..=10 {
+        let marker = format!("ROUND-{round}");
+        sessions.take(
+            tid,
+            TakeOptions {
+                size: Some((80, 24)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        );
+        let mut saw_marker = false;
+        assert!(
+            wake.wait_until(Duration::from_secs(5), || {
+                let (_, news) = sessions.pump();
+                if news.iter().any(
+                    |n| matches!(n, News::Title { id, title } if id == tid && *title == marker),
+                ) {
+                    saw_marker = true;
+                }
+                saw_marker && sessions.role(tid) == Some(Role::Attach)
+            }),
+            "round {round} left stale role {:?} or cached lease {:?}",
+            sessions.role(tid),
+            sessions.cached_lease(tid),
+        );
+        assert_eq!(sessions.role(tid), Some(Role::Attach));
+        assert!(
+            sessions.cached_lease(tid).is_none(),
+            "round {round} leaked stale cached_lease after EVENT role attach"
+        );
+    }
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
+    let scratch = ScratchDir::new("muxrec2");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let recorded_gen2_takes = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+
+    // Gen-1 mux: serves `t-vis` and `t-hid`, grants each a transient lease at generation 5.
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut next_h = 40u32;
+        loop {
+            if drop1_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-rec-1",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap().to_owned();
+                        next_h += 1;
+                        handles.insert(next_h, id.clone());
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": next_h, "role": "attach", "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 5
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            next_h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": id.rsplit('/').next().unwrap(),
+                                "generation": 5
+                            }),
+                        );
+                        send_repaint(&mut s, next_h, 80, 24, format!("GEN1:{id}").as_bytes());
+                    }
+                    Some("take") => {
+                        let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                        let id = handles.get(&h).cloned().unwrap_or_default();
+                        let lease = format!("lease-{id}");
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 64, "rows": 20, "transient": true,
+                                "generation": 5, "lease": lease
+                            }),
+                        );
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock.clone());
+    let tid_vis = "peer-a/rs-wall/t-vis";
+    let tid_hid = "peer-a/rs-wall/t-hid";
+    let _ = sessions.attach_remote(tid_vis).unwrap();
+    let _ = sessions.attach_remote(tid_hid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid_vis)
+            .is_some_and(|s| screen_text(s).contains("GEN1:peer-a/rs-wall/t-vis"))
+            && sessions
+                .screen(tid_hid)
+                .is_some_and(|s| screen_text(s).contains("GEN1:peer-a/rs-wall/t-hid"))
+    }));
+
+    // Acquire transient leases on both panels, then hide `t-hid`.
+    for tid in [tid_vis, tid_hid] {
+        sessions.take(
+            tid,
+            TakeOptions {
+                size: Some((64, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        );
+    }
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.cached_lease(tid_vis).is_some() && sessions.cached_lease(tid_hid).is_some()
+    }));
+    sessions.set_panel_visible(tid_hid, false);
+
+    // Simulate bus restart: drop gen-1 mux and unlink `mux.sock`.
+    let _ = drop1_tx.send(());
+    let _ = fs::remove_file(&mux_sock);
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid_vis),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        ) && matches!(
+            sessions.conn_state(tid_hid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+
+    // Gen-2 mux: sends `SUBSCRIBE REPLY` + `EVENT link live (gen=5)` WITHOUT immediate `REPAINT`
+    // for `t-vis` (so the session sits in `pending_live` when `arm_lease_recall` runs!). Only
+    // after receiving `t-vis`'s recall `take` does gen-2 emit `REPAINT`, proving recall never
+    // drops when `EVENT link live` precedes `REPAINT`. Meanwhile `t-hid` gets `EVENT link live`
+    // + `REPAINT` immediately and MUST NOT send any recall `take`.
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let takes_srv = Arc::clone(&recorded_gen2_takes);
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut next_h = 60u32;
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-rec-2",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap().to_owned();
+                        next_h += 1;
+                        handles.insert(next_h, id.clone());
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": next_h, "role": "attach", "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 5
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            next_h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": id.rsplit('/').next().unwrap(),
+                                "generation": 5
+                            }),
+                        );
+                        if id == tid_hid {
+                            // Hidden panel receives REPAINT immediately; still must never recall.
+                            send_repaint(&mut s, next_h, 80, 24, b"GEN2-HIDDEN");
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                next_h,
+                                &serde_json::json!({"ev": "title", "title": "HID-GEN2-LIVE"}),
+                            ))
+                            .unwrap();
+                        }
+                    }
+                    Some("take") => {
+                        let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                        let id = handles.get(&h).cloned().unwrap_or_default();
+                        let lease = v["lease"].as_str().map(str::to_owned);
+                        takes_srv.lock().unwrap().push((id.clone(), lease.clone()));
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 64, "rows": 20, "transient": true,
+                                "generation": 5, "lease": lease.unwrap_or_else(|| "new".into())
+                            }),
+                        );
+                        // Release the held REPAINT for `t-vis` ONLY after recall succeeded!
+                        send_repaint(&mut s, h, 64, 20, b"GEN2-VIS-RECALLED");
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let mut saw_hid_live = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid_hid && title == "HID-GEN2-LIVE"),
+        ) {
+            saw_hid_live = true;
+        }
+        saw_hid_live
+            && sessions.role(tid_vis) == Some(Role::Own)
+            && sessions
+                .screen(tid_vis)
+                .is_some_and(|s| screen_text(s).contains("GEN2-VIS-RECALLED"))
+            && sessions
+                .conn_state(tid_hid)
+                .is_some_and(PanelConnState::is_live)
+    }));
+
+    // Verify ONLY `t-vis` sent a recall `take` (with its gen-1 lease) and `t-hid` skipped recall
+    // and cleared its cached lease.
+    let takes = recorded_gen2_takes.lock().unwrap().clone();
+    assert_eq!(
+        takes,
+        vec![(tid_vis.to_owned(), Some(format!("lease-{tid_vis}")))],
+        "expected recall ONLY for visible t-vis, never hidden t-hid"
+    );
+    assert_eq!(sessions.role(tid_hid), Some(Role::Attach));
+    assert!(
+        sessions.cached_lease(tid_hid).is_none(),
+        "hidden panel must not retain a stale cached lease after bus restart"
+    );
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    let _ = mux2.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }

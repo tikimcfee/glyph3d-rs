@@ -5,6 +5,7 @@
 //! worker thread; backpressure propagates naturally to `termd-client`'s socket reader and
 //! `g3d-termd`'s per-subscription queue.
 
+use crate::session::CachedLease;
 use glyph_vt::Theme;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -16,6 +17,8 @@ struct QueueState {
     queued_bytes: usize,
     pending_theme: Option<Theme>,
     pending_visible: Option<bool>,
+    pending_repaint_failed: bool,
+    pending_recall: Option<Option<CachedLease>>,
     closed: bool,
 }
 
@@ -34,6 +37,8 @@ impl SessionInbox {
                 queued_bytes: 0,
                 pending_theme: None,
                 pending_visible: None,
+                pending_repaint_failed: false,
+                pending_recall: None,
                 closed: false,
             }),
             not_empty: Condvar::new(),
@@ -107,6 +112,8 @@ impl SessionInbox {
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
             || guard.pending_visible.is_some()
+            || guard.pending_repaint_failed
+            || guard.pending_recall.is_some()
     }
 
     /// Queues a live [`Theme`] update for the session worker thread (replacing any older pending
@@ -143,13 +150,51 @@ impl SessionInbox {
         guard.pending_visible.take()
     }
 
-    /// Waits for at least one event, theme update, or visibility change to arrive, `deadline`
-    /// (when `Some`) to pass, or closure. Returns `false` when closed and empty.
+    /// Signals the worker thread that an async `repaint` request was refused by the peer, so it
+    /// immediately unfreezes `skipped_while_hidden` and resumes feeding/publishing live output.
+    pub(crate) fn note_repaint_failed(&self) {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        if guard.closed {
+            return;
+        }
+        guard.pending_repaint_failed = true;
+        self.not_empty.notify_one();
+    }
+
+    /// Consumes a pending refused-repaint recovery signal, if any.
+    pub(crate) fn take_repaint_failed(&self) -> bool {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        std::mem::take(&mut guard.pending_repaint_failed)
+    }
+
+    /// Arms (`Some(lease)`) or cancels (`None`) a same-generation transient lease recall to be
+    /// evaluated atomically by the session worker thread against its authoritative `visible`,
+    /// `conn_state`, and `pending_live` state.
+    pub(crate) fn set_pending_recall(&self, lease: Option<CachedLease>) {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        if guard.closed {
+            return;
+        }
+        guard.pending_recall = Some(lease);
+        self.not_empty.notify_one();
+    }
+
+    /// Takes the latest pending lease recall directive queued for the worker thread, if any.
+    pub(crate) fn take_pending_recall(&self) -> Option<Option<CachedLease>> {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        guard.pending_recall.take()
+    }
+
+    /// Waits for at least one event, theme update, visibility change, recall directive, or
+    /// repaint-failure signal to arrive, `deadline` (when `Some`) to pass, or closure. Returns
+    /// `false` when closed and empty.
     pub(crate) fn wait_for_activity(&self, deadline: Option<Instant>) -> bool {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         while guard.items.is_empty()
             && guard.pending_theme.is_none()
             && guard.pending_visible.is_none()
+            && !guard.pending_repaint_failed
+            && guard.pending_recall.is_none()
             && !guard.closed
         {
             match deadline {
@@ -172,7 +217,9 @@ impl SessionInbox {
                         return !guard.closed
                             || !guard.items.is_empty()
                             || guard.pending_theme.is_some()
-                            || guard.pending_visible.is_some();
+                            || guard.pending_visible.is_some()
+                            || guard.pending_repaint_failed
+                            || guard.pending_recall.is_some();
                     }
                 }
             }
@@ -181,6 +228,8 @@ impl SessionInbox {
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
             || guard.pending_visible.is_some()
+            || guard.pending_repaint_failed
+            || guard.pending_recall.is_some()
     }
 
     /// Marks the inbox closed and wakes both producer and consumer threads immediately.

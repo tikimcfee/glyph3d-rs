@@ -300,10 +300,12 @@ pub(crate) struct SessionShared {
     dismissible_on_close: AtomicBool,
     /// Whether this panel is currently visible to the user (`panel_shown` / `panel_hidden`).
     visible: AtomicBool,
-    /// Armed after a cross-bus-restart resubscribe when the remote host is still offline and we
-    /// carried a `cached_lease`: once `EVENT link { state: "live", generation }` arrives, recall
-    /// if the generation matches or drop the lease if it changed.
-    recall_on_live: AtomicBool,
+    /// Latched `true` once a peer refuses `op: "repaint"` with `unsupported` or `unknown_op` so
+    /// subsequent hides keep feeding `Vt` silently rather than dropping bytes and freezing.
+    repaint_unsupported: AtomicBool,
+    /// Set when an explicit `repaint` request is refused (non-disconnect error) so `Sessions::pump`
+    /// resubscribes the handle to pull an authoritative fresh `REPAINT`.
+    needs_resubscribe: AtomicBool,
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
@@ -355,6 +357,8 @@ pub(crate) enum AsyncCmd {
         handle: u32,
         id: String,
         shared: Arc<SessionShared>,
+        inbox: Arc<SessionInbox>,
+        wake: Arc<dyn Fn() + Send + Sync>,
     },
     Take {
         handle: u32,
@@ -600,7 +604,8 @@ impl TerminalSession {
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
             visible: AtomicBool::new(true),
-            recall_on_live: AtomicBool::new(false),
+            repaint_unsupported: AtomicBool::new(false),
+            needs_resubscribe: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -769,9 +774,10 @@ impl TerminalSession {
     /// Marks this panel visible (`true`, `panel_shown`) or hidden (`false`, `panel_hidden`).
     ///
     /// - Durable owners (`Role::Own` with `!transient`) and non-owners (`Attach`/`Watch`) keep
-    ///   their subscription and ownership untouched while hidden, pausing VT parsing and screen
-    ///   publishes; on `panel_shown`, an authoritative `REPAINT` is requested immediately so zero
-    ///   stale frames render.
+    ///   their subscription and ownership untouched while hidden. On peers supporting `repaint`,
+    ///   VT parsing pauses while hidden and the session worker requests an authoritative `REPAINT`
+    ///   immediately on `panel_shown`; on mux peers lacking `repaint`, `Vt` keeps feeding silently
+    ///   while screen fills/GPU publishes pause, flushing immediately on `panel_shown`.
     /// - Transient lessees (`Role::Own` with `transient`) release ownership immediately on
     ///   `panel_hidden` (restoring `pre_lease_size` and reinstating `prior_owner` with zero timer).
     pub fn set_visible(&self, visible: bool) {
@@ -791,14 +797,29 @@ impl TerminalSession {
             if is_transient {
                 self.send_release(None);
             }
-        } else if self.is_live() || self.is_pending_live() {
-            self.send_repaint();
         }
     }
 
-    /// Arms a cached transient lease carried across a bus-restart resubscribe when the remote host
-    /// is still offline: once `EVENT link { state: "live", generation }` arrives, the worker either
-    /// recalls it (if `generation` matches) or drops it (if `generation` changed).
+    /// Consumes a pending resubscribe request triggered when an explicit `repaint` was refused.
+    pub(crate) fn take_needs_resubscribe(&self) -> bool {
+        self.shared.needs_resubscribe.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether this session has observed `repaint` returning `unsupported`/`unknown_op`.
+    pub(crate) fn is_repaint_unsupported(&self) -> bool {
+        self.shared.repaint_unsupported.load(Ordering::Acquire)
+    }
+
+    /// Propagates observed `repaint_unsupported` across a handle resubscribe.
+    pub(crate) fn mark_repaint_unsupported(&self) {
+        self.shared
+            .repaint_unsupported
+            .store(true, Ordering::Release);
+    }
+
+    /// Arms a cached transient lease carried across a bus-restart resubscribe: evaluated
+    /// atomically on the session worker thread against its authoritative `visible`, `conn_state`,
+    /// and `pending_live` state so `EVENT link { state: "live" }` can never be missed.
     pub(crate) fn arm_lease_recall(&mut self, lease: CachedLease) {
         {
             let mut slot = self
@@ -810,32 +831,8 @@ impl TerminalSession {
             slot.meta.meta_gen += 1;
             self.seen_meta_gen = slot.meta.meta_gen;
         }
-        self.meta.cached_lease = Some(lease);
-        self.shared.recall_on_live.store(true, Ordering::Release);
-    }
-
-    /// Dispatches a silent recall-only `take` (`recall: true, transient: true, if_vacant: true`)
-    /// after a same-generation bus-restart resubscribe.
-    pub(crate) fn send_silent_recall(&mut self, lease: CachedLease) {
-        {
-            let mut slot = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            slot.meta.cached_lease = Some(lease.clone());
-            slot.meta.meta_gen += 1;
-            self.seen_meta_gen = slot.meta.meta_gen;
-        }
         self.meta.cached_lease = Some(lease.clone());
-        let opts = TakeOptions {
-            size: lease.size,
-            if_vacant: true,
-            transient: true,
-            lease: Some(lease.lease),
-            recall: true,
-        };
-        self.send_take_inner(opts, true);
+        self.inbox.set_pending_recall(Some(lease));
     }
 
     /// Current per-panel connection state (`Live`, `Reconnecting`, `Lost`, or `Ended`).
@@ -893,7 +890,7 @@ impl TerminalSession {
                     changed = true;
                 }
                 self.meta.transient_own = false;
-                self.shared.recall_on_live.store(false, Ordering::Release);
+                self.inbox.set_pending_recall(None);
             }
             let needs_clear = self.front_screen.cursor.visible
                 || self.front_screen.cells.iter().any(|c| *c != Cell::BLANK)
@@ -1086,62 +1083,79 @@ impl TerminalSession {
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
-        let reply = self.hub.termd_handle().take_with(self.handle, opts)?;
+        self.inbox.set_pending_recall(None);
+        let termd = self.hub.termd_handle();
+        let (reply, reply_seq) = termd.take_with_seq(self.handle, opts)?;
         {
             let mut guard = self
                 .shared
                 .published
                 .lock()
                 .expect("published mutex poisoned");
-            apply_take_reply(&mut guard.meta, opts, &reply);
-            guard.meta.meta_gen += 1;
+            if termd.handle_role_seq(self.handle) == Some(reply_seq) {
+                apply_take_reply(&mut guard.meta, opts, &reply);
+                guard.meta.meta_gen += 1;
+            }
             self.meta = guard.meta.clone();
             self.seen_meta_gen = guard.meta.meta_gen;
         }
-        self.shared.recall_on_live.store(false, Ordering::Release);
         Ok(reply)
     }
 
     /// (1.9, feature `release`) Gives up ownership synchronously, demoting in place to `attach`
     /// (`lossy`) and clearing any cached transient lease token.
     pub fn release(&mut self, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        self.shared.recall_on_live.store(false, Ordering::Release);
-        match self.hub.termd_handle().release(self.handle, restore) {
-            Ok(reply) => {
+        self.inbox.set_pending_recall(None);
+        let termd = self.hub.termd_handle();
+        match termd.release_with_seq(self.handle, restore) {
+            Ok((reply, reply_seq)) => {
                 let mut guard = self
                     .shared
                     .published
                     .lock()
                     .expect("published mutex poisoned");
-                guard.meta.role = reply.role;
-                guard.meta.transient_own = false;
-                guard.meta.cached_lease = None;
-                guard.meta.meta_gen += 1;
+                if termd.handle_role_seq(self.handle) == Some(reply_seq) {
+                    guard.meta.role = reply.role;
+                    guard.meta.transient_own = false;
+                    guard.meta.cached_lease = None;
+                    guard.meta.meta_gen += 1;
+                }
                 self.meta = guard.meta.clone();
                 self.seen_meta_gen = guard.meta.meta_gen;
                 Ok(reply)
             }
-            Err(err) => {
+            Err((err, reply_seq)) => {
                 let mut guard = self
                     .shared
                     .published
                     .lock()
                     .expect("published mutex poisoned");
+                let still_current =
+                    reply_seq == 0 || termd.handle_role_seq(self.handle) == Some(reply_seq);
                 let mut changed = false;
-                if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
-                    guard.meta.transient_own = false;
-                    guard.meta.cached_lease = None;
-                    changed = true;
-                }
-                if err.is_code(code::NOT_OWNER) && guard.meta.role == Role::Own {
-                    guard.meta.role = Role::Attach;
-                    changed = true;
+                if still_current {
+                    if guard.meta.cached_lease.take().is_some() {
+                        changed = true;
+                    }
+                    if err.is_code(code::NOT_OWNER) {
+                        if guard.meta.role == Role::Own || guard.meta.transient_own {
+                            guard.meta.role = Role::Attach;
+                            guard.meta.transient_own = false;
+                            changed = true;
+                        }
+                    } else if !err.is_code(code::TOO_LARGE)
+                        && !err.is_code(code::BUSY)
+                        && guard.meta.transient_own
+                    {
+                        guard.meta.transient_own = false;
+                        changed = true;
+                    }
                 }
                 if changed {
                     guard.meta.meta_gen += 1;
-                    self.meta = guard.meta.clone();
-                    self.seen_meta_gen = guard.meta.meta_gen;
                 }
+                self.meta = guard.meta.clone();
+                self.seen_meta_gen = guard.meta.meta_gen;
                 Err(err)
             }
         }
@@ -1316,6 +1330,8 @@ impl TerminalSession {
             handle: self.handle,
             id: self.id.clone(),
             shared: Arc::clone(&self.shared),
+            inbox: Arc::clone(&self.inbox),
+            wake: self.hub.wake_fn(),
         });
     }
 
@@ -1332,7 +1348,7 @@ impl TerminalSession {
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
-        self.shared.recall_on_live.store(false, Ordering::Release);
+        self.inbox.set_pending_recall(None);
         self.hub.send_async(AsyncCmd::Take {
             handle: self.handle,
             id: self.id.clone(),
@@ -1352,7 +1368,7 @@ impl TerminalSession {
         if self.meta.closed || self.meta.conn_state.is_ended() {
             return;
         }
-        self.shared.recall_on_live.store(false, Ordering::Release);
+        self.inbox.set_pending_recall(None);
         self.hub.send_async(AsyncCmd::Release {
             handle: self.handle,
             id: self.id.clone(),
@@ -1396,6 +1412,59 @@ impl TerminalSession {
 /// is never asked for a repaint after a grow.
 pub(crate) fn daemon_repaints_after_grow(proto: [u32; 2]) -> bool {
     proto[0] > 1 || (proto[0] == 1 && proto[1] >= 6)
+}
+
+/// Whether this session may safely pause `Vt::feed` while hidden and catch up via `op: "repaint"`
+/// on `panel_shown`. Enabled by default for both local `g3d-termd` and `mux.sock` (which supports
+/// per-handle `op: "repaint"`), and latched off per-session if a peer or older serving host ever
+/// refuses `repaint` with `unsupported` or `unknown_op`.
+fn can_pause_vt_while_hidden(shared: &SessionShared) -> bool {
+    !shared.repaint_unsupported.load(Ordering::Acquire)
+}
+
+/// Evaluates an armed same-generation transient `lease` recall on the worker thread once the
+/// target generation `gen` is known (`Live` or `pending_live`), dispatching a silent recall `take`
+/// only when `visible`, `gen == lease.generation`, and the peer supports `lease_recall`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker helper dispatching silent recall or clearing stale cached lease"
+)]
+fn try_dispatch_worker_recall(
+    lease: CachedLease,
+    visible: bool,
+    gen: u64,
+    handle: u32,
+    session_id: &str,
+    shared: &Arc<SessionShared>,
+    hub_weak: &std::sync::Weak<HubInner>,
+    clear_cached_lease: &mut bool,
+) {
+    if !visible {
+        *clear_cached_lease = true;
+        return;
+    }
+    if gen > 0 && lease.generation == gen {
+        if let Some(hub) = hub_weak.upgrade() {
+            if hub.termd_handle().welcome().has_feature("lease_recall") {
+                hub.send_async(AsyncCmd::Take {
+                    handle,
+                    id: session_id.to_owned(),
+                    opts: TakeOptions {
+                        size: lease.size,
+                        if_vacant: true,
+                        transient: true,
+                        lease: Some(lease.lease),
+                        recall: true,
+                    },
+                    silent_refusal: true,
+                    shared: Arc::clone(shared),
+                    wake: hub.wake_fn(),
+                });
+                return;
+            }
+        }
+    }
+    *clear_cached_lease = true;
 }
 
 #[expect(
@@ -1449,6 +1518,8 @@ fn session_worker_loop(
     let mut meta_dirty = false;
     let mut visible = shared.visible.load(Ordering::Acquire);
     let mut skipped_while_hidden = false;
+    let mut screen_dirty_while_hidden = false;
+    let mut pending_recall: Option<CachedLease> = None;
     let mut grow_repaint_due: Option<Instant> = None;
     // The text the screen held when a resize was asked for (its weight, `vt_text_weight`),
     // and whether the program has written since: the redraw hold compares against it.
@@ -1464,8 +1535,90 @@ fn session_worker_loop(
     loop {
         if let Some(next_vis) = inbox.take_visible() {
             visible = next_vis;
-            if visible && !skipped_while_hidden && conn_state.is_live() && meta_dirty {
+            if !visible {
+                if pending_recall.take().is_some() {
+                    clear_cached_lease = true;
+                    meta_dirty = true;
+                }
+            } else if skipped_while_hidden {
+                if conn_state.is_live() && !closed {
+                    if let Some(hub) = hub_weak.upgrade() {
+                        hub.send_async(AsyncCmd::Repaint {
+                            handle,
+                            id: session_id.clone(),
+                            shared: Arc::clone(&shared),
+                            inbox: Arc::clone(&inbox),
+                            wake: Arc::clone(&wake),
+                        });
+                    }
+                }
+            } else if screen_dirty_while_hidden && conn_state.is_live() {
+                screen_dirty_while_hidden = false;
                 coalescer.mark_immediate();
+            } else if conn_state.is_live() && meta_dirty {
+                coalescer.mark_immediate();
+            }
+        }
+        if inbox.take_repaint_failed() {
+            skipped_while_hidden = false;
+            if visible && conn_state.is_live() {
+                screen_dirty_while_hidden = false;
+                coalescer.mark_immediate();
+            } else if !visible {
+                screen_dirty_while_hidden = true;
+            }
+        }
+        if let Some(directive) = inbox.take_pending_recall() {
+            match directive {
+                None => {
+                    pending_recall = None;
+                }
+                Some(lease) => {
+                    if !visible {
+                        pending_recall = None;
+                        clear_cached_lease = true;
+                        meta_dirty = true;
+                        coalescer.mark_immediate();
+                    } else if let PanelConnState::Live { generation, .. } = &conn_state {
+                        pending_recall = None;
+                        try_dispatch_worker_recall(
+                            lease,
+                            visible,
+                            *generation,
+                            handle,
+                            &session_id,
+                            &shared,
+                            &hub_weak,
+                            &mut clear_cached_lease,
+                        );
+                        if clear_cached_lease {
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    } else if let Some((_, gen)) = pending_live {
+                        pending_recall = None;
+                        try_dispatch_worker_recall(
+                            lease,
+                            visible,
+                            gen,
+                            handle,
+                            &session_id,
+                            &shared,
+                            &hub_weak,
+                            &mut clear_cached_lease,
+                        );
+                        if clear_cached_lease {
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    } else if conn_state.is_ended()
+                        || matches!(conn_state, PanelConnState::Lost { .. })
+                    {
+                        pending_recall = None;
+                    } else {
+                        pending_recall = Some(lease);
+                    }
+                }
             }
         }
         if let Some(next_theme) = inbox.take_theme() {
@@ -1476,6 +1629,8 @@ fn session_worker_loop(
             }
             if visible {
                 coalescer.mark_immediate();
+            } else {
+                screen_dirty_while_hidden = true;
             }
         }
         batch.clear();
@@ -1500,7 +1655,32 @@ fn session_worker_loop(
                             continue;
                         }
                         if !visible {
-                            skipped_while_hidden = true;
+                            if can_pause_vt_while_hidden(&shared) {
+                                skipped_while_hidden = true;
+                                continue;
+                            }
+                            // Peer refused `repaint` (`unsupported`/`unknown_op`): keep feeding
+                            // `Vt` silently while pausing `vt.fill` / GPU publishes until `panel_shown`.
+                            crate::trace::note(&session_id, || {
+                                crate::trace::describe_output(&bytes)
+                            });
+                            parsed_this_batch += bytes.len() as u64;
+                            let in_frame_before = vt_mutex
+                                .lock()
+                                .expect("vt mutex poisoned")
+                                .synchronized_output();
+                            for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
+                                let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
+                                vt.feed(slice);
+                            }
+                            screen_dirty_while_hidden = true;
+                            output_since_resize_ask = true;
+                            clear_opens_frame(
+                                &bytes,
+                                in_frame_before,
+                                &mut uses_sync_frames,
+                                &mut clear_awaits_frame,
+                            );
                             continue;
                         }
                         if skipped_while_hidden {
@@ -1550,7 +1730,37 @@ fn session_worker_loop(
                             continue;
                         }
                         if !visible {
-                            skipped_while_hidden = true;
+                            if can_pause_vt_while_hidden(&shared) {
+                                skipped_while_hidden = true;
+                                if let Some((instance, generation)) = pending_live.take() {
+                                    shared.pending_live.store(false, Ordering::Release);
+                                    conn_state = PanelConnState::Live {
+                                        instance,
+                                        generation,
+                                    };
+                                    meta_dirty = true;
+                                    coalescer.mark_immediate();
+                                }
+                                continue;
+                            }
+                            // Peer refused `repaint`: apply `REPAINT` into `Vt` while hidden so
+                            // `panel_shown` can publish the live screen immediately via `vt.fill`.
+                            crate::trace::note(&session_id, || {
+                                format!(
+                                    "repaint(hidden) {cols}x{rows} view={view} {}B",
+                                    bytes.len()
+                                )
+                            });
+                            parsed_this_batch += bytes.len() as u64;
+                            {
+                                let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
+                                *vt = Vt::new(cols, rows, &theme);
+                                for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
+                                    vt.feed(slice);
+                                }
+                            }
+                            skipped_while_hidden = false;
+                            screen_dirty_while_hidden = true;
                             if let Some((instance, generation)) = pending_live.take() {
                                 shared.pending_live.store(false, Ordering::Release);
                                 conn_state = PanelConnState::Live {
@@ -1558,8 +1768,21 @@ fn session_worker_loop(
                                     generation,
                                 };
                                 meta_dirty = true;
-                                coalescer.mark_immediate();
                             }
+                            prev_vt_title.clear();
+                            clear_awaits_frame = false;
+                            screen_cleared = false;
+                            cleared_for_delta = false;
+                            if viewing_scrollback != view {
+                                viewing_scrollback = view;
+                                meta_dirty = true;
+                            }
+                            if !view {
+                                view_offset_zeroed = true;
+                                meta_dirty = true;
+                                grow_repaint_due = None;
+                            }
+                            coalescer.mark_immediate();
                             continue;
                         }
                         crate::trace::note(&session_id, || {
@@ -1577,6 +1800,7 @@ fn session_worker_loop(
                             }
                         }
                         skipped_while_hidden = false;
+                        screen_dirty_while_hidden = false;
                         if let Some((instance, generation)) = pending_live.take() {
                             shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Live {
@@ -1618,6 +1842,9 @@ fn session_worker_loop(
                         viewing_scrollback = false;
                         view_offset_zeroed = true;
                         meta_dirty = true;
+                        if !visible {
+                            screen_dirty_while_hidden = true;
+                        }
                         coalescer.note_resize(Instant::now());
                         // Measure against the resized screen (a narrower one truncates its
                         // lines), unless the program has already started its redraw.
@@ -1650,6 +1877,8 @@ fn session_worker_loop(
                                         handle,
                                         id: session_id.clone(),
                                         shared: Arc::clone(&shared),
+                                        inbox: Arc::clone(&inbox),
+                                        wake: Arc::clone(&wake),
                                     });
                                 }
                             } else {
@@ -1714,8 +1943,8 @@ fn session_worker_loop(
                     Event::Closed { .. } => {
                         closed = true;
                         pending_live = None;
+                        pending_recall = None;
                         shared.pending_live.store(false, Ordering::Release);
-                        shared.recall_on_live.store(false, Ordering::Release);
                         owner_override = Some(None);
                         writer_override = Some(None);
                         clear_cached_lease = true;
@@ -1816,7 +2045,7 @@ fn session_worker_loop(
                                 )
                             {
                                 clear_cached_lease = true;
-                                shared.recall_on_live.store(false, Ordering::Release);
+                                pending_recall = None;
                             }
                             conn_state = match code.as_deref() {
                                 Some(code::BRAIN_FAILED) => PanelConnState::Lost {
@@ -1882,42 +2111,17 @@ fn session_worker_loop(
                                 lease_check_gen = Some(gen);
                                 meta_dirty = true;
                             }
-                            if shared.recall_on_live.swap(false, Ordering::AcqRel) {
-                                let recall_candidate = {
-                                    let slot =
-                                        shared.published.lock().expect("published mutex poisoned");
-                                    slot.meta.cached_lease.clone()
-                                };
-                                if let Some(lease) = recall_candidate {
-                                    if gen > 0 && lease.generation == gen {
-                                        if let Some(hub) = hub_weak.upgrade() {
-                                            if hub
-                                                .termd_handle()
-                                                .welcome()
-                                                .has_feature("lease_recall")
-                                            {
-                                                hub.send_async(AsyncCmd::Take {
-                                                    handle,
-                                                    id: session_id.clone(),
-                                                    opts: TakeOptions {
-                                                        size: lease.size,
-                                                        if_vacant: true,
-                                                        transient: true,
-                                                        lease: Some(lease.lease),
-                                                        recall: true,
-                                                    },
-                                                    silent_refusal: true,
-                                                    shared: Arc::clone(&shared),
-                                                    wake: hub.wake_fn(),
-                                                });
-                                            } else {
-                                                clear_cached_lease = true;
-                                            }
-                                        }
-                                    } else {
-                                        clear_cached_lease = true;
-                                    }
-                                }
+                            if let Some(lease) = pending_recall.take() {
+                                try_dispatch_worker_recall(
+                                    lease,
+                                    visible,
+                                    gen,
+                                    handle,
+                                    &session_id,
+                                    &shared,
+                                    &hub_weak,
+                                    &mut clear_cached_lease,
+                                );
                             }
                             if conn_state.is_live() {
                                 let next = PanelConnState::Live {
@@ -1973,7 +2177,7 @@ fn session_worker_loop(
                             let parsed_reason = LostReason::from_wire(reason.as_deref());
                             if parsed_reason == LostReason::NamespaceReset {
                                 clear_cached_lease = true;
-                                shared.recall_on_live.store(false, Ordering::Release);
+                                pending_recall = None;
                             }
                             conn_state = PanelConnState::Lost {
                                 reason: parsed_reason,
@@ -2000,8 +2204,8 @@ fn session_worker_loop(
                             exit,
                         } => {
                             pending_live = None;
+                            pending_recall = None;
                             shared.pending_live.store(false, Ordering::Release);
-                            shared.recall_on_live.store(false, Ordering::Release);
                             owner_override = Some(None);
                             writer_override = Some(None);
                             clear_cached_lease = true;
@@ -2065,6 +2269,8 @@ fn session_worker_loop(
                             handle,
                             id: session_id.clone(),
                             shared: Arc::clone(&shared),
+                            inbox: Arc::clone(&inbox),
+                            wake: Arc::clone(&wake),
                         });
                     }
                 }
@@ -2864,11 +3070,26 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
                 Err(e) => log::debug!("terminal {id}: view did not move: {e}"),
             },
-            AsyncCmd::Repaint { handle, id, shared } => {
+            AsyncCmd::Repaint {
+                handle,
+                id,
+                shared,
+                inbox,
+                wake,
+            } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.repaint(handle) {
                     if !id.is_empty() {
                         log::warn!("terminal {id}: repaint was refused: {e}");
+                    }
+                    if !matches!(e, Error::Disconnected { .. }) && !e.is_code(code::UNAVAILABLE) {
+                        if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
+                            shared.repaint_unsupported.store(true, Ordering::Release);
+                        }
+                        shared.needs_resubscribe.store(true, Ordering::Release);
+                        inbox.note_repaint_failed();
+                        shared.has_news.store(true, Ordering::Release);
+                        wake();
                     }
                 }
             }
@@ -2879,14 +3100,19 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 silent_refusal,
                 shared,
                 wake,
-            } => match termd.take_with(handle, &opts) {
-                Ok(reply) => {
+            } => match termd.take_with_seq(handle, &opts) {
+                Ok((reply, reply_seq)) => {
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    apply_take_reply(&mut guard.meta, &opts, &reply);
-                    guard.meta.meta_gen += 1;
+                    let applied = termd.handle_role_seq(handle) == Some(reply_seq);
+                    if applied {
+                        apply_take_reply(&mut guard.meta, &opts, &reply);
+                        guard.meta.meta_gen += 1;
+                    }
                     drop(guard);
-                    shared.has_news.store(true, Ordering::Release);
-                    wake();
+                    if applied {
+                        shared.has_news.store(true, Ordering::Release);
+                        wake();
+                    }
                 }
                 Err(e) => {
                     log::debug!("terminal {id}: take was refused: {e}");
@@ -2936,30 +3162,44 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 restore,
                 shared,
                 wake,
-            } => match termd.release(handle, restore) {
-                Ok(reply) => {
+            } => match termd.release_with_seq(handle, restore) {
+                Ok((reply, reply_seq)) => {
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    guard.meta.role = reply.role;
-                    guard.meta.transient_own = false;
-                    guard.meta.cached_lease = None;
-                    guard.meta.meta_gen += 1;
-                    drop(guard);
-                    shared.has_news.store(true, Ordering::Release);
-                    wake();
-                }
-                Err(e) => {
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let mut changed = false;
-                    // Explicit release always drops any cached transient lease so neither a local
-                    // bus-restart recall nor a mux release-fail-close can ever re-take it.
-                    if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
+                    let applied = termd.handle_role_seq(handle) == Some(reply_seq);
+                    if applied {
+                        guard.meta.role = reply.role;
                         guard.meta.transient_own = false;
                         guard.meta.cached_lease = None;
-                        changed = true;
+                        guard.meta.meta_gen += 1;
                     }
-                    if e.is_code(code::NOT_OWNER) && guard.meta.role == Role::Own {
-                        guard.meta.role = Role::Attach;
-                        changed = true;
+                    drop(guard);
+                    if applied {
+                        shared.has_news.store(true, Ordering::Release);
+                        wake();
+                    }
+                }
+                Err((e, reply_seq)) => {
+                    let mut guard = shared.published.lock().expect("published mutex poisoned");
+                    let still_current =
+                        reply_seq == 0 || termd.handle_role_seq(handle) == Some(reply_seq);
+                    let mut changed = false;
+                    if still_current {
+                        if guard.meta.cached_lease.take().is_some() {
+                            changed = true;
+                        }
+                        if e.is_code(code::NOT_OWNER) {
+                            if guard.meta.role == Role::Own || guard.meta.transient_own {
+                                guard.meta.role = Role::Attach;
+                                guard.meta.transient_own = false;
+                                changed = true;
+                            }
+                        } else if !e.is_code(code::TOO_LARGE)
+                            && !e.is_code(code::BUSY)
+                            && guard.meta.transient_own
+                        {
+                            guard.meta.transient_own = false;
+                            changed = true;
+                        }
                     }
                     if changed {
                         guard.meta.meta_gen += 1;
@@ -3128,7 +3368,8 @@ mod tests {
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
             visible: AtomicBool::new(true),
-            recall_on_live: AtomicBool::new(false),
+            repaint_unsupported: AtomicBool::new(false),
+            needs_resubscribe: AtomicBool::new(false),
         })
     }
 
@@ -3173,6 +3414,8 @@ mod tests {
                 handle: 1,
                 id: "t1".into(),
                 shared: Arc::clone(&s1),
+                inbox: Arc::new(SessionInbox::new(4096)),
+                wake: Arc::clone(&wake),
             });
         }
         q.push(AsyncCmd::Resize {

@@ -751,6 +751,95 @@ impl Sessions {
         }
     }
 
+    /// Resubscribes a session whose explicit `repaint` was refused so it receives a fresh
+    /// authoritative `REPAINT` without stealing ownership.
+    fn resubscribe_after_repaint_refusal(&mut self, id: &str) {
+        let Some(prev) = self.live.get(id) else {
+            return;
+        };
+        let origin = prev.origin.clone();
+        let prev_role = prev.session.role();
+        let prev_visible = prev.session.is_visible();
+        let prev_repaint_unsupported = prev.session.is_repaint_unsupported();
+        let prev_conn_state = prev.reported_conn_state.clone();
+        let prev_reported_role = prev.reported_role;
+        let prev_owner = prev.reported_owner.clone();
+        let prev_writer = prev.reported_writer.clone();
+        let prev_size = prev.reported_size;
+
+        match origin {
+            SessionOrigin::Remote { host, ns, terminal } => {
+                self.enqueue_mux_resub(id.to_owned(), host, ns, terminal);
+            }
+            SessionOrigin::Primary => {
+                let res = if prev_role == Role::Own {
+                    self.hub.attach_owner(id, None)
+                } else {
+                    self.hub.attach_with_options(&Subscribe::raw(id, prev_role))
+                };
+                match res {
+                    Ok(session) => {
+                        if prev_repaint_unsupported {
+                            session.mark_repaint_unsupported();
+                        }
+                        if !prev_visible {
+                            session.set_visible(false);
+                        }
+                        let mut next = TrackedSession::new(session, SessionOrigin::Primary);
+                        next.reported_conn_state = prev_conn_state;
+                        next.reported_role = prev_reported_role;
+                        next.reported_owner = prev_owner;
+                        next.reported_writer = prev_writer;
+                        next.reported_size = prev_size;
+                        self.live.insert(id.to_owned(), next);
+                    }
+                    Err(err) => {
+                        log::warn!("resubscribe {id} after refused repaint failed: {err}");
+                    }
+                }
+            }
+            SessionOrigin::Extra { idx, raw_id } => {
+                let Some(extra) = self.extras.get(idx) else {
+                    return;
+                };
+                let ns_name = extra.name.clone();
+                let Some(ref ehub) = extra.hub else {
+                    return;
+                };
+                let res = ehub.attach_with_options(&Subscribe {
+                    flow: Some(Flow::Lossy),
+                    ..Subscribe::raw(&raw_id, prev_role)
+                });
+                match res {
+                    Ok(session) => {
+                        if ns_name == "agents" {
+                            session.set_dismissible_on_close(true);
+                        }
+                        if prev_repaint_unsupported {
+                            session.mark_repaint_unsupported();
+                        }
+                        if !prev_visible {
+                            session.set_visible(false);
+                        }
+                        let mut next =
+                            TrackedSession::new(session, SessionOrigin::Extra { idx, raw_id });
+                        next.reported_conn_state = prev_conn_state;
+                        next.reported_role = prev_reported_role;
+                        next.reported_owner = prev_owner;
+                        next.reported_writer = prev_writer;
+                        next.reported_size = prev_size;
+                        self.live.insert(id.to_owned(), next);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "resubscribe {id} ({ns_name}) after refused repaint failed: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Connects eagerly to an existing `agent bus run` mux Unix socket and remembers its path for
     /// passive reconnect watching on EOF (used by tests and proxy harnesses).
     pub fn connect_remote_socket(&mut self, socket_path: PathBuf) -> Result<(), RemoteAttachError> {
@@ -2196,6 +2285,7 @@ impl Sessions {
 
         let mut any_screen_changed = false;
         let mut closed_ids = Vec::new();
+        let mut resub_for_repaint: Vec<String> = Vec::new();
 
         for (id, tracked) in &mut self.live {
             let prev_gen = tracked.session.screen().generation;
@@ -2236,6 +2326,13 @@ impl Sessions {
                     id: id.clone(),
                     writer: tracked.reported_writer.clone(),
                 });
+            }
+
+            if tracked.session.take_needs_resubscribe()
+                && !tracked.session.is_closed()
+                && !tracked.session.conn_state().is_ended()
+            {
+                resub_for_repaint.push(id.clone());
             }
 
             if !pumped {
@@ -2329,6 +2426,10 @@ impl Sessions {
             self.live.remove(&id);
         }
 
+        for id in resub_for_repaint {
+            self.resubscribe_after_repaint_refusal(&id);
+        }
+
         // Drain completed off-thread mux subscribe / re-subscribe outcomes from the active mux hub.
         let sub_outcomes: Vec<(u64, MuxSubOutcome)> = self
             .remote
@@ -2404,8 +2505,10 @@ impl Sessions {
                                     t.reported_role,
                                     t.reported_owner.clone(),
                                     t.reported_writer.clone(),
+                                    t.reported_size,
                                     t.session.cached_lease().cloned(),
                                     t.session.is_visible(),
+                                    t.session.is_repaint_unsupported(),
                                 )
                             });
                             let mut next = TrackedSession::new(
@@ -2421,33 +2524,34 @@ impl Sessions {
                                 prev_role,
                                 prev_owner,
                                 prev_writer,
+                                prev_size,
                                 prev_lease,
                                 prev_visible,
+                                prev_repaint_unsupported,
                             )) = prev
                             {
+                                let next_size =
+                                    (next.session.screen().cols, next.session.screen().rows);
+                                if next_size != prev_size && next.session.conn_state().is_live() {
+                                    next.reported_size = next_size;
+                                    news.push(News::Resized {
+                                        id: req.id.clone(),
+                                        cols: next_size.0,
+                                        rows: next_size.1,
+                                    });
+                                } else {
+                                    next.reported_size = prev_size;
+                                }
+                                if prev_repaint_unsupported {
+                                    next.session.mark_repaint_unsupported();
+                                }
                                 if !prev_visible {
                                     next.session.set_visible(false);
-                                }
-                                if let Some(lease) = prev_lease {
-                                    match next.session.conn_state() {
-                                        PanelConnState::Live { generation, .. } => {
-                                            let supports_recall =
-                                                self.remote.hub.as_ref().is_some_and(|h| {
-                                                    h.welcome().has_feature("lease_recall")
-                                                });
-                                            if *generation > 0
-                                                && *generation == lease.generation
-                                                && supports_recall
-                                            {
-                                                next.session.send_silent_recall(lease);
-                                            }
-                                        }
-                                        PanelConnState::Reconnecting { .. } => {
-                                            next.session.arm_lease_recall(lease);
-                                        }
-                                        PanelConnState::Lost { .. }
-                                        | PanelConnState::Ended { .. } => {}
-                                    }
+                                } else if let Some(lease) = prev_lease {
+                                    // Hand recall to the worker thread via `SessionInbox` so it is
+                                    // evaluated atomically against `visible`, `conn_state`, and
+                                    // `pending_live` (never missing `EVENT link live`).
+                                    next.session.arm_lease_recall(lease);
                                 }
                                 if next.session.conn_state() != &prev_state {
                                     let next_state = next.session.conn_state().clone();
