@@ -17,7 +17,7 @@ struct QueueState {
     queued_bytes: usize,
     pending_theme: Option<Theme>,
     pending_visible: Option<bool>,
-    pending_repaint_failed: bool,
+    pending_repaint_refused: bool,
     pending_recall: Option<Option<CachedLease>>,
     closed: bool,
 }
@@ -37,7 +37,7 @@ impl SessionInbox {
                 queued_bytes: 0,
                 pending_theme: None,
                 pending_visible: None,
-                pending_repaint_failed: false,
+                pending_repaint_refused: false,
                 pending_recall: None,
                 closed: false,
             }),
@@ -112,7 +112,7 @@ impl SessionInbox {
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
             || guard.pending_visible.is_some()
-            || guard.pending_repaint_failed
+            || guard.pending_repaint_refused
             || guard.pending_recall.is_some()
     }
 
@@ -150,21 +150,28 @@ impl SessionInbox {
         guard.pending_visible.take()
     }
 
-    /// Signals the worker thread that an async `repaint` request was refused by the peer, so it
-    /// immediately unfreezes `skipped_while_hidden` and resumes feeding/publishing live output.
-    pub(crate) fn note_repaint_failed(&self) {
+    /// Signals the worker thread that an async `repaint` request was refused by the peer (with a
+    /// non-disconnect error), so once queued wire events drain it decides against its authoritative
+    /// `conn_state` and `skipped_while_hidden` whether to request a resubscribe.
+    pub(crate) fn note_repaint_refused(&self) {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         if guard.closed {
             return;
         }
-        guard.pending_repaint_failed = true;
+        guard.pending_repaint_refused = true;
         self.not_empty.notify_one();
     }
 
-    /// Consumes a pending refused-repaint recovery signal, if any.
-    pub(crate) fn take_repaint_failed(&self) -> bool {
+    /// Consumes a pending refused-repaint signal once `items` is empty, ensuring any wire events
+    /// queued before the error reply (such as `EVENT link reconnecting` or a fresh `REPAINT`) are
+    /// applied to `conn_state` / `skipped_while_hidden` first.
+    pub(crate) fn take_repaint_refused_if_drained(&self) -> bool {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        std::mem::take(&mut guard.pending_repaint_failed)
+        if guard.items.is_empty() {
+            std::mem::take(&mut guard.pending_repaint_refused)
+        } else {
+            false
+        }
     }
 
     /// Arms (`Some(lease)`) or cancels (`None`) a same-generation transient lease recall to be
@@ -193,7 +200,7 @@ impl SessionInbox {
         while guard.items.is_empty()
             && guard.pending_theme.is_none()
             && guard.pending_visible.is_none()
-            && !guard.pending_repaint_failed
+            && !guard.pending_repaint_refused
             && guard.pending_recall.is_none()
             && !guard.closed
         {
@@ -218,7 +225,7 @@ impl SessionInbox {
                             || !guard.items.is_empty()
                             || guard.pending_theme.is_some()
                             || guard.pending_visible.is_some()
-                            || guard.pending_repaint_failed
+                            || guard.pending_repaint_refused
                             || guard.pending_recall.is_some();
                     }
                 }
@@ -228,7 +235,7 @@ impl SessionInbox {
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
             || guard.pending_visible.is_some()
-            || guard.pending_repaint_failed
+            || guard.pending_repaint_refused
             || guard.pending_recall.is_some()
     }
 

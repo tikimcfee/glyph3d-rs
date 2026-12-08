@@ -261,6 +261,7 @@ struct PublishedMeta {
     scrollback: ScrollbackState,
     bell_total: u64,
     role: Role,
+    role_seq: u64,
     owner: Option<OwnerInfo>,
     last_writer: Option<WriterInfo>,
     transient_own: bool,
@@ -358,7 +359,6 @@ pub(crate) enum AsyncCmd {
         id: String,
         shared: Arc<SessionShared>,
         inbox: Arc<SessionInbox>,
-        wake: Arc<dyn Fn() + Send + Sync>,
     },
     Take {
         handle: u32,
@@ -516,11 +516,15 @@ pub struct TerminalSession {
     display_title: String,
     seen_bells: u64,
     seen_meta_gen: u64,
+    unsubscribed: bool,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        if self.unsubscribed {
+            return;
+        }
         self.inbox.close();
         self.hub.unregister_session(self.handle);
         if let Some(join) = self.worker.take() {
@@ -567,6 +571,7 @@ impl TerminalSession {
         let initial_modes = initial_screen.modes;
 
         let front_screen = initial_screen.clone();
+        let initial_role_seq = hub.termd_handle().handle_role_seq(handle).unwrap_or(0);
         let initial_meta = PublishedMeta {
             osc_title: String::new(),
             pwd: None,
@@ -576,6 +581,7 @@ impl TerminalSession {
             scrollback: ScrollbackState::default(),
             bell_total: 0,
             role,
+            role_seq: initial_role_seq,
             owner: None,
             last_writer: None,
             transient_own: initial_transient,
@@ -651,6 +657,7 @@ impl TerminalSession {
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
+            unsubscribed: false,
             worker: Some(worker),
         })
     }
@@ -815,6 +822,24 @@ impl TerminalSession {
         self.shared
             .repaint_unsupported
             .store(true, Ordering::Release);
+    }
+
+    /// Stops this session's worker thread and unsubscribes its handle synchronously on `g3d-termd`
+    /// so the caller can immediately re-subscribe the same terminal on the same connection without
+    /// hitting `already_subscribed`.
+    pub(crate) fn unsubscribe_sync(&mut self) {
+        if self.unsubscribed {
+            return;
+        }
+        self.unsubscribed = true;
+        self.inbox.close();
+        self.hub.unregister_session(self.handle);
+        if let Some(join) = self.worker.take() {
+            let _ = join.join();
+        }
+        if !self.meta.closed && !self.hub.is_closing() {
+            let _ = self.hub.termd_handle().unsubscribe(self.handle);
+        }
     }
 
     /// Arms a cached transient lease carried across a bus-restart resubscribe: evaluated
@@ -1110,7 +1135,8 @@ impl TerminalSession {
                 .published
                 .lock()
                 .expect("published mutex poisoned");
-            if termd.handle_role_seq(self.handle) == Some(reply_seq) {
+            if is_role_reply_current(&termd, self.handle, reply_seq, guard.meta.role_seq) {
+                guard.meta.role_seq = reply_seq;
                 apply_take_reply(&mut guard.meta, opts, &reply);
                 guard.meta.meta_gen += 1;
             }
@@ -1125,6 +1151,7 @@ impl TerminalSession {
     pub fn release(&mut self, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
         self.inbox.set_pending_recall(None);
         let termd = self.hub.termd_handle();
+        let pre_seq = termd.handle_role_seq(self.handle).unwrap_or(0);
         match termd.release_with_seq(self.handle, restore) {
             Ok((reply, reply_seq)) => {
                 let mut guard = self
@@ -1132,7 +1159,8 @@ impl TerminalSession {
                     .published
                     .lock()
                     .expect("published mutex poisoned");
-                if termd.handle_role_seq(self.handle) == Some(reply_seq) {
+                if is_role_reply_current(&termd, self.handle, reply_seq, guard.meta.role_seq) {
+                    guard.meta.role_seq = reply_seq;
                     guard.meta.role = reply.role;
                     guard.meta.transient_own = false;
                     guard.meta.cached_lease = None;
@@ -1148,28 +1176,14 @@ impl TerminalSession {
                     .published
                     .lock()
                     .expect("published mutex poisoned");
-                let still_current =
-                    reply_seq == 0 || termd.handle_role_seq(self.handle) == Some(reply_seq);
-                let mut changed = false;
-                if still_current {
-                    if guard.meta.cached_lease.take().is_some() {
-                        changed = true;
-                    }
-                    if err.is_code(code::NOT_OWNER) {
-                        if guard.meta.role == Role::Own || guard.meta.transient_own {
-                            guard.meta.role = Role::Attach;
-                            guard.meta.transient_own = false;
-                            changed = true;
-                        }
-                    } else if !err.is_code(code::TOO_LARGE)
-                        && !err.is_code(code::BUSY)
-                        && guard.meta.transient_own
-                    {
-                        guard.meta.transient_own = false;
-                        changed = true;
-                    }
-                }
-                if changed {
+                if apply_release_error(
+                    &mut guard.meta,
+                    &termd,
+                    self.handle,
+                    pre_seq,
+                    reply_seq,
+                    &err,
+                ) {
                     guard.meta.meta_gen += 1;
                 }
                 self.meta = guard.meta.clone();
@@ -1349,7 +1363,6 @@ impl TerminalSession {
             id: self.id.clone(),
             shared: Arc::clone(&self.shared),
             inbox: Arc::clone(&self.inbox),
-            wake: self.hub.wake_fn(),
         });
     }
 
@@ -1522,7 +1535,7 @@ fn session_worker_loop(
     let mut viewing_scrollback = false;
     let mut view_offset_zeroed = false;
     let mut bell_delta = 0u64;
-    let mut role_override: Option<(Role, Option<String>)> = None;
+    let mut role_override: Option<(Role, Option<String>, u64)> = None;
     let mut owner_override: Option<Option<OwnerInfo>> = None;
     let mut writer_override: Option<Option<WriterInfo>> = None;
     let mut clear_cached_lease = false;
@@ -1557,6 +1570,7 @@ fn session_worker_loop(
                 if pending_recall.take().is_some() {
                     clear_cached_lease = true;
                     meta_dirty = true;
+                    coalescer.mark_immediate();
                 }
             } else if skipped_while_hidden {
                 if conn_state.is_live() && !closed {
@@ -1566,7 +1580,6 @@ fn session_worker_loop(
                             id: session_id.clone(),
                             shared: Arc::clone(&shared),
                             inbox: Arc::clone(&inbox),
-                            wake: Arc::clone(&wake),
                         });
                     }
                 }
@@ -1575,15 +1588,6 @@ fn session_worker_loop(
                 coalescer.mark_immediate();
             } else if conn_state.is_live() && meta_dirty {
                 coalescer.mark_immediate();
-            }
-        }
-        if inbox.take_repaint_failed() {
-            skipped_while_hidden = false;
-            if visible && conn_state.is_live() {
-                screen_dirty_while_hidden = false;
-                coalescer.mark_immediate();
-            } else if !visible {
-                screen_dirty_while_hidden = true;
             }
         }
         if let Some(directive) = inbox.take_pending_recall() {
@@ -1896,7 +1900,6 @@ fn session_worker_loop(
                                         id: session_id.clone(),
                                         shared: Arc::clone(&shared),
                                         inbox: Arc::clone(&inbox),
-                                        wake: Arc::clone(&wake),
                                     });
                                 }
                             } else {
@@ -1931,10 +1934,20 @@ fn session_worker_loop(
                             coalescer.mark_dirty();
                         }
                     }
-                    Event::Role { role, reason, .. } => {
-                        role_override = Some((role, reason));
-                        meta_dirty = true;
-                        coalescer.mark_immediate();
+                    Event::Role {
+                        role,
+                        reason,
+                        wire_seq,
+                        ..
+                    } => {
+                        if role_override
+                            .as_ref()
+                            .is_none_or(|(_, _, prev_seq)| wire_seq >= *prev_seq)
+                        {
+                            role_override = Some((role, reason, wire_seq));
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
                     }
                     Event::Owner { owner, .. } => {
                         owner_override = Some(owner);
@@ -2278,6 +2291,20 @@ fn session_worker_loop(
             }
         }
 
+        if inbox.take_repaint_refused_if_drained()
+            && conn_state.is_live()
+            && !closed
+            && skipped_while_hidden
+        {
+            // Keep `skipped_while_hidden = true` while resubscribe is in flight so post-gap
+            // `Event::Output` never feeds into the pre-gap `Vt`. If `!conn_state.is_live()`
+            // (for example `unavailable` after `EVENT link reconnecting`), wait for `EVENT link
+            // live` + `REPAINT` instead of resubscribing.
+            shared.needs_resubscribe.store(true, Ordering::Release);
+            shared.has_news.store(true, Ordering::Release);
+            wake();
+        }
+
         if let Some(due) = grow_repaint_due {
             if Instant::now() >= due {
                 grow_repaint_due = None;
@@ -2288,7 +2315,6 @@ fn session_worker_loop(
                             id: session_id.clone(),
                             shared: Arc::clone(&shared),
                             inbox: Arc::clone(&inbox),
-                            wake: Arc::clone(&wake),
                         });
                     }
                 }
@@ -2541,7 +2567,7 @@ fn publish_snapshot(
     viewing_scrollback: bool,
     view_offset_zeroed: &mut bool,
     bell_delta: &mut u64,
-    role_override: &mut Option<(Role, Option<String>)>,
+    role_override: &mut Option<(Role, Option<String>, u64)>,
     owner_override: &mut Option<Option<OwnerInfo>>,
     writer_override: &mut Option<Option<WriterInfo>>,
     clear_cached_lease: &mut bool,
@@ -2657,22 +2683,26 @@ fn publish_snapshot(
         *bell_delta = 0;
         metadata_updated = true;
     }
-    if let Some((new_role, _reason)) = role_override.take() {
-        if slot.meta.role != new_role {
-            slot.meta.role = new_role;
-            metadata_updated = true;
-        }
-        if new_role != Role::Own {
-            if slot.meta.transient_own || slot.meta.cached_lease.is_some() {
-                slot.meta.transient_own = false;
-                slot.meta.cached_lease = None;
+    if let Some((new_role, _reason, ev_seq)) = role_override.take() {
+        if ev_seq >= slot.meta.role_seq {
+            slot.meta.role_seq = ev_seq;
+            let prev_role = slot.meta.role;
+            if prev_role != new_role {
+                slot.meta.role = new_role;
                 metadata_updated = true;
             }
-        } else {
-            let next_transient = slot.meta.cached_lease.is_some();
-            if slot.meta.transient_own != next_transient {
-                slot.meta.transient_own = next_transient;
-                metadata_updated = true;
+            if new_role != Role::Own {
+                if slot.meta.transient_own || slot.meta.cached_lease.is_some() {
+                    slot.meta.transient_own = false;
+                    slot.meta.cached_lease = None;
+                    metadata_updated = true;
+                }
+            } else if prev_role != Role::Own {
+                let next_transient = slot.meta.cached_lease.is_some();
+                if slot.meta.transient_own != next_transient {
+                    slot.meta.transient_own = next_transient;
+                    metadata_updated = true;
+                }
             }
         }
     }
@@ -2737,6 +2767,71 @@ fn publish_snapshot(
         shared.has_news.store(true, Ordering::Release);
         wake();
     }
+}
+
+fn is_role_reply_current(
+    termd: &TermdHandle,
+    handle: u32,
+    reply_seq: u64,
+    meta_role_seq: u64,
+) -> bool {
+    reply_seq > 0 && reply_seq >= meta_role_seq && termd.handle_role_seq(handle) == Some(reply_seq)
+}
+
+fn is_release_error_current(
+    termd: &TermdHandle,
+    handle: u32,
+    pre_seq: u64,
+    reply_seq: u64,
+    meta_role_seq: u64,
+) -> bool {
+    if reply_seq > 0 {
+        reply_seq >= meta_role_seq
+            && termd
+                .handle_role_seq(handle)
+                .is_some_and(|cur| cur <= reply_seq)
+    } else {
+        meta_role_seq <= pre_seq
+            && termd
+                .handle_role_seq(handle)
+                .is_none_or(|cur| cur <= pre_seq)
+    }
+}
+
+fn apply_release_error(
+    meta: &mut PublishedMeta,
+    termd: &TermdHandle,
+    handle: u32,
+    pre_seq: u64,
+    reply_seq: u64,
+    err: &Error,
+) -> bool {
+    if err.is_code(code::NOT_OWNER) {
+        if !is_role_reply_current(termd, handle, reply_seq, meta.role_seq) {
+            return false;
+        }
+        meta.role_seq = reply_seq;
+        let mut changed = meta.cached_lease.take().is_some();
+        if meta.role == Role::Own || meta.transient_own {
+            meta.role = Role::Attach;
+            meta.transient_own = false;
+            changed = true;
+        }
+        return changed;
+    }
+    if !is_release_error_current(termd, handle, pre_seq, reply_seq, meta.role_seq) {
+        return false;
+    }
+    let mut changed = meta.cached_lease.take().is_some();
+    if reply_seq > 0
+        && !err.is_code(code::TOO_LARGE)
+        && !err.is_code(code::BUSY)
+        && meta.transient_own
+    {
+        meta.transient_own = false;
+        changed = true;
+    }
+    changed
 }
 
 fn apply_take_reply(meta: &mut PublishedMeta, opts: &TakeOptions, reply: &TakeReply) {
@@ -2980,23 +3075,30 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 wake,
             } => {
                 if take_first {
-                    match termd.take(handle, None) {
-                        Ok(new_role) => {
+                    let take_opts = TakeOptions::default();
+                    match termd.take_with_seq(handle, &take_opts) {
+                        Ok((reply, reply_seq)) => {
+                            let new_role = reply.role;
                             let mut guard =
                                 shared.published.lock().expect("published mutex poisoned");
                             let mut notify_window = false;
-                            if guard.meta.role != new_role {
-                                guard.meta.role = new_role;
-                                guard.meta.meta_gen += 1;
-                                notify_window = true;
-                            }
-                            if new_role == Role::Own
-                                && (guard.meta.transient_own || guard.meta.cached_lease.is_some())
+                            if is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq)
                             {
-                                guard.meta.transient_own = false;
-                                guard.meta.cached_lease = None;
-                                guard.meta.meta_gen += 1;
-                                notify_window = true;
+                                guard.meta.role_seq = reply_seq;
+                                if guard.meta.role != new_role {
+                                    guard.meta.role = new_role;
+                                    guard.meta.meta_gen += 1;
+                                    notify_window = true;
+                                }
+                                if new_role == Role::Own
+                                    && (guard.meta.transient_own
+                                        || guard.meta.cached_lease.is_some())
+                                {
+                                    guard.meta.transient_own = false;
+                                    guard.meta.cached_lease = None;
+                                    guard.meta.meta_gen += 1;
+                                    notify_window = true;
+                                }
                             }
                             if new_role != Role::Own {
                                 log::debug!(
@@ -3030,11 +3132,14 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     }
                 }
                 shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = termd.resize(handle, cols, rows) {
+                if let Err((e, reply_seq)) = termd.resize_with_seq(handle, cols, rows) {
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
                     let mut notify = false;
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    if e.is_code(code::NOT_OWNER) {
+                    if e.is_code(code::NOT_OWNER)
+                        && is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq)
+                    {
+                        guard.meta.role_seq = reply_seq;
                         if guard.meta.role == Role::Own {
                             guard.meta.role = Role::Attach;
                             guard.meta.meta_gen += 1;
@@ -3093,22 +3198,28 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 id,
                 shared,
                 inbox,
-                wake,
             } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.repaint(handle) {
                     if !id.is_empty() {
                         log::warn!("terminal {id}: repaint was refused: {e}");
                     }
-                    if !matches!(e, Error::Disconnected { .. }) && !e.is_code(code::UNAVAILABLE) {
-                        if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
-                            shared.repaint_unsupported.store(true, Ordering::Release);
-                        }
-                        shared.needs_resubscribe.store(true, Ordering::Release);
-                        inbox.note_repaint_failed();
-                        shared.has_news.store(true, Ordering::Release);
-                        wake();
+                    if matches!(e, Error::Disconnected { .. }) {
+                        continue;
                     }
+                    // `unavailable` after wire-ordered `EVENT link` left `Live` means the handle
+                    // is already non-live: keep skipping and wait for `EVENT link live` +
+                    // `REPAINT`. By contrast, `unavailable` while the handle is still live on the
+                    // wire (transient bus/serving-host error), `failed` (transient error on a live
+                    // handle), `unsupported`/`unknown_op`, or any other wire refusal notifies the
+                    // worker to recover via resubscribe.
+                    if e.is_code(code::UNAVAILABLE) && !termd.handle_link_is_live(handle) {
+                        continue;
+                    }
+                    if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
+                        shared.repaint_unsupported.store(true, Ordering::Release);
+                    }
+                    inbox.note_repaint_refused();
                 }
             }
             AsyncCmd::Take {
@@ -3121,8 +3232,10 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             } => match termd.take_with_seq(handle, &opts) {
                 Ok((reply, reply_seq)) => {
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let applied = termd.handle_role_seq(handle) == Some(reply_seq);
+                    let applied =
+                        is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
                     if applied {
+                        guard.meta.role_seq = reply_seq;
                         apply_take_reply(&mut guard.meta, &opts, &reply);
                         guard.meta.meta_gen += 1;
                     }
@@ -3180,54 +3293,45 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 restore,
                 shared,
                 wake,
-            } => match termd.release_with_seq(handle, restore) {
-                Ok((reply, reply_seq)) => {
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let applied = termd.handle_role_seq(handle) == Some(reply_seq);
-                    if applied {
-                        guard.meta.role = reply.role;
-                        guard.meta.transient_own = false;
-                        guard.meta.cached_lease = None;
-                        guard.meta.meta_gen += 1;
-                    }
-                    drop(guard);
-                    if applied {
-                        shared.has_news.store(true, Ordering::Release);
-                        wake();
-                    }
-                }
-                Err((e, reply_seq)) => {
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let still_current =
-                        reply_seq == 0 || termd.handle_role_seq(handle) == Some(reply_seq);
-                    let mut changed = false;
-                    if still_current {
-                        if guard.meta.cached_lease.take().is_some() {
-                            changed = true;
-                        }
-                        if e.is_code(code::NOT_OWNER) {
-                            if guard.meta.role == Role::Own || guard.meta.transient_own {
-                                guard.meta.role = Role::Attach;
-                                guard.meta.transient_own = false;
-                                changed = true;
-                            }
-                        } else if !e.is_code(code::TOO_LARGE)
-                            && !e.is_code(code::BUSY)
-                            && guard.meta.transient_own
-                        {
+            } => {
+                let pre_seq = termd.handle_role_seq(handle).unwrap_or(0);
+                match termd.release_with_seq(handle, restore) {
+                    Ok((reply, reply_seq)) => {
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        let applied =
+                            is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
+                        if applied {
+                            guard.meta.role_seq = reply_seq;
+                            guard.meta.role = reply.role;
                             guard.meta.transient_own = false;
-                            changed = true;
+                            guard.meta.cached_lease = None;
+                            guard.meta.meta_gen += 1;
+                        }
+                        drop(guard);
+                        if applied {
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
                         }
                     }
-                    if changed {
-                        guard.meta.meta_gen += 1;
-                        drop(guard);
-                        shared.has_news.store(true, Ordering::Release);
-                        wake();
+                    Err((e, reply_seq)) => {
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        if apply_release_error(
+                            &mut guard.meta,
+                            &termd,
+                            handle,
+                            pre_seq,
+                            reply_seq,
+                            &e,
+                        ) {
+                            guard.meta.meta_gen += 1;
+                            drop(guard);
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
+                        }
+                        log::debug!("terminal {id}: release was refused: {e}");
                     }
-                    log::debug!("terminal {id}: release was refused: {e}");
                 }
-            },
+            }
             AsyncCmd::Viewport {
                 handle,
                 id,
@@ -3363,6 +3467,7 @@ mod tests {
                     scrollback: ScrollbackState::default(),
                     bell_total: 0,
                     role: Role::Own,
+                    role_seq: 0,
                     owner: None,
                     last_writer: None,
                     transient_own: false,
@@ -3433,7 +3538,6 @@ mod tests {
                 id: "t1".into(),
                 shared: Arc::clone(&s1),
                 inbox: Arc::new(SessionInbox::new(4096)),
-                wake: Arc::clone(&wake),
             });
         }
         q.push(AsyncCmd::Resize {
@@ -3626,6 +3730,163 @@ mod tests {
             // Unread worker metadata change must still be visible (`meta_gen != seen_meta_gen`).
             assert_ne!(slot.meta.meta_gen, seen_meta_gen);
             assert_eq!(slot.meta.role, Role::Attach);
+        }
+    }
+
+    #[test]
+    fn stale_queued_role_event_never_clobbers_newer_take_reply_role_seq() {
+        let shared = dummy_shared();
+        {
+            let mut slot = shared.published.lock().unwrap();
+            slot.meta.role = Role::Own;
+            slot.meta.role_seq = 10;
+            slot.meta.transient_own = true;
+            slot.meta.cached_lease = Some(CachedLease {
+                generation: 1,
+                lease: "L-NEW".into(),
+                size: Some((60, 20)),
+            });
+        }
+
+        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &Theme::default())));
+        let mut screen = Screen::new(80, 24);
+        let mut fill_scratch = PendingFillDelta::default();
+        let mut osc_title = String::new();
+        let mut prev_vt_title = String::new();
+        let mut view_offset_zeroed = false;
+        let mut bell_delta = 0u64;
+        let mut owner_override = None;
+        let mut writer_override = None;
+        let mut clear_cached_lease = false;
+        let mut lease_check_gen = None;
+        let mut cleared_for_delta = false;
+        let mut meta_dirty = true;
+        let conn_state = PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 1,
+        };
+
+        // Older queued `EVENT role attach` (`wire_seq = 9 < 10`) drained after `take` reply must
+        // be ignored, preserving `Role::Own`, `transient_own`, and `cached_lease`.
+        let mut stale_role = Some((Role::Attach, Some("taken".into()), 9u64));
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut stale_role,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &conn_state,
+            true,
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        {
+            let slot = shared.published.lock().unwrap();
+            assert_eq!(slot.meta.role, Role::Own);
+            assert_eq!(slot.meta.role_seq, 10);
+            assert!(slot.meta.transient_own);
+            assert_eq!(
+                slot.meta.cached_lease.as_ref().map(|l| l.lease.as_str()),
+                Some("L-NEW")
+            );
+        }
+
+        // Redundant `EVENT role own` (`wire_seq = 11`) while already `Own` with `transient_own`
+        // (e.g. after `release` returned `too_large` and cleared `cached_lease`) must preserve
+        // `transient_own = true`.
+        {
+            let mut slot = shared.published.lock().unwrap();
+            slot.meta.cached_lease = None;
+        }
+        let mut same_own = Some((Role::Own, None, 11u64));
+        meta_dirty = true;
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut same_own,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &conn_state,
+            true,
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        {
+            let slot = shared.published.lock().unwrap();
+            assert_eq!(slot.meta.role, Role::Own);
+            assert_eq!(slot.meta.role_seq, 11);
+            assert!(slot.meta.transient_own);
+        }
+
+        // Newer `EVENT role attach` (`wire_seq = 12 >= 11`) must demote cleanly and clear
+        // `transient_own` and `cached_lease`.
+        let mut newer_demote = Some((Role::Attach, Some("taken".into()), 12u64));
+        meta_dirty = true;
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut newer_demote,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &conn_state,
+            true,
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        {
+            let slot = shared.published.lock().unwrap();
+            assert_eq!(slot.meta.role, Role::Attach);
+            assert_eq!(slot.meta.role_seq, 12);
+            assert!(!slot.meta.transient_own);
+            assert!(slot.meta.cached_lease.is_none());
         }
     }
 }
