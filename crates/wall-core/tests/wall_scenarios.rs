@@ -12010,3 +12010,114 @@ fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
     h.run_ok(&format!("wall.ungroup {gid}"));
     assert!(h.wall.groups().group(&gid).is_none());
 }
+
+#[test]
+fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
+    let storage = SharedStorage::default();
+    let (gid, saved_w, saved_h, saved_size) = {
+        let mut h1 = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
+        h1.run_ok("wall.snap off");
+        let t1 = h1.spawn();
+        let t2 = h1.spawn();
+        let t3 = h1.spawn();
+        let t4 = h1.spawn();
+        h1.run_ok(&format!("wall.group {t1} {t2} {t3} {t4}"));
+        let gid = h1.wall.groups().group_of(&t1).expect("gid");
+        let frame = h1
+            .frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .expect("saved frame")
+            .frame_rect;
+        let sz = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        (gid, frame.width(), frame.height(), sz)
+    };
+
+    // Case A: row-1 member t2 dies -> [t1, t3, t4] still needs 2 columns x 2 rows.
+    // Width MUST stay saved_w (never halve to 1 column).
+    let mut h_a = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
+    h_a.wall.set_live_terminals(&["t1", "t3", "t4"]);
+    for id in ["t1", "t3", "t4"] {
+        h_a.wall
+            .terminal_appeared(TerminalAppeared::adopted(id, saved_size.0, saved_size.1));
+    }
+    h_a.pump();
+    let frame_a = h_a
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("frame A")
+        .frame_rect;
+    assert!(
+        (frame_a.width() - saved_w).abs() < 1e-6,
+        "pruning row-1 member t2 must preserve 2-column width: saved={saved_w} got={}",
+        frame_a.width()
+    );
+    assert!(
+        (frame_a.height() - saved_h).abs() < 1e-6,
+        "pruning t2 leaves 3 members (2 rows): saved={saved_h} got={}",
+        frame_a.height()
+    );
+    assert!(
+        h_a.wall.terminal("t1").unwrap().cols.abs_diff(saved_size.0) <= 2,
+        "t1 cols must not be crushed to half-width: saved={} got={}",
+        saved_size.0,
+        h_a.wall.terminal("t1").unwrap().cols
+    );
+
+    // Case B: t2 and t4 die -> [t1, t3] forms 2 columns x 1 row.
+    // Width MUST stay saved_w while height shrinks to 1 row.
+    let mut h_b = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
+    h_b.wall.set_live_terminals(&["t1", "t3"]);
+    for id in ["t1", "t3"] {
+        h_b.wall
+            .terminal_appeared(TerminalAppeared::adopted(id, saved_size.0, saved_size.1));
+    }
+    h_b.pump();
+    let frame_b = h_b
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("frame B")
+        .frame_rect;
+    assert!(
+        (frame_b.width() - saved_w).abs() < 1e-6,
+        "pruning t2+t4 leaves 2 columns: saved={saved_w} got={}",
+        frame_b.width()
+    );
+    assert!(
+        frame_b.height() < saved_h * 0.75,
+        "pruning t2+t4 leaves 1 row: saved={saved_h} got={}",
+        frame_b.height()
+    );
+
+    // Case C: t2, t3, t4 die -> sole survivor [t1] shrinks cleanly to 1 column x 1 row.
+    let mut h_c = Harness::with_storage(storage, "prune-row1", WallOptions::default());
+    h_c.wall.set_live_terminals(&["t1"]);
+    h_c.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
+    h_c.pump();
+    let frame_c = h_c
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("frame C")
+        .frame_rect;
+    assert!(
+        frame_c.width() < saved_w * 0.75,
+        "sole survivor [t1] must shrink to 1 column: saved={saved_w} got={}",
+        frame_c.width()
+    );
+    assert!(
+        frame_c.height() < saved_h * 0.75,
+        "sole survivor [t1] must shrink to 1 row: saved={saved_h} got={}",
+        frame_c.height()
+    );
+}

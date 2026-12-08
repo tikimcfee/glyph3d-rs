@@ -471,8 +471,8 @@ impl Groups {
                         .values()
                         .filter(|c| c.parent.as_deref() == Some(gid.as_str()))
                         .count();
-                    let total_cells = group.members.len() + child_count;
-                    let target = group.columns.min(total_cells).max(1);
+                    let target =
+                        Self::tile_target_cols(group.columns, group.members.len(), child_count);
                     let cols = Self::tile_tree_cols(&split.tree).max(target);
                     tile_cols.insert(gid.clone(), cols);
                 }
@@ -997,8 +997,11 @@ impl Groups {
                                 old_rows,
                                 new_rows,
                             );
-                            let total_cells = members.len() + children.len();
-                            let target_cols = group.columns.min(total_cells).max(1);
+                            let target_cols = Self::tile_target_cols(
+                                group.columns,
+                                members.len(),
+                                children.len(),
+                            );
                             let alloc_cols =
                                 self.tile_cols.get(&gid).copied().unwrap_or_else(|| {
                                     Self::tile_tree_cols(&split.tree).max(target_cols)
@@ -1720,8 +1723,11 @@ impl Groups {
             return Ok(());
         }
         if group.layout == GroupLayout::Tile && group.parent.is_none() {
-            let total_cells = group.members.len() + self.children(gid).len();
-            let cols = group.columns.min(total_cells).max(1);
+            let cols = Self::tile_target_cols(
+                group.columns,
+                group.members.len(),
+                self.children(gid).len(),
+            );
             self.tile_cols.insert(gid.to_owned(), cols);
         }
         self.commit(
@@ -2818,10 +2824,21 @@ impl Groups {
         }
     }
 
+    /// Target column count for a top-level tile group given its configured `columns`
+    /// and total cell count (members + nested children).
+    fn tile_target_cols(columns: usize, member_count: usize, child_count: usize) -> usize {
+        columns.min(member_count + child_count).max(1)
+    }
+
     /// Reconcile a top-level tile group's `split.h` and `split.w` after `WallStore::prune` drops
     /// dead members before boot adoption (its `split::remove` can collapse a row or column in
     /// `split.tree` without scaling `split.h`/`split.w`). Returns `true` if `pruned.split` changed.
-    pub(crate) fn reconcile_pruned_tile(&self, gid: &str, pruned: &mut Group) -> bool {
+    pub(crate) fn reconcile_pruned_tile(
+        &self,
+        gid: &str,
+        pruned: &mut Group,
+        child_count: usize,
+    ) -> bool {
         if pruned.layout != GroupLayout::Tile || pruned.parent.is_some() {
             return false;
         }
@@ -2849,7 +2866,7 @@ impl Groups {
             .get(gid)
             .copied()
             .unwrap_or_else(|| Self::tile_tree_cols(&old_split.tree));
-        let new_cols = Self::tile_tree_cols(&new_split.tree);
+        let new_cols = Self::tile_target_cols(pruned.columns, pruned.members.len(), child_count);
         if new_cols < old_cols && pruned.columns >= old_cols {
             Self::resize_tile_width_for_cols(
                 new_split,
@@ -2907,8 +2924,11 @@ impl Groups {
                 new_rows,
             );
             if group.parent.is_none() {
-                let total_cells = group.members.len() + self.children(gid).len();
-                let target_cols = group.columns.min(total_cells).max(1);
+                let target_cols = Self::tile_target_cols(
+                    group.columns,
+                    group.members.len(),
+                    self.children(gid).len(),
+                );
                 let alloc_cols = self
                     .tile_cols
                     .get(gid)

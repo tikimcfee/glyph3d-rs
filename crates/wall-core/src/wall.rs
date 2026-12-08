@@ -3613,8 +3613,19 @@ impl WallCore {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let child_counts: HashMap<String, usize> = map
+                .keys()
+                .map(|gid| {
+                    let count = map
+                        .values()
+                        .filter(|c| c.parent.as_deref() == Some(gid.as_str()))
+                        .count();
+                    (gid.clone(), count)
+                })
+                .collect();
             for (gid, g) in &mut map {
-                if self.groups.reconcile_pruned_tile(gid, g) {
+                let child_count = child_counts.get(gid).copied().unwrap_or(0);
+                if self.groups.reconcile_pruned_tile(gid, g, child_count) {
                     self.model.store_mut().set_group(gid, g.clone());
                 }
             }
