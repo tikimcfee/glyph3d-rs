@@ -165,8 +165,7 @@ fn send_reply(sock: &mut UnixStream, req: u64, mut body: serde_json::Value) {
         obj.insert("req".into(), serde_json::json!(req));
         obj.insert("ok".into(), serde_json::json!(true));
     }
-    sock.write_all(&frame::encode_json(ty::REPLY, 0, &body))
-        .unwrap();
+    let _ = sock.write_all(&frame::encode_json(ty::REPLY, 0, &body));
 }
 
 fn send_repaint(sock: &mut UnixStream, handle: u32, cols: u16, rows: u16, bytes: &[u8]) {

@@ -7,7 +7,7 @@ use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease,
 use glyph_vt::Theme;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
     Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, RemoteTermInfo, Role, Subscribe,
@@ -285,12 +285,13 @@ struct DaemonTracking {
 
 pub(crate) struct HubInner {
     termd_handle: TermdHandle,
-    termd_owner: Mutex<Option<Termd>>,
     routing: Mutex<RoutingTable>,
     daemon: Mutex<DaemonTracking>,
     async_queue: Arc<AsyncCmdQueue>,
     async_worker: Mutex<Option<JoinHandle<()>>>,
     router_thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    router_tid: std::sync::atomic::AtomicU64,
     closing: AtomicBool,
     status_wake_all: AtomicBool,
     theme: Mutex<Theme>,
@@ -308,19 +309,22 @@ impl Drop for HubInner {
                 inbox.close();
             }
         }
-        // Dropping `Termd` shuts down the socket and joins `termd-client`'s reader thread, which
-        // closes `events()` and causes `router_thread` to exit immediately.
-        if let Ok(mut owner) = self.termd_owner.lock() {
-            drop(owner.take());
-        }
+        // Shut down the underlying `termd-client` socket so its reader thread exits immediately,
+        // dropping the event sender and unblocking `router_thread`'s blocking `recv()` with zero
+        // polling or timers.
+        self.termd_handle.close();
         if let Ok(mut router) = self.router_thread.lock() {
             if let Some(join) = router.take() {
-                let _ = join.join();
+                if join.thread().id() != thread::current().id() {
+                    let _ = join.join();
+                }
             }
         }
         if let Ok(mut worker) = self.async_worker.lock() {
             if let Some(join) = worker.take() {
-                let _ = join.join();
+                if join.thread().id() != thread::current().id() {
+                    let _ = join.join();
+                }
             }
         }
     }
@@ -440,7 +444,6 @@ impl SessionHub {
 
         let inner = Arc::new(HubInner {
             termd_handle,
-            termd_owner: Mutex::new(Some(termd)),
             routing: Mutex::new(RoutingTable {
                 inboxes: HashMap::new(),
                 early: HashMap::new(),
@@ -459,6 +462,8 @@ impl SessionHub {
             async_queue,
             async_worker: Mutex::new(Some(async_worker)),
             router_thread: Mutex::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            router_tid: std::sync::atomic::AtomicU64::new(0),
             closing: AtomicBool::new(false),
             status_wake_all: AtomicBool::new(false),
             theme: Mutex::new(options.theme.clone()),
@@ -467,10 +472,9 @@ impl SessionHub {
         });
 
         let weak_inner = Arc::downgrade(&inner);
-        let router_inner = Arc::clone(&inner);
         let router = thread::Builder::new()
             .name("term-session-router".into())
-            .spawn(move || router_loop(router_inner, weak_inner))
+            .spawn(move || router_loop(termd, weak_inner))
             .map_err(Error::Io)?;
         *inner
             .router_thread
@@ -503,10 +507,7 @@ impl SessionHub {
                 inbox.close();
             }
         }
-        if let Ok(mut owner) = self.inner.termd_owner.lock() {
-            drop(owner.take());
-        }
-        self.inner.termd_handle().close();
+        self.inner.termd_handle.close();
     }
 
     /// Current default [`Theme`] used for newly spawned or adopted terminals.
@@ -767,80 +768,67 @@ impl SessionHub {
     }
 }
 
-fn router_loop(boot_inner: Arc<HubInner>, weak: std::sync::Weak<HubInner>) {
-    // Take `Termd` out of `boot_inner` onto the router stack, then drop our strong `Arc<HubInner>`
-    // BEFORE entering the loop! Why? If `router_loop` held a strong `Arc<HubInner>`, `HubInner`'s
-    // refcount would never reach 0 when the user drops `SessionHub` and all `TerminalSession`s!
-    let Some(termd) = boot_inner
-        .termd_owner
-        .lock()
-        .expect("termd_owner poisoned")
-        .take()
-    else {
-        return;
-    };
-    drop(boot_inner);
+fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(inner) = weak.upgrade() {
+        if let Ok(stat) = std::fs::read_to_string("/proc/thread-self/stat") {
+            if let Some(tid) = stat
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                inner.router_tid.store(tid, Ordering::Release);
+            }
+        }
+    }
 
-    loop {
-        // Poll with a short timeout so dropping the last external `SessionHub` / `TerminalSession`
-        // (`weak.upgrade() == None`) terminates `router_loop` and drops `termd` cleanly even when
-        // the daemon is completely idle!
-        match termd
-            .events()
-            .recv_timeout(std::time::Duration::from_millis(50))
-        {
-            Ok(ev) => {
-                let Some(inner) = weak.upgrade() else {
-                    break;
-                };
-                if inner.is_closing() {
-                    break;
+    // Block in kernel `recv()` with zero polling or timers. When the last strong `Arc<HubInner>`
+    // drops (or `SessionHub::shutdown` runs), `HubInner` calls `termd_handle.close()`, shutting
+    // down the socket so `termd-client`'s reader thread exits immediately and drops `events_tx`,
+    // waking this `recv()` with `Err(RecvError)`.
+    while let Ok(ev) = termd.events().recv() {
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        if inner.is_closing() {
+            break;
+        }
+        dispatch_wire_event(&inner, ev);
+    }
+
+    if let Some(inner) = weak.upgrade() {
+        if !inner.is_closing() {
+            let notify = {
+                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                if matches!(guard.state, DaemonState::Gone { .. }) {
+                    false
+                } else {
+                    let msg = "daemon stopped".to_string();
+                    guard.state = DaemonState::Gone {
+                        restart: false,
+                        code: None,
+                        message: msg.clone(),
+                    };
+                    guard.events.push_back(DaemonEvent::Gone {
+                        restart: false,
+                        code: None,
+                        message: msg,
+                    });
+                    true
                 }
-                dispatch_wire_event(&inner, ev);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if weak.upgrade().is_none_or(|inner| inner.is_closing()) {
-                    break;
+            };
+            if notify {
+                let table = inner.routing.lock().expect("routing mutex poisoned");
+                for inbox in table.inboxes.values() {
+                    let _ = inbox.push_unbounded(Event::Disconnected {
+                        restart: false,
+                        code: None,
+                        message: "daemon stopped".to_string(),
+                    });
+                    inbox.close();
                 }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(inner) = weak.upgrade() {
-                    if !inner.is_closing() {
-                        let notify = {
-                            let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
-                            if matches!(guard.state, DaemonState::Gone { .. }) {
-                                false
-                            } else {
-                                let msg = "daemon stopped".to_string();
-                                guard.state = DaemonState::Gone {
-                                    restart: false,
-                                    code: None,
-                                    message: msg.clone(),
-                                };
-                                guard.events.push_back(DaemonEvent::Gone {
-                                    restart: false,
-                                    code: None,
-                                    message: msg,
-                                });
-                                true
-                            }
-                        };
-                        if notify {
-                            let table = inner.routing.lock().expect("routing mutex poisoned");
-                            for inbox in table.inboxes.values() {
-                                let _ = inbox.push_unbounded(Event::Disconnected {
-                                    restart: false,
-                                    code: None,
-                                    message: "daemon stopped".to_string(),
-                                });
-                                inbox.close();
-                            }
-                            drop(table);
-                            (inner.wake)();
-                        }
-                    }
-                }
-                break;
+                drop(table);
+                (inner.wake)();
             }
         }
     }
@@ -1016,6 +1004,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     #[test]
@@ -1110,5 +1099,198 @@ mod tests {
             ]
         });
         assert_ne!(status_wake_sig(&base), status_wake_sig(&with_error));
+    }
+
+    #[test]
+    fn router_thread_has_zero_idle_wakeups_and_exits_promptly_on_drop_and_shutdown() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Condvar;
+        use std::time::Instant;
+        use termd_client::frame::{self, ty, FrameDecoder};
+
+        let dir = std::env::temp_dir().join(format!(
+            "g3d-hub-idle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock_path = dir.join("termd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (eof_tx, eof_rx) = mpsc::channel::<usize>();
+        let server = thread::spawn(move || {
+            for conn_idx in 0..3usize {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut dec = FrameDecoder::default();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    dec.feed(&buf[..n]);
+                    while let Ok(Some(f)) = dec.next_frame() {
+                        match f.ty {
+                            ty::HELLO => {
+                                let welcome = serde_json::json!({
+                                    "proto": [1, 9],
+                                    "daemon": "mock/1.9",
+                                    "engine": "direct",
+                                    "ns": "idle",
+                                    "pid": 1,
+                                    "features": ["raw"],
+                                    "max_frame": 65536,
+                                    "instance": "inst-idle",
+                                    "generation": 1
+                                });
+                                let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+                            }
+                            ty::REQUEST => {
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let req = v["req"].as_u64().unwrap_or(0);
+                                match v["op"].as_str() {
+                                    Some("subscribe") => {
+                                        let _ = s.write_all(&frame::encode_json(
+                                            ty::REPLY,
+                                            0,
+                                            &serde_json::json!({
+                                                "req": req, "ok": true, "handle": 7,
+                                                "role": "attach", "seq": 1, "cols": 80, "rows": 24
+                                            }),
+                                        ));
+                                    }
+                                    _ => {
+                                        let _ = s.write_all(&frame::encode_json(
+                                            ty::REPLY,
+                                            0,
+                                            &serde_json::json!({"req": req, "ok": true}),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let _ = eof_tx.send(conn_idx);
+            }
+        });
+
+        let target = Target::socket(&sock_path);
+
+        // 1. Idle `SessionHub`: zero idle wakeups on `term-session-router`, and `drop(hub)` closes
+        //    the socket immediately without waiting on any poll interval.
+        let hub1 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
+            .expect("connect hub1");
+        hub1.client().ping().expect("ping hub1");
+
+        #[cfg(target_os = "linux")]
+        {
+            fn read_vol_ctxt(tid: u64) -> Option<u64> {
+                let status =
+                    std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+                status.lines().find_map(|line| {
+                    line.strip_prefix("voluntary_ctxt_switches:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            }
+
+            fn is_sleeping(tid: u64) -> bool {
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                else {
+                    return false;
+                };
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    == Some("S")
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let tid = loop {
+                let tid = hub1.inner.router_tid.load(Ordering::Acquire);
+                if tid != 0 && is_sleeping(tid) {
+                    break tid;
+                }
+                assert!(Instant::now() < deadline, "router thread never parked");
+                thread::yield_now();
+            };
+            // Sample voluntary context switches across a 250 ms quiet window (at 20 Hz polling
+            // this would add ~5 switches; event-driven blocking adds 0).
+            let quiet_gate = (Mutex::new(false), Condvar::new());
+            let before = read_vol_ctxt(tid).expect("read router voluntary_ctxt_switches before");
+            let _ = quiet_gate
+                .1
+                .wait_timeout(quiet_gate.0.lock().unwrap(), Duration::from_millis(250));
+            let after = read_vol_ctxt(tid).expect("read router voluntary_ctxt_switches after");
+            assert_eq!(
+                after - before,
+                0,
+                "idle term-session-router must perform 0 voluntary context switches (got {})",
+                after - before
+            );
+        }
+
+        drop(hub1);
+        assert_eq!(
+            eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("drop(hub1) should close socket promptly"),
+            0
+        );
+
+        // 2. Explicit `hub.shutdown()` closes the socket and stops `router_loop` immediately
+        //    without synthesizing `DaemonEvent::Gone`.
+        let hub2 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
+            .expect("connect hub2");
+        hub2.client().ping().expect("ping hub2");
+        hub2.shutdown();
+        assert_eq!(
+            eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("hub2.shutdown() should close socket promptly"),
+            1
+        );
+        assert!(
+            hub2.poll_daemon_events().is_empty(),
+            "explicit shutdown must not emit spurious DaemonEvent::Gone"
+        );
+        drop(hub2);
+
+        // 3. Dropping `SessionHub` while a `TerminalSession` lives keeps the connection open until
+        //    the last session drops, then closes immediately.
+        let hub3 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
+            .expect("connect hub3");
+        let sess = hub3
+            .attach_with_role("t1", Role::Attach, None, 0)
+            .expect("attach t1");
+        drop(hub3);
+        assert!(
+            eof_rx.try_recv().is_err(),
+            "socket must stay open while TerminalSession still holds Arc<HubInner>"
+        );
+        drop(sess);
+        assert_eq!(
+            eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("dropping last TerminalSession should close hub immediately"),
+            2
+        );
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
