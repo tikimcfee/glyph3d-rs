@@ -3216,7 +3216,14 @@ impl WallCore {
     }
 
     fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
+        let prev_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
         let changed = self.model.set_terminal_role(id, role);
+        let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
+        if prev_durable != next_durable {
+            let owned = id.to_owned();
+            let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+            self.apply_z_order();
+        }
         if changed && !role.is_owner() {
             if let Some(entry) = self.model.terminal(id) {
                 if entry.is_live() {
@@ -3241,7 +3248,15 @@ impl WallCore {
     }
 
     fn terminal_resize_rejected(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
-        self.model.reject_terminal_resize(id, reason)
+        let prev_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
+        let changed = self.model.reject_terminal_resize(id, reason);
+        let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
+        if prev_durable != next_durable {
+            let owned = id.to_owned();
+            let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+            self.apply_z_order();
+        }
+        changed
     }
 
     fn take_terminal(&mut self, id: &str, force: bool, explicit_if_vacant: bool) -> CommandReply {
@@ -3255,7 +3270,7 @@ impl WallCore {
             return CommandReply::err(format!("terminal '{id}' is read-only (watch)"));
         }
         let (durable_cols, durable_rows) = entry.durable_size();
-        if entry.is_owner() {
+        if entry.is_owner() && !force {
             let pty = entry.pty_size();
             self.model.cancel_resize_take(Some(id));
             if pty != (durable_cols, durable_rows) {

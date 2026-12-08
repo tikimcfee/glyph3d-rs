@@ -692,6 +692,26 @@ pub struct WallModel {
     /// Pending 2-step `"Owned by <device> · Take & resize?"` confirmation when the user attempts
     /// to resize an actively owned non-owner panel (or when an `if_vacant: true` take is refused).
     pending_resize_confirm: Option<ResizeTakeConfirm>,
+    /// Pre-optimistic sizes recorded when [`Self::push_effect`] applies a canvas
+    /// [`WallEffect::ResizeTerminal`] before `termd` confirms it, so a refusal (`not_owner`,
+    /// `too_large`, `read_only`, `owned`) or mid-flight demotion restores the real PTY and durable
+    /// box sizes cleanly.
+    resize_rollback: HashMap<String, ResizeRollback>,
+    /// User-requested `(cols, rows)` from an optimistic `ResizeTerminal` that was rolled back on
+    /// role demotion just before the corresponding `not_owner` refusal arrived, so
+    /// [`Self::reject_terminal_resize`] can open the symmetric confirmation prompt at that size.
+    demoted_user_resize: HashMap<String, (u32, u32)>,
+}
+
+/// Last confirmed sizes before an optimistic canvas `WallEffect::ResizeTerminal` mutated an owned
+/// terminal's entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizeRollback {
+    pty: (u32, u32),
+    durable: (u32, u32),
+    box_size: (u32, u32),
+    asked: (u32, u32),
+    user_initiated: bool,
 }
 
 /// One unanswered resize ask sent to termd; fullscreen-machinery resizes
@@ -762,6 +782,8 @@ impl WallModel {
             deferred_resizes: HashMap::new(),
             pending_take_resizes: HashMap::new(),
             pending_resize_confirm: None,
+            resize_rollback: HashMap::new(),
+            demoted_user_resize: HashMap::new(),
         }
     }
 
@@ -1141,10 +1163,30 @@ impl WallModel {
         true
     }
 
+    fn rollback_pending_resize(&mut self, id: &str) -> Option<ResizeRollback> {
+        let rb = self.resize_rollback.remove(id)?;
+        if let Some(entry) = self.terminals.get_mut(id) {
+            if (entry.cols, entry.rows) != rb.pty
+                || (entry.durable_cols, entry.durable_rows) != rb.durable
+                || (entry.box_cols, entry.box_rows) != rb.box_size
+            {
+                entry.cols = rb.pty.0;
+                entry.rows = rb.pty.1;
+                entry.durable_cols = rb.durable.0;
+                entry.durable_rows = rb.durable.1;
+                entry.box_cols = rb.box_size.0;
+                entry.box_rows = rb.box_size.1;
+                self.dirty = true;
+            }
+        }
+        Some(rb)
+    }
+
     /// Update terminal `id`'s subscription role (`Own`, `Attach`, `Watch`).
     ///
-    /// Demoting away from `Own` clears pending canvas resize asks and deferred resizes so future
-    /// confirmed `EVENT size` updates from `termd` are always accepted verbatim.
+    /// Demoting away from `Own` clears pending canvas resize asks and deferred resizes (rolling
+    /// back any unconfirmed optimistic `ResizeTerminal` mutation) so future confirmed `EVENT size`
+    /// updates from `termd` are always accepted verbatim.
     pub fn set_terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
         let Some(entry) = self.terminals.get_mut(id) else {
             return false;
@@ -1157,6 +1199,13 @@ impl WallModel {
             self.resize_asks.remove(id);
             self.deferred_resizes.remove(id);
             self.pending_take_resizes.remove(id);
+            if let Some(rb) = self.rollback_pending_resize(id) {
+                if rb.user_initiated {
+                    self.demoted_user_resize.insert(id.to_owned(), rb.asked);
+                }
+            }
+        } else {
+            self.demoted_user_resize.remove(id);
         }
         if role != PanelRole::Attach
             && self
@@ -1234,43 +1283,68 @@ impl WallModel {
         self.resize_asks.remove(id);
         self.deferred_resizes.remove(id);
         self.pending_take_resizes.remove(id);
+        self.resize_rollback.remove(id);
+        self.demoted_user_resize.remove(id);
     }
 
     /// Handle a `termd` / `mux` refusal to resize or `if_vacant`-take terminal `id`.
     ///
-    /// Immediately clears pending `resize_asks[id]` (and deferred/take asks). When refused with
-    /// [`ResizeRejectReason::Owned`] carrying the active owner on a live `Attach` panel, opens
-    /// the symmetric 2-step `"Owned by <device> · Take & resize?"` confirmation prompt for the
-    /// attempted size (or the panel's durable box size when none was pending).
+    /// Immediately clears pending `resize_asks[id]` (and deferred/take asks), rolling back any
+    /// unconfirmed optimistic `ResizeTerminal` size mutation to the last confirmed PTY and durable
+    /// box sizes. When refused with [`ResizeRejectReason::Owned`] (or [`ResizeRejectReason::NotOwner`]
+    /// on a live `Attach` panel that already knows its active owner), opens the symmetric 2-step
+    /// `"Owned by <device> · Take & resize?"` confirmation prompt for the attempted size.
     pub fn reject_terminal_resize(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
         if !self.terminals.contains_key(id) {
             return false;
         }
         let pending_size = self.pending_take_resizes.remove(id);
+        let rolled_back = self.rollback_pending_resize(id);
+        let demoted_ask = self.demoted_user_resize.remove(id);
         self.resize_asks.remove(id);
         self.deferred_resizes.remove(id);
-        if let ResizeRejectReason::Owned(owner) = reason {
-            let mut changed = false;
-            if let Some(entry) = self.terminals.get_mut(id) {
-                if entry.owner != owner {
-                    entry.owner = owner.clone();
-                    changed = true;
+        let user_asked = pending_size
+            .or_else(|| rolled_back.filter(|r| r.user_initiated).map(|r| r.asked))
+            .or(demoted_ask);
+        match reason {
+            ResizeRejectReason::Owned(owner) => {
+                let mut changed = rolled_back.is_some();
+                if let Some(entry) = self.terminals.get_mut(id) {
+                    if entry.owner != owner {
+                        entry.owner = owner.clone();
+                        changed = true;
+                    }
+                    if entry.is_live() && entry.role == PanelRole::Attach {
+                        if let Some(owner_info) = owner {
+                            let (cols, rows) = user_asked.unwrap_or_else(|| entry.durable_size());
+                            let confirm = ResizeTakeConfirm::new(id, cols, rows, owner_info);
+                            if self.pending_resize_confirm.as_ref() != Some(&confirm) {
+                                self.pending_resize_confirm = Some(confirm);
+                                changed = true;
+                            }
+                        }
+                    }
                 }
-                if entry.is_live() && entry.role == PanelRole::Attach {
-                    if let Some(owner_info) = owner {
-                        let (cols, rows) = pending_size.unwrap_or_else(|| entry.durable_size());
-                        let confirm = ResizeTakeConfirm::new(id, cols, rows, owner_info);
-                        if self.pending_resize_confirm.as_ref() != Some(&confirm) {
-                            self.pending_resize_confirm = Some(confirm);
-                            changed = true;
+                if changed {
+                    self.emit_change();
+                }
+                return true;
+            }
+            ResizeRejectReason::NotOwner => {
+                if let Some(entry) = self.terminals.get(id) {
+                    if entry.is_live() && entry.role == PanelRole::Attach {
+                        if let (Some(owner_info), Some((cols, rows))) =
+                            (entry.owner.clone(), user_asked)
+                        {
+                            let confirm = ResizeTakeConfirm::new(id, cols, rows, owner_info);
+                            if self.pending_resize_confirm.as_ref() != Some(&confirm) {
+                                self.pending_resize_confirm = Some(confirm);
+                            }
                         }
                     }
                 }
             }
-            if changed {
-                self.emit_change();
-            }
-            return true;
+            ResizeRejectReason::TooLarge | ResizeRejectReason::ReadOnly => {}
         }
         self.emit_change();
         true
@@ -1472,7 +1546,13 @@ impl WallModel {
     /// so a late answer to an older ask cannot undo it
     /// ([`Self::take_resize_answer`]).
     pub fn push_effect(&mut self, effect: WallEffect) {
-        if let WallEffect::ResizeTerminal { id, cols, rows, .. } = &effect {
+        if let WallEffect::ResizeTerminal {
+            id,
+            cols,
+            rows,
+            take,
+        } = &effect
+        {
             if let Some(entry) = self.terminals.get(id) {
                 // Passive/layout resizes (split relayout, font/geometry rescale, undo, deferred
                 // Live reapply) NEVER steal a non-owner (`Attach`/`Watch`) PTY; only an explicit
@@ -1484,9 +1564,25 @@ impl WallModel {
                     self.deferred_resizes.insert(id.clone(), (*cols, *rows));
                     return;
                 }
+                let entry_pty = (entry.cols, entry.rows);
+                let entry_durable = (entry.durable_cols, entry.durable_rows);
+                let entry_box = (entry.box_cols, entry.box_rows);
+                let rb = self
+                    .resize_rollback
+                    .entry(id.clone())
+                    .or_insert(ResizeRollback {
+                        pty: entry_pty,
+                        durable: entry_durable,
+                        box_size: entry_box,
+                        asked: (*cols, *rows),
+                        user_initiated: *take,
+                    });
+                rb.asked = (*cols, *rows);
+                rb.user_initiated |= *take;
             }
             self.deferred_resizes.remove(id);
             self.pending_take_resizes.remove(id);
+            self.demoted_user_resize.remove(id);
             self.note_resize_ask(id, *cols, *rows, false);
             if let Some(entry) = self.terminals.get_mut(id) {
                 if (entry.cols, entry.rows) != (*cols, *rows)
@@ -1562,6 +1658,7 @@ impl WallModel {
             {
                 self.pending_resize_confirm = None;
             }
+            self.demoted_user_resize.remove(id);
             self.pending_take_resizes
                 .insert(id.to_owned(), (cols, rows));
             self.effects.push(WallEffect::TakeTerminal {
@@ -1601,6 +1698,7 @@ impl WallModel {
         {
             self.pending_resize_confirm = None;
         }
+        self.demoted_user_resize.remove(id);
         self.pending_take_resizes
             .insert(id.to_owned(), (cols, rows));
         self.effects.push(WallEffect::TakeTerminal {
@@ -1725,6 +1823,8 @@ impl WallModel {
         {
             self.pending_take_resizes.remove(id);
             self.resize_asks.remove(id);
+            self.resize_rollback.remove(id);
+            self.demoted_user_resize.remove(id);
             return ResizeAnswer::MatchedNewest {
                 fullscreen: false,
                 from_take: true,
@@ -1742,6 +1842,8 @@ impl WallModel {
         // 1. Exact match on newest ask.
         if (newest.cols, newest.rows) == (cols, rows) {
             self.resize_asks.remove(id);
+            self.resize_rollback.remove(id);
+            self.demoted_user_resize.remove(id);
             return ResizeAnswer::MatchedNewest {
                 fullscreen: newest.fullscreen,
                 from_take: false,
@@ -1760,6 +1862,8 @@ impl WallModel {
             && newest.rows.abs_diff(rows) <= ASK_ROUNDING_CELLS
         {
             self.resize_asks.remove(id);
+            self.resize_rollback.remove(id);
+            self.demoted_user_resize.remove(id);
             return ResizeAnswer::MatchedNewest {
                 fullscreen: newest.fullscreen,
                 from_take: false,
@@ -1909,6 +2013,9 @@ impl WallModel {
     /// Used for [`ResizeAnswer::Unsolicited`] foreign resizes so the panel scales inside its
     /// durable box with zero group relayout and zero `wall-history` mutation.
     pub fn set_terminal_pty_size_raw(&mut self, id: &str, cols: u32, rows: u32) -> bool {
+        if let Some(rb) = self.resize_rollback.get_mut(id) {
+            rb.pty = (cols, rows);
+        }
         let Some(entry) = self.terminals.get_mut(id) else {
             return false;
         };
@@ -2045,6 +2152,8 @@ impl WallModel {
         self.resize_asks.remove(id);
         self.deferred_resizes.remove(id);
         self.pending_take_resizes.remove(id);
+        self.resize_rollback.remove(id);
+        self.demoted_user_resize.remove(id);
         if self
             .pending_resize_confirm
             .as_ref()
@@ -2590,6 +2699,8 @@ impl WallModel {
         self.resize_asks.remove(id);
         self.deferred_resizes.remove(id);
         self.pending_take_resizes.remove(id);
+        self.resize_rollback.remove(id);
+        self.demoted_user_resize.remove(id);
         if self
             .pending_resize_confirm
             .as_ref()
@@ -4572,11 +4683,57 @@ mod tests {
             );
         }
 
-        // Demoting away from Own clears resize_asks immediately.
+        // Demoting away from Own clears resize_asks immediately and rolls back unconfirmed sizes.
         wall.push_user_resize("t1", 130, 38);
         wall.drain_effects();
         assert_eq!(wall.pending_resize("t1"), Some((130, 38)));
+        assert_eq!(wall.terminal("t1").unwrap().pty_size(), (130, 38));
         assert!(wall.set_terminal_role("t1", PanelRole::Attach));
         assert_eq!(wall.pending_resize("t1"), None);
+        assert_eq!(wall.terminal("t1").unwrap().pty_size(), (110, 34));
+        assert_eq!(wall.terminal("t1").unwrap().durable_size(), (110, 34));
+    }
+
+    #[test]
+    fn rejected_optimistic_resize_rolls_back_and_opens_confirm_on_not_owner() {
+        let mut wall = make_wall();
+        wall.add_terminal(TerminalSpec::new("t1", 104, 34), true, None);
+        wall.set_terminal_role("t1", PanelRole::Own);
+        // Simulate a foreign 48x28 take whose `EVENT owner` + `EVENT size` arrived before
+        // `EVENT role attach` (e.g. a race or idle remote mux demotion).
+        let peer = PanelOwnerInfo {
+            conn: 4,
+            client: "g3d".into(),
+            transient: true,
+        };
+        wall.set_terminal_owner("t1", Some(peer.clone()));
+        wall.set_terminal_pty_size_raw("t1", 48, 28);
+        assert_eq!(wall.terminal("t1").unwrap().pty_size(), (48, 28));
+        assert_eq!(wall.terminal("t1").unwrap().durable_size(), (104, 34));
+
+        // User requests resize while role is still stale `Own`: optimistic resize mutates entry,
+        // then `News::Role(Attach)` + `News::TakeRefused(NotOwner)` arrive in order.
+        assert!(matches!(
+            wall.push_user_resize("t1", 90, 30),
+            UserResizeOutcome::Sent
+        ));
+        wall.drain_effects();
+        assert_eq!(wall.terminal("t1").unwrap().pty_size(), (90, 30));
+
+        assert!(wall.set_terminal_role("t1", PanelRole::Attach));
+        assert!(wall.reject_terminal_resize("t1", ResizeRejectReason::NotOwner));
+
+        // Both live PTY size (48x28) and durable canvas size (104x34) are restored cleanly,
+        // and the symmetric 2-step confirmation card opens at the user's attempted 90x30 size.
+        let t1 = wall.terminal("t1").unwrap();
+        assert_eq!(t1.pty_size(), (48, 28));
+        assert_eq!(t1.durable_size(), (104, 34));
+        assert_eq!(t1.box_size(), (104, 34));
+        let confirm = wall
+            .pending_resize_confirm()
+            .expect("not_owner refusal with active foreign owner must open confirm card");
+        assert_eq!(confirm.terminal_id, "t1");
+        assert_eq!((confirm.cols, confirm.rows), (90, 30));
+        assert_eq!(confirm.owner, peer);
     }
 }
