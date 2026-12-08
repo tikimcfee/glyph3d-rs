@@ -367,14 +367,13 @@ impl App {
                         .find(|t| t.focused && t.conn_state.is_live())
                     {
                         if let Some(screen) = terms.screen(&focused.id) {
-                            let scale = g.cell_scale * focused.scale as f32;
-                            let cell_size =
-                                Vec2::new(metrics.cell_width * scale, metrics.cell_height * scale);
-                            let cursor_top_left = Vec2::new(
-                                focused.cell_origin.x as f32
-                                    + f32::from(screen.cursor.col) * cell_size.x,
-                                focused.cell_origin.y as f32
-                                    - f32::from(screen.cursor.row) * cell_size.y,
+                            let (cursor_top_left, cell_size) = ime_preedit_geometry(
+                                focused,
+                                screen.cursor.col,
+                                screen.cursor.row,
+                                g.cell_scale,
+                                metrics.cell_width,
+                                metrics.cell_height,
                             );
                             let body_rect = wall_render::metrics::WorldRect::new(
                                 Vec2::new(
@@ -981,4 +980,58 @@ mod pointer_fidelity_tests {
         noticed.notice = Some("saved".to_string());
         assert!(!ui_frame_matches(&base, &noticed, false, false));
     }
+
+    #[test]
+    fn ime_preedit_geometry_uses_render_scale_and_letterboxed_cell_origin() {
+        use wall_core::conn::PanelRole;
+
+        let mut wall = Wall::in_memory(RulesOptions {
+            viewport: Size::new(1600.0, 1000.0),
+            scale_factor: 2.0,
+            ..RulesOptions::default()
+        });
+        let tid = "peer-a/rs-wall/t1";
+        wall.terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+        wall.terminal_resized(tid, 48, 28);
+        let frame = wall.frame();
+        let tf = frame.terminals.iter().find(|t| t.id == tid).unwrap();
+        assert!(tf.is_letterboxed());
+        let expected_fit = (127.0_f64 / 48.0).min(40.0 / 28.0);
+        assert!((tf.fit_ratio - expected_fit).abs() < 1e-9);
+
+        let cell_scale = 0.5_f32;
+        let cell_w = 10.0_f32;
+        let cell_h = 20.0_f32;
+        let (tl, size) = ime_preedit_geometry(tf, 7, 3, cell_scale, cell_w, cell_h);
+        let expected_scale = cell_scale * tf.render_scale() as f32;
+        assert!((size.x - cell_w * expected_scale).abs() < 1e-4);
+        assert!((size.y - cell_h * expected_scale).abs() < 1e-4);
+        assert!(
+            (tl.x - (tf.cell_origin.x as f32 + 7.0 * size.x)).abs() < 1e-3,
+            "IME cursor x must follow letterboxed cell_origin + col * scaled cell_w"
+        );
+        assert!(
+            (tl.y - (tf.cell_origin.y as f32 - 3.0 * size.y)).abs() < 1e-3,
+            "IME cursor y must follow letterboxed cell_origin - row * scaled cell_h"
+        );
+    }
+}
+
+/// Computes the world-space cursor top-left and cell size for inline IME preedit composition,
+/// honouring non-owner letterbox centering (`focused.cell_origin`) and `focused.render_scale()`.
+pub(super) fn ime_preedit_geometry(
+    focused: &wall_core::wall::TerminalFrame,
+    cursor_col: u16,
+    cursor_row: u16,
+    cell_scale: f32,
+    cell_width: f32,
+    cell_height: f32,
+) -> (Vec2, Vec2) {
+    let scale = cell_scale * focused.render_scale() as f32;
+    let cell_size = Vec2::new(cell_width * scale, cell_height * scale);
+    let cursor_top_left = Vec2::new(
+        focused.cell_origin.x as f32 + f32::from(cursor_col) * cell_size.x,
+        focused.cell_origin.y as f32 - f32::from(cursor_row) * cell_size.y,
+    );
+    (cursor_top_left, cell_size)
 }

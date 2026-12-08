@@ -62,6 +62,16 @@ pub enum ConnActionKind {
     ConfirmTakeResize,
     /// Cancel a pending 2-step `"Owned by <device> · Take & resize?"` prompt.
     CancelTakeResize,
+    /// Non-button backdrop of the floating 2-step resize-confirm card (consumes pointer clicks so
+    /// clicking card text/padding does not fall through to the terminal underneath).
+    ConfirmTakeResizeBackdrop,
+}
+
+impl ConnActionKind {
+    /// Whether hovering this hit should display a clickable pointer cursor.
+    pub fn is_interactive_button(self) -> bool {
+        !matches!(self, Self::ConfirmTakeResizeBackdrop)
+    }
 }
 
 impl From<PanelOverlayAction> for ConnActionKind {
@@ -530,6 +540,16 @@ pub fn describe_frame_chrome_full(
                         == Some((term.id.as_str(), ConnActionKind::CancelTakeResize)),
                 },
             ) {
+                // Push backdrop first so `hits.iter().rev()` resolves the foreground buttons
+                // (`ConfirmTakeResize` / `CancelTakeResize`) ahead of the card background while
+                // still absorbing clicks on the card's text/padding.
+                conn_action_hits.push(ConnActionHit {
+                    terminal_id: term.id.clone(),
+                    kind: ConnActionKind::ConfirmTakeResizeBackdrop,
+                    z: term.z as f32 + 0.08,
+                    world_rect: hits.card_rect,
+                    screen_rect: project_screen_rect(hits.card_rect),
+                });
                 conn_action_hits.push(ConnActionHit {
                     terminal_id: term.id.clone(),
                     kind: ConnActionKind::ConfirmTakeResize,
@@ -1491,6 +1511,23 @@ mod tests {
                 h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::CancelTakeResize
             })
             .expect("CancelTakeResize hit");
+        let backdrop_hit = hits2
+            .iter()
+            .find(|h| {
+                h.terminal_id == "peer-a/rs-wall/t1"
+                    && h.kind == ConnActionKind::ConfirmTakeResizeBackdrop
+            })
+            .expect("ConfirmTakeResizeBackdrop hit");
+        assert!(
+            backdrop_hit.screen_rect[0] <= confirm_hit.screen_rect[0]
+                && backdrop_hit.screen_rect[2] >= cancel_hit.screen_rect[2]
+                && backdrop_hit.screen_rect[1] <= confirm_hit.screen_rect[1]
+                && backdrop_hit.screen_rect[3] >= cancel_hit.screen_rect[3],
+            "card backdrop must enclose both buttons: backdrop={:?} confirm={:?} cancel={:?}",
+            backdrop_hit.screen_rect,
+            confirm_hit.screen_rect,
+            cancel_hit.screen_rect
+        );
         assert!(
             confirm_hit.screen_rect[2] <= cancel_hit.screen_rect[0],
             "Take & resize and Cancel buttons must not overlap: confirm={:?} cancel={:?}",

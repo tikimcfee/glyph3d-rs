@@ -14,7 +14,7 @@ use winit::event::Ime;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 
-use super::{wall_panel_pad, App};
+use super::App;
 
 /// Whether `key` is a wall-level chord that must bypass a focused panel search box
 /// (`SettingsPanel`, `HelpPanel`, `Palette`) when no context menu is open.
@@ -132,21 +132,30 @@ impl App {
         let Some(screen) = terms.screen(&focused.id) else {
             return;
         };
+        let metrics = g.renderer.metrics();
+        let (cursor_tl, cell_size) = super::frame::ime_preedit_geometry(
+            focused,
+            screen.cursor.col,
+            screen.cursor.row,
+            g.cell_scale,
+            metrics.cell_width,
+            metrics.cell_height,
+        );
+        let cursor_world = wall_core::geom::Rect {
+            min_x: f64::from(cursor_tl.x),
+            min_y: f64::from(cursor_tl.y - cell_size.y),
+            max_x: f64::from(cursor_tl.x + cell_size.x),
+            max_y: f64::from(cursor_tl.y),
+        };
         let sb = described.camera.to_screen_box(
-            focused.body_rect,
+            cursor_world,
             described.viewport.w,
             described.viewport.h,
         );
-        let pad_px =
-            f64::from(wall_panel_pad(self.wall.as_ref())) * focused.scale * described.camera.zoom;
-        let inner_w = ((sb.right - sb.left) - 2.0 * pad_px).max(1.0);
-        let inner_h = ((sb.bottom - sb.top) - 2.0 * pad_px).max(1.0);
-        let cw = (inner_w / f64::from(screen.cols.max(1))).max(1.0);
-        let ch = (inner_h / f64::from(screen.rows.max(1))).max(1.0);
-        let cx = (sb.left + pad_px + f64::from(screen.cursor.col) * cw)
-            .clamp(0.0, described.viewport.w.max(1.0));
-        let cy = (sb.top + pad_px + f64::from(screen.cursor.row) * ch)
-            .clamp(0.0, described.viewport.h.max(1.0));
+        let cw = (sb.right - sb.left).max(1.0);
+        let ch = (sb.bottom - sb.top).max(1.0);
+        let cx = sb.left.clamp(0.0, described.viewport.w.max(1.0));
+        let cy = sb.top.clamp(0.0, described.viewport.h.max(1.0));
         let area = (
             cx.round() as i32,
             cy.round() as i32,

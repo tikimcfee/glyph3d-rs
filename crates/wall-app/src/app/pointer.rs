@@ -263,32 +263,31 @@ pub(super) fn apply_conn_action(wall: &mut Wall, tid: &str, kind: ConnActionKind
                 None,
             )
         }
+        ConnActionKind::ConfirmTakeResizeBackdrop => CommandReply::ok("confirm card", None),
     }
 }
 
-/// Resolves a clickable non-`Live` badge/button at logical screen point `(x, y)` while ensuring an
-/// overlapping higher-Z panel (including a live terminal) cannot click through to an occluded card.
+/// Resolves a clickable non-`Live` badge/button or floating confirm card at logical screen point
+/// `(x, y)` while ensuring an overlapping higher-Z panel, group header, group frame, or split
+/// divider cannot click through to an occluded card.
 fn hit_conn_action_at<'a>(
     wall: Option<&Wall>,
     hits: &'a [ConnActionHit],
     x: f64,
     y: f64,
 ) -> Option<(&'a str, ConnActionKind)> {
-    let frontmost = wall.and_then(|w| {
-        let world = w.camera().to_world(Point::new(x, y));
-        match w.hit(world) {
-            Some(wall_core::pointer::CanvasHit::Terminal { id, .. }) => Some(id),
-            _ => None,
-        }
-    });
+    if hits.is_empty() {
+        return None;
+    }
+    let wall = wall?;
+    let world = wall.camera().to_world(Point::new(x, y));
+    let frontmost = match wall.hit(world) {
+        Some(wall_core::pointer::CanvasHit::Terminal { id, .. }) => id,
+        _ => return None,
+    };
     hits.iter()
         .rev()
-        .find(|h| {
-            h.contains_screen(x, y)
-                && frontmost
-                    .as_deref()
-                    .is_none_or(|top_id| top_id == h.terminal_id)
-        })
+        .find(|h| h.terminal_id == frontmost && h.contains_screen(x, y))
         .map(|h| (h.terminal_id.as_str(), h.kind))
 }
 
@@ -387,7 +386,12 @@ impl App {
             wall.pointer_move(&ev, &lookup);
         }
         self.apply_effects();
-        if self.hovered_scrollback_pill.is_some() || self.hovered_conn_action.is_some() {
+        if self.hovered_scrollback_pill.is_some()
+            || self
+                .hovered_conn_action
+                .as_ref()
+                .is_some_and(|(_, kind)| kind.is_interactive_button())
+        {
             if let Some(g) = &self.gfx {
                 g.window.set_cursor(winit::window::CursorIcon::Pointer);
             }
@@ -554,7 +558,7 @@ impl App {
             } else if let Some((pressed_tid, pressed_kind)) = self.pressed_conn_action.take() {
                 let still_inside =
                     self.hit_conn_action(ev.x, ev.y) == Some((pressed_tid.as_str(), pressed_kind));
-                if still_inside {
+                if still_inside && pressed_kind.is_interactive_button() {
                     if let Some(wall) = &mut self.wall {
                         let _ = apply_conn_action(wall, &pressed_tid, pressed_kind);
                     }
@@ -1307,6 +1311,143 @@ mod pointer_fidelity_tests {
                 } if id == tid
             )),
             "ConfirmTakeResize must emit TakeTerminal(140x42, if_vacant=false): {effs2:?}"
+        );
+    }
+
+    #[test]
+    fn hit_conn_action_at_blocks_group_header_occlusion_and_consumes_confirm_backdrop() {
+        use glam::Vec2;
+        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_render::metrics::WorldRect;
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.set_viewport(1200.0, 800.0, 1.0);
+        let tid = "peer-a/rs-wall/t1";
+        wall.terminal_appeared(
+            TerminalAppeared::new(tid, 127, 40)
+                .with_role(PanelRole::Attach)
+                .with_owner(Some(PanelOwnerInfo {
+                    conn: 5,
+                    client: "g3d".into(),
+                    transient: true,
+                })),
+        );
+        wall.terminal_resized(tid, 48, 28);
+        let _ = wall.run(format!("terminal.resize {tid} 140 42"));
+        wall.drain_effects();
+        assert!(wall.frame().resize_confirm.is_some());
+
+        let body = wall.model().terminal_rect(tid).unwrap();
+        let center_w = Point::new(
+            0.5 * (body.min_x + body.max_x),
+            0.5 * (body.min_y + body.max_y),
+        );
+        let center_s = wall.camera().to_screen(center_w);
+        let btn_s = Point::new(center_s.x - 15.0, center_s.y + 10.0);
+        let text_s = Point::new(center_s.x, center_s.y - 12.0);
+        let hits = vec![
+            ConnActionHit {
+                terminal_id: tid.into(),
+                kind: ConnActionKind::ConfirmTakeResizeBackdrop,
+                z: 1.08,
+                world_rect: WorldRect::new(
+                    Vec2::new(center_w.x as f32 - 8.0, center_w.y as f32 - 4.0),
+                    Vec2::new(center_w.x as f32 + 8.0, center_w.y as f32 + 4.0),
+                ),
+                screen_rect: [
+                    center_s.x - 90.0,
+                    center_s.y - 36.0,
+                    center_s.x + 90.0,
+                    center_s.y + 36.0,
+                ],
+            },
+            ConnActionHit {
+                terminal_id: tid.into(),
+                kind: ConnActionKind::ConfirmTakeResize,
+                z: 1.095,
+                world_rect: WorldRect::new(
+                    Vec2::new(center_w.x as f32 - 6.0, center_w.y as f32 - 3.0),
+                    Vec2::new(center_w.x as f32, center_w.y as f32 - 1.0),
+                ),
+                screen_rect: [
+                    btn_s.x - 30.0,
+                    btn_s.y - 10.0,
+                    btn_s.x + 30.0,
+                    btn_s.y + 10.0,
+                ],
+            },
+        ];
+
+        // Clicking button area resolves ConfirmTakeResize; clicking card text/padding resolves
+        // ConfirmTakeResizeBackdrop (absorbing the click without passing through to the terminal).
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &hits, btn_s.x, btn_s.y),
+            Some((tid, ConnActionKind::ConfirmTakeResize))
+        );
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &hits, text_s.x, text_s.y),
+            Some((tid, ConnActionKind::ConfirmTakeResizeBackdrop))
+        );
+        assert!(!ConnActionKind::ConfirmTakeResizeBackdrop.is_interactive_button());
+
+        // Raise a tiled group above `tid` and place `tid` directly beneath the group's header bar:
+        // GroupHeader occlusion MUST block BOTH the button and the backdrop!
+        wall.terminal_appeared(TerminalAppeared::new("g-a", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("g-b", 80, 24));
+        assert!(wall.run("wall.group g-a g-b").text.starts_with("OK"));
+        let _ = wall.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+        assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
+        let gid = wall.model().store().group_of("g-a").unwrap().to_owned();
+        let zoom = wall.camera().zoom().max(1e-9);
+        let header = wall.model().group_header_rect(&gid, zoom).unwrap();
+        let hc = Point::new(
+            0.5 * (header.min_x + header.max_x),
+            0.5 * (header.min_y + header.max_y),
+        );
+        let pos = wall.model().terminal(tid).unwrap().position;
+        let b2 = wall.model().terminal_rect(tid).unwrap();
+        let dx = hc.x - 0.5 * (b2.min_x + b2.max_x);
+        let dy = hc.y - 0.5 * (b2.min_y + b2.max_y);
+        assert!(wall
+            .run(format!("terminal.move {tid} {} {}", pos.x + dx, pos.y + dy))
+            .text
+            .starts_with("OK"));
+        assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
+        assert!(matches!(
+            wall.hit(hc),
+            Some(wall_core::pointer::CanvasHit::GroupHeader { .. })
+        ));
+        let hs = wall.camera().to_screen(hc);
+        let occluded_hits = vec![
+            ConnActionHit {
+                terminal_id: tid.into(),
+                kind: ConnActionKind::Take,
+                z: 1.0,
+                world_rect: WorldRect::new(
+                    Vec2::new(hc.x as f32 - 5.0, hc.y as f32 - 2.0),
+                    Vec2::new(hc.x as f32 + 5.0, hc.y as f32 + 2.0),
+                ),
+                screen_rect: [hs.x - 40.0, hs.y - 12.0, hs.x + 40.0, hs.y + 12.0],
+            },
+            ConnActionHit {
+                terminal_id: tid.into(),
+                kind: ConnActionKind::ConfirmTakeResize,
+                z: 1.095,
+                world_rect: WorldRect::new(
+                    Vec2::new(hc.x as f32 - 5.0, hc.y as f32 - 2.0),
+                    Vec2::new(hc.x as f32 + 5.0, hc.y as f32 + 2.0),
+                ),
+                screen_rect: [hs.x - 40.0, hs.y - 12.0, hs.x + 40.0, hs.y + 12.0],
+            },
+        ];
+        assert_eq!(hit_conn_action_at(Some(&wall), &[], hs.x, hs.y), None);
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &occluded_hits, hs.x, hs.y),
+            None,
+            "higher-Z GroupHeader must block Take badge and ConfirmTakeResize click-through"
         );
     }
 }

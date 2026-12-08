@@ -2106,6 +2106,7 @@ pub struct ResizeConfirmCardDesc<'a> {
 /// [`push_resize_confirm_card`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResizeConfirmCardHits {
+    pub card_rect: WorldRect,
     pub confirm_rect: WorldRect,
     pub cancel_rect: WorldRect,
 }
@@ -2340,6 +2341,7 @@ pub fn push_resize_confirm_card(
     );
 
     Some(ResizeConfirmCardHits {
+        card_rect,
         confirm_rect,
         cancel_rect,
     })
