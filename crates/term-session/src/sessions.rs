@@ -860,6 +860,7 @@ impl Sessions {
 
     fn enqueue_mux_attach(&mut self, req: PendingRemoteAttach) -> Result<(), RemoteAttachError> {
         if let Some(existing) = self.remote.in_flight_attaches.get_mut(&req.id) {
+            existing.role = req.role;
             existing.restored = existing.restored && req.restored;
             return Ok(());
         }
@@ -1332,13 +1333,26 @@ impl Sessions {
     }
 
     /// Same as [`Self::replace_remote`], subscribing with an explicit [`Role`] ([`Role::Attach`]
-    /// or [`Role::Watch`]).
+    /// or [`Role::Watch`]). Validates `remote_id`, `role`, and mux availability before touching
+    /// any existing live or pending session so a rejected call is side-effect-free.
     pub fn replace_remote_with_role(
         &mut self,
         remote_id: &str,
         role: Role,
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        validate_remote_attach_target(remote_id, role)?;
+        if self.remote.hub.is_some() {
+            if self.remote.mux_tx.is_none() {
+                return Err(RemoteAttachError::BridgeUnavailable(
+                    "remote mux subscribe worker is unavailable".into(),
+                ));
+            }
+        } else if self.remote_socket_path().is_none() {
+            return Err(RemoteAttachError::BridgeUnavailable(
+                "remote mux socket is not configured".into(),
+            ));
+        }
         self.live.remove(remote_id);
         self.remote.pending_attaches.retain(|p| p.id != remote_id);
         self.remote.in_flight_attaches.remove(remote_id);
@@ -1366,17 +1380,7 @@ impl Sessions {
         role: Role,
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        if role == Role::Own {
-            return Err(RemoteAttachError::BadRequest(
-                "remote mux subscribe only accepts Attach or Watch (call take after attaching to own)"
-                    .into(),
-            ));
-        }
-        let Some(parsed) = parse_remote_id(remote_id) else {
-            return Err(RemoteAttachError::BadRequest(format!(
-                "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal> or <name>@<host>)"
-            )));
-        };
+        let parsed = validate_remote_attach_target(remote_id, role)?;
         let host = parsed.host();
         if let Some(tracked) = self.live.get(remote_id) {
             if !tracked.session.conn_state().is_ended() {
@@ -3507,6 +3511,23 @@ impl Sessions {
     pub fn bold_is_bright(&self) -> bool {
         self.options.theme.bold_is_bright
     }
+}
+
+fn validate_remote_attach_target(
+    remote_id: &str,
+    role: Role,
+) -> Result<RemoteId<'_>, RemoteAttachError> {
+    if role == Role::Own {
+        return Err(RemoteAttachError::BadRequest(
+            "remote mux subscribe only accepts Attach or Watch (call take after attaching to own)"
+                .into(),
+        ));
+    }
+    parse_remote_id(remote_id).ok_or_else(|| {
+        RemoteAttachError::BadRequest(format!(
+            "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal> or <name>@<host>)"
+        ))
+    })
 }
 
 fn default_title_for_remote_id(id: &str) -> Option<String> {

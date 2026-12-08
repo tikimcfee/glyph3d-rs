@@ -1101,29 +1101,34 @@ mod tests {
         assert_ne!(status_wake_sig(&base), status_wake_sig(&with_error));
     }
 
+    #[cfg(unix)]
     #[test]
     fn router_thread_has_zero_idle_wakeups_and_exits_promptly_on_drop_and_shutdown() {
         use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
         use std::sync::Condvar;
         use std::time::Instant;
         use termd_client::frame::{self, ty, FrameDecoder};
 
-        let dir = std::env::temp_dir().join(format!(
-            "g3d-hub-idle-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        struct ScratchDir(PathBuf);
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
-        let sock_path = dir.join("termd.sock");
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // Short `/tmp/...` path so macOS's 104-byte `sun_path` limit never overflows `$TMPDIR`.
+        let dir = ScratchDir(PathBuf::from(format!(
+            "/tmp/g3d-hi-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.0.join("termd.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let (eof_tx, eof_rx) = mpsc::channel::<usize>();
@@ -1264,6 +1269,10 @@ mod tests {
                 .expect("hub2.shutdown() should close socket promptly"),
             1
         );
+        // Join `router_thread` before polling daemon events so its full post-loop path has run.
+        if let Some(join) = hub2.inner.router_thread.lock().unwrap().take() {
+            join.join().expect("router_thread exited cleanly");
+        }
         assert!(
             hub2.poll_daemon_events().is_empty(),
             "explicit shutdown must not emit spurious DaemonEvent::Gone"
@@ -1291,6 +1300,5 @@ mod tests {
         );
 
         let _ = server.join();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

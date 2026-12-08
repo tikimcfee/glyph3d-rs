@@ -8523,6 +8523,17 @@ fn attach_remote_watch_subscribes_as_watch_and_preserves_role_across_reconnect()
     assert_eq!(sessions.role(tid_watch), Some(Role::Watch));
     assert_eq!(sessions.role(tid_attach), Some(Role::Attach));
 
+    // Rejected `replace_remote_with_role(..., Role::Own, ...)` must be side-effect-free and leave
+    // the live Watch session and its screen completely intact.
+    assert!(matches!(
+        sessions.replace_remote_with_role(tid_watch, Role::Own, false),
+        Err(RemoteAttachError::BadRequest(_))
+    ));
+    assert_eq!(sessions.role(tid_watch), Some(Role::Watch));
+    assert!(sessions
+        .screen(tid_watch)
+        .is_some_and(|s| screen_text(s).contains("GEN1-watch")));
+
     // Interactive input on Watch is dropped client-side; scrollback `view` still goes through.
     sessions.paste(tid_watch, "blocked-on-watch");
     sessions.scroll(tid_watch, -3, 0.0, 0.0);
