@@ -367,6 +367,21 @@ fn emit(spec: &ResizeSpec<'_>, drag: &Drag, out: &mut Vec<String>) {
     }
 }
 
+/// Whether a primary double-click landed on a resize grip.
+///
+/// Upstream `egui` 0.36's `PointerState` stores only `last_click_pos` (not
+/// `last_last_click_pos`): any prior click elsewhere in the window within
+/// `2 * max_double_click_delay` (0.6 s) causes egui to classify the second click
+/// of a genuine double-click as `count == 3` (`triple_clicked()`) rather than
+/// `count == 2` (`double_clicked()`). Both checks still require the immediately
+/// preceding click to have landed within `max_click_dist`, so a single click at a
+/// new position always has `count == 1`. Resize grips have no distinct
+/// triple-click action, so accepting any primary multi-click (`count >= 2`)
+/// restores the reset without adding a separate timing window.
+pub(crate) fn grip_double_clicked(resp: &egui::Response) -> bool {
+    resp.double_clicked() || resp.triple_clicked()
+}
+
 /// Offer and run one panel's resize grips. Call it inside the panel's own
 /// `Area`, after its contents, with the rectangle the panel was drawn in.
 pub fn grips(
@@ -422,7 +437,7 @@ pub fn grips(
             }
         }
 
-        if resp.double_clicked() {
+        if grip_double_clicked(&resp) {
             state.drag = None;
             out.push(match spec.side {
                 DockSide::Left | DockSide::Right => format!("{} width default", spec.verb),
@@ -838,6 +853,122 @@ mod tests {
         out.extend(p.press(at));
         out.extend(p.release(at));
         assert_eq!(out, ["wall.probe size default"]);
+    }
+
+    #[test]
+    fn double_click_reset_succeeds_after_prior_click_elsewhere_without_single_click_false_positive()
+    {
+        // Regression test: upstream egui 0.36 PointerState keeps only `last_click_pos`, so a
+        // click elsewhere in the window within `2 * max_double_click_delay` (0.6 s) before a real
+        // double-click on a grip causes egui to classify the second click as `triple_clicked()`
+        // (`count == 3`) instead of `double_clicked()` (`count == 2`).
+        let mut p = Probe::new(DockSide::Right, docked(DockSide::Right, 400.0));
+        p.pass(Vec::new());
+
+        // 1. Unrelated click far away from the grip (mirrors close-hold release or another panel).
+        let elsewhere = egui::pos2(100.0, 100.0);
+        let mut prior = p.press(elsewhere);
+        prior.extend(p.release(elsewhere));
+        assert!(prior.is_empty(), "click elsewhere emits nothing: {prior:?}");
+
+        // 2. First click on the grip right afterwards must NOT reset (single click != double-click).
+        let at = p.state.grip_rect(Grip::Left).unwrap().center();
+        let mut first = p.press(at);
+        first.extend(p.release(at));
+        assert!(
+            first.is_empty(),
+            "single click on grip after click elsewhere must not reset: {first:?}"
+        );
+
+        // 3. Second click on the grip within max_double_click_delay (and within 0.6 s of step 1)
+        //    is classified by egui as triple_clicked(), yet is a genuine double-click on the grip
+        //    and MUST reset to default width.
+        let mut second = p.press(at);
+        second.extend(p.release(at));
+        assert_eq!(second, ["wall.probe width default"]);
+
+        // 4. Mirror wall-smoke-panels step 12 -> 13: click elsewhere, fast drag on grip, then
+        //    double-click on the moved grip within 0.6 s of the prior click elsewhere.
+        let mut p = Probe::new(DockSide::Right, docked(DockSide::Right, 248.0));
+        p.pass(Vec::new());
+        let mut out = p.press(elsewhere);
+        out.extend(p.release(elsewhere));
+        assert!(out.is_empty());
+        let drag_from = p.state.grip_rect(Grip::Left).unwrap().center();
+        // Fast drag (~16 ms/frame like a live 60 Hz host) widens the panel by 120 px.
+        let drag_to = drag_from - egui::vec2(120.0, 0.0);
+        p.time -= 0.034;
+        let _ = p.pass(vec![
+            egui::Event::PointerMoved(drag_from),
+            egui::Event::PointerButton {
+                pos: drag_from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        p.time -= 0.034;
+        let _ = p.pass(vec![egui::Event::PointerMoved(drag_to)]);
+        p.time -= 0.034;
+        let dragged = p.pass(vec![egui::Event::PointerButton {
+            pos: drag_to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(dragged, ["wall.probe width 368"]);
+        p.stored = docked(DockSide::Right, 368.0);
+        p.time -= 0.034;
+        p.pass(Vec::new());
+        let moved_grip = p.state.grip_rect(Grip::Left).unwrap().center();
+        let mut c1 = p.press(moved_grip);
+        c1.extend(p.release(moved_grip));
+        assert!(
+            c1.is_empty(),
+            "first click after drag must not reset: {c1:?}"
+        );
+        let mut c2 = p.press(moved_grip);
+        c2.extend(p.release(moved_grip));
+        assert_eq!(c2, ["wall.probe width default"]);
+
+        // 5. Floating panel bottom grip also resets after a prior click elsewhere.
+        let mut p = Probe::new(
+            DockSide::Float,
+            egui::Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(260.0, 400.0)),
+        );
+        p.pass(Vec::new());
+        let _ = p.press(elsewhere);
+        let _ = p.release(elsewhere);
+        let bottom = p.state.grip_rect(Grip::Bottom).unwrap().center();
+        let mut f1 = p.press(bottom);
+        f1.extend(p.release(bottom));
+        assert!(f1.is_empty());
+        let mut f2 = p.press(bottom);
+        f2.extend(p.release(bottom));
+        assert_eq!(f2, ["wall.probe size default"]);
+
+        // 6. Secondary-button double-click on a grip must never reset, even after a prior click.
+        let mut p = Probe::new(DockSide::Right, docked(DockSide::Right, 400.0));
+        p.pass(Vec::new());
+        let _ = p.press(elsewhere);
+        let _ = p.release(elsewhere);
+        let grip_pos = p.state.grip_rect(Grip::Left).unwrap().center();
+        let mut sec = Vec::new();
+        for pressed in [true, false, true, false] {
+            sec.extend(p.pass(vec![
+                egui::Event::PointerMoved(grip_pos),
+                egui::Event::PointerButton {
+                    pos: grip_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]));
+        }
+        assert!(
+            sec.is_empty(),
+            "secondary double-click on grip must not reset: {sec:?}"
+        );
     }
 
     #[test]
