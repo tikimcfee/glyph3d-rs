@@ -2688,16 +2688,35 @@ impl WallCore {
                 "'{remote_id}' isn't a remote terminal id (<host>/<ns>/<terminal> or <name>@<host>)"
             ));
         }
-        if self.model.terminal(remote_id).is_some() {
-            self.show_terminal(remote_id);
-            self.focus(Some(remote_id), true);
+        let existing_id = if self.model.terminal(remote_id).is_some() {
+            Some(remote_id.to_owned())
+        } else {
+            let alias = match crate::conn::parse_remote_id(remote_id) {
+                Some(crate::conn::RemoteId::Agent { name, host }) => {
+                    crate::conn::remote_agent_terminal_id(host, name)
+                }
+                Some(crate::conn::RemoteId::Terminal {
+                    host,
+                    ns: "agents",
+                    terminal,
+                }) => terminal
+                    .strip_prefix("agent-")
+                    .filter(|name| {
+                        crate::conn::is_valid_remote_agent_name(name)
+                            && crate::conn::is_valid_bus_host(host)
+                    })
+                    .map(|name| format!("{name}@{host}")),
+                _ => None,
+            };
+            alias.filter(|id| self.model.terminal(id).is_some())
+        };
+        if let Some(id) = existing_id {
+            self.show_terminal(&id);
+            self.focus(Some(&id), true);
             if open_agent_view {
-                let _ = WallApi::agent_set_open(self, remote_id, "open");
+                let _ = WallApi::agent_set_open(self, &id, "open");
             }
-            return Ok(AttachOutcome {
-                id: remote_id.to_owned(),
-                existing: true,
-            });
+            return Ok(AttachOutcome { id, existing: true });
         }
         let zoom = self.model.camera().zoom();
         self.pending_named_spawns.retain(|(k, _)| k != remote_id);
@@ -6254,6 +6273,7 @@ impl WallApi for WallCore {
                     .map(agent_screen_id)
                     .filter(|gx| self.model.terminal(gx).is_some())
             })
+            .or_else(|| self.model.terminal(target).map(|_| target.to_owned()))
             .or_else(|| {
                 remote_id
                     .as_ref()

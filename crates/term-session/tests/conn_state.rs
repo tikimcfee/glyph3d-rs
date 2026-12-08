@@ -8783,7 +8783,21 @@ fn attach_remote_accepts_agent_shorthand_verbatim_and_recovers_host_across_recon
     let mut sessions = Sessions::open_target(&Target::socket(&primary_sock), wake.waker()).unwrap();
     sessions.connect_remote_socket(mux_sock.clone()).unwrap();
 
-    for bad in ["bad@@peer-a", "@peer-a", "coder@", "coder@-bad", "a/b@c"] {
+    let over_name = format!("{}@peer-a", "a".repeat(59));
+    for bad in [
+        "bad@@peer-a",
+        "@peer-a",
+        "coder@",
+        "coder@-bad",
+        "a/b@c",
+        "--clear@peer-a",
+        "-x@peer-a",
+        "_foo@peer-a",
+        ".foo@peer-a",
+        "lead.dev@peer-a",
+        "coder@box.1",
+        over_name.as_str(),
+    ] {
         assert!(
             matches!(
                 sessions.attach_remote(bad),

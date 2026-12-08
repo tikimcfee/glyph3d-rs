@@ -335,6 +335,16 @@ pub fn resolve_agent_on_wall(
             return Some(gx);
         }
     }
+    if !agent.host.is_empty() {
+        if terminal_ids.contains(agent.target.as_str()) {
+            return Some(agent.target.clone());
+        }
+        if let Some(rid) = crate::conn::remote_agent_terminal_id(&agent.host, &agent.name) {
+            if terminal_ids.contains(rid.as_str()) {
+                return Some(rid);
+            }
+        }
+    }
     None
 }
 

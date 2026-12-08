@@ -615,10 +615,36 @@ pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
         .then_some((host, ns, terminal))
 }
 
+/// Reports whether `name` is a valid rmuxai agent name (`^[A-Za-z0-9][A-Za-z0-9_-]*$`,
+/// `1..=58` bytes so `agent-<name>` fits in `g3d-termd`'s 64-byte terminal id limit,
+/// matching `rmuxai`'s `parse_mux_id` and `wall_core::bus::is_bus_target`).
+pub fn is_valid_remote_agent_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 58
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Reports whether `host` is a valid rmuxai bus host name (`^[A-Za-z0-9][A-Za-z0-9_-]*$`,
+/// `1..=64` bytes, matching `rmuxai`'s `agent_bus::validate_host` and
+/// `wall_core::bus::is_bus_target`).
+pub fn is_valid_bus_host(host: &str) -> bool {
+    let mut bytes = host.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    host.len() <= 64
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Parses a remote agent shorthand id `<name>@<host>` accepted by `agent bus run`'s mux socket.
 pub fn parse_remote_agent_id(id: &str) -> Option<(&str, &str)> {
     let (name, host) = id.split_once('@')?;
-    (is_valid_termd_segment(name) && is_valid_host_segment(host)).then_some((name, host))
+    (is_valid_remote_agent_name(name) && is_valid_bus_host(host)).then_some((name, host))
 }
 
 /// Parsed remote mux identifier: either canonical `<host>/<ns>/<terminal>` or agent shorthand
@@ -921,9 +947,23 @@ mod tests {
             Some(("coder", "peer-a"))
         );
         assert_eq!(
-            parse_remote_agent_id("lead_2.dev@box.1"),
-            Some(("lead_2.dev", "box.1"))
+            parse_remote_agent_id("lead_2-dev@box_1"),
+            Some(("lead_2-dev", "box_1"))
         );
+        // Exact upper-length boundaries: 58-byte agent name (`agent-<name>` == 64 bytes) and
+        // 64-byte bus host are accepted; 59-byte agent name and 65-byte host are rejected.
+        let max_name = "a".repeat(58);
+        let over_name = "a".repeat(59);
+        let max_host = "h".repeat(64);
+        let over_host = "h".repeat(65);
+        let max_valid = format!("{max_name}@{max_host}");
+        assert_eq!(
+            parse_remote_agent_id(&max_valid),
+            Some((max_name.as_str(), max_host.as_str()))
+        );
+        assert_eq!(parse_remote_agent_id(&format!("{over_name}@peer-a")), None);
+        assert_eq!(parse_remote_agent_id(&format!("coder@{over_host}")), None);
+
         assert_eq!(
             parse_remote_id("coder@peer-a"),
             Some(RemoteId::Agent {
@@ -951,9 +991,16 @@ mod tests {
             "coder@",
             "coder@@peer-a",
             "a@b@c",
+            "--clear@peer-a",
+            "-x@peer-a",
+            "_foo@peer-a",
+            ".foo@peer-a",
+            "lead.dev@peer-a",
+            "coder@box.1",
             ".@peer-a",
             "..@peer-a",
             "coder@-badhost",
+            "coder@_badhost",
             "coder@peer-a/extra",
             "ns/coder@peer-a",
             "coder@peer a",

@@ -8905,6 +8905,77 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
         )),
         "remote agent attach should emit AttachTerminal with fallback argv: {agent_effs:?}"
     );
+
+    // Shorthand `<name>@<host>` validation & deduplication (`t152`):
+    // 1. Flag-like or dotted names are rejected at the command boundary.
+    for bad in [
+        "--clear@peer-a",
+        "-x@peer-a",
+        "_foo@peer-a",
+        "lead.dev@peer-a",
+        "coder@box.1",
+    ] {
+        let rep = h.wall.attach_terminal(bad);
+        assert!(
+            rep.is_err(),
+            "expected {bad:?} to be rejected: {}",
+            rep.text
+        );
+    }
+    // 2. Mounting `"coder@peer-a"` via `terminal.attach` deduplicates against both
+    //    `wall.attach coder@peer-a` and `terminal.attach peer-a/agents/agent-coder`.
+    let short_ok = h.wall.attach_terminal("coder@peer-a");
+    assert!(
+        !short_ok.is_err(),
+        "terminal.attach coder@peer-a failed: {}",
+        short_ok.text
+    );
+    h.wall.drain_effects();
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("coder@peer-a", 80, 24));
+    h.wall.drain_effects();
+
+    let via_wall = h.wall.run("wall.attach coder@peer-a");
+    assert!(
+        !via_wall.is_err(),
+        "wall.attach coder@peer-a failed: {}",
+        via_wall.text
+    );
+    assert!(
+        !h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
+        "wall.attach coder@peer-a must focus mounted shorthand panel instead of opening a duplicate"
+    );
+    assert_eq!(h.wall.focused_id(), Some("coder@peer-a"));
+
+    let via_canon = h.wall.attach_terminal("peer-a/agents/agent-coder");
+    assert!(!via_canon.is_err());
+    assert!(
+        !h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
+        "terminal.attach canonical id must focus mounted shorthand panel instead of opening a duplicate"
+    );
+    assert_eq!(h.wall.focused_id(), Some("coder@peer-a"));
+
+    // 3. Reverse direction: mounting canonical `"peer-b/agents/agent-lead"` deduplicates against
+    //    `terminal.attach lead@peer-b`.
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("peer-b/agents/agent-lead", 80, 24));
+    h.wall.drain_effects();
+    let via_short = h.wall.attach_terminal("lead@peer-b");
+    assert!(!via_short.is_err());
+    assert!(
+        !h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
+        "terminal.attach shorthand id must focus mounted canonical panel instead of opening a duplicate"
+    );
+    assert_eq!(h.wall.focused_id(), Some("peer-b/agents/agent-lead"));
 }
 
 #[test]

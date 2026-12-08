@@ -158,10 +158,28 @@ fn plan_agent_change_events(
             continue;
         }
         let is_local = ev.host == local_host;
-        let panel_id = if is_local {
+        let canonical_id = if is_local {
             local_agent_panel_id(&ev.agent)
         } else {
             format!("{}/agents/agent-{}", ev.host, ev.agent)
+        };
+        let shorthand_id = (!is_local).then(|| format!("{}@{}", ev.agent, ev.host));
+        let is_tracked = |pid: &str, actions: &AgentChangeActions, sync: &FleetHostSync| {
+            wall.model().terminal(pid).is_some()
+                || known_store.contains(pid)
+                || pending_remote_attaches.contains_key(pid)
+                || sync.spawned_awaiting_live.contains(pid)
+                || actions.auto_attach_remote.iter().any(|x| x == pid)
+                || actions.replace_remote.iter().any(|(x, _)| x == pid)
+        };
+        let canonical_tracked = is_tracked(&canonical_id, &actions, sync);
+        let shorthand_tracked = shorthand_id
+            .as_deref()
+            .is_some_and(|sid| is_tracked(sid, &actions, sync));
+        let panel_id = if !canonical_tracked && shorthand_tracked {
+            shorthand_id.clone().unwrap()
+        } else {
+            canonical_id.clone()
         };
         let in_model = wall.model().terminal(&panel_id).is_some();
         let in_store = known_store.contains(&panel_id);
@@ -191,20 +209,42 @@ fn plan_agent_change_events(
             }
             "removed" => match ev.reason.as_str() {
                 "cleanup" => {
-                    sync.spawned_awaiting_live.remove(&panel_id);
-                    actions.auto_attach_remote.retain(|x| x != &panel_id);
-                    actions.replace_remote.retain(|(x, _)| x != &panel_id);
-                    actions.reattach_local.retain(|x| x != &panel_id);
-                    actions.allow_local_appear.retain(|x| x != &panel_id);
-                    push_unique(&mut actions.release_cleaned_up, panel_id);
+                    let mut remove_ids = Vec::with_capacity(2);
+                    if canonical_tracked || !shorthand_tracked {
+                        remove_ids.push(canonical_id);
+                    }
+                    if shorthand_tracked {
+                        if let Some(sid) = shorthand_id {
+                            remove_ids.push(sid);
+                        }
+                    }
+                    for rid in remove_ids {
+                        sync.spawned_awaiting_live.remove(&rid);
+                        actions.auto_attach_remote.retain(|x| x != &rid);
+                        actions.replace_remote.retain(|(x, _)| x != &rid);
+                        actions.reattach_local.retain(|x| x != &rid);
+                        actions.allow_local_appear.retain(|x| x != &rid);
+                        push_unique(&mut actions.release_cleaned_up, rid);
+                    }
                 }
                 "failed_spawn" => {
-                    sync.spawned_awaiting_live.remove(&panel_id);
-                    actions.auto_attach_remote.retain(|x| x != &panel_id);
-                    actions.replace_remote.retain(|(x, _)| x != &panel_id);
-                    actions.reattach_local.retain(|x| x != &panel_id);
-                    actions.allow_local_appear.retain(|x| x != &panel_id);
-                    push_unique(&mut actions.close_failed_spawn, panel_id);
+                    let mut remove_ids = Vec::with_capacity(2);
+                    if canonical_tracked || !shorthand_tracked {
+                        remove_ids.push(canonical_id);
+                    }
+                    if shorthand_tracked {
+                        if let Some(sid) = shorthand_id {
+                            remove_ids.push(sid);
+                        }
+                    }
+                    for rid in remove_ids {
+                        sync.spawned_awaiting_live.remove(&rid);
+                        actions.auto_attach_remote.retain(|x| x != &rid);
+                        actions.replace_remote.retain(|(x, _)| x != &rid);
+                        actions.reattach_local.retain(|x| x != &rid);
+                        actions.allow_local_appear.retain(|x| x != &rid);
+                        push_unique(&mut actions.close_failed_spawn, rid);
+                    }
                 }
                 "replaced" => {
                     // Resume or revive closed the old run before opening the next: keep panel,
@@ -313,12 +353,15 @@ fn reconcile_fleet_liveness(
         }
         known_hosts.insert(host.to_owned());
         if a.live && !a.name.is_empty() {
-            let panel_id = if host == local_host {
-                local_agent_panel_id(&a.name)
+            if host == local_host {
+                sync.spawned_awaiting_live
+                    .remove(&local_agent_panel_id(&a.name));
             } else {
-                format!("{host}/agents/agent-{}", a.name)
-            };
-            sync.spawned_awaiting_live.remove(&panel_id);
+                sync.spawned_awaiting_live
+                    .remove(&format!("{host}/agents/agent-{}", a.name));
+                sync.spawned_awaiting_live
+                    .remove(&format!("{}@{host}", a.name));
+            }
         }
         if !a.host_reachable {
             errored_hosts.insert(host.to_owned());
@@ -2198,6 +2241,49 @@ mod tests {
             vec![("peer-b/agents/agent-pending-boot".to_owned(), true)]
         );
         assert!(a_pending.auto_attach_remote.is_empty());
+
+        // Shorthand `<name>@<host>` panel reconciliation (`t152`): when a remote agent was
+        // mounted under its shorthand id `"short@peer-b"`, `spawned` replaces `"short@peer-b"`
+        // in place (no duplicate canonical panel) and `removed(cleanup)` / `removed(failed_spawn)`
+        // release `"short@peer-b"`.
+        wall.terminal_appeared(
+            TerminalAppeared::adopted("short@peer-b", 80, 24).with_role(PanelRole::Attach),
+        );
+        let a_short_spawn = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &mut fleet_sync,
+            &pending_attaches,
+            vec![agent_ev("peer-b", "short", "spawned", "")],
+        );
+        assert_eq!(
+            a_short_spawn.replace_remote,
+            vec![("short@peer-b".to_owned(), false)]
+        );
+        assert!(a_short_spawn.auto_attach_remote.is_empty());
+        let a_short_cleanup = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &mut fleet_sync,
+            &pending_attaches,
+            vec![agent_ev("peer-b", "short", "removed", "cleanup")],
+        );
+        assert_eq!(
+            a_short_cleanup.release_cleaned_up,
+            vec!["short@peer-b".to_owned()]
+        );
+        let a_short_failed = plan_agent_change_events(
+            &wall,
+            "host-a",
+            &mut fleet_sync,
+            &pending_attaches,
+            vec![agent_ev("peer-b", "short", "removed", "failed_spawn")],
+        );
+        assert_eq!(
+            a_short_failed.close_failed_spawn,
+            vec!["short@peer-b".to_owned()]
+        );
+        wall.release_terminal("short@peer-b");
 
         // Pump 4 & 5 (Nit 2 + host-back seed): `peer-b` goes down (`Alive { up: false }` +
         // unreachable snapshot), then returns via `Alive { up: true }` BEFORE its fresh host read
