@@ -613,7 +613,7 @@ impl App {
                         w.store()
                             .known_terminal_ids()
                             .into_iter()
-                            .filter(|id| wall_core::conn::is_remote_terminal_id(id))
+                            .filter(|id| wall_core::conn::is_remote_id(id))
                             .collect()
                     })
                     .unwrap_or_default();

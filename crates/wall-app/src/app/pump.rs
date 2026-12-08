@@ -93,13 +93,17 @@ fn agent_identity_of_panel(panel_id: &str, local_host: &str) -> Option<(String, 
         }
         return None;
     }
-    let (host, ns, term) = wall_core::conn::parse_remote_terminal_id(panel_id)?;
-    if ns == "agents" {
-        if let Some(name) = term.strip_prefix("agent-").filter(|s| !s.is_empty()) {
-            return Some((name.to_owned(), host.to_owned()));
+    match wall_core::conn::parse_remote_id(panel_id)? {
+        wall_core::conn::RemoteId::Agent { name, host } => Some((name.to_owned(), host.to_owned())),
+        wall_core::conn::RemoteId::Terminal { host, ns, terminal } => {
+            if ns == "agents" {
+                if let Some(name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty()) {
+                    return Some((name.to_owned(), host.to_owned()));
+                }
+            }
+            None
         }
     }
-    None
 }
 
 fn has_non_empty_err(err: Option<&str>) -> bool {
@@ -1268,8 +1272,7 @@ impl App {
                         // Direct `terminal.attach <host>/<ns>/<terminal>` while `agent bus run` is
                         // down: missing `mux.sock` is a link state, never a dead failure. Mount in
                         // `Reconnecting(BusDropped)` and keep queued on `SocketWatcher`.
-                        let host = wall_core::conn::parse_remote_terminal_id(&item.id)
-                            .map(|(h, _, _)| h.to_owned());
+                        let host = wall_core::conn::remote_id_host(&item.id).map(str::to_owned);
                         let recon = wall_core::conn::PanelConnState::Reconnecting {
                             reason: wall_core::conn::ReconnectReason::BusDropped,
                             host,

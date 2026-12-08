@@ -30,7 +30,9 @@ use termd_client::{
     ReleaseReply, RemoteTermInfo, Role, Subscribe, SyncReply, TakeOptions, TakeReply, Target, View,
     WriterInfo,
 };
-use wall_core::conn::{parse_remote_terminal_id, LostReason, PanelConnState, ReconnectReason};
+use wall_core::conn::{
+    is_remote_id, parse_remote_id, LostReason, PanelConnState, ReconnectReason, RemoteId,
+};
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
 use wall_core::mouse::MouseAction as WallMouseAction;
 use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
@@ -147,16 +149,8 @@ pub enum RemoteAttachOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SessionOrigin {
     Primary,
-    Extra {
-        idx: usize,
-        raw_id: String,
-    },
-    Remote {
-        host: String,
-        ns: String,
-        terminal: String,
-        requested_role: Role,
-    },
+    Extra { idx: usize, raw_id: String },
+    Remote { host: String, requested_role: Role },
 }
 
 struct TrackedSession {
@@ -206,8 +200,6 @@ enum MuxSubKind {
 struct MuxSubRequest {
     id: String,
     host: String,
-    ns: String,
-    terminal: String,
     role: Role,
     kind: MuxSubKind,
 }
@@ -221,8 +213,6 @@ struct MuxSubOutcome {
 struct PendingRemoteAttach {
     id: String,
     host: String,
-    ns: String,
-    terminal: String,
     role: Role,
     restored: bool,
     notified_bus_down: bool,
@@ -874,8 +864,6 @@ impl Sessions {
         let sub_req = MuxSubRequest {
             id: req.id.clone(),
             host: req.host.clone(),
-            ns: req.ns.clone(),
-            terminal: req.terminal.clone(),
             role: req.role,
             kind: MuxSubKind::Attach {
                 restored: req.restored,
@@ -888,14 +876,7 @@ impl Sessions {
         Ok(())
     }
 
-    fn enqueue_mux_resub(
-        &mut self,
-        id: String,
-        host: String,
-        ns: String,
-        terminal: String,
-        role: Role,
-    ) {
+    fn enqueue_mux_resub(&mut self, id: String, host: String, role: Role) {
         if !self.remote.in_flight_resubs.insert(id.clone()) {
             return;
         }
@@ -907,8 +888,6 @@ impl Sessions {
             .send(MuxSubRequest {
                 id: id.clone(),
                 host,
-                ns,
-                terminal,
                 role,
                 kind: MuxSubKind::Resubscribe,
             })
@@ -926,12 +905,10 @@ impl Sessions {
         };
         if let SessionOrigin::Remote {
             host,
-            ns,
-            terminal,
             requested_role,
         } = origin
         {
-            self.enqueue_mux_resub(id.to_owned(), host, ns, terminal, requested_role);
+            self.enqueue_mux_resub(id.to_owned(), host, requested_role);
             return false;
         }
 
@@ -1263,7 +1240,7 @@ impl Sessions {
         }
     }
 
-    /// Attaches a remote terminal `<host>/<ns>/<terminal>` (plain shell or agent) over
+    /// Attaches a remote terminal (`<host>/<ns>/<terminal>` or `<name>@<host>`) over
     /// `agent bus run`'s mux socket with [`Role::Attach`] and [`Flow::Lossy`].
     ///
     /// Never blocks the window thread dialing `mux.sock` or waiting on a remote bus subscribe RPC:
@@ -1373,11 +1350,12 @@ impl Sessions {
                     .into(),
             ));
         }
-        let Some((host, ns, terminal)) = parse_remote_terminal_id(remote_id) else {
+        let Some(parsed) = parse_remote_id(remote_id) else {
             return Err(RemoteAttachError::BadRequest(format!(
-                "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal>)"
+                "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal> or <name>@<host>)"
             )));
         };
+        let host = parsed.host();
         if let Some(tracked) = self.live.get(remote_id) {
             if !tracked.session.conn_state().is_ended() {
                 let s = tracked.session.screen();
@@ -1394,8 +1372,6 @@ impl Sessions {
         let req = PendingRemoteAttach {
             id: remote_id.to_owned(),
             host: host.to_owned(),
-            ns: ns.to_owned(),
-            terminal: terminal.to_owned(),
             role,
             restored,
             notified_bus_down: false,
@@ -1499,8 +1475,6 @@ impl Sessions {
         let origin = self.live.get(id).map(|t| t.origin.clone());
         if let Some(SessionOrigin::Remote {
             host,
-            ns,
-            terminal,
             requested_role,
         }) = origin
         {
@@ -1530,7 +1504,7 @@ impl Sessions {
                     };
                     tracked.session.set_conn_state_and_clear(recon);
                 }
-                self.enqueue_mux_resub(id.to_owned(), host, ns, terminal, requested_role);
+                self.enqueue_mux_resub(id.to_owned(), host, requested_role);
                 (self.wake)();
                 return;
             }
@@ -1540,7 +1514,7 @@ impl Sessions {
             }
             return;
         }
-        if origin.is_none() && wall_core::conn::is_remote_terminal_id(id) {
+        if origin.is_none() && is_remote_id(id) {
             let role = self
                 .remote
                 .pending_attaches
@@ -1631,7 +1605,7 @@ impl Sessions {
             None => {
                 if let Some((idx, raw_id)) = self.resolve_extra_id(id) {
                     self.extras[idx].detached_raw_ids.insert(raw_id);
-                } else if !wall_core::conn::is_remote_terminal_id(id) {
+                } else if !is_remote_id(id) {
                     self.primary_detached_ids.insert(id.to_owned());
                 }
                 self.external_appeared.remove(id);
@@ -1659,17 +1633,10 @@ impl Sessions {
                         }
                     }
                 }
-                SessionOrigin::Remote {
-                    host, ns, terminal, ..
-                } => {
-                    if ns == "agents" {
-                        if let Some(agent_name) =
-                            terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
-                        {
-                            return Some(format!("{agent_name}@{host}"));
-                        }
+                SessionOrigin::Remote { .. } => {
+                    if let Some(title) = default_title_for_remote_id(id) {
+                        return Some(title);
                     }
-                    return Some(format!("{terminal}@{host}"));
                 }
                 SessionOrigin::Primary => {}
             }
@@ -1680,16 +1647,7 @@ impl Sessions {
         if let Some(name) = id.strip_prefix("agents/agent-").filter(|s| !s.is_empty()) {
             return Some(name.to_owned());
         }
-        if let Some((host, ns, terminal)) = parse_remote_terminal_id(id) {
-            if ns == "agents" {
-                if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
-                {
-                    return Some(format!("{agent_name}@{host}"));
-                }
-            }
-            return Some(format!("{terminal}@{host}"));
-        }
-        None
+        default_title_for_remote_id(id)
     }
 
     fn resolve_extra_id(&self, wall_id: &str) -> Option<(usize, String)> {
@@ -2767,8 +2725,6 @@ impl Sessions {
                                 session,
                                 SessionOrigin::Remote {
                                     host: req.host,
-                                    ns: req.ns,
-                                    terminal: req.terminal,
                                     requested_role: req.role,
                                 },
                             );
@@ -2827,8 +2783,6 @@ impl Sessions {
                                 new_session,
                                 SessionOrigin::Remote {
                                     host: req.host,
-                                    ns: req.ns,
-                                    terminal: req.terminal,
                                     requested_role: req.role,
                                 },
                             );
@@ -2983,27 +2937,21 @@ impl Sessions {
         if let Some(new_hub) = arrived_mux {
             self.remote.seen_dial_fail_gen = self.remote.dial_fail_gen.load(Ordering::Acquire);
             self.install_remote_hub(new_hub);
-            let to_resub: Vec<(String, String, String, String, Role)> = self
+            let to_resub: Vec<(String, String, Role)> = self
                 .live
                 .iter()
                 .filter_map(|(id, t)| match &t.origin {
                     SessionOrigin::Remote {
                         host,
-                        ns,
-                        terminal,
                         requested_role,
-                    } if !t.session.conn_state().is_ended() => Some((
-                        id.clone(),
-                        host.clone(),
-                        ns.clone(),
-                        terminal.clone(),
-                        *requested_role,
-                    )),
+                    } if !t.session.conn_state().is_ended() => {
+                        Some((id.clone(), host.clone(), *requested_role))
+                    }
                     _ => None,
                 })
                 .collect();
-            for (id, host, ns, terminal, requested_role) in to_resub {
-                self.enqueue_mux_resub(id, host, ns, terminal, requested_role);
+            for (id, host, requested_role) in to_resub {
+                self.enqueue_mux_resub(id, host, requested_role);
             }
 
             let pending = std::mem::take(&mut self.remote.pending_attaches);
@@ -3296,7 +3244,7 @@ impl Sessions {
             self.extras[idx].detached_raw_ids.insert(raw_id);
             self.external_appeared.remove(id);
             return;
-        } else if wall_core::conn::is_remote_terminal_id(id) {
+        } else if is_remote_id(id) {
             self.external_appeared.remove(id);
             return;
         }
@@ -3500,6 +3448,21 @@ impl Sessions {
     /// Current `bold_is_bright` setting applied to terminal emulators.
     pub fn bold_is_bright(&self) -> bool {
         self.options.theme.bold_is_bright
+    }
+}
+
+fn default_title_for_remote_id(id: &str) -> Option<String> {
+    match parse_remote_id(id)? {
+        RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
+        RemoteId::Terminal { host, ns, terminal } => {
+            if ns == "agents" {
+                if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
+                {
+                    return Some(format!("{agent_name}@{host}"));
+                }
+            }
+            Some(format!("{terminal}@{host}"))
+        }
     }
 }
 

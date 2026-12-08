@@ -615,6 +615,58 @@ pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
         .then_some((host, ns, terminal))
 }
 
+/// Parses a remote agent shorthand id `<name>@<host>` accepted by `agent bus run`'s mux socket.
+pub fn parse_remote_agent_id(id: &str) -> Option<(&str, &str)> {
+    let (name, host) = id.split_once('@')?;
+    (is_valid_termd_segment(name) && is_valid_host_segment(host)).then_some((name, host))
+}
+
+/// Parsed remote mux identifier: either canonical `<host>/<ns>/<terminal>` or agent shorthand
+/// `<name>@<host>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteId<'a> {
+    Terminal {
+        host: &'a str,
+        ns: &'a str,
+        terminal: &'a str,
+    },
+    Agent {
+        name: &'a str,
+        host: &'a str,
+    },
+}
+
+impl<'a> RemoteId<'a> {
+    /// Remote host segment named by this identifier.
+    pub fn host(&self) -> &'a str {
+        match *self {
+            Self::Terminal { host, .. } | Self::Agent { host, .. } => host,
+        }
+    }
+}
+
+/// Parses either a canonical `<host>/<ns>/<terminal>` remote terminal id or an agent shorthand
+/// `<name>@<host>`.
+pub fn parse_remote_id(id: &str) -> Option<RemoteId<'_>> {
+    if let Some((host, ns, terminal)) = parse_remote_terminal_id(id) {
+        return Some(RemoteId::Terminal { host, ns, terminal });
+    }
+    if let Some((name, host)) = parse_remote_agent_id(id) {
+        return Some(RemoteId::Agent { name, host });
+    }
+    None
+}
+
+/// Reports whether `id` is a valid remote mux id (`<host>/<ns>/<terminal>` or `<name>@<host>`).
+pub fn is_remote_id(id: &str) -> bool {
+    parse_remote_id(id).is_some()
+}
+
+/// Extracts the remote host segment from `<host>/<ns>/<terminal>` or `<name>@<host>`.
+pub fn remote_id_host(id: &str) -> Option<&str> {
+    parse_remote_id(id).map(|r| r.host())
+}
+
 /// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
 pub fn is_remote_terminal_id(id: &str) -> bool {
     parse_remote_terminal_id(id).is_some()
@@ -860,6 +912,61 @@ mod tests {
             );
         }
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
+    }
+
+    #[test]
+    fn remote_agent_shorthand_id_parses_valid_and_rejects_bad_inputs() {
+        assert_eq!(
+            parse_remote_agent_id("coder@peer-a"),
+            Some(("coder", "peer-a"))
+        );
+        assert_eq!(
+            parse_remote_agent_id("lead_2.dev@box.1"),
+            Some(("lead_2.dev", "box.1"))
+        );
+        assert_eq!(
+            parse_remote_id("coder@peer-a"),
+            Some(RemoteId::Agent {
+                name: "coder",
+                host: "peer-a",
+            })
+        );
+        assert_eq!(
+            parse_remote_id("peer-a/rs-wall/t1"),
+            Some(RemoteId::Terminal {
+                host: "peer-a",
+                ns: "rs-wall",
+                terminal: "t1",
+            })
+        );
+        assert!(is_remote_id("coder@peer-a"));
+        assert!(is_remote_id("peer-a/rs-wall/t1"));
+        assert!(!is_remote_terminal_id("coder@peer-a"));
+        assert_eq!(remote_id_host("coder@peer-a"), Some("peer-a"));
+        assert_eq!(remote_id_host("peer-a/rs-wall/t1"), Some("peer-a"));
+
+        for bad in [
+            "",
+            "@peer-a",
+            "coder@",
+            "coder@@peer-a",
+            "a@b@c",
+            ".@peer-a",
+            "..@peer-a",
+            "coder@-badhost",
+            "coder@peer-a/extra",
+            "ns/coder@peer-a",
+            "coder@peer a",
+            "coder;x@peer-a",
+            "plain-term",
+        ] {
+            assert_eq!(
+                parse_remote_agent_id(bad),
+                None,
+                "expected invalid remote agent id: {bad:?}"
+            );
+            assert!(!is_remote_id(bad), "expected !is_remote_id: {bad:?}");
+        }
     }
 
     #[test]

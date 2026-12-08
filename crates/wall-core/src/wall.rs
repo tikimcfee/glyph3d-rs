@@ -2157,12 +2157,12 @@ impl WallCore {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             })
-            .or_else(|| {
-                let (host, ns, term) = crate::conn::parse_remote_terminal_id(id)?;
-                (ns == "agents")
-                    .then(|| term.strip_prefix("agent-").filter(|s| !s.is_empty()))
+            .or_else(|| match crate::conn::parse_remote_id(id)? {
+                crate::conn::RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
+                crate::conn::RemoteId::Terminal { host, ns, terminal } => (ns == "agents")
+                    .then(|| terminal.strip_prefix("agent-").filter(|s| !s.is_empty()))
                     .flatten()
-                    .map(|agent_name| format!("{agent_name}@{host}"))
+                    .map(|agent_name| format!("{agent_name}@{host}")),
             });
         let agent_status = attached_agent
             .as_deref()
@@ -2673,8 +2673,8 @@ impl WallCore {
         CommandReply::ok(format!("retrying {id}"), Some(json!({ "id": id })))
     }
 
-    /// Reusable terminal-first remote attach seam: attaches any `<host>/<ns>/<terminal>` panel
-    /// (plain shell or agent) over the wall-owned mux bridge, optionally layering an agent target,
+    /// Reusable terminal-first remote attach seam: attaches any `<host>/<ns>/<terminal>` or
+    /// `<name>@<host>` panel over the wall-owned mux bridge, optionally layering an agent target,
     /// an unlinked-host SSH fallback, or an Agent View auto-open on top (also reused by `t118`).
     fn attach_remote_terminal(
         &mut self,
@@ -2683,9 +2683,9 @@ impl WallCore {
         unlinked_fallback_argv: Option<Vec<String>>,
         open_agent_view: bool,
     ) -> Result<AttachOutcome, String> {
-        if !crate::conn::is_remote_terminal_id(remote_id) {
+        if !crate::conn::is_remote_id(remote_id) {
             return Err(format!(
-                "'{remote_id}' isn't a remote terminal id (<host>/<ns>/<terminal>)"
+                "'{remote_id}' isn't a remote terminal id (<host>/<ns>/<terminal> or <name>@<host>)"
             ));
         }
         if self.model.terminal(remote_id).is_some() {
@@ -6863,14 +6863,14 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
     router.register(
         "terminal.attach",
         RegisterMeta {
-            description: "Attach a remote terminal <host>/<ns>/<terminal> over the bus mux bridge",
-            usage: "<host>/<ns>/<terminal>",
+            description: "Attach a remote terminal (<host>/<ns>/<terminal> or <name>@<host>) over the bus mux bridge",
+            usage: "<host>/<ns>/<terminal>|<name>@<host>",
             returns: "",
         },
         |args, core, _meta| {
             let Some(remote_id) = args.first().filter(|s| !s.is_empty()) else {
                 return Ok(CommandReply::err(
-                    "usage: terminal.attach <host>/<ns>/<terminal>",
+                    "usage: terminal.attach <host>/<ns>/<terminal>|<name>@<host>",
                 ));
             };
             match core.attach_remote_terminal(remote_id, None, None, false) {

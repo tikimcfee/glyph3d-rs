@@ -264,7 +264,7 @@ pub(super) fn preserved_live_ids(
 ) -> Vec<String> {
     let mut out = base_live_ids.to_vec();
     for id in wall.store().known_terminal_ids() {
-        if (wall_core::conn::is_remote_terminal_id(&id) || is_local_agent_panel_id(&id))
+        if (wall_core::conn::is_remote_id(&id) || is_local_agent_panel_id(&id))
             && !out.iter().any(|existing| existing == &id)
         {
             out.push(id);
@@ -293,7 +293,7 @@ pub(super) fn restored_remote_failure_state(
     err: &term_session::RemoteAttachError,
     now_ms: u64,
 ) -> wall_core::conn::PanelConnState {
-    let host = wall_core::conn::parse_remote_terminal_id(remote_id).map(|(h, _, _)| h.to_owned());
+    let host = wall_core::conn::remote_id_host(remote_id).map(str::to_owned);
     match err {
         term_session::RemoteAttachError::NoTerminal(_) => wall_core::conn::PanelConnState::Ended {
             exit: None,

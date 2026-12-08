@@ -8675,3 +8675,265 @@ fn attach_remote_watch_subscribes_as_watch_and_preserves_role_across_reconnect()
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
+
+/// `Sessions::attach_remote*` accepts `<name>@<host>` shorthand IDs alongside `<host>/<ns>/<terminal>`,
+/// sends `<name>@<host>` verbatim on the wire to `mux.sock`, populates `host` on offline/reconnecting
+/// states, preserves verbatim ID + role across bus reconnect, and rejects malformed `@` IDs (`t152`).
+#[test]
+fn attach_remote_accepts_agent_shorthand_verbatim_and_recovers_host_across_reconnect() {
+    use std::sync::mpsc;
+    use term_session::RemoteAttachError;
+
+    let scratch = ScratchDir::new("remagent");
+    let primary_sock = scratch.0.join("termd-prim.sock");
+    let mux_sock = scratch.0.join("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let seen_subs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let subs1 = Arc::clone(&seen_subs);
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-agent-1", 1, &["mux"]);
+        let mut next_h = 10u32;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if drop1_rx.try_recv().is_ok() {
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        let role = v["role"].as_str().unwrap_or("").to_owned();
+                        subs1.lock().unwrap().push((id.clone(), role.clone()));
+                        let h = next_h;
+                        next_h += 1;
+                        if id == "observer@peer-b" {
+                            // Offline subscribe: zero cols/rows -> Reconnecting(HostOffline, Some("peer-b")).
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": role, "seq": 0
+                                }),
+                            );
+                        } else {
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": role, "seq": 1,
+                                    "cols": 80, "rows": 24, "generation": 1
+                                }),
+                            );
+                            send_link(
+                                &mut s,
+                                h,
+                                serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "custom-ns", "terminal": "agent-coder", "generation": 1
+                                }),
+                            );
+                            send_repaint(&mut s, h, 80, 24, format!("LIVE1-{id}").as_bytes());
+                        }
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_target(&Target::socket(&primary_sock), wake.waker()).unwrap();
+    sessions.connect_remote_socket(mux_sock.clone()).unwrap();
+
+    for bad in ["bad@@peer-a", "@peer-a", "coder@", "coder@-bad", "a/b@c"] {
+        assert!(
+            matches!(
+                sessions.attach_remote(bad),
+                Err(RemoteAttachError::BadRequest(_))
+            ),
+            "expected BadRequest for malformed shorthand id {bad:?}"
+        );
+    }
+
+    let id_live = "coder@peer-a";
+    let id_off = "observer@peer-b";
+    assert_eq!(
+        sessions.attach_remote(id_live).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert_eq!(
+        sessions.attach_remote_watch(id_off).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(id_live)
+            .is_some_and(|s| screen_text(s).contains("LIVE1-coder@peer-a"))
+            && matches!(
+                sessions.conn_state(id_off),
+                Some(PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    host: Some(ref h),
+                }) if h == "peer-b"
+            )
+    }));
+    assert_eq!(
+        sessions.default_title_for(id_live).as_deref(),
+        Some("coder@peer-a")
+    );
+    assert_eq!(sessions.role(id_live), Some(Role::Attach));
+    assert_eq!(sessions.role(id_off), Some(Role::Watch));
+    {
+        let subs = seen_subs.lock().unwrap();
+        assert!(
+            subs.contains(&(id_live.to_owned(), "attach".to_owned())),
+            "must send verbatim <name>@<host> on the wire: {subs:?}"
+        );
+        assert!(
+            subs.contains(&(id_off.to_owned(), "watch".to_owned())),
+            "must send verbatim <name>@<host> watch on the wire: {subs:?}"
+        );
+    }
+
+    // Drop mux #1: `coder@peer-a` transitions to `Reconnecting(BusDropped, Some("peer-a"))`.
+    drop1_tx.send(()).unwrap();
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(id_live),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                host: Some(ref h),
+            }) if h == "peer-a"
+        )
+    }));
+
+    let _ = std::fs::remove_file(&mux_sock);
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let subs2 = Arc::clone(&seen_subs);
+    let subs_before_recon = seen_subs.lock().unwrap().len();
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-agent-2", 2, &["mux"]);
+        let mut next_h = 30u32;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        let role = v["role"].as_str().unwrap_or("").to_owned();
+                        subs2.lock().unwrap().push((id.clone(), role.clone()));
+                        let h = next_h;
+                        next_h += 1;
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": h, "role": role, "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 2
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "custom-ns", "terminal": id, "generation": 2
+                            }),
+                        );
+                        send_repaint(&mut s, h, 80, 24, format!("LIVE2-{id}-{role}").as_bytes());
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    sessions.probe_with_reason(Some("retry"));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(id_live)
+            .is_some_and(|s| screen_text(s).contains("LIVE2-coder@peer-a-attach"))
+            && sessions
+                .screen(id_off)
+                .is_some_and(|s| screen_text(s).contains("LIVE2-observer@peer-b-watch"))
+    }));
+    {
+        let recon_subs: Vec<_> = seen_subs.lock().unwrap()[subs_before_recon..].to_vec();
+        assert!(
+            recon_subs.contains(&(id_live.to_owned(), "attach".to_owned())),
+            "reconnect must preserve verbatim id + attach: {recon_subs:?}"
+        );
+        assert!(
+            recon_subs.contains(&(id_off.to_owned(), "watch".to_owned())),
+            "reconnect must preserve verbatim id + watch: {recon_subs:?}"
+        );
+    }
+
+    sessions.kill(id_live);
+    sessions.dismiss(id_off);
+    assert!(sessions.screen(id_live).is_none());
+    assert!(sessions.screen(id_off).is_none());
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
