@@ -8976,6 +8976,25 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
         "terminal.attach shorthand id must focus mounted canonical panel instead of opening a duplicate"
     );
     assert_eq!(h.wall.focused_id(), Some("peer-b/agents/agent-lead"));
+
+    // 4. Bare local agent name (`wall.attach t1`) must never hijack an unrelated local shell
+    //    terminal with the same id `"t1"`.
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+    h.wall.drain_effects();
+    let local_agent_reply = h.wall.run("wall.attach t1");
+    assert!(
+        !local_agent_reply.is_err(),
+        "wall.attach t1 failed: {}",
+        local_agent_reply.text
+    );
+    let local_effs = h.wall.drain_effects();
+    assert!(
+        local_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::SpawnTerminal { .. } | WallEffect::ReattachTerminal { .. })),
+        "wall.attach t1 must attach agent instead of focusing unrelated plain shell t1: {local_effs:?}"
+    );
 }
 
 #[test]

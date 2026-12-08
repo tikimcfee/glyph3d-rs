@@ -6273,7 +6273,15 @@ impl WallApi for WallCore {
                     .map(agent_screen_id)
                     .filter(|gx| self.model.terminal(gx).is_some())
             })
-            .or_else(|| self.model.terminal(target).map(|_| target.to_owned()))
+            .or_else(|| {
+                aliases
+                    .iter()
+                    .find(|a| {
+                        crate::conn::parse_remote_agent_id(a).is_some()
+                            && self.model.terminal(a).is_some()
+                    })
+                    .cloned()
+            })
             .or_else(|| {
                 remote_id
                     .as_ref()
