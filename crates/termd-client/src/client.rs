@@ -328,8 +328,50 @@ impl DisconnectFatal {
     }
 }
 
+enum PendingEffect {
+    None,
+    Subscribe {
+        id: String,
+        mode: Mode,
+        history_rows: u32,
+        flow: Option<Flow>,
+        transient: bool,
+        viewport: Option<Size>,
+    },
+    Unsubscribe {
+        handle: u32,
+    },
+    Take {
+        handle: u32,
+        size: Option<(u16, u16)>,
+        transient: bool,
+        lease: Option<String>,
+    },
+    Release {
+        handle: u32,
+    },
+    Viewport {
+        handle: u32,
+        viewport: Size,
+    },
+    Resize {
+        handle: u32,
+        cols: u16,
+        rows: u16,
+    },
+    StatusFollow {
+        interval_ms: Option<u64>,
+    },
+    StatusUnfollow,
+}
+
+struct PendingReq {
+    tx: mpsc::SyncSender<Result<Vec<u8>, Error>>,
+    effect: PendingEffect,
+}
+
 struct ConnState {
-    pending: HashMap<u64, mpsc::SyncSender<Result<Vec<u8>, Error>>>,
+    pending: HashMap<u64, PendingReq>,
     reconnecting: bool,
     fatal: Option<DisconnectFatal>,
 }
@@ -485,13 +527,33 @@ impl TermdHandle {
 
         let (create_tx, create_rx) = mpsc::sync_channel(1);
         let (sub_tx, sub_rx) = mpsc::sync_channel(1);
+        let sub_effect = PendingEffect::Subscribe {
+            id: sub_opts.id.clone(),
+            mode: sub_opts.mode,
+            history_rows: sub_opts.history_rows.unwrap_or(0),
+            flow: sub_opts.flow,
+            transient: sub_opts.transient.unwrap_or(false),
+            viewport: sub_opts.viewport,
+        };
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
             }
-            state.pending.insert(req_create, create_tx);
-            state.pending.insert(req_sub, sub_tx);
+            state.pending.insert(
+                req_create,
+                PendingReq {
+                    tx: create_tx,
+                    effect: PendingEffect::None,
+                },
+            );
+            state.pending.insert(
+                req_sub,
+                PendingReq {
+                    tx: sub_tx,
+                    effect: sub_effect,
+                },
+            );
         }
 
         let write_result = {
@@ -550,34 +612,12 @@ impl TermdHandle {
         });
 
         match (create_res, sub_res) {
-            (Ok(created), Ok(sub)) => {
-                let recorded_size = if sub.role == Role::Own {
-                    Some((sub.cols, sub.rows))
-                } else {
-                    None
-                };
-                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-                table.by_handle.insert(
-                    sub.handle,
-                    TrackedSub {
-                        id: sub_opts.id.clone(),
-                        handle: sub.handle,
-                        mode: sub_opts.mode,
-                        role: sub.role,
-                        history_rows: sub_opts.history_rows.unwrap_or(0),
-                        flow: sub_opts.flow,
-                        size: recorded_size,
-                        transient: sub.role == Role::Own
-                            && sub.transient.unwrap_or(sub_opts.transient.unwrap_or(false)),
-                        lease: sub.lease.clone(),
-                        viewport: sub_opts.viewport,
-                    },
-                );
-                Ok((created, sub))
-            }
+            (Ok(created), Ok(sub)) => Ok((created, sub)),
             (Err(create_err), Ok(sub)) => {
                 // `create` failed (e.g. `exists`), so tear down the pipelined subscription cleanly.
                 let _ = self.unsubscribe(sub.handle);
+                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                table.by_handle.remove(&sub.handle);
                 Err(create_err)
             }
             (Err(create_err), Err(_)) => Err(create_err),
@@ -620,42 +660,25 @@ impl TermdHandle {
         } else {
             paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
         }
-        let sub: Subscription = self.request(WireOp::Subscribe(opts))?;
-        let recorded_size = if sub.role == Role::Own && sub.cols > 0 && sub.rows > 0 {
-            Some((sub.cols, sub.rows))
-        } else {
-            None
-        };
-        let is_transient =
-            sub.role == Role::Own && sub.transient.unwrap_or(opts.transient.unwrap_or(false));
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        table.by_handle.insert(
-            sub.handle,
-            TrackedSub {
+        self.request_with_effect(
+            WireOp::Subscribe(opts),
+            PendingEffect::Subscribe {
                 id: opts.id.clone(),
-                handle: sub.handle,
                 mode: opts.mode,
-                role: sub.role,
                 history_rows: opts.history_rows.unwrap_or(0),
                 flow: opts.flow,
-                size: recorded_size,
-                transient: is_transient,
-                lease: if is_transient {
-                    sub.lease.clone()
-                } else {
-                    None
-                },
+                transient: opts.transient.unwrap_or(false),
                 viewport: opts.viewport,
             },
-        );
-        Ok(sub)
+        )
     }
 
     /// Ends this connection's subscription on `handle`.
     pub fn unsubscribe(&self, handle: u32) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Unsubscribe { handle })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        table.by_handle.remove(&handle);
+        let _: EmptyReply = self.request_with_effect(
+            WireOp::Unsubscribe { handle },
+            PendingEffect::Unsubscribe { handle },
+        )?;
         Ok(())
     }
 
@@ -675,36 +698,23 @@ impl TermdHandle {
     /// Promotes an `attach` subscription on `handle` to `own` with protocol 1.9 options
     /// (`if_vacant`, `transient`, `lease`, `recall`, and optional atomic resize).
     pub fn take_with(&self, handle: u32, opts: &TakeOptions) -> Result<TakeReply, Error> {
-        let reply: TakeReply = self.request(WireOp::Take {
-            handle,
-            cols: opts.size.map(|pair| pair.0),
-            rows: opts.size.map(|pair| pair.1),
-            if_vacant: opts.if_vacant.then_some(true),
-            transient: opts.transient.then_some(true),
-            lease: opts.lease.as_deref(),
-            recall: opts.recall.then_some(true),
-        })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        if let Some(tracked) = table.by_handle.get_mut(&handle) {
-            tracked.role = reply.role;
-            if reply.role == Role::Own {
-                if let Some(dims) = reply.cols.zip(reply.rows).or(opts.size) {
-                    tracked.size = Some(dims);
-                }
-                let is_transient = reply.transient.unwrap_or(opts.transient);
-                tracked.transient = is_transient;
-                tracked.lease = if is_transient {
-                    reply.lease.clone().or_else(|| opts.lease.clone())
-                } else {
-                    None
-                };
-            } else {
-                tracked.size = None;
-                tracked.transient = false;
-                tracked.lease = None;
-            }
-        }
-        Ok(reply)
+        self.request_with_effect(
+            WireOp::Take {
+                handle,
+                cols: opts.size.map(|pair| pair.0),
+                rows: opts.size.map(|pair| pair.1),
+                if_vacant: opts.if_vacant.then_some(true),
+                transient: opts.transient.then_some(true),
+                lease: opts.lease.as_deref(),
+                recall: opts.recall.then_some(true),
+            },
+            PendingEffect::Take {
+                handle,
+                size: opts.size,
+                transient: opts.transient,
+                lease: opts.lease.clone(),
+            },
+        )
     }
 
     /// (1.9, feature `release`) Gives up ownership on `handle` in place, demoting to `attach`
@@ -712,7 +722,7 @@ impl TermdHandle {
     pub fn release(&self, handle: u32, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
         // Explicit release always drops any cached transient lease on this handle so a subsequent
         // reconnect never recalls a lease the caller asked to give up (even if the release reply
-        // fails, e.g. mux release-fail-close or `not_owner`).
+        // fails or the connection drops before any reply arrives).
         {
             let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
             if let Some(tracked) = table.by_handle.get_mut(&handle) {
@@ -720,45 +730,25 @@ impl TermdHandle {
                 tracked.lease = None;
             }
         }
-        match self.request::<ReleaseReply>(WireOp::Release {
-            handle,
-            restore: restore.map(|(cols, rows)| Size { cols, rows }),
-        }) {
-            Ok(reply) => {
-                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    tracked.role = reply.role;
-                    if reply.role != Role::Own {
-                        tracked.size = None;
-                        tracked.transient = false;
-                        tracked.lease = None;
-                    }
-                }
-                Ok(reply)
-            }
-            Err(err) => {
-                if err.is_code(code::NOT_OWNER) {
-                    let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.role = Role::Attach;
-                        tracked.size = None;
-                        tracked.transient = false;
-                        tracked.lease = None;
-                    }
-                }
-                Err(err)
-            }
-        }
+        self.request_with_effect(
+            WireOp::Release {
+                handle,
+                restore: restore.map(|(cols, rows)| Size { cols, rows }),
+            },
+            PendingEffect::Release { handle },
+        )
     }
 
     /// (1.9, feature `viewport`) Reports this subscriber's advisory viewport dimensions `(cols,
     /// rows)` without resizing the PTY.
     pub fn viewport(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Viewport { handle, cols, rows })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        if let Some(tracked) = table.by_handle.get_mut(&handle) {
-            tracked.viewport = Some(Size { cols, rows });
-        }
+        let _: EmptyReply = self.request_with_effect(
+            WireOp::Viewport { handle, cols, rows },
+            PendingEffect::Viewport {
+                handle,
+                viewport: Size { cols, rows },
+            },
+        )?;
         Ok(())
     }
 
@@ -770,29 +760,11 @@ impl TermdHandle {
 
     /// Resizes `handle` (requires [`Role::Own`]).
     pub fn resize(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        match self.request::<EmptyReply>(WireOp::Resize { handle, cols, rows }) {
-            Ok(_) => {
-                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    if tracked.role == Role::Own {
-                        tracked.size = Some((cols, rows));
-                    }
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if err.is_code(code::NOT_OWNER) {
-                    let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.role = Role::Attach;
-                        tracked.size = None;
-                        tracked.transient = false;
-                        tracked.lease = None;
-                    }
-                }
-                Err(err)
-            }
-        }
+        let _: EmptyReply = self.request_with_effect(
+            WireOp::Resize { handle, cols, rows },
+            PendingEffect::Resize { handle, cols, rows },
+        )?;
+        Ok(())
     }
 
     /// Requests a fresh `REPAINT` frame on `handle` (`mode: "raw"` subscriptions only).
@@ -939,17 +911,17 @@ impl TermdHandle {
 
     /// Subscribes to pushed [`Event::Status`] documents, returning the clamped interval in ms.
     pub fn status_follow(&self, interval_ms: Option<u64>) -> Result<u64, Error> {
-        let reply: StatusFollowReply = self.request(WireOp::StatusFollow { interval_ms })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        table.status_follow = Some(interval_ms);
+        let reply: StatusFollowReply = self.request_with_effect(
+            WireOp::StatusFollow { interval_ms },
+            PendingEffect::StatusFollow { interval_ms },
+        )?;
         Ok(reply.interval_ms)
     }
 
     /// Stops pushed [`Event::Status`] documents on this connection.
     pub fn status_unfollow(&self) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::StatusUnfollow)?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        table.status_follow = None;
+        let _: EmptyReply =
+            self.request_with_effect(WireOp::StatusUnfollow, PendingEffect::StatusUnfollow)?;
         Ok(())
     }
 
@@ -1076,6 +1048,14 @@ impl TermdHandle {
     }
 
     fn request<T: DeserializeOwned>(&self, op: WireOp<'_>) -> Result<T, Error> {
+        self.request_with_effect(op, PendingEffect::None)
+    }
+
+    fn request_with_effect<T: DeserializeOwned>(
+        &self,
+        op: WireOp<'_>,
+        effect: PendingEffect,
+    ) -> Result<T, Error> {
         let op_name = op.name();
         let timeout = self.shared.request_timeout();
         let start = Instant::now();
@@ -1100,7 +1080,13 @@ impl TermdHandle {
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
             }
-            state.pending.insert(req, reply_tx);
+            state.pending.insert(
+                req,
+                PendingReq {
+                    tx: reply_tx,
+                    effect,
+                },
+            );
         }
 
         let write_result = {
@@ -1912,8 +1898,8 @@ fn classify_drop(err: &Error) -> DropVerdict {
 fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, message: &str) {
     let mut state = shared.conn.lock().expect("conn mutex poisoned");
     state.reconnecting = true;
-    for (_, reply_tx) in state.pending.drain() {
-        let _ = reply_tx.send(Err(Error::Disconnected {
+    for (_, pending) in state.pending.drain() {
+        let _ = pending.tx.send(Err(Error::Disconnected {
             restart,
             code: code.map(str::to_owned),
             message: message.to_owned(),
@@ -1938,8 +1924,8 @@ fn fail_all_pending(
             message: message.to_owned(),
         });
     }
-    for (_, reply_tx) in state.pending.drain() {
-        let _ = reply_tx.send(Err(Error::Disconnected {
+    for (_, pending) in state.pending.drain() {
+        let _ = pending.tx.send(Err(Error::Disconnected {
             restart,
             code: code_owned.clone(),
             message: message.to_owned(),
@@ -2298,6 +2284,152 @@ fn sync_request_on_socket<T: DeserializeOwned>(
     }
 }
 
+/// Applies subscription-table updates for a completed `REPLY` strictly on the reader thread in
+/// wire order, before any following `EVENT` (`role`, `closed`) or `ERROR restart` / reconnect
+/// snapshot runs.
+fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result<Vec<u8>, Error>) {
+    match effect {
+        PendingEffect::None => {}
+        PendingEffect::Subscribe {
+            id,
+            mode,
+            history_rows,
+            flow,
+            transient,
+            viewport,
+        } => {
+            if let Ok(payload) = outcome {
+                if let Ok(sub) = serde_json::from_slice::<Subscription>(payload) {
+                    let recorded_size = if sub.role == Role::Own && sub.cols > 0 && sub.rows > 0 {
+                        Some((sub.cols, sub.rows))
+                    } else {
+                        None
+                    };
+                    let is_transient = sub.role == Role::Own && sub.transient.unwrap_or(transient);
+                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                    table.by_handle.insert(
+                        sub.handle,
+                        TrackedSub {
+                            id,
+                            handle: sub.handle,
+                            mode,
+                            role: sub.role,
+                            history_rows,
+                            flow,
+                            size: recorded_size,
+                            transient: is_transient,
+                            lease: if is_transient { sub.lease } else { None },
+                            viewport,
+                        },
+                    );
+                }
+            }
+        }
+        PendingEffect::Unsubscribe { handle } => {
+            if outcome.is_ok() {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.by_handle.remove(&handle);
+            }
+        }
+        PendingEffect::Take {
+            handle,
+            size,
+            transient,
+            lease,
+        } => {
+            if let Ok(payload) = outcome {
+                if let Ok(reply) = serde_json::from_slice::<TakeReply>(payload) {
+                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                        tracked.role = reply.role;
+                        if reply.role == Role::Own {
+                            if let Some(dims) = reply.cols.zip(reply.rows).or(size) {
+                                tracked.size = Some(dims);
+                            }
+                            let is_transient = reply.transient.unwrap_or(transient);
+                            tracked.transient = is_transient;
+                            tracked.lease = if is_transient {
+                                reply.lease.or(lease)
+                            } else {
+                                None
+                            };
+                        } else {
+                            tracked.size = None;
+                            tracked.transient = false;
+                            tracked.lease = None;
+                        }
+                    }
+                }
+            }
+        }
+        PendingEffect::Release { handle } => match outcome {
+            Ok(payload) => {
+                if let Ok(reply) = serde_json::from_slice::<ReleaseReply>(payload) {
+                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                        tracked.role = reply.role;
+                        if reply.role != Role::Own {
+                            tracked.size = None;
+                            tracked.transient = false;
+                            tracked.lease = None;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.is_code(code::NOT_OWNER) => {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.role = Role::Attach;
+                    tracked.size = None;
+                    tracked.transient = false;
+                    tracked.lease = None;
+                }
+            }
+            Err(_) => {}
+        },
+        PendingEffect::Viewport { handle, viewport } => {
+            if outcome.is_ok() {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.viewport = Some(viewport);
+                }
+            }
+        }
+        PendingEffect::Resize { handle, cols, rows } => match outcome {
+            Ok(_) => {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    if tracked.role == Role::Own {
+                        tracked.size = Some((cols, rows));
+                    }
+                }
+            }
+            Err(err) if err.is_code(code::NOT_OWNER) => {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.role = Role::Attach;
+                    tracked.size = None;
+                    tracked.transient = false;
+                    tracked.lease = None;
+                }
+            }
+            Err(_) => {}
+        },
+        PendingEffect::StatusFollow { interval_ms } => {
+            if outcome.is_ok() {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.status_follow = Some(interval_ms);
+            }
+        }
+        PendingEffect::StatusUnfollow => {
+            if outcome.is_ok() {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.status_follow = None;
+            }
+        }
+    }
+}
+
 /// Routes a single decoded frame; returns `false` only if the host dropped its [`Event`] receiver.
 fn route_frame(
     shared: &Arc<Shared>,
@@ -2312,7 +2444,7 @@ fn route_frame(
                     let mut state = shared.conn.lock().expect("conn mutex poisoned");
                     state.pending.remove(&head.req)
                 };
-                if let Some(reply_tx) = waiter {
+                if let Some(pending) = waiter {
                     let outcome = if head.ok {
                         Ok(frame.payload)
                     } else {
@@ -2321,7 +2453,8 @@ fn route_frame(
                         });
                         Err(Error::Wire(wire_err))
                     };
-                    let _ = reply_tx.send(outcome);
+                    apply_pending_effect(shared, pending.effect, &outcome);
+                    let _ = pending.tx.send(outcome);
                 }
             }
             true
@@ -4541,6 +4674,141 @@ mod tests {
                 break;
             }
         }
+        client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn take_reply_followed_by_role_event_and_restart_preserves_wire_order() {
+        let scratch = ScratchDir::new("p19-take-race");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let w = Welcome {
+                proto: [1, 9],
+                daemon: "mock-mux/1.9".into(),
+                engine: "relay".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec![
+                    "raw".into(),
+                    "take_if_vacant".into(),
+                    "release".into(),
+                    "transient_take".into(),
+                    "lease_recall".into(),
+                ],
+                max_frame: 1 << 20,
+                instance: Some("inst-race".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+
+            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v1["req"], "ok": true, "handle": 7, "role": "attach",
+                    "seq": 1, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+
+            // Write REPLY(take ok, transient) + EVENT role attach + ERROR restart back-to-back
+            // in one burst so the reader thread processes all three in wire order before the
+            // caller thread wakes from `take_with`.
+            let f2 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
+            assert_eq!(v2["op"], "take");
+            let mut burst = frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v2["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-RACED"
+                }),
+            );
+            burst.extend_from_slice(&frame::encode_json(
+                ty::EVENT,
+                7,
+                &serde_json::json!({"ev": "role", "role": "attach", "reason": "taken"}),
+            ));
+            burst.extend_from_slice(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "restart"),
+            ));
+            s1.write_all(&burst).unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f3 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
+            assert_eq!(v3["op"], "subscribe");
+            assert_eq!(v3["role"], "attach");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v3["req"], "ok": true, "handle": 7, "role": "attach",
+                    "seq": 2, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+            // Next op must be ping: the preempting `EVENT role attach` won over `REPLY(take)`,
+            // so reconnect must NOT attempt a recall take for "L-RACED".
+            let f4 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
+            assert_eq!(v4["op"], "ping");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": v4["req"], "ok": true}),
+            ))
+            .unwrap();
+        });
+
+        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
+            .expect("connect");
+        let sub = client
+            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
+            .unwrap();
+        let reply = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reply.role, Role::Own);
+        let mut saw_role_attach = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect");
+            match client.events().recv_timeout(rem).unwrap() {
+                Event::Role {
+                    role: Role::Attach, ..
+                } => saw_role_attach = true,
+                Event::Reconnected { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_role_attach);
         client.ping().unwrap();
         drop(client);
         server.join().unwrap();
