@@ -731,20 +731,47 @@ impl Groups {
         ids: &[S],
         options: CreateGroupOptions,
     ) -> Result<String, GroupError> {
+        self.create_with_children(wall, ids, &[] as &[&str], options)
+    }
+
+    /// Gather terminals `ids` and initial nested child groups `children` into a new
+    /// group, packing members and children together in a single `tile_grid` pass so
+    /// neither members nor nested sub-teams are clamped to a narrower initial width.
+    pub fn create_with_children<W: WallHost, S: AsRef<str>, C: AsRef<str>>(
+        &mut self,
+        wall: &mut W,
+        ids: &[S],
+        children: &[C],
+        options: CreateGroupOptions,
+    ) -> Result<String, GroupError> {
         let members = self.validate_terminals(wall, ids)?;
         if members.is_empty() {
             return Err(GroupError::new("a group needs at least one terminal"));
         }
         let cfg = wall.group_config();
         let gid = self.new_group_id();
+        let layout = options.layout.unwrap_or(cfg.group_layout);
+        let max_depth = cfg.nest_depth.max(1);
+        let mut valid_children: Vec<String> = Vec::new();
+        if layout == GroupLayout::Tile {
+            for child_ref in children {
+                let child_id = child_ref.as_ref();
+                if child_id == gid || valid_children.iter().any(|c| c == child_id) {
+                    continue;
+                }
+                if self.groups.contains_key(child_id) && self.nest_height(child_id) < max_depth {
+                    valid_children.push(child_id.to_string());
+                }
+            }
+        }
+        let total_cells = members.len() + valid_children.len();
         let columns = options.columns.unwrap_or_else(|| {
             if cfg.group_columns > 0 {
                 cfg.group_columns
             } else {
-                ((members.len() as f64).sqrt().ceil()) as usize
+                ((total_cells as f64).sqrt().ceil()) as usize
             }
         });
-        let layout = options.layout.unwrap_or(cfg.group_layout);
         let name = options.name.unwrap_or_default().trim().to_string();
         let gap = options.gap.unwrap_or(cfg.group_gap);
 
@@ -760,6 +787,14 @@ impl Groups {
             split: None,
         };
         if layout == GroupLayout::Split {
+            if !members.iter().any(|id| wall.is_shown(id)) {
+                return Err(GroupError::new("a split needs its terminals on the wall"));
+            }
+            for id in &members {
+                if self.group_of(id).is_some() {
+                    wall.restore_terminal_box(id);
+                }
+            }
             let probe = Group {
                 layout: GroupLayout::Tile,
                 ..group
@@ -767,11 +802,55 @@ impl Groups {
             group = self.as_split(wall, probe)?;
         } else {
             Self::check_group(&group)?;
+            for id in &members {
+                if self.group_of(id).is_some() {
+                    wall.restore_terminal_box(id);
+                }
+            }
             group.origin = self.origin_of(wall, &members);
         }
 
-        let touched = self.groups_of(&members);
+        let mut prev_parents: Vec<String> = Vec::new();
+        for child_id in &valid_children {
+            if let Some(c) = self.groups.get(child_id).cloned() {
+                if c.layout == GroupLayout::Freeform {
+                    let _ = self.set_layout(
+                        wall,
+                        child_id,
+                        GroupLayout::Tile,
+                        SetLayoutOptions::default(),
+                    );
+                }
+            }
+            if let Some(c) = self.groups.get(child_id).cloned() {
+                if let Some(was) = c.parent.clone() {
+                    if !prev_parents.contains(&was) {
+                        prev_parents.push(was);
+                    }
+                }
+                self.groups.insert(
+                    child_id.clone(),
+                    Group {
+                        parent: Some(gid.clone()),
+                        ..c
+                    },
+                );
+            }
+        }
+
+        let mut touched = self.groups_of(&members);
+        for was in prev_parents {
+            if !touched.contains(&was) {
+                touched.push(was);
+            }
+        }
         self.commit(wall, &gid, group, &touched)?;
+        for was in &touched {
+            if self.groups.contains_key(was) {
+                self.prune_empty(was);
+            }
+        }
+        self.relayout_stale(wall)?;
         Ok(gid)
     }
 
@@ -836,8 +915,24 @@ impl Groups {
 
         let mut members = group.members.clone();
         members.extend(more.iter().cloned());
+        let mut next = Group { members, ..group };
+        if next.layout == GroupLayout::Tile && !more.is_empty() {
+            if let Some(ref mut split) = next.split {
+                let old_cols = Self::tile_tree_cols(&split.tree);
+                let more_shown = more.iter().filter(|id| wall.is_shown(id)).count();
+                let new_shown = self.cells(wall, gid)?.len() + more_shown;
+                let new_cols = next.columns.min(new_shown).max(1);
+                Self::resize_tile_width_for_added_cols(
+                    split,
+                    next.parent.as_deref(),
+                    next.gap,
+                    old_cols,
+                    new_cols,
+                );
+            }
+        }
         let touched = self.groups_of(&more);
-        self.commit(wall, gid, Group { members, ..group }, &touched)
+        self.commit(wall, gid, next, &touched)
     }
 
     /// Remove terminals `ids` from whichever groups they belong to, leaving
@@ -1007,6 +1102,22 @@ impl Groups {
         if let Some(was) = was.filter(|w| self.groups.contains_key(w)) {
             self.relayout(wall, &was)?;
             self.prune_empty(&was);
+        }
+        let new_shown = self.cells(wall, parent)?.len();
+        if let Some(pg) = self.groups.get_mut(parent) {
+            if pg.layout == GroupLayout::Tile {
+                if let Some(ref mut split) = pg.split {
+                    let old_cols = Self::tile_tree_cols(&split.tree);
+                    let new_cols = pg.columns.min(new_shown).max(1);
+                    Self::resize_tile_width_for_added_cols(
+                        split,
+                        pg.parent.as_deref(),
+                        pg.gap,
+                        old_cols,
+                        new_cols,
+                    );
+                }
+            }
         }
         self.relayout(wall, parent)?;
         self.relayout_stale(wall)?;
@@ -1187,6 +1298,11 @@ impl Groups {
             };
         }
         Self::check_group(&next)?;
+        if layout == GroupLayout::Freeform && current.layout != GroupLayout::Freeform {
+            for id in &next.members {
+                wall.restore_terminal_box(id);
+            }
+        }
         if layout == GroupLayout::Tile && next.split.is_none() {
             next.origin = None;
         }
@@ -2047,13 +2163,14 @@ impl Groups {
         format!("g-{n}")
     }
 
-    fn set_group_in_store(&mut self, gid: &str, group: Group) {
+    fn set_group_in_store(&mut self, gid: &str, group: Group) -> Vec<String> {
         let other_ids: Vec<String> = self
             .groups
             .keys()
             .filter(|other| other.as_str() != gid)
             .cloned()
             .collect();
+        let mut all_taken = Vec::new();
         for other in other_ids {
             let taken: Vec<String> = self.groups[&other]
                 .members
@@ -2063,9 +2180,11 @@ impl Groups {
                 .collect();
             if !taken.is_empty() {
                 self.drop_members_from_store(&other, &taken);
+                all_taken.extend(taken);
             }
         }
         self.groups.insert(gid.to_string(), group);
+        all_taken
     }
 
     /// Delete `gid`, lifting the groups nested in it one level up, then its
@@ -2243,7 +2362,10 @@ impl Groups {
         group: Group,
         touched: &[String],
     ) -> Result<(), GroupError> {
-        self.set_group_in_store(gid, group);
+        let taken = self.set_group_in_store(gid, group);
+        for id in &taken {
+            wall.restore_terminal_box(id);
+        }
         self.relayout(wall, gid)?;
         for other in touched {
             if other != gid && self.groups.contains_key(other) {
@@ -2613,6 +2735,48 @@ impl Groups {
                 ..
             } => 1 + Self::tile_tree_rows(b),
             _ => 1,
+        }
+    }
+
+    /// Number of columns in the first (fullest) row of a tile group's grid tree.
+    fn tile_tree_cols(node: &SplitNode) -> usize {
+        fn row_len(n: &SplitNode) -> usize {
+            match n {
+                SplitNode::Branch {
+                    dir: SplitDir::Row,
+                    b,
+                    ..
+                } => 1 + row_len(b),
+                _ => 1,
+            }
+        }
+        match node {
+            SplitNode::Branch {
+                dir: SplitDir::Col,
+                a,
+                ..
+            } => row_len(a),
+            other => row_len(other),
+        }
+    }
+
+    /// Grow a top-level tile group's `split.w` proportionally when newly added or nested cells
+    /// fill out additional columns (`old_cols < new_cols`), preserving each cell's world width
+    /// and `gap`. Nested tile groups take their rect from their parent cell.
+    fn resize_tile_width_for_added_cols(
+        split: &mut GroupSplit,
+        parent: Option<&str>,
+        gap: f64,
+        old_cols: usize,
+        new_cols: usize,
+    ) {
+        if parent.is_some() || new_cols <= old_cols || old_cols == 0 {
+            return;
+        }
+        let gap = gap.max(0.0);
+        let cell_w = (split.w - (old_cols.saturating_sub(1) as f64) * gap) / (old_cols as f64);
+        if cell_w > 0.0 {
+            split.w = (new_cols as f64) * cell_w + (new_cols.saturating_sub(1) as f64) * gap;
         }
     }
 

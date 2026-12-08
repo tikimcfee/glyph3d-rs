@@ -1166,3 +1166,94 @@ fn rejected_optimistic_terminal_resize_records_rollback_so_undo_stays_in_sync() 
         "undo after a rejected resize must never replay the rejected 140x42 size: {undo_effs:?}"
     );
 }
+
+#[test]
+fn undo_and_redo_group_add_restores_non_owner_box_without_resize() {
+    use wall_core::conn::PanelRole;
+
+    let mut wall = wall_with(&["own"]);
+    wall.terminal_appeared(TerminalAppeared::adopted("att", 100, 30).with_role(PanelRole::Attach));
+    wall.set_history(Box::new(LinearHistory::new()));
+    wall.drain_effects();
+
+    ok(&mut wall, "wall.group own");
+    let sgid = wall.groups().group_of("own").expect("split seed");
+    ok(&mut wall, &format!("wall.group.layout {sgid} split"));
+    wall.drain_effects();
+
+    // Add non-owner Attach panel into smaller split group -> fits box via fit_ratio < 1.0.
+    ok(&mut wall, &format!("wall.group.add {sgid} att"));
+    let add_effs = wall.drain_effects();
+    assert!(
+        !add_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal { id, .. } | WallEffect::TakeTerminal { id, .. } if id == "att"
+        )),
+        "adding Attach panel must never emit Resize/Take: {add_effs:?}"
+    );
+    let fitted = wall.model().terminal("att").unwrap();
+    assert!(
+        fitted.box_size().0 < 100 && fitted.fit_ratio() < 1.0,
+        "expected Attach panel fitted into split pane, got box={:?} fit={}",
+        fitted.box_size(),
+        fitted.fit_ratio()
+    );
+
+    // Undo the group add -> `att` leaves the group and MUST restore its durable box (100x30, fit=1.0).
+    ok(&mut wall, "wall.undo");
+    let undo_effs = wall.drain_effects();
+    assert!(
+        !undo_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal { id, .. } | WallEffect::TakeTerminal { id, .. } if id == "att"
+        )),
+        "undoing group add must never emit Resize/Take for Attach panel: {undo_effs:?}"
+    );
+    assert_eq!(wall.groups().group_of("att"), None);
+    let after_undo = wall.model().terminal("att").unwrap();
+    assert_eq!(
+        after_undo.box_size(),
+        (100, 30),
+        "undoing group add must restore non-owner box to durable 100x30"
+    );
+    assert_eq!(after_undo.fit_ratio(), 1.0);
+
+    // Redo puts `att` back into the split pane -> re-fitted cleanly via Groups::relayout_all.
+    ok(&mut wall, "wall.redo");
+    let after_redo = wall.model().terminal("att").unwrap();
+    assert_eq!(
+        wall.groups().group_of("att").as_deref(),
+        Some(sgid.as_str())
+    );
+    assert!(after_redo.box_size().0 < 100 && after_redo.fit_ratio() < 1.0);
+}
+
+#[test]
+fn undo_back_to_tile_group_with_closed_bottom_row_scales_height_via_groups() {
+    let mut wall = wall_with(&["t1", "t2", "t3", "t4"]);
+    ok(&mut wall, "wall.snap off");
+    ok(&mut wall, "wall.group t1 t2 t3");
+    let gid = wall.groups().group_of("t1").expect("tile group");
+    let r0 = wall.model().terminal("t1").unwrap().rows;
+    let h_two_rows = wall.groups().group(&gid).unwrap().split.as_ref().unwrap().h;
+
+    // Make a later layout step (move standalone t4), then close bottom-row member t3.
+    ok(&mut wall, "terminal.move t4 320 -40");
+    wall.terminal_ended("t3");
+    assert!(wall.model().terminal("t3").is_none());
+
+    // Undo steps back over the close barrier to the snapshot where `gid` still named [t1, t2, t3]:
+    // `apply_layout` must delegate tile tree + height scaling to `Groups::tile_grid`, shrinking
+    // `split.h` from 2 rows to 1 row instead of stretching t1 and t2 to 2x height.
+    ok(&mut wall, "wall.undo");
+    let h_after = wall.groups().group(&gid).unwrap().split.as_ref().unwrap().h;
+    assert!(
+        h_after < h_two_rows * 0.75,
+        "undoing back to tile group with closed bottom row must shrink split.h to 1 row: before={h_two_rows} after={h_after}"
+    );
+    assert_eq!(
+        wall.model().terminal("t1").unwrap().rows,
+        r0,
+        "t1 must keep its 1-row height instead of stretching to 2x"
+    );
+}

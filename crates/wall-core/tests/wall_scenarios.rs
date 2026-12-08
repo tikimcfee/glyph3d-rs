@@ -11252,18 +11252,23 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
     h.run_ok("wall.snap off");
     let t1 = h.spawn();
     let t2 = h.spawn();
+    let t3 = h.spawn();
     let att = "gx-font-attach";
     h.screens.insert(att.to_owned(), Screen::new(80, 24));
     h.wall
         .terminal_appeared(TerminalAppeared::new(att, 80, 24).with_role(PanelRole::Attach));
     h.wall.drain_effects();
-    h.run_ok(&format!("wall.group {t1} {t2} {att}"));
-    let gid = h.wall.groups().group_of(&t1).expect("gid");
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(&t1).expect("outer gid");
+    h.run_ok(&format!("wall.group {t3} {att}"));
+    let child_gid = h.wall.groups().group_of(&t3).expect("child gid");
+    h.run_ok(&format!("wall.group.nest {child_gid} {gid}"));
+    assert_eq!(h.wall.groups().parent_of(&child_gid), Some(gid.as_str()));
     h.wall.drain_effects();
 
-    // Grow font cell stride by 1.4x: `Wall::set_geometry_preserving_panels` must lay out the
-    // tile group through `Groups` (not legacy `WallModel::relayout_all_groups`), keeping every
-    // member inside `frame_rect` and never emitting `ResizeTerminal` for `att`.
+    // Grow font cell stride by 1.4x: `Wall::set_geometry_preserving_panels` must lay out BOTH
+    // the outer tile group and the nested child group through `Groups` (never legacy `WallModel`),
+    // keeping every member inside its group frame and never emitting `ResizeTerminal` for `att`.
     let mut larger = h.wall.model().geometry();
     larger.stride = Point::new(larger.stride.x * 1.4, larger.stride.y * 1.4);
     h.wall.set_geometry_preserving_panels(larger);
@@ -11272,22 +11277,40 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
         !effs
             .iter()
             .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == att)),
-        "font change must never emit ResizeTerminal for Attach member in tile: {effs:?}"
+        "font change must never emit ResizeTerminal for Attach member in nested tile: {effs:?}"
     );
     assert_eq!(h.wall.model().terminal(att).unwrap().pty_size(), (80, 24));
 
-    let f = h
-        .frame()
-        .groups
-        .into_iter()
+    let frames = h.frame().groups;
+    let f_outer = frames
+        .iter()
         .find(|g| g.id == gid)
-        .expect("tile frame")
+        .expect("outer tile frame")
         .frame_rect;
-    for id in [&t1, &t2, &att.to_owned()] {
+    let f_child = frames
+        .iter()
+        .find(|g| g.id == child_gid)
+        .expect("nested child frame")
+        .frame_rect;
+    assert!(
+        f_outer.contains(Point::new(f_child.min_x, f_child.max_y))
+            && f_outer.contains(Point::new(f_child.max_x, f_child.min_y)),
+        "nested child frame {f_child:?} must remain inside outer frame {f_outer:?}"
+    );
+    for id in [&t1, &t2] {
         let r = h.wall.terminal_rect(id).unwrap();
         assert!(
-            f.contains(Point::new(r.min_x, r.max_y)) && f.contains(Point::new(r.max_x, r.min_y)),
-            "after font change, tile member {id} {r:?} must remain inside frame {f:?}"
+            f_outer.contains(Point::new(r.min_x, r.max_y))
+                && f_outer.contains(Point::new(r.max_x, r.min_y)),
+            "after font change, outer tile member {id} {r:?} must remain inside {f_outer:?}"
+        );
+    }
+    for id in [&t3, &att.to_owned()] {
+        let r = h.wall.terminal_rect(id).unwrap();
+        assert!(
+            f_child.contains(Point::new(r.min_x, r.max_y))
+                && f_child.contains(Point::new(r.max_x, r.min_y)),
+            "after font change, nested tile member {id} {r:?} must remain inside {f_child:?}"
         );
     }
     assert!(
@@ -11295,7 +11318,14 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
             h.wall.terminal_rect(&t1).unwrap(),
             h.wall.terminal_rect(&t2).unwrap()
         ),
-        "t1 and t2 must not overlap after font geometry change"
+        "outer t1 and t2 must not overlap after font geometry change"
+    );
+    assert!(
+        !rects_overlap(
+            h.wall.terminal_rect(&t3).unwrap(),
+            h.wall.terminal_rect(att).unwrap()
+        ),
+        "nested t3 and att must not overlap after font geometry change"
     );
 }
 
@@ -11448,5 +11478,316 @@ fn group_header_drag_and_frame_resize_snap_drawn_frame_rect_to_grid() {
         "container-only group frame_rect ({}, {}) must snap to grid step={step3}",
         gc1.min_x,
         gc1.max_y
+    );
+}
+
+#[test]
+fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non_owner() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+    let own = h.spawn();
+    let att = "gx-fs-attach";
+    h.screens.insert(att.to_owned(), Screen::new(100, 30));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+
+    h.run_ok(&format!("wall.group {own}"));
+    let sgid = h.wall.groups().group_of(&own).expect("split seed");
+    h.run_ok(&format!("wall.group.layout {sgid} split"));
+    h.run_ok(&format!("wall.group.add {sgid} {att}"));
+    h.wall.drain_effects();
+
+    let fitted_before = h.wall.model().terminal(att).unwrap().box_size();
+    assert!(fitted_before.0 < 100);
+
+    // Enter fullscreen on the split group AND on the pane alone, then exit fullscreen:
+    // `restore_box_to_durable` must run BEFORE `Groups::relayout` so `att` stays fitted in its pane.
+    for cmd in [
+        format!("wall.fullscreen on {sgid}"),
+        format!("wall.fullscreen.pane on {att}"),
+    ] {
+        h.run_ok(&cmd);
+        assert!(h.wall.fullscreen().active(), "{cmd} must enter fullscreen");
+        h.wall.drain_effects();
+        h.run_ok("wall.fullscreen off");
+        assert!(!h.wall.fullscreen().active(), "must exit fullscreen");
+        let exit_effs = h.wall.drain_effects();
+        assert!(
+            !exit_effs.iter().any(|e| matches!(
+                e,
+                WallEffect::ResizeTerminal { id, .. } | WallEffect::TakeTerminal { id, .. } if id == att
+            )),
+            "exiting fullscreen ({cmd}) must never emit Resize/Take for Attach panel: {exit_effs:?}"
+        );
+        let after = h.wall.model().terminal(att).unwrap();
+        assert_eq!(after.pty_size(), (100, 30));
+        assert_eq!(
+            after.box_size(),
+            fitted_before,
+            "grouped Attach panel must stay fitted inside its split pane after exiting {cmd}"
+        );
+        assert!(after.fit_ratio() < 1.0);
+        let r_own = h.wall.terminal_rect(&own).unwrap();
+        let r_att = h.wall.terminal_rect(att).unwrap();
+        assert!(
+            !rects_overlap(r_own, r_att),
+            "split panes {r_own:?} and {r_att:?} must not overlap after exiting {cmd}"
+        );
+    }
+
+    // Standalone Attach panel entering & exiting fullscreen restores its durable 100x30 box.
+    let solo = "gx-fs-solo";
+    h.screens.insert(solo.to_owned(), Screen::new(100, 30));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(solo, 100, 30).with_role(PanelRole::Attach));
+    h.run_ok(&format!("wall.fullscreen on {solo}"));
+    assert!(h.wall.fullscreen().active());
+    h.run_ok("wall.fullscreen off");
+    assert!(!h.wall.fullscreen().active());
+    let solo_after = h.wall.model().terminal(solo).unwrap();
+    assert_eq!(solo_after.box_size(), (100, 30));
+    assert_eq!(solo_after.fit_ratio(), 1.0);
+}
+
+#[test]
+fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+    let own = h.spawn();
+    let t_free = h.spawn();
+    let t_new = h.spawn();
+    let att = "gx-transfer-attach";
+    h.screens.insert(att.to_owned(), Screen::new(100, 30));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+    let durable_w = h.wall.terminal_rect(att).unwrap().width();
+
+    // (a) Switching a Split group to Freeform restores non-owner boxes to durable.
+    h.run_ok(&format!("wall.group {own}"));
+    let g1 = h.wall.groups().group_of(&own).expect("g1");
+    h.run_ok(&format!("wall.group.layout {g1} split"));
+    h.run_ok(&format!("wall.group.add {g1} {att}"));
+    assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
+    h.run_ok(&format!("wall.group.layout {g1} freeform"));
+    let att_ff = h.wall.model().terminal(att).unwrap();
+    assert_eq!(
+        att_ff.box_size(),
+        (100, 30),
+        "switching group to Freeform must restore non-owner box to durable"
+    );
+    assert_eq!(att_ff.fit_ratio(), 1.0);
+
+    // (b) Moving a fitted non-owner out of a Split group into a Freeform group restores its box.
+    h.run_ok(&format!("wall.ungroup {g1}"));
+    h.run_ok(&format!("wall.group {own}"));
+    let g_small = h.wall.groups().group_of(&own).expect("g_small");
+    h.run_ok(&format!("wall.group.layout {g_small} split"));
+    h.run_ok(&format!("wall.group.add {g_small} {att}"));
+    assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
+    h.run_ok(&format!("wall.group {t_free}"));
+    let g_free = h.wall.groups().group_of(&t_free).expect("g_free");
+    h.run_ok(&format!("wall.group.layout {g_free} freeform"));
+    h.run_ok(&format!("wall.group.add {g_free} {att}"));
+    let att_moved = h.wall.model().terminal(att).unwrap();
+    assert_eq!(
+        att_moved.box_size(),
+        (100, 30),
+        "moving non-owner from Split into Freeform group must restore durable box"
+    );
+    assert_eq!(att_moved.fit_ratio(), 1.0);
+
+    // (c) Creating a brand-new Tile group taking a fitted non-owner from a Split group must
+    //     measure it at its durable 100x30 footprint (not its squeezed 48x30 split pane).
+    h.run_ok(&format!("wall.group.add {g_small} {att}"));
+    assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
+    h.run_ok(&format!("wall.group {att} {t_new}"));
+    let g_new = h.wall.groups().group_of(att).expect("g_new");
+    let att_new = h.wall.model().terminal(att).unwrap();
+    assert_eq!(
+        att_new.box_size(),
+        (100, 30),
+        "new Tile group taking non-owner from Split must measure durable 100x30 box"
+    );
+    assert_eq!(att_new.fit_ratio(), 1.0);
+    let new_w = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g_new)
+        .expect("g_new frame")
+        .frame_rect
+        .width();
+    assert!(
+        new_w >= durable_w * 1.9,
+        "new 2-col Tile group width {new_w} must fit full durable width ({durable_w} * 2)"
+    );
+}
+
+#[test]
+fn tile_group_grows_horizontally_for_nested_subteams_and_added_columns() {
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+    h.run_ok("wall.agents.teams off");
+
+    // (a) `form_team` with group_columns=0: `ui` + `ui-helper` form a 2-terminal sub-team, then
+    //     `lead` forms a parent team with `first=[gx-lead]` and `nest=[ui_g]`. Neither `gx-lead`
+    //     nor the nested sub-team `ui_g` may be crushed horizontally into 1 terminal's width.
+    for name in ["lead", "ui", "ui-helper"] {
+        appear_agent(&mut h, name);
+    }
+    let single_w = h.wall.terminal_rect("gx-lead").unwrap().width();
+    let fleet = [("lead", ""), ("ui", "lead"), ("ui-helper", "ui")];
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    h.run_ok("wall.agents.teams on");
+
+    let lead_g = team_group(&h, "lead").expect("lead team");
+    let ui_g = team_group(&h, "ui").expect("ui sub-team");
+    assert_eq!(h.wall.groups().parent_of(&ui_g), Some(lead_g.as_str()));
+    assert_eq!(h.wall.groups().group(&lead_g).unwrap().columns, 2);
+    let lead_frame = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == lead_g)
+        .expect("lead frame")
+        .frame_rect;
+    assert!(
+        lead_frame.width() >= single_w * 2.0,
+        "lead team frame width {} must grow horizontally for lead + nested sub-team (single={single_w})",
+        lead_frame.width()
+    );
+    assert!(
+        h.wall.terminal("gx-lead").unwrap().cols >= 80,
+        "gx-lead must not be crushed below 80 cols, got {}",
+        h.wall.terminal("gx-lead").unwrap().cols
+    );
+
+    // (b) Explicit `groupColumns 2` on a 1-terminal tile group + adding a 2nd terminal must grow
+    //     horizontally to 2 columns wide instead of crushing both terminals to half width.
+    h.run_ok("wall.config groupColumns 2");
+    let a = h.spawn();
+    let b = h.spawn();
+    let cols_a = h.wall.terminal(&a).unwrap().cols;
+    h.run_ok(&format!("wall.group {a}"));
+    let g_col2 = h.wall.groups().group_of(&a).expect("1-term tile");
+    let w1 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g_col2)
+        .expect("w1")
+        .frame_rect
+        .width();
+    h.run_ok(&format!("wall.group.add {g_col2} {b}"));
+    let w2 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g_col2)
+        .expect("w2")
+        .frame_rect
+        .width();
+    assert!(
+        w2 >= w1 * 1.8,
+        "adding 2nd terminal to 1-term groupColumns=2 tile must grow width: {w1} -> {w2}"
+    );
+    assert!(
+        h.wall.terminal(&a).unwrap().cols + 2 >= cols_a
+            && h.wall.terminal(&b).unwrap().cols + 2 >= cols_a,
+        "neither terminal may be crushed horizontally: a={} b={} orig={cols_a}",
+        h.wall.terminal(&a).unwrap().cols,
+        h.wall.terminal(&b).unwrap().cols
+    );
+}
+
+#[test]
+fn boot_restore_adopt_failure_unblocks_and_relays_out_surviving_group_siblings() {
+    let storage = SharedStorage::default();
+    let (gid, saved_h, saved_size) = {
+        let mut h1 = Harness::with_storage(storage.clone(), "adopt-fail", WallOptions::default());
+        h1.run_ok("wall.snap off");
+        let t1 = h1.spawn();
+        let t2 = h1.spawn();
+        let t3 = h1.spawn();
+        h1.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+        let gid = h1.wall.groups().group_of(&t1).expect("gid");
+        let h_frame = h1
+            .frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .expect("saved frame")
+            .frame_rect
+            .height();
+        let sz = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        (gid, h_frame, sz)
+    };
+
+    // Case A: [Ok(t1), Ok(t2), Err(t3)] — t1 & t2 deferred while awaiting t3, then t3 fails to
+    // adopt: `terminal_adopt_failed("t3")` must immediately trigger relayout so the group shrinks
+    // to 1 row instead of staying stuck at 2 rows indefinitely.
+    let mut h_a = Harness::with_storage(storage.clone(), "adopt-fail", WallOptions::default());
+    h_a.wall.set_live_terminals(&["t1", "t2", "t3"]);
+    h_a.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
+    h_a.wall
+        .terminal_appeared(TerminalAppeared::adopted("t2", saved_size.0, saved_size.1));
+    // Still waiting on t3 before adopt failure arrives:
+    let h_waiting = h_a
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("waiting frame")
+        .frame_rect
+        .height();
+    assert!((h_waiting - saved_h).abs() < 1e-6);
+
+    h_a.wall.terminal_adopt_failed("t3");
+    h_a.pump();
+    let h_after_a = h_a
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("unblocked frame")
+        .frame_rect
+        .height();
+    assert!(
+        h_after_a < saved_h * 0.75,
+        "adopt failure on t3 must immediately unblock relayout: saved={saved_h} after={h_after_a}"
+    );
+
+    // Case B: [Ok(t1), Err(t2), Ok(t3)] — t2 fails mid-batch, then t3 adopts: t3's arrival must
+    // ignore adopt-failed t2 and run relayout immediately (not wait forever for t2).
+    let mut h_b = Harness::with_storage(storage, "adopt-fail", WallOptions::default());
+    h_b.wall.set_live_terminals(&["t1", "t2", "t3"]);
+    h_b.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
+    h_b.wall.terminal_adopt_failed("t2");
+    h_b.wall
+        .terminal_appeared(TerminalAppeared::adopted("t3", saved_size.0, saved_size.1));
+    h_b.pump();
+    let h_after_b = h_b
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("unblocked frame B")
+        .frame_rect
+        .height();
+    assert!(
+        h_after_b < saved_h * 0.75,
+        "mid-batch adopt failure on t2 must let t3 unblock relayout: saved={saved_h} after={h_after_b}"
     );
 }

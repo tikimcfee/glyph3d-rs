@@ -950,6 +950,9 @@ struct WallCore {
     pending_quench_wheel: bool,
     pending_cancel_scroll: bool,
     closing_group: Option<String>,
+    /// Saved group members whose `adopt()` failed during boot/reconnect so surviving
+    /// siblings in the same group subtree do not defer relayout indefinitely.
+    adopt_failed: HashSet<String>,
     /// The layout history, when the host keeps one (`wall.undo`, `crate::history`).
     history: Option<Box<dyn LayoutHistory>>,
     /// The open burst (`wall.history.begin`): who makes the verbs' steps
@@ -1808,6 +1811,7 @@ impl WallCore {
             pending_quench_wheel: false,
             pending_cancel_scroll: false,
             closing_group: None,
+            adopt_failed: HashSet::new(),
             history: None,
             history_group: None,
             person_input: false,
@@ -1965,17 +1969,18 @@ impl WallCore {
                 }
             }
         }
-        if !relayout_gids.is_empty() {
-            self.flush_cross_effects(false, relayout_gids);
-        }
         // Any non-owner terminal leaving fullscreen (e.g. one demoted to Attach while in
-        // fullscreen) restores its visual panel box back to its durable canvas footprint without
-        // emitting a ResizeTerminal to steal the PTY. (`Own` terminals are restored above via
-        // `fs.exit` / `flush_cross_effects` so their PTY resize is emitted.)
+        // fullscreen, or an Attach member of a group exiting fullscreen) restores its visual
+        // panel box back to its durable canvas footprint BEFORE `flush_cross_effects` relays
+        // out any surviving groups, so standalone non-owners return to durable while grouped
+        // Tile/Split non-owners are then re-fitted into their panes by `Groups::relayout`.
         for id in &was_in_fs {
             if !now_in_fs.contains(id) && self.model.terminal(id).is_some_and(|t| !t.is_owner()) {
                 self.model.restore_box_to_durable(id);
             }
+        }
+        if !relayout_gids.is_empty() {
+            self.flush_cross_effects(false, relayout_gids);
         }
         out
     }
@@ -2912,18 +2917,9 @@ impl WallCore {
             let _ = WallApi::agent_set_open(self, &id, "open");
         }
 
+        self.adopt_failed.remove(&id);
         if let Some(gid) = self.groups.group_of(&id) {
-            let awaiting_siblings = info.adopted && {
-                let root = self.groups.root_of(&gid);
-                self.groups.subtree(&root).into_iter().any(|g| {
-                    self.groups.group(&g).is_some_and(|grp| {
-                        grp.members.iter().any(|m| {
-                            !self.model.store().hidden(m) && self.model.terminal(m).is_none()
-                        })
-                    })
-                })
-            };
-            if !awaiting_siblings {
+            if !(info.adopted && self.has_awaiting_siblings(&gid)) {
                 let _ = self.with_groups(|g, host| g.relayout(host, &gid));
             }
         }
@@ -3541,6 +3537,7 @@ impl WallCore {
         {
             self.pending_link_click = None;
         }
+        self.adopt_failed.remove(id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
         if self.fullscreen.active() {
             let owned = id.to_owned();
@@ -3556,10 +3553,37 @@ impl WallCore {
         self.model.notify_changed();
     }
 
+    fn has_awaiting_siblings(&self, gid: &str) -> bool {
+        let root = self.groups.root_of(gid);
+        self.groups.subtree(&root).into_iter().any(|g| {
+            self.groups.group(&g).is_some_and(|grp| {
+                grp.members.iter().any(|m| {
+                    !self.model.store().hidden(m)
+                        && !self.adopt_failed.contains(m)
+                        && self.model.terminal(m).is_none()
+                })
+            })
+        })
+    }
+
+    fn terminal_adopt_failed(&mut self, id: &str) {
+        self.adopt_failed.insert(id.to_owned());
+        if let Some(gid) = self.groups.group_of(id) {
+            if !self.has_awaiting_siblings(&gid) {
+                let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+                self.apply_z_order();
+                self.model.notify_changed();
+            }
+        }
+    }
+
     fn set_live_terminals<S: AsRef<str>>(&mut self, live_ids: &[S]) -> Vec<String> {
         let mut keep: HashSet<String> = live_ids.iter().map(|s| s.as_ref().to_owned()).collect();
         keep.extend(self.model.order().iter().cloned());
         let gone = self.model.store_mut().prune(keep);
+        for id in &gone {
+            self.adopt_failed.remove(id);
+        }
         if !gone.is_empty() {
             let mut map: HashMap<String, Group> = self
                 .model
@@ -4661,6 +4685,7 @@ impl WallCore {
         }
         let mut marks = seen;
         let acted = !place.is_empty() || !nest.is_empty() || promote_from_team.is_some();
+        let created_with_children = existing.is_none();
         let gid = match existing {
             Some(gid) => gid,
             None => {
@@ -4673,26 +4698,18 @@ impl WallCore {
                     first.push(lt.clone());
                 }
                 first.extend(place.iter().cloned());
-                let cfg_cols = self.model.config().group_columns.max(0.0) as usize;
-                let total_cells = first.len() + nest.len();
-                let columns = if cfg_cols > 0 {
-                    Some(cfg_cols)
-                } else if total_cells > first.len() {
-                    Some(((total_cells as f64).sqrt().ceil() as usize).max(1))
-                } else {
-                    None
-                };
+                let sub_gids: Vec<String> =
+                    nest.iter().map(|(_, sub_gid)| sub_gid.clone()).collect();
                 let options = CreateGroupOptions {
                     name: Some(name),
                     layout: Some(GroupLayout::Tile),
-                    columns,
                     ..CreateGroupOptions::default()
                 };
                 let made = self.with_groups(|g, host| {
                     if let Some(ref lt) = promoted_lt {
                         let _ = g.remove(host, &[lt.as_str()]);
                     }
-                    let gid = g.create(host, &first, options)?;
+                    let gid = g.create_with_children(host, &first, &sub_gids, options)?;
                     g.set_team(&gid, Some(&lead))?;
                     if let Some(ref anc_gid) = promote_from_team {
                         let _ = g.nest(host, &gid, anc_gid);
@@ -4715,8 +4732,10 @@ impl WallCore {
             if let Some(t) = lead_terminal.as_ref().filter(|t| more.contains(t)) {
                 let _ = g.put_first(host, &gid, t);
             }
-            for (_, sub_gid) in &subs {
-                let _ = g.nest(host, sub_gid, &gid);
+            if !created_with_children {
+                for (_, sub_gid) in &subs {
+                    let _ = g.nest(host, sub_gid, &gid);
+                }
             }
             let _ = g.relayout_stale(host);
         });
@@ -7779,31 +7798,16 @@ impl WallCore {
             .iter()
             .map(|(gid, g)| (gid.clone(), cells_of(&groups, gid, g)))
             .collect();
-        // A tile's tree is its grid: made again from the cells it keeps.
-        for (gid, g) in groups.iter_mut() {
-            let cells = &allowed[gid];
-            if g.layout != GroupLayout::Tile || cells.is_empty() {
-                continue;
-            }
-            let columns = g.columns.min(cells.len()).max(1);
-            if let (Some(sp), Ok(tree)) =
-                (g.split.as_mut(), crate::split::from_members(cells, columns))
-            {
-                if !crate::split::leaves(&sp.tree)
-                    .iter()
-                    .all(|id| cells.contains(id))
-                {
-                    sp.tree = tree;
-                }
-            }
-        }
         // A split's tree names its panes; one whose pane went is not put back.
+        // A tile's tree is rebuilt (and its `split.h` scaled on row drop) by `Groups::tile_grid`
+        // during `g.relayout_all(host)` below, keeping `Groups` as the sole tile-tree builder.
         groups.retain(|gid, g| {
-            g.split.as_ref().is_none_or(|sp| {
-                crate::split::leaves(&sp.tree)
-                    .iter()
-                    .all(|id| allowed[gid].contains(id))
-            })
+            g.layout == GroupLayout::Tile
+                || g.split.as_ref().is_none_or(|sp| {
+                    crate::split::leaves(&sp.tree)
+                        .iter()
+                        .all(|id| allowed[gid].contains(id))
+                })
         });
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
@@ -7857,6 +7861,23 @@ impl WallCore {
                     self.show_terminal(id);
                 }
             }
+        }
+        // Restore non-owner boxes to their durable canvas size (skipping held groups and
+        // fullscreen panels) BEFORE `Groups::relayout_all` re-fits any non-owners that belong
+        // to Tile/Split groups in the target layout.
+        let restore_non_owners: Vec<String> = self
+            .model
+            .order()
+            .iter()
+            .filter(|id| {
+                !held.contains(*id)
+                    && !(self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id))
+                    && self.model.terminal(id).is_some_and(|t| !t.role.is_owner())
+            })
+            .cloned()
+            .collect();
+        for id in restore_non_owners {
+            self.model.restore_box_to_durable(&id);
         }
         let _ = self.with_groups(|g, host| g.relayout_all(host));
         self.apply_z_order();
@@ -8932,6 +8953,13 @@ impl Wall {
         self.router.context.teams_due = true;
         self.router.context.form_teams();
         landed
+    }
+
+    /// Notify the wall that adopting saved terminal `id` failed during boot or reconnect so
+    /// surviving mounted siblings in its group subtree do not defer relayout indefinitely.
+    pub fn terminal_adopt_failed(&mut self, id: &str) {
+        self.router.context.terminal_adopt_failed(id);
+        self.sync_pointer_flags();
     }
 
     /// Notify the wall that terminal `id`'s grid size changed (`EVENT size` / `Repaint`).

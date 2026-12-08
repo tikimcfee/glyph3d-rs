@@ -76,7 +76,10 @@ pub(super) fn adopt_returned_termd(
                     .with_last_writer(sessions.last_writer(id).map(map_panel_writer));
                 wall.terminal_appeared(appeared);
             }
-            Err(e) => log::error!("{e}"),
+            Err(e) => {
+                log::error!("{e}");
+                wall.terminal_adopt_failed(id);
+            }
         }
     }
     wall.set_connected(true);
