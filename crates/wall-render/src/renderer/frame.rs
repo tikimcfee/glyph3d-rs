@@ -286,13 +286,7 @@ impl WallRenderer {
                 }
                 Pending::Terminal { idx, far_lod } => {
                     let draw = &terminals[idx];
-                    let screen_rect = self.metrics.terminal_panel_rect(
-                        draw.position,
-                        draw.screen.cols,
-                        draw.screen.rows,
-                        self.style.panel_padding,
-                        draw.scale,
-                    );
+                    let screen_rect = self.screen_panel_world_rect(draw);
                     let clip = draw.frame_size.and_then(|size| {
                         let sw = screen_rect.max.x - screen_rect.min.x;
                         let sh = screen_rect.max.y - screen_rect.min.y;

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use glam::Vec2;
-use wall_core::conn::PanelOverlayAction;
+use wall_core::conn::{PanelOverlayAction, PanelOverlayTone};
 use wall_core::geom::{Point, Rect};
 use wall_core::labels::{Candidate, Placement};
 use wall_core::layout::BAR_ROOM;
@@ -15,11 +15,12 @@ use super::camera::WallCamera;
 use super::chrome::{
     push_clip, push_conn_overlay, push_drop_preview, push_fullscreen_veil, push_graph_edge,
     push_group_frame, push_lasso, push_map_label, push_message_flight, push_notice,
-    push_scrollback_indicator, push_selection_outline, push_team_chips, push_tie_line,
-    push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, ClipDesc, ConnOverlayDesc,
-    DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc,
-    MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc, NoticeKind,
-    ScrollbackIndicatorDesc, SelectionOutlineDesc, TeamChipDesc, TitleBarDesc,
+    push_resize_confirm_card, push_scrollback_indicator, push_selection_outline, push_team_chips,
+    push_tie_line, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, ClipDesc,
+    ConnOverlayDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle,
+    GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc,
+    NoticeKind, ResizeConfirmCardDesc, ScrollbackIndicatorDesc, SelectionOutlineDesc, TeamChipDesc,
+    TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -47,13 +48,20 @@ impl ScrollbackPillHit {
     }
 }
 
-/// Click action attached to a non-`Live` title-bar badge or centered overlay card button.
+/// Click action attached to a title-bar pill (non-`Live` connection pill or non-owner Take badge)
+/// or an in-panel overlay / confirmation card button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConnActionKind {
     /// Explicit reconnect / probe retry (`terminal.retry <id>`).
     Retry,
     /// Explicit card dismissal (`terminal.dismiss <id>`).
     Dismiss,
+    /// Explicit durable ownership take from a non-owner title-bar badge (`terminal.take <id> --force`).
+    Take,
+    /// Confirm a pending 2-step `"Owned by <device> · Take & resize?"` prompt.
+    ConfirmTakeResize,
+    /// Cancel a pending 2-step `"Owned by <device> · Take & resize?"` prompt.
+    CancelTakeResize,
 }
 
 impl From<PanelOverlayAction> for ConnActionKind {
@@ -438,6 +446,16 @@ pub fn describe_frame_chrome_full(
                     .is_some_and(|k| hovered_conn_action == Some((bar.terminal_id.as_str(), k)));
             }
             kind
+        } else if let Some(badge) = bar.owner_badge.as_ref() {
+            let tone = if badge.owner_label.is_some() {
+                PanelOverlayTone::Amber
+            } else {
+                PanelOverlayTone::Muted
+            };
+            desc.conn_pill = Some((badge.text.as_str(), tone, badge.can_take));
+            desc.conn_pill_hovered = badge.can_take
+                && hovered_conn_action == Some((bar.terminal_id.as_str(), ConnActionKind::Take));
+            badge.can_take.then_some(ConnActionKind::Take)
         } else {
             None
         };
@@ -495,6 +513,38 @@ pub fn describe_frame_chrome_full(
                 }
             }
             continue;
+        }
+        if let Some(confirm) = term.resize_confirm.as_ref() {
+            if let Some(hits) = push_resize_confirm_card(
+                shapes,
+                labels,
+                fonts,
+                view,
+                &ResizeConfirmCardDesc {
+                    body_rect,
+                    z: term.z as f32,
+                    confirm,
+                    confirm_hovered: hovered_conn_action
+                        == Some((term.id.as_str(), ConnActionKind::ConfirmTakeResize)),
+                    cancel_hovered: hovered_conn_action
+                        == Some((term.id.as_str(), ConnActionKind::CancelTakeResize)),
+                },
+            ) {
+                conn_action_hits.push(ConnActionHit {
+                    terminal_id: term.id.clone(),
+                    kind: ConnActionKind::ConfirmTakeResize,
+                    z: term.z as f32 + 0.095,
+                    world_rect: hits.confirm_rect,
+                    screen_rect: project_screen_rect(hits.confirm_rect),
+                });
+                conn_action_hits.push(ConnActionHit {
+                    terminal_id: term.id.clone(),
+                    kind: ConnActionKind::CancelTakeResize,
+                    z: term.z as f32 + 0.095,
+                    world_rect: hits.cancel_rect,
+                    screen_rect: project_screen_rect(hits.cancel_rect),
+                });
+            }
         }
         if let Some(sb) = scrollback(&term.id) {
             if sb.viewing || sb.offset > 0 {
@@ -1313,5 +1363,139 @@ mod tests {
         );
         assert!(labels2.iter().any(|l| l.text == "Retry"));
         assert!(labels2.iter().any(|l| l.text == "Dismiss"));
+    }
+
+    #[test]
+    fn owner_badge_and_resize_confirm_card_emit_expected_chrome_and_hit_targets() {
+        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_core::wall::TerminalAppeared;
+
+        let (metrics, mut atlas, family) = load_test_fonts();
+
+        let sf = 2.0_f32;
+        let vp = (2800, 1800);
+        let mut wall = make_wall(metrics);
+        wall.set_viewport(1400.0, 900.0, 2.0);
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/rs-wall/t1", 127, 40)
+                .with_title("shell")
+                .with_role(PanelRole::Attach)
+                .with_owner(Some(PanelOwnerInfo {
+                    conn: 5,
+                    client: "rmuxai-input/handset".into(),
+                    transient: true,
+                })),
+        );
+        wall.terminal_resized("peer-a/rs-wall/t1", 48, 28);
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/rs-wall/watch1", 80, 24)
+                .with_title("watch")
+                .with_role(PanelRole::Watch),
+        );
+        let _ = wall.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+
+        // 1. Live non-owner panels draw compact owner badges; Attach exposes Take hit target,
+        //    Watch draws the badge without a Take hit target.
+        let frame1 = wall.frame();
+        let cam1 = WallCamera::new(
+            Vec2::new(frame1.camera.x as f32, frame1.camera.y as f32),
+            frame1.camera.zoom as f32 * sf,
+        );
+        let (mut shapes1, mut labels1, mut pills1, mut hits1) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome_full(
+                &frame1,
+                &cam1,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes1,
+                &mut labels1,
+                |_| None,
+                None,
+                &mut pills1,
+                Some(("peer-a/rs-wall/t1", ConnActionKind::Take)),
+                &mut hits1,
+                None,
+                true,
+            );
+        }
+        assert!(
+            labels1.iter().any(|l| l.text == "48×28 · handset"),
+            "expected handset owner badge in title bar labels: {:?}",
+            labels1.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(
+            labels1.iter().any(|l| l.text == "80×24 · shared"),
+            "expected shared watch badge in title bar labels"
+        );
+        assert!(hits1
+            .iter()
+            .any(|h| h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::Take));
+        assert!(
+            !hits1
+                .iter()
+                .any(|h| h.terminal_id == "peer-a/rs-wall/watch1"),
+            "Watch badge must not register a clickable Take hit target"
+        );
+
+        // 2. Attempting to resize actively owned Attach panel opens the 2-step confirm card with
+        //    clickable ConfirmTakeResize ("Take & resize") and CancelTakeResize ("Cancel") rects.
+        let _ = wall.run("terminal.resize peer-a/rs-wall/t1 140 42");
+        let frame2 = wall.frame();
+        assert!(frame2.resize_confirm.is_some());
+        let (mut shapes2, mut labels2, mut pills2, mut hits2) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome_full(
+                &frame2,
+                &cam1,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes2,
+                &mut labels2,
+                |_| None,
+                None,
+                &mut pills2,
+                Some(("peer-a/rs-wall/t1", ConnActionKind::ConfirmTakeResize)),
+                &mut hits2,
+                None,
+                true,
+            );
+        }
+        assert!(
+            labels2
+                .iter()
+                .any(|l| l.text == "Owned by handset · Take & resize?"),
+            "expected 2-step confirm prompt label: {:?}",
+            labels2.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(labels2.iter().any(|l| l.text == "Take & resize"));
+        assert!(labels2.iter().any(|l| l.text == "Cancel"));
+        let confirm_hit = hits2
+            .iter()
+            .find(|h| {
+                h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::ConfirmTakeResize
+            })
+            .expect("ConfirmTakeResize hit");
+        let cancel_hit = hits2
+            .iter()
+            .find(|h| {
+                h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::CancelTakeResize
+            })
+            .expect("CancelTakeResize hit");
+        assert!(
+            confirm_hit.screen_rect[2] <= cancel_hit.screen_rect[0],
+            "Take & resize and Cancel buttons must not overlap: confirm={:?} cancel={:?}",
+            confirm_hit.screen_rect,
+            cancel_hit.screen_rect
+        );
     }
 }

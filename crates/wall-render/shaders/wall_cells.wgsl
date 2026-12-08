@@ -92,7 +92,10 @@ struct TerminalUniform {
     square_top: u32,
     // The panel's world size as the wall frames it; 0 = the screen's own.
     panel_size: vec2<f32>,
-    _pad3: vec2<u32>,
+    // Optional panel padding scale separate from `scale` (for letterboxed scaled panels;
+    // 0 = use `scale`).
+    panel_pad_scale: f32,
+    _pad3: u32,
 };
 
 struct CellGpu {
@@ -296,7 +299,8 @@ struct PanelVsOut {
 fn vs_panel(@builtin(vertex_index) vi: u32) -> PanelVsOut {
     let c = quad_corner(vi);
     let cell_size = frame.cell_size * term.scale;
-    let pad = frame.panel_padding * term.scale;
+    let pad_scale = select(term.scale, term.panel_pad_scale, term.panel_pad_scale > 0.0);
+    let pad = frame.panel_padding * pad_scale;
     let grid_w = f32(term.cols) * cell_size.x;
     let grid_h = f32(term.rows) * cell_size.y;
     // While a resize waits on the program's reflow, the wall's frame (not the

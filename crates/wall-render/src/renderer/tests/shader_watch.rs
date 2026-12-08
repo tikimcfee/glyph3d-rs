@@ -57,6 +57,7 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     }];
     let cam = WallCamera::new(Vec2::ZERO, 32.0);
     let (w, h) = (128, 128);

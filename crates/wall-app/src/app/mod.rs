@@ -185,6 +185,25 @@ pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn:
     }
 }
 
+/// Maps a `term-session` [`term_session::OwnerInfo`] onto `wall-core`'s [`wall_core::conn::PanelOwnerInfo`].
+pub(super) fn map_panel_owner(owner: &term_session::OwnerInfo) -> wall_core::conn::PanelOwnerInfo {
+    wall_core::conn::PanelOwnerInfo {
+        conn: owner.conn,
+        client: owner.client.clone(),
+        transient: owner.transient,
+    }
+}
+
+/// Maps a `term-session` [`term_session::WriterInfo`] onto `wall-core`'s [`wall_core::conn::PanelWriterInfo`].
+pub(super) fn map_panel_writer(
+    writer: &term_session::WriterInfo,
+) -> wall_core::conn::PanelWriterInfo {
+    wall_core::conn::PanelWriterInfo {
+        conn: writer.conn,
+        client: writer.client.clone(),
+    }
+}
+
 /// Returns `true` if `id` is a local `agents` extra-namespace panel id (`gx-<name>` or
 /// `agents/agent-<name>` for unclean or >61-char names).
 pub(super) fn is_local_agent_panel_id(id: &str) -> bool {

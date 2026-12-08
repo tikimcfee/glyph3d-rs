@@ -31,6 +31,7 @@ fn cursor_blink_state_phases_reset_and_idle() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         }
     }
 
@@ -152,6 +153,7 @@ fn gpu_block_cursor_solid_text_inversion_color_and_blink() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         }
     }
 

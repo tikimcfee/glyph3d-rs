@@ -14,8 +14,8 @@ use term_session::{News, Sessions};
 use super::{
     epoch_now_ms,
     lifecycle::{adopt_returned_termd, revive_gone_termd},
-    local_agent_panel_id, map_panel_role, restored_remote_failure_state, App,
-    PendingRemoteFallback, Terminals,
+    local_agent_panel_id, map_panel_owner, map_panel_role, map_panel_writer,
+    restored_remote_failure_state, App, PendingRemoteFallback, Terminals,
 };
 
 /// Tracks fleet host reachability, initial/reconnect/host-back seed gates, and early events
@@ -423,6 +423,11 @@ fn apply_remote_attached_items(
         pending_remote_attaches.remove(&item.id);
         if wall.model().terminal(&item.id).is_some() {
             wall.terminal_role(&item.id, map_panel_role(item.role));
+            wall.terminal_owner(&item.id, sessions.owner(&item.id).map(map_panel_owner));
+            wall.terminal_writer(
+                &item.id,
+                sessions.last_writer(&item.id).map(map_panel_writer),
+            );
             wall.terminal_conn_state(&item.id, item.conn_state);
             wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
         } else {
@@ -436,7 +441,9 @@ fn apply_remote_attached_items(
                 TerminalAppeared::new(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
             }
             .with_conn_state(item.conn_state)
-            .with_role(map_panel_role(item.role));
+            .with_role(map_panel_role(item.role))
+            .with_owner(sessions.owner(&item.id).map(map_panel_owner))
+            .with_last_writer(sessions.last_writer(&item.id).map(map_panel_writer));
             if let Some(title) = sessions.default_title_for(&item.id) {
                 appeared = appeared.with_title(title);
             }
@@ -460,6 +467,8 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                     if let Some(role) = sessions.role(&id) {
                         wall.terminal_role(&id, map_panel_role(role));
                     }
+                    wall.terminal_owner(&id, sessions.owner(&id).map(map_panel_owner));
+                    wall.terminal_writer(&id, sessions.last_writer(&id).map(map_panel_writer));
                     if let Some(state) = sessions.conn_state(&id) {
                         wall.terminal_conn_state(&id, state.clone());
                     }
@@ -476,6 +485,9 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                     if let Some(role) = sessions.role(&id) {
                         appeared = appeared.with_role(map_panel_role(role));
                     }
+                    appeared = appeared
+                        .with_owner(sessions.owner(&id).map(map_panel_owner))
+                        .with_last_writer(sessions.last_writer(&id).map(map_panel_writer));
                     wall.terminal_appeared(appeared);
                 }
                 any = true;
@@ -585,6 +597,14 @@ fn apply_fleet_lifecycle_pump(
                 }) => {
                     if wall.model().terminal(&remote_id).is_some() {
                         wall.terminal_role(&remote_id, map_panel_role(role));
+                        wall.terminal_owner(
+                            &remote_id,
+                            sessions.owner(&remote_id).map(map_panel_owner),
+                        );
+                        wall.terminal_writer(
+                            &remote_id,
+                            sessions.last_writer(&remote_id).map(map_panel_writer),
+                        );
                         wall.terminal_conn_state(&remote_id, conn_state);
                         wall.terminal_resized(&remote_id, u32::from(cols), u32::from(rows));
                     } else {
@@ -602,7 +622,9 @@ fn apply_fleet_lifecycle_pump(
                             )
                         }
                         .with_conn_state(conn_state)
-                        .with_role(map_panel_role(role));
+                        .with_role(map_panel_role(role))
+                        .with_owner(sessions.owner(&remote_id).map(map_panel_owner))
+                        .with_last_writer(sessions.last_writer(&remote_id).map(map_panel_writer));
                         if let Some(title) = sessions.default_title_for(&remote_id) {
                             appeared = appeared.with_title(title);
                         }
@@ -626,6 +648,14 @@ fn apply_fleet_lifecycle_pump(
                         if let Some(role) = sessions.role(&local_id) {
                             wall.terminal_role(&local_id, map_panel_role(role));
                         }
+                        wall.terminal_owner(
+                            &local_id,
+                            sessions.owner(&local_id).map(map_panel_owner),
+                        );
+                        wall.terminal_writer(
+                            &local_id,
+                            sessions.last_writer(&local_id).map(map_panel_writer),
+                        );
                         if let Some(state) = sessions.conn_state(&local_id) {
                             wall.terminal_conn_state(&local_id, state.clone());
                         }
@@ -645,6 +675,11 @@ fn apply_fleet_lifecycle_pump(
                         if let Some(role) = sessions.role(&local_id) {
                             appeared = appeared.with_role(map_panel_role(role));
                         }
+                        appeared = appeared
+                            .with_owner(sessions.owner(&local_id).map(map_panel_owner))
+                            .with_last_writer(
+                                sessions.last_writer(&local_id).map(map_panel_writer),
+                            );
                         wall.terminal_appeared(appeared);
                     }
                     out.mutated = true;
@@ -770,9 +805,16 @@ fn apply_session_news<'a>(
             }
             News::Owner { id, owner } => {
                 log::debug!("terminal {id} owner -> {owner:?}");
+                if wall.terminal_owner(&id, owner.as_ref().map(map_panel_owner)) {
+                    out.heard = true;
+                    out.ui_heard = true;
+                }
             }
             News::Writer { id, writer } => {
                 log::debug!("terminal {id} writer -> {writer:?}");
+                if wall.terminal_writer(&id, writer.as_ref().map(map_panel_writer)) {
+                    out.heard = true;
+                }
             }
             News::TakeRefused {
                 id,
@@ -780,6 +822,16 @@ fn apply_session_news<'a>(
                 message,
                 owner,
             } => {
+                let reason = if code == term_session::code::OWNED {
+                    wall_core::conn::ResizeRejectReason::Owned(owner.as_ref().map(map_panel_owner))
+                } else if code == "not_owner" {
+                    wall_core::conn::ResizeRejectReason::NotOwner
+                } else if code == "too_large" {
+                    wall_core::conn::ResizeRejectReason::TooLarge
+                } else {
+                    wall_core::conn::ResizeRejectReason::ReadOnly
+                };
+                let _ = wall.terminal_resize_rejected(&id, reason);
                 let label = wall.model().name_of(&id);
                 let text = if code == term_session::code::OWNED {
                     match owner.as_ref().filter(|o| !o.client.is_empty()) {
@@ -1221,6 +1273,7 @@ impl App {
         if request_redraw && (changed || heard || agents_changed) {
             self.redraw();
         }
+        self.sync_panel_visibility();
     }
 
     /// Whether the host window is currently visible on screen (not OS-occluded and not minimised
@@ -1258,10 +1311,31 @@ impl App {
         )
     }
 
-    /// Push window visibility transitions to [`WallAgents`] immediately (without waiting for a
-    /// redraw) so minimising or occluding an idle wall tears down pixel-only feeds at once and
-    /// restoring visibility kicks off its single fresh read right away.
+    /// Synchronizes per-terminal `panel_shown` / `panel_hidden` visibility state against window
+    /// visibility and per-panel `wall.hide` state (zero timers; no allocations when steady).
+    pub(super) fn sync_panel_visibility(&mut self) {
+        let window_visible = self.agents_see_window();
+        let (Some(wall), Some(Terminals::Live(sessions))) = (&self.wall, &mut self.terms) else {
+            return;
+        };
+        let changes: Vec<(String, bool)> = sessions
+            .ids()
+            .filter_map(|id| {
+                let shown = window_visible && !wall.model().store().hidden(id);
+                (sessions.is_panel_visible(id) != Some(shown)).then(|| (id.to_owned(), shown))
+            })
+            .collect();
+        for (id, shown) in changes {
+            sessions.set_panel_visible(&id, shown);
+        }
+    }
+
+    /// Push window visibility transitions to [`WallAgents`] and live terminal sessions
+    /// (`panel_shown` / `panel_hidden`) immediately (without waiting for a redraw) so minimising
+    /// or occluding an idle wall pauses hidden VT/stream work at once and restoring visibility
+    /// triggers a fresh `REPAINT` and agent read right away.
     pub(super) fn sync_agents_visibility(&mut self) {
+        self.sync_panel_visibility();
         let visible = self.agents_see_window();
         let now_ms = self.now_ms();
         let mut agents_changed = false;
@@ -1611,7 +1685,20 @@ mod tests {
         ));
 
         // 9. Protocol 1.9 `News::Owner`, `News::Writer`, and `News::TakeRefused { code: "owned" }`
-        //    route cleanly without panicking and surface the owning client name in notice.
+        //    update wall-core owner/writer metadata, surface the owning client name in notice,
+        //    and open the 2-step resize-confirm card when a vacant-looking Attach resize races
+        //    with another device's take.
+        wall.terminal_conn_state(
+            "t1",
+            PanelConnState::Live {
+                instance: "inst-1".into(),
+                generation: 1,
+            },
+        );
+        wall.terminal_role("t1", wall_core::conn::PanelRole::Attach);
+        wall.terminal_owner("t1", None);
+        let _ = wall.run("terminal.resize t1 90 30");
+        let _ = wall.drain_effects();
         apply_session_news(
             &mut wall,
             vec![
@@ -1645,6 +1732,27 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+        );
+        assert_eq!(
+            wall.model()
+                .terminal("t1")
+                .and_then(|t| t.owner.as_ref())
+                .map(|o| o.client.as_str()),
+            Some("mobile")
+        );
+        assert_eq!(
+            wall.model()
+                .terminal("t1")
+                .and_then(|t| t.last_writer.as_ref())
+                .map(|w| w.client.as_str()),
+            Some("mobile")
+        );
+        assert_eq!(
+            wall.frame()
+                .resize_confirm
+                .as_ref()
+                .map(|c| c.prompt.as_str()),
+            Some("Owned by mobile · Take & resize?")
         );
         assert!(
             wall.snapshot()

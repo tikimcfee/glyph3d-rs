@@ -61,6 +61,7 @@ mod tests {
                 hover_link: None,
                 square_top: false,
                 frame_size: None,
+                frame_pad_scale: None,
             })
             .collect();
         let pad = wall_renderer.style().panel_padding;

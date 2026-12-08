@@ -1432,6 +1432,7 @@ mod tests {
                 hover_link: None,
                 square_top: false,
                 frame_size: None,
+                frame_pad_scale: None,
             })
             .collect();
         let paper = wall_render::PaperStyle::default();

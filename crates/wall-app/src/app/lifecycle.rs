@@ -21,9 +21,9 @@ use wall_render::style::WallStyle;
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;
 use super::{
-    epoch_now_ms, frame::RenderIds, is_local_agent_panel_id, map_panel_role, panel_pad,
-    preserved_live_ids, restored_local_exited_appeared, restored_remote_failure_state, App, Gfx,
-    Terminals, Wake, WORLD_CELL_HEIGHT,
+    epoch_now_ms, frame::RenderIds, is_local_agent_panel_id, map_panel_owner, map_panel_role,
+    map_panel_writer, panel_pad, preserved_live_ids, restored_local_exited_appeared,
+    restored_remote_failure_state, App, Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
 };
 
 /// A daemon answers on the wall's namespace again (one the passive watcher found, or the
@@ -71,6 +71,9 @@ pub(super) fn adopt_returned_termd(
                 if let Some(role) = sessions.role(id) {
                     appeared = appeared.with_role(map_panel_role(role));
                 }
+                appeared = appeared
+                    .with_owner(sessions.owner(id).map(map_panel_owner))
+                    .with_last_writer(sessions.last_writer(id).map(map_panel_writer));
                 wall.terminal_appeared(appeared);
             }
             Err(e) => log::error!("{e}"),
@@ -587,7 +590,11 @@ impl App {
                                 u32::from(rows),
                             )
                             .with_conn_state(conn_state)
-                            .with_role(map_panel_role(role));
+                            .with_role(map_panel_role(role))
+                            .with_owner(ready.sessions.owner(remote_id).map(map_panel_owner))
+                            .with_last_writer(
+                                ready.sessions.last_writer(remote_id).map(map_panel_writer),
+                            );
                             if let Some(title) = ready.sessions.default_title_for(remote_id) {
                                 appeared = appeared.with_title(title);
                             }

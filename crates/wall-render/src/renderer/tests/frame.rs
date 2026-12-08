@@ -62,6 +62,7 @@ fn gpu_dark_srgb_round_trip_and_depth_occlusion() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         };
         let near = TerminalDraw {
             id: 2,
@@ -76,6 +77,7 @@ fn gpu_dark_srgb_round_trip_and_depth_occlusion() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         };
         let list = if reverse_input {
             [near, far]
@@ -217,6 +219,7 @@ fn gpu_new_fast_renders_paper_immediately_and_fills_terminals_when_pipelines_lan
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     }];
     let px_term = render_rgba_bytes(
         &ctx,
@@ -268,6 +271,7 @@ fn gpu_culls_offscreen_terminals_while_keeping_gpu_buffers_cached() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         },
         TerminalDraw {
             id: 2,
@@ -282,6 +286,7 @@ fn gpu_culls_offscreen_terminals_while_keeping_gpu_buffers_cached() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         },
     ];
     let frame = WallFrame {
@@ -361,6 +366,7 @@ fn gpu_far_lod_skips_cell_passes_and_tints_panel_below_show_glyphs_px() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         },
         TerminalDraw {
             id: 2,
@@ -375,6 +381,7 @@ fn gpu_far_lod_skips_cell_passes_and_tints_panel_below_show_glyphs_px() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         },
     ];
     let frame = WallFrame {

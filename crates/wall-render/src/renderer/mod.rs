@@ -81,9 +81,13 @@ pub struct TerminalDraw<'a> {
     /// rounds its own); the bottom ones round by `panel_corner_radius_px`.
     pub square_top: bool,
     /// The panel's world size as the wall frames it (`None` = the screen's own
-    /// cols and rows). While a resize waits on the program's reflow the screen
-    /// is the old size: the panel draws at this one, and the text is clipped to it.
+    /// cols and rows). While a resize waits on the program's reflow or a non-owner
+    /// panel renders a foreign PTY scaled inside its durable box, the panel draws
+    /// at this size with default-bg letterbox fill.
     pub frame_size: Option<Vec2>,
+    /// Optional scale factor for the panel's outer padding when the cell grid is
+    /// scaled by `fit_ratio` independently of the durable panel box (`None` = use `scale`).
+    pub frame_pad_scale: Option<f32>,
 }
 
 /// Complete description of one wall frame submitted to [`WallRenderer::render`].

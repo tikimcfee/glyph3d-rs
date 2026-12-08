@@ -35,7 +35,9 @@ pub(super) struct TerminalUniform {
     square_top: u32,
     /// The panel's world size as the wall frames it (`0` = the screen's own).
     panel_size: [f32; 2],
-    _pad3: [u32; 2],
+    /// Optional scale factor for panel padding (`0` = use `scale`).
+    panel_pad_scale: f32,
+    _pad3: u32,
 }
 
 pub(super) struct TerminalGpu {
@@ -248,7 +250,8 @@ impl WallRenderer {
             panel_size: draw
                 .frame_size
                 .map_or([0.0; 2], |s| [s.x.max(0.0), s.y.max(0.0)]),
-            _pad3: [0; 2],
+            panel_pad_scale: draw.frame_pad_scale.map_or(0.0, sanitize_scale),
+            _pad3: 0,
         };
         let uniform_bytes: [u8; std::mem::size_of::<TerminalUniform>()] =
             bytemuck::cast(term_uniform);
@@ -386,15 +389,26 @@ impl WallRenderer {
         }
     }
 
-    /// `draw`'s panel in world space: the frame the wall gives it, or else its screen's.
-    pub(super) fn panel_world_rect(&self, draw: &TerminalDraw<'_>) -> WorldRect {
-        let screen_rect = self.metrics.terminal_panel_rect(
+    /// `draw`'s unframed panel rectangle in world space (grid scaled by `draw.scale`, padding
+    /// scaled by `frame_pad_scale.unwrap_or(draw.scale)`).
+    pub(super) fn screen_panel_world_rect(&self, draw: &TerminalDraw<'_>) -> WorldRect {
+        let cell_scale = sanitize_scale(draw.scale);
+        let pad_scale = sanitize_scale(draw.frame_pad_scale.unwrap_or(draw.scale));
+        let grid = self.metrics.scaled(cell_scale).grid_rect(
             draw.position,
             draw.screen.cols,
             draw.screen.rows,
-            self.style.panel_padding,
-            draw.scale,
         );
+        let pad = self.style.panel_padding * pad_scale;
+        WorldRect::new(
+            Vec2::new(grid.min.x - pad, grid.min.y - pad),
+            Vec2::new(grid.max.x + pad, grid.max.y + pad),
+        )
+    }
+
+    /// `draw`'s panel in world space: the frame the wall gives it, or else its screen's.
+    pub(super) fn panel_world_rect(&self, draw: &TerminalDraw<'_>) -> WorldRect {
+        let screen_rect = self.screen_panel_world_rect(draw);
         match draw.frame_size {
             // Anchored where the screen's is: its top-left corner.
             Some(size) => WorldRect::new(

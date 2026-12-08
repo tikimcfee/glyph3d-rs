@@ -458,6 +458,9 @@ impl App {
                     if let Some(role) = sessions.role(id) {
                         appeared = appeared.with_role(super::map_panel_role(role));
                     }
+                    appeared = appeared
+                        .with_owner(sessions.owner(id).map(super::map_panel_owner))
+                        .with_last_writer(sessions.last_writer(id).map(super::map_panel_writer));
                     wall.terminal_appeared(appeared);
                 }
                 for id in &preserve_ids {

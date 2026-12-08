@@ -33,6 +33,7 @@ fn gpu_dirty_row_uploads_and_cursor_shapes() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         }
     }
     let cam = WallCamera::new(Vec2::new(3.0, -4.0), 32.0);
@@ -263,6 +264,7 @@ fn gpu_terminal_scale_scales_panel_fills_ink_and_cursor() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
 
     let w = 256u32;
@@ -369,6 +371,7 @@ fn gpu_runtime_faces_and_family_switching() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         };
         render_rgba_bytes(
             &ctx,
@@ -420,6 +423,7 @@ fn gpu_runtime_faces_and_family_switching() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let cam = WallCamera::new(Vec2::new(1.0, -0.5), 48.0);
     let s_before = renderer.prepare(
@@ -455,6 +459,7 @@ fn gpu_runtime_faces_and_family_switching() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let s_after = renderer.prepare(
         &ctx.device,
@@ -520,6 +525,7 @@ fn gpu_text_selection_linear_block_keep_fg_and_dirty_uploads() {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         }
     }
 
@@ -829,6 +835,7 @@ fn js_wall_theme_and_srgb_dim_match_browser_wall() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let px = render_rgba_bytes(
         &ctx,
@@ -1101,6 +1108,7 @@ fn gpu_wide_and_combining_right_margin_split_selection_and_trailing_cursor() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let frame = WallFrame {
         terminals: &[draw],
@@ -1354,6 +1362,7 @@ fn gpu_hover_link_underline_single_multi_row_wide_and_dirty_uploads() {
         hover_link,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
 
     // 1. Initial upload without hover link -> all 4 rows uploaded.
@@ -1648,6 +1657,7 @@ fn gpu_shade_sprites_srgb_ramp_and_emoji_aspect_vertical_centering() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let frame = WallFrame {
         terminals: &[draw],
@@ -1705,4 +1715,123 @@ fn gpu_shade_sprites_srgb_ramp_and_emoji_aspect_vertical_centering() {
         rocket_ink > 150,
         "rocket emoji must draw inside centred box (got {rocket_ink} px)"
     );
+}
+
+#[test]
+fn letterboxed_foreign_pty_scales_top_left_with_default_bg_margin_and_exact_box_bounds() {
+    let ctx = glyph_gpu::gpu::test_device::context();
+    let style = WallStyle {
+        clear_color: [0.02, 0.02, 0.04, 1.0],
+        border_width_px: 0.0,
+        panel_corner_radius_px: 0.0,
+        ..WallStyle::default()
+    };
+    let mut renderer = WallRenderer::new(
+        &ctx.device,
+        &ctx.queue,
+        &glyph_text::default_emoji_sheet(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        style,
+    );
+    let m = renderer.metrics();
+    let pad = renderer.style().panel_padding;
+
+    // Durable box is 127x40 at scale=1.0; foreign PTY is 48x28 (fit_ratio = 40/28).
+    let durable_cols = 127u16;
+    let durable_rows = 40u16;
+    let pty_cols = 48u16;
+    let pty_rows = 28u16;
+    let fit_ratio = (f32::from(durable_cols) / f32::from(pty_cols))
+        .min(f32::from(durable_rows) / f32::from(pty_rows));
+
+    let mut screen = Screen::new(pty_cols, pty_rows);
+    screen.cursor.visible = false;
+    // Distinct deep blue panel default_bg (#102040) and bright green cell fill (#20c860).
+    screen.default_bg = term_cells::rgba(0x10, 0x20, 0x40, 0xff);
+    let cell_bg = term_cells::rgba(0x20, 0xc8, 0x60, 0xff);
+    for r in 0..pty_rows {
+        for c in 0..pty_cols {
+            screen.row_mut(r)[usize::from(c)] = term_cells::Cell {
+                content: b'X' as u32,
+                fg: term_cells::rgba(0xff, 0xff, 0xff, 0xff),
+                bg: cell_bg,
+                ul: 0,
+                attrs: 0,
+                width: 1,
+                _pad: 0,
+            };
+        }
+        screen.touch_row(r);
+    }
+
+    let durable_rect = m.panel_rect(Vec2::ZERO, durable_cols, durable_rows, pad);
+    let durable_size = Vec2::new(durable_rect.width(), durable_rect.height());
+    let w = 960u32;
+    let h = 540u32;
+    let cam = WallCamera::frame_rect(durable_rect, (w, h), 1.25);
+
+    let draw = TerminalDraw {
+        id: 909,
+        screen: &screen,
+        position: Vec2::ZERO,
+        z: 2.0,
+        scale: fit_ratio,
+        focused: false,
+        panel_opacity: Some(1.0),
+        border_color: None,
+        selection: None,
+        hover_link: None,
+        square_top: false,
+        frame_size: Some(durable_size),
+        frame_pad_scale: Some(1.0),
+    };
+    // Panel world bounds must match durable_rect exactly (zero border shift despite fit_ratio > 1).
+    let got_rect = renderer.panel_world_rect(&draw);
+    assert!((got_rect.min.x - durable_rect.min.x).abs() < 1e-4);
+    assert!((got_rect.max.x - durable_rect.max.x).abs() < 1e-4);
+    assert!((got_rect.min.y - durable_rect.min.y).abs() < 1e-4);
+    assert!((got_rect.max.y - durable_rect.max.y).abs() < 1e-4);
+
+    let frame = WallFrame {
+        terminals: &[draw],
+        ..Default::default()
+    };
+    let px = render_rgba_bytes(&ctx, &mut renderer, &cam, &frame, w, h);
+
+    let sample_world = |wx: f32, wy: f32| -> [u8; 3] {
+        let p = cam.world_to_screen(Vec2::new(wx, wy), (w, h));
+        let x = (p.x.round().clamp(0.0, (w - 1) as f32)) as u32;
+        let y = (p.y.round().clamp(0.0, (h - 1) as f32)) as u32;
+        let i = ((y * w + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+
+    // 1. Inside the scaled 48x28 cell area (col 10, row 10): green cell fill (high G).
+    let scaled_w = m.cell_width * fit_ratio;
+    let scaled_h = m.cell_height * fit_ratio;
+    let in_grid = sample_world(10.5 * scaled_w, -10.5 * scaled_h);
+    assert!(
+        in_grid[1] > 140,
+        "scaled cell interior should show green cell fill/text, got {in_grid:?}"
+    );
+
+    // 2. Right-side letterbox margin (past col 48, well inside durable_rect.max.x): pure default_bg #102040.
+    let grid_right = f32::from(pty_cols) * scaled_w;
+    let letterbox_x = 0.5 * (grid_right + durable_rect.max.x - pad);
+    let letterbox_y = -0.5 * f32::from(pty_rows) * scaled_h;
+    let lb = sample_world(letterbox_x, letterbox_y);
+    assert!(
+        lb[0].abs_diff(0x10) <= 4 && lb[1].abs_diff(0x20) <= 4 && lb[2].abs_diff(0x40) <= 4,
+        "right letterbox margin must be pure default_bg #102040, got {lb:?}"
+    );
+
+    // 3. Outside durable_rect to the right and bottom: canvas clear color (dark), proving no overflow.
+    let outside_right = sample_world(durable_rect.max.x + 2.0 * m.cell_width, letterbox_y);
+    let outside_bottom = sample_world(10.5 * scaled_w, durable_rect.min.y - 2.0 * m.cell_height);
+    for (sample, side) in [(outside_right, "right"), (outside_bottom, "bottom")] {
+        assert!(
+            sample[2] < 0x25 && sample[1] < 0x25,
+            "outside {side} of durable box must be canvas clear, got {sample:?}"
+        );
+    }
 }

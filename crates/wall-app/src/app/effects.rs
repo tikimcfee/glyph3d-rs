@@ -5,7 +5,10 @@ use std::time::Instant;
 use wall_core::model::WallEffect;
 use wall_core::wall::TerminalAppeared;
 
-use super::{lifecycle::revive_gone_termd, map_panel_role, App, PendingRemoteFallback, Terminals};
+use super::{
+    lifecycle::revive_gone_termd, map_panel_owner, map_panel_role, map_panel_writer, App,
+    PendingRemoteFallback, Terminals,
+};
 
 /// Launch a scheme-checked external URL (`http`, `https`, `mailto`) via the OS handler
 /// (`open` on macOS, `xdg-open` on other Unix platforms) without blocking the event loop.
@@ -153,6 +156,11 @@ impl App {
                                 if let Some(role) = sessions.role(&id) {
                                     appeared = appeared.with_role(map_panel_role(role));
                                 }
+                                appeared = appeared
+                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
+                                    .with_last_writer(
+                                        sessions.last_writer(&id).map(map_panel_writer),
+                                    );
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
@@ -182,6 +190,11 @@ impl App {
                                 if let Some(role) = sessions.role(&id) {
                                     appeared = appeared.with_role(map_panel_role(role));
                                 }
+                                appeared = appeared
+                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
+                                    .with_last_writer(
+                                        sessions.last_writer(&id).map(map_panel_writer),
+                                    );
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
@@ -245,6 +258,11 @@ impl App {
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
+                                appeared = appeared
+                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
+                                    .with_last_writer(
+                                        sessions.last_writer(&id).map(map_panel_writer),
+                                    );
                                 wall.terminal_appeared(appeared);
                             }
                             Ok(term_session::RemoteAttachOutcome::Pending) => {
@@ -364,6 +382,16 @@ impl App {
                             },
                         );
                     }
+                    WallEffect::ReleaseTerminal { id } => {
+                        sessions.release(&id, None);
+                    }
+                    WallEffect::SetViewport { id, cols, rows } => {
+                        sessions.viewport(
+                            &id,
+                            cols.min(u32::from(u16::MAX)) as u16,
+                            rows.min(u32::from(u16::MAX)) as u16,
+                        );
+                    }
                     WallEffect::SendKey { id, key } => {
                         if key.action != wall_core::keymap::TerminalKeyAction::Release {
                             if let Some(screen) = sessions.screen(&id) {
@@ -385,5 +413,6 @@ impl App {
                 }
             }
         }
+        self.sync_panel_visibility();
     }
 }

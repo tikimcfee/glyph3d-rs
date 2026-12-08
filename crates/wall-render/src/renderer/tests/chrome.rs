@@ -132,6 +132,7 @@ fn gpu_shapes_rect_dashed_polygon_leader_and_z_order() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
 
     let shapes = vec![
@@ -448,6 +449,7 @@ fn gpu_scrolled_back_hides_cursor_and_draws_chrome_indicator() {
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     };
     let frame = WallFrame {
         paper: None,

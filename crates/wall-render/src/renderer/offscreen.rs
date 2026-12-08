@@ -183,6 +183,7 @@ pub fn render_test_pattern_offscreen(
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         })
         .collect();
 
@@ -276,6 +277,7 @@ pub fn render_chrome_pattern_offscreen(
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         })
         .collect();
 
@@ -353,6 +355,7 @@ pub fn render_replay_offscreen(
         hover_link: None,
         square_top: false,
         frame_size: None,
+        frame_pad_scale: None,
     }];
 
     let pad = renderer.style().panel_padding;

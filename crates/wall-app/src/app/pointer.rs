@@ -244,11 +244,25 @@ fn middle_paste_target_at(described: &Described, pt: Point) -> Option<String> {
     best.map(|(_, id)| id.to_string())
 }
 
-/// Executes a clicked non-`Live` panel overlay/badge action (`Retry` or `Dismiss`) against `wall`.
+/// Executes a clicked title-bar pill (`Retry`, `Dismiss`, `Take`) or in-panel overlay /
+/// 2-step resize-confirm button against `wall`.
 pub(super) fn apply_conn_action(wall: &mut Wall, tid: &str, kind: ConnActionKind) -> CommandReply {
     match kind {
         ConnActionKind::Retry => wall.retry_terminal(tid),
         ConnActionKind::Dismiss => wall.dismiss_terminal(tid),
+        ConnActionKind::Take => wall.take_terminal(tid, true),
+        ConnActionKind::ConfirmTakeResize => wall.confirm_resize_take(tid),
+        ConnActionKind::CancelTakeResize => {
+            let cleared = wall.cancel_resize_take(Some(tid));
+            CommandReply::ok(
+                if cleared {
+                    format!("cancelled resize for {tid}")
+                } else {
+                    format!("no pending resize for {tid}")
+                },
+                None,
+            )
+        }
     }
 }
 
@@ -1219,6 +1233,80 @@ mod pointer_fidelity_tests {
             hit_conn_action_at(Some(&wall), &hits, center_screen.x, center_screen.y),
             None,
             "higher-Z Live panel must block clicks from reaching an occluded Retry button"
+        );
+    }
+
+    #[test]
+    fn clicking_owner_badge_takes_durable_size_and_confirm_buttons_confirm_or_cancel() {
+        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_core::model::WallEffect;
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        let tid = "peer-a/rs-wall/t1";
+        wall.terminal_appeared(
+            TerminalAppeared::new(tid, 127, 40)
+                .with_role(PanelRole::Attach)
+                .with_owner(Some(PanelOwnerInfo {
+                    conn: 5,
+                    client: "rmuxai-input/handset".into(),
+                    transient: true,
+                })),
+        );
+        wall.terminal_resized(tid, 48, 28);
+        wall.drain_effects();
+
+        // 1. Clicking the title-bar owner badge (`ConnActionKind::Take`) runs forced take at 127x40.
+        let r_take = apply_conn_action(&mut wall, tid, ConnActionKind::Take);
+        assert!(!r_take.is_err(), "{}", r_take.text);
+        let effs = wall.drain_effects();
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                WallEffect::TakeTerminal {
+                    id,
+                    cols: 127,
+                    rows: 40,
+                    if_vacant: false,
+                    transient: false,
+                } if id == tid
+            )),
+            "clicking owner badge must emit TakeTerminal(127x40, if_vacant=false): {effs:?}"
+        );
+
+        // 2. Attempting to resize opens 2-step confirm; Cancel dismisses without effects.
+        let _ = wall.run(format!("terminal.resize {tid} 140 42"));
+        wall.drain_effects();
+        assert!(wall.frame().resize_confirm.is_some());
+        let r_cancel = apply_conn_action(&mut wall, tid, ConnActionKind::CancelTakeResize);
+        assert!(!r_cancel.is_err(), "{}", r_cancel.text);
+        assert!(wall.frame().resize_confirm.is_none());
+        assert!(
+            !wall
+                .drain_effects()
+                .iter()
+                .any(|e| matches!(e, WallEffect::TakeTerminal { .. })),
+            "CancelTakeResize must emit no TakeTerminal"
+        );
+
+        // 3. Re-opening and clicking ConfirmTakeResize emits forced TakeTerminal at 140x42.
+        let _ = wall.run(format!("terminal.resize {tid} 140 42"));
+        wall.drain_effects();
+        let r_confirm = apply_conn_action(&mut wall, tid, ConnActionKind::ConfirmTakeResize);
+        assert!(!r_confirm.is_err(), "{}", r_confirm.text);
+        assert!(wall.frame().resize_confirm.is_none());
+        let effs2 = wall.drain_effects();
+        assert!(
+            effs2.iter().any(|e| matches!(
+                e,
+                WallEffect::TakeTerminal {
+                    id,
+                    cols: 140,
+                    rows: 42,
+                    if_vacant: false,
+                    transient: false,
+                } if id == tid
+            )),
+            "ConfirmTakeResize must emit TakeTerminal(140x42, if_vacant=false): {effs2:?}"
         );
     }
 }

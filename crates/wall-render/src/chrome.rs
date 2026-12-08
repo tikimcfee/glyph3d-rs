@@ -2091,6 +2091,260 @@ pub fn push_conn_overlay(
     None
 }
 
+/// Plain-data description of a 2-step resize-take confirmation prompt floated over a live
+/// non-owner terminal panel when the user drags a border owned by another device.
+#[derive(Clone, Copy, Debug)]
+pub struct ResizeConfirmCardDesc<'a> {
+    pub body_rect: WorldRect,
+    pub z: f32,
+    pub confirm: &'a wall_core::conn::ResizeTakeConfirm,
+    pub confirm_hovered: bool,
+    pub cancel_hovered: bool,
+}
+
+/// Hit rectangles of the `"Take & resize"` and `"Cancel"` buttons emitted by
+/// [`push_resize_confirm_card`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResizeConfirmCardHits {
+    pub confirm_rect: WorldRect,
+    pub cancel_rect: WorldRect,
+}
+
+/// Append a compact floating 2-step `"Owned by <device> · Take & resize?"` confirmation card
+/// inside `desc.body_rect` above the live terminal cells, returning the hit rects of both buttons.
+pub fn push_resize_confirm_card(
+    shapes: &mut Vec<Shape>,
+    labels: &mut Vec<Label<'static>>,
+    fonts: &mut ChromeFonts<'_>,
+    view: ChromeView,
+    desc: &ResizeConfirmCardDesc<'_>,
+) -> Option<ResizeConfirmCardHits> {
+    if desc.body_rect.width() <= 0.0 || desc.body_rect.height() <= 0.0 {
+        return None;
+    }
+    let zoom = view.safe_zoom();
+    let sf = view.safe_scale();
+    let body_w_css = desc.body_rect.width() * zoom / sf;
+    let body_h_css = desc.body_rect.height() * zoom / sf;
+    if body_w_css < 110.0 || body_h_css < 64.0 {
+        return None;
+    }
+
+    let margin_w = view.css_to_world(10.0);
+    let max_card_w = (desc.body_rect.width() - 2.0 * margin_w).max(0.0);
+    let max_card_h = (desc.body_rect.height() - 2.0 * margin_w).max(0.0);
+    if max_card_w <= 1e-4 || max_card_h <= 1e-4 {
+        return None;
+    }
+
+    let pad_x = view.css_to_world(14.0);
+    let pad_y = view.css_to_world(10.0);
+    let gap_y = view.css_to_world(6.0);
+    let btn_gap = view.css_to_world(8.0);
+    let head_natural = view.css_to_world(12.5);
+    let detail_natural = view.css_to_world(10.5);
+    let btn_text_h = view.css_to_world(11.0);
+    let btn_h = view.css_to_world(22.0);
+    let btn_pad_x = view.css_to_world(10.0);
+
+    let detail = format!("Resize to {}×{}", desc.confirm.cols, desc.confirm.rows);
+    let confirm_lbl = "Take & resize";
+    let cancel_lbl = "Cancel";
+
+    let head_w_nat = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        &desc.confirm.prompt,
+        head_natural,
+    );
+    let detail_w_nat = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        &detail,
+        detail_natural,
+    );
+    let confirm_lbl_w = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        confirm_lbl,
+        btn_text_h,
+    );
+    let cancel_lbl_w = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        cancel_lbl,
+        btn_text_h,
+    );
+    let confirm_btn_w = confirm_lbl_w + 2.0 * btn_pad_x;
+    let cancel_btn_w = cancel_lbl_w + 2.0 * btn_pad_x;
+    let buttons_w = confirm_btn_w + btn_gap + cancel_btn_w;
+
+    let desired_inner_w = head_w_nat
+        .max(detail_w_nat)
+        .max(buttons_w)
+        .max(view.css_to_world(140.0));
+    let card_w = (desired_inner_w + 2.0 * pad_x).min(max_card_w);
+    let inner_w = (card_w - 2.0 * pad_x).max(1e-4);
+
+    let head_h = if head_w_nat > inner_w && head_w_nat > 1e-6 {
+        head_natural * (inner_w / head_w_nat)
+    } else {
+        head_natural
+    };
+    let detail_h = if detail_w_nat > inner_w && detail_w_nat > 1e-6 {
+        detail_natural * (inner_w / detail_w_nat)
+    } else {
+        detail_natural
+    };
+    let show_detail = detail_h > 1e-5
+        && (head_h + gap_y + detail_h + gap_y * 1.3 + btn_h + 2.0 * pad_y <= max_card_h);
+    let base_h = head_h + if show_detail { gap_y + detail_h } else { 0.0 };
+    let content_h = base_h + gap_y * 1.3 + btn_h;
+    if content_h + 2.0 * pad_y > max_card_h + 1e-5 {
+        return None;
+    }
+
+    let card_h = (content_h + 2.0 * pad_y).min(max_card_h);
+    let center = desc.body_rect.center();
+    let card_rect = WorldRect::new(
+        Vec2::new(center.x - 0.5 * card_w, center.y - 0.5 * card_h),
+        Vec2::new(center.x + 0.5 * card_w, center.y + 0.5 * card_h),
+    );
+    let (_, accent_border, heading_color) = conn_tone_colors(PanelOverlayTone::Amber, false);
+    let z_card = desc.z + 0.08;
+    shapes.push(Shape::Rect(RectShape {
+        rect: card_rect,
+        z: z_card,
+        fill: Some(srgb_hex(0x131822, 0.96)),
+        stroke: Some([accent_border[0], accent_border[1], accent_border[2], 0.80]),
+        stroke_px: view.phys_px(1.2),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(6.0),
+        corners: Corners::ALL,
+    }));
+
+    let mut cursor_y = center.y + 0.5 * content_h;
+    let head_w = measure_label_width(
+        fonts.metrics,
+        fonts.atlas,
+        fonts.family,
+        &desc.confirm.prompt,
+        head_h,
+    );
+    labels.push(
+        Label::new(
+            desc.confirm.prompt.clone(),
+            Vec2::new(center.x - 0.5 * head_w, cursor_y),
+            LabelHeight::World(head_h),
+            heading_color,
+            z_card + 0.01,
+        )
+        .with_clip(card_rect),
+    );
+    cursor_y -= head_h;
+
+    if show_detail {
+        cursor_y -= gap_y;
+        let det_w =
+            measure_label_width(fonts.metrics, fonts.atlas, fonts.family, &detail, detail_h);
+        labels.push(
+            Label::new(
+                detail,
+                Vec2::new(center.x - 0.5 * det_w, cursor_y),
+                LabelHeight::World(detail_h),
+                srgb_hex(0x9aa5b5, 1.0),
+                z_card + 0.01,
+            )
+            .with_clip(card_rect),
+        );
+        cursor_y -= detail_h;
+    }
+
+    cursor_y -= gap_y * 1.3;
+    let btn_scale = if buttons_w > inner_w && buttons_w > 1e-6 {
+        inner_w / buttons_w
+    } else {
+        1.0
+    };
+    let c_w = confirm_btn_w * btn_scale;
+    let x_w = cancel_btn_w * btn_scale;
+    let b_gap = btn_gap * btn_scale;
+    let row_w = c_w + b_gap + x_w;
+    let row_x0 = center.x - 0.5 * row_w;
+    let confirm_rect = WorldRect::new(
+        Vec2::new(row_x0, cursor_y - btn_h),
+        Vec2::new(row_x0 + c_w, cursor_y),
+    );
+    let cancel_rect = WorldRect::new(
+        Vec2::new(row_x0 + c_w + b_gap, cursor_y - btn_h),
+        Vec2::new(row_x0 + row_w, cursor_y),
+    );
+    let z_btn = z_card + 0.015;
+    let eff_btn_text_h = btn_text_h * btn_scale;
+
+    let (c_fill, c_border, c_text) =
+        conn_tone_colors(PanelOverlayTone::Amber, desc.confirm_hovered);
+    shapes.push(Shape::Rect(RectShape {
+        rect: confirm_rect,
+        z: z_btn,
+        fill: Some(c_fill),
+        stroke: Some(c_border),
+        stroke_px: view.phys_px(1.0),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(4.0),
+        corners: Corners::ALL,
+    }));
+    let c_lbl_w = confirm_lbl_w * btn_scale;
+    labels.push(
+        Label::new(
+            confirm_lbl.to_string(),
+            Vec2::new(
+                confirm_rect.center().x - 0.5 * c_lbl_w,
+                confirm_rect.center().y + 0.5 * eff_btn_text_h,
+            ),
+            LabelHeight::World(eff_btn_text_h),
+            c_text,
+            z_btn + 0.005,
+        )
+        .with_clip(confirm_rect),
+    );
+
+    let (x_fill, x_border, x_text) = conn_tone_colors(PanelOverlayTone::Muted, desc.cancel_hovered);
+    shapes.push(Shape::Rect(RectShape {
+        rect: cancel_rect,
+        z: z_btn,
+        fill: Some(x_fill),
+        stroke: Some(x_border),
+        stroke_px: view.phys_px(1.0),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(4.0),
+        corners: Corners::ALL,
+    }));
+    let x_lbl_w = cancel_lbl_w * btn_scale;
+    labels.push(
+        Label::new(
+            cancel_lbl.to_string(),
+            Vec2::new(
+                cancel_rect.center().x - 0.5 * x_lbl_w,
+                cancel_rect.center().y + 0.5 * eff_btn_text_h,
+            ),
+            LabelHeight::World(eff_btn_text_h),
+            x_text,
+            z_btn + 0.005,
+        )
+        .with_clip(cancel_rect),
+    );
+
+    Some(ResizeConfirmCardHits {
+        confirm_rect,
+        cancel_rect,
+    })
+}
+
 /// Plain-data description of an active inline IME composition preview drawn at
 /// the focused terminal's cursor cell.
 #[derive(Clone, Copy, Debug, PartialEq)]

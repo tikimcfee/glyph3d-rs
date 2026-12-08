@@ -681,7 +681,7 @@ pub fn render_wall_golden_offscreen(
             screen,
             position: Vec2::new(t.cell_origin.x as f32, t.cell_origin.y as f32),
             z: t.z as f32,
-            scale: cell_scale * t.scale as f32,
+            scale: cell_scale * t.render_scale() as f32,
             focused: t.focused,
             panel_opacity: None,
             border_color: None,
@@ -711,6 +711,7 @@ pub fn render_wall_golden_offscreen(
                 t.body_rect.width() as f32,
                 t.body_rect.height() as f32,
             )),
+            frame_pad_scale: t.is_letterboxed().then_some(cell_scale * t.scale as f32),
         });
     }
 

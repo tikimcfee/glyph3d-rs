@@ -287,7 +287,7 @@ impl App {
                 screen,
                 position: v2(t.cell_origin),
                 z: t.z as f32,
-                scale: g.cell_scale * t.scale as f32,
+                scale: g.cell_scale * t.render_scale() as f32,
                 focused,
                 panel_opacity: None,
                 border_color,
@@ -317,6 +317,7 @@ impl App {
                     t.body_rect.width() as f32,
                     t.body_rect.height() as f32,
                 )),
+                frame_pad_scale: t.is_letterboxed().then_some(g.cell_scale * t.scale as f32),
             });
         }
 
@@ -862,6 +863,7 @@ mod render_id_tests {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         };
 
         assert_eq!(renderer.cached_terminal_count(), 0);

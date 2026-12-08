@@ -1095,6 +1095,7 @@ mod tests {
             hover_link: None,
             square_top: false,
             frame_size: None,
+            frame_pad_scale: None,
         }];
         let frame = WallFrame {
             terminals: &draws,
