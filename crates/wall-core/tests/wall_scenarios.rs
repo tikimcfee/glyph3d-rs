@@ -8812,7 +8812,7 @@ fn non_live_panels_block_all_resize_paths_without_drifting_cols_or_rows() {
         "left-edge drag on non-live panel must not shift its position"
     );
 
-    // 5. Split relayout (`GroupsBridge::resize_terminal` + `model.relayout_group`).
+    // 5. Split relayout (`Groups::relayout` via `GroupsBridge::resize_terminal`).
     let _ = h.wall.run(format!("wall.group {t1} {t2}"));
     let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
     let _ = h.wall.run(format!("wall.group.layout {gid} split"));
@@ -11708,6 +11708,118 @@ fn tile_group_grows_horizontally_for_nested_subteams_and_added_columns() {
 }
 
 #[test]
+fn tile_width_stays_stable_across_repeated_remove_hide_unnest_add_and_child_promotion() {
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+
+    let width_of = |h: &mut Harness, gid: &str| {
+        h.frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .expect("group frame")
+            .frame_rect
+            .width()
+    };
+
+    // (a) Remove + re-add 5 cycles on a 2-column Tile group: width must remain stable (never 2W->4W->8W).
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let cols_orig = h.wall.terminal(&t1).unwrap().cols;
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).expect("g1");
+    let w_initial = width_of(&mut h, &g1);
+    for cycle in 0..5 {
+        h.run_ok(&format!("wall.group.remove {t2}"));
+        h.run_ok(&format!("wall.group.add {g1} {t2}"));
+        let w_now = width_of(&mut h, &g1);
+        assert!(
+            (w_now - w_initial).abs() < 1e-6,
+            "remove+add cycle {cycle} drifted width: initial={w_initial} now={w_now}"
+        );
+        assert!(
+            h.wall.terminal(&t1).unwrap().cols.abs_diff(cols_orig) <= 2,
+            "cycle {cycle} changed t1 cols: orig={cols_orig} now={}",
+            h.wall.terminal(&t1).unwrap().cols
+        );
+    }
+
+    // (b) Hide + add: hiding t2 then adding t3 must keep 2-column width (never double to 4W).
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.hide {t2}"));
+    h.run_ok(&format!("wall.group.add {g1} {t3}"));
+    let w_hide_add = width_of(&mut h, &g1);
+    assert!(
+        (w_hide_add - w_initial).abs() < 1e-6,
+        "hide+add drifted width: initial={w_initial} now={w_hide_add}"
+    );
+    h.run_ok(&format!("wall.show {t2}"));
+    assert!(
+        (width_of(&mut h, &g1) - w_initial).abs() < 1e-6,
+        "showing t2 after hide+add must preserve width"
+    );
+
+    // (c) Unnest + nest 5 cycles on a 2-column Tile parent: width must remain stable.
+    let p1 = h.spawn();
+    let c1 = h.spawn();
+    h.run_ok(&format!("wall.group {p1}"));
+    let gp = h.wall.groups().group_of(&p1).expect("gp");
+    h.run_ok(&format!("wall.group.columns {gp} 2"));
+    h.run_ok(&format!("wall.group {c1}"));
+    let gc = h.wall.groups().group_of(&c1).expect("gc");
+    h.run_ok(&format!("wall.group.nest {gc} {gp}"));
+    let wp_initial = width_of(&mut h, &gp);
+    for cycle in 0..5 {
+        h.run_ok(&format!("wall.group.unnest {gc}"));
+        h.run_ok(&format!("wall.group.nest {gc} {gp}"));
+        let wp_now = width_of(&mut h, &gp);
+        assert!(
+            (wp_now - wp_initial).abs() < 1e-6,
+            "unnest+nest cycle {cycle} drifted parent width: initial={wp_initial} now={wp_now}"
+        );
+    }
+
+    // (d) Moving a nested child's sole member into its 3-column parent prunes the child so the
+    //     parent still has only 2 cells [q1, q2] and MUST NOT overcount to 3 columns wide.
+    let q1 = h.spawn();
+    let q2 = h.spawn();
+    h.run_ok(&format!("wall.group {q1}"));
+    let gq = h.wall.groups().group_of(&q1).expect("gq");
+    h.run_ok(&format!("wall.group.columns {gq} 3"));
+    h.run_ok(&format!("wall.group {q2}"));
+    let gq_child = h.wall.groups().group_of(&q2).expect("gq_child");
+    h.run_ok(&format!("wall.group.nest {gq_child} {gq}"));
+    let wq_two_cells = width_of(&mut h, &gq);
+    h.run_ok(&format!("wall.group.add {gq} {q2}"));
+    assert!(
+        h.wall.groups().group(&gq_child).is_none(),
+        "emptied nested child must be pruned"
+    );
+    let wq_after = width_of(&mut h, &gq);
+    assert!(
+        (wq_after - wq_two_cells).abs() < 1e-6,
+        "promoting nested child's last member must not overcount columns: before={wq_two_cells} after={wq_after}"
+    );
+
+    // (e) Close + add 3 cycles on a 2-column Tile group: width stays stable across `wall.close`.
+    let c_a = h.spawn();
+    let mut c_b = h.spawn();
+    h.run_ok(&format!("wall.group {c_a} {c_b}"));
+    let g_close = h.wall.groups().group_of(&c_a).expect("g_close");
+    let wc_initial = width_of(&mut h, &g_close);
+    for cycle in 0..3 {
+        h.run_ok(&format!("wall.close {c_b}"));
+        c_b = h.spawn();
+        h.run_ok(&format!("wall.group.add {g_close} {c_b}"));
+        let wc_now = width_of(&mut h, &g_close);
+        assert!(
+            (wc_now - wc_initial).abs() < 1e-6,
+            "close+add cycle {cycle} drifted width: initial={wc_initial} now={wc_now}"
+        );
+    }
+}
+
+#[test]
 fn boot_restore_adopt_failure_unblocks_and_relays_out_surviving_group_siblings() {
     let storage = SharedStorage::default();
     let (gid, saved_h, saved_size) = {
@@ -11790,4 +11902,111 @@ fn boot_restore_adopt_failure_unblocks_and_relays_out_surviving_group_siblings()
         h_after_b < saved_h * 0.75,
         "mid-batch adopt failure on t2 must let t3 unblock relayout: saved={saved_h} after={h_after_b}"
     );
+}
+
+#[test]
+fn focus_history_steps_back_and_forward_and_restores_on_hide_or_close() {
+    let mut h = Harness::new();
+    let a = h.spawn();
+    let b = h.spawn();
+    let c = h.spawn();
+    assert_eq!(h.wall.focused_id(), Some(c.as_str()));
+    assert_eq!(
+        h.wall.model().z_order().last().map(String::as_str),
+        Some(c.as_str())
+    );
+
+    // Step back twice, hit start, then forward once.
+    h.run_ok("wall.focus.history back");
+    assert_eq!(h.wall.focused_id(), Some(b.as_str()));
+    h.run_ok("wall.focus.history back");
+    assert_eq!(h.wall.focused_id(), Some(a.as_str()));
+    h.run_ok("wall.focus.history back");
+    assert_eq!(h.wall.focused_id(), Some(a.as_str()));
+    h.run_ok("wall.focus.history forward");
+    assert_eq!(h.wall.focused_id(), Some(b.as_str()));
+
+    // Hiding focused `b` restores focus to `a` (prior shown history stop) and removes `b` from shown order.
+    h.run_ok(&format!("wall.hide {b}"));
+    assert!(!h.wall.model().is_shown(&b));
+    assert_eq!(h.wall.model().shown_order(), vec![a.clone(), c.clone()]);
+    assert_eq!(h.wall.focused_id(), Some(a.as_str()));
+
+    // Revealing `b` shows, focuses, and eases camera to frame it.
+    h.run_ok(&format!("wall.reveal {b}"));
+    assert!(h.wall.model().is_shown(&b));
+    assert_eq!(h.wall.focused_id(), Some(b.as_str()));
+    assert!(h.wall.model().camera().moving());
+
+    // Closing `b` kills it, forgets its store spot, and restores focus.
+    h.kills.clear();
+    h.run_ok(&format!("wall.close {b}"));
+    assert!(h.wall.terminal(&b).is_none());
+    assert_eq!(h.wall.model().store().position(&b), None);
+    assert!(h.kills.contains(&b));
+    assert!(h.wall.focused_id().is_some());
+}
+
+#[test]
+fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
+    let mut h = Harness::new();
+    let a = h.spawn();
+    let b = h.spawn();
+    let c = h.spawn();
+    h.run_ok(&format!("wall.group {a} {b}"));
+    let gid = h.wall.groups().group_of(&a).expect("gid");
+    h.run_ok(&format!("wall.group.rename {gid} backend"));
+    h.run_ok(&format!("wall.group.columns {gid} 2"));
+    h.run_ok(&format!("wall.group.gap {gid} 2"));
+    assert_eq!(h.wall.groups().name_of(&gid).unwrap(), "backend");
+
+    // Snapshot reflects group from `Groups`.
+    let snap = h.wall.snapshot();
+    assert_eq!(snap.groups.len(), 1);
+    assert_eq!(snap.groups[0].name, "backend");
+    assert_eq!(
+        snap.terminals
+            .iter()
+            .find(|t| t.id == a)
+            .unwrap()
+            .group
+            .as_deref(),
+        Some(gid.as_str())
+    );
+
+    // Cycling inside a 2-pane group stays within the group; group-cycling jumps to loose `c` and back.
+    h.run_ok(&format!("wall.focus {a}"));
+    let chord_mods = Mods {
+        meta: true,
+        ..Mods::default()
+    };
+    let group_mods = Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    };
+    h.key_press("]", "BracketRight", chord_mods);
+    assert_eq!(h.wall.focused_id(), Some(b.as_str()));
+    h.key_press("]", "BracketRight", chord_mods);
+    assert_eq!(h.wall.focused_id(), Some(a.as_str()));
+    h.key_press("]", "BracketRight", group_mods);
+    assert_eq!(h.wall.focused_id(), Some(c.as_str()));
+    h.key_press("]", "BracketRight", group_mods);
+    assert_eq!(h.wall.focused_id(), Some(a.as_str()));
+
+    // Explicit `wall.spawn x y` snaps body to gridMinor (4.0).
+    h.run_ok("wall.spawn 101 53");
+    let placed = h
+        .wall
+        .model()
+        .order()
+        .last()
+        .expect("spawned terminal")
+        .clone();
+    let placed_pos = h.wall.terminal(&placed).unwrap().position;
+    assert_eq!(placed_pos.x % 4.0, 0.0);
+    assert_eq!(placed_pos.y % 4.0, 0.0);
+
+    h.run_ok(&format!("wall.ungroup {gid}"));
+    assert!(h.wall.groups().group(&gid).is_none());
 }

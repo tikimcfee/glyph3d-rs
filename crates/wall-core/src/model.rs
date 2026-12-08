@@ -1,16 +1,14 @@
-//! The wall's central state and rules (design port of `wall/TerminalWall.js`),
+//! The wall's terminal, camera, config, and host-effect model,
 //! with no window, no GPU, no DOM, and no wire socket.
 //!
 //! [`WallModel`] owns the wall's durable [`WallStore`], its [`WallCamera`], its
 //! born and dialled [`WallConfig`], the live terminals currently mounted on the
 //! canvas, arrival order and Z-stacking order, focus and 64-deep focus history,
-//! reading-order and directional pane navigation, hit testing with the 7 px
-//! border-grab band, new-terminal placement (remembered spot, active
-//! viewport-anchored flow grid, or fresh dock-aware viewport origin) and
-//! pending split landings, hide/show/reveal/close lifecycle, multi-terminal
-//! selection (Shift-click and polygon lasso), two-pass framing with the 28 px
-//! row-height cap, timed notices, chrome [`WallSnapshot`] generation, and live
-//! session reconciliation (`reconcile_live`).
+//! new-terminal placement (remembered spot, active viewport-anchored flow grid,
+//! or fresh dock-aware viewport origin), multi-terminal selection state, timed
+//! notices, and chrome [`WallSnapshot`] generation. Group layout, splits,
+//! fullscreen, hit testing, and lifecycle orchestration live in [`crate::groups::Groups`]
+//! and [`crate::wall::Wall`].
 //!
 //! ### Host seam
 //! Rather than invoking asynchronous callbacks or holding references to a
@@ -35,19 +33,16 @@ use crate::dock::dock_layout;
 use crate::geom::{Point, Rect};
 use crate::keymap::TerminalKey;
 use crate::layout::{
-    cycle, free_flow_slot, hit_test, lasso_touches, pad_rect, reading_order, tile_layout,
-    union_rect, z_stack_layout, Hit, HitPart, HitTarget, ReadingItem, Size, TileOptions,
-    ZStackOptions, BAR_ROOM, DEFAULT_FIT_MARGIN,
+    free_flow_slot, union_rect, z_stack_layout, ZStackOptions, BAR_ROOM, DEFAULT_FIT_MARGIN,
 };
 use crate::menu::MenuTarget;
 use crate::mouse::MouseTracking;
 use crate::pointer::{CursorIcon, TerminalMouseEvent};
 use crate::settings::{KnobInput, KnobValue};
 use crate::snap::{snap_step, snap_to, GridSpec};
-use crate::split::{self, Direction, Divider, InsertSide, PaneMap, SplitDir};
 use crate::store::{
     HelpPanelPatch, HelpPanelState, SettingsPanelPatch, SettingsPanelState, SidebarPatch,
-    SidebarState, StatusWindowPatch, StatusWindowState, Storage, WallGroup, WallSplit, WallStore,
+    SidebarState, StatusWindowPatch, StatusWindowState, Storage, WallStore,
 };
 
 /// Screen-space half-width of the border resize grab band in pixels (`EDGE_GRAB_PX`).
@@ -59,7 +54,7 @@ pub const FRAME_MAX_LINE_PX: f64 = 28.0;
 /// Target on-screen height of a terminal title bar or group header in pixels (`TitleBar.TITLE_BAR_PX`).
 pub const TITLE_BAR_PX: f64 = 22.0;
 
-/// Viewport fill fraction used by [`WallModel::fit_all`] and [`WallModel::frame_group`].
+/// Viewport fill fraction used when fitting all terminals or framing a group.
 pub const FIT_ALL_MARGIN: f64 = 0.9;
 
 /// Maximum number of entries retained in focus navigation history.
@@ -70,8 +65,6 @@ pub const MIN_PANE_COLS: u32 = 20;
 
 /// Minimum height in character rows of a split pane (`WallGroups.MIN_PANE.rows`).
 pub const MIN_PANE_ROWS: u32 = 5;
-
-const EDGE_EPS: f64 = 1e-6;
 
 /// Shared in-memory [`Storage`] implementation for tests and ephemeral walls.
 ///
@@ -390,13 +383,6 @@ impl SplitAxis {
             SplitAxis::Down => "down",
         }
     }
-
-    const fn split_dir(self) -> SplitDir {
-        match self {
-            SplitAxis::Right => SplitDir::Row,
-            SplitAxis::Down => SplitDir::Col,
-        }
-    }
 }
 
 /// How a newly mounted terminal landed on the wall (`TerminalWall._terminalHost().landed`).
@@ -528,17 +514,6 @@ pub struct OpenMenu {
     pub world: Point,
 }
 
-/// What sits under a world point on the wall (`TerminalWall.hit`).
-#[derive(Clone, Debug, PartialEq)]
-pub enum CanvasHit {
-    /// A terminal's border band, title bar, or cell body.
-    Terminal(Hit),
-    /// A group's header strip above its frame.
-    GroupHeader { group_id: String },
-    /// The divider gap between panes of a split group.
-    SplitDivider { group_id: String, divider: Divider },
-}
-
 /// Summary of one terminal inside [`WallSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalSnapshot {
@@ -608,13 +583,6 @@ struct FlowAnchor {
     spot: Point,
 }
 
-/// Pending split waiting for the next spawned terminal to arrive (`TerminalWall._splitLanding`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingSplit {
-    at: String,
-    axis: SplitAxis,
-}
-
 /// Strip a leading `user@host:` prompt prefix from a shell window title (`shortTitle` in `TerminalWall.js`).
 pub fn short_title(title: &str) -> &str {
     if let Some((before_colon, after_colon)) = title.split_once(':') {
@@ -628,12 +596,6 @@ pub fn short_title(title: &str) -> &str {
         }
     }
     title.trim()
-}
-
-fn group_numeral(gid: &str) -> u64 {
-    gid.strip_prefix("g-")
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 /// Extract the last non-blank line from visible screen lines for `TerminalSnapshot::preview`.
@@ -659,20 +621,16 @@ pub struct WallModel {
     terminals: BTreeMap<String, TerminalEntry>,
     order: Vec<String>,
     z_order: Vec<String>,
-    group_z: HashMap<String, f64>,
     focused_id: Option<String>,
     focus_history: Vec<String>,
     focus_index: Option<usize>,
     stepping_history: bool,
     hovered_id: Option<String>,
     selection: Vec<String>,
-    solo_fullscreen_id: Option<String>,
-    pre_fullscreen_camera: Option<CameraPose>,
     menu: Option<OpenMenu>,
     selection_clipboard: String,
     notice: Option<String>,
     notice_expires_at_ms: Option<f64>,
-    split_landing: Option<PendingSplit>,
     flow: Option<FlowAnchor>,
     pub(crate) agent_views: crate::agent_views::AgentViews,
     generation: u64,
@@ -758,20 +716,16 @@ impl WallModel {
             terminals: BTreeMap::new(),
             order: Vec::new(),
             z_order: Vec::new(),
-            group_z: HashMap::new(),
             focused_id: None,
             focus_history: Vec::new(),
             focus_index: None,
             stepping_history: false,
             hovered_id: None,
             selection: Vec::new(),
-            solo_fullscreen_id: None,
-            pre_fullscreen_camera: None,
             menu: None,
             selection_clipboard: String::new(),
             notice: None,
             notice_expires_at_ms: None,
-            split_landing: None,
             flow: None,
             agent_views,
             generation: 1,
@@ -845,48 +799,25 @@ impl WallModel {
     }
 
     /// Update cell stride/padding after a font family, size, or line-height change and
-    /// resize every terminal's `(cols, rows)` grid to keep its world panel footprint,
-    /// emitting [`WallEffect::ResizeTerminal`] for every terminal whose grid changed.
-    ///
-    /// Kept test-only: production callers go through [`crate::wall::Wall::set_geometry_preserving_panels`],
-    /// which routes group relayout through [`crate::groups::Groups`] (the sole group layouter).
-    #[cfg(test)]
-    fn set_geometry_preserving_panels(&mut self, geometry: CellGeometry) {
-        self.set_geometry_preserving_panels_inner(geometry, true);
-    }
-
-    /// Same as [`Self::set_geometry_preserving_panels`], but skips `Split` and `Tile`
-    /// group members and leaves group relayout to [`crate::groups::Groups`] (the sole
-    /// owner of group layout in [`crate::wall::Wall`]).
-    pub(crate) fn set_geometry_preserving_panels_for_groups(&mut self, geometry: CellGeometry) {
-        self.set_geometry_preserving_panels_inner(geometry, false);
-    }
-
-    fn set_geometry_preserving_panels_inner(
+    /// resize every freeform/loose terminal's `(cols, rows)` grid to keep its world panel
+    /// footprint, emitting [`WallEffect::ResizeTerminal`] for every terminal whose grid
+    /// changed. Terminals in `managed_group_members` (`Split` and `Tile` groups) are
+    /// skipped so [`crate::groups::Groups`] (the sole group layouter in [`crate::wall::Wall`])
+    /// re-wraps them against their group rects.
+    pub(crate) fn set_geometry_preserving_panels_for_groups(
         &mut self,
         geometry: CellGeometry,
-        relayout_groups: bool,
+        managed_group_members: &HashSet<String>,
     ) {
         if self.geometry == geometry {
             return;
         }
         let old = self.geometry;
-        let managed_group_members: std::collections::HashSet<String> = self
-            .store
-            .groups()
-            .values()
-            .filter(|g| {
-                g.layout == GroupLayout::Split
-                    || (!relayout_groups && g.layout == GroupLayout::Tile)
-            })
-            .flat_map(|g| g.members.iter().cloned())
-            .collect();
 
         let mut resizes: Vec<(String, u32, u32)> = Vec::new();
         let mut deferred: Vec<(String, u32, u32)> = Vec::new();
         for (id, entry) in &mut self.terminals {
-            // Split (and Tile when laid out by `Groups`) panes are re-wrapped against their exact
-            // group rect during group relayout.
+            // Split and Tile panes are re-wrapped against their exact group rect by `Groups`.
             if managed_group_members.contains(id) {
                 continue;
             }
@@ -932,10 +863,6 @@ impl WallModel {
                 take: false,
             });
         }
-        if relayout_groups {
-            self.relayout_all_groups();
-        }
-        self.apply_z_order();
         self.emit_change();
     }
 
@@ -1014,11 +941,6 @@ impl WallModel {
         &self.z_order
     }
 
-    /// World Z depth assigned to group `gid`'s backdrop frame, if any.
-    pub fn group_depth(&self, gid: &str) -> Option<f64> {
-        self.group_z.get(gid).copied()
-    }
-
     /// Whether terminal `id` is mounted on the wall and not hidden.
     pub fn is_shown(&self, id: &str) -> bool {
         self.terminals.contains_key(id) && !self.store.hidden(id)
@@ -1033,76 +955,16 @@ impl WallModel {
             .collect()
     }
 
-    /// Whether any fullscreen view is currently active.
-    pub const fn fullscreen_active(&self) -> bool {
-        self.solo_fullscreen_id.is_some()
-    }
-
-    /// Currently active solo-fullscreen terminal id, if any.
-    pub fn solo_fullscreen_id(&self) -> Option<&str> {
-        self.solo_fullscreen_id.as_deref()
-    }
-
-    /// Enter or exit solo fullscreen on terminal `id` (must be shown).
-    pub fn set_solo_fullscreen(&mut self, id: Option<&str>) -> Result<(), String> {
-        match id {
-            None => {
-                if self.solo_fullscreen_id.is_none() {
-                    return Ok(());
-                }
-                self.solo_fullscreen_id = None;
-                if let Some(saved_cam) = self.pre_fullscreen_camera.take() {
-                    self.camera.set_pose(saved_cam);
-                }
-                self.apply_z_order();
-                self.emit_change();
-                Ok(())
-            }
-            Some(target_id) => {
-                if !self.terminals.contains_key(target_id) {
-                    return Err(format!("no terminal '{target_id}'"));
-                }
-                if !self.is_shown(target_id) {
-                    return Err(format!("terminal '{target_id}' is hidden"));
-                }
-                if self.pre_fullscreen_camera.is_none() {
-                    self.pre_fullscreen_camera = Some(self.canvas_camera_pose());
-                }
-                self.solo_fullscreen_id = Some(target_id.to_owned());
-                self.apply_z_order();
-                self.emit_change();
-                Ok(())
-            }
-        }
-    }
-
-    /// Whether `id` is currently visible on the open canvas (shown and not veiled behind fullscreen).
-    pub fn on_canvas(&self, id: &str) -> bool {
-        self.is_shown(id) && !self.fullscreen_active()
-    }
-
-    /// Terminals currently on the open canvas in arrival order (empty while fullscreen is active).
-    pub fn canvas_order(&self) -> Vec<String> {
-        if self.fullscreen_active() {
-            Vec::new()
-        } else {
-            self.shown_order()
-        }
-    }
-
     /// World-space body rectangle of terminal `id` (cells + panel padding).
     pub fn terminal_rect(&self, id: &str) -> Option<Rect> {
         self.terminals.get(id).map(|t| t.body_rect(self.geometry))
     }
 
     /// World height of terminal `id`'s title bar at `zoom` (`0.0` when suppressed).
-    pub fn bar_height(&self, id: &str, zoom: f64) -> f64 {
+    fn bar_height(&self, id: &str, zoom: f64) -> f64 {
         let Some(entry) = self.terminals.get(id) else {
             return 0.0;
         };
-        if self.solo_fullscreen_id.as_deref() == Some(id) {
-            return 0.0;
-        }
         if entry.bar_room_override == Some(0.0) {
             return 0.0;
         }
@@ -1111,18 +973,13 @@ impl WallModel {
     }
 
     /// World-space window rectangle of terminal `id` (body plus its title bar at `zoom`).
-    pub fn window_rect_at_zoom(&self, id: &str, zoom: f64) -> Option<Rect> {
+    fn window_rect_at_zoom(&self, id: &str, zoom: f64) -> Option<Rect> {
         let body = self.terminal_rect(id)?;
         let bar = self.bar_height(id, zoom);
         Some(Rect {
             max_y: body.max_y + bar,
             ..body
         })
-    }
-
-    /// World-space window rectangle of terminal `id` at the camera's current zoom.
-    pub fn window_rect(&self, id: &str) -> Option<Rect> {
-        self.window_rect_at_zoom(id, self.camera.zoom())
     }
 
     /// Move terminal `id` so its body panel's top-left corner sits at `top_left`.
@@ -1139,35 +996,6 @@ impl WallModel {
         if let Some(pos) = self.terminals.get(id).map(|t| t.position) {
             self.store.set_position(id, pos);
         }
-    }
-
-    /// Update terminal `id`'s cell dimensions as reported by `termd`, re-laying out its group if needed.
-    pub fn update_terminal_size(&mut self, id: &str, cols: u32, rows: u32) -> bool {
-        let Some(entry) = self.terminals.get_mut(id) else {
-            return false;
-        };
-        if entry.cols == cols
-            && entry.rows == rows
-            && entry.durable_cols == cols
-            && entry.durable_rows == rows
-            && entry.box_cols == cols
-            && entry.box_rows == rows
-        {
-            return false;
-        }
-        entry.cols = cols;
-        entry.rows = rows;
-        entry.durable_cols = cols;
-        entry.durable_rows = rows;
-        entry.box_cols = cols;
-        entry.box_rows = rows;
-        if let Some(gid) = self.store.group_of(id).map(str::to_owned) {
-            if self.store.group(&gid).map(|g| g.layout) == Some(GroupLayout::Tile) {
-                self.relayout_group(&gid);
-            }
-        }
-        self.emit_change();
-        true
     }
 
     fn rollback_pending_resize(&mut self, id: &str) -> Option<ResizeRollback> {
@@ -1484,14 +1312,13 @@ impl WallModel {
         self.emit_change();
     }
 
-    /// Raise terminal `id` to the front of the Z-stack.
+    /// Raise terminal `id` to the front of `z_order` (caller runs `apply_z_order_with`).
     pub fn bring_to_front(&mut self, id: &str) {
         if !self.terminals.contains_key(id) {
             return;
         }
         if let Some(pos) = self.z_order.iter().position(|x| x == id) {
             if pos + 1 == self.z_order.len() {
-                self.apply_z_order();
                 return;
             }
             let item = self.z_order.remove(pos);
@@ -1499,15 +1326,15 @@ impl WallModel {
         } else {
             self.z_order.push(id.to_owned());
         }
-        self.apply_z_order();
     }
 
-    /// Raise every member of group `gid` to the front of the Z-stack, preserving relative member order.
-    pub fn bring_group_to_front(&mut self, gid: &str) {
-        let Some(group) = self.store.group(gid) else {
+    /// Raise every terminal in `members` to the front of `z_order`, preserving their relative
+    /// order (caller runs `apply_z_order_with`).
+    pub(crate) fn bring_members_to_front(&mut self, members: &[String]) {
+        if members.is_empty() {
             return;
-        };
-        let member_set: HashSet<&str> = group.members.iter().map(String::as_str).collect();
+        }
+        let member_set: HashSet<&str> = members.iter().map(String::as_str).collect();
         let mut outside = Vec::with_capacity(self.z_order.len());
         let mut inside = Vec::new();
         for id in &self.z_order {
@@ -1519,29 +1346,23 @@ impl WallModel {
         }
         outside.extend(inside);
         self.z_order = outside;
-        self.apply_z_order();
-    }
-
-    /// Recompute normalized `z_order` and world Z coordinates for all terminals and group frames.
-    pub fn apply_z_order(&mut self) {
-        let fullscreen_ids = self
-            .solo_fullscreen_id
-            .as_ref()
-            .filter(|id| self.is_shown(id))
-            .map(|id| vec![id.clone()])
-            .unwrap_or_default();
-        self.apply_z_order_with(&fullscreen_ids);
     }
 
     /// Recompute normalized `z_order` and world Z coordinates using explicit `elevated_ids`
-    /// (from [`crate::fullscreen::WallFullscreen::elevated_ids`]), returning the assigned
-    /// per-group depths.
-    pub fn apply_z_order_with(&mut self, elevated_ids: &[String]) -> HashMap<String, f64> {
+    /// (from [`crate::fullscreen::WallFullscreen::elevated_ids`]) and group membership from
+    /// [`crate::groups::Groups`], returning the assigned per-group depths.
+    pub(crate) fn apply_z_order_with<G, P>(
+        &mut self,
+        elevated_ids: &[String],
+        group_of: G,
+        parent_of: P,
+    ) -> HashMap<String, f64>
+    where
+        G: Fn(&str) -> Option<String>,
+        P: Fn(&str) -> Option<String>,
+    {
         let scale_z = self.geometry.scale_z;
         let scale_fn = |_: &str| scale_z;
-        let store_ref = &self.store;
-        let group_fn = |id: &str| store_ref.group_of(id).map(str::to_owned);
-        let parent_fn = |gid: &str| store_ref.group(gid).and_then(|g| g.parent.clone());
 
         let stack = z_stack_layout(
             &self.z_order,
@@ -1549,8 +1370,8 @@ impl WallModel {
                 fullscreen_id: None,
                 fullscreen_ids: Some(elevated_ids.to_vec()),
                 scale_of: Some(&scale_fn),
-                group_of: Some(&group_fn),
-                parent_of: Some(&parent_fn),
+                group_of: Some(&group_of),
+                parent_of: Some(&parent_of),
             },
         );
         self.z_order = stack.order;
@@ -1559,7 +1380,6 @@ impl WallModel {
                 entry.z = z;
             }
         }
-        self.group_z = stack.groups.clone();
         stack.groups
     }
 
@@ -2183,27 +2003,15 @@ impl WallModel {
         anchor_frame_target: Option<CameraPose>,
     ) -> Point {
         let id = spec.id;
-        let saved_cam = self.pre_fullscreen_camera;
-        if let Some(pose) = canvas_camera_override {
-            self.pre_fullscreen_camera = Some(pose);
-        }
-        let saved_split = self.split_landing.take();
-        if !track_flow {
-            self.split_landing = Some(PendingSplit {
-                at: String::new(),
-                axis: SplitAxis::Right,
-            });
-        }
         let (durable_cols, durable_rows) = spec.durable_size.unwrap_or((spec.cols, spec.rows));
         let position = self.compute_initial_position_with(
             &id,
-            durable_cols,
-            durable_rows,
+            (durable_cols, durable_rows),
+            canvas_camera_override,
+            track_flow,
             taken_override,
             anchor_frame_target,
         );
-        self.split_landing = saved_split;
-        self.pre_fullscreen_camera = saved_cam;
 
         let entry = TerminalEntry {
             id: id.clone(),
@@ -2301,31 +2109,23 @@ impl WallModel {
     }
 
     /// Choose the best remaining shown terminal to focus after `gone_id` hid or closed,
+    /// preferring `preferred_members` (shown siblings from the caller's [`crate::groups::Groups`]),
     /// without focusing it directly.
     pub(crate) fn pick_focus_fallback(
         &mut self,
         gone_id: &str,
-        preferred_group: Option<&str>,
+        preferred_members: &[String],
     ) -> Option<String> {
         self.focused_id = None;
         self.prune_focus_history();
-        let group_shown: Vec<String> = preferred_group
-            .filter(|gid| self.store.group(gid).is_some())
-            .map(|gid| {
-                self.shown_group_members(gid)
-                    .into_iter()
-                    .filter(|m| m != gone_id)
-                    .collect()
-            })
-            .unwrap_or_default();
 
-        if !group_shown.is_empty() {
+        if !preferred_members.is_empty() {
             for hist_id in self.focus_history.iter().rev() {
-                if group_shown.contains(hist_id) {
+                if preferred_members.contains(hist_id) {
                     return Some(hist_id.clone());
                 }
             }
-            return Some(group_shown[0].clone());
+            return Some(preferred_members[0].clone());
         }
         if let Some(cur_idx) = self.focus_index {
             for i in (0..=cur_idx.min(self.focus_history.len().saturating_sub(1))).rev() {
@@ -2410,10 +2210,10 @@ impl WallModel {
         still_moving
     }
 
-    // ── placement, spawn, split landing, reconcile ──────────────────────────
+    // ── placement ───────────────────────────────────────────────────────────
 
-    fn canvas_camera_pose(&self) -> CameraPose {
-        if let Some(saved) = self.pre_fullscreen_camera {
+    fn canvas_camera_pose(&self, canvas_camera_override: Option<CameraPose>) -> CameraPose {
+        if let Some(saved) = canvas_camera_override {
             return saved;
         }
         if let Some(target) = self.camera.target() {
@@ -2426,6 +2226,7 @@ impl WallModel {
         &self,
         pose: CameraPose,
         zoom: f64,
+        fullscreen_active: bool,
         anchor_frame_target: Option<CameraPose>,
     ) -> bool {
         let Some(flow) = &self.flow else {
@@ -2440,7 +2241,7 @@ impl WallModel {
                     return false;
                 }
             }
-            if !self.fullscreen_active() {
+            if !fullscreen_active {
                 if let Some(ft) = anchor_frame_target.or_else(|| self.frame_target(anchor_id)) {
                     if (pose.x - ft.x).hypot(pose.y - ft.y) * zoom < 4.0 {
                         return true;
@@ -2467,15 +2268,12 @@ impl WallModel {
         }
     }
 
-    fn compute_initial_position(&mut self, id: &str, cols: u32, rows: u32) -> Point {
-        self.compute_initial_position_with(id, cols, rows, None, None)
-    }
-
     fn compute_initial_position_with(
         &mut self,
         id: &str,
-        cols: u32,
-        rows: u32,
+        (cols, rows): (u32, u32),
+        canvas_camera_override: Option<CameraPose>,
+        track_flow: bool,
         taken_override: Option<&[Rect]>,
         anchor_frame_target: Option<CameraPose>,
     ) -> Point {
@@ -2499,10 +2297,11 @@ impl WallModel {
             }
         };
 
-        let pose = self.canvas_camera_pose();
+        let pose = self.canvas_camera_pose(canvas_camera_override);
         let zoom = if pose.zoom > 0.0 { pose.zoom } else { 1.0 };
+        let fullscreen_active = canvas_camera_override.is_some();
         let origin =
-            if self.split_landing.is_none() && self.keep_flow(pose, zoom, anchor_frame_target) {
+            if track_flow && self.keep_flow(pose, zoom, fullscreen_active, anchor_frame_target) {
                 self.flow
                     .as_ref()
                     .expect("keep_flow checked flow is Some")
@@ -2533,7 +2332,7 @@ impl WallModel {
 
         let slot = free_flow_slot(body_w, body_h, taken, Some(origin)).unwrap_or(origin);
         self.store.set_position(id, slot);
-        if self.split_landing.is_none() {
+        if track_flow {
             self.flow = Some(FlowAnchor {
                 origin,
                 camera: Point::new(pose.x, pose.y),
@@ -2544,318 +2343,11 @@ impl WallModel {
         slot
     }
 
-    /// Ask the host to spawn a new terminal (optionally placing its window's
-    /// top-left corner at `window_top_left` once it arrives).
-    pub fn request_spawn(&mut self, window_top_left: Option<Point>) {
-        let (cols, rows) = self.config.new_terminal_cells();
-        self.effects.push(WallEffect::SpawnTerminal {
-            window_top_left,
-            argv: None,
-            cols,
-            rows,
-        });
-    }
-
-    /// Mount a terminal onto the wall (`_place` + `_syncTerminals` + `landed`).
-    ///
-    /// - If `land` is `true` (a newly spawned terminal, as opposed to passive
-    ///   session discovery), consumes any pending [`Self::request_split`] to
-    ///   insert the pane into its split, or focuses and frames it on the canvas.
-    /// - If `at_window_top_left` is `Some(at)` (`wall.spawn x y`), places the
-    ///   window's top-left corner at `at` (snapped when `config.snap` is on),
-    ///   resets the active flow grid, and frames it there.
-    pub fn add_terminal(
-        &mut self,
-        spec: TerminalSpec,
-        land: bool,
-        at_window_top_left: Option<Point>,
-    ) -> LandedAs {
-        let zoom_when_asked = self.camera.zoom();
-        let id = spec.id;
-        let (durable_cols, durable_rows) = spec.durable_size.unwrap_or((spec.cols, spec.rows));
-        let position = self.compute_initial_position(&id, durable_cols, durable_rows);
-        let entry = TerminalEntry {
-            id: id.clone(),
-            cols: spec.cols,
-            rows: spec.rows,
-            durable_cols,
-            durable_rows,
-            box_cols: durable_cols,
-            box_rows: durable_rows,
-            position,
-            scale: 1.0,
-            z: 0.0,
-            shell_title: spec.shell_title,
-            preview: String::new(),
-            has_selection: false,
-            mouse_reporting: false,
-            modes: term_cells::Modes::default(),
-            bar_room_override: None,
-            conn_state: spec.conn_state,
-            role: spec.role,
-            owner: spec.owner,
-            last_writer: spec.last_writer,
-        };
-        self.terminals.insert(id.clone(), entry);
-        if !self.order.contains(&id) {
-            self.order.push(id.clone());
-        }
-        if !self.z_order.contains(&id) {
-            self.z_order.push(id.clone());
-        }
-
-        if let Some(gid) = self.store.group_of(&id).map(str::to_owned) {
-            self.relayout_group(&gid);
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-
-        if !land {
-            self.emit_change();
-            return LandedAs::Canvas;
-        }
-
-        if let Some(pending) = self.split_landing.take() {
-            if let Ok(group_id) = self.insert_split_pane(&pending.at, &id, pending.axis) {
-                self.focus(Some(&id), false);
-                return LandedAs::Split {
-                    group_id,
-                    at: pending.at,
-                    axis: pending.axis,
-                };
-            }
-        }
-
-        self.focus(Some(&id), true);
-        if let Some(at) = at_window_top_left {
-            self.flow = None;
-            let bar = self.bar_height(&id, zoom_when_asked);
-            let raw_body = Point::new(at.x, at.y - bar);
-            let step = if self.config.snap {
-                snap_step(self.grid_spec(), zoom_when_asked)
-            } else {
-                0.0
-            };
-            let snapped_body = if step > 0.0 {
-                Point::new(snap_to(raw_body.x, step), snap_to(raw_body.y, step))
-            } else {
-                raw_body
-            };
-            self.place_body(&id, snapped_body);
-            self.remember_position(&id);
-            if let Some(gid) = self.store.group_of(&id).map(str::to_owned) {
-                self.relayout_group(&gid);
-            }
-            self.frame(&id);
-        }
-        self.emit_change();
-        LandedAs::Canvas
-    }
-
-    /// Reconcile [`WallStore`] against `daemon_live_ids` reported by `termd` on connect (`_recover`).
-    ///
-    /// Keeps any terminal either in `daemon_live_ids` or currently mounted in
-    /// `self.terminals`, forgets the rest (collapsing their groups/splits), and
-    /// returns the forgotten terminal ids.
-    pub fn reconcile_live<S: AsRef<str>>(&mut self, daemon_live_ids: &[S]) -> Vec<String> {
-        let mut keep: HashSet<String> = daemon_live_ids
-            .iter()
-            .map(|s| s.as_ref().to_owned())
-            .collect();
-        keep.extend(self.terminals.keys().cloned());
-        let gone = self.store.prune(keep);
-        if !gone.is_empty() {
-            for gid in &gone {
-                self.agent_views.forget_terminal(gid);
-            }
-            self.relayout_all_groups();
-            self.sync_bar_rooms();
-            self.apply_z_order();
-            self.emit_change();
-        }
-        gone
-    }
-
-    // ── hide, show, reveal, close, detach ───────────────────────────────────
-
-    /// Hide terminal `id` from the canvas while leaving its session running.
-    ///
-    /// A hidden pane in a split group leaves the split so its sibling reclaims
-    /// the room; a hidden member of a tiled group stays in its group and
-    /// re-tiles back into place on [`Self::show`].
-    pub fn hide(&mut self, id: &str) -> bool {
-        if !self.terminals.contains_key(id) || self.store.hidden(id) {
-            return false;
-        }
-        let was_focused = self.focused_id.as_deref() == Some(id);
-        let prev_group = self.store.group_of(id).map(str::to_owned);
-        if self.solo_fullscreen_id.as_deref() == Some(id) {
-            let _ = self.set_solo_fullscreen(None);
-        }
-        if prev_group
-            .as_deref()
-            .and_then(|gid| self.store.group(gid))
-            .map(|g| g.layout)
-            == Some(GroupLayout::Split)
-        {
-            let _ = self.remove_from_group(&[id]);
-        }
-        self.store.set_hidden(id, true);
-        self.prune_focus_history();
-        if was_focused {
-            self.restore_focus_after(id, prev_group.as_deref());
-        }
-        if self.hovered_id.as_deref() == Some(id) {
-            self.hovered_id = None;
-        }
-        self.selection.retain(|sel| sel != id);
-        if let Some(gid) = self.store.group_of(id).map(str::to_owned) {
-            self.relayout_group(&gid);
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        true
-    }
-
-    /// Show a hidden terminal at its remembered spot (or its group's tile).
-    pub fn show(&mut self, id: &str) -> bool {
-        if !self.terminals.contains_key(id) || !self.store.hidden(id) {
-            return false;
-        }
-        self.store.set_hidden(id, false);
-        if let Some(gid) = self.store.group_of(id).map(str::to_owned) {
-            self.relayout_group(&gid);
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        true
-    }
-
-    /// Show terminal `id` (if hidden), focus it, and frame the camera on it (`wall.reveal`).
-    pub fn reveal(&mut self, id: &str) -> bool {
-        if !self.terminals.contains_key(id) {
-            return false;
-        }
-        self.show(id);
-        self.focus(Some(id), true)
-    }
-
-    /// Kill terminal `id` in `termd` (`WallEffect::KillTerminal`) and forget all
-    /// of its persisted state (`WallStore::forget`), restoring focus and re-laying
-    /// out its former group (`wall.close` / `TerminalWall.kill`).
-    pub fn close(&mut self, id: &str) -> bool {
-        let existed = self.terminals.contains_key(id);
-        let prev_group = self.store.group_of(id).map(str::to_owned);
-        let was_focused = self.focused_id.as_deref() == Some(id);
-
-        self.store.forget(id);
-        self.detach_in_memory(id, was_focused, prev_group.as_deref());
-        self.effects
-            .push(WallEffect::KillTerminal { id: id.to_owned() });
-        if let Some(gid) = prev_group {
-            if self.store.group(&gid).is_some() {
-                self.relayout_group(&gid);
-            }
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        existed
-    }
-
-    /// Unmount terminal `id` from the live wall without forgetting its saved
-    /// position or name in [`WallStore`] (for example when a client detaches).
-    pub fn remove_terminal(&mut self, id: &str) -> bool {
-        if !self.terminals.contains_key(id) {
-            return false;
-        }
-        let prev_group = self.store.group_of(id).map(str::to_owned);
-        let was_focused = self.focused_id.as_deref() == Some(id);
-        self.detach_in_memory(id, was_focused, prev_group.as_deref());
-        if let Some(gid) = prev_group {
-            if self.store.group(&gid).is_some() {
-                self.relayout_group(&gid);
-            }
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        true
-    }
-
-    fn detach_in_memory(&mut self, id: &str, was_focused: bool, preferred_group: Option<&str>) {
-        self.terminals.remove(id);
-        self.resize_asks.remove(id);
-        self.deferred_resizes.remove(id);
-        self.pending_take_resizes.remove(id);
-        self.resize_rollback.remove(id);
-        self.demoted_user_resize.remove(id);
-        if self
-            .pending_resize_confirm
-            .as_ref()
-            .is_some_and(|c| c.terminal_id == id)
-        {
-            self.pending_resize_confirm = None;
-        }
-        if self.store.agent_view(id).is_none() {
-            self.agent_views.forget_terminal(id);
-        }
-        self.order.retain(|x| x != id);
-        self.z_order.retain(|x| x != id);
-        self.selection.retain(|x| x != id);
-        if self.hovered_id.as_deref() == Some(id) {
-            self.hovered_id = None;
-        }
-        if self.solo_fullscreen_id.as_deref() == Some(id) {
-            let _ = self.set_solo_fullscreen(None);
-        }
-        self.prune_focus_history();
-        if was_focused {
-            self.restore_focus_after(id, preferred_group);
-        }
-    }
-
     // ── focus, focus history, cycling, directional focus ────────────────────
 
     /// Currently focused terminal id, if any.
     pub fn focused_id(&self) -> Option<&str> {
         self.focused_id.as_deref()
-    }
-
-    /// Focus terminal `id` (or clear focus when `None`).
-    ///
-    /// Focusing a hidden terminal shows it first; unless stepping through
-    /// history, records `id` in the 64-entry focus history, raises it to the
-    /// front of `z_order`, and when `frame` is `true` eases the camera to fit it.
-    pub fn focus(&mut self, id: Option<&str>, frame: bool) -> bool {
-        let Some(target_id) = id else {
-            if self.focused_id.is_some() {
-                self.focused_id = None;
-                self.emit_change();
-            }
-            return true;
-        };
-        if !self.terminals.contains_key(target_id) {
-            return false;
-        }
-        self.show(target_id);
-        self.focused_id = Some(target_id.to_owned());
-        if !self.stepping_history {
-            self.record_focus(target_id);
-        }
-        self.bring_to_front(target_id);
-        if self.solo_fullscreen_id.is_some()
-            && self.solo_fullscreen_id.as_deref() != Some(target_id)
-        {
-            self.solo_fullscreen_id = Some(target_id.to_owned());
-            self.apply_z_order();
-        } else if frame && !self.fullscreen_active() {
-            self.frame(target_id);
-        }
-        self.emit_change();
-        true
     }
 
     fn record_focus(&mut self, id: &str) {
@@ -2901,267 +2393,11 @@ impl WallModel {
         };
     }
 
-    fn restore_focus_after(&mut self, gone_id: &str, preferred_group: Option<&str>) {
-        self.focused_id = None;
-        let group_shown: Vec<String> = preferred_group
-            .filter(|gid| self.store.group(gid).is_some())
-            .map(|gid| {
-                self.shown_group_members(gid)
-                    .into_iter()
-                    .filter(|m| m != gone_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut fallback: Option<String> = None;
-        if !group_shown.is_empty() {
-            for hist_id in self.focus_history.iter().rev() {
-                if group_shown.contains(hist_id) {
-                    fallback = Some(hist_id.clone());
-                    break;
-                }
-            }
-            if fallback.is_none() {
-                fallback = Some(group_shown[0].clone());
-            }
-        }
-        if fallback.is_none() {
-            if let Some(cur_idx) = self.focus_index {
-                for i in (0..=cur_idx.min(self.focus_history.len().saturating_sub(1))).rev() {
-                    let candidate = &self.focus_history[i];
-                    if candidate != gone_id && self.is_shown(candidate) {
-                        fallback = Some(candidate.clone());
-                        break;
-                    }
-                }
-            }
-        }
-        if fallback.is_none() {
-            for candidate in self.z_order.iter().rev() {
-                if candidate != gone_id && self.is_shown(candidate) {
-                    fallback = Some(candidate.clone());
-                    break;
-                }
-            }
-        }
-        if let Some(next_id) = fallback {
-            self.focus(Some(&next_id), false);
-        }
-    }
-
-    fn focus_in_view(&mut self, id: &str) {
-        if self.fullscreen_active() {
-            self.focus(Some(id), true);
-            return;
-        }
-        let needs_frame = match self.window_rect(id) {
-            Some(win) => {
-                let sbox = self.camera.to_screen_box(win);
-                let (view_w, view_h) = self.camera.view();
-                sbox.left < 0.0 || sbox.top < 0.0 || sbox.right > view_w || sbox.bottom > view_h
-            }
-            None => false,
-        };
-        self.focus(Some(id), needs_frame);
-    }
-
-    /// Step backward (`dir < 0`) or forward (`dir > 0`) through focus history (`Ctrl+,` / `Ctrl+.`).
-    pub fn step_focus_history(&mut self, dir: i32) -> Option<String> {
-        self.prune_focus_history();
-        if self.focus_history.is_empty() {
-            return None;
-        }
-        if self.focused_id.is_none() {
-            if dir > 0 {
-                return None;
-            }
-            let idx = self.focus_index?;
-            let id = self.focus_history.get(idx)?.clone();
-            self.stepping_history = true;
-            self.focus_in_view(&id);
-            self.stepping_history = false;
-            return Some(id);
-        }
-        let cur = self.focus_index?;
-        let next_idx = if dir < 0 {
-            cur.checked_sub(1)?
-        } else if cur + 1 < self.focus_history.len() {
-            cur + 1
-        } else {
-            return None;
-        };
-        self.focus_index = Some(next_idx);
-        let id = self.focus_history[next_idx].clone();
-        self.stepping_history = true;
-        self.focus_in_view(&id);
-        self.stepping_history = false;
-        Some(id)
-    }
-
-    /// Move focus to the nearest overlapping pane or window in `dir` (`wall.pane`).
-    pub fn focus_pane(&mut self, dir: Direction) -> Option<String> {
-        let current = self.focused_id.as_deref()?;
-        let mut rects = PaneMap::new();
-        for id in self.shown_order() {
-            if let Some(win) = self.window_rect(&id) {
-                rects.insert(id, win);
-            }
-        }
-        let next = split::neighbor(&rects, current, dir)?;
-        self.focus_in_view(&next);
-        Some(next)
-    }
-
-    fn group_pane_order(&self, gid: &str) -> Vec<String> {
-        let Some(group) = self.store.group(gid) else {
-            return Vec::new();
-        };
-        let shown = self.shown_group_members(gid);
-        if group.layout == GroupLayout::Freeform {
-            let items: Vec<ReadingItem> = shown
-                .iter()
-                .filter_map(|id| {
-                    self.window_rect(id)
-                        .map(|rect| ReadingItem::new(id.clone(), rect))
-                })
-                .collect();
-            reading_order(&items)
-        } else {
-            shown
-        }
-    }
-
-    fn top_units(&self) -> Vec<(Option<String>, Vec<String>, Rect)> {
-        let mut raw: Vec<(Option<String>, Vec<String>, Rect)> = Vec::new();
-        let mut grouped: HashSet<String> = HashSet::new();
-
-        for gid in self.ordered_group_ids() {
-            let members = self.group_pane_order(&gid);
-            if members.is_empty() {
-                continue;
-            }
-            let member_rects: Vec<Rect> = members
-                .iter()
-                .filter_map(|id| self.window_rect(id))
-                .collect();
-            if let Some(bounds) = union_rect(&member_rects) {
-                for m in &members {
-                    grouped.insert(m.clone());
-                }
-                raw.push((Some(gid), members, bounds));
-            }
-        }
-
-        for id in self.shown_order() {
-            if !grouped.contains(&id) {
-                if let Some(win) = self.window_rect(&id) {
-                    raw.push((None, vec![id], win));
-                }
-            }
-        }
-
-        let indexed: Vec<ReadingItem> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, (_, _, rect))| ReadingItem::new(i.to_string(), *rect))
-            .collect();
-        reading_order(&indexed)
-            .into_iter()
-            .filter_map(|idx_str| idx_str.parse::<usize>().ok().map(|i| raw[i].clone()))
-            .collect()
-    }
-
-    /// Cycle focus forward (`dir > 0`) or backward (`dir < 0`) in reading order (`⌘[` / `⌘]`).
-    pub fn cycle_focus(&mut self, dir: i32) -> Option<String> {
-        let mut scope: Option<Vec<String>> = None;
-        if let Some(focused) = self.focused_id.as_deref() {
-            if let Some(gid) = self.store.group_of(focused) {
-                let members = self.group_pane_order(gid);
-                if members.len() >= 2 {
-                    scope = Some(members);
-                }
-            }
-        }
-        let scope = scope.unwrap_or_else(|| {
-            let loose: Vec<String> = self
-                .shown_order()
-                .into_iter()
-                .filter(|id| self.store.group_of(id).is_none())
-                .collect();
-            let focused_is_loose = self.focused_id.as_ref().is_none_or(|f| loose.contains(f));
-            if loose.len() >= 2 && focused_is_loose {
-                let items: Vec<ReadingItem> = loose
-                    .into_iter()
-                    .filter_map(|id| self.window_rect(&id).map(|r| ReadingItem::new(id, r)))
-                    .collect();
-                reading_order(&items)
-            } else {
-                self.top_units()
-                    .into_iter()
-                    .flat_map(|(_, members, _)| members)
-                    .collect()
-            }
-        });
-        let next = cycle(&scope, self.focused_id.as_deref(), dir as isize)?.to_owned();
-        self.focus_in_view(&next);
-        Some(next)
-    }
-
-    /// Cycle focus across top-level groups and loose windows (`⌃⇧[` / `⌃⇧]`).
-    pub fn cycle_group_focus(&mut self, dir: i32) -> Option<String> {
-        let units = self.top_units();
-        if units.is_empty() {
-            return None;
-        }
-        let cur_idx = self.focused_id.as_ref().and_then(|focused| {
-            units
-                .iter()
-                .position(|(_, members, _)| members.contains(focused))
-        });
-        let chosen_idx = match cur_idx {
-            None => {
-                if dir > 0 {
-                    0
-                } else {
-                    units.len() - 1
-                }
-            }
-            Some(idx) => {
-                let step = if dir < 0 { -1isize } else { 1isize };
-                (idx as isize + step).rem_euclid(units.len() as isize) as usize
-            }
-        };
-        let (gid_opt, members, unit_rect) = &units[chosen_idx];
-        let mut target = members[0].clone();
-        if gid_opt.is_some() && members.len() > 1 {
-            for hist_id in self.focus_history.iter().rev() {
-                if members.contains(hist_id) {
-                    target = hist_id.clone();
-                    break;
-                }
-            }
-        }
-
-        if self.fullscreen_active() {
-            self.focus(Some(&target), true);
-        } else if let Some(gid) = gid_opt {
-            let sbox = self.camera.to_screen_box(*unit_rect);
-            let (view_w, view_h) = self.camera.view();
-            self.focus(Some(&target), false);
-            if sbox.left < 0.0 || sbox.top < 0.0 || sbox.right > view_w || sbox.bottom > view_h {
-                self.frame_group(gid);
-            }
-        } else {
-            self.focus_in_view(&target);
-        }
-        Some(target)
-    }
-
     // ── framing ─────────────────────────────────────────────────────────────
 
     /// Compute the [`CameraPose`] that frames terminal `id`, its screen-sized
     /// title bar, and any open Agent View, capped at [`FRAME_MAX_LINE_PX`] pixels per row.
-    pub fn frame_target(&self, id: &str) -> Option<CameraPose> {
+    fn frame_target(&self, id: &str) -> Option<CameraPose> {
         let body = self.terminal_rect(id)?;
         let cap = FRAME_MAX_LINE_PX / self.geometry.stride.y.max(1e-9);
         let cur_zoom = self.camera.zoom().max(1e-9);
@@ -3204,160 +2440,6 @@ impl WallModel {
         Some(self.camera.fit_target(second, DEFAULT_FIT_MARGIN, cap))
     }
 
-    /// Ease the camera to frame terminal `id`.
-    pub fn frame(&mut self, id: &str) -> bool {
-        let Some(target) = self.frame_target(id) else {
-            return false;
-        };
-        self.camera.ease_to(target);
-        self.emit_change();
-        true
-    }
-
-    /// Ease the camera to fit every shown terminal (`wall.fit`).
-    pub fn fit_all(&mut self) -> bool {
-        if self.fullscreen_active() {
-            let _ = self.set_solo_fullscreen(None);
-        }
-        let shown = self.shown_order();
-        let current_zoom = self.camera.zoom();
-        let rects_now: Vec<Rect> = shown
-            .iter()
-            .filter_map(|id| self.window_rect_at_zoom(id, current_zoom))
-            .collect();
-        let Some(bounds_now) = union_rect(&rects_now) else {
-            return false;
-        };
-        let first = self
-            .camera
-            .fit_target(bounds_now, FIT_ALL_MARGIN, f64::INFINITY);
-        let rects_at_first: Vec<Rect> = shown
-            .iter()
-            .filter_map(|id| self.window_rect_at_zoom(id, first.zoom))
-            .collect();
-        let final_bounds = union_rect(&rects_at_first).unwrap_or(bounds_now);
-        let second = self
-            .camera
-            .fit_target(final_bounds, FIT_ALL_MARGIN, f64::INFINITY);
-        self.camera.ease_to(second);
-        self.emit_change();
-        true
-    }
-
-    /// Ease the camera to fit group `gid`'s frame and header (`wall.group.frame`).
-    pub fn frame_group(&mut self, gid: &str) -> bool {
-        if self.fullscreen_active() {
-            let _ = self.set_solo_fullscreen(None);
-        }
-        let current_zoom = self.camera.zoom();
-        let Some(at_now) = self.group_box_rect(gid, current_zoom) else {
-            return false;
-        };
-        let first = self
-            .camera
-            .fit_target(at_now, FIT_ALL_MARGIN, f64::INFINITY);
-        let at_first = self.group_box_rect(gid, first.zoom).unwrap_or(at_now);
-        let second = self
-            .camera
-            .fit_target(at_first, FIT_ALL_MARGIN, f64::INFINITY);
-        self.camera.ease_to(second);
-        self.emit_change();
-        true
-    }
-
-    // ── hit testing ─────────────────────────────────────────────────────────
-
-    /// Hit-test world point `point` against fullscreen or the Z-ordered canvas stack (`TerminalWall.hit`).
-    pub fn hit(&self, point: Point) -> Option<CanvasHit> {
-        let zoom = self.camera.zoom().max(1e-9);
-        let tol = EDGE_GRAB_PX / zoom;
-
-        if let Some(fs_id) = self.solo_fullscreen_id.as_deref() {
-            let body = self.terminal_rect(fs_id)?;
-            return body.contains(point).then(|| {
-                CanvasHit::Terminal(Hit {
-                    id: fs_id.to_owned(),
-                    part: HitPart::Body,
-                })
-            });
-        }
-
-        let shown_front_to_back: Vec<String> = self
-            .z_order
-            .iter()
-            .rev()
-            .filter(|id| self.is_shown(id))
-            .cloned()
-            .collect();
-
-        let mut last_idx_of_group: HashMap<String, usize> = HashMap::new();
-        for (idx, id) in shown_front_to_back.iter().enumerate() {
-            if let Some(gid) = self.store.group_of(id) {
-                last_idx_of_group.insert(gid.to_owned(), idx);
-            }
-        }
-
-        let mut seen_splits: HashSet<String> = HashSet::new();
-        let mut checked_headers: HashSet<String> = HashSet::new();
-
-        for (idx, id) in shown_front_to_back.iter().enumerate() {
-            let gid_opt = self.store.group_of(id);
-            if let Some(gid) = gid_opt {
-                if !seen_splits.contains(gid) {
-                    seen_splits.insert(gid.to_owned());
-                    if let Some(divider) = self.group_divider_at(gid, point, tol) {
-                        return Some(CanvasHit::SplitDivider {
-                            group_id: gid.to_owned(),
-                            divider,
-                        });
-                    }
-                }
-            }
-
-            if let (Some(win), Some(body)) =
-                (self.window_rect_at_zoom(id, zoom), self.terminal_rect(id))
-            {
-                let candidate = [HitTarget::new(id.clone(), win, body)];
-                if let Some(term_hit) = hit_test(&candidate, point.x, point.y, tol) {
-                    return Some(CanvasHit::Terminal(term_hit));
-                }
-            }
-
-            if let Some(gid) = gid_opt {
-                if last_idx_of_group.get(gid) == Some(&idx) {
-                    checked_headers.insert(gid.to_owned());
-                    if let Some(header) = self.group_header_rect(gid, zoom) {
-                        if header.contains(point) {
-                            return Some(CanvasHit::GroupHeader {
-                                group_id: gid.to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check any remaining group headers front-to-back by group depth.
-        let mut remaining_groups: Vec<String> = self
-            .ordered_group_ids()
-            .into_iter()
-            .filter(|gid| !checked_headers.contains(gid))
-            .collect();
-        remaining_groups.sort_by(|a, b| {
-            let za = self.group_depth(a).unwrap_or(0.0);
-            let zb = self.group_depth(b).unwrap_or(0.0);
-            zb.total_cmp(&za)
-        });
-        for gid in remaining_groups {
-            if let Some(header) = self.group_header_rect(&gid, zoom) {
-                if header.contains(point) {
-                    return Some(CanvasHit::GroupHeader { group_id: gid });
-                }
-            }
-        }
-        None
-    }
-
     // ── multi-terminal selection (Shift-click & lasso) ──────────────────────
 
     /// Selected shown terminal ids in selection order.
@@ -3383,653 +2465,6 @@ impl WallModel {
         }
         self.selection = next;
         self.emit_change();
-    }
-
-    /// Select every shown terminal.
-    pub fn select_all(&mut self) {
-        let all = self.shown_order();
-        self.select(all);
-    }
-
-    /// Clear the multi-terminal selection set.
-    pub fn clear_selection(&mut self) {
-        self.select(std::iter::empty::<&str>());
-    }
-
-    /// Add shown terminals in `ids` to the selection set (`wall.select.add`).
-    pub fn select_add<I, S>(&mut self, ids: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut combined = self.selection.clone();
-        for id in ids {
-            combined.push(id.as_ref().to_owned());
-        }
-        self.select(combined);
-    }
-
-    /// Toggle terminal `id` in or out of the selection set (Shift-click / `wall.select.toggle`).
-    pub fn select_toggle(&mut self, id: &str) {
-        if let Some(pos) = self.selection.iter().position(|x| x == id) {
-            let mut next = self.selection.clone();
-            next.remove(pos);
-            self.select(next);
-        } else if self.is_shown(id) {
-            let mut next = self.selection.clone();
-            next.push(id.to_owned());
-            self.select(next);
-        }
-    }
-
-    /// Select terminals on the open canvas touched by freeform lasso `polygon`.
-    ///
-    /// When `additive` is `true`, touched terminals join any previously selected
-    /// terminals; when `false`, the selection becomes exactly the touched set.
-    pub fn lasso_select(&mut self, polygon: &[Point], additive: bool) {
-        let zoom = self.camera.zoom();
-        let mut touched: Vec<String> = if additive {
-            self.selection.clone()
-        } else {
-            Vec::new()
-        };
-        for id in self.canvas_order() {
-            if let Some(win) = self.window_rect_at_zoom(&id, zoom) {
-                if lasso_touches(polygon, win) && !touched.contains(&id) {
-                    touched.push(id);
-                }
-            }
-        }
-        self.select(touched);
-    }
-
-    // ── groups & splits ─────────────────────────────────────────────────────
-
-    /// Group ids in natural numeral order (`g-1`, `g-2`, …, `g-10`).
-    pub fn ordered_group_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.store.groups().keys().cloned().collect();
-        ids.sort_by(|a, b| {
-            group_numeral(a)
-                .cmp(&group_numeral(b))
-                .then_with(|| a.cmp(b))
-        });
-        ids
-    }
-
-    /// Display name of group `gid` (custom name, else `"group N"`).
-    pub fn group_name_of(&self, gid: &str) -> Option<String> {
-        let group = self.store.group(gid)?;
-        if group.name.is_empty() {
-            Some(format!("group {}", group_numeral(gid)))
-        } else {
-            Some(group.name.clone())
-        }
-    }
-
-    /// Whether group `gid`, or a group nested in it, has a shown member.
-    fn group_shows(&self, gid: &str, depth: usize) -> bool {
-        if depth > self.store.groups().len() {
-            return false;
-        }
-        !self.shown_group_members(gid).is_empty()
-            || self.store.groups().iter().any(|(child, g)| {
-                g.parent.as_deref() == Some(gid) && self.group_shows(child, depth + 1)
-            })
-    }
-
-    /// Shown live members of group `gid` in member order.
-    pub fn shown_group_members(&self, gid: &str) -> Vec<String> {
-        let Some(group) = self.store.group(gid) else {
-            return Vec::new();
-        };
-        group
-            .members
-            .iter()
-            .filter(|id| self.is_shown(id))
-            .cloned()
-            .collect()
-    }
-
-    /// Gather `ids` into a new group with `layout` (defaults to `config.group_layout`),
-    /// returning the new group's id (`g-1`, …).
-    pub fn create_group<S: AsRef<str>>(
-        &mut self,
-        ids: &[S],
-        name: &str,
-        layout: Option<GroupLayout>,
-        columns: Option<u32>,
-        gap: Option<f64>,
-    ) -> Result<String, String> {
-        let mut members: Vec<String> = Vec::new();
-        for raw in ids {
-            let id = raw.as_ref();
-            if !self.terminals.contains_key(id) {
-                return Err(format!("no terminal '{id}'"));
-            }
-            if !members.iter().any(|m| m == id) {
-                members.push(id.to_owned());
-            }
-        }
-        if members.is_empty() {
-            return Err("a group needs at least one terminal".to_owned());
-        }
-
-        let touched_groups: Vec<String> = members
-            .iter()
-            .filter_map(|id| self.store.group_of(id).map(str::to_owned))
-            .collect();
-
-        let default_cols = if self.config.group_columns >= 1.0 {
-            self.config.group_columns as u32
-        } else {
-            (members.len() as f64).sqrt().ceil().max(1.0) as u32
-        };
-        let chosen_cols = columns.unwrap_or(default_cols);
-        if chosen_cols < 1 {
-            return Err(format!(
-                "columns must be a whole number ≥ 1, not '{chosen_cols}'"
-            ));
-        }
-        let chosen_gap = gap.unwrap_or(self.config.group_gap);
-        if !chosen_gap.is_finite() || chosen_gap < 0.0 {
-            return Err(format!("gap must be a number ≥ 0, not '{chosen_gap}'"));
-        }
-        let chosen_layout = layout.unwrap_or(self.config.group_layout);
-        let gid = self.store.new_group_id();
-
-        let group = if chosen_layout == GroupLayout::Split {
-            self.build_split_group(name.trim(), chosen_cols, chosen_gap, &members)?
-        } else {
-            let origin = self.origin_of_members(&members);
-            WallGroup {
-                parent: None,
-                team: None,
-                name: name.trim().to_owned(),
-                layout: chosen_layout,
-                columns: chosen_cols as usize,
-                gap: chosen_gap,
-                origin,
-                members,
-                split: None,
-            }
-        };
-
-        self.store.set_group(&gid, group);
-        self.relayout_group(&gid);
-        for other in touched_groups {
-            if other != gid && self.store.group(&other).is_some() {
-                self.relayout_group(&other);
-            }
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        Ok(gid)
-    }
-
-    /// Take `ids` out of whatever group they belong to, leaving them at their current spots.
-    pub fn remove_from_group<S: AsRef<str>>(&mut self, ids: &[S]) -> Result<(), String> {
-        let mut by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for raw in ids {
-            let id = raw.as_ref();
-            let Some(gid) = self.store.group_of(id).map(str::to_owned) else {
-                return Err(format!("'{id}' is in no group"));
-            };
-            let list = by_group.entry(gid).or_default();
-            if !list.iter().any(|x| x == id) {
-                list.push(id.to_owned());
-            }
-        }
-
-        for (gid, leaving) in by_group {
-            let Some(mut group) = self.store.group(&gid).cloned() else {
-                continue;
-            };
-            group.members.retain(|m| !leaving.contains(m));
-            if group.members.is_empty() {
-                self.store.delete_group(&gid);
-                continue;
-            }
-            if let Some(ref mut split_state) = group.split {
-                let mut tree = split_state.tree.clone();
-                for id in &leaving {
-                    if let Some(collapsed) = split::remove(&tree, id) {
-                        tree = collapsed;
-                    }
-                }
-                split_state.tree = tree;
-            }
-            self.store.set_group(&gid, group);
-            self.relayout_group(&gid);
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        Ok(())
-    }
-
-    /// Dissolve group `gid`, leaving its terminals at their current positions.
-    pub fn ungroup(&mut self, gid: &str) -> Result<(), String> {
-        if self.store.group(gid).is_none() {
-            return Err(format!("no group '{gid}'"));
-        }
-        self.store.delete_group(gid);
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        Ok(())
-    }
-
-    /// Verify that terminal `at` can be split along `axis` with every resulting
-    /// pane retaining at least [`MIN_PANE_COLS`] × [`MIN_PANE_ROWS`] cells.
-    pub fn can_split(&self, at: &str, axis: SplitAxis) -> Result<(), String> {
-        if !self.terminals.contains_key(at) {
-            return Err(format!("no terminal '{at}'"));
-        }
-        if !self.is_shown(at) {
-            return Err(format!("terminal '{at}' is hidden"));
-        }
-        let _ = self.plan_split(at, "\0new", axis)?;
-        Ok(())
-    }
-
-    /// Validate splitting `at` (defaults to the focused terminal) along `axis`,
-    /// arm the pending split landing, and emit [`WallEffect::SpawnTerminal`] (`wall.split`).
-    pub fn request_split(&mut self, axis: SplitAxis, id: Option<&str>) -> Result<(), String> {
-        let target_id = match id.or(self.focused_id.as_deref()) {
-            Some(tid) => tid.to_owned(),
-            None => return Err("no terminal to split: focus one, or name it".to_owned()),
-        };
-        self.can_split(&target_id, axis)?;
-        if self.fullscreen_active() {
-            let _ = self.set_solo_fullscreen(None);
-        }
-        self.split_landing = Some(PendingSplit {
-            at: target_id,
-            axis,
-        });
-        let (cols, rows) = self.config.new_terminal_cells();
-        self.effects.push(WallEffect::SpawnTerminal {
-            window_top_left: None,
-            argv: None,
-            cols,
-            rows,
-        });
-        Ok(())
-    }
-
-    /// Cut pane `at` in two and place mounted terminal `id` into the half on `axis`,
-    /// returning the split group's id (`WallGroups.insertPane`).
-    pub fn insert_split_pane(
-        &mut self,
-        at: &str,
-        id: &str,
-        axis: SplitAxis,
-    ) -> Result<String, String> {
-        if !self.terminals.contains_key(id) {
-            return Err(format!("no terminal '{id}'"));
-        }
-        let (gid, next_group, touched) = self.plan_split(at, id, axis)?;
-        self.store.set_group(&gid, next_group);
-        self.relayout_group(&gid);
-        for other in touched {
-            if other != gid && self.store.group(&other).is_some() {
-                self.relayout_group(&other);
-            }
-        }
-        self.sync_bar_rooms();
-        self.apply_z_order();
-        self.emit_change();
-        Ok(gid)
-    }
-
-    /// Drag a split group's divider at `path` to world coordinate `coord`.
-    pub fn drag_split_divider(
-        &mut self,
-        gid: &str,
-        path: &[split::BranchSide],
-        coord: f64,
-    ) -> Result<(), String> {
-        let Some(mut group) = self.store.group(gid).cloned() else {
-            return Err(format!("no group '{gid}'"));
-        };
-        let Some(ref mut split_state) = group.split else {
-            return Err(format!("group '{gid}' is not a split"));
-        };
-        let Some(origin) = group.origin else {
-            return Err("a split needs its rect".to_owned());
-        };
-        let sr = Rect::from_top_left(origin.x, origin.y, split_state.w, split_state.h);
-        let min_pane = self.min_pane_size(split_state.bars);
-        let next_ratio = split::ratio_for(
-            &split_state.tree,
-            sr,
-            self.config.split_gap,
-            path,
-            coord,
-            |_| min_pane,
-        )
-        .map_err(|e| e.to_string())?;
-        let updated =
-            split::set_ratio(&split_state.tree, path, next_ratio).map_err(|e| e.to_string())?;
-        split_state.tree = updated;
-        self.store.set_group(gid, group);
-        self.relayout_group(gid);
-        self.emit_change();
-        Ok(())
-    }
-
-    fn min_pane_size(&self, bars: bool) -> Size {
-        let room = if bars {
-            self.config.split_bar_rows * self.geometry.stride.y
-        } else {
-            0.0
-        };
-        Size::new(
-            f64::from(MIN_PANE_COLS) * self.geometry.stride.x + 2.0 * self.geometry.padding.x,
-            f64::from(MIN_PANE_ROWS) * self.geometry.stride.y
-                + 2.0 * self.geometry.padding.y
-                + room,
-        )
-    }
-
-    fn build_split_group(
-        &self,
-        name: &str,
-        columns: u32,
-        gap: f64,
-        members: &[String],
-    ) -> Result<WallGroup, String> {
-        let bars = self.config.split_bars;
-        let room = if bars {
-            self.config.split_bar_rows * self.geometry.stride.y
-        } else {
-            0.0
-        };
-        let rects: Vec<Rect> = members
-            .iter()
-            .filter_map(|id| self.terminal_rect(id))
-            .collect();
-        let Some(bounds) = union_rect(&rects) else {
-            return Err("a split needs its terminals on the wall".to_owned());
-        };
-        let cols = (columns as usize).clamp(1, members.len());
-        let tree = split::from_members(members, cols).map_err(|e| e.to_string())?;
-        Ok(WallGroup {
-            parent: None,
-            team: None,
-            name: name.to_owned(),
-            layout: GroupLayout::Split,
-            columns: columns as usize,
-            gap,
-            origin: Some(Point::new(bounds.min_x, bounds.max_y + room)),
-            members: members.to_vec(),
-            split: Some(WallSplit {
-                w: bounds.width(),
-                h: bounds.height() + room,
-                bars,
-                tree,
-            }),
-        })
-    }
-
-    fn plan_split(
-        &self,
-        at: &str,
-        id: &str,
-        axis: SplitAxis,
-    ) -> Result<(String, WallGroup, Vec<String>), String> {
-        if !self.terminals.contains_key(at) {
-            return Err(format!("no terminal '{at}'"));
-        }
-        let existing_gid = self.store.group_of(at).map(str::to_owned);
-        let mut touched = Vec::new();
-        let (gid, base_group) = match existing_gid
-            .as_deref()
-            .and_then(|g| self.store.group(g).map(|grp| (g, grp)))
-        {
-            Some((g, grp)) if grp.layout == GroupLayout::Split && grp.split.is_some() => {
-                (g.to_owned(), grp.clone())
-            }
-            other => {
-                if let Some((old_gid, _)) = other {
-                    touched.push(old_gid.to_owned());
-                }
-                let fresh_gid = self.store.new_group_id();
-                let fresh_group =
-                    self.build_split_group("", 1, self.config.group_gap, &[at.to_owned()])?;
-                (fresh_gid, fresh_group)
-            }
-        };
-
-        let mut split_state = base_group
-            .split
-            .clone()
-            .expect("split group carries WallSplit");
-        let next_tree = split::insert(
-            &split_state.tree,
-            at,
-            id,
-            axis.split_dir(),
-            InsertSide::After,
-        );
-        let min_pane = self.min_pane_size(split_state.bars);
-        let needed = split::min_size(&next_tree, |_| min_pane, self.config.split_gap);
-        if needed.w > split_state.w + EDGE_EPS || needed.h > split_state.h + EDGE_EPS {
-            return Err(format!(
-                "no room to split '{at}' {}: each pane needs at least {MIN_PANE_COLS}×{MIN_PANE_ROWS}",
-                axis.as_str()
-            ));
-        }
-
-        let next_members = split::leaves(&next_tree);
-        split_state.tree = next_tree;
-        let next_group = WallGroup {
-            members: next_members,
-            split: Some(split_state),
-            ..base_group
-        };
-        Ok((gid, next_group, touched))
-    }
-
-    fn origin_of_members(&self, ids: &[String]) -> Option<Point> {
-        let tile_boxes: Vec<Rect> = ids
-            .iter()
-            .filter_map(|id| {
-                self.terminal_rect(id).map(|r| Rect {
-                    max_y: r.max_y + BAR_ROOM,
-                    ..r
-                })
-            })
-            .collect();
-        union_rect(&tile_boxes).map(|u| Point::new(u.min_x, u.max_y))
-    }
-
-    /// Re-lay out group `gid` (internal legacy helper kept private to `WallModel` tests;
-    /// production code lays out groups solely through [`crate::groups::Groups`]).
-    fn relayout_group(&mut self, gid: &str) {
-        let Some(group) = self.store.group(gid).cloned() else {
-            return;
-        };
-        match group.layout {
-            GroupLayout::Freeform => {}
-            GroupLayout::Tile => {
-                let shown = self.shown_group_members(gid);
-                if shown.is_empty() {
-                    return;
-                }
-                let origin = group
-                    .origin
-                    .or_else(|| self.origin_of_members(&shown))
-                    .unwrap_or_default();
-                let sizes: Vec<Size> = shown
-                    .iter()
-                    .filter_map(|id| {
-                        self.terminal_rect(id)
-                            .map(|r| Size::new(r.width(), r.height()))
-                    })
-                    .collect();
-                let Ok(tiled) = tile_layout(
-                    &sizes,
-                    TileOptions::new(origin, group.columns.max(1), group.gap.max(0.0)),
-                ) else {
-                    return;
-                };
-                for (id, place) in shown.iter().zip(tiled.places.iter()) {
-                    self.place_body(id, *place);
-                    self.remember_position(id);
-                }
-                if group.origin.is_none() {
-                    let mut updated = group;
-                    updated.origin = Some(origin);
-                    self.store.set_group(gid, updated);
-                }
-            }
-            GroupLayout::Split => {
-                let (Some(origin), Some(split_state)) = (group.origin, group.split.as_ref()) else {
-                    return;
-                };
-                let room = if split_state.bars {
-                    self.config.split_bar_rows * self.geometry.stride.y
-                } else {
-                    0.0
-                };
-                let split_rect =
-                    Rect::from_top_left(origin.x, origin.y, split_state.w, split_state.h);
-                let pane_rects = split::panes(&split_state.tree, split_rect, self.config.split_gap);
-
-                let mut resizes: Vec<(String, u32, u32)> = Vec::new();
-                for (id, pr) in &pane_rects {
-                    let Some(entry) = self.terminals.get_mut(id) else {
-                        continue;
-                    };
-                    if entry.conn_state.is_live() && entry.role.is_owner() {
-                        let cols = MIN_PANE_COLS.max(
-                            ((pr.width() - 2.0 * self.geometry.padding.x) / self.geometry.stride.x
-                                + EDGE_EPS)
-                                .floor() as u32,
-                        );
-                        let rows = MIN_PANE_ROWS.max(
-                            ((pr.height() - room - 2.0 * self.geometry.padding.y)
-                                / self.geometry.stride.y
-                                + EDGE_EPS)
-                                .floor() as u32,
-                        );
-                        if entry.cols != cols
-                            || entry.rows != rows
-                            || entry.durable_cols != cols
-                            || entry.durable_rows != rows
-                        {
-                            resizes.push((id.to_owned(), cols, rows));
-                        }
-                    }
-                    entry.position = Point::new(pr.min_x, pr.max_y - room);
-                    entry.bar_room_override = Some(room);
-                }
-                for (id, _) in &pane_rects {
-                    self.remember_position(id);
-                }
-                for (id, cols, rows) in resizes {
-                    self.push_effect(WallEffect::ResizeTerminal {
-                        id,
-                        cols,
-                        rows,
-                        take: false,
-                    });
-                }
-            }
-        }
-    }
-
-    /// Re-lay out every group in creation order (internal to `WallModel`; production code uses
-    /// [`crate::groups::Groups::relayout_all`]).
-    fn relayout_all_groups(&mut self) {
-        for gid in self.ordered_group_ids() {
-            self.relayout_group(&gid);
-        }
-    }
-
-    fn sync_bar_rooms(&mut self) {
-        let mut split_rooms: HashMap<String, f64> = HashMap::new();
-        for group in self.store.groups().values() {
-            if group.layout == GroupLayout::Split {
-                if let Some(ref sp) = group.split {
-                    let room = if sp.bars {
-                        self.config.split_bar_rows * self.geometry.stride.y
-                    } else {
-                        0.0
-                    };
-                    for m in &group.members {
-                        split_rooms.insert(m.clone(), room);
-                    }
-                }
-            }
-        }
-        for (id, entry) in &mut self.terminals {
-            entry.bar_room_override = split_rooms.get(id).copied();
-        }
-    }
-
-    /// Padded backdrop frame rectangle of group `gid` at `zoom` (internal to `WallModel`;
-    /// production callers read [`crate::groups::Groups::frame_rect`] / [`crate::wall::GroupFrame`]).
-    fn group_frame_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
-        let shown = self.shown_group_members(gid);
-        if !self.group_shows(gid, 0) {
-            return None;
-        }
-        let group = self.store.group(gid)?;
-        // A split's and a tile's frame is their rect (`Groups::frame_rect`).
-        if group.layout == GroupLayout::Split
-            || (group.layout == GroupLayout::Tile && group.split.is_some())
-        {
-            let origin = group.origin?;
-            let sp = group.split.as_ref()?;
-            let raw = Rect::from_top_left(origin.x, origin.y, sp.w, sp.h);
-            return Some(pad_rect(raw, self.config.group_pad));
-        }
-        let rects: Vec<Rect> = shown
-            .iter()
-            .filter_map(|id| self.window_rect_at_zoom(id, zoom))
-            .collect();
-        union_rect(&rects).map(|u| pad_rect(u, self.config.group_pad))
-    }
-
-    /// Header bar rectangle above group `gid`'s frame at `zoom` (internal to `WallModel`;
-    /// production callers read [`crate::groups::Groups::header_rect`] / [`crate::wall::GroupFrame`]).
-    fn group_header_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
-        let frame = self.group_frame_rect(gid, zoom)?;
-        let header_h = (TITLE_BAR_PX / zoom.max(1e-9)).min(BAR_ROOM);
-        Some(Rect {
-            min_x: frame.min_x,
-            max_x: frame.max_x,
-            min_y: frame.max_y,
-            max_y: frame.max_y + header_h,
-        })
-    }
-
-    /// Combined frame + header bounding box of group `gid` at `zoom` (internal to `WallModel`).
-    fn group_box_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
-        let frame = self.group_frame_rect(gid, zoom)?;
-        match self.group_header_rect(gid, zoom) {
-            Some(header) => union_rect(&[frame, header]),
-            None => Some(frame),
-        }
-    }
-
-    /// Hit-test a divider inside split group `gid` within `tol` world units of `point`
-    /// (internal to `WallModel`; production callers use [`crate::groups::Groups::group_divider_at`]).
-    fn group_divider_at(&self, gid: &str, point: Point, tol: f64) -> Option<Divider> {
-        let group = self.store.group(gid)?;
-        if group.layout != GroupLayout::Split {
-            return None;
-        }
-        if !group.members.iter().any(|id| self.on_canvas(id)) {
-            return None;
-        }
-        let origin = group.origin?;
-        let sp = group.split.as_ref()?;
-        let split_rect = Rect::from_top_left(origin.x, origin.y, sp.w, sp.h);
-        split::divider_at(&sp.tree, split_rect, self.config.split_gap, point, tol)
     }
 
     // ── knobs, panels, context menu, notices, clipboard, snapshot ───────────
@@ -4251,7 +2686,9 @@ impl WallModel {
         }
     }
 
-    /// Build a complete [`WallSnapshot`] for chrome panels and `wall.list`.
+    /// Build a [`WallSnapshot`] of terminal, chrome, config, and notice state.
+    /// Fullscreen and group summaries are populated by [`crate::wall::Wall::snapshot`]
+    /// from [`crate::fullscreen::WallFullscreen`] and [`crate::groups::Groups`].
     pub fn snapshot(&self) -> WallSnapshot {
         let terminals = self
             .order
@@ -4269,37 +2706,13 @@ impl WallModel {
                     durable_rows: entry.durable_rows,
                     preview: entry.preview.clone(),
                     hidden: self.store.hidden(id),
-                    group: self.store.group_of(id).map(str::to_owned),
+                    group: None,
                     selected: entry.has_selection,
                     conn_state: entry.conn_state.clone(),
                     generation: entry.conn_state.generation(),
                     role: entry.role,
                     owner: entry.owner.clone(),
                     last_writer: entry.last_writer.clone(),
-                })
-            })
-            .collect();
-
-        let groups = self
-            .ordered_group_ids()
-            .into_iter()
-            .filter_map(|gid| {
-                let g = self.store.group(&gid)?;
-                let name = self.group_name_of(&gid)?;
-                Some(GroupSnapshot {
-                    id: gid,
-                    name,
-                    named: !g.name.is_empty(),
-                    layout: g.layout,
-                    columns: g.columns as u32,
-                    gap: g.gap,
-                    bars: g.split.as_ref().map(|s| s.bars),
-                    members: g
-                        .members
-                        .iter()
-                        .filter(|id| self.terminals.contains_key(*id))
-                        .cloned()
-                        .collect(),
                 })
             })
             .collect();
@@ -4312,13 +2725,13 @@ impl WallModel {
             status_window: self.store.status_window().clone(),
             settings_panel: self.store.settings_panel().clone(),
             help_panel: self.store.help_panel().clone(),
-            fullscreen: self.solo_fullscreen_id.clone(),
+            fullscreen: None,
             config: self.config.clone(),
             dialled: self.store.config().keys().cloned().collect(),
             menu: self.menu.clone(),
             notice: self.notice.clone(),
             terminals,
-            groups,
+            groups: Vec::new(),
         }
     }
 }
@@ -4342,6 +2755,17 @@ mod tests {
 
     fn make_wall() -> WallModel {
         make_wall_with_storage(MemoryStorage::new(), "relay-9")
+    }
+
+    fn mount(wall: &mut WallModel, id: &str, cols: u32, rows: u32) {
+        wall.mount_terminal_with_taken(
+            TerminalSpec::new(id, cols, rows),
+            term_cells::Modes::default(),
+            None,
+            true,
+            None,
+            None,
+        );
     }
 
     #[test]
@@ -4454,7 +2878,7 @@ mod tests {
         wall.store_mut()
             .set_position("remembered", Point::new(500.0, -300.0));
 
-        wall.add_terminal(TerminalSpec::new("remembered", 80, 24), true, None);
+        mount(&mut wall, "remembered", 80, 24);
         assert_eq!(
             wall.terminal("remembered").unwrap().position,
             Point::new(500.0, -300.0)
@@ -4462,11 +2886,11 @@ mod tests {
 
         // Move camera back to origin and spawn two unpositioned terminals: second flows right of first.
         wall.camera_mut().set_pose(CameraPose::new(0.0, 0.0, 4.0));
-        wall.add_terminal(TerminalSpec::new("t1", 80, 24), true, None);
+        mount(&mut wall, "t1", 80, 24);
         let p1 = wall.terminal("t1").unwrap().position;
         let r1 = wall.terminal_rect("t1").unwrap();
 
-        wall.add_terminal(TerminalSpec::new("t2", 80, 24), true, None);
+        mount(&mut wall, "t2", 80, 24);
         let p2 = wall.terminal("t2").unwrap().position;
         let r2 = wall.terminal_rect("t2").unwrap();
         assert!(!r1.overlaps(&r2));
@@ -4479,161 +2903,17 @@ mod tests {
         // Panning far away resets the flow origin around the new camera centre.
         wall.camera_mut()
             .set_pose(CameraPose::new(2000.0, 1200.0, 4.0));
-        wall.add_terminal(TerminalSpec::new("t3", 80, 24), true, None);
+        mount(&mut wall, "t3", 80, 24);
         let p3 = wall.terminal("t3").unwrap().position;
         assert!((p3.x - 2000.0).abs() < 200.0);
         assert!((p3.y - 1200.0).abs() < 200.0);
     }
 
     #[test]
-    fn focus_history_caps_steps_back_and_forward_and_restores_on_hide_or_close() {
-        let mut wall = make_wall();
-        for id in ["a", "b", "c"] {
-            wall.add_terminal(TerminalSpec::new(id, 80, 24), true, None);
-        }
-        assert_eq!(wall.focused_id(), Some("c"));
-        assert_eq!(wall.z_order().last().map(String::as_str), Some("c"));
-
-        // Step back twice, then forward once.
-        assert_eq!(wall.step_focus_history(-1).as_deref(), Some("b"));
-        assert_eq!(wall.focused_id(), Some("b"));
-        assert_eq!(wall.step_focus_history(-1).as_deref(), Some("a"));
-        assert_eq!(wall.step_focus_history(-1), None);
-        assert_eq!(wall.step_focus_history(1).as_deref(), Some("b"));
-
-        // Hiding focused 'b' restores focus to 'a' (prior shown history stop) and omits 'b' from shown/canvas order.
-        assert!(wall.hide("b"));
-        assert!(!wall.is_shown("b"));
-        assert!(!wall.on_canvas("b"));
-        assert_eq!(wall.shown_order(), vec!["a", "c"]);
-        assert_eq!(wall.focused_id(), Some("a"));
-
-        // Revealing 'b' shows, focuses, and eases camera to frame it.
-        assert!(wall.reveal("b"));
-        assert!(wall.is_shown("b"));
-        assert_eq!(wall.focused_id(), Some("b"));
-        assert!(wall.camera().moving());
-
-        // Closing 'b' emits KillTerminal, forgets its store spot, and restores focus.
-        wall.drain_effects();
-        assert!(wall.close("b"));
-        assert!(wall.terminal("b").is_none());
-        assert_eq!(wall.store().position("b"), None);
-        assert!(wall
-            .drain_effects()
-            .contains(&WallEffect::KillTerminal { id: "b".to_owned() }));
-        assert!(wall.focused_id().is_some());
-    }
-
-    #[test]
-    fn split_landing_cuts_pane_rewraps_cells_refuses_under_minimum_and_collapses_on_hide() {
-        let mut wall = make_wall();
-        wall.add_terminal(TerminalSpec::new("a", 80, 24), true, None);
-        wall.place_body("a", Point::new(10.0, -5.0));
-        wall.remember_position("a");
-        wall.drain_effects();
-
-        wall.request_split(SplitAxis::Right, Some("a")).unwrap();
-        assert!(wall
-            .drain_effects()
-            .iter()
-            .any(|e| matches!(e, WallEffect::SpawnTerminal { .. })));
-
-        let landed = wall.add_terminal(TerminalSpec::new("b", 80, 24), true, None);
-        let LandedAs::Split { group_id, at, axis } = landed else {
-            panic!("expected split landing, got {landed:?}");
-        };
-        assert_eq!(at, "a");
-        assert_eq!(axis, SplitAxis::Right);
-        assert_eq!(wall.focused_id(), Some("b"));
-
-        // Both halves re-wrapped equally and emitted ResizeTerminal effects.
-        let cols_a = wall.terminal("a").unwrap().cols;
-        let cols_b = wall.terminal("b").unwrap().cols;
-        assert_eq!(cols_a, cols_b);
-        assert!((MIN_PANE_COLS..80).contains(&cols_a));
-        assert!(wall.drain_effects().iter().any(|e| matches!(
-            e,
-            WallEffect::ResizeTerminal { id, .. } if id == "a"
-        )));
-
-        // Directional focus moves between the split panes.
-        assert_eq!(wall.focus_pane(Direction::Left).as_deref(), Some("a"));
-        assert_eq!(wall.focus_pane(Direction::Right).as_deref(), Some("b"));
-
-        // Hiding 'b' removes it from the split so 'a' reclaims all 80 columns.
-        assert!(wall.hide("b"));
-        assert_eq!(wall.terminal("a").unwrap().cols, 80);
-        assert_eq!(
-            wall.store().group(&group_id).unwrap().members,
-            vec!["a".to_owned()]
-        );
-
-        // A 30-col terminal cannot split right (each half needs >= 20 cols), though down fits.
-        wall.add_terminal(TerminalSpec::new("narrow", 30, 24), true, None);
-        let err = wall.can_split("narrow", SplitAxis::Right).unwrap_err();
-        assert!(
-            err.contains("no room to split 'narrow' right"),
-            "got: {err}"
-        );
-        assert!(wall.can_split("narrow", SplitAxis::Down).is_ok());
-    }
-
-    #[test]
-    fn hit_testing_respects_z_order_edge_band_split_dividers_headers_and_fullscreen() {
-        let mut wall = make_wall();
-        wall.camera_mut()
-            .set_pose(CameraPose::new(50.0, -25.0, 2.0)); // tol = 7 / 2 = 3.5 world units
-        wall.add_terminal(TerminalSpec::new("back", 80, 24), false, None);
-        wall.place_body("back", Point::new(0.0, 0.0));
-        wall.add_terminal(TerminalSpec::new("front", 40, 12), false, None);
-        wall.place_body("front", Point::new(60.0, -10.0));
-        wall.bring_to_front("front");
-
-        // `front` overlaps `back`'s right border at x = 80.6, y = -20: `front`'s body wins!
-        assert_eq!(
-            wall.hit(Point::new(80.6, -20.0)),
-            Some(CanvasHit::Terminal(Hit {
-                id: "front".to_owned(),
-                part: HitPart::Body,
-            }))
-        );
-
-        // Below `front`, `back`'s right border band grabs the right edge.
-        let edge_hit = wall.hit(Point::new(80.6, -45.0));
-        assert!(matches!(
-            edge_hit,
-            Some(CanvasHit::Terminal(Hit { ref id, part: HitPart::Edge(e) }))
-                if id == "back" && e.right
-        ));
-
-        // Above `back`'s body (`y = 0`) sits its title bar (`max_y = bar_height`).
-        assert_eq!(
-            wall.hit(Point::new(20.0, 2.0)),
-            Some(CanvasHit::Terminal(Hit {
-                id: "back".to_owned(),
-                part: HitPart::Title,
-            }))
-        );
-
-        // Solo fullscreen restricts hits strictly to that terminal's body (no edges, no background hits).
-        wall.set_solo_fullscreen(Some("front")).unwrap();
-        assert_eq!(wall.canvas_order(), Vec::<String>::new());
-        assert_eq!(wall.hit(Point::new(20.0, -20.0)), None);
-        assert_eq!(
-            wall.hit(Point::new(70.0, -20.0)),
-            Some(CanvasHit::Terminal(Hit {
-                id: "front".to_owned(),
-                part: HitPart::Body,
-            }))
-        );
-    }
-
-    #[test]
-    fn frame_target_caps_line_height_and_lasso_notices_clipboard_and_reconcile_work() {
+    fn frame_target_caps_line_height_and_notices_clipboard_and_menu_work() {
         let mut wall = make_wall();
         // Tiny 20x5 terminal in a huge 1600x1000 viewport: uncapped zoom would exceed FRAME_MAX_LINE_PX / stride.y = 14.0.
-        wall.add_terminal(TerminalSpec::new("tiny", 20, 5), true, None);
+        mount(&mut wall, "tiny", 20, 5);
         wall.place_body("tiny", Point::new(0.0, 0.0));
         let target = wall.frame_target("tiny").unwrap();
         let max_zoom = FRAME_MAX_LINE_PX / wall.geometry().stride.y;
@@ -4643,21 +2923,8 @@ mod tests {
             target.zoom
         );
 
-        // Lasso selection & toggle.
-        wall.add_terminal(TerminalSpec::new("far", 20, 5), false, None);
-        wall.place_body("far", Point::new(400.0, 0.0));
-        let lasso = [
-            Point::new(-5.0, 20.0),
-            Point::new(30.0, 20.0),
-            Point::new(30.0, -20.0),
-            Point::new(-5.0, -20.0),
-        ];
-        wall.lasso_select(&lasso, false);
-        assert_eq!(wall.selection(), &["tiny"]);
-        wall.select_toggle("far");
-        assert_eq!(wall.selection(), &["tiny", "far"]);
-
         // Notices expire at `now_ms + notice_ms`, and menu closes if its target hides.
+        mount(&mut wall, "far", 20, 5);
         wall.open_menu(
             MenuTarget::Terminal {
                 id: "far".to_owned(),
@@ -4667,7 +2934,8 @@ mod tests {
         )
         .unwrap();
         assert!(wall.menu().is_some());
-        wall.hide("far");
+        wall.store_mut().set_hidden("far", true);
+        wall.notify_changed();
         assert!(wall.menu().is_none());
 
         wall.notify("clipboard denied", 1_000.0);
@@ -4685,60 +2953,12 @@ mod tests {
         assert!(wall.drain_effects().contains(&WallEffect::WriteClipboard {
             text: "hello wall".to_owned()
         }));
-
-        // Reconcile forgets dead store entries while preserving live/mounted ones.
-        wall.store_mut().set_name("stale-dead", "old build");
-        wall.store_mut()
-            .set_position("stale-dead", Point::new(9.0, 9.0));
-        let forgotten = wall.reconcile_live(&["daemon-only"]);
-        assert_eq!(forgotten, vec!["stale-dead"]);
-        assert_eq!(wall.store().name("stale-dead"), None);
-        assert!(wall.store().position("tiny").is_some());
-    }
-
-    #[test]
-    fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
-        let mut wall = make_wall();
-        for (id, x, y) in [("a", 300.0, -40.0), ("b", 500.0, -90.0), ("c", 50.0, -60.0)] {
-            wall.add_terminal(TerminalSpec::new(id, 80, 24), false, None);
-            wall.place_body(id, Point::new(x, y));
-        }
-        let gid = wall
-            .create_group(
-                &["a", "b"],
-                "backend",
-                Some(GroupLayout::Tile),
-                Some(2),
-                Some(2.0),
-            )
-            .unwrap();
-        assert_eq!(wall.group_name_of(&gid).as_deref(), Some("backend"));
-
-        // Cycling inside a 2-pane group stays within the group; group-cycling jumps to loose 'c' and back.
-        wall.focus(Some("a"), false);
-        assert_eq!(wall.cycle_focus(1).as_deref(), Some("b"));
-        assert_eq!(wall.cycle_focus(1).as_deref(), Some("a"));
-        assert_eq!(wall.cycle_group_focus(1).as_deref(), Some("c"));
-        assert_eq!(wall.cycle_group_focus(1).as_deref(), Some("a"));
-
-        // Explicit spawn `at` places window top-left below bar height and snaps body to gridMinor (4.0).
-        wall.add_terminal(
-            TerminalSpec::new("placed", 80, 24),
-            true,
-            Some(Point::new(101.0, 53.0)),
-        );
-        let placed_pos = wall.terminal("placed").unwrap().position;
-        assert_eq!(placed_pos.x % 4.0, 0.0);
-        assert_eq!(placed_pos.y % 4.0, 0.0);
-
-        wall.ungroup(&gid).unwrap();
-        assert!(wall.store().group(&gid).is_none());
     }
 
     #[test]
     fn set_geometry_preserving_panels_resizes_terminals_and_emits_effects() {
         let mut wall = make_wall();
-        wall.add_terminal(TerminalSpec::new("t1", 100, 30), true, None);
+        mount(&mut wall, "t1", 100, 30);
         wall.drain_effects();
         let old_rect = wall.terminal_rect("t1").unwrap();
 
@@ -4749,7 +2969,7 @@ mod tests {
             padding: old_geom.padding,
             scale_z: old_geom.scale_z,
         };
-        wall.set_geometry_preserving_panels(bigger);
+        wall.set_geometry_preserving_panels_for_groups(bigger, &HashSet::new());
         let t1 = wall.terminal("t1").unwrap();
         assert_eq!((t1.cols, t1.rows), (50, 15));
         let new_rect = wall.terminal_rect("t1").unwrap();
@@ -4769,7 +2989,7 @@ mod tests {
             padding: old_geom.padding,
             scale_z: old_geom.scale_z,
         };
-        wall.set_geometry_preserving_panels(taller);
+        wall.set_geometry_preserving_panels_for_groups(taller, &HashSet::new());
         let t1 = wall.terminal("t1").unwrap();
         assert_eq!((t1.cols, t1.rows), (100, 20));
     }
@@ -4777,7 +2997,7 @@ mod tests {
     #[test]
     fn take_resize_answer_is_three_way_and_clears_on_reject_or_demotion() {
         let mut wall = make_wall();
-        wall.add_terminal(TerminalSpec::new("t1", 80, 24), true, None);
+        mount(&mut wall, "t1", 80, 24);
         wall.drain_effects();
 
         // No pending ask -> Unsolicited.
@@ -4843,7 +3063,7 @@ mod tests {
     #[test]
     fn rejected_optimistic_resize_rolls_back_and_opens_confirm_on_not_owner() {
         let mut wall = make_wall();
-        wall.add_terminal(TerminalSpec::new("t1", 104, 34), true, None);
+        mount(&mut wall, "t1", 104, 34);
         wall.set_terminal_role("t1", PanelRole::Own);
         // Simulate a foreign 48x28 take whose `EVENT owner` + `EVENT size` arrived before
         // `EVENT role attach` (e.g. a race or idle remote mux demotion).
@@ -4881,23 +3101,5 @@ mod tests {
         assert_eq!(confirm.terminal_id, "t1");
         assert_eq!((confirm.cols, confirm.rows), (90, 30));
         assert_eq!(confirm.owner, peer);
-    }
-
-    #[test]
-    fn split_relayout_group_records_pre_mutation_resize_rollback() {
-        let mut wall = make_wall();
-        wall.add_terminal(TerminalSpec::new("a", 80, 24), true, None);
-        wall.set_terminal_role("a", PanelRole::Own);
-        wall.drain_effects();
-        wall.request_split(SplitAxis::Right, Some("a")).unwrap();
-        let _ = wall.add_terminal(TerminalSpec::new("b", 80, 24), true, None);
-        wall.drain_effects();
-        // `relayout_group` shrank `a` into its split half, snapshotting (80, 24) before mutating.
-        assert_ne!(wall.terminal("a").unwrap().pty_size(), (80, 24));
-        assert!(wall.reject_terminal_resize("a", ResizeRejectReason::TooLarge));
-        let a = wall.terminal("a").unwrap();
-        assert_eq!(a.pty_size(), (80, 24));
-        assert_eq!(a.durable_size(), (80, 24));
-        assert_eq!(a.box_size(), (80, 24));
     }
 }
