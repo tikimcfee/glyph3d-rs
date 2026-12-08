@@ -8356,3 +8356,322 @@ fn live_attach_detach_and_reattach_extra_namespaces_preserves_ptys_and_indices()
     let _ = agents_srv.join();
     let _ = primary_server.join();
 }
+
+/// `Sessions::attach_remote_watch` / `attach_remote_with_role` subscribes with `Role::Watch`,
+/// rejects `Role::Own` as `BadRequest`, blocks interactive input while allowing `view`/`repaint`,
+/// and preserves `Role::Watch` across both bus reconnect and refused-repaint resubscribes (`t152`).
+#[test]
+fn attach_remote_watch_subscribes_as_watch_and_preserves_role_across_reconnect() {
+    use std::sync::mpsc;
+    use term_session::RemoteAttachError;
+
+    let scratch = ScratchDir::new("remwatch");
+    let primary_sock = scratch.0.join("termd-prim.sock");
+    let mux_sock = scratch.0.join("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let seen_subs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let saw_input = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_view = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let (emit_out_tx, emit_out_rx) = mpsc::channel::<()>();
+
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let subs1 = Arc::clone(&seen_subs);
+    let input1 = Arc::clone(&saw_input);
+    let view1 = Arc::clone(&saw_view);
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-watch-1", 1, &["mux"]);
+        let mut next_h = 10u32;
+        let mut watch_h = 0u32;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if drop1_rx.try_recv().is_ok() {
+                return;
+            }
+            if watch_h != 0 && emit_out_rx.try_recv().is_ok() {
+                let mut burst = frame::encode_output(watch_h, 2, b"HIDDEN-GAP");
+                burst.extend_from_slice(&frame::encode_json(
+                    ty::EVENT,
+                    watch_h,
+                    &serde_json::json!({ "ev": "title", "title": "HIDDEN-GAP-SEEN" }),
+                ));
+                let _ = s.write_all(&burst);
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        let role = v["role"].as_str().unwrap_or("").to_owned();
+                        subs1.lock().unwrap().push((id.clone(), role.clone()));
+                        let h = next_h;
+                        next_h += 1;
+                        if id.ends_with("t-watch") {
+                            watch_h = h;
+                        }
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": h, "role": role, "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 1
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": id, "generation": 1
+                            }),
+                        );
+                        send_repaint(&mut s, h, 80, 24, format!("GEN1-{role}").as_bytes());
+                    }
+                    Some("key" | "paste" | "input") => {
+                        input1.store(true, Ordering::Release);
+                        send_reply(&mut s, req, serde_json::json!({}));
+                    }
+                    Some("view") => {
+                        view1.store(true, Ordering::Release);
+                        send_reply(&mut s, req, serde_json::json!({ "offset": 3, "max": 50 }));
+                    }
+                    Some("repaint") => {
+                        // Refuse once to exercise `resubscribe_after_repaint_refusal` preserving Watch.
+                        let _ = s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": { "code": "failed", "message": "transient repaint refusal" }
+                            }),
+                        ));
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_target(&Target::socket(&primary_sock), wake.waker()).unwrap();
+    sessions.connect_remote_socket(mux_sock.clone()).unwrap();
+
+    // `Role::Own` is rejected on remote mux subscribe.
+    assert!(matches!(
+        sessions.attach_remote_with_role("peer-a/rs-wall/t-watch", Role::Own),
+        Err(RemoteAttachError::BadRequest(_))
+    ));
+
+    let tid_watch = "peer-a/rs-wall/t-watch";
+    let tid_attach = "peer-a/rs-wall/t-attach";
+    assert_eq!(
+        sessions.attach_remote_watch(tid_watch).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert_eq!(
+        sessions.attach_remote(tid_attach).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+
+    let mut attached_watch_role = None;
+    let mut attached_attach_role = None;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::RemoteAttached { id, role, .. } = n {
+                if id == tid_watch {
+                    attached_watch_role = Some(role);
+                } else if id == tid_attach {
+                    attached_attach_role = Some(role);
+                }
+            }
+        }
+        attached_watch_role.is_some()
+            && attached_attach_role.is_some()
+            && sessions
+                .screen(tid_watch)
+                .is_some_and(|s| screen_text(s).contains("GEN1-watch"))
+            && sessions
+                .screen(tid_attach)
+                .is_some_and(|s| screen_text(s).contains("GEN1-attach"))
+    }));
+    assert_eq!(attached_watch_role, Some(Role::Watch));
+    assert_eq!(attached_attach_role, Some(Role::Attach));
+    assert_eq!(sessions.role(tid_watch), Some(Role::Watch));
+    assert_eq!(sessions.role(tid_attach), Some(Role::Attach));
+
+    // Interactive input on Watch is dropped client-side; scrollback `view` still goes through.
+    sessions.paste(tid_watch, "blocked-on-watch");
+    sessions.scroll(tid_watch, -3, 0.0, 0.0);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        saw_view.load(Ordering::Acquire)
+    }));
+    assert!(
+        !saw_input.load(Ordering::Acquire),
+        "Watch handle must never send paste/key input over the wire"
+    );
+
+    // Hide `t-watch`, send output while hidden so VT pauses, then show `t-watch`: the refused
+    // `repaint` triggers `resubscribe_after_repaint_refusal`, which MUST keep `role: "watch"`.
+    let subs_before_repaint = seen_subs.lock().unwrap().len();
+    sessions.panel_hidden(tid_watch);
+    emit_out_tx.send(()).unwrap();
+    let mut saw_hidden_gap = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(n, News::Title { id, title } if id == tid_watch && title == "HIDDEN-GAP-SEEN")
+        }) {
+            saw_hidden_gap = true;
+        }
+        saw_hidden_gap
+    }));
+    sessions.panel_shown(tid_watch);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        seen_subs.lock().unwrap().len() > subs_before_repaint
+    }));
+    {
+        let subs = seen_subs.lock().unwrap();
+        assert_eq!(
+            subs.last().cloned(),
+            Some((tid_watch.to_owned(), "watch".to_owned())),
+            "resubscribe after refused repaint must preserve Watch: {subs:?}"
+        );
+    }
+
+    // Drop mux #1 and bring up mux #2: reconnect MUST resubscribe `t-watch` as `watch` and
+    // `t-attach` as `attach`.
+    drop1_tx.send(()).unwrap();
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid_watch),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+
+    let _ = std::fs::remove_file(&mux_sock);
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let subs2 = Arc::clone(&seen_subs);
+    let subs_before_recon = seen_subs.lock().unwrap().len();
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-watch-2", 2, &["mux"]);
+        let mut next_h = 30u32;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        let role = v["role"].as_str().unwrap_or("").to_owned();
+                        subs2.lock().unwrap().push((id.clone(), role.clone()));
+                        let h = next_h;
+                        next_h += 1;
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": h, "role": role, "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 2
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": id, "generation": 2
+                            }),
+                        );
+                        send_repaint(&mut s, h, 80, 24, format!("GEN2-{role}").as_bytes());
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    sessions.probe_with_reason(Some("retry"));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid_watch)
+            .is_some_and(|s| screen_text(s).contains("GEN2-watch"))
+            && sessions
+                .screen(tid_attach)
+                .is_some_and(|s| screen_text(s).contains("GEN2-attach"))
+    }));
+    assert_eq!(sessions.role(tid_watch), Some(Role::Watch));
+    assert_eq!(sessions.role(tid_attach), Some(Role::Attach));
+    {
+        let recon_subs: Vec<_> = seen_subs.lock().unwrap()[subs_before_recon..].to_vec();
+        assert!(
+            recon_subs.contains(&(tid_watch.to_owned(), "watch".to_owned())),
+            "reconnect must resubscribe watch panel with role=watch: {recon_subs:?}"
+        );
+        assert!(
+            recon_subs.contains(&(tid_attach.to_owned(), "attach".to_owned())),
+            "reconnect must resubscribe attach panel with role=attach: {recon_subs:?}"
+        );
+    }
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}

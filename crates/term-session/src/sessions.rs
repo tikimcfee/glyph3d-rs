@@ -155,6 +155,7 @@ enum SessionOrigin {
         host: String,
         ns: String,
         terminal: String,
+        requested_role: Role,
     },
 }
 
@@ -207,6 +208,7 @@ struct MuxSubRequest {
     host: String,
     ns: String,
     terminal: String,
+    role: Role,
     kind: MuxSubKind,
 }
 
@@ -221,6 +223,7 @@ struct PendingRemoteAttach {
     host: String,
     ns: String,
     terminal: String,
+    role: Role,
     restored: bool,
     notified_bus_down: bool,
 }
@@ -839,7 +842,7 @@ impl Sessions {
                     let result = worker_hub.attach_with_options(&Subscribe {
                         history_rows: Some(0),
                         flow: Some(Flow::Lossy),
-                        ..Subscribe::raw(&req.id, Role::Attach)
+                        ..Subscribe::raw(&req.id, req.role)
                     });
                     if let Ok(mut guard) = outcomes.lock() {
                         guard.push_back((hub_gen, MuxSubOutcome { req, result }));
@@ -873,6 +876,7 @@ impl Sessions {
             host: req.host.clone(),
             ns: req.ns.clone(),
             terminal: req.terminal.clone(),
+            role: req.role,
             kind: MuxSubKind::Attach {
                 restored: req.restored,
             },
@@ -884,7 +888,14 @@ impl Sessions {
         Ok(())
     }
 
-    fn enqueue_mux_resub(&mut self, id: String, host: String, ns: String, terminal: String) {
+    fn enqueue_mux_resub(
+        &mut self,
+        id: String,
+        host: String,
+        ns: String,
+        terminal: String,
+        role: Role,
+    ) {
         if !self.remote.in_flight_resubs.insert(id.clone()) {
             return;
         }
@@ -898,6 +909,7 @@ impl Sessions {
                 host,
                 ns,
                 terminal,
+                role,
                 kind: MuxSubKind::Resubscribe,
             })
             .is_err()
@@ -912,8 +924,14 @@ impl Sessions {
         let Some(origin) = self.live.get(id).map(|t| t.origin.clone()) else {
             return false;
         };
-        if let SessionOrigin::Remote { host, ns, terminal } = origin {
-            self.enqueue_mux_resub(id.to_owned(), host, ns, terminal);
+        if let SessionOrigin::Remote {
+            host,
+            ns,
+            terminal,
+            requested_role,
+        } = origin
+        {
+            self.enqueue_mux_resub(id.to_owned(), host, ns, terminal, requested_role);
             return false;
         }
 
@@ -1257,7 +1275,29 @@ impl Sessions {
         &mut self,
         remote_id: &str,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, false)
+        self.attach_remote_inner(remote_id, Role::Attach, false)
+    }
+
+    /// Attaches a remote terminal over `agent bus run`'s mux socket with an explicit subscription
+    /// `role` ([`Role::Attach`] or [`Role::Watch`]) and [`Flow::Lossy`].
+    ///
+    /// `mux.sock` rejects [`Role::Own`] on `subscribe` (callers promote via `take` after
+    /// attaching), so [`Role::Own`] returns [`RemoteAttachError::BadRequest`].
+    pub fn attach_remote_with_role(
+        &mut self,
+        remote_id: &str,
+        role: Role,
+    ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        self.attach_remote_inner(remote_id, role, false)
+    }
+
+    /// Attaches a remote terminal in read-only [`Role::Watch`] mode over `agent bus run`'s mux
+    /// socket with [`Flow::Lossy`].
+    pub fn attach_remote_watch(
+        &mut self,
+        remote_id: &str,
+    ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        self.attach_remote_inner(remote_id, Role::Watch, false)
     }
 
     /// Same as [`Self::attach_remote`], tagged as a boot-restore attach so a missing `mux.sock`
@@ -1266,7 +1306,18 @@ impl Sessions {
         &mut self,
         remote_id: &str,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, true)
+        self.attach_remote_inner(remote_id, Role::Attach, true)
+    }
+
+    /// Same as [`Self::attach_remote_with_role`], tagged as a boot-restore attach so a missing
+    /// `mux.sock` keeps the panel mounted in `Reconnecting(BusDropped)` and auto-attaches once the
+    /// bus returns.
+    pub fn attach_remote_restored_with_role(
+        &mut self,
+        remote_id: &str,
+        role: Role,
+    ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        self.attach_remote_inner(remote_id, role, true)
     }
 
     /// Replaces any existing tracked remote session for `remote_id` in place (used when an agent
@@ -1278,11 +1329,22 @@ impl Sessions {
         remote_id: &str,
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        self.replace_remote_with_role(remote_id, Role::Attach, restored)
+    }
+
+    /// Same as [`Self::replace_remote`], subscribing with an explicit [`Role`] ([`Role::Attach`]
+    /// or [`Role::Watch`]).
+    pub fn replace_remote_with_role(
+        &mut self,
+        remote_id: &str,
+        role: Role,
+        restored: bool,
+    ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
         self.live.remove(remote_id);
         self.remote.pending_attaches.retain(|p| p.id != remote_id);
         self.remote.in_flight_attaches.remove(remote_id);
         self.remote.in_flight_resubs.remove(remote_id);
-        self.attach_remote_inner(remote_id, restored)
+        self.attach_remote_inner(remote_id, role, restored)
     }
 
     /// Clears any stale detach marker for extra-namespace terminal `id` (used when an explicit
@@ -1302,8 +1364,15 @@ impl Sessions {
     fn attach_remote_inner(
         &mut self,
         remote_id: &str,
+        role: Role,
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
+        if role == Role::Own {
+            return Err(RemoteAttachError::BadRequest(
+                "remote mux subscribe only accepts Attach or Watch (call take after attaching to own)"
+                    .into(),
+            ));
+        }
         let Some((host, ns, terminal)) = parse_remote_terminal_id(remote_id) else {
             return Err(RemoteAttachError::BadRequest(format!(
                 "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal>)"
@@ -1327,6 +1396,7 @@ impl Sessions {
             host: host.to_owned(),
             ns: ns.to_owned(),
             terminal: terminal.to_owned(),
+            role,
             restored,
             notified_bus_down: false,
         };
@@ -1347,6 +1417,7 @@ impl Sessions {
             .iter_mut()
             .find(|p| p.id == remote_id)
         {
+            existing.role = role;
             existing.restored = existing.restored && restored;
             existing.notified_bus_down = false;
         } else {
@@ -1426,7 +1497,13 @@ impl Sessions {
             }
         }
         let origin = self.live.get(id).map(|t| t.origin.clone());
-        if let Some(SessionOrigin::Remote { host, ns, terminal }) = origin {
+        if let Some(SessionOrigin::Remote {
+            host,
+            ns,
+            terminal,
+            requested_role,
+        }) = origin
+        {
             let is_lost = self
                 .live
                 .get(id)
@@ -1453,7 +1530,7 @@ impl Sessions {
                     };
                     tracked.session.set_conn_state_and_clear(recon);
                 }
-                self.enqueue_mux_resub(id.to_owned(), host, ns, terminal);
+                self.enqueue_mux_resub(id.to_owned(), host, ns, terminal, requested_role);
                 (self.wake)();
                 return;
             }
@@ -1464,7 +1541,14 @@ impl Sessions {
             return;
         }
         if origin.is_none() && wall_core::conn::is_remote_terminal_id(id) {
-            match self.attach_remote_restored(id) {
+            let role = self
+                .remote
+                .pending_attaches
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.role)
+                .unwrap_or(Role::Attach);
+            match self.attach_remote_restored_with_role(id, role) {
                 Ok(RemoteAttachOutcome::Pending) => {}
                 Ok(RemoteAttachOutcome::Attached {
                     cols,
@@ -1575,7 +1659,9 @@ impl Sessions {
                         }
                     }
                 }
-                SessionOrigin::Remote { host, ns, terminal } => {
+                SessionOrigin::Remote {
+                    host, ns, terminal, ..
+                } => {
                     if ns == "agents" {
                         if let Some(agent_name) =
                             terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
@@ -2683,6 +2769,7 @@ impl Sessions {
                                     host: req.host,
                                     ns: req.ns,
                                     terminal: req.terminal,
+                                    requested_role: req.role,
                                 },
                             );
                             let early_title = (!tracked.session.osc_title().is_empty())
@@ -2742,6 +2829,7 @@ impl Sessions {
                                     host: req.host,
                                     ns: req.ns,
                                     terminal: req.terminal,
+                                    requested_role: req.role,
                                 },
                             );
                             if let Some((
@@ -2895,20 +2983,27 @@ impl Sessions {
         if let Some(new_hub) = arrived_mux {
             self.remote.seen_dial_fail_gen = self.remote.dial_fail_gen.load(Ordering::Acquire);
             self.install_remote_hub(new_hub);
-            let to_resub: Vec<(String, String, String, String)> = self
+            let to_resub: Vec<(String, String, String, String, Role)> = self
                 .live
                 .iter()
                 .filter_map(|(id, t)| match &t.origin {
-                    SessionOrigin::Remote { host, ns, terminal }
-                        if !t.session.conn_state().is_ended() =>
-                    {
-                        Some((id.clone(), host.clone(), ns.clone(), terminal.clone()))
-                    }
+                    SessionOrigin::Remote {
+                        host,
+                        ns,
+                        terminal,
+                        requested_role,
+                    } if !t.session.conn_state().is_ended() => Some((
+                        id.clone(),
+                        host.clone(),
+                        ns.clone(),
+                        terminal.clone(),
+                        *requested_role,
+                    )),
                     _ => None,
                 })
                 .collect();
-            for (id, host, ns, terminal) in to_resub {
-                self.enqueue_mux_resub(id, host, ns, terminal);
+            for (id, host, ns, terminal, requested_role) in to_resub {
+                self.enqueue_mux_resub(id, host, ns, terminal, requested_role);
             }
 
             let pending = std::mem::take(&mut self.remote.pending_attaches);
