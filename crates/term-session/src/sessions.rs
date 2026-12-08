@@ -241,6 +241,15 @@ struct ExtraNamespace {
     boot_saved_wall_ids: Option<BTreeSet<String>>,
 }
 
+fn extra_namespace_spec(role_name: &str, target: &Target) -> String {
+    match target {
+        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } if ns != role_name => {
+            format!("{role_name}={ns}")
+        }
+        _ => role_name.to_owned(),
+    }
+}
+
 /// Maps an extra namespace name and its raw `g3d-termd` terminal id onto a collision-free canvas
 /// terminal id (`gx-<name>` for `rmuxai` `agent-<name>` sessions in namespace `"agents"`, else
 /// `<ns>/<id>`).
@@ -467,9 +476,13 @@ impl Sessions {
             .any(|e| e.name == name && e.hub.is_some())
     }
 
-    /// Names of all currently configured extra namespaces, in attachment order.
+    /// Canonical extra namespace specs (`"name"` or `"role=namespace"`) currently configured, in
+    /// attachment order.
     pub fn extra_namespaces(&self) -> Vec<String> {
-        self.extras.iter().map(|e| e.name.clone()).collect()
+        self.extras
+            .iter()
+            .map(|e| extra_namespace_spec(&e.name, &e.target))
+            .collect()
     }
 
     /// Passively attach an extra namespace (`name` or `role=namespace`) at runtime without

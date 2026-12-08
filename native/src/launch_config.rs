@@ -224,6 +224,81 @@ impl LaunchConfig {
         load_layered_or_default(None).launch
     }
 
+    /// Fold legacy top-level keys that mirror `[wall]`, `[lod]`, `[agent_cards]`, or
+    /// `[glyph_scene]` entries into `self.settings` for THIS single file so higher-precedence
+    /// files always win across [`Self::merge_over`] regardless of whether either file used legacy
+    /// top-level syntax or `[section]` table syntax. Within one file, a legacy top-level key
+    /// still takes precedence over its `[section]` counterpart.
+    pub(crate) fn normalize_section_aliases(&mut self) {
+        let mut insert_sec = |section: &str, key: &str, value: toml::Value| {
+            let entry = self
+                .settings
+                .entry(section.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(tbl) = entry {
+                tbl.insert(key.to_owned(), value);
+            }
+        };
+        if let Some(ns) = self.wall_ns.take() {
+            let trimmed = ns.trim();
+            if !trimmed.is_empty() {
+                insert_sec("wall", "namespace", toml::Value::String(trimmed.to_owned()));
+            }
+        }
+        if let Some(extra) = self.wall_extra_ns.take() {
+            let arr = extra.into_iter().map(toml::Value::String).collect();
+            insert_sec("wall", "extra_namespaces", toml::Value::Array(arr));
+        }
+        if let Some(hosts) = self.agent_hosts.take() {
+            insert_sec("wall", "agent_hosts", toml::Value::String(hosts));
+        }
+        if let Some(sheet) = self.emoji_sheet.take() {
+            insert_sec(
+                "wall",
+                "emoji_sheet",
+                toml::Value::String(sheet.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(n) = self.deck_window_limit.take() {
+            insert_sec(
+                "agent_cards",
+                "deck_window_limit",
+                toml::Value::Integer(n as i64),
+            );
+        }
+        if let Some(n) = self.desk_revision_limit.take() {
+            insert_sec(
+                "agent_cards",
+                "desk_revision_limit",
+                toml::Value::Integer(n as i64),
+            );
+        }
+        if let Some(n) = self.max_file_stacks.take() {
+            insert_sec(
+                "agent_cards",
+                "max_file_stacks",
+                toml::Value::Integer(n as i64),
+            );
+        }
+        // Keep `show_glyphs_px`, `text_detail_px`, and `file_bg_color` populated on `self` when
+        // explicitly set top-level in the winning file (for 3D scene `Cli` option propagation),
+        // while also mirroring them into `[lod]` / `[glyph_scene]` so layered precedence works
+        // cleanly against `[lod]` / `[glyph_scene]` tables in a higher-precedence file.
+        if let Some(px) = self.show_glyphs_px {
+            insert_sec("lod", "show_glyphs_px", toml::Value::Float(f64::from(px)));
+        }
+        if let Some(px) = self.text_detail_px {
+            insert_sec("lod", "text_detail_px", toml::Value::Float(f64::from(px)));
+        }
+        if let Some(bg) = self.file_bg_color {
+            let arr = bg
+                .into_iter()
+                .map(|c| toml::Value::Float(f64::from(c)))
+                .collect();
+            insert_sec("glyph_scene", "file_bg_color", toml::Value::Array(arr));
+        }
+    }
+
     /// Overlay higher-precedence `over` onto `self`: any `Some` scalar field in `over` replaces
     /// `self`'s field, and `[section]` tables deep-merge key by key.
     pub fn merge_over(&mut self, over: Self) {
@@ -233,6 +308,21 @@ impl LaunchConfig {
                     self.$field = over.$field;
                 }
             };
+        }
+        let over_has = |sec: &str, key: &str| {
+            over.settings
+                .get(sec)
+                .and_then(|v| v.as_table())
+                .is_some_and(|t| t.contains_key(key))
+        };
+        if over.file_bg_color.is_none() && over_has("glyph_scene", "file_bg_color") {
+            self.file_bg_color = None;
+        }
+        if over.show_glyphs_px.is_none() && over_has("lod", "show_glyphs_px") {
+            self.show_glyphs_px = None;
+        }
+        if over.text_detail_px.is_none() && over_has("lod", "text_detail_px") {
+            self.text_detail_px = None;
         }
         take_if_some!(file_backgrounds);
         take_if_some!(file_bg_color);
@@ -365,7 +455,8 @@ pub fn load_layered_from_paths(
     if let Some(up) = user_path {
         watch_paths.push(up.to_path_buf());
         if !same_path && up.is_file() {
-            let user_cfg = LaunchConfig::from_file(up)?;
+            let mut user_cfg = LaunchConfig::from_file(up)?;
+            user_cfg.normalize_section_aliases();
             merged.merge_over(user_cfg);
         }
     }
@@ -375,7 +466,8 @@ pub fn load_layered_from_paths(
             watch_paths.push(lp.to_path_buf());
         }
         if require_launch_exists || lp.is_file() {
-            let launch_cfg = LaunchConfig::from_file(lp)?;
+            let mut launch_cfg = LaunchConfig::from_file(lp)?;
+            launch_cfg.normalize_section_aliases();
             merged.merge_over(launch_cfg);
         }
     }
@@ -1008,6 +1100,63 @@ snap = true
         let loaded_empty = load_layered_from_paths(None, Some(&empty_extra), true).unwrap();
         assert!(loaded_empty.extra_namespaces_explicit);
         assert!(loaded_empty.runtime.extra_namespaces.is_empty());
+
+        // Legacy top-level keys in lower-precedence user `config.toml` MUST NOT beat
+        // `[wall]` / `[lod]` / `[agent_cards]` tables in higher-precedence `launch_config.toml`.
+        let legacy_user = dir.join("legacy-user.toml");
+        let section_launch = dir.join("section-launch.toml");
+        std::fs::write(
+            &legacy_user,
+            r#"
+wall_ns = "legacy-ns"
+wall_extra_ns = ["ops"]
+agent_hosts = "h1"
+emoji_sheet = "/legacy/emoji.bin"
+show_glyphs_px = 4.0
+text_detail_px = 18.0
+deck_window_limit = 5
+desk_revision_limit = 6
+max_file_stacks = 7
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &section_launch,
+            r#"
+[wall]
+namespace = "proj-ns"
+extra_namespaces = ["work"]
+agent_hosts = "all"
+emoji_sheet = "/proj/emoji.bin"
+
+[lod]
+show_glyphs_px = 1.5
+text_detail_px = 9.0
+
+[agent_cards]
+deck_window_limit = 12
+desk_revision_limit = 13
+max_file_stacks = 14
+"#,
+        )
+        .unwrap();
+        let layered =
+            load_layered_from_paths(Some(&legacy_user), Some(&section_launch), true).unwrap();
+        assert_eq!(layered.runtime.namespace, "proj-ns");
+        assert_eq!(layered.runtime.extra_namespaces, vec!["work"]);
+        assert_eq!(layered.runtime.agent_hosts.as_deref(), Some("all"));
+        assert_eq!(
+            layered.runtime.emoji_sheet.as_deref(),
+            Some("/proj/emoji.bin")
+        );
+        assert_eq!(layered.runtime.style.show_glyphs_px, 1.5);
+        assert_eq!(layered.settings.lod.show_glyphs_px, 1.5);
+        assert_eq!(layered.settings.lod.text_detail_px, 9.0);
+        assert_eq!(layered.launch.show_glyphs_px, None);
+        assert_eq!(layered.launch.text_detail_px, None);
+        assert_eq!(layered.settings.agent_cards.deck_window_limit, 12);
+        assert_eq!(layered.settings.agent_cards.desk_revision_limit, 13);
+        assert_eq!(layered.settings.agent_cards.max_file_stacks, 14);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

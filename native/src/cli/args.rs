@@ -414,6 +414,7 @@ pub(crate) fn parse_cli_from_with_user_config(
         namespace: typed("wall_ns"),
         extra_namespaces: typed("wall_extra_ns"),
         emoji_sheet: typed("emoji_sheet"),
+        show_glyphs_px: typed("show_glyphs_px"),
     };
     cli.wall_extra_ns_explicit = cli.wall_cli_overrides.extra_namespaces;
 
@@ -456,6 +457,11 @@ pub(crate) fn parse_cli_from_with_user_config(
         cli.wall_extra_ns_explicit |= loaded.extra_namespaces_explicit;
         cli.wall_reload_source = Some((user_path, launch_path, require_launch));
         merge_launch_config(&mut cli, &matches, &loaded);
+    }
+    if cli.wall_cli_overrides.show_glyphs_px {
+        if let Some(px) = cli.show_glyphs_px {
+            cli.wall_runtime.style.show_glyphs_px = px;
+        }
     }
 
     // After the launch config: building an op can read a setting (a recolor

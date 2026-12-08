@@ -63,21 +63,35 @@ pub fn default_extra_namespaces(primary_ns: &str) -> Vec<String> {
 }
 
 /// Normalize an explicit list of extra namespaces against `primary_ns`:
-/// trims whitespace, drops empty entries and `"none"` (case-insensitive), omits
-/// `primary_ns` itself, and deduplicates while preserving order.
+/// trims whitespace (including around `role=namespace`), collapses `role=role` onto `role`,
+/// drops empty entries and `"none"` (case-insensitive), omits any entry targeting `primary_ns`
+/// itself, and deduplicates while preserving order.
 pub fn normalize_extra_namespaces(raw: &[String], primary_ns: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for entry in raw {
-        let name = entry.trim();
-        if name.is_empty()
-            || name.eq_ignore_ascii_case("none")
-            || name == primary_ns
-            || !seen.insert(name.to_owned())
-        {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
             continue;
         }
-        out.push(name.to_owned());
+        let (role_name, target_ns) = match trimmed.split_once('=') {
+            Some((role, ns)) if !role.trim().is_empty() && !ns.trim().is_empty() => {
+                (role.trim(), ns.trim())
+            }
+            _ => (trimmed, trimmed),
+        };
+        if target_ns == primary_ns {
+            continue;
+        }
+        let canonical = if role_name == target_ns {
+            role_name.to_owned()
+        } else {
+            format!("{role_name}={target_ns}")
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        out.push(canonical);
     }
     out
 }
@@ -263,6 +277,7 @@ pub struct WallCliOverrides {
     pub namespace: bool,
     pub extra_namespaces: bool,
     pub emoji_sheet: bool,
+    pub show_glyphs_px: bool,
 }
 
 /// Pure diff between two [`WallRuntimeConfig`] snapshots, split into live-applicable
@@ -404,8 +419,12 @@ pub fn diff_live_config(
         delta.agent_hosts_changed = Some(next_hosts);
     }
 
-    // Live: renderer style (colours, borders, cursor, LOD).
-    if prev.style != next.style {
+    // Live: renderer style (colours, borders, cursor, LOD). Respect `--show-glyphs-px` CLI pin.
+    let mut next_style = next.style.clone();
+    if cli.show_glyphs_px {
+        next_style.show_glyphs_px = prev.style.show_glyphs_px;
+    }
+    if prev.style != next_style {
         delta.style_changed = true;
     }
 
@@ -473,10 +492,13 @@ mod tests {
                     "rs-wall".to_owned(),
                     "agents".to_owned(),
                     "NONE".to_owned(),
+                    " agents = agents-dev ".to_owned(),
+                    "dup=dup".to_owned(),
+                    "other=rs-wall".to_owned(),
                 ]),
                 "rs-wall",
             ),
-            vec!["agents", "work"]
+            vec!["agents", "work", "agents=agents-dev", "dup"]
         );
     }
 
@@ -544,7 +566,8 @@ mod tests {
             .summary()
             .contains("restart needed for: namespace, agent_binary"));
 
-        // With CLI overrides on `namespace` and `extra_namespaces`: neither is touched.
+        // With CLI overrides on `namespace`, `extra_namespaces`, and `show_glyphs_px`:
+        // neither is touched, and a show_glyphs_px-only edit does not trigger style_changed.
         let pinned = diff_live_config(
             &prev,
             &next,
@@ -552,11 +575,24 @@ mod tests {
                 namespace: true,
                 extra_namespaces: true,
                 emoji_sheet: false,
+                show_glyphs_px: true,
             },
         );
         assert!(pinned.extra_namespaces_attach.is_empty());
         assert!(pinned.extra_namespaces_detach.is_empty());
         assert_eq!(pinned.restart_required, vec!["agent_binary"]);
+
+        let mut lod_only = prev.clone();
+        lod_only.style.show_glyphs_px = 4.5;
+        let lod_pinned = diff_live_config(
+            &prev,
+            &lod_only,
+            &WallCliOverrides {
+                show_glyphs_px: true,
+                ..WallCliOverrides::default()
+            },
+        );
+        assert!(lod_pinned.is_empty());
     }
 
     #[test]

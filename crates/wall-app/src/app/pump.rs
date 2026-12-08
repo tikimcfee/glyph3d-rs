@@ -935,7 +935,10 @@ impl App {
 
     /// Diff `next` against [`Self::runtime_config`] and live-apply knobs, style, extra namespaces,
     /// and `agent_hosts` while reporting any restart-required setting changes.
-    fn apply_live_config(&mut self, next: wall_core::live_config::WallRuntimeConfig) -> bool {
+    fn apply_live_config(&mut self, mut next: wall_core::live_config::WallRuntimeConfig) -> bool {
+        if self.cli_overrides.show_glyphs_px {
+            next.style.show_glyphs_px = self.runtime_config.style.show_glyphs_px;
+        }
         let delta = wall_core::live_config::diff_live_config(
             &self.runtime_config,
             &next,

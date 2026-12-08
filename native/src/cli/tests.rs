@@ -1430,6 +1430,8 @@ max_file_stacks = 17
             "ops,agents",
             "--emoji-sheet",
             "/cli/emoji.bin",
+            "--show-glyphs-px",
+            "3.25",
             "--deck-window-limit",
             "7",
         ])
@@ -1441,8 +1443,10 @@ max_file_stacks = 17
             namespace: true,
             extra_namespaces: true,
             emoji_sheet: true,
+            show_glyphs_px: true,
         }
     );
+    assert_eq!(cli2.wall_runtime.style.show_glyphs_px, 3.25);
     assert_eq!(cli2.deck_window_limit, 7);
     assert_eq!(cli2.desk_revision_limit, 11);
     match cli2.action() {

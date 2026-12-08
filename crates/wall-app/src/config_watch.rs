@@ -197,12 +197,33 @@ mod unix {
     // ── Linux (`inotify` + `poll`) ───────────────────────────────────────────
 
     #[cfg(target_os = "linux")]
+    fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| (m.dev(), m.ino()))
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FileWatch {
+        path: PathBuf,
+        wd: libc::c_int,
+        dev_ino: Option<(u64, u64)>,
+    }
+
+    #[cfg(target_os = "linux")]
     struct Backend {
         inotify_fd: OwnedFd,
         stop_rd: OwnedFd,
         targets: Vec<(PathBuf, PathBuf, Option<Vec<u8>>)>, // (file_path, target_dir, file_name)
+        /// Canonical symlink-target parents `(canon_dir, canon_name)` when a watched path is a
+        /// symlink pointing outside its own parent directory.
+        canon_targets: Vec<(PathBuf, Option<Vec<u8>>)>,
         dir_watches: Vec<(PathBuf, libc::c_int)>,
-        file_watches: Vec<(PathBuf, libc::c_int)>,
+        /// Tracked with `(dev, ino)` so an atomic replace of a symlinked target while another
+        /// process holds the old inode open is detected and re-armed onto the new inode.
+        file_watches: Vec<FileWatch>,
     }
 
     #[cfg(target_os = "linux")]
@@ -227,6 +248,7 @@ mod unix {
                 inotify_fd,
                 stop_rd,
                 targets,
+                canon_targets: Vec::new(),
                 dir_watches: Vec::new(),
                 file_watches: Vec::new(),
             })
@@ -261,10 +283,22 @@ mod unix {
 
             let mut want_dirs: Vec<PathBuf> = Vec::new();
             let mut want_files: Vec<PathBuf> = Vec::new();
+            self.canon_targets.clear();
             for (file_path, target_dir, _) in &self.targets {
                 let dir = nearest_existing_dir(target_dir);
                 if !want_dirs.contains(&dir) {
                     want_dirs.push(dir);
+                }
+                if let Ok(canon) = std::fs::canonicalize(file_path) {
+                    if canon != *file_path {
+                        let canon_dir = target_dir_of(&canon);
+                        let canon_name = canon.file_name().map(|n| n.as_bytes().to_vec());
+                        let watch_dir = nearest_existing_dir(&canon_dir);
+                        if !want_dirs.contains(&watch_dir) {
+                            want_dirs.push(watch_dir);
+                        }
+                        self.canon_targets.push((canon_dir, canon_name));
+                    }
                 }
                 if file_path.is_file() && !want_files.contains(file_path) {
                     want_files.push(file_path.clone());
@@ -288,17 +322,23 @@ mod unix {
             }
 
             let old_files = std::mem::take(&mut self.file_watches);
-            for (path, wd) in old_files {
-                if want_files.contains(&path) && path.is_file() {
-                    self.file_watches.push((path, wd));
+            for fw in old_files {
+                let cur_id = file_dev_ino(&fw.path);
+                if want_files.contains(&fw.path) && cur_id.is_some() && cur_id == fw.dev_ino {
+                    self.file_watches.push(fw);
                 } else {
-                    self.rm_watch(wd);
+                    self.rm_watch(fw.wd);
                 }
             }
             for file in want_files {
-                if !self.file_watches.iter().any(|(p, _)| p == &file) {
+                if !self.file_watches.iter().any(|fw| fw.path == file) {
+                    let dev_ino = file_dev_ino(&file);
                     if let Some(wd) = self.add_watch(&file, FILE_MASK) {
-                        self.file_watches.push((file, wd));
+                        self.file_watches.push(FileWatch {
+                            path: file,
+                            wd,
+                            dev_ino,
+                        });
                     }
                 }
             }
@@ -389,14 +429,15 @@ mod unix {
                         invalidated_wds.push(ev.wd);
                         relevant = true;
                     } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0
-                        || self.file_watches.iter().any(|(_, wd)| *wd == ev.wd)
+                        || self.file_watches.iter().any(|fw| fw.wd == ev.wd)
                     {
                         relevant = true;
                     } else if let Some((dir_path, _)) =
                         self.dir_watches.iter().find(|(_, wd)| *wd == ev.wd)
                     {
-                        // Check if this directory is an exact parent of any target file (filter by
-                        // filename) or an ancestor waiting for a missing subdirectory to appear.
+                        // Check if this directory is an exact parent of any target (or canonical
+                        // symlink target) file to filter by filename, or an ancestor waiting for a
+                        // missing subdirectory to appear.
                         let mut matched_exact_parent = false;
                         for (_, target_dir, target_name) in &self.targets {
                             if target_dir == dir_path {
@@ -405,6 +446,18 @@ mod unix {
                                     relevant = true;
                                 }
                             } else if target_dir.starts_with(dir_path)
+                                && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
+                            {
+                                relevant = true;
+                            }
+                        }
+                        for (canon_dir, canon_name) in &self.canon_targets {
+                            if canon_dir == dir_path {
+                                matched_exact_parent = true;
+                                if !name.is_empty() && canon_name.as_deref() == Some(name) {
+                                    relevant = true;
+                                }
+                            } else if canon_dir.starts_with(dir_path)
                                 && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
                             {
                                 relevant = true;
@@ -422,7 +475,7 @@ mod unix {
                 self.dir_watches
                     .retain(|(_, wd)| !invalidated_wds.contains(wd));
                 self.file_watches
-                    .retain(|(_, wd)| !invalidated_wds.contains(wd));
+                    .retain(|fw| !invalidated_wds.contains(&fw.wd));
             }
             relevant
         }
@@ -710,6 +763,49 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("edit after late creation should wake watcher");
 
+        drop(watcher);
+    }
+
+    #[test]
+    fn config_watcher_rearms_on_symlink_atomic_replace_while_old_inode_is_held_open() {
+        let dir = Scratch::new("symlink");
+        let dotfiles = dir.0.join("dotfiles");
+        let cfg_dir = dir.0.join("cfg");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let real_cfg = dotfiles.join("config.toml");
+        let link_cfg = cfg_dir.join("config.toml");
+        fs::write(&real_cfg, "[wall]\nagent_teams = true\n").unwrap();
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = ConfigWatcher::start(
+            vec![link_cfg.clone()],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("config watcher should start on symlinked config");
+
+        // Hold an open file descriptor on the original target inode so Linux keeps the old inode
+        // alive across atomic rename (`IN_ATTRIB` rather than `IN_DELETE_SELF`/`IN_IGNORED`).
+        let _held_old_inode = fs::File::open(&real_cfg).unwrap();
+
+        // 1. Atomic replace of symlink target triggers reload AND re-arms onto the new inode.
+        let staged1 = dotfiles.join(".config.toml.tmp1");
+        fs::write(&staged1, "[wall]\nagent_teams = false\n").unwrap();
+        fs::rename(&staged1, &real_cfg).unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first atomic replace of symlink target must wake watcher");
+
+        // 2. Subsequent in-place edit on the NEW inode MUST still wake the watcher while the first
+        //    old inode is still held open!
+        fs::write(&real_cfg, "[wall]\ngroup_nest_depth = 6\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("subsequent edit on replaced symlink target must still wake watcher");
+
+        drop(_held_old_inode);
         drop(watcher);
     }
 }
