@@ -827,6 +827,24 @@ impl TerminalSession {
                 .published
                 .lock()
                 .expect("published mutex poisoned");
+            // If this resubscribed session has already reached `Live` at a different generation
+            // (or ended / lost), the carried lease is already stale: drop it immediately rather
+            // than exposing a transient stale `cached_lease` before the worker wakes.
+            let already_stale = match &slot.meta.conn_state {
+                PanelConnState::Live { generation, .. } => {
+                    *generation > 0 && *generation != lease.generation
+                }
+                PanelConnState::Lost { .. } | PanelConnState::Ended { .. } => true,
+                PanelConnState::Reconnecting { .. } => false,
+            };
+            if already_stale {
+                if slot.meta.cached_lease.take().is_some() {
+                    slot.meta.meta_gen += 1;
+                }
+                self.meta = slot.meta.clone();
+                self.seen_meta_gen = slot.meta.meta_gen;
+                return;
+            }
             slot.meta.cached_lease = Some(lease.clone());
             slot.meta.meta_gen += 1;
             self.seen_meta_gen = slot.meta.meta_gen;
