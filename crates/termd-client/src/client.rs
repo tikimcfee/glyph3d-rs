@@ -369,6 +369,9 @@ enum PendingEffect {
         cols: u16,
         rows: u16,
     },
+    Repaint {
+        handle: u32,
+    },
     StatusFollow {
         interval_ms: Option<u64>,
     },
@@ -380,6 +383,10 @@ struct WireReply {
     /// Reader-thread monotonic wire sequence stamped when this `REPLY` was routed (`0` when
     /// synthesized locally on disconnect without a wire reply).
     seq: u64,
+    /// For [`PendingEffect::Repaint`], the handle's wire-ordered `link_live` flag sampled inside
+    /// the reader thread when this `REPLY` arrived (before any following `EVENT link` frame in
+    /// the same read batch can flip it).
+    link_live: bool,
 }
 
 struct PendingReq {
@@ -846,10 +853,22 @@ impl TermdHandle {
 
     /// Requests a fresh `REPAINT` frame on `handle` (`mode: "raw"` subscriptions only).
     pub fn repaint(&self, handle: u32) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Repaint {
-            handle,
-            history_rows: None,
-        })?;
+        self.repaint_with_link_live(handle).map_err(|(err, _)| err)
+    }
+
+    /// Same as [`Self::repaint`], also returning the handle's wire-ordered `link_live` flag
+    /// sampled inside the reader thread at the exact moment `REPLY` was routed (before any
+    /// following `EVENT link` frame in the same read batch can flip it).
+    pub fn repaint_with_link_live(&self, handle: u32) -> Result<(), (Error, bool)> {
+        let (_reply, _seq, _live): (EmptyReply, u64, bool) = self
+            .request_with_effect_meta(
+                WireOp::Repaint {
+                    handle,
+                    history_rows: None,
+                },
+                PendingEffect::Repaint { handle },
+            )
+            .map_err(|(err, _seq, live)| (err, live))?;
         Ok(())
     }
 
@@ -1143,10 +1162,20 @@ impl TermdHandle {
         op: WireOp<'_>,
         effect: PendingEffect,
     ) -> Result<(T, u64), (Error, u64)> {
+        self.request_with_effect_meta(op, effect)
+            .map(|(val, seq, _)| (val, seq))
+            .map_err(|(err, seq, _)| (err, seq))
+    }
+
+    fn request_with_effect_meta<T: DeserializeOwned>(
+        &self,
+        op: WireOp<'_>,
+        effect: PendingEffect,
+    ) -> Result<(T, u64, bool), (Error, u64, bool)> {
         let op_name = op.name();
         let timeout = self.shared.request_timeout();
         let start = Instant::now();
-        self.wait_until_writable().map_err(|e| (e, 0))?;
+        self.wait_until_writable().map_err(|e| (e, 0, false))?;
 
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let wire_bytes = frame::encode_json(ty::REQUEST, 0, &WireRequest { req, op });
@@ -1161,6 +1190,7 @@ impl TermdHandle {
                     ),
                 )),
                 0,
+                false,
             ));
         }
 
@@ -1168,7 +1198,7 @@ impl TermdHandle {
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
-                return Err((fatal.to_error(), 0));
+                return Err((fatal.to_error(), 0, false));
             }
             state.pending.insert(
                 req,
@@ -1196,21 +1226,30 @@ impl TermdHandle {
                 (state.pending.remove(&req).is_some(), state.fatal.clone())
             };
             if !removed {
-                if let Ok(WireReply { res, seq }) = reply_rx.try_recv() {
+                if let Ok(WireReply {
+                    res,
+                    seq,
+                    link_live,
+                }) = reply_rx.try_recv()
+                {
                     return match res {
                         Ok(payload) => serde_json::from_slice(&payload)
-                            .map(|val| (val, seq))
+                            .map(|val| (val, seq, link_live))
                             .map_err(|err| {
-                                (Error::Protocol(format!("{op_name} reply: {err}")), seq)
+                                (
+                                    Error::Protocol(format!("{op_name} reply: {err}")),
+                                    seq,
+                                    link_live,
+                                )
                             }),
-                        Err(err) => Err((err, seq)),
+                        Err(err) => Err((err, seq, link_live)),
                     };
                 }
             }
             if let Some(fatal) = fatal {
-                return Err((fatal.to_error(), 0));
+                return Err((fatal.to_error(), 0, false));
             }
-            return Err((Error::Io(io_err), 0));
+            return Err((Error::Io(io_err), 0, false));
         }
 
         let remaining = timeout
@@ -1220,10 +1259,21 @@ impl TermdHandle {
             Ok(WireReply {
                 res: Ok(payload),
                 seq,
+                link_live,
             }) => serde_json::from_slice(&payload)
-                .map(|val| (val, seq))
-                .map_err(|err| (Error::Protocol(format!("{op_name} reply: {err}")), seq)),
-            Ok(WireReply { res: Err(err), seq }) => Err((err, seq)),
+                .map(|val| (val, seq, link_live))
+                .map_err(|err| {
+                    (
+                        Error::Protocol(format!("{op_name} reply: {err}")),
+                        seq,
+                        link_live,
+                    )
+                }),
+            Ok(WireReply {
+                res: Err(err),
+                seq,
+                link_live,
+            }) => Err((err, seq, link_live)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                 state.pending.remove(&req);
@@ -1233,9 +1283,10 @@ impl TermdHandle {
                         timeout,
                     },
                     0,
+                    false,
                 ))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err((self.disconnected_err(), 0)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err((self.disconnected_err(), 0, false)),
         }
     }
 }
@@ -2010,6 +2061,7 @@ fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, messag
                 message: message.to_owned(),
             }),
             seq: 0,
+            link_live: false,
         });
     }
 }
@@ -2039,6 +2091,7 @@ fn fail_all_pending(
                 message: message.to_owned(),
             }),
             seq: 0,
+            link_live: false,
         });
     }
     shared.conn_cv.notify_all();
@@ -2405,7 +2458,7 @@ fn apply_pending_effect(
     effect: PendingEffect,
     outcome: &Result<Vec<u8>, Error>,
     wire_seq: u64,
-) {
+) -> bool {
     match effect {
         PendingEffect::None => {}
         PendingEffect::Subscribe {
@@ -2553,6 +2606,10 @@ fn apply_pending_effect(
             }
             Err(_) => {}
         },
+        PendingEffect::Repaint { handle } => {
+            let table = shared.subs.lock().expect("subs mutex poisoned");
+            return table.by_handle.get(&handle).is_some_and(|t| t.link_live);
+        }
         PendingEffect::StatusFollow { interval_ms } => {
             if outcome.is_ok() {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
@@ -2566,6 +2623,7 @@ fn apply_pending_effect(
             }
         }
     }
+    false
 }
 
 /// Routes a single decoded frame; returns `false` only if the host dropped its [`Event`] receiver.
@@ -2592,8 +2650,12 @@ fn route_frame(
                         Err(Error::Wire(wire_err))
                     };
                     let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
-                    apply_pending_effect(shared, pending.effect, &outcome, seq);
-                    let _ = pending.tx.send(WireReply { res: outcome, seq });
+                    let link_live = apply_pending_effect(shared, pending.effect, &outcome, seq);
+                    let _ = pending.tx.send(WireReply {
+                        res: outcome,
+                        seq,
+                        link_live,
+                    });
                 }
             }
             true
@@ -5171,6 +5233,148 @@ mod tests {
             }
         }
         client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn repaint_with_link_live_samples_non_live_before_same_batch_link_live() {
+        let scratch = ScratchDir::new("repaint-link-live");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+            let welcome = Welcome {
+                proto: [1, 10],
+                daemon: "mock-mux/1.10".into(),
+                engine: "mux".into(),
+                ns: Some("mux".into()),
+                pid: Some(1),
+                features: vec!["mux".into(), "take".into(), "release".into()],
+                max_frame: 65536,
+                instance: Some("inst-mux".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                .unwrap();
+
+            while let Some(f) = read_raw_frame(&mut s, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let reply = serde_json::json!({
+                            "req": req,
+                            "ok": true,
+                            "handle": 7,
+                            "role": "attach",
+                            "cols": 80,
+                            "rows": 24,
+                            "seq": 1,
+                        });
+                        let mut burst = frame::encode_json(ty::REPLY, 0, &reply);
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            7,
+                            &serde_json::json!({
+                                "ev": "link",
+                                "state": "live",
+                                "host": "peer-a",
+                                "ns": "rs-wall",
+                                "terminal": "t1",
+                                "generation": 1,
+                            }),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    }
+                    Some("repaint") => {
+                        // Send `EVENT link reconnecting`, `REPLY unavailable`, AND `EVENT link
+                        // live` in a single write so the reader thread flips `link_live` back to
+                        // `true` right after routing `REPLY`.
+                        let mut burst = frame::encode_json(
+                            ty::EVENT,
+                            7,
+                            &serde_json::json!({
+                                "ev": "link",
+                                "state": "reconnecting",
+                                "reason": "host_offline",
+                                "host": "peer-a",
+                                "ns": "rs-wall",
+                                "terminal": "t1",
+                            }),
+                        );
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req,
+                                "ok": false,
+                                "error": {
+                                    "code": "unavailable",
+                                    "message": "terminal handle is not live",
+                                },
+                            }),
+                        ));
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            7,
+                            &serde_json::json!({
+                                "ev": "link",
+                                "state": "live",
+                                "host": "peer-a",
+                                "ns": "rs-wall",
+                                "terminal": "t1",
+                                "generation": 1,
+                            }),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    }
+                    _ => {
+                        let reply = serde_json::json!({ "req": req, "ok": true });
+                        s.write_all(&frame::encode_json(ty::REPLY, 0, &reply))
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "test", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe("peer-a/rs-wall/t1", Role::Attach, None, 0)
+            .unwrap();
+        let (err, link_live_at_reply) = client
+            .repaint_with_link_live(sub.handle)
+            .expect_err("expected unavailable error");
+        assert!(err.is_code(code::UNAVAILABLE), "unexpected error: {err:?}");
+        assert!(
+            !link_live_at_reply,
+            "repaint_with_link_live must capture link_live=false at the wire point of REPLY even when EVENT link live follows in the same write"
+        );
+        // Confirm the following `EVENT link live` actually arrived and flipped current state back
+        // to true (the race that fooled post-return `handle_link_is_live`).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_live_after_reconnecting = false;
+        let mut saw_reconnecting = false;
+        while !saw_live_after_reconnecting {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait for link live after reconnecting");
+            if let Event::Link { link, .. } = client.events().recv_timeout(rem).unwrap() {
+                if matches!(link.state, LinkState::Reconnecting { .. }) {
+                    saw_reconnecting = true;
+                } else if saw_reconnecting && matches!(link.state, LinkState::Live { .. }) {
+                    saw_live_after_reconnecting = true;
+                }
+            }
+        }
+        assert!(client.handle_link_is_live(sub.handle));
         drop(client);
         server.join().unwrap();
     }

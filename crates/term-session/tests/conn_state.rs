@@ -5034,7 +5034,7 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
             let req = v["req"].as_u64().unwrap_or(0);
             match v["op"].as_str() {
                 Some("subscribe") => {
-                    sub_count_srv.fetch_add(1, Ordering::AcqRel);
+                    let sub_n = sub_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
                     handle = 11;
                     send_reply(
                         &mut s,
@@ -5053,7 +5053,7 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
                         }),
                     );
                     send_repaint(&mut s, handle, 80, 24, b"INIT-VISIBLE");
-                    if step_rx.recv().ok() == Some("send_hidden_1") {
+                    if sub_n == 1 && step_rx.recv().ok() == Some("send_hidden_1") {
                         s.write_all(&frame::encode_output(
                             handle,
                             2,
@@ -5091,35 +5091,46 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
                         }
                     } else {
                         // Second repaint races a non-live handle (`EVENT link reconnecting`
-                        // precedes `REPLY unavailable` in wire order, matching `screen_mux`):
-                        // must NOT trigger a resubscribe or latch `repaint_unsupported`; link
-                        // recovery `EVENT link live` + `REPAINT` restores it cleanly.
-                        send_link(
-                            &mut s,
+                        // precedes `REPLY unavailable` in wire order, matching `screen_mux`),
+                        // followed immediately in the SAME write by `EVENT link live` + `REPAINT`:
+                        // must NOT trigger a resubscribe or latch `repaint_unsupported` even if
+                        // the reader thread flips `link_live` back to `true` before the IO worker
+                        // wakes up.
+                        let mut burst = frame::encode_json(
+                            ty::EVENT,
                             handle,
-                            serde_json::json!({
+                            &serde_json::json!({
                                 "ev": "link", "state": "reconnecting", "reason": "host_offline",
                                 "host": "peer-a", "ns": "rs-wall", "terminal": "t1"
                             }),
                         );
-                        s.write_all(&frame::encode_json(
+                        burst.extend_from_slice(&frame::encode_json(
                             ty::REPLY,
                             0,
                             &serde_json::json!({
                                 "req": req, "ok": false,
                                 "error": {"code": "unavailable", "message": "terminal handle is not live"}
                             }),
-                        ))
-                        .unwrap();
-                        send_link(
-                            &mut s,
+                        ));
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
                             handle,
-                            serde_json::json!({
+                            &serde_json::json!({
                                 "ev": "link", "state": "live", "host": "peer-a",
                                 "ns": "rs-wall", "terminal": "t1", "generation": 1
                             }),
-                        );
-                        send_repaint(&mut s, handle, 96, 30, b"RECOVERED-AFTER-UNAVAILABLE");
+                        ));
+                        burst.extend_from_slice(&frame::encode_repaint(
+                            handle,
+                            RepaintHead {
+                                seq: 5,
+                                cols: 96,
+                                rows: 30,
+                                flags: 0,
+                            },
+                            b"RECOVERED-AFTER-UNAVAILABLE",
+                        ));
+                        s.write_all(&burst).unwrap();
                     }
                 }
                 _ => send_reply(&mut s, req, serde_json::json!({})),
@@ -5201,6 +5212,7 @@ fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
     );
 
     drop(sessions);
+    drop(step_tx);
     let _ = mux_server.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();

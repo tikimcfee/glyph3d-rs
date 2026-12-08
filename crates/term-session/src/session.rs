@@ -3200,20 +3200,21 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 inbox,
             } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = termd.repaint(handle) {
+                if let Err((e, link_live_at_reply)) = termd.repaint_with_link_live(handle) {
                     if !id.is_empty() {
                         log::warn!("terminal {id}: repaint was refused: {e}");
                     }
                     if matches!(e, Error::Disconnected { .. }) {
                         continue;
                     }
-                    // `unavailable` after wire-ordered `EVENT link` left `Live` means the handle
-                    // is already non-live: keep skipping and wait for `EVENT link live` +
-                    // `REPAINT`. By contrast, `unavailable` while the handle is still live on the
-                    // wire (transient bus/serving-host error), `failed` (transient error on a live
-                    // handle), `unsupported`/`unknown_op`, or any other wire refusal notifies the
-                    // worker to recover via resubscribe.
-                    if e.is_code(code::UNAVAILABLE) && !termd.handle_link_is_live(handle) {
+                    // `unavailable` after wire-ordered `EVENT link` left `Live` (sampled inside
+                    // the reader thread at the exact `REPLY` frame, before any following `EVENT
+                    // link live` in the same read batch can flip it back) means the handle was
+                    // already non-live: keep skipping and wait for `EVENT link live` + `REPAINT`.
+                    // By contrast, `unavailable` while the handle was still live on the wire,
+                    // `failed` (transient error on a live handle), `unsupported`/`unknown_op`, or
+                    // any other wire refusal notifies the worker to recover via resubscribe.
+                    if e.is_code(code::UNAVAILABLE) && !link_live_at_reply {
                         continue;
                     }
                     if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
