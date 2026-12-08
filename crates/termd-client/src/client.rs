@@ -309,6 +309,11 @@ struct TrackedSub {
     transient: bool,
     lease: Option<String>,
     viewport: Option<Size>,
+    /// Monotonic reader-thread wire sequence of the latest role/ownership transition applied to
+    /// this handle (`Subscribe`, `Take`, `Release`, `Resize(not_owner)`, `EVENT role`, or
+    /// reconnect restore), so callers synchronizing out-of-band state never clobber a newer wire
+    /// event.
+    role_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -365,8 +370,15 @@ enum PendingEffect {
     StatusUnfollow,
 }
 
+struct WireReply {
+    res: Result<Vec<u8>, Error>,
+    /// Reader-thread monotonic wire sequence stamped when this `REPLY` was routed (`0` when
+    /// synthesized locally on disconnect without a wire reply).
+    seq: u64,
+}
+
 struct PendingReq {
-    tx: mpsc::SyncSender<Result<Vec<u8>, Error>>,
+    tx: mpsc::SyncSender<WireReply>,
     effect: PendingEffect,
 }
 
@@ -387,6 +399,7 @@ struct Shared {
     welcome: Mutex<Welcome>,
     max_frame: AtomicU64,
     next_req: AtomicU64,
+    wire_seq: AtomicU64,
     conn: Mutex<ConnState>,
     conn_cv: Condvar,
     subs: Mutex<SubTable>,
@@ -580,7 +593,7 @@ impl TermdHandle {
             return Err(Error::Io(io_err));
         }
 
-        let recv_reply = |rx: mpsc::Receiver<Result<Vec<u8>, Error>>,
+        let recv_reply = |rx: mpsc::Receiver<WireReply>,
                           req: u64,
                           op_name: &'static str|
          -> Result<Vec<u8>, Error> {
@@ -588,8 +601,10 @@ impl TermdHandle {
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_millis(1));
             match rx.recv_timeout(remaining) {
-                Ok(Ok(payload)) => Ok(payload),
-                Ok(Err(err)) => Err(err),
+                Ok(WireReply {
+                    res: Ok(payload), ..
+                }) => Ok(payload),
+                Ok(WireReply { res: Err(err), .. }) => Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                     state.pending.remove(&req);
@@ -695,10 +710,33 @@ impl TermdHandle {
         Ok(reply.role)
     }
 
+    /// Returns the reader-thread monotonic wire sequence of the latest role/ownership transition
+    /// applied to `handle`, or `None` if `handle` is no longer tracked (`Event::Closed` /
+    /// `unsubscribe`).
+    pub fn handle_role_seq(&self, handle: u32) -> Option<u64> {
+        self.shared
+            .subs
+            .lock()
+            .expect("subs mutex poisoned")
+            .by_handle
+            .get(&handle)
+            .map(|t| t.role_seq)
+    }
+
     /// Promotes an `attach` subscription on `handle` to `own` with protocol 1.9 options
     /// (`if_vacant`, `transient`, `lease`, `recall`, and optional atomic resize).
     pub fn take_with(&self, handle: u32, opts: &TakeOptions) -> Result<TakeReply, Error> {
-        self.request_with_effect(
+        self.take_with_seq(handle, opts).map(|(reply, _)| reply)
+    }
+
+    /// Same as [`Self::take_with`], also returning the reader-thread monotonic wire sequence
+    /// stamped when the `REPLY` was routed so callers can guard against racing `EVENT role` frames.
+    pub fn take_with_seq(
+        &self,
+        handle: u32,
+        opts: &TakeOptions,
+    ) -> Result<(TakeReply, u64), Error> {
+        self.request_with_effect_seq(
             WireOp::Take {
                 handle,
                 cols: opts.size.map(|pair| pair.0),
@@ -715,22 +753,35 @@ impl TermdHandle {
                 lease: opts.lease.clone(),
             },
         )
+        .map_err(|(err, _)| err)
     }
 
     /// (1.9, feature `release`) Gives up ownership on `handle` in place, demoting to `attach`
     /// (`lossy`), optionally restoring `restore` (or `pre_lease_size` for a transient lease).
     pub fn release(&self, handle: u32, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        // Explicit release always drops any cached transient lease on this handle so a subsequent
-        // reconnect never recalls a lease the caller asked to give up (even if the release reply
-        // fails or the connection drops before any reply arrives).
+        self.release_with_seq(handle, restore)
+            .map(|(reply, _)| reply)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Same as [`Self::release`], also returning the reader-thread monotonic wire sequence (`0` if
+    /// no wire reply arrived) so callers can guard against racing `EVENT role` frames.
+    pub fn release_with_seq(
+        &self,
+        handle: u32,
+        restore: Option<(u16, u16)>,
+    ) -> Result<(ReleaseReply, u64), (Error, u64)> {
+        // Explicit release drops any cached recall token pre-send so a reconnect never recalls a
+        // lease the caller asked to give up, while preserving `tracked.transient` until a wire
+        // `REPLY` / `EVENT role` confirms demotion (preventing a pre-reply disconnect or
+        // `too_large`/`busy` refusal from escalating a transient lessee into durable `Role::Own`).
         {
             let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
             if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                tracked.transient = false;
                 tracked.lease = None;
             }
         }
-        self.request_with_effect(
+        self.request_with_effect_seq(
             WireOp::Release {
                 handle,
                 restore: restore.map(|(cols, rows)| Size { cols, rows }),
@@ -1056,29 +1107,42 @@ impl TermdHandle {
         op: WireOp<'_>,
         effect: PendingEffect,
     ) -> Result<T, Error> {
+        self.request_with_effect_seq(op, effect)
+            .map(|(val, _)| val)
+            .map_err(|(err, _)| err)
+    }
+
+    fn request_with_effect_seq<T: DeserializeOwned>(
+        &self,
+        op: WireOp<'_>,
+        effect: PendingEffect,
+    ) -> Result<(T, u64), (Error, u64)> {
         let op_name = op.name();
         let timeout = self.shared.request_timeout();
         let start = Instant::now();
-        self.wait_until_writable()?;
+        self.wait_until_writable().map_err(|e| (e, 0))?;
 
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let wire_bytes = frame::encode_json(ty::REQUEST, 0, &WireRequest { req, op });
         let payload_len = wire_bytes.len() - frame::HEADER_LEN;
         let max_frame = self.shared.max_frame_bytes();
         if payload_len > max_frame {
-            return Err(Error::Wire(WireError::new(
-                code::TOO_LARGE,
-                format!(
-                    "the `{op_name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
-                ),
-            )));
+            return Err((
+                Error::Wire(WireError::new(
+                    code::TOO_LARGE,
+                    format!(
+                        "the `{op_name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
+                    ),
+                )),
+                0,
+            ));
         }
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
-                return Err(fatal.to_error());
+                return Err((fatal.to_error(), 0));
             }
             state.pending.insert(
                 req,
@@ -1106,34 +1170,46 @@ impl TermdHandle {
                 (state.pending.remove(&req).is_some(), state.fatal.clone())
             };
             if !removed {
-                if let Ok(disconn_res) = reply_rx.try_recv() {
-                    let payload = disconn_res?;
-                    return serde_json::from_slice(&payload)
-                        .map_err(|err| Error::Protocol(format!("{op_name} reply: {err}")));
+                if let Ok(WireReply { res, seq }) = reply_rx.try_recv() {
+                    return match res {
+                        Ok(payload) => serde_json::from_slice(&payload)
+                            .map(|val| (val, seq))
+                            .map_err(|err| {
+                                (Error::Protocol(format!("{op_name} reply: {err}")), seq)
+                            }),
+                        Err(err) => Err((err, seq)),
+                    };
                 }
             }
             if let Some(fatal) = fatal {
-                return Err(fatal.to_error());
+                return Err((fatal.to_error(), 0));
             }
-            return Err(Error::Io(io_err));
+            return Err((Error::Io(io_err), 0));
         }
 
         let remaining = timeout
             .saturating_sub(start.elapsed())
             .max(Duration::from_millis(1));
         match reply_rx.recv_timeout(remaining) {
-            Ok(Ok(payload)) => serde_json::from_slice(&payload)
-                .map_err(|err| Error::Protocol(format!("{op_name} reply: {err}"))),
-            Ok(Err(err)) => Err(err),
+            Ok(WireReply {
+                res: Ok(payload),
+                seq,
+            }) => serde_json::from_slice(&payload)
+                .map(|val| (val, seq))
+                .map_err(|err| (Error::Protocol(format!("{op_name} reply: {err}")), seq)),
+            Ok(WireReply { res: Err(err), seq }) => Err((err, seq)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                 state.pending.remove(&req);
-                Err(Error::Timeout {
-                    op: op_name,
-                    timeout,
-                })
+                Err((
+                    Error::Timeout {
+                        op: op_name,
+                        timeout,
+                    },
+                    0,
+                ))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err((self.disconnected_err(), 0)),
         }
     }
 }
@@ -1353,6 +1429,7 @@ impl Termd {
             welcome: Mutex::new(welcome),
             max_frame: AtomicU64::new(max_frame),
             next_req: AtomicU64::new(1),
+            wire_seq: AtomicU64::new(1),
             conn: Mutex::new(ConnState {
                 pending: HashMap::new(),
                 reconnecting: false,
@@ -1899,11 +1976,14 @@ fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, messag
     let mut state = shared.conn.lock().expect("conn mutex poisoned");
     state.reconnecting = true;
     for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(Err(Error::Disconnected {
-            restart,
-            code: code.map(str::to_owned),
-            message: message.to_owned(),
-        }));
+        let _ = pending.tx.send(WireReply {
+            res: Err(Error::Disconnected {
+                restart,
+                code: code.map(str::to_owned),
+                message: message.to_owned(),
+            }),
+            seq: 0,
+        });
     }
 }
 
@@ -1925,11 +2005,14 @@ fn fail_all_pending(
         });
     }
     for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(Err(Error::Disconnected {
-            restart,
-            code: code_owned.clone(),
-            message: message.to_owned(),
-        }));
+        let _ = pending.tx.send(WireReply {
+            res: Err(Error::Disconnected {
+                restart,
+                code: code_owned.clone(),
+                message: message.to_owned(),
+            }),
+            seq: 0,
+        });
     }
     shared.conn_cv.notify_all();
 }
@@ -2176,6 +2259,7 @@ fn reconnect_and_restore(
                             .then(|| "upgrade".to_owned());
                     role_changes.push((reply.handle, tracked.role, reason));
                 }
+                tracked.role_seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
                 updated_subs.insert(reply.handle, tracked);
             }
             Err(err) if err.is_code(code::NO_TERMINAL) => {
@@ -2287,7 +2371,12 @@ fn sync_request_on_socket<T: DeserializeOwned>(
 /// Applies subscription-table updates for a completed `REPLY` strictly on the reader thread in
 /// wire order, before any following `EVENT` (`role`, `closed`) or `ERROR restart` / reconnect
 /// snapshot runs.
-fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result<Vec<u8>, Error>) {
+fn apply_pending_effect(
+    shared: &Shared,
+    effect: PendingEffect,
+    outcome: &Result<Vec<u8>, Error>,
+    wire_seq: u64,
+) {
     match effect {
         PendingEffect::None => {}
         PendingEffect::Subscribe {
@@ -2320,6 +2409,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                             transient: is_transient,
                             lease: if is_transient { sub.lease } else { None },
                             viewport,
+                            role_seq: wire_seq,
                         },
                     );
                 }
@@ -2342,6 +2432,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     if let Some(tracked) = table.by_handle.get_mut(&handle) {
                         tracked.role = reply.role;
+                        tracked.role_seq = wire_seq;
                         if reply.role == Role::Own {
                             if let Some(dims) = reply.cols.zip(reply.rows).or(size) {
                                 tracked.size = Some(dims);
@@ -2368,6 +2459,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     if let Some(tracked) = table.by_handle.get_mut(&handle) {
                         tracked.role = reply.role;
+                        tracked.role_seq = wire_seq;
                         if reply.role != Role::Own {
                             tracked.size = None;
                             tracked.transient = false;
@@ -2380,6 +2472,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     tracked.role = Role::Attach;
+                    tracked.role_seq = wire_seq;
                     tracked.size = None;
                     tracked.transient = false;
                     tracked.lease = None;
@@ -2408,6 +2501,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     tracked.role = Role::Attach;
+                    tracked.role_seq = wire_seq;
                     tracked.size = None;
                     tracked.transient = false;
                     tracked.lease = None;
@@ -2453,8 +2547,9 @@ fn route_frame(
                         });
                         Err(Error::Wire(wire_err))
                     };
-                    apply_pending_effect(shared, pending.effect, &outcome);
-                    let _ = pending.tx.send(outcome);
+                    let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
+                    apply_pending_effect(shared, pending.effect, &outcome, seq);
+                    let _ = pending.tx.send(WireReply { res: outcome, seq });
                 }
             }
             true
@@ -2644,9 +2739,11 @@ fn route_json_event(
         "role" => {
             if let Ok(ev) = serde_json::from_slice::<RoleEv>(payload) {
                 {
+                    let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     if let Some(tracked) = table.by_handle.get_mut(&handle) {
                         tracked.role = ev.role;
+                        tracked.role_seq = seq;
                         if ev.role != Role::Own {
                             tracked.size = None;
                             tracked.transient = false;
@@ -4809,6 +4906,216 @@ mod tests {
             }
         }
         assert!(saw_role_attach);
+        client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn release_drop_or_too_large_never_escalates_transient_lease_to_durable_own() {
+        let scratch = ScratchDir::new("p19-rel-no-esc");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let w = Welcome {
+                proto: [1, 9],
+                daemon: "mock-termd/1.9".into(),
+                engine: "direct".into(),
+                ns: Some("test".into()),
+                pid: Some(1),
+                features: vec![
+                    "raw".into(),
+                    "take_if_vacant".into(),
+                    "release".into(),
+                    "transient_take".into(),
+                    "lease_recall".into(),
+                ],
+                max_frame: 1 << 20,
+                instance: Some("inst-no-esc".into()),
+                generation: Some(1),
+                holder: None,
+            };
+
+            // Session 1: subscribe(attach), transient take(48x20, lease L1), release -> too_large,
+            // then planned restart (must resubscribe as `attach`, NEVER `own`, and NEVER recall).
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+
+            let f1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v1["req"], "ok": true, "handle": 3, "role": "attach",
+                    "seq": 1, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+
+            let f2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
+            assert_eq!(v2["op"], "take");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v2["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L1"
+                }),
+            ))
+            .unwrap();
+
+            let f3 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
+            assert_eq!(v3["op"], "release");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v3["req"], "ok": false,
+                    "error": {"code": "too_large", "message": "restore too large"}
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "restart"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Session 2: must subscribe(attach) with NO durable `own` and NO recall `take`.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f4 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
+            assert_eq!(v4["op"], "subscribe");
+            assert_eq!(
+                v4["role"], "attach",
+                "transient release error must never escalate to durable own: {v4}"
+            );
+            assert!(v4.get("cols").is_none());
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v4["req"], "ok": true, "handle": 3, "role": "attach",
+                    "seq": 2, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+
+            // Take transient again, then drop connection BEFORE answering `release`.
+            let f5 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v5: serde_json::Value = serde_json::from_slice(&f5.payload).unwrap();
+            assert_eq!(v5["op"], "take");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v5["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L2"
+                }),
+            ))
+            .unwrap();
+            let f6 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v6: serde_json::Value = serde_json::from_slice(&f6.payload).unwrap();
+            assert_eq!(v6["op"], "release");
+            drop(s2); // Unanswered release EOF!
+
+            // Session 3: must again subscribe(attach) with NO durable `own` and NO recall `take`.
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut dec3 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            s3.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f7 = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            let v7: serde_json::Value = serde_json::from_slice(&f7.payload).unwrap();
+            assert_eq!(v7["op"], "subscribe");
+            assert_eq!(
+                v7["role"], "attach",
+                "unanswered release drop must never escalate to durable own: {v7}"
+            );
+            s3.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v7["req"], "ok": true, "handle": 3, "role": "attach",
+                    "seq": 3, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+            let f8 = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            let v8: serde_json::Value = serde_json::from_slice(&f8.payload).unwrap();
+            assert_eq!(v8["op"], "ping");
+            s3.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": v8["req"], "ok": true}),
+            ))
+            .unwrap();
+        });
+
+        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
+            .expect("connect");
+        let sub = client
+            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
+            .unwrap();
+        let _ = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        let err = client.release(sub.handle, Some((9999, 9999))).unwrap_err();
+        assert!(err.is_code(code::TOO_LARGE));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect 1");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Reconnected { .. }
+            ) {
+                break;
+            }
+        }
+        let _ = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        let err = client.release(sub.handle, None).unwrap_err();
+        assert!(matches!(err, Error::Disconnected { .. }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect 2");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Reconnected { .. }
+            ) {
+                break;
+            }
+        }
         client.ping().unwrap();
         drop(client);
         server.join().unwrap();
