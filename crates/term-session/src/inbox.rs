@@ -162,6 +162,16 @@ impl SessionInbox {
         self.not_empty.notify_one();
     }
 
+    /// Returns `true` while unread wire events remain queued in `items`.
+    pub(crate) fn has_queued_items(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("inbox mutex poisoned")
+            .items
+            .is_empty()
+    }
+
     /// Consumes a pending refused-repaint signal once `items` is empty, ensuring any wire events
     /// queued before the error reply (such as `EVENT link reconnecting` or a fresh `REPAINT`) are
     /// applied to `conn_state` / `skipped_while_hidden` first.

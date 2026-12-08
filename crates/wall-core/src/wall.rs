@@ -5422,7 +5422,7 @@ impl WallApi for WallCore {
     }
 
     fn request_clipboard_paste(&mut self, id: &str) -> Result<Option<String>, String> {
-        if !self.model.is_terminal_live(id) {
+        if !self.model.accepts_terminal_input(id) {
             return Ok(None);
         }
         self.model.push_effect(WallEffect::ReadClipboard {
@@ -5432,7 +5432,7 @@ impl WallApi for WallCore {
     }
 
     fn paste_into_terminal(&mut self, id: &str, text: &str) -> Result<bool, String> {
-        if !self.model.is_terminal_live(id) {
+        if !self.model.accepts_terminal_input(id) {
             return Ok(false);
         }
         if self.model.config().selection_clear_on_typing {
@@ -7019,7 +7019,7 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn mouse_tracking(&self, id: &str) -> MouseTracking {
-        if !self.router.context.model.is_terminal_live(id) {
+        if !self.router.context.model.accepts_terminal_input(id) {
             return MouseTracking::None;
         }
         self.router.context.model.mouse_tracking(id)
@@ -7283,7 +7283,7 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn send_mouse(&mut self, id: &str, event: TerminalMouseEvent) {
-        if !self.router.context.model.is_terminal_live(id) {
+        if !self.router.context.model.accepts_terminal_input(id) {
             return;
         }
         self.router
@@ -8494,7 +8494,8 @@ impl Wall {
         {
             // Solo fullscreen: every click on the canvas (including edge padding) targets the
             // fullscreen terminal body (`WallMenu.js:62-64`).
-            let mr = self.router.context.model.mouse_tracking(&fs_id) != MouseTracking::None;
+            let mr = self.router.context.model.accepts_terminal_input(&fs_id)
+                && self.router.context.model.mouse_tracking(&fs_id) != MouseTracking::None;
             let foc = self.router.context.model.focused_id() == Some(fs_id.as_str());
             (
                 Some(MenuTarget::Terminal {
@@ -8514,7 +8515,8 @@ impl Wall {
                         HitPart::Title => TerminalPart::Title,
                         HitPart::Edge(_) => TerminalPart::Edge,
                     };
-                    let mr = self.router.context.model.mouse_tracking(&id) != MouseTracking::None;
+                    let mr = self.router.context.model.accepts_terminal_input(&id)
+                        && self.router.context.model.mouse_tracking(&id) != MouseTracking::None;
                     let foc = self.router.context.model.focused_id() == Some(id.as_str());
                     (Some(MenuTarget::Terminal { id, part: tp }), mr, foc)
                 }
@@ -8523,7 +8525,8 @@ impl Wall {
         } else if let Some(label_id) = self.router.context.hit_map_label(screen_x, screen_y) {
             // Zoomed-out map label pill sits above the canvas and targets its terminal's title
             // even when the pill extends over empty canvas (`WallMenu.js:74-75`).
-            let mr = self.router.context.model.mouse_tracking(&label_id) != MouseTracking::None;
+            let mr = self.router.context.model.accepts_terminal_input(&label_id)
+                && self.router.context.model.mouse_tracking(&label_id) != MouseTracking::None;
             let foc = self.router.context.model.focused_id() == Some(label_id.as_str());
             (
                 Some(MenuTarget::Terminal {
@@ -8547,7 +8550,8 @@ impl Wall {
                             id: id.clone(),
                             part: tp,
                         }),
-                        self.router.context.model.mouse_tracking(id) != MouseTracking::None,
+                        self.router.context.model.accepts_terminal_input(id)
+                            && self.router.context.model.mouse_tracking(id) != MouseTracking::None,
                         self.router.context.model.focused_id() == Some(id.as_str()),
                     )
                 }
@@ -8731,7 +8735,7 @@ impl Wall {
                 clear_selection,
                 ..
             } => {
-                if self.router.context.model.is_terminal_live(terminal) {
+                if self.router.context.model.accepts_terminal_input(terminal) {
                     if *clear_selection {
                         self.router.context.clear_text_selection(terminal);
                     }
@@ -8750,7 +8754,7 @@ impl Wall {
                     && is_paste_chord(core.platform, event)
                 {
                     if let Some(focused) = core.model.focused_id().map(str::to_owned) {
-                        if core.model.is_terminal_live(&focused) {
+                        if core.model.accepts_terminal_input(&focused) {
                             core.model
                                 .push_effect(WallEffect::ReadClipboard { target: focused });
                         }
@@ -8788,7 +8792,7 @@ impl Wall {
 
     /// Answer a [`WallEffect::ReadClipboard`] request for terminal `target_id`.
     pub fn deliver_clipboard(&mut self, target_id: &str, text: &str) {
-        if !self.router.context.model.is_terminal_live(target_id) {
+        if !self.router.context.model.accepts_terminal_input(target_id) {
             return;
         }
         if text.is_empty() {

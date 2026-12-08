@@ -735,6 +735,18 @@ impl TermdHandle {
             .map(|t| t.role_seq)
     }
 
+    /// Returns the reader-thread wire-ordered subscription [`Role`] for `handle`, or `None` if
+    /// `handle` is no longer tracked (`Event::Closed` / `unsubscribe`).
+    pub fn handle_role(&self, handle: u32) -> Option<Role> {
+        self.shared
+            .subs
+            .lock()
+            .expect("subs mutex poisoned")
+            .by_handle
+            .get(&handle)
+            .map(|t| t.role)
+    }
+
     /// Returns whether `handle`'s link is currently `Live` as last observed on the reader thread
     /// in wire order (`false` if `handle` closed, subscribed offline on a mux bridge before
     /// `EVENT link live`, or received `EVENT link` `reconnecting`/`lost`/`ended`).
@@ -2559,8 +2571,13 @@ fn apply_pending_effect(
             Err(err) if err.is_code(code::NOT_OWNER) => {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    tracked.role = Role::Attach;
-                    tracked.role_seq = wire_seq;
+                    // Only demote `Own -> Attach` and advance `role_seq`: a handle already at
+                    // `Watch` (or `Attach`) from a preceding `EVENT role` must never be promoted
+                    // to `Attach` or have its `role_seq` bumped past that queued event.
+                    if tracked.role == Role::Own {
+                        tracked.role = Role::Attach;
+                        tracked.role_seq = wire_seq;
+                    }
                     tracked.size = None;
                     tracked.transient = false;
                     tracked.lease = None;
@@ -2597,8 +2614,13 @@ fn apply_pending_effect(
             Err(err) if err.is_code(code::NOT_OWNER) => {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    tracked.role = Role::Attach;
-                    tracked.role_seq = wire_seq;
+                    // Only demote `Own -> Attach` and advance `role_seq`: a handle already at
+                    // `Watch` (or `Attach`) from a preceding `EVENT role` must never be promoted
+                    // to `Attach` or have its `role_seq` bumped past that queued event.
+                    if tracked.role == Role::Own {
+                        tracked.role = Role::Attach;
+                        tracked.role_seq = wire_seq;
+                    }
                     tracked.size = None;
                     tracked.transient = false;
                     tracked.lease = None;
@@ -5375,6 +5397,157 @@ mod tests {
             }
         }
         assert!(client.handle_link_is_live(sub.handle));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn not_owner_release_and_resize_preserve_watch_role_and_reconnect_as_watch() {
+        let scratch = ScratchDir::new("p19-watch-noown");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let w = Welcome {
+                proto: [1, 9],
+                daemon: "mock-mux/1.9".into(),
+                engine: "relay".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec!["raw".into(), "release".into(), "transient_take".into()],
+                max_frame: 1 << 20,
+                instance: Some("inst-wn".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+
+            // 1. Subscribe as Attach, then server downgrades to Watch via EVENT role.
+            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v1["req"], "ok": true, "handle": 7, "role": "attach",
+                    "seq": 1, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                7,
+                &serde_json::json!({"ev": "role", "role": "watch"}),
+            ))
+            .unwrap();
+
+            // 2. Release and resize while Watch both answer `not_owner`: tracked role MUST stay
+            //    `Role::Watch` (never promoted back to `Role::Attach`).
+            for expected_op in ["release", "resize"] {
+                let f = read_raw_frame(&mut s1, &mut dec).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(v["op"], expected_op);
+                s1.write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({
+                        "req": v["req"], "ok": false,
+                        "error": {"code": "not_owner", "message": "read-only watch handle"}
+                    }),
+                ))
+                .unwrap();
+            }
+
+            // 3. Planned restart: reconnect MUST subscribe as `watch` (proving `not_owner` never
+            //    promoted `tracked.role` to `attach`).
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "restart"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f_sub = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v_sub: serde_json::Value = serde_json::from_slice(&f_sub.payload).unwrap();
+            assert_eq!(v_sub["op"], "subscribe");
+            assert_eq!(
+                v_sub["role"], "watch",
+                "not_owner on release/resize must not promote Watch to Attach"
+            );
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v_sub["req"], "ok": true, "handle": 7, "role": "watch",
+                    "seq": 2, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+            let f_ping = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v_ping: serde_json::Value = serde_json::from_slice(&f_ping.payload).unwrap();
+            assert_eq!(v_ping["op"], "ping");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": v_ping["req"], "ok": true}),
+            ))
+            .unwrap();
+        });
+
+        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
+            .expect("connect");
+        let sub = client
+            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait watch role");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Role {
+                    role: Role::Watch,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
+        let seq_at_watch = client.handle_role_seq(sub.handle);
+
+        let err = client.release(sub.handle, None).unwrap_err();
+        assert!(err.is_code(code::NOT_OWNER));
+        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
+        assert_eq!(client.handle_role_seq(sub.handle), seq_at_watch);
+
+        let err = client.resize(sub.handle, 90, 30).unwrap_err();
+        assert!(err.is_code(code::NOT_OWNER));
+        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
+        assert_eq!(client.handle_role_seq(sub.handle), seq_at_watch);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Reconnected { .. }
+            ) {
+                break;
+            }
+        }
+        client.ping().unwrap();
         drop(client);
         server.join().unwrap();
     }

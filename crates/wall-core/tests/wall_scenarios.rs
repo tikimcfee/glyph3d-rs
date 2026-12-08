@@ -10533,3 +10533,174 @@ fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
     assert_eq!(final_entry.durable_size(), (120, 40));
     assert!((final_entry.fit_ratio() - 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach() {
+    use wall_core::conn::PanelRole;
+    use wall_core::input::{KeyEvent, Mods};
+    use wall_core::model::WallEffect;
+    use wall_core::wall::screen_lookup;
+
+    let mut h = Harness::new();
+    let tid = h.spawn();
+    h.wall.drain_effects();
+    let empty_screens = screen_lookup(|_| None);
+
+    // Transition live Own -> Watch: typing, paste chord, paste/drop delivery, and take/resize
+    // must emit ZERO PTY input effects, while scrollback view and refresh/repaint still work.
+    assert!(h.wall.terminal_role(&tid, PanelRole::Watch));
+    h.wall.drain_effects();
+
+    let key_a = KeyEvent {
+        code: "KeyA".into(),
+        key: "a".into(),
+        text: Some("a".into()),
+        mods: Mods::default(),
+        repeat: false,
+        pressed: true,
+    };
+    let _ = h.wall.key(&key_a, &empty_screens);
+    let paste_chord = KeyEvent {
+        code: "KeyV".into(),
+        key: "v".into(),
+        text: None,
+        mods: Mods {
+            meta: true,
+            ..Mods::default()
+        },
+        repeat: false,
+        pressed: true,
+    };
+    let _ = h.wall.key(&paste_chord, &empty_screens);
+    h.wall.paste("blocked-paste");
+    h.wall.deliver_clipboard(&tid, "blocked-drop");
+    let effs_blocked = h.wall.drain_effects();
+    assert!(
+        !effs_blocked.iter().any(|e| matches!(
+            e,
+            WallEffect::SendKey { .. }
+                | WallEffect::PasteTerminal { .. }
+                | WallEffect::ReadClipboard { .. }
+                | WallEffect::SendMouse { .. }
+        )),
+        "live Watch panel must block all interactive PTY input: {effs_blocked:?}"
+    );
+    assert!(h.wall.run(format!("terminal.take {tid}")).is_err());
+
+    // Scrollback `view` and `repaint` MUST still work on live Watch.
+    assert!(!h.wall.run(format!("terminal.scroll {tid} 5")).is_err());
+    assert!(!h.wall.run(format!("terminal.scroll {tid} live")).is_err());
+    assert!(!h.wall.run(format!("terminal.refresh {tid}")).is_err());
+    let effs_ro = h.wall.drain_effects();
+    assert!(effs_ro
+        .iter()
+        .any(|e| matches!(e, WallEffect::ScrollTerminal { id, .. } if id == &tid)));
+    assert!(effs_ro
+        .iter()
+        .any(|e| matches!(e, WallEffect::ScrollTerminalLive { id } if id == &tid)));
+    assert!(effs_ro
+        .iter()
+        .any(|e| matches!(e, WallEffect::RefreshTerminal { id } if id == &tid)));
+
+    // Program mouse tracking is also suppressed while Watch: left-click/drag does not emit
+    // `SendMouse` (text selection still works) and right-click opens the wall context menu rather
+    // than yielding to the read-only program.
+    let mouse_modes = term_cells::Modes {
+        mouse: term_cells::MouseTracking::Normal,
+        ..term_cells::Modes::default()
+    };
+    h.wall.terminal_modes(&tid, mouse_modes);
+    h.wall.drain_effects();
+    let rect = h.wall.model().terminal_rect(&tid).expect("t1 rect");
+    let body_center = h.screen_pt(Point::new(
+        (rect.min_x + rect.max_x) * 0.5,
+        (rect.min_y + rect.max_y) * 0.5,
+    ));
+    h.wall.pointer_down(
+        &PointerEvent {
+            pointer_id: 1,
+            x: body_center.x,
+            y: body_center.y,
+            button: Some(Button::Left),
+            buttons: Buttons::LEFT,
+            mods: MODS_NONE,
+            time_ms: h.now_ms,
+        },
+        &empty_screens,
+    );
+    h.wall.pointer_up(
+        &PointerEvent {
+            pointer_id: 1,
+            x: body_center.x,
+            y: body_center.y,
+            button: Some(Button::Left),
+            buttons: Buttons::NONE,
+            mods: MODS_NONE,
+            time_ms: h.now_ms + 10.0,
+        },
+        &empty_screens,
+    );
+    let effs_mouse = h.wall.drain_effects();
+    assert!(
+        !effs_mouse
+            .iter()
+            .any(|e| matches!(e, WallEffect::SendMouse { .. })),
+        "live Watch panel must not send program mouse events: {effs_mouse:?}"
+    );
+    let ctx_watch = h.wall.context_menu(body_center.x, body_center.y, MODS_NONE);
+    assert_eq!(
+        ctx_watch.verdict,
+        wall_core::menu::Verdict::Ours,
+        "right-click on Watch terminal with mouse tracking should still open wall context menu"
+    );
+    assert!(
+        h.wall.model().menu().is_some(),
+        "context menu should open on Watch terminal body"
+    );
+    let _ = h.wall.key(
+        &KeyEvent {
+            code: "Escape".into(),
+            key: "Escape".into(),
+            text: None,
+            mods: Mods::default(),
+            repeat: false,
+            pressed: true,
+        },
+        &empty_screens,
+    );
+    assert!(h.wall.model().menu().is_none());
+
+    // Transition Watch -> Attach (input returns): key, paste, and mouse reporting flow again.
+    assert!(h.wall.terminal_role(&tid, PanelRole::Attach));
+    h.wall.drain_effects();
+    let _ = h.wall.key(&key_a, &empty_screens);
+    h.wall.paste("resumed-paste");
+    h.wall.pointer_down(
+        &PointerEvent {
+            pointer_id: 1,
+            x: body_center.x,
+            y: body_center.y,
+            button: Some(Button::Left),
+            buttons: Buttons::LEFT,
+            mods: MODS_NONE,
+            time_ms: h.now_ms + 20.0,
+        },
+        &empty_screens,
+    );
+    let effs_resumed = h.wall.drain_effects();
+    assert!(effs_resumed
+        .iter()
+        .any(|e| matches!(e, WallEffect::SendKey { id, .. } if id == &tid)));
+    assert!(effs_resumed.iter().any(
+        |e| matches!(e, WallEffect::PasteTerminal { id, text } if id == &tid && text == "resumed-paste")
+    ));
+    assert!(effs_resumed
+        .iter()
+        .any(|e| matches!(e, WallEffect::SendMouse { id, .. } if id == &tid)));
+    let ctx_attach = h.wall.context_menu(body_center.x, body_center.y, MODS_NONE);
+    assert_eq!(
+        ctx_attach.verdict,
+        wall_core::menu::Verdict::Program,
+        "right-click on focused Attach terminal with mouse tracking yields to program again"
+    );
+}

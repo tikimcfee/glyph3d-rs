@@ -5703,13 +5703,13 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
         )
     }));
 
-    // Gen-2 mux: sends `SUBSCRIBE REPLY` + `EVENT link live (gen=5)` WITHOUT immediate `REPAINT`
-    // for `t-vis` (so the session sits in `pending_live` when `arm_lease_recall` runs!). Only
-    // after receiving `t-vis`'s recall `take` does gen-2 emit `REPAINT`, proving recall never
-    // drops when `EVENT link live` precedes `REPAINT`. Meanwhile `t-hid` gets `EVENT link live`
-    // + `REPAINT` immediately and MUST NOT send any recall `take`.
+    // Gen-2 mux: `t-vis` accepts offline (`Reconnecting`) + `EVENT link live (gen=5)` BEFORE its
+    // `REPAINT` arrives (so `arm_lease_recall` runs while `t-vis` is in `pending_live`!); once
+    // `REPAINT` lands and promotes `pending_live -> Live`, `t-vis` dispatches its recall `take`.
+    // Meanwhile `t-hid` gets `EVENT link live` + `REPAINT` immediately and MUST NOT recall.
     let listener2 = UnixListener::bind(&mux_sock).unwrap();
     let takes_srv = Arc::clone(&recorded_gen2_takes);
+    let (repaint_tx, repaint_rx) = mpsc::channel::<()>();
     let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
     let mux2 = thread::spawn(move || {
         let (mut s, _) = listener2.accept().unwrap();
@@ -5718,10 +5718,16 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
         let mut buf = [0u8; 4096];
         let mut got_hello = false;
         let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut vis_h: Option<u32> = None;
         let mut next_h = 60u32;
         loop {
             if drop2_rx.try_recv().is_ok() {
                 return;
+            }
+            if repaint_rx.try_recv().is_ok() {
+                if let Some(h) = vis_h {
+                    send_repaint(&mut s, h, 80, 24, b"GEN2-VIS-LIVE");
+                }
             }
             match s.read(&mut buf) {
                 Ok(0) => return,
@@ -5757,24 +5763,43 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
                         let id = v["id"].as_str().unwrap().to_owned();
                         next_h += 1;
                         handles.insert(next_h, id.clone());
-                        send_reply(
-                            &mut s,
-                            req,
-                            serde_json::json!({
-                                "handle": next_h, "role": "attach", "seq": 1,
-                                "cols": 80, "rows": 24, "generation": 5
-                            }),
-                        );
-                        send_link(
-                            &mut s,
-                            next_h,
-                            serde_json::json!({
-                                "ev": "link", "state": "live", "host": "peer-a",
-                                "ns": "rs-wall", "terminal": id.rsplit('/').next().unwrap(),
-                                "generation": 5
-                            }),
-                        );
-                        if id == tid_hid {
+                        if id == tid_vis {
+                            vis_h = Some(next_h);
+                            // Offline subscribe (no cols/rows) + `EVENT link live` without
+                            // `REPAINT` yet so `t-vis` sits in `pending_live` when
+                            // `arm_lease_recall` runs!
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": next_h, "role": "attach", "seq": 0
+                                }),
+                            );
+                            send_link(
+                                &mut s,
+                                next_h,
+                                serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "rs-wall", "terminal": "t-vis", "generation": 5
+                                }),
+                            );
+                        } else {
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": next_h, "role": "attach", "seq": 1,
+                                    "cols": 80, "rows": 24, "generation": 5
+                                }),
+                            );
+                            send_link(
+                                &mut s,
+                                next_h,
+                                serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "rs-wall", "terminal": "t-hid", "generation": 5
+                                }),
+                            );
                             // Hidden panel receives REPAINT immediately; still must never recall.
                             send_repaint(&mut s, next_h, 80, 24, b"GEN2-HIDDEN");
                             s.write_all(&frame::encode_json(
@@ -5798,7 +5823,6 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
                                 "generation": 5, "lease": lease.unwrap_or_else(|| "new".into())
                             }),
                         );
-                        // Release the held REPAINT for `t-vis` ONLY after recall succeeded!
                         send_repaint(&mut s, h, 64, 20, b"GEN2-VIS-RECALLED");
                     }
                     _ => send_reply(&mut s, req, serde_json::json!({})),
@@ -5807,6 +5831,8 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
         }
     });
 
+    // Wait until `t-vis` has armed recall while still in `pending_live` (not yet `Live`) AND
+    // `t-hid` is already `Live`, then release `t-vis`'s `REPAINT` to promote `pending_live -> Live`.
     let mut saw_hid_live = false;
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
@@ -5816,7 +5842,16 @@ fn cross_bus_restart_recall_handles_pending_live_and_skips_hidden_panel() {
             saw_hid_live = true;
         }
         saw_hid_live
-            && sessions.role(tid_vis) == Some(Role::Own)
+            && sessions.cached_lease(tid_vis).is_some()
+            && !sessions
+                .conn_state(tid_vis)
+                .is_some_and(PanelConnState::is_live)
+    }));
+    let _ = repaint_tx.send(());
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid_vis) == Some(Role::Own)
             && sessions
                 .screen(tid_vis)
                 .is_some_and(|s| screen_text(s).contains("GEN2-VIS-RECALLED"))
@@ -7029,6 +7064,719 @@ fn hiding_panel_with_armed_pending_recall_immediately_clears_cached_lease() {
         }),
         "hiding a panel with armed pending_recall must immediately publish cleared cached_lease"
     );
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn watch_release_and_resize_not_owner_never_promote_or_drop_queued_watch() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("wrelno");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let release_calls_srv = Arc::clone(&release_calls);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "inst-wrelno",
+            1,
+            &["raw", "take_if_vacant", "release", "transient_take"],
+        );
+        let heavy = vec![b'W'; 8192];
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 21, "role": "attach", "seq": 1, "cols": 80, "rows": 24
+                        }),
+                    );
+                    send_repaint(&mut s, 21, 80, 24, b"WREL-INIT");
+                }
+                Some("take") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 60, "rows": 20, "transient": true,
+                            "generation": 1, "lease": "L-WREL"
+                        }),
+                    );
+                }
+                Some("release") => {
+                    let n = release_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        // Burst: heavy output + EVENT role watch + REPLY(release, err=not_owner) +
+                        // FIFO title marker so `apply_release_error` runs while `Event::Role(Watch)`
+                        // is still queued on the worker thread.
+                        let mut burst = Vec::new();
+                        for idx in 0..6u64 {
+                            burst.extend_from_slice(&frame::encode_output(21, 10 + idx, &heavy));
+                        }
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            21,
+                            &serde_json::json!({"ev": "role", "role": "watch"}),
+                        ));
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "not_owner", "message": "downgraded to watch"}
+                            }),
+                        ));
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            21,
+                            &serde_json::json!({"ev": "title", "title": "WREL-1-DONE"}),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    } else {
+                        // Second release while already Watch also answers `not_owner`: must keep
+                        // `Role::Watch` and never loop.
+                        let mut burst = frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "not_owner", "message": "watch handle"}
+                            }),
+                        );
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            21,
+                            &serde_json::json!({"ev": "title", "title": "WREL-2-DONE"}),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let hub = SessionHub::connect_with(&Target::socket(&sock), HubOptions::default(), wake.waker())
+        .unwrap();
+    let mut sess = hub
+        .attach_with_options(&Subscribe::raw("t1", Role::Attach))
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        screen_text(sess.screen()).contains("WREL-INIT")
+    }));
+
+    let _ = sess
+        .take(&TakeOptions {
+            size: Some((60, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        })
+        .unwrap();
+    assert_eq!(sess.role(), Role::Own);
+    assert!(sess.cached_lease().is_some());
+
+    // 1. Release raced by `EVENT role watch` + `REPLY(not_owner)`: must settle at `Role::Watch`,
+    //    NOT `Role::Attach`, with cleared lease and zero retry loop.
+    let err = sess.release(None).unwrap_err();
+    assert!(err.is_code(code::NOT_OWNER));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        sess.osc_title() == "WREL-1-DONE"
+    }));
+    assert_eq!(
+        sess.role(),
+        Role::Watch,
+        "release(not_owner) after EVENT role watch must not clobber Watch to Attach"
+    );
+    assert!(sess.cached_lease().is_none());
+    assert!(!sess.is_transient_owner());
+    assert_eq!(release_calls.load(Ordering::Acquire), 1);
+
+    // 2. Another release while already Watch gets `not_owner`: stays Watch, no loop.
+    sess.send_release(None);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sess.pump();
+        sess.osc_title() == "WREL-2-DONE"
+    }));
+    assert_eq!(sess.role(), Role::Watch);
+    assert_eq!(release_calls.load(Ordering::Acquire), 2);
+
+    drop(sess);
+    drop(hub);
+    let _ = server.join();
+}
+
+#[test]
+fn watch_session_blocks_pty_input_and_alt_wheel_while_allowing_view_and_repaint() {
+    use std::sync::atomic::AtomicUsize;
+
+    let scratch = ScratchDir::new("winblk");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let input_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let input_ops_srv = Arc::clone(&input_ops);
+    let view_calls = Arc::new(AtomicUsize::new(0));
+    let view_calls_srv = Arc::clone(&view_calls);
+    let repaint_calls = Arc::new(AtomicUsize::new(0));
+    let repaint_calls_srv = Arc::clone(&repaint_calls);
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-wblk", 1, &["mux", "release", "repaint"]);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty == ty::INPUT {
+                input_ops_srv.lock().unwrap().push("INPUT".to_owned());
+                continue;
+            }
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 22, "role": "attach", "seq": 1, "cols": 80, "rows": 24,
+                            "generation": 1
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        22,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1", "generation": 1
+                        }),
+                    );
+                    send_repaint(&mut s, 22, 80, 24, b"WBLK-INIT");
+                    if step_rx.recv().ok() == Some("downgrade_watch") {
+                        // Downgrade live Attach -> Watch.
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            22,
+                            &serde_json::json!({"ev": "role", "role": "watch"}),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("view") => {
+                    view_calls_srv.fetch_add(1, Ordering::AcqRel);
+                    send_reply(&mut s, req, serde_json::json!({"offset": 5, "max": 20}));
+                }
+                Some("repaint") => {
+                    let n = repaint_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    send_reply(&mut s, req, serde_json::json!({}));
+                    send_repaint(&mut s, 22, 80, 24, format!("WBLK-REPAINT-{n}").as_bytes());
+                    if n == 1 {
+                        // Put terminal into alt-screen to prove alt-screen wheel mouse is blocked,
+                        // then wait for restore_attach.
+                        s.write_all(&frame::encode_output(22, 2, b"\x1b[?1049hALT-SCREEN"))
+                            .unwrap();
+                        if step_rx.recv().ok() == Some("restore_attach") {
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                22,
+                                &serde_json::json!({"ev": "role", "role": "attach"}),
+                            ))
+                            .unwrap();
+                        }
+                    }
+                }
+                Some(op @ ("key" | "paste" | "mouse" | "take" | "resize")) => {
+                    input_ops_srv.lock().unwrap().push(op.to_owned());
+                    if op == "key" || op == "paste" || op == "mouse" {
+                        send_reply(&mut s, req, serde_json::json!({"written": 1}));
+                    } else {
+                        send_reply(&mut s, req, serde_json::json!({}));
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("WBLK-INIT"))
+    }));
+
+    // Downgrade Attach -> Watch on a live handle.
+    step_tx.send("downgrade_watch").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Watch)
+    }));
+
+    // Try every PTY input path while Watch: key, paste, mouse, take, resize_with_take.
+    let key = wall_core::keymap::TerminalKey {
+        code: "KeyA".into(),
+        key: "a".into(),
+        mods: Vec::new(),
+        text: "a".into(),
+        action: wall_core::keymap::TerminalKeyAction::Press,
+        option_as_alt: wall_core::keymap::OptionAsAlt::Auto,
+    };
+    let mouse = wall_core::pointer::TerminalMouseEvent {
+        action: wall_core::pointer::MouseAction::Press,
+        button: wall_core::pointer::ProgramMouseButton::Left,
+        col: 1.0,
+        row: 1.0,
+        mods: wall_core::input::Mods::default(),
+    };
+    sessions.key(tid, &key);
+    sessions.paste(tid, "blocked");
+    sessions.mouse(tid, &mouse);
+    sessions.take(tid, TakeOptions::default());
+    sessions.resize_with_take(tid, 90, 30, true);
+
+    // Primary-screen scroll (`view`) and `repaint` MUST still flow while Watch!
+    sessions.scroll(tid, -5, 1.0, 1.0);
+    sessions.repaint(tid);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        view_calls.load(Ordering::Acquire) == 1
+            && repaint_calls.load(Ordering::Acquire) == 1
+            && sessions
+                .screen(tid)
+                .is_some_and(|s| s.modes.alt_screen && screen_text(s).contains("ALT-SCREEN"))
+    }));
+
+    // Alt-screen wheel emits `send_mouse`, which MUST also be blocked while Watch!
+    sessions.scroll(tid, -3, 1.0, 1.0);
+    // Restore Attach and verify zero blocked input ever reached the server.
+    step_tx.send("restore_attach").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Attach)
+    }));
+    assert!(
+        input_ops.lock().unwrap().is_empty(),
+        "live Watch session must send ZERO key/paste/mouse/take/resize ops: {:?}",
+        *input_ops.lock().unwrap()
+    );
+
+    // Once restored to Attach, key and paste flow immediately!
+    sessions.key(tid, &key);
+    sessions.paste(tid, "ok");
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        let ops = input_ops.lock().unwrap();
+        ops.iter().any(|o| o == "key") && ops.iter().any(|o| o == "paste")
+    }));
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn same_write_link_live_and_role_watch_cancels_pending_recall_without_take() {
+    let scratch = ScratchDir::new("wrec");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let recorded_gen2_takes = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // Gen-1 mux: both panels acquire transient leases on generation 5.
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut next_h = 30u32;
+        loop {
+            if drop1_rx.try_recv().is_ok() {
+                return;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-wrec-1",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap().to_owned();
+                        next_h += 1;
+                        handles.insert(next_h, id.clone());
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": next_h, "role": "attach", "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 5
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            next_h,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": id.rsplit('/').next().unwrap(),
+                                "generation": 5
+                            }),
+                        );
+                        send_repaint(&mut s, next_h, 80, 24, format!("G1:{id}").as_bytes());
+                    }
+                    Some("take") => {
+                        let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                        let id = handles.get(&h).cloned().unwrap_or_default();
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 64, "rows": 20, "transient": true,
+                                "generation": 5, "lease": format!("lease-{id}")
+                            }),
+                        );
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock.clone());
+    let tid_burst = "peer-a/rs-wall/t-burst";
+    let tid_direct = "peer-a/rs-wall/t-direct";
+    let _ = sessions.attach_remote(tid_burst).unwrap();
+    let _ = sessions.attach_remote(tid_direct).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid_burst)
+            .is_some_and(|s| screen_text(s).contains("G1:peer-a/rs-wall/t-burst"))
+            && sessions
+                .screen(tid_direct)
+                .is_some_and(|s| screen_text(s).contains("G1:peer-a/rs-wall/t-direct"))
+    }));
+
+    for tid in [tid_burst, tid_direct] {
+        sessions.take(
+            tid,
+            TakeOptions {
+                size: Some((64, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        );
+    }
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.cached_lease(tid_burst).is_some() && sessions.cached_lease(tid_direct).is_some()
+    }));
+
+    // Drop gen-1 mux so both panels carry their gen-5 cached lease across bus restart.
+    let _ = drop1_tx.send(());
+    let _ = fs::remove_file(&mux_sock);
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid_burst),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        ) && matches!(
+            sessions.conn_state(tid_direct),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+
+    // Gen-2 mux:
+    // - `t-burst` accepts offline as `attach` (arming `pending_recall`!), then receives
+    //   `EVENT link live (gen=5)` + `EVENT role watch` + `REPAINT` in ONE write burst (t145).
+    // - `t-direct` subscribes live directly as `watch` (so `arm_lease_recall` runs on a Live Watch
+    //   handle and must refuse recall at dispatch time).
+    // After both settle at Watch, `t-burst` receives `EVENT role attach` (input comes back later):
+    // still ZERO recall takes!
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let takes_srv = Arc::clone(&recorded_gen2_takes);
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut got_hello = false;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut burst_h: Option<u32> = None;
+        let mut next_h = 50u32;
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            if let Ok(cmd) = step_rx.try_recv() {
+                if let Some(h) = burst_h {
+                    if cmd == "reopen_watch_burst" {
+                        let mut burst = frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t-burst", "generation": 5
+                            }),
+                        );
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "role", "role": "watch"}),
+                        ));
+                        burst.extend_from_slice(&frame::encode_repaint(
+                            h,
+                            frame::RepaintHead {
+                                cols: 80,
+                                rows: 24,
+                                flags: 0,
+                                seq: 1,
+                            },
+                            b"G2-BURST-WATCH",
+                        ));
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "title", "title": "BURST-WATCH-DONE"}),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    } else if cmd == "restore_attach_later" {
+                        let mut burst = frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "role", "role": "attach"}),
+                        );
+                        burst.extend_from_slice(&frame::encode_json(
+                            ty::EVENT,
+                            h,
+                            &serde_json::json!({"ev": "title", "title": "BURST-ATTACH-LATER"}),
+                        ));
+                        s.write_all(&burst).unwrap();
+                    }
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Some(f) = dec.next_frame().unwrap() {
+                if !got_hello {
+                    got_hello = true;
+                    send_welcome_with_features(
+                        &mut s,
+                        "mux-wrec-2",
+                        1,
+                        &["mux", "take", "release", "lease_recall"],
+                    );
+                    continue;
+                }
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let id = v["id"].as_str().unwrap().to_owned();
+                        next_h += 1;
+                        let h = next_h;
+                        handles.insert(h, id.clone());
+                        if id == tid_burst {
+                            burst_h = Some(h);
+                            // Offline subscribe (`attach` + Reconnecting) so `arm_lease_recall`
+                            // arms `pending_recall` BEFORE the same-write live+watch burst arrives.
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": "attach", "seq": 0
+                                }),
+                            );
+                        } else {
+                            // Direct live `watch` subscribe: `arm_lease_recall` must check role at
+                            // dispatch time and never recall.
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": "watch", "seq": 1,
+                                    "cols": 80, "rows": 24, "generation": 5
+                                }),
+                            );
+                            send_link(
+                                &mut s,
+                                h,
+                                serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "rs-wall", "terminal": "t-direct", "generation": 5
+                                }),
+                            );
+                            send_repaint(&mut s, h, 80, 24, b"G2-DIRECT-WATCH");
+                        }
+                    }
+                    Some("take") => {
+                        let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                        let id = handles.get(&h).cloned().unwrap_or_default();
+                        takes_srv.lock().unwrap().push(id);
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "read_only", "message": "watch handle"}
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    // Wait until `t-burst` has armed `pending_recall` in `HostOffline` AND `t-direct` is Live Watch.
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid_burst),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                ..
+            })
+        ) && sessions.cached_lease(tid_burst).is_some()
+            && sessions.role(tid_direct) == Some(Role::Watch)
+            && sessions.cached_lease(tid_direct).is_none()
+            && sessions
+                .screen(tid_direct)
+                .is_some_and(|s| screen_text(s).contains("G2-DIRECT-WATCH"))
+    }));
+
+    // Deliver same-write `EVENT link live (gen=5)` + `EVENT role watch` + `REPAINT` to `t-burst`.
+    step_tx.send("reopen_watch_burst").unwrap();
+    let mut saw_burst_watch = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(n, News::Title { id, title } if id == tid_burst && title == "BURST-WATCH-DONE")
+        }) {
+            saw_burst_watch = true;
+        }
+        saw_burst_watch
+            && sessions.role(tid_burst) == Some(Role::Watch)
+            && sessions.cached_lease(tid_burst).is_none()
+            && sessions
+                .screen(tid_burst)
+                .is_some_and(|s| screen_text(s).contains("G2-BURST-WATCH"))
+    }));
+
+    // Later input comes back (`EVENT role attach`): old lease stays cleared, ZERO recall takes!
+    step_tx.send("restore_attach_later").unwrap();
+    let mut saw_attach_later = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(n, News::Title { id, title } if id == tid_burst && title == "BURST-ATTACH-LATER")
+        }) {
+            saw_attach_later = true;
+        }
+        saw_attach_later && sessions.role(tid_burst) == Some(Role::Attach)
+    }));
+
+    assert!(
+        recorded_gen2_takes.lock().unwrap().is_empty(),
+        "Watch handles must never dispatch cached lease recall takes: {:?}",
+        *recorded_gen2_takes.lock().unwrap()
+    );
+    assert!(sessions.cached_lease(tid_burst).is_none());
+    assert!(sessions.cached_lease(tid_direct).is_none());
 
     let _ = drop2_tx.send(());
     drop(sessions);

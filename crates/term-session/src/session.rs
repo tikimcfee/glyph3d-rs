@@ -1269,9 +1269,15 @@ impl TerminalSession {
 
     // ── Non-blocking UI dispatchers (never stall the window event loop) ──────
 
+    /// `true` when the panel is connected (`PanelConnState::Live`), not ended, and writable
+    /// (`Role::Own` or `Role::Attach`; read-only `Role::Watch` blocks interactive PTY input).
+    fn accepts_input(&self) -> bool {
+        self.is_live() && self.meta.role != Role::Watch
+    }
+
     /// Queues a key event in FIFO order without blocking the window thread.
     pub fn send_key(&self, key: Key) {
-        if !self.is_live() {
+        if !self.accepts_input() {
             return;
         }
         self.hub.send_async(AsyncCmd::Key {
@@ -1287,7 +1293,7 @@ impl TerminalSession {
     /// only this terminal's subsequent input commands until the paste completes; other terminals
     /// and lifecycle commands such as `Kill` continue uninterrupted.
     pub fn send_paste(&self, text: String) {
-        if !self.is_live() || text.is_empty() {
+        if !self.accepts_input() || text.is_empty() {
             return;
         }
         self.hub.send_async(AsyncCmd::Paste {
@@ -1299,7 +1305,7 @@ impl TerminalSession {
 
     /// Queues a pointer event in FIFO order without blocking the window thread.
     pub fn send_mouse(&self, mouse: Mouse) {
-        if !self.is_live() {
+        if !self.accepts_input() {
             return;
         }
         self.hub.send_async(AsyncCmd::Mouse {
@@ -1323,7 +1329,7 @@ impl TerminalSession {
     }
 
     fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool) {
-        if !self.is_live() {
+        if !self.accepts_input() {
             return;
         }
         self.shared.resize_asked.store(true, Ordering::Release);
@@ -1373,7 +1379,7 @@ impl TerminalSession {
     }
 
     fn send_take_inner(&self, opts: TakeOptions, silent_refusal: bool) {
-        if !self.is_live() {
+        if !self.accepts_input() {
             return;
         }
         if opts.size.is_some() {
@@ -1425,7 +1431,7 @@ impl TerminalSession {
 
     /// Queues raw PTY input bytes in FIFO order without blocking the window thread.
     pub fn send_input(&self, bytes: Vec<u8>) {
-        if !self.is_live() || bytes.is_empty() {
+        if !self.accepts_input() || bytes.is_empty() {
             return;
         }
         self.hub.send_async(AsyncCmd::Input {
@@ -1601,43 +1607,13 @@ fn session_worker_loop(
                         clear_cached_lease = true;
                         meta_dirty = true;
                         coalescer.mark_immediate();
-                    } else if let PanelConnState::Live { generation, .. } = &conn_state {
-                        pending_recall = None;
-                        try_dispatch_worker_recall(
-                            lease,
-                            visible,
-                            *generation,
-                            handle,
-                            &session_id,
-                            &shared,
-                            &hub_weak,
-                            &mut clear_cached_lease,
-                        );
-                        if clear_cached_lease {
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
-                        }
-                    } else if let Some((_, gen)) = pending_live {
-                        pending_recall = None;
-                        try_dispatch_worker_recall(
-                            lease,
-                            visible,
-                            gen,
-                            handle,
-                            &session_id,
-                            &shared,
-                            &hub_weak,
-                            &mut clear_cached_lease,
-                        );
-                        if clear_cached_lease {
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
-                        }
                     } else if conn_state.is_ended()
                         || matches!(conn_state, PanelConnState::Lost { .. })
                     {
                         pending_recall = None;
                     } else {
+                        // Arm and evaluate after draining any queued wire events (so a same-write
+                        // `EVENT link live` + `EVENT role watch` cancels recall before dispatch).
                         pending_recall = Some(lease);
                     }
                 }
@@ -1940,6 +1916,10 @@ fn session_worker_loop(
                         wire_seq,
                         ..
                     } => {
+                        if role == Role::Watch {
+                            pending_recall = None;
+                            clear_cached_lease = true;
+                        }
                         if role_override
                             .as_ref()
                             .is_none_or(|(_, _, prev_seq)| wire_seq >= *prev_seq)
@@ -2142,18 +2122,6 @@ fn session_worker_loop(
                                 lease_check_gen = Some(gen);
                                 meta_dirty = true;
                             }
-                            if let Some(lease) = pending_recall.take() {
-                                try_dispatch_worker_recall(
-                                    lease,
-                                    visible,
-                                    gen,
-                                    handle,
-                                    &session_id,
-                                    &shared,
-                                    &hub_weak,
-                                    &mut clear_cached_lease,
-                                );
-                            }
                             if conn_state.is_live() {
                                 let next = PanelConnState::Live {
                                     instance: inst,
@@ -2288,6 +2256,51 @@ fn session_worker_loop(
                 shared
                     .bytes_parsed
                     .fetch_add(parsed_this_batch, Ordering::Relaxed);
+            }
+        }
+
+        // Evaluate any armed lease recall ONLY once `conn_state` is `Live` (after `REPAINT` has
+        // landed in strict FIFO wire order behind `EVENT link live` and any same-write `EVENT role
+        // watch`) and all queued wire events are drained, checking the effective role at dispatch
+        // time (both worker state and wire-ordered `termd.handle_role`).
+        if let PanelConnState::Live { generation, .. } = &conn_state {
+            if pending_recall.is_some() && !inbox.has_queued_items() {
+                let lease = pending_recall.take().expect("checked above");
+                let effective_role =
+                    role_override
+                        .as_ref()
+                        .map(|(r, _, _)| *r)
+                        .unwrap_or_else(|| {
+                            shared
+                                .published
+                                .lock()
+                                .expect("published mutex poisoned")
+                                .meta
+                                .role
+                        });
+                let wire_is_watch = hub_weak
+                    .upgrade()
+                    .is_some_and(|h| h.termd_handle().handle_role(handle) == Some(Role::Watch));
+                if effective_role == Role::Watch || wire_is_watch {
+                    clear_cached_lease = true;
+                    meta_dirty = true;
+                    coalescer.mark_immediate();
+                } else {
+                    try_dispatch_worker_recall(
+                        lease,
+                        visible,
+                        *generation,
+                        handle,
+                        &session_id,
+                        &shared,
+                        &hub_weak,
+                        &mut clear_cached_lease,
+                    );
+                    if clear_cached_lease {
+                        meta_dirty = true;
+                        coalescer.mark_immediate();
+                    }
+                }
             }
         }
 
@@ -2807,13 +2820,24 @@ fn apply_release_error(
     err: &Error,
 ) -> bool {
     if err.is_code(code::NOT_OWNER) {
-        if !is_role_reply_current(termd, handle, reply_seq, meta.role_seq) {
+        if is_role_reply_current(termd, handle, reply_seq, meta.role_seq) {
+            meta.role_seq = reply_seq;
+            let mut changed = meta.cached_lease.take().is_some();
+            if meta.role == Role::Own || meta.transient_own {
+                meta.role = Role::Attach;
+                meta.transient_own = false;
+                changed = true;
+            }
+            return changed;
+        }
+        // `tracked.role` was already non-`Own` (for example downgraded to `Watch` or `Attach` by
+        // a preceding `EVENT role`): do not promote `Watch` to `Attach` or advance `meta.role_seq`
+        // past that queued `Event::Role`, just drop any stale lease/transient flag if current.
+        if !is_release_error_current(termd, handle, pre_seq, reply_seq, meta.role_seq) {
             return false;
         }
-        meta.role_seq = reply_seq;
         let mut changed = meta.cached_lease.take().is_some();
-        if meta.role == Role::Own || meta.transient_own {
-            meta.role = Role::Attach;
+        if meta.transient_own {
             meta.transient_own = false;
             changed = true;
         }
@@ -3230,64 +3254,82 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 silent_refusal,
                 shared,
                 wake,
-            } => match termd.take_with_seq(handle, &opts) {
-                Ok((reply, reply_seq)) => {
+            } => {
+                if opts.recall && termd.handle_role(handle) == Some(Role::Watch) {
                     let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let applied =
-                        is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
-                    if applied {
-                        guard.meta.role_seq = reply_seq;
-                        apply_take_reply(&mut guard.meta, &opts, &reply);
+                    let changed =
+                        guard.meta.cached_lease.take().is_some() || guard.meta.transient_own;
+                    guard.meta.transient_own = false;
+                    if changed {
                         guard.meta.meta_gen += 1;
                     }
                     drop(guard);
-                    if applied {
+                    if changed {
                         shared.has_news.store(true, Ordering::Release);
                         wake();
                     }
+                    continue;
                 }
-                Err(e) => {
-                    log::debug!("terminal {id}: take was refused: {e}");
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let mut notify = false;
-                    if opts.recall
-                        && matches!(
-                            e.code(),
-                            Some(
-                                code::NO_LEASE
-                                    | code::OWNED
-                                    | code::BAD_REQUEST
-                                    | code::UNSUPPORTED
-                            )
-                        )
-                        && (guard.meta.cached_lease.take().is_some() || guard.meta.transient_own)
-                    {
-                        guard.meta.transient_own = false;
-                        guard.meta.meta_gen += 1;
-                        notify = true;
+                match termd.take_with_seq(handle, &opts) {
+                    Ok((reply, reply_seq)) => {
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        let applied =
+                            is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
+                        if applied {
+                            guard.meta.role_seq = reply_seq;
+                            apply_take_reply(&mut guard.meta, &opts, &reply);
+                            guard.meta.meta_gen += 1;
+                        }
+                        drop(guard);
+                        if applied {
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
+                        }
                     }
-                    if let Some(owner) = e.owner().cloned() {
-                        if guard.meta.owner.as_ref() != Some(&owner) {
-                            guard.meta.owner = Some(owner);
+                    Err(e) => {
+                        log::debug!("terminal {id}: take was refused: {e}");
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        let mut notify = false;
+                        if opts.recall
+                            && matches!(
+                                e.code(),
+                                Some(
+                                    code::NO_LEASE
+                                        | code::OWNED
+                                        | code::BAD_REQUEST
+                                        | code::UNSUPPORTED
+                                )
+                            )
+                            && (guard.meta.cached_lease.take().is_some()
+                                || guard.meta.transient_own)
+                        {
+                            guard.meta.transient_own = false;
                             guard.meta.meta_gen += 1;
                             notify = true;
                         }
-                    }
-                    if !silent_refusal {
-                        guard.pending_take_refusals.push(TakeRefusal {
-                            code: e.code().unwrap_or("error").to_owned(),
-                            message: e.to_string(),
-                            owner: e.owner().cloned(),
-                        });
-                        notify = true;
-                    }
-                    drop(guard);
-                    if notify {
-                        shared.has_news.store(true, Ordering::Release);
-                        wake();
+                        if let Some(owner) = e.owner().cloned() {
+                            if guard.meta.owner.as_ref() != Some(&owner) {
+                                guard.meta.owner = Some(owner);
+                                guard.meta.meta_gen += 1;
+                                notify = true;
+                            }
+                        }
+                        if !silent_refusal {
+                            guard.pending_take_refusals.push(TakeRefusal {
+                                code: e.code().unwrap_or("error").to_owned(),
+                                message: e.to_string(),
+                                owner: e.owner().cloned(),
+                            });
+                            notify = true;
+                        }
+                        drop(guard);
+                        if notify {
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
+                        }
                     }
                 }
-            },
+            }
             AsyncCmd::Release {
                 handle,
                 id,

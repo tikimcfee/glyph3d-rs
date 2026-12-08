@@ -457,10 +457,10 @@ pub fn describe_frame_chrome_full(
             }
             kind
         } else if let Some(badge) = bar.owner_badge.as_ref() {
-            let tone = if badge.owner_label.is_some() {
-                PanelOverlayTone::Amber
-            } else {
+            let tone = if badge.read_only || badge.owner_label.is_none() {
                 PanelOverlayTone::Muted
+            } else {
+                PanelOverlayTone::Amber
             };
             desc.conn_pill = Some((badge.text.as_str(), tone, badge.can_take));
             desc.conn_pill_hovered = badge.can_take
@@ -1451,8 +1451,9 @@ mod tests {
             labels1.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
         assert!(
-            labels1.iter().any(|l| l.text == "80×24 · shared"),
-            "expected shared watch badge in title bar labels"
+            labels1.iter().any(|l| l.text == "80×24 · read-only"),
+            "expected read-only watch badge in title bar labels: {:?}",
+            labels1.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
         assert!(hits1
             .iter()
@@ -1534,5 +1535,95 @@ mod tests {
             confirm_hit.screen_rect,
             cancel_hit.screen_rect
         );
+
+        // 3. Downgrading the owned Attach panel to Watch clears the confirm card, swaps its badge
+        //    to "48×28 · handset · read-only" in Muted tone (not Amber), and drops the Take hit.
+        //    Restoring Watch -> Attach returns to "48×28 · handset" with Amber tone and Take hit.
+        let amber_label = labels1
+            .iter()
+            .find(|l| l.text == "48×28 · handset")
+            .expect("amber attach label")
+            .color;
+        let muted_label = labels1
+            .iter()
+            .find(|l| l.text == "80×24 · read-only")
+            .expect("muted watch label")
+            .color;
+        assert_ne!(
+            amber_label, muted_label,
+            "Amber and Muted pill label colors must differ"
+        );
+
+        assert!(wall.terminal_role("peer-a/rs-wall/t1", PanelRole::Watch));
+        let frame3 = wall.frame();
+        assert!(
+            frame3.resize_confirm.is_none(),
+            "downgrading Attach -> Watch must dismiss pending confirm card"
+        );
+        let (mut shapes3, mut labels3, mut pills3, mut hits3) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome_full(
+                &frame3,
+                &cam1,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes3,
+                &mut labels3,
+                |_| None,
+                None,
+                &mut pills3,
+                None,
+                &mut hits3,
+                None,
+                true,
+            );
+        }
+        let downgraded = labels3
+            .iter()
+            .find(|l| l.text == "48×28 · handset · read-only")
+            .expect("owned Watch badge must show read-only label");
+        assert_eq!(
+            downgraded.color, muted_label,
+            "owned Watch badge must render with Muted tone, not Amber"
+        );
+        assert!(
+            !hits3.iter().any(|h| h.terminal_id == "peer-a/rs-wall/t1"),
+            "downgraded Watch panel must not register a Take hit target"
+        );
+
+        assert!(wall.terminal_role("peer-a/rs-wall/t1", PanelRole::Attach));
+        let frame4 = wall.frame();
+        let (mut shapes4, mut labels4, mut pills4, mut hits4) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome_full(
+                &frame4,
+                &cam1,
+                vp,
+                sf,
+                &mut fonts,
+                &mut shapes4,
+                &mut labels4,
+                |_| None,
+                None,
+                &mut pills4,
+                None,
+                &mut hits4,
+                None,
+                true,
+            );
+        }
+        let restored = labels4
+            .iter()
+            .find(|l| l.text == "48×28 · handset")
+            .expect("restored Attach badge");
+        assert_eq!(restored.color, amber_label);
+        assert!(hits4
+            .iter()
+            .any(|h| h.terminal_id == "peer-a/rs-wall/t1" && h.kind == ConnActionKind::Take));
     }
 }

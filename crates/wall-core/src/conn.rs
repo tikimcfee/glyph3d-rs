@@ -99,6 +99,8 @@ pub struct PanelOwnerBadge {
     pub owner_transient: bool,
     /// Whether clicking the badge can take durable ownership (`role == PanelRole::Attach`).
     pub can_take: bool,
+    /// Whether this viewer is read-only (`role == PanelRole::Watch`).
+    pub read_only: bool,
 }
 
 impl PanelOwnerBadge {
@@ -119,8 +121,16 @@ impl PanelOwnerBadge {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let owner_transient = owner.is_some_and(|o| o.transient);
-        let suffix = owner_label.as_deref().unwrap_or("shared");
-        let text = format!("{pty_cols}×{pty_rows} · {suffix}");
+        let read_only = role == PanelRole::Watch;
+        let text = if read_only {
+            match owner_label.as_deref() {
+                Some(label) => format!("{pty_cols}×{pty_rows} · {label} · read-only"),
+                None => format!("{pty_cols}×{pty_rows} · read-only"),
+            }
+        } else {
+            let suffix = owner_label.as_deref().unwrap_or("shared");
+            format!("{pty_cols}×{pty_rows} · {suffix}")
+        };
         Some(Self {
             text,
             pty_cols,
@@ -128,6 +138,7 @@ impl PanelOwnerBadge {
             owner_label,
             owner_transient,
             can_take: role == PanelRole::Attach,
+            read_only,
         })
     }
 }
@@ -866,6 +877,7 @@ mod tests {
         assert_eq!(badge.owner_label.as_deref(), Some("handset"));
         assert!(badge.owner_transient);
         assert!(badge.can_take);
+        assert!(!badge.read_only);
 
         let vacant =
             PanelOwnerBadge::for_panel(true, PanelRole::Attach, 127, 40, None).expect("shared");
@@ -873,10 +885,19 @@ mod tests {
         assert_eq!(vacant.owner_label, None);
         assert!(!vacant.owner_transient);
         assert!(vacant.can_take);
+        assert!(!vacant.read_only);
 
         let watch = PanelOwnerBadge::for_panel(true, PanelRole::Watch, 127, 40, Some(&phone))
             .expect("watch badge");
+        assert_eq!(watch.text, "127×40 · handset · read-only");
         assert!(!watch.can_take);
+        assert!(watch.read_only);
+
+        let watch_vacant =
+            PanelOwnerBadge::for_panel(true, PanelRole::Watch, 80, 24, None).expect("watch vacant");
+        assert_eq!(watch_vacant.text, "80×24 · read-only");
+        assert!(!watch_vacant.can_take);
+        assert!(watch_vacant.read_only);
 
         assert_eq!(
             PanelOwnerBadge::for_panel(true, PanelRole::Own, 127, 40, Some(&phone)),

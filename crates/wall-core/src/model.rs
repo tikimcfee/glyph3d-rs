@@ -2003,6 +2003,13 @@ impl WallModel {
         self.terminals.get(id).is_some_and(TerminalEntry::is_live)
     }
 
+    /// Whether terminal `id` accepts interactive PTY input (`Live` and not read-only `Watch`).
+    pub fn accepts_terminal_input(&self, id: &str) -> bool {
+        self.terminals
+            .get(id)
+            .is_some_and(|t| t.is_live() && t.role != PanelRole::Watch)
+    }
+
     /// Update terminal `id`'s emulator modes (mouse tracking, alternate screen, etc.).
     pub fn set_terminal_modes(&mut self, id: &str, modes: term_cells::Modes) -> bool {
         let Some(entry) = self.terminals.get_mut(id) else {
