@@ -23,7 +23,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use termd_client::{
-    find_termd, ConnectOptions, Create, Event, Flow, Mode, Role, Subscribe, Target, Termd,
+    find_termd, ConnectOptions, Create, Event, Flow, Role, Subscribe, Target, Termd,
     MAX_SOCKET_PATH_BYTES,
 };
 
@@ -329,13 +329,11 @@ fn run(args: Args) -> Result<(), String> {
 
     let sub = client
         .subscribe_with(&Subscribe {
-            id: term_id.clone(),
-            mode: Mode::Raw,
-            role: Role::Own,
             history_rows: Some(0),
             flow: Some(Flow::Block),
             cols: Some(args.cols),
             rows: Some(args.rows),
+            ..Subscribe::raw(&term_id, Role::Own)
         })
         .map_err(|e| format!("subscribe: {e}"))?;
 

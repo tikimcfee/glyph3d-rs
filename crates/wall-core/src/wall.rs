@@ -3016,10 +3016,13 @@ impl WallCore {
     }
 
     fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
-        let was_live = self
+        let prev = self
             .model
             .terminal(id)
-            .is_some_and(|t| t.conn_state.is_live());
+            .map(|t| (t.conn_state.is_live(), t.conn_state.generation()));
+        let was_live = prev.is_some_and(|(live, _)| live);
+        let prev_gen = prev.and_then(|(_, g)| g);
+        let next_gen = state.generation();
         let leaving_live = !state.is_live();
         let changed = self.model.set_terminal_conn_state(id, state);
         if leaving_live {
@@ -3035,6 +3038,16 @@ impl WallCore {
                 self.pending_link_click = None;
             }
             self.model.set_terminal_preview(id, "");
+        } else if was_live && changed {
+            if let (Some(old_g), Some(new_g)) = (prev_gen, next_gen) {
+                if new_g > old_g {
+                    let label = self.model.name_of(id);
+                    self.model.notify(
+                        format!("{label}: termd upgraded (gen {old_g} -> {new_g})"),
+                        self.now_ms,
+                    );
+                }
+            }
         } else if !was_live && self.model.terminal(id).is_some_and(TerminalEntry::is_owner) {
             // Returning to `Live` as PTY owner: reapply any fullscreen fit, split relayout, or
             // deferred canvas resize that was suppressed while this panel was non-`Live`.
@@ -4933,11 +4946,21 @@ impl WallApi for WallCore {
             .model
             .order()
             .iter()
-            .map(|id| TerminalSummary {
-                id: id.clone(),
-                name: self.model.name_of(id),
-                hidden: self.model.store().hidden(id),
-                group: self.groups.group_of(id),
+            .map(|id| {
+                let entry = self.model.terminal(id);
+                let generation = entry.and_then(|e| e.conn_state.generation());
+                let conn_state = entry
+                    .map(|e| &e.conn_state)
+                    .filter(|s| !s.is_live() || s.generation().is_some())
+                    .cloned();
+                TerminalSummary {
+                    id: id.clone(),
+                    name: self.model.name_of(id),
+                    hidden: self.model.store().hidden(id),
+                    group: self.groups.group_of(id),
+                    generation,
+                    conn_state,
+                }
             })
             .collect();
         let groups = self

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::conn::PanelConnState;
 use crate::geom::Point;
 use crate::router::{is_token_chars, CommandReply, CommandRouter, RegisterMeta};
 use crate::sidebar::SidebarMode;
@@ -456,6 +457,12 @@ pub struct TerminalSummary {
     pub name: String,
     pub hidden: bool,
     pub group: Option<String>,
+    /// Live termd brain generation (`> 0`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Per-panel connection lifecycle state when non-default (`Live { generation > 0 }` or non-`Live`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_state: Option<PanelConnState>,
 }
 
 /// Group summary row returned in [`WallSnapshot`] and group verbs.
@@ -1239,8 +1246,17 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let s = wall.snapshot();
             let fmt_line = |t: &TerminalSummary| {
                 let name_json = serde_json::to_string(&t.name).unwrap_or_default();
+                let gen_suffix = t
+                    .generation
+                    .filter(|&g| g > 0)
+                    .map_or(String::new(), |g| format!(" gen={g}"));
+                let state_suffix = t
+                    .conn_state
+                    .as_ref()
+                    .and_then(PanelConnState::title_pill)
+                    .map_or(String::new(), |pill| format!(" [{pill}]"));
                 format!(
-                    "  {}{}",
+                    "  {}{}{gen_suffix}{state_suffix}",
                     t.id,
                     if t.hidden {
                         format!(" (hidden) {name_json}")
@@ -4066,6 +4082,8 @@ mod tests {
                         name: t.name.clone(),
                         hidden: t.hidden,
                         group: self.group_of(id),
+                        generation: None,
+                        conn_state: None,
                     })
                 })
                 .collect();

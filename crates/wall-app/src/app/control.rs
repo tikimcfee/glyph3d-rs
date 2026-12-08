@@ -226,7 +226,13 @@ impl App {
                                                 (e.position.y * 10.0).round() / 10.0,
                                             )
                                         });
-                                    (t.id.clone(), t.name.clone(), pos, (t.cols, t.rows))
+                                    (
+                                        t.id.clone(),
+                                        t.name.clone(),
+                                        pos,
+                                        (t.cols, t.rows),
+                                        t.generation,
+                                    )
                                 })
                                 .collect();
                             format!(

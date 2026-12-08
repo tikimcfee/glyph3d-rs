@@ -7,15 +7,15 @@ use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use term_cells::Cell;
 use term_session::{
-    code, Flow, HubOptions, Key, LostReason, Mode, News, PanelConnState, PanelExitInfo,
-    ReconnectReason, RemoteAttachError, RemoteAttachOutcome, Role, SessionHub, Sessions, Subscribe,
+    code, Flow, HubOptions, Key, LostReason, News, PanelConnState, PanelExitInfo, ReconnectReason,
+    RemoteAttachError, RemoteAttachOutcome, Role, SessionHub, Sessions, Subscribe, TakeOptions,
     Target,
 };
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
@@ -322,13 +322,8 @@ fn mux_link_drop_clears_front_screen_and_repaint_restores_atomically() {
     .unwrap();
     let mut sess = hub
         .attach_with_options(&Subscribe {
-            id: "peer-a/rs-wall/t1".into(),
-            mode: Mode::Raw,
-            role: Role::Attach,
-            history_rows: None,
             flow: Some(Flow::Lossy),
-            cols: None,
-            rows: None,
+            ..Subscribe::raw("peer-a/rs-wall/t1", Role::Attach)
         })
         .unwrap();
 
@@ -473,13 +468,8 @@ fn clear_on_drop_bypasses_dec2026_sync_frame_hold() {
     .unwrap();
     let mut sess = hub
         .attach_with_options(&Subscribe {
-            id: "peer-a/rs-wall/t1".into(),
-            mode: Mode::Raw,
-            role: Role::Attach,
-            history_rows: None,
             flow: Some(Flow::Lossy),
-            cols: None,
-            rows: None,
+            ..Subscribe::raw("peer-a/rs-wall/t1", Role::Attach)
         })
         .unwrap();
 
@@ -590,13 +580,8 @@ fn mux_offline_subscribe_starts_cleared_and_link_ended_stays_mounted_until_dismi
     .unwrap();
     let mut sess = hub
         .attach_with_options(&Subscribe {
-            id: "worker@peer-b".into(),
-            mode: Mode::Raw,
-            role: Role::Attach,
-            history_rows: None,
             flow: Some(Flow::Lossy),
-            cols: None,
-            rows: None,
+            ..Subscribe::raw("worker@peer-b", Role::Attach)
         })
         .unwrap();
 
@@ -1296,13 +1281,8 @@ fn repaint_after_link_ended_or_lost_is_ignored_and_output_during_pending_live_wa
     .unwrap();
     let mut sess = hub
         .attach_with_options(&Subscribe {
-            id: "peer-a/rs-wall/t1".into(),
-            mode: Mode::Raw,
-            role: Role::Attach,
-            history_rows: None,
             flow: Some(Flow::Lossy),
-            cols: None,
-            rows: None,
+            ..Subscribe::raw("peer-a/rs-wall/t1", Role::Attach)
         })
         .unwrap();
 
@@ -3919,4 +3899,844 @@ fn boot_list_for_boot_filters_first_status_follow_when_initial_list_fails() {
     let _ = extra_server.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
+}
+
+fn send_welcome_1_9(sock: &mut UnixStream, instance: &str, generation: u64, mux: bool) {
+    let mut w = mock_welcome(instance, generation, mux);
+    w.proto = [1, 9];
+    for feat in [
+        "take_if_vacant",
+        "release",
+        "transient_take",
+        "lease_recall",
+        "viewport",
+        "sync",
+        "owner_meta",
+        "writer_meta",
+    ] {
+        w.features.push(feat.into());
+    }
+    sock.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+        .unwrap();
+}
+
+/// Real scratch `g3d-termd` 1.9 end-to-end test: exercises `Sessions::{take, take_sync, release,
+/// viewport, sync_input, owner, last_writer}` and `News::{Owner, Writer, Role, TakeRefused}`.
+#[test]
+fn protocol_1_9_live_sessions_owner_writer_take_release_viewport_and_sync() {
+    let Ok(bin) = termd_client::find_termd() else {
+        return;
+    };
+    let scratch = ScratchDir::new("p19-live");
+    let target = Target::namespace_in(&scratch.0, "p19");
+    let wake_a = Arc::new(WakeSignal::default());
+    let mut opts_a = HubOptions {
+        client_name: "wall-a".into(),
+        ..HubOptions::default()
+    };
+    opts_a.connect.termd_bin = Some(bin.clone());
+    let mut sess_a = Sessions::open_with(&target, opts_a, wake_a.waker()).unwrap();
+    if !sess_a.hub().welcome().has_feature("transient_take") {
+        let _ = sess_a.hub().stop();
+        return;
+    }
+
+    let (tid, cols, rows) = sess_a
+        .spawn(
+            Some(vec!["/bin/sh".into(), "-c".into(), "cat".into()]),
+            100,
+            30,
+        )
+        .unwrap();
+    assert_eq!((cols, rows), (100, 30));
+
+    let wake_b = Arc::new(WakeSignal::default());
+    let mut opts_b = HubOptions {
+        client_name: "viewer-b".into(),
+        ..HubOptions::default()
+    };
+    opts_b.connect.termd_bin = Some(bin);
+    // Attach viewer B as extra namespace ("peer") so it subscribes as `Role::Attach` + `Flow::Lossy`.
+    let mut sess_b = Sessions::open_targets_with(
+        &Target::namespace_in(&scratch.0, "p19-side"),
+        &[("peer".into(), target.clone())],
+        opts_b,
+        wake_b.waker(),
+    )
+    .unwrap();
+    let wid = format!("peer/{tid}");
+    sess_b.adopt(&wid).unwrap();
+    assert_eq!(sess_b.role(&wid), Some(Role::Attach));
+
+    // Viewer B observes wall-a via `News::Owner` and `Sessions::owner`.
+    let mut saw_owner_a = false;
+    assert!(wake_b.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sess_b.pump();
+        for n in news {
+            if let News::Owner { id, owner: Some(o) } = n {
+                if id == wid && o.client == "wall-a" && !o.transient {
+                    saw_owner_a = true;
+                }
+            }
+        }
+        saw_owner_a && sess_b.owner(&wid).is_some_and(|o| o.client == "wall-a")
+    }));
+
+    // Async `take { if_vacant: true }` refuses with `News::TakeRefused { code: "owned", owner: wall-a }`.
+    sess_b.take(
+        &wid,
+        TakeOptions {
+            size: Some((50, 20)),
+            if_vacant: true,
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    let mut saw_refused = false;
+    assert!(wake_b.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sess_b.pump();
+        for n in news {
+            if let News::TakeRefused {
+                id,
+                code: c,
+                owner: Some(o),
+                ..
+            } = n
+            {
+                if id == wid && c == code::OWNED && o.client == "wall-a" {
+                    saw_refused = true;
+                }
+            }
+        }
+        saw_refused
+    }));
+    assert_eq!(sess_b.role(&wid), Some(Role::Attach));
+
+    // Transient `take_sync` promotes viewer B, stores cached lease, and resizes PTY to 50x20.
+    let taken = sess_b
+        .take_sync(
+            &wid,
+            &TakeOptions {
+                size: Some((50, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(taken.role, Role::Own);
+    assert!(sess_b.is_transient_owner(&wid));
+    assert!(sess_b.cached_lease(&wid).is_some());
+
+    // Advisory viewport + interactive input + sync barrier -> wall-a hears `News::Owner` + `News::Writer`.
+    sess_b.viewport(&wid, 64, 22);
+    sess_b.paste(&wid, "hello\n");
+    let _ = sess_b.sync_input(&wid).unwrap();
+
+    let mut saw_owner_b = false;
+    let mut saw_writer_b = false;
+    assert!(wake_a.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sess_a.pump();
+        for n in news {
+            match n {
+                News::Owner { id, owner: Some(o) }
+                    if id == tid && o.client == "viewer-b" && o.transient =>
+                {
+                    saw_owner_b = true;
+                }
+                News::Writer {
+                    id,
+                    writer: Some(w),
+                } if id == tid && w.client == "viewer-b" => {
+                    saw_writer_b = true;
+                }
+                _ => {}
+            }
+        }
+        saw_owner_b && saw_writer_b
+    }));
+    assert_eq!(
+        sess_a.last_writer(&tid).map(|w| w.client.as_str()),
+        Some("viewer-b")
+    );
+
+    // Explicit `release` demotes viewer B, clears cached lease, and reinstates wall-a at 100x30.
+    sess_b.release(&wid, None);
+    assert!(wake_b.wait_until(Duration::from_secs(5), || {
+        sess_b.pump();
+        sess_b.role(&wid) == Some(Role::Attach) && sess_b.cached_lease(&wid).is_none()
+    }));
+    assert!(wake_a.wait_until(Duration::from_secs(5), || {
+        sess_a.pump();
+        sess_a.role(&tid) == Some(Role::Own)
+            && sess_a
+                .screen(&tid)
+                .is_some_and(|s| (s.cols, s.rows) == (100, 30))
+    }));
+
+    let _ = sess_a.hub().stop();
+    let _ = sess_b.hub().stop();
+}
+
+/// Live-to-live `EVENT link { state: "live", generation: N+1 }` updates `PanelConnState::Live.generation`,
+/// emits `News::ConnState`, and invalidates any cached transient lease token from generation `N`.
+#[test]
+fn live_to_live_generation_bump_updates_conn_state_and_invalidates_cached_lease() {
+    let scratch = ScratchDir::new("gen-bump");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let mux_listener = UnixListener::bind(&mux_sock).unwrap();
+    let (upgrade_tx, upgrade_rx) = mpsc::channel::<()>();
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = mux_listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_1_9(&mut s, "mux-19", 1, true);
+
+        while let Some(req_f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&req_f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap();
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 11, "role": "attach", "seq": 1, "cols": 100, "rows": 30,
+                            "instance": "inst-remote", "generation": 2
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        11,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": "t1",
+                            "instance": "inst-remote", "generation": 2
+                        }),
+                    );
+                    send_repaint(&mut s, 11, 100, 30, b"GEN-2");
+                }
+                Some("take") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 50, "rows": 20,
+                            "transient": true, "generation": 2, "lease": "lease-gen-2"
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        11,
+                        serde_json::json!({
+                            "ev": "owner",
+                            "owner": {"conn": 9, "client": "wall-local", "transient": true}
+                        }),
+                    );
+                    // Wait for test signal, then push live-to-live upgrade: gen 2 -> gen 3!
+                    if upgrade_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                        send_link(
+                            &mut s,
+                            11,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t1",
+                                "instance": "inst-remote", "generation": 3
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            11,
+                            serde_json::json!({
+                                "ev": "role", "role": "attach", "reason": "upgrade"
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            11,
+                            serde_json::json!({"ev": "owner", "owner": null}),
+                        );
+                        send_repaint(&mut s, 11, 100, 30, b"GEN-3-UPGRADED");
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.connect_remote_socket(mux_sock).unwrap();
+
+    let rid = "peer-a/rs-wall/t1";
+    assert_eq!(
+        sessions.attach_remote(rid).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state(rid)
+            .is_some_and(|s| matches!(s, PanelConnState::Live { generation: 2, .. }))
+    }));
+
+    // Take transient lease in generation 2.
+    let taken = sessions
+        .take_sync(
+            rid,
+            &TakeOptions {
+                size: Some((50, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(taken.lease.as_deref(), Some("lease-gen-2"));
+    assert_eq!(
+        sessions
+            .cached_lease(rid)
+            .map(|l| (l.generation, l.lease.as_str())),
+        Some((2, "lease-gen-2"))
+    );
+    // Pump so `News::Owner(wall-local)` lands before triggering the upgrade cut.
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .owner(rid)
+            .is_some_and(|o| o.client == "wall-local" && o.transient)
+    }));
+
+    // Trigger live-to-live upgrade to generation 3.
+    upgrade_tx.send(()).unwrap();
+
+    let mut saw_gen3_news = false;
+    let mut saw_demote_role = false;
+    let mut saw_vacant_owner = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            match n {
+                News::ConnState {
+                    id,
+                    state: PanelConnState::Live { generation: 3, .. },
+                } if id == rid => saw_gen3_news = true,
+                News::Role {
+                    id,
+                    role: Role::Attach,
+                    ..
+                } if id == rid => saw_demote_role = true,
+                News::Owner { id, owner: None } if id == rid => saw_vacant_owner = true,
+                _ => {}
+            }
+        }
+        saw_gen3_news
+            && saw_demote_role
+            && saw_vacant_owner
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("GEN-3-UPGRADED"))
+    }));
+    assert_eq!(
+        sessions.cached_lease(rid),
+        None,
+        "live-to-live generation bump must drop cached transient lease"
+    );
+    assert!(!sessions.is_transient_owner(rid));
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+/// Across a `mux.sock` restart (new mux instance), `Sessions` recalls a cached transient lease
+/// with `recall: true` when the remote terminal's `generation` is unchanged, and drops the lease
+/// without recalling when `generation` incremented while down.
+#[test]
+fn remote_mux_bus_restart_recalls_same_gen_lease_and_drops_on_upgrade() {
+    let scratch = ScratchDir::new("mux-recall");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let mux_sock_srv = mux_sock.clone();
+    let mux_listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let (rebind2_tx, rebind2_rx) = mpsc::channel::<()>();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let (rebind3_tx, rebind3_rx) = mpsc::channel::<()>();
+    let saw_recall_req = Arc::new(AtomicBool::new(false));
+    let saw_gen3_take = Arc::new(AtomicBool::new(false));
+    let saw_recall_srv = Arc::clone(&saw_recall_req);
+    let saw_gen3_srv = Arc::clone(&saw_gen3_take);
+
+    let mux_server = thread::spawn(move || {
+        // Bus generation 1: attach + take transient lease "L-BUS" in remote gen 5, then stop bus.
+        {
+            let (mut s, _) = mux_listener1.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec).unwrap();
+            send_welcome_1_9(&mut s, "mux-run-1", 1, true);
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 1, "role": "attach", "seq": 1, "cols": 100, "rows": 30,
+                                "instance": "r-inst", "generation": 5
+                            }),
+                        );
+                        send_repaint(&mut s, 1, 100, 30, b"RUN-1");
+                    }
+                    Some("take") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 48, "rows": 20,
+                                "transient": true, "generation": 5, "lease": "L-BUS"
+                            }),
+                        );
+                        let _ = drop1_rx.recv_timeout(Duration::from_secs(5));
+                        break;
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+            drop(s);
+            drop(mux_listener1);
+            let _ = fs::remove_file(&mux_sock_srv);
+        }
+
+        // Wait until the wall has observed bus-down, then bind Bus #2 (same remote generation 5).
+        rebind2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mux_listener2 = UnixListener::bind(&mux_sock_srv).unwrap();
+            let (mut s, _) = mux_listener2.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec).unwrap();
+            send_welcome_1_9(&mut s, "mux-run-2", 1, true);
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 2, "role": "attach", "seq": 2, "cols": 100, "rows": 30,
+                                "instance": "r-inst", "generation": 5
+                            }),
+                        );
+                        send_repaint(&mut s, 2, 100, 30, b"RUN-2");
+                    }
+                    Some("take") => {
+                        if v["recall"] == true
+                            && v["transient"] == true
+                            && v["if_vacant"] == true
+                            && v["lease"] == "L-BUS"
+                        {
+                            saw_recall_srv.store(true, Ordering::Release);
+                        }
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "role": "own", "cols": 48, "rows": 20,
+                                "transient": true, "generation": 5, "lease": "L-BUS"
+                            }),
+                        );
+                        let _ = drop2_rx.recv_timeout(Duration::from_secs(5));
+                        break;
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+            drop(s);
+            drop(mux_listener2);
+            let _ = fs::remove_file(&mux_sock_srv);
+        }
+
+        // Wait until the wall has observed bus-down again, then bind Bus #3 (remote upgraded to gen 6).
+        rebind3_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mux_listener3 = UnixListener::bind(&mux_sock_srv).unwrap();
+            let (mut s, _) = mux_listener3.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec).unwrap();
+            send_welcome_1_9(&mut s, "mux-run-3", 1, true);
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 3, "role": "attach", "seq": 3, "cols": 100, "rows": 30,
+                                "instance": "r-inst", "generation": 6
+                            }),
+                        );
+                        send_repaint(&mut s, 3, 100, 30, b"RUN-3-GEN6");
+                    }
+                    Some("take") => {
+                        saw_gen3_srv.store(true, Ordering::Release);
+                        send_reply(&mut s, req, serde_json::json!({"role": "own"}));
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.connect_remote_socket(mux_sock).unwrap();
+
+    let rid = "peer-a/rs-wall/t1";
+    sessions.attach_remote(rid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(rid)
+            .is_some_and(|s| screen_text(s).contains("RUN-1"))
+    }));
+
+    sessions
+        .take_sync(
+            rid,
+            &TakeOptions {
+                size: Some((48, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(sessions.role(rid), Some(Role::Own));
+
+    // Stop bus #1 -> wait for BusDropped -> start bus #2 (same remote gen 5) -> automatic recall!
+    drop1_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(rid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+    rebind2_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        saw_recall_req.load(Ordering::Acquire)
+            && sessions.role(rid) == Some(Role::Own)
+            && sessions.is_transient_owner(rid)
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("RUN-2"))
+    }));
+
+    // Stop bus #2 -> wait for BusDropped -> start bus #3 (upgraded remote gen 6) -> lease dropped!
+    drop2_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(rid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::BusDropped,
+                ..
+            })
+        )
+    }));
+    rebind3_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state(rid)
+            .is_some_and(|s| matches!(s, PanelConnState::Live { generation: 6, .. }))
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("RUN-3-GEN6"))
+    }));
+    // Confirm a sync viewport round-trip settles with no `take` ever sent on gen 6.
+    sessions.viewport_sync(rid, 80, 24).unwrap();
+    assert!(!saw_gen3_take.load(Ordering::Acquire));
+    assert_eq!(sessions.role(rid), Some(Role::Attach));
+    assert_eq!(sessions.cached_lease(rid), None);
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+/// `panel_hidden` keeps durable `Role::Own` untouched while suppressing VT parsing/publishes during
+/// output bursts; `panel_shown` requests a fresh `REPAINT` and renders up-to-date text; hiding a
+/// transient owner releases its transient lease immediately (zero timers).
+#[test]
+fn panel_hidden_pauses_output_keeps_durable_own_releases_transient_and_panel_shown_repaints() {
+    let scratch = ScratchDir::new("panel-vis");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let (flood_tx, flood_rx) = mpsc::channel::<()>();
+    let durable_released = Arc::new(AtomicBool::new(false));
+    let transient_released = Arc::new(AtomicBool::new(false));
+    let repaint_count = Arc::new(AtomicUsize::new(0));
+    let durable_released_srv = Arc::clone(&durable_released);
+    let transient_released_srv = Arc::clone(&transient_released);
+    let repaint_count_srv = Arc::clone(&repaint_count);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_1_9(&mut s, "inst-vis", 1, false);
+
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap();
+            match v["op"].as_str() {
+                Some("status_follow") => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                Some("subscribe") => {
+                    let id = v["id"].as_str().unwrap_or("");
+                    if id == "t-dur" {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 1, "role": "own", "seq": 1, "cols": 80, "rows": 24
+                            }),
+                        );
+                        send_repaint(&mut s, 1, 80, 24, b"DURABLE-INITIAL");
+                    } else {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": 2, "role": "own", "seq": 1, "cols": 50, "rows": 20,
+                                "transient": true, "generation": 1, "lease": "L-TRAN"
+                            }),
+                        );
+                        send_repaint(&mut s, 2, 50, 20, b"TRANSIENT-INITIAL");
+                    }
+                }
+                Some("ping") => {
+                    send_reply(&mut s, req, serde_json::json!({}));
+                    if flood_rx.try_recv().is_ok() {
+                        // Flood output on hidden durable handle 1, followed by a title marker so
+                        // the test knows the worker processed the entire burst deterministically.
+                        for i in 0..8u64 {
+                            s.write_all(&frame::encode_output(
+                                1,
+                                10 + i * 16,
+                                b"HIDDEN-FLOOD-ROW\r\n",
+                            ))
+                            .unwrap();
+                        }
+                        send_link(
+                            &mut s,
+                            1,
+                            serde_json::json!({"ev": "title", "title": "FLOOD-DRAINED"}),
+                        );
+                    }
+                }
+                Some("repaint") => {
+                    let h = v["handle"].as_u64().unwrap() as u32;
+                    send_reply(&mut s, req, serde_json::json!({}));
+                    if h == 1 {
+                        repaint_count_srv.fetch_add(1, Ordering::AcqRel);
+                        send_repaint(&mut s, 1, 80, 24, b"AFTER-SHOW-REPAINT");
+                    }
+                }
+                Some("release") => {
+                    let h = v["handle"].as_u64().unwrap() as u32;
+                    if h == 1 {
+                        durable_released_srv.store(true, Ordering::Release);
+                    } else if h == 2 {
+                        transient_released_srv.store(true, Ordering::Release);
+                    }
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"role": "attach", "cols": 80, "rows": 24}),
+                    );
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions =
+        Sessions::open_with(&Target::socket(&sock), HubOptions::default(), wake.waker()).unwrap();
+    sessions.adopt("t-dur").unwrap();
+    // Adopt a transient session via hub directly to test transient hide release cleanly.
+    let mut tran_sess = sessions
+        .hub()
+        .attach_with_options(&Subscribe {
+            transient: Some(true),
+            ..Subscribe::raw("t-tran", Role::Own)
+        })
+        .unwrap();
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        tran_sess.pump();
+        sessions
+            .screen("t-dur")
+            .is_some_and(|s| screen_text(s).contains("DURABLE-INITIAL"))
+            && screen_text(tran_sess.screen()).contains("TRANSIENT-INITIAL")
+    }));
+    assert_eq!(sessions.role("t-dur"), Some(Role::Own));
+    assert!(tran_sess.is_transient_owner());
+
+    // 1. Hide durable panel: keeps Role::Own untouched; output flood while hidden produces zero
+    //    screen changes on `front_screen` (only metadata title confirms worker drained the burst).
+    let screen_gen_before = sessions.screen("t-dur").unwrap().generation;
+    sessions.panel_hidden("t-dur");
+    assert_eq!(sessions.is_panel_visible("t-dur"), Some(false));
+
+    flood_tx.send(()).unwrap();
+    sessions.hub().client().ping().unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == "t-dur" && title == "FLOOD-DRAINED"),
+        )
+    }));
+    assert!(!durable_released.load(Ordering::Acquire));
+    assert_eq!(sessions.role("t-dur"), Some(Role::Own));
+    assert_eq!(
+        sessions.screen("t-dur").unwrap().generation,
+        screen_gen_before,
+        "hidden durable panel must not publish screen fills during output flood"
+    );
+    assert!(
+        !screen_text(sessions.screen("t-dur").unwrap()).contains("HIDDEN-FLOOD-ROW"),
+        "hidden durable panel must skip VT parsing while hidden"
+    );
+
+    // 2. Show durable panel: triggers fresh REPAINT and lands post-hidden screen atomically.
+    sessions.panel_shown("t-dur");
+    assert_eq!(sessions.is_panel_visible("t-dur"), Some(true));
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        repaint_count.load(Ordering::Acquire) >= 1
+            && sessions
+                .screen("t-dur")
+                .is_some_and(|s| screen_text(s).contains("AFTER-SHOW-REPAINT"))
+    }));
+
+    // 3. Hide transient lessee: releases ownership immediately (zero timers) and demotes to Attach.
+    tran_sess.set_visible(false);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        tran_sess.pump();
+        transient_released.load(Ordering::Acquire)
+            && tran_sess.role() == Role::Attach
+            && !tran_sess.is_transient_owner()
+    }));
+
+    drop(tran_sess);
+    drop(sessions);
+    let _ = server.join();
+}
+
+/// On a 1.8 peer that rejects `viewport` with `code: "unsupported"`, `Sessions::viewport` ignores
+/// the refusal cleanly with zero user notices and without disturbing the live session.
+#[test]
+fn viewport_unsupported_on_1_8_peer_is_ignored_silently() {
+    let scratch = ScratchDir::new("vp-18");
+    let sock = scratch.socket("primary.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let saw_vp = Arc::new(AtomicBool::new(false));
+    let saw_vp_srv = Arc::clone(&saw_vp);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome(&mut s, "inst-18", 1, false);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap();
+            match v["op"].as_str() {
+                Some("status_follow") => {
+                    send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}));
+                }
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({"handle": 1, "role": "own", "seq": 1, "cols": 80, "rows": 24}),
+                    );
+                    send_repaint(&mut s, 1, 80, 24, b"PEER-1-8");
+                }
+                Some("viewport") => {
+                    saw_vp_srv.store(true, Ordering::Release);
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req,
+                            "ok": false,
+                            "error": {"code": "unsupported", "message": "viewport unsupported on 1.8"}
+                        }),
+                    ))
+                    .unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions =
+        Sessions::open_with(&Target::socket(&sock), HubOptions::default(), wake.waker()).unwrap();
+    sessions.adopt("t1").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("PEER-1-8"))
+    }));
+
+    sessions.viewport("t1", 60, 20);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        assert!(
+            !news
+                .iter()
+                .any(|n| matches!(n, News::Notice { .. } | News::TakeRefused { .. })),
+            "unsupported viewport on 1.8 must not emit user-facing notices: {news:?}"
+        );
+        saw_vp.load(Ordering::Acquire)
+    }));
+    // Sync viewport call still exposes the raw wire error directly to sync callers.
+    let err = sessions.viewport_sync("t1", 60, 20).unwrap_err();
+    assert!(err.is_code(code::UNSUPPORTED));
+
+    drop(sessions);
+    let _ = server.join();
 }

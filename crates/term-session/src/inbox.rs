@@ -15,6 +15,7 @@ struct QueueState {
     items: VecDeque<Event>,
     queued_bytes: usize,
     pending_theme: Option<Theme>,
+    pending_visible: Option<bool>,
     closed: bool,
 }
 
@@ -32,6 +33,7 @@ impl SessionInbox {
                 items: VecDeque::with_capacity(64),
                 queued_bytes: 0,
                 pending_theme: None,
+                pending_visible: None,
                 closed: false,
             }),
             not_empty: Condvar::new(),
@@ -101,7 +103,10 @@ impl SessionInbox {
         if was_full || guard.items.is_empty() {
             self.not_full.notify_all();
         }
-        !guard.closed || !guard.items.is_empty() || guard.pending_theme.is_some()
+        !guard.closed
+            || !guard.items.is_empty()
+            || guard.pending_theme.is_some()
+            || guard.pending_visible.is_some()
     }
 
     /// Queues a live [`Theme`] update for the session worker thread (replacing any older pending
@@ -121,11 +126,32 @@ impl SessionInbox {
         guard.pending_theme.take()
     }
 
-    /// Waits for at least one event or theme update to arrive, `deadline` (when `Some`) to pass,
-    /// or closure. Returns `false` when closed and empty.
+    /// Queues a panel visibility transition (`panel_shown` / `panel_hidden`) for the session
+    /// worker thread and wakes it immediately without blocking the caller.
+    pub(crate) fn set_visible(&self, visible: bool) {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        if guard.closed {
+            return;
+        }
+        guard.pending_visible = Some(visible);
+        self.not_empty.notify_one();
+    }
+
+    /// Takes the latest pending panel visibility update queued by the host, if any.
+    pub(crate) fn take_visible(&self) -> Option<bool> {
+        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        guard.pending_visible.take()
+    }
+
+    /// Waits for at least one event, theme update, or visibility change to arrive, `deadline`
+    /// (when `Some`) to pass, or closure. Returns `false` when closed and empty.
     pub(crate) fn wait_for_activity(&self, deadline: Option<Instant>) -> bool {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        while guard.items.is_empty() && guard.pending_theme.is_none() && !guard.closed {
+        while guard.items.is_empty()
+            && guard.pending_theme.is_none()
+            && guard.pending_visible.is_none()
+            && !guard.closed
+        {
             match deadline {
                 None => {
                     guard = self.not_empty.wait(guard).expect("inbox mutex poisoned");
@@ -145,12 +171,16 @@ impl SessionInbox {
                     if timed_out.timed_out() {
                         return !guard.closed
                             || !guard.items.is_empty()
-                            || guard.pending_theme.is_some();
+                            || guard.pending_theme.is_some()
+                            || guard.pending_visible.is_some();
                     }
                 }
             }
         }
-        !guard.closed || !guard.items.is_empty() || guard.pending_theme.is_some()
+        !guard.closed
+            || !guard.items.is_empty()
+            || guard.pending_theme.is_some()
+            || guard.pending_visible.is_some()
     }
 
     /// Marks the inbox closed and wakes both producer and consumer threads immediately.

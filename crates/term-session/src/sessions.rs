@@ -26,8 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use term_cells::{Modes, Screen};
 use termd_client::{
-    code, Flow, Key, KeyAction, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt, RemoteTermInfo,
-    Role, Subscribe, Target, View,
+    code, Flow, Key, KeyAction, Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo,
+    ReleaseReply, RemoteTermInfo, Role, Subscribe, SyncReply, TakeOptions, TakeReply, Target, View,
+    WriterInfo,
 };
 use wall_core::conn::{parse_remote_terminal_id, LostReason, PanelConnState, ReconnectReason};
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
@@ -37,7 +38,7 @@ use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
 use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 use crate::hub::{DaemonEvent, HubOptions, SessionHub, SpawnOptions};
 use crate::remote::{connect_mux_socket, RemoteAttachError};
-use crate::session::{ExitInfo, ScrollbackState, TerminalSession};
+use crate::session::{CachedLease, ExitInfo, ScrollbackState, TerminalSession};
 
 /// The namespace the native wall keeps its terminals in (`rs-wall`, separate from the browser
 /// wall's `wall` namespace so two owners do not fight over terminal sizes).
@@ -71,6 +72,23 @@ pub enum News {
         id: String,
         role: Role,
         owner: Option<String>,
+    },
+    /// (1.9, feature `owner_meta`) Current terminal owner changed (`None` when vacant).
+    Owner {
+        id: String,
+        owner: Option<OwnerInfo>,
+    },
+    /// (1.9, feature `writer_meta`) Edge-triggered most recent interactive writer (`None` when cleared).
+    Writer {
+        id: String,
+        writer: Option<WriterInfo>,
+    },
+    /// Structured refusal from an asynchronous `take` (e.g. `code: "owned"` with `owner`).
+    TakeRefused {
+        id: String,
+        code: String,
+        message: String,
+        owner: Option<OwnerInfo>,
     },
     /// Its program exited and the terminal closed: nothing more arrives.
     Ended { id: String },
@@ -147,6 +165,8 @@ struct TrackedSession {
     reported_osc_title: String,
     reported_modes: Modes,
     reported_role: Role,
+    reported_owner: Option<OwnerInfo>,
+    reported_writer: Option<WriterInfo>,
     reported_conn_state: PanelConnState,
     logged_exit: bool,
     logged_error: Option<(String, String)>,
@@ -157,6 +177,8 @@ impl TrackedSession {
         let reported_size = (session.screen().cols, session.screen().rows);
         let reported_modes = session.modes();
         let reported_role = session.role();
+        let reported_owner = session.owner().cloned();
+        let reported_writer = session.last_writer().cloned();
         let reported_conn_state = session.conn_state().clone();
         Self {
             session,
@@ -165,6 +187,8 @@ impl TrackedSession {
             reported_osc_title: String::new(),
             reported_modes,
             reported_role,
+            reported_owner,
+            reported_writer,
             reported_conn_state,
             logged_exit: false,
             logged_error: None,
@@ -478,6 +502,137 @@ impl Sessions {
         self.live.get(id).map(|t| t.session.role())
     }
 
+    /// Current terminal owner reported by `EVENT owner` (protocol 1.9), if tracked and owned.
+    pub fn owner(&self, id: &str) -> Option<&OwnerInfo> {
+        self.live.get(id).and_then(|t| t.session.owner())
+    }
+
+    /// Most recent interactive writer reported by `EVENT writer` (protocol 1.9), if tracked.
+    pub fn last_writer(&self, id: &str) -> Option<&WriterInfo> {
+        self.live.get(id).and_then(|t| t.session.last_writer())
+    }
+
+    /// Cached same-generation transient lease token for `id`, if held or retained for recall.
+    pub fn cached_lease(&self, id: &str) -> Option<&CachedLease> {
+        self.live.get(id).and_then(|t| t.session.cached_lease())
+    }
+
+    /// Whether `id` currently holds a transient lease (`Role::Own` with `transient: true`).
+    pub fn is_transient_owner(&self, id: &str) -> bool {
+        self.live
+            .get(id)
+            .is_some_and(|t| t.session.is_transient_owner())
+    }
+
+    /// Whether panel `id` is currently marked visible (`panel_shown` vs `panel_hidden`).
+    pub fn is_panel_visible(&self, id: &str) -> Option<bool> {
+        self.live.get(id).map(|t| t.session.is_visible())
+    }
+
+    /// Queues an asynchronous 1.9 `take` on `id` (`News::Role` / `News::Owner` / `News::TakeRefused`
+    /// arrive on [`Self::pump`]).
+    pub fn take(&mut self, id: &str, opts: TakeOptions) {
+        if let Some(tracked) = self.live.get(id) {
+            tracked.session.send_take(opts);
+        }
+    }
+
+    /// Synchronous 1.9 `take` on `id`, returning [`TakeReply`] or a wire refusal (`code::OWNED`
+    /// carrying `error.owner()`).
+    pub fn take_sync(
+        &mut self,
+        id: &str,
+        opts: &TakeOptions,
+    ) -> Result<TakeReply, termd_client::Error> {
+        let Some(tracked) = self.live.get_mut(id) else {
+            return Err(termd_client::Error::Wire(termd_client::WireError::new(
+                code::NOT_SUBSCRIBED,
+                format!("terminal '{id}' is not tracked"),
+            )));
+        };
+        tracked.session.take(opts)
+    }
+
+    /// Queues an asynchronous 1.9 `release` on `id`, demoting in place to `attach` (`lossy`) and
+    /// clearing any cached transient lease token.
+    pub fn release(&mut self, id: &str, restore: Option<(u16, u16)>) {
+        if let Some(tracked) = self.live.get(id) {
+            tracked.session.send_release(restore);
+        }
+    }
+
+    /// Synchronous 1.9 `release` on `id`.
+    pub fn release_sync(
+        &mut self,
+        id: &str,
+        restore: Option<(u16, u16)>,
+    ) -> Result<ReleaseReply, termd_client::Error> {
+        let Some(tracked) = self.live.get_mut(id) else {
+            return Err(termd_client::Error::Wire(termd_client::WireError::new(
+                code::NOT_SUBSCRIBED,
+                format!("terminal '{id}' is not tracked"),
+            )));
+        };
+        tracked.session.release(restore)
+    }
+
+    /// Queues a coalesced advisory 1.9 `viewport` update `(cols, rows)` on `id` (never resizes
+    /// the PTY; `unsupported` on 1.8 peers is ignored silently).
+    pub fn viewport(&mut self, id: &str, cols: u16, rows: u16) {
+        if let Some(tracked) = self.live.get(id) {
+            tracked.session.send_viewport(cols, rows);
+        }
+    }
+
+    /// Synchronous advisory 1.9 `viewport` update on `id`.
+    pub fn viewport_sync(&self, id: &str, cols: u16, rows: u16) -> Result<(), termd_client::Error> {
+        let Some(tracked) = self.live.get(id) else {
+            return Err(termd_client::Error::Wire(termd_client::WireError::new(
+                code::NOT_SUBSCRIBED,
+                format!("terminal '{id}' is not tracked"),
+            )));
+        };
+        tracked.session.viewport(cols, rows)
+    }
+
+    /// Synchronous 1.9 `sync` barrier ordered behind all prior input on `id`.
+    pub fn sync_input(&self, id: &str) -> Result<SyncReply, termd_client::Error> {
+        let Some(tracked) = self.live.get(id) else {
+            return Err(termd_client::Error::Wire(termd_client::WireError::new(
+                code::NOT_SUBSCRIBED,
+                format!("terminal '{id}' is not tracked"),
+            )));
+        };
+        tracked.session.sync()
+    }
+
+    /// Marks panel `id` hidden (`panel_hidden`): durable `Role::Own` is untouched, VT parsing and
+    /// screen publishes pause (zero wakeups on hidden floods), and transient leases release
+    /// immediately.
+    pub fn panel_hidden(&mut self, id: &str) {
+        self.set_panel_visible(id, false);
+    }
+
+    /// Marks panel `id` visible (`panel_shown`): resumes VT parsing and requests an authoritative
+    /// `REPAINT` so zero stale frames render.
+    pub fn panel_shown(&mut self, id: &str) {
+        self.set_panel_visible(id, true);
+    }
+
+    /// Sets panel `id`'s visibility (`true` = `panel_shown`, `false` = `panel_hidden`).
+    pub fn set_panel_visible(&mut self, id: &str, visible: bool) {
+        if let Some(tracked) = self.live.get(id) {
+            tracked.session.set_visible(visible);
+        }
+    }
+
+    /// Updates visibility for every tracked panel (e.g. window occluded/minimized vs shown).
+    pub fn set_all_panels_visible(&mut self, visible: bool) {
+        for tracked in self.live.values() {
+            tracked.session.set_visible(visible);
+        }
+    }
+
     /// Configures the path of `agent bus run`'s mux Unix socket (`<rmuxai data dir>/bus/mux.sock`)
     /// that the wall dials directly on demand without spawning or supervising any child process.
     pub fn set_remote_mux_socket(&mut self, socket_path: PathBuf) {
@@ -527,13 +682,9 @@ impl Sessions {
             .spawn(move || {
                 while let Ok(req) = rx.recv() {
                     let result = worker_hub.attach_with_options(&Subscribe {
-                        id: req.id.clone(),
-                        mode: Mode::Raw,
-                        role: Role::Attach,
                         history_rows: Some(0),
                         flow: Some(Flow::Lossy),
-                        cols: None,
-                        rows: None,
+                        ..Subscribe::raw(&req.id, Role::Attach)
                     });
                     if let Ok(mut guard) = outcomes.lock() {
                         guard.push_back((hub_gen, MuxSubOutcome { req, result }));
@@ -1593,13 +1744,8 @@ impl Sessions {
             };
             let session = ehub
                 .attach_with_options(&Subscribe {
-                    id: raw_id.clone(),
-                    mode: Mode::Raw,
-                    role: Role::Attach,
-                    history_rows: None,
                     flow: Some(Flow::Lossy),
-                    cols: None,
-                    rows: None,
+                    ..Subscribe::raw(&raw_id, Role::Attach)
                 })
                 .map_err(|e| format!("termd ({ns_name}) subscribe {raw_id}: {e}"))?;
             if ns_name == "agents" {
@@ -1610,6 +1756,8 @@ impl Sessions {
             if let Some(prev) = self.live.get(id) {
                 next.reported_conn_state = prev.reported_conn_state.clone();
                 next.reported_role = prev.reported_role;
+                next.reported_owner = prev.reported_owner.clone();
+                next.reported_writer = prev.reported_writer.clone();
             }
             self.live.insert(id.to_owned(), next);
             return Ok(dims);
@@ -1627,6 +1775,8 @@ impl Sessions {
             // `News::ConnState` returning to `Live`.
             next.reported_conn_state = prev.reported_conn_state.clone();
             next.reported_role = prev.reported_role;
+            next.reported_owner = prev.reported_owner.clone();
+            next.reported_writer = prev.reported_writer.clone();
         }
         self.live.insert(id.to_owned(), next);
         Ok(dims)
@@ -2068,7 +2218,23 @@ impl Sessions {
                 news.push(News::Role {
                     id: id.clone(),
                     role,
-                    owner: None,
+                    owner: tracked.session.owner().map(|o| o.client.clone()),
+                });
+            }
+
+            if tracked.session.owner() != tracked.reported_owner.as_ref() {
+                tracked.reported_owner = tracked.session.owner().cloned();
+                news.push(News::Owner {
+                    id: id.clone(),
+                    owner: tracked.reported_owner.clone(),
+                });
+            }
+
+            if tracked.session.last_writer() != tracked.reported_writer.as_ref() {
+                tracked.reported_writer = tracked.session.last_writer().cloned();
+                news.push(News::Writer {
+                    id: id.clone(),
+                    writer: tracked.reported_writer.clone(),
                 });
             }
 
@@ -2141,6 +2307,15 @@ impl Sessions {
                 news.push(News::Notice {
                     id: id.clone(),
                     message,
+                });
+            }
+
+            for refusal in tracked.session.take_refusals() {
+                news.push(News::TakeRefused {
+                    id: id.clone(),
+                    code: refusal.code,
+                    message: refusal.message,
+                    owner: refusal.owner,
                 });
             }
 
@@ -2223,10 +2398,16 @@ impl Sessions {
                             if new_session.pump() {
                                 any_screen_changed = true;
                             }
-                            let prev = self
-                                .live
-                                .get(&req.id)
-                                .map(|t| (t.reported_conn_state.clone(), t.reported_role));
+                            let prev = self.live.get(&req.id).map(|t| {
+                                (
+                                    t.reported_conn_state.clone(),
+                                    t.reported_role,
+                                    t.reported_owner.clone(),
+                                    t.reported_writer.clone(),
+                                    t.session.cached_lease().cloned(),
+                                    t.session.is_visible(),
+                                )
+                            });
                             let mut next = TrackedSession::new(
                                 new_session,
                                 SessionOrigin::Remote {
@@ -2235,7 +2416,39 @@ impl Sessions {
                                     terminal: req.terminal,
                                 },
                             );
-                            if let Some((prev_state, prev_role)) = prev {
+                            if let Some((
+                                prev_state,
+                                prev_role,
+                                prev_owner,
+                                prev_writer,
+                                prev_lease,
+                                prev_visible,
+                            )) = prev
+                            {
+                                if !prev_visible {
+                                    next.session.set_visible(false);
+                                }
+                                if let Some(lease) = prev_lease {
+                                    match next.session.conn_state() {
+                                        PanelConnState::Live { generation, .. } => {
+                                            let supports_recall =
+                                                self.remote.hub.as_ref().is_some_and(|h| {
+                                                    h.welcome().has_feature("lease_recall")
+                                                });
+                                            if *generation > 0
+                                                && *generation == lease.generation
+                                                && supports_recall
+                                            {
+                                                next.session.send_silent_recall(lease);
+                                            }
+                                        }
+                                        PanelConnState::Reconnecting { .. } => {
+                                            next.session.arm_lease_recall(lease);
+                                        }
+                                        PanelConnState::Lost { .. }
+                                        | PanelConnState::Ended { .. } => {}
+                                    }
+                                }
                                 if next.session.conn_state() != &prev_state {
                                     let next_state = next.session.conn_state().clone();
                                     next.reported_conn_state = next_state.clone();
@@ -2252,10 +2465,30 @@ impl Sessions {
                                     news.push(News::Role {
                                         id: req.id.clone(),
                                         role: next_role,
-                                        owner: None,
+                                        owner: next.session.owner().map(|o| o.client.clone()),
                                     });
                                 } else {
                                     next.reported_role = prev_role;
+                                }
+                                if next.session.owner() != prev_owner.as_ref() {
+                                    let next_owner = next.session.owner().cloned();
+                                    next.reported_owner = next_owner.clone();
+                                    news.push(News::Owner {
+                                        id: req.id.clone(),
+                                        owner: next_owner,
+                                    });
+                                } else {
+                                    next.reported_owner = prev_owner;
+                                }
+                                if next.session.last_writer() != prev_writer.as_ref() {
+                                    let next_writer = next.session.last_writer().cloned();
+                                    next.reported_writer = next_writer.clone();
+                                    news.push(News::Writer {
+                                        id: req.id.clone(),
+                                        writer: next_writer,
+                                    });
+                                } else {
+                                    next.reported_writer = prev_writer;
                                 }
                             }
                             self.live.insert(req.id, next);
@@ -2657,20 +2890,27 @@ impl Sessions {
             return;
         };
         if matches!(tracked.origin, SessionOrigin::Remote { .. }) {
-            if take {
-                let already_queued = self
-                    .pending_news
-                    .iter()
-                    .any(|n| matches!(n, News::Notice { id: nid, .. } if nid == id));
-                if !already_queued {
-                    self.pending_news.push(News::Notice {
-                        id: id.to_owned(),
-                        message: "remote resize is not supported yet".to_owned(),
-                    });
-                    (self.wake)();
+            let remote_supports_take = self
+                .remote
+                .hub
+                .as_ref()
+                .is_some_and(|h| h.welcome().has_feature("release"));
+            if !remote_supports_take {
+                if take {
+                    let already_queued = self
+                        .pending_news
+                        .iter()
+                        .any(|n| matches!(n, News::Notice { id: nid, .. } if nid == id));
+                    if !already_queued {
+                        self.pending_news.push(News::Notice {
+                            id: id.to_owned(),
+                            message: "remote resize is not supported yet".to_owned(),
+                        });
+                        (self.wake)();
+                    }
                 }
+                return;
             }
-            return;
         }
         match tracked.session.role() {
             Role::Own => tracked.session.send_resize(cols, rows),

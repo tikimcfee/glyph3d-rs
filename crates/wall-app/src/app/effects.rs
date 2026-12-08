@@ -142,11 +142,18 @@ impl App {
                             rows.min(u32::from(u16::MAX)) as u16,
                         ) {
                             Ok((id, cols, rows)) => {
-                                wall.terminal_appeared(TerminalAppeared::new(
-                                    id,
+                                let mut appeared = TerminalAppeared::new(
+                                    id.clone(),
                                     u32::from(cols),
                                     u32::from(rows),
-                                ));
+                                );
+                                if let Some(state) = sessions.conn_state(&id) {
+                                    appeared = appeared.with_conn_state(state.clone());
+                                }
+                                if let Some(role) = sessions.role(&id) {
+                                    appeared = appeared.with_role(map_panel_role(role));
+                                }
+                                wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
                                 wall.cancel_pending_spawn();
@@ -169,6 +176,9 @@ impl App {
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
+                                if let Some(state) = sessions.conn_state(&id) {
+                                    appeared = appeared.with_conn_state(state.clone());
+                                }
                                 if let Some(role) = sessions.role(&id) {
                                     appeared = appeared.with_role(map_panel_role(role));
                                 }
@@ -190,11 +200,18 @@ impl App {
                                     rows.min(u32::from(u16::MAX)) as u16,
                                 ) {
                                     Ok((spawn_id, c, r)) => {
-                                        wall.terminal_appeared(TerminalAppeared::new(
-                                            spawn_id,
+                                        let mut appeared = TerminalAppeared::new(
+                                            spawn_id.clone(),
                                             u32::from(c),
                                             u32::from(r),
-                                        ));
+                                        );
+                                        if let Some(state) = sessions.conn_state(&spawn_id) {
+                                            appeared = appeared.with_conn_state(state.clone());
+                                        }
+                                        if let Some(role) = sessions.role(&spawn_id) {
+                                            appeared = appeared.with_role(map_panel_role(role));
+                                        }
+                                        wall.terminal_appeared(appeared);
                                     }
                                     Err(err) => {
                                         wall.cancel_pending_spawn();
@@ -259,11 +276,18 @@ impl App {
                                     ) {
                                         Ok((spawn_id, c, r)) => {
                                             wall.rekey_pending_spawn(&id, &spawn_id);
-                                            wall.terminal_appeared(TerminalAppeared::new(
-                                                spawn_id,
+                                            let mut appeared = TerminalAppeared::new(
+                                                spawn_id.clone(),
                                                 u32::from(c),
                                                 u32::from(r),
-                                            ));
+                                            );
+                                            if let Some(state) = sessions.conn_state(&spawn_id) {
+                                                appeared = appeared.with_conn_state(state.clone());
+                                            }
+                                            if let Some(role) = sessions.role(&spawn_id) {
+                                                appeared = appeared.with_role(map_panel_role(role));
+                                            }
+                                            wall.terminal_appeared(appeared);
                                         }
                                         Err(spawn_err) => {
                                             wall.cancel_pending_spawn_for(&id);

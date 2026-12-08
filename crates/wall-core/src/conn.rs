@@ -213,6 +213,14 @@ impl PanelConnState {
         matches!(self, Self::Live { .. })
     }
 
+    /// Daemon brain generation when [`Self::Live`] and known (`> 0`), else `None`.
+    pub const fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Live { generation, .. } if *generation > 0 => Some(*generation),
+            _ => None,
+        }
+    }
+
     pub const fn is_reconnecting(&self) -> bool {
         matches!(self, Self::Reconnecting { .. })
     }

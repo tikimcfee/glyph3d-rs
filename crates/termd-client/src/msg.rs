@@ -1,4 +1,4 @@
-//! JSON control payload types for `g3d-termd` wire protocol 1.6.
+//! JSON control payload types for `g3d-termd` wire protocol 1.9.
 //!
 //! Both peers ignore unknown fields (`serde`'s default) so future 1.x minor versions remain
 //! wire-compatible without breaking older clients. Adapted from `g3d-wire` (MIT, same owner).
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// Protocol `[major, minor]` spoken by this client: what its `HELLO` says. Any `WELCOME` of
 /// the same major is accepted, older minors included.
-pub const PROTO: [u32; 2] = [1, 6];
+pub const PROTO: [u32; 2] = [1, 9];
 
 /// Wire error codes returned in `REPLY.error`, `ERROR` frames, and `error` events.
 pub mod code {
@@ -28,6 +28,14 @@ pub mod code {
     pub const BUSY: &str = "busy";
     pub const UNSAFE_PASTE: &str = "unsafe_paste";
     pub const PASTE_TIMEOUT: &str = "paste_timeout";
+    /// (1.7) The terminal's engine refused a read the op needed (a grid `capture`).
+    pub const ENGINE_FAILED: &str = "engine_failed";
+    /// (1.9, feature `take_if_vacant`) `subscribe` (as `own`) or `take` with `if_vacant: true`
+    /// while another connection owns the terminal; `error.owner` names it and the size did not change.
+    pub const OWNED: &str = "owned";
+    /// (1.9, feature `lease_recall`) `take` with `recall: true` when no matching same-generation
+    /// `last_lease` exists; size, ownership, and events are untouched.
+    pub const NO_LEASE: &str = "no_lease";
 
     // Connection-closing `ERROR` codes.
     pub const BAD_FRAME: &str = "bad_frame";
@@ -99,11 +107,38 @@ pub struct HolderInfo {
     pub version: String,
 }
 
+/// (1.9, feature `owner_meta`) Current owner of a terminal (carried on `code: "owned"` replies,
+/// `EVENT owner`, `list`, and `status`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OwnerInfo {
+    pub conn: u64,
+    pub client: String,
+    pub transient: bool,
+}
+
+/// (1.9, feature `writer_meta`) Connection that most recently wrote interactive input to a
+/// terminal (carried on `EVENT writer` and `status`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WriterInfo {
+    pub conn: u64,
+    pub client: String,
+}
+
+/// (1.9) Terminal or viewer size in columns and rows (`release.restore`, `subscribe.viewport`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// Structured error returned by `g3d-termd` in a failed `REPLY` or connection-level `ERROR` frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireError {
     pub code: String,
     pub message: String,
+    /// (1.9, feature `take_if_vacant`) With `code: "owned"`: the current owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerInfo>,
 }
 
 impl WireError {
@@ -111,6 +146,15 @@ impl WireError {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            owner: None,
+        }
+    }
+
+    pub fn owned(message: impl Into<String>, owner: OwnerInfo) -> Self {
+        Self {
+            code: code::OWNED.to_owned(),
+            message: message.into(),
+            owner: Some(owner),
         }
     }
 }
@@ -200,6 +244,9 @@ pub struct TermInfo {
     pub seq: u64,
     pub created_at: u64,
     pub subscribers: SubscriberCounts,
+    /// (1.9, feature `owner_meta`) Current owner of the terminal, absent when vacant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerInfo>,
 }
 
 /// Active subscriber counts per role on a [`TermInfo`].
@@ -265,7 +312,7 @@ pub enum Flow {
     Block,
 }
 
-/// Full options for `subscribe` when overriding mode or flow control.
+/// Full options for `subscribe` when overriding mode, flow control, or 1.9 ownership/viewport.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscribe {
     pub id: String,
@@ -279,6 +326,38 @@ pub struct Subscribe {
     pub cols: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// (1.9, feature `take_if_vacant`) With `role: "own"`: refuse (`owned`) if another
+    /// connection owns the terminal, without touching the PTY size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_vacant: Option<bool>,
+    /// (1.9, feature `transient_take`) With `role: "own"`: take a timerless transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) Same-generation recall token from an earlier transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    /// (1.9, feature `viewport`) Initial advisory viewer dimensions (never resizes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Size>,
+}
+
+impl Subscribe {
+    /// Convenience constructor for a `raw` subscription with no optional 1.9 overrides.
+    pub fn raw(id: impl Into<String>, role: Role) -> Self {
+        Self {
+            id: id.into(),
+            mode: Mode::Raw,
+            role,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }
+    }
 }
 
 /// Active subscription details returned by `subscribe`.
@@ -300,6 +379,64 @@ pub struct Subscription {
     pub instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// (1.9, feature `transient_take`) With `role: "own"`: whether ownership is a transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) With a transient lease: its random hex recall token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+}
+
+/// Options for [`crate::TermdHandle::take_with`] (protocol 1.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakeOptions {
+    /// Optional `(cols, rows)` resized atomically with `take`.
+    pub size: Option<(u16, u16)>,
+    /// (1.9, feature `take_if_vacant`) Refuse with `code::OWNED` (and `error.owner`) without
+    /// touching PTY size when another connection owns the terminal.
+    pub if_vacant: bool,
+    /// (1.9, feature `transient_take`) Take a timerless transient lease instead of durable
+    /// ownership.
+    pub transient: bool,
+    /// (1.9, feature `transient_take`) Same-generation recall token from an earlier transient
+    /// lease.
+    pub lease: Option<String>,
+    /// (1.9, feature `lease_recall`) Re-grant only if `lease` matches the saved same-generation
+    /// `last_lease`; refuse with `code::NO_LEASE` otherwise. Requires `transient: true` and `lease`.
+    pub recall: bool,
+}
+
+/// Reply returned by [`crate::TermdHandle::take_with`] (protocol 1.9; 1.8 omits the extra fields).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeReply {
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+}
+
+/// Reply returned by [`crate::TermdHandle::release`] (protocol 1.9, feature `release`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReply {
+    pub role: Role,
+    /// Present on `g3d-termd` 1.9 and live mux handles; omitted when releasing an offline mux handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// Reply returned by [`crate::TermdHandle::sync`] (protocol 1.9, feature `sync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReply {
+    pub seq: u64,
 }
 
 /// Process exit status carried inside `EVENT link` when `state == "ended"`.
@@ -688,6 +825,27 @@ pub(crate) enum WireOp<'a> {
         cols: Option<u16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rows: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_vacant: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transient: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lease: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recall: Option<bool>,
+    },
+    Release {
+        handle: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restore: Option<Size>,
+    },
+    Viewport {
+        handle: u32,
+        cols: u16,
+        rows: u16,
+    },
+    Sync {
+        handle: u32,
     },
     Resize {
         handle: u32,
@@ -758,6 +916,9 @@ impl WireOp<'_> {
             WireOp::Subscribe(_) => "subscribe",
             WireOp::Unsubscribe { .. } => "unsubscribe",
             WireOp::Take { .. } => "take",
+            WireOp::Release { .. } => "release",
+            WireOp::Viewport { .. } => "viewport",
+            WireOp::Sync { .. } => "sync",
             WireOp::Resize { .. } => "resize",
             WireOp::Repaint { .. } => "repaint",
             WireOp::Capture(_) => "capture",
@@ -793,11 +954,6 @@ pub(crate) struct ListReply {
 #[derive(Deserialize)]
 pub(crate) struct RemoteListReply {
     pub terminals: Vec<RemoteTermInfo>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct TakeReply {
-    pub role: Role,
 }
 
 #[derive(Deserialize)]
@@ -1013,6 +1169,8 @@ mod tests {
                 rows: 0,
                 instance: None,
                 generation: None,
+                transient: None,
+                lease: None,
             }
         );
 
@@ -1083,5 +1241,133 @@ mod tests {
         assert!(!reply.terminals[0].exited);
         assert_eq!(reply.terminals[1].handle_hint, Some(3));
         assert!(reply.terminals[1].exited);
+    }
+
+    #[test]
+    fn protocol_1_9_requests_replies_and_errors_round_trip() {
+        let take_req = serde_json::to_value(WireRequest {
+            req: 11,
+            op: WireOp::Take {
+                handle: 7,
+                cols: Some(80),
+                rows: Some(24),
+                if_vacant: Some(true),
+                transient: Some(true),
+                lease: Some("deadbeef"),
+                recall: Some(true),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            take_req,
+            serde_json::json!({
+                "req": 11,
+                "op": "take",
+                "handle": 7,
+                "cols": 80,
+                "rows": 24,
+                "if_vacant": true,
+                "transient": true,
+                "lease": "deadbeef",
+                "recall": true
+            })
+        );
+
+        let release_req = serde_json::to_value(WireRequest {
+            req: 12,
+            op: WireOp::Release {
+                handle: 7,
+                restore: Some(Size {
+                    cols: 120,
+                    rows: 40,
+                }),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            release_req,
+            serde_json::json!({
+                "req": 12,
+                "op": "release",
+                "handle": 7,
+                "restore": {"cols": 120, "rows": 40}
+            })
+        );
+
+        let vp_req = serde_json::to_value(WireRequest {
+            req: 13,
+            op: WireOp::Viewport {
+                handle: 7,
+                cols: 60,
+                rows: 30,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            vp_req,
+            serde_json::json!({"req": 13, "op": "viewport", "handle": 7, "cols": 60, "rows": 30})
+        );
+
+        let sync_req = serde_json::to_value(WireRequest {
+            req: 14,
+            op: WireOp::Sync { handle: 7 },
+        })
+        .unwrap();
+        assert_eq!(
+            sync_req,
+            serde_json::json!({"req": 14, "op": "sync", "handle": 7})
+        );
+
+        // 1.8 minimal TakeReply and 1.9 full TakeReply both decode cleanly.
+        let take_18: TakeReply =
+            serde_json::from_str(r#"{"req":1,"ok":true,"role":"own"}"#).unwrap();
+        assert_eq!(
+            take_18,
+            TakeReply {
+                role: Role::Own,
+                cols: None,
+                rows: None,
+                transient: None,
+                generation: None,
+                lease: None,
+            }
+        );
+        let take_19: TakeReply = serde_json::from_str(
+            r#"{"req":1,"ok":true,"role":"own","cols":80,"rows":24,"transient":true,"generation":3,"lease":"abc123"}"#,
+        )
+        .unwrap();
+        assert_eq!(take_19.transient, Some(true));
+        assert_eq!(take_19.generation, Some(3));
+        assert_eq!(take_19.lease.as_deref(), Some("abc123"));
+
+        // ReleaseReply handles both g3d-termd 1.9 (with cols/rows) and offline mux (omitted dims).
+        let rel_full: ReleaseReply =
+            serde_json::from_str(r#"{"req":2,"ok":true,"role":"attach","cols":120,"rows":40}"#)
+                .unwrap();
+        assert_eq!(
+            (rel_full.role, rel_full.cols, rel_full.rows),
+            (Role::Attach, Some(120), Some(40))
+        );
+        let rel_min: ReleaseReply =
+            serde_json::from_str(r#"{"req":2,"ok":true,"role":"attach"}"#).unwrap();
+        assert_eq!(
+            (rel_min.role, rel_min.cols, rel_min.rows),
+            (Role::Attach, None, None)
+        );
+
+        // WireError with code "owned" preserves OwnerInfo.
+        let owned: WireError = serde_json::from_str(
+            r#"{"code":"owned","message":"owned by peer","owner":{"conn":9,"client":"wall-a","transient":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(owned.code, code::OWNED);
+        assert_eq!(
+            owned.owner,
+            Some(OwnerInfo {
+                conn: 9,
+                client: "wall-a".into(),
+                transient: false,
+            })
+        );
     }
 }

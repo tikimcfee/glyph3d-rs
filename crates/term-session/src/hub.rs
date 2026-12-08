@@ -3,15 +3,15 @@
 
 use crate::coalesce::CoalescePolicy;
 use crate::inbox::SessionInbox;
-use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, TerminalSession};
+use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
 use glyph_vt::Theme;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
-    Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, RemoteTermInfo, Role,
-    Subscribe, Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
+    Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, RemoteTermInfo, Role, Subscribe,
+    Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
 };
 use wall_core::conn::{PanelConnState, ReconnectReason};
 
@@ -569,13 +569,10 @@ impl SessionHub {
         history_rows: u32,
     ) -> Result<TerminalSession, Error> {
         self.attach_with_options(&Subscribe {
-            id: id.to_owned(),
-            mode: Mode::Raw,
-            role,
             history_rows: (history_rows > 0).then_some(history_rows),
-            flow: None,
             cols: size.map(|pair| pair.0),
             rows: size.map(|pair| pair.1),
+            ..Subscribe::raw(id, role)
         })
     }
 
@@ -622,11 +619,27 @@ impl SessionHub {
                 },
             )
         };
+        let initial_transient = sub.role == Role::Own && sub.transient.unwrap_or(false);
+        let initial_lease = if initial_transient {
+            let gen = match &initial_conn_state {
+                PanelConnState::Live { generation, .. } => *generation,
+                _ => sub.generation.unwrap_or(0),
+            };
+            sub.lease.map(|lease| CachedLease {
+                generation: gen,
+                lease,
+                size: (sub.cols > 0 && sub.rows > 0).then_some((sub.cols, sub.rows)),
+            })
+        } else {
+            None
+        };
         match TerminalSession::spawn_worker(
             Arc::clone(&self.inner),
             id.to_owned(),
             sub.handle,
             sub.role,
+            initial_transient,
+            initial_lease,
             cols,
             rows,
             initial_conn_state,
@@ -661,15 +674,7 @@ impl SessionHub {
             colors: opts.colors.clone(),
             cell_px: opts.cell_px,
         };
-        let sub_req = Subscribe {
-            id: opts.id.clone(),
-            mode: Mode::Raw,
-            role: Role::Own,
-            history_rows: None,
-            flow: None,
-            cols: None,
-            rows: None,
-        };
+        let sub_req = Subscribe::raw(&opts.id, Role::Own);
         let pending = self.inner.begin_subscribe();
         let (created, sub) = self
             .inner
@@ -852,6 +857,8 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         | Event::Bell { handle }
         | Event::Pwd { handle, .. }
         | Event::Role { handle, .. }
+        | Event::Owner { handle, .. }
+        | Event::Writer { handle, .. }
         | Event::Lagged { handle, .. }
         | Event::Exit { handle, .. }
         | Event::Closed { handle }

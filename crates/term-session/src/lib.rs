@@ -31,12 +31,16 @@ pub use remote::{
     default_mux_socket_path, discover_mux_socket, parse_mux_socket_from_bus_status,
     RemoteAttachError,
 };
-pub use session::{ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats, TerminalSession};
+pub use session::{
+    CachedLease, ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats, TakeRefusal,
+    TerminalSession,
+};
 pub use sessions::{wall_id_for_extra, News, RemoteAttachOutcome, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
     code, Capture, CaptureFormat, CaptureReply, Colors, ConnectOptions, Error, Flow, IfExists, Key,
     KeyAction, LinkEvent, LinkExit, LinkState, Mode, Mouse, MouseAction, MouseButton, OptionAsAlt,
-    RemoteTermInfo, Role, Subscribe, Target, TermInfo, View, ViewReply, Welcome, WireError,
+    OwnerInfo, ReleaseReply, RemoteTermInfo, Role, Size, Subscribe, SyncReply, TakeOptions,
+    TakeReply, Target, TermInfo, View, ViewReply, Welcome, WireError, WriterInfo,
 };
 pub use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};

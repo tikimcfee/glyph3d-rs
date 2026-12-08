@@ -399,6 +399,10 @@ pub struct TerminalSnapshot {
     pub hidden: bool,
     pub group: Option<String>,
     pub selected: bool,
+    /// Per-panel connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
+    pub conn_state: PanelConnState,
+    /// Live termd brain generation (`> 0`) when connected and known.
+    pub generation: Option<u64>,
 }
 
 /// Summary of one group inside [`WallSnapshot`] (`members` lists only terminals currently on the wall).
@@ -3480,6 +3484,8 @@ impl WallModel {
                     hidden: self.store.hidden(id),
                     group: self.store.group_of(id).map(str::to_owned),
                     selected: entry.has_selection,
+                    conn_state: entry.conn_state.clone(),
+                    generation: entry.conn_state.generation(),
                 })
             })
             .collect();

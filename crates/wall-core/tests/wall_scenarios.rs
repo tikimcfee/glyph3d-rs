@@ -9513,3 +9513,90 @@ fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group()
         "empty nested sub-team group must collapse when its members are released"
     );
 }
+
+#[test]
+fn wall_list_and_panel_snapshot_expose_termd_generation_and_live_upgrade_notice() {
+    use wall_core::conn::PanelConnState;
+
+    let mut h = Harness::new();
+    let tid = "peer-a/rs-wall/t1";
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(tid, 100, 30)
+            .with_title("shell")
+            .with_conn_state(PanelConnState::Live {
+                instance: "inst-a".into(),
+                generation: 1,
+            }),
+    );
+
+    // Initial generation 1 appears in `wall.list` text, JSON data, and `Wall::snapshot()`.
+    let listed1 = h.wall.run("wall.list");
+    assert!(
+        listed1.text.contains("gen=1"),
+        "wall.list text must show gen=1: {}",
+        listed1.text
+    );
+    let row1 = listed1.data.as_ref().unwrap()["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tid)
+        .unwrap();
+    assert_eq!(row1["generation"], 1);
+    assert_eq!(row1["conn_state"]["state"], "live");
+    assert_eq!(row1["conn_state"]["generation"], 1);
+    assert_eq!(
+        h.wall
+            .snapshot()
+            .terminals
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.generation),
+        Some(1)
+    );
+    assert!(
+        h.wall.snapshot().notice.is_none(),
+        "initial mount must not trigger an upgrade notice"
+    );
+
+    // Live-to-live upgrade (`generation: 1 -> 2`) updates `wall.list`, `TerminalSnapshot`, and
+    // raises a brief wall notice so live upgrades are observable both via RPC and pixels.
+    assert!(h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Live {
+            instance: "inst-a".into(),
+            generation: 2,
+        }
+    ));
+    let listed2 = h.wall.run("wall.list");
+    assert!(
+        listed2.text.contains("gen=2"),
+        "wall.list text must show gen=2 after upgrade: {}",
+        listed2.text
+    );
+    let row2 = listed2.data.as_ref().unwrap()["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tid)
+        .unwrap();
+    assert_eq!(row2["generation"], 2);
+    assert_eq!(
+        h.wall
+            .snapshot()
+            .terminals
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.generation),
+        Some(2)
+    );
+    assert!(
+        h.wall
+            .snapshot()
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("termd upgraded") && n.contains("gen 1 -> 2")),
+        "live-to-live generation bump must raise upgrade notice: {:?}",
+        h.wall.snapshot().notice
+    );
+}

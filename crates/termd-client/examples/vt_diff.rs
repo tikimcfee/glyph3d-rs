@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use glyph_vt::{Theme, Vt};
 use term_cells::{attrs, Cell, MouseFormat, MouseTracking, Screen};
 use termd_client::{
-    find_termd, Capture, CaptureFormat, Colors, ConnectOptions, Create, Event, Key, Mode, Role,
+    find_termd, Capture, CaptureFormat, Colors, ConnectOptions, Create, Event, Key, Role,
     Subscribe, Target, Termd, MAX_SOCKET_PATH_BYTES,
 };
 
@@ -273,13 +273,9 @@ impl<'a> LiveSession<'a> {
         let created = client.create(&create).expect("termd create");
         let sub = client
             .subscribe_with(&Subscribe {
-                id: spec.id.to_owned(),
-                mode: Mode::Raw,
-                role: Role::Own,
-                history_rows: None,
-                flow: None,
                 cols: Some(spec.cols),
                 rows: Some(spec.rows),
+                ..Subscribe::raw(spec.id, Role::Own)
             })
             .expect("termd subscribe");
 
@@ -541,15 +537,7 @@ impl<'a> LiveSession<'a> {
         //    modes, and title!
         let late_client = self.harness.connect_late("vt-diff-late");
         let late_sub = late_client
-            .subscribe_with(&Subscribe {
-                id: self.id.clone(),
-                mode: Mode::Raw,
-                role: Role::Watch,
-                history_rows: None,
-                flow: None,
-                cols: None,
-                rows: None,
-            })
+            .subscribe_with(&Subscribe::raw(&self.id, Role::Watch))
             .expect("late subscribe");
 
         let mut repaint_bytes: Option<(u16, u16, Vec<u8>)> = None;

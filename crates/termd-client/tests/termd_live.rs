@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termd_client::{
-    code, find_termd, ConnectOptions, Create, Error, Event, Key, Mode, Mouse, MouseAction,
-    MouseButton, Role, Subscribe, Target, Termd, View,
+    code, find_termd, ConnectOptions, Create, Error, Event, Key, Mouse, MouseAction, MouseButton,
+    Role, Subscribe, TakeOptions, Target, Termd, View,
 };
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -86,6 +86,16 @@ impl ScratchDaemon {
             "termd-client-it",
             self.connect_options(),
             wake,
+        )
+        .expect("connect_or_start against scratch g3d-termd")
+    }
+
+    fn connect_as(&self, client_name: &str) -> Termd {
+        Termd::connect_or_start_with(
+            &self.target(),
+            client_name,
+            self.connect_options(),
+            Box::new(|| {}),
         )
         .expect("connect_or_start against scratch g3d-termd")
     }
@@ -468,7 +478,7 @@ fn resize_and_take_produce_size_events() {
     wait_for_event(
         &owner,
         Duration::from_secs(5),
-        |ev| matches!(ev, Event::Role { handle, role: Role::Attach } if *handle == own_sub.handle),
+        |ev| matches!(ev, Event::Role { handle, role: Role::Attach, .. } if *handle == own_sub.handle),
     );
     wait_for_event(
         &attach_client,
@@ -1184,13 +1194,177 @@ fn target_namespace_honours_g3d_termd_dir_env_in_subprocess() {
         output.status
     );
     let _ = Error::Start(String::new());
-    let _ = Subscribe {
-        id: "x".into(),
-        mode: Mode::Raw,
-        role: Role::Watch,
-        history_rows: None,
-        flow: None,
-        cols: None,
-        rows: None,
+    let _ = Subscribe::raw("x", Role::Watch);
+}
+
+#[test]
+fn protocol_1_9_live_leases_if_vacant_release_viewport_sync_and_owner_writer() {
+    let Some(bin) = require_termd_bin() else {
+        return;
     };
+    let scratch = ScratchDaemon::new("p19", bin);
+    let owner = scratch.connect_as("wall-a");
+    if !owner.welcome().has_feature("transient_take") {
+        // Older g3d-termd (< 1.9) on this machine; skip cleanly.
+        return;
+    }
+
+    owner
+        .create(&Create {
+            id: "t19".into(),
+            argv: Some(vec!["/bin/sh".into(), "-c".into(), "cat".into()]),
+            cols: 100,
+            rows: 30,
+            ..Create::default()
+        })
+        .unwrap();
+    let own_sub = owner.subscribe("t19", Role::Own, None, 0).unwrap();
+    wait_for_event(
+        &owner,
+        Duration::from_secs(5),
+        |ev| matches!(ev, Event::Repaint { handle, .. } if *handle == own_sub.handle),
+    );
+
+    let listed = owner.list().unwrap();
+    let info = listed.iter().find(|t| t.id == "t19").expect("t19 in list");
+    assert_eq!(
+        info.owner
+            .as_ref()
+            .map(|o| (o.client.as_str(), o.transient)),
+        Some(("wall-a", false))
+    );
+
+    let viewer = scratch.connect_as("viewer-b");
+    let view_sub = viewer.subscribe("t19", Role::Attach, None, 0).unwrap();
+    wait_for_event(&viewer, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Owner { handle, owner: Some(o) }
+                if *handle == view_sub.handle && o.client == "wall-a" && !o.transient
+        )
+    });
+
+    // `if_vacant: true` must refuse with `code::OWNED` + `OwnerInfo` and leave size untouched.
+    let refused = viewer
+        .take_with(
+            view_sub.handle,
+            &TakeOptions {
+                size: Some((50, 20)),
+                if_vacant: true,
+                transient: true,
+                ..TakeOptions::default()
+            },
+        )
+        .expect_err("if_vacant must fail while wall-a owns");
+    assert!(refused.is_code(code::OWNED), "got {refused:?}");
+    assert_eq!(refused.owner().map(|o| o.client.as_str()), Some("wall-a"));
+    let still_100 = owner
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "t19")
+        .unwrap();
+    assert_eq!((still_100.cols, still_100.rows), (100, 30));
+
+    // Transient take resizes to 50x20, returns generation + lease, and notifies wall-a.
+    let taken = viewer
+        .take_with(
+            view_sub.handle,
+            &TakeOptions {
+                size: Some((50, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(taken.role, Role::Own);
+    assert_eq!(taken.transient, Some(true));
+    assert_eq!((taken.cols, taken.rows), (Some(50), Some(20)));
+    let token = taken
+        .lease
+        .clone()
+        .expect("transient take returns lease token");
+    assert!(taken.generation.unwrap_or(0) >= 1);
+
+    wait_for_event(&owner, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Owner { handle, owner: Some(o) }
+                if *handle == own_sub.handle && o.client == "viewer-b" && o.transient
+        )
+    });
+    wait_for_event(&owner, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Size { handle, cols: 50, rows: 20, .. } if *handle == own_sub.handle
+        )
+    });
+
+    // Advisory viewport + interactive input + sync barrier -> owner sees EVENT writer.
+    viewer.viewport(view_sub.handle, 64, 22).unwrap();
+    viewer.input(view_sub.handle, b"hi\n").unwrap();
+    let sync_rep = viewer.sync(view_sub.handle).unwrap();
+    let _ = sync_rep.seq;
+    wait_for_event(&owner, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Writer { handle, writer: Some(w) }
+                if *handle == own_sub.handle && w.client == "viewer-b"
+        )
+    });
+
+    // EOF drop restores 100x30 immediately and reinstates wall-a.
+    drop(viewer);
+    wait_for_event(&owner, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Role { handle, role: Role::Own, .. } if *handle == own_sub.handle
+        )
+    });
+    wait_for_event(&owner, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            Event::Size { handle, cols: 100, rows: 30, .. } if *handle == own_sub.handle
+        )
+    });
+
+    // Same-generation recall with `lease` + `recall: true` reclaims without prompting even after
+    // wall-a was automatically reinstated, then explicit `release` restores & invalidates `last_lease`.
+    let viewer2 = scratch.connect_as("viewer-b");
+    let sub2 = viewer2.subscribe("t19", Role::Attach, None, 0).unwrap();
+    let recalled = viewer2
+        .take_with(
+            sub2.handle,
+            &TakeOptions {
+                size: Some((50, 20)),
+                if_vacant: true,
+                transient: true,
+                lease: Some(token.clone()),
+                recall: true,
+            },
+        )
+        .expect("same-generation lease recall must succeed");
+    assert_eq!(recalled.role, Role::Own);
+    assert_eq!((recalled.cols, recalled.rows), (Some(50), Some(20)));
+
+    let released = viewer2
+        .release(sub2.handle, None)
+        .expect("explicit release");
+    assert_eq!(
+        (released.role, released.cols, released.rows),
+        (Role::Attach, Some(100), Some(30))
+    );
+    let stale_recall = viewer2
+        .take_with(
+            sub2.handle,
+            &TakeOptions {
+                size: Some((50, 20)),
+                if_vacant: true,
+                transient: true,
+                lease: Some(token),
+                recall: true,
+            },
+        )
+        .expect_err("explicit release must clear last_lease");
+    assert!(stale_recall.is_code(code::NO_LEASE), "got {stale_recall:?}");
 }

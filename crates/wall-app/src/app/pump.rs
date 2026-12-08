@@ -768,6 +768,31 @@ fn apply_session_news<'a>(
                     out.ui_heard = true;
                 }
             }
+            News::Owner { id, owner } => {
+                log::debug!("terminal {id} owner -> {owner:?}");
+            }
+            News::Writer { id, writer } => {
+                log::debug!("terminal {id} writer -> {writer:?}");
+            }
+            News::TakeRefused {
+                id,
+                code,
+                message,
+                owner,
+            } => {
+                let label = wall.model().name_of(&id);
+                let text = if code == term_session::code::OWNED {
+                    match owner.as_ref().filter(|o| !o.client.is_empty()) {
+                        Some(o) => format!("{label}: owned by {}", o.client),
+                        None => format!("{label}: owned by another viewer"),
+                    }
+                } else {
+                    format!("{label}: {message}")
+                };
+                wall.notify(&text);
+                out.heard = true;
+                out.ui_heard = true;
+            }
             News::Reconnecting { planned, reason } => {
                 log::warn!("termd reconnecting (planned={planned}): {reason}");
                 wall.set_connected(false);
@@ -1584,6 +1609,51 @@ mod tests {
                 host: Some(h),
             } if h == "peer-a"
         ));
+
+        // 9. Protocol 1.9 `News::Owner`, `News::Writer`, and `News::TakeRefused { code: "owned" }`
+        //    route cleanly without panicking and surface the owning client name in notice.
+        apply_session_news(
+            &mut wall,
+            vec![
+                News::Owner {
+                    id: "t1".into(),
+                    owner: Some(term_session::OwnerInfo {
+                        conn: 5,
+                        client: "mobile".into(),
+                        transient: true,
+                    }),
+                },
+                News::Writer {
+                    id: "t1".into(),
+                    writer: Some(term_session::WriterInfo {
+                        conn: 5,
+                        client: "mobile".into(),
+                    }),
+                },
+                News::TakeRefused {
+                    id: "t1".into(),
+                    code: term_session::code::OWNED.into(),
+                    message: "owned by mobile".into(),
+                    owner: Some(term_session::OwnerInfo {
+                        conn: 5,
+                        client: "mobile".into(),
+                        transient: true,
+                    }),
+                },
+            ],
+            9_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(
+            wall.snapshot()
+                .notice
+                .as_deref()
+                .is_some_and(|s| s.contains("owned by mobile")),
+            "News::TakeRefused(owned) must name the owning client: {:?}",
+            wall.snapshot().notice
+        );
     }
 
     #[test]
