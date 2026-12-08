@@ -396,6 +396,9 @@ pub fn format_agent_title(name: &str, status: AgentStatus) -> String {
 pub struct TitleBarDesc<'a> {
     /// World rectangle of the terminal's body panel (`strip` sits immediately above `body_rect.max.y`).
     pub body_rect: WorldRect,
+    /// Exact world rectangle of the title bar strip from `wall-core` (`None` computes it from
+    /// `body_rect`, `style`, `view`, and `max_world_height` for standalone pattern callers).
+    pub strip_rect: Option<WorldRect>,
     /// World depth of the terminal.
     pub z: f32,
     /// Base title string (or pre-formatted title).
@@ -427,6 +430,7 @@ impl<'a> TitleBarDesc<'a> {
     pub fn new(body_rect: WorldRect, z: f32, title: &'a str) -> Self {
         Self {
             body_rect,
+            strip_rect: None,
             z,
             title,
             agent_status: None,
@@ -480,8 +484,18 @@ pub fn push_title_bar(
     view: ChromeView,
     desc: &TitleBarDesc<'_>,
 ) -> TitleBarLayoutOut {
-    let bar_h = title_bar_world_height(style, view, desc.max_world_height);
-    if bar_h <= 0.0 || desc.body_rect.width() <= 0.0 {
+    let (strip, bar_h) = match desc.strip_rect {
+        Some(r) => (r, r.height()),
+        None => {
+            let h = title_bar_world_height(style, view, desc.max_world_height);
+            let r = WorldRect::new(
+                Vec2::new(desc.body_rect.min.x, desc.body_rect.max.y),
+                Vec2::new(desc.body_rect.max.x, desc.body_rect.max.y + h),
+            );
+            (r, h)
+        }
+    };
+    if bar_h <= 0.0 || strip.width() <= 0.0 {
         let collapsed = WorldRect::new(
             Vec2::new(desc.body_rect.min.x, desc.body_rect.max.y),
             Vec2::new(desc.body_rect.max.x, desc.body_rect.max.y),
@@ -494,11 +508,6 @@ pub fn push_title_bar(
             conn_pill_rect: None,
         };
     }
-
-    let strip = WorldRect::new(
-        Vec2::new(desc.body_rect.min.x, desc.body_rect.max.y),
-        Vec2::new(desc.body_rect.max.x, desc.body_rect.max.y + bar_h),
-    );
     let fill = match (desc.focused, desc.hovered) {
         (true, true) => style.bar_fill_focused_hovered,
         (true, false) => style.bar_fill_focused,
@@ -706,6 +715,9 @@ pub fn build_title_bar(
 pub struct GroupFrameDesc<'a> {
     /// Padded world rectangle enclosing the group's shown member windows (`backdrop` rect).
     pub backdrop_rect: WorldRect,
+    /// Exact world rectangle of the group's header strip from `wall-core` (`None` computes it
+    /// above `backdrop_rect` from `style` and `view` for standalone pattern callers).
+    pub header_rect: Option<WorldRect>,
     /// World depth of the backdrop (`header` sits at `z + style.group_header_z_offset`).
     pub z: f32,
     /// Group header title string.
@@ -763,11 +775,17 @@ pub fn push_group_frame(
         corners: Corners::ALL,
     }));
 
-    let bar_h = title_bar_world_height(style, view, None);
-    let header_rect = WorldRect::new(
-        Vec2::new(desc.backdrop_rect.min.x, desc.backdrop_rect.max.y),
-        Vec2::new(desc.backdrop_rect.max.x, desc.backdrop_rect.max.y + bar_h),
-    );
+    let (header_rect, bar_h) = match desc.header_rect {
+        Some(r) => (r, r.height()),
+        None => {
+            let h = title_bar_world_height(style, view, None);
+            let r = WorldRect::new(
+                Vec2::new(desc.backdrop_rect.min.x, desc.backdrop_rect.max.y),
+                Vec2::new(desc.backdrop_rect.max.x, desc.backdrop_rect.max.y + h),
+            );
+            (r, h)
+        }
+    };
     let header_z = desc.z + style.group_header_z_offset;
     let header_fill = if desc.focused {
         style.group_header_fill_focused
@@ -3042,6 +3060,7 @@ pub fn build_chrome_pattern_scene(
             view,
             &GroupFrameDesc {
                 backdrop_rect: ga.expand_xy(1.1, 0.9),
+                header_rect: None,
                 z: 0.2,
                 name: "group: core-checks (focused)",
                 focused: true,
@@ -3062,6 +3081,7 @@ pub fn build_chrome_pattern_scene(
             view,
             &GroupFrameDesc {
                 backdrop_rect: gb.expand_xy(1.1, 0.9),
+                header_rect: None,
                 z: 0.2,
                 name: "group: background-jobs (idle)",
                 focused: false,
@@ -3082,6 +3102,7 @@ pub fn build_chrome_pattern_scene(
             view,
             &GroupFrameDesc {
                 backdrop_rect: gc.expand_xy(1.1, 0.9),
+                header_rect: None,
                 z: 0.2,
                 name: "group: staging (hovered)",
                 focused: false,
@@ -3546,6 +3567,7 @@ mod tests {
             view,
             &GroupFrameDesc {
                 backdrop_rect: WorldRect::new(Vec2::ZERO, Vec2::new(30.0, 15.0)),
+                header_rect: None,
                 z: -4.0,
                 name: "fleet",
                 focused: true,

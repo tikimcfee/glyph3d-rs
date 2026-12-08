@@ -109,7 +109,10 @@
 # 1192 -> 1193 (2026-11-27): the sidebar's row names (1).
 # 1193 -> 1194 (2026-11-27): the count a green run printed; the floor was
 # already one behind at d76a4bf (1175 ran against 1174).
-test_floor = 1534
+# 1534 -> 1744 (2026-12-08): wall group layout centralization (4 scenario tests),
+# group grid-snap alignment (1 scenario test), and 1px grid/content GPU alignment
+# test (1 wall-render test), catching the floor up to the live workspace count.
+test_floor = 1744
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

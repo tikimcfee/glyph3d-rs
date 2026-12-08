@@ -2071,6 +2071,7 @@ impl WallCore {
             platform: self.platform,
             snap: cfg.snap,
             grid: self.grid_spec(),
+            group_pad: cfg.group_pad,
             click_repeat_ms: cfg.click_repeat_ms,
             zoom_keys: ZoomKeys::parse(&cfg.zoom_keys).unwrap_or(ZoomKeys::DEFAULT),
             scroll_multiplier: cfg.scroll_multiplier,

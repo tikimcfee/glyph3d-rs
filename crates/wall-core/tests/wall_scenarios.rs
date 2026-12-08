@@ -11298,3 +11298,155 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
         "t1 and t2 must not overlap after font geometry change"
     );
 }
+
+#[test]
+fn group_header_drag_and_frame_resize_snap_drawn_frame_rect_to_grid() {
+    let mut h = Harness::new();
+    h.run_ok("wall.snap on");
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).expect("g1");
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+
+    let zoom = h.wall.model().camera().zoom();
+    let grid = GridSpec::new(
+        h.wall.config().grid_minor,
+        h.wall.config().grid_major_every as u32,
+        h.wall.config().grid_min_px,
+    );
+    let step = snap_step(grid, zoom);
+    assert!(step > 0.0);
+
+    // 1. Header drag with snap on must land the group's drawn `frame_rect` top-left 1:1 on grid.
+    let gf0 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("g1");
+    let grab = rect_center(gf0.header_rect);
+    h.drag_world(
+        grab,
+        Point::new(grab.x + step * 1.37, grab.y - step * 0.63),
+        MODS_NONE,
+    );
+    let gf1 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("g1 after drag")
+        .frame_rect;
+    assert!(
+        (gf1.min_x - snap_to(gf1.min_x, step)).abs() < 1e-6,
+        "snapped group frame_rect.min_x={} must lie on grid step={step}",
+        gf1.min_x
+    );
+    assert!(
+        (gf1.max_y - snap_to(gf1.max_y, step)).abs() < 1e-6,
+        "snapped group frame_rect.max_y={} must lie on grid step={step}",
+        gf1.max_y
+    );
+
+    // 2. Outer frame corner resize (`SplitResize`) with snap on must land EVERY dragged edge of
+    //    the drawn `frame_rect` 1:1 on grid lines (not offset by `group_pad`).
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    let zoom2 = h.wall.model().camera().zoom();
+    let step2 = snap_step(grid, zoom2);
+    let gf2 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("g1 before resize")
+        .frame_rect;
+    let br = Point::new(gf2.max_x - 0.5, gf2.min_y + 0.5);
+    h.drag_world(
+        br,
+        Point::new(br.x + step2 * 2.31, br.y - step2 * 1.73),
+        MODS_NONE,
+    );
+    let gf3 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("g1 after BR resize")
+        .frame_rect;
+    assert!(
+        (gf3.max_x - snap_to(gf3.max_x, step2)).abs() < 1e-6,
+        "resized group frame_rect.max_x={} must lie on grid step={step2}",
+        gf3.max_x
+    );
+    assert!(
+        (gf3.min_y - snap_to(gf3.min_y, step2)).abs() < 1e-6,
+        "resized group frame_rect.min_y={} must lie on grid step={step2}",
+        gf3.min_y
+    );
+
+    // Top-left corner resize too!
+    let tl = Point::new(gf3.min_x + 0.5, gf3.max_y - 0.5);
+    h.drag_world(
+        tl,
+        Point::new(tl.x - step2 * 1.41, tl.y + step2 * 1.29),
+        MODS_NONE,
+    );
+    let gf4 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("g1 after TL resize")
+        .frame_rect;
+    assert!(
+        (gf4.min_x - snap_to(gf4.min_x, step2)).abs() < 1e-6,
+        "resized group frame_rect.min_x={} must lie on grid step={step2}",
+        gf4.min_x
+    );
+    assert!(
+        (gf4.max_y - snap_to(gf4.max_y, step2)).abs() < 1e-6,
+        "resized group frame_rect.max_y={} must lie on grid step={step2}",
+        gf4.max_y
+    );
+
+    // 3. Container-only group (no direct terminals, holds only a nested group) also snaps its
+    //    drawn `frame_rect` top-left onto the grid when dragged by its header.
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t3}"));
+    let g_child = h.wall.groups().group_of(&t3).expect("g_child");
+    h.run_ok(&format!("wall.group.nest {g_child} {g1}"));
+    h.run_ok(&format!("wall.group.remove {t1} {t2}"));
+    assert!(h.wall.groups().group(&g1).unwrap().members.is_empty());
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    let step3 = snap_step(grid, h.wall.model().camera().zoom());
+    let gc0 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("container g1");
+    let cgrab = rect_center(gc0.header_rect);
+    h.drag_world(
+        cgrab,
+        Point::new(cgrab.x + step3 * 1.23, cgrab.y - step3 * 0.77),
+        MODS_NONE,
+    );
+    let gc1 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == g1)
+        .expect("container g1 after drag")
+        .frame_rect;
+    assert!(
+        (gc1.min_x - snap_to(gc1.min_x, step3)).abs() < 1e-6
+            && (gc1.max_y - snap_to(gc1.max_y, step3)).abs() < 1e-6,
+        "container-only group frame_rect ({}, {}) must snap to grid step={step3}",
+        gc1.min_x,
+        gc1.max_y
+    );
+}

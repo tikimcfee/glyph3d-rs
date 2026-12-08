@@ -46,9 +46,16 @@ fn on_line(u: vec2<f32>, h: f32, step: f32) -> bool {
     if step <= 0.0 {
         return false;
     }
-    let a = floor((u - vec2<f32>(h)) / step);
-    let b = floor((u + vec2<f32>(h)) / step);
-    return a.x != b.x || a.y != b.y;
+    // Screen +X runs with world +X while screen +Y runs opposite to world +Y.
+    // Match the same half-open screen-pixel interval `[center - half_line, center + half_line)`
+    // on both axes (`ceil` on world X, `floor` on world Y) so world (0, 0) and every grid
+    // crossing `(k * step, m * step)` land on pixel `(floor(sx), floor(sy))`, matching
+    // `WallCamera::world_to_screen` and quad top-left edges in `wall_cells.wgsl`/`wall_shapes.wgsl`.
+    let ax = ceil((u.x - h) / step);
+    let bx = ceil((u.x + h) / step);
+    let ay = floor((u.y - h) / step);
+    let by = floor((u.y + h) / step);
+    return ax != bx || ay != by;
 }
 
 struct PaperVsOut {

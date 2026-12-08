@@ -538,3 +538,192 @@ fn gpu_scrolled_back_hides_cursor_and_draws_chrome_indicator() {
         "scrollback right-edge thumb must be visible"
     );
 }
+
+/// Verifies that the backing grid (`wall_paper.wgsl`), group outline shapes (`wall_shapes.wgsl`),
+/// and terminal panels (`wall_cells.wgsl`) agree 1:1 on world `(0, 0)` and `(20, 20)` at 1px grid
+/// line width — both vertical and horizontal grid lines light pixel `(floor(sx), floor(sy))`,
+/// matching WebGPU top-left quad rasterization with zero 1px X-vs-Y offset.
+#[test]
+fn gpu_grid_and_content_rects_agree_on_world_origin_and_crossings_at_1px() {
+    use crate::shapes::{Corners, DashStyle, RectShape, Shape};
+    use crate::WorldRect;
+
+    let ctx = glyph_gpu::gpu::test_device::context();
+    let mut renderer = WallRenderer::new(
+        &ctx.device,
+        &ctx.queue,
+        &glyph_text::default_emoji_sheet(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        WallStyle::default(),
+    );
+
+    let paper = PaperStyle {
+        show: true,
+        background: crate::srgb_hex(0x07080b, 1.0),
+        minor_color: crate::srgb_hex(0x204080, 1.0),
+        major_color: crate::srgb_hex(0x90b0d0, 1.0),
+        minor_spacing: 4.0,
+        major_every: 5,
+        line_px: 1.0,
+        min_px: 6.0,
+    };
+    let w = 256u32;
+    let h = 256u32;
+    // Place world (0, 0) at screen (120.0, 136.0) and world (20, 20) at (200.0, 56.0).
+    let cam = WallCamera::new(Vec2::new(2.0, 2.0), 4.0);
+    let px_grid = render_rgba_bytes(
+        &ctx,
+        &mut renderer,
+        &cam,
+        &WallFrame {
+            paper: Some(&paper),
+            ..Default::default()
+        },
+        w,
+        h,
+    );
+    let pixel = |px: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let is_major = |c: [u8; 3]| {
+        c[0].abs_diff(0x90) <= 1 && c[1].abs_diff(0xb0) <= 1 && c[2].abs_diff(0xd0) <= 1
+    };
+    let is_bg = |c: [u8; 3]| {
+        c[0].abs_diff(0x07) <= 1 && c[1].abs_diff(0x08) <= 1 && c[2].abs_diff(0x0b) <= 1
+    };
+
+    // Check both (0, 0) and (20, 20): 1px major line must sit at exact pixel `(floor(sx), floor(sy))`
+    // on BOTH X and Y (never shifted 1px left to `sx - 1` on X!).
+    for world in [Vec2::new(0.0, 0.0), Vec2::new(20.0, 20.0)] {
+        let s = cam.world_to_screen(world, (w, h));
+        let gx = s.x.floor() as u32;
+        let gy = s.y.floor() as u32;
+        // Vertical line sampled 10px away from horizontal crossing.
+        assert!(
+            is_major(pixel(&px_grid, gx, gy + 10)),
+            "vertical grid line at world {world:?} must light x={gx}, got {:?}",
+            pixel(&px_grid, gx, gy + 10)
+        );
+        assert!(
+            is_bg(pixel(&px_grid, gx - 1, gy + 10)),
+            "pixel x={} left of vertical grid line at {world:?} must be bg, got {:?}",
+            gx - 1,
+            pixel(&px_grid, gx - 1, gy + 10)
+        );
+        // Horizontal line sampled 10px away from vertical crossing.
+        assert!(
+            is_major(pixel(&px_grid, gx + 10, gy)),
+            "horizontal grid line at world {world:?} must light y={gy}, got {:?}",
+            pixel(&px_grid, gx + 10, gy)
+        );
+        assert!(
+            is_bg(pixel(&px_grid, gx + 10, gy - 1)),
+            "pixel y={} above horizontal grid line at {world:?} must be bg, got {:?}",
+            gy - 1,
+            pixel(&px_grid, gx + 10, gy - 1)
+        );
+    }
+
+    // Now draw a filled shape rect anchored at top-left (0, 0) (width 16, height 12) over the
+    // same grid: its first lit pixel must be the exact same `(gx, gy)` where both grid lines sit!
+    let shape = Shape::Rect(RectShape {
+        rect: WorldRect::new(Vec2::new(0.0, -12.0), Vec2::new(16.0, 0.0)),
+        z: 1.0,
+        fill: Some(crate::srgb_hex(0x20a050, 1.0)),
+        stroke: None,
+        stroke_px: 0.0,
+        dash: DashStyle::SOLID,
+        corner_radius_px: 0.0,
+        corners: Corners::ALL,
+    });
+    let px_both = render_rgba_bytes(
+        &ctx,
+        &mut renderer,
+        &cam,
+        &WallFrame {
+            paper: Some(&paper),
+            shapes: &[shape],
+            ..Default::default()
+        },
+        w,
+        h,
+    );
+    let s0 = cam.world_to_screen(Vec2::ZERO, (w, h));
+    let (gx, gy) = (s0.x.floor() as u32, s0.y.floor() as u32);
+    let is_fill = |c: [u8; 3]| {
+        c[0].abs_diff(0x20) <= 1 && c[1].abs_diff(0xa0) <= 1 && c[2].abs_diff(0x50) <= 1
+    };
+    assert!(
+        is_fill(pixel(&px_both, gx, gy)),
+        "shape top-left at world (0,0) must land on exact grid crossing pixel ({gx},{gy}), got {:?}",
+        pixel(&px_both, gx, gy)
+    );
+    assert!(
+        is_bg(pixel(&px_both, gx - 1, gy + 10)),
+        "no 1px grid bleed left of shape edge at ({},{}), got {:?}",
+        gx - 1,
+        gy + 10,
+        pixel(&px_both, gx - 1, gy + 10)
+    );
+    assert!(
+        is_bg(pixel(&px_both, gx + 10, gy - 1)),
+        "no 1px grid bleed above shape edge at ({},{}), got {:?}",
+        gx + 10,
+        gy - 1,
+        pixel(&px_both, gx + 10, gy - 1)
+    );
+
+    // Also draw a terminal panel (`wall_cells.wgsl`) whose body_rect top-left is at world (0, 0)
+    // (cell_origin offset inward by `panel_padding`): its first lit border/panel pixel must also
+    // land on the exact same `(gx, gy)` with zero grid bleed left or above.
+    let pad = renderer.style().panel_padding;
+    let mut screen = Screen::new(20, 8);
+    screen.default_bg = term_cells::rgb(0x18, 0x20, 0x38);
+    let draw = TerminalDraw {
+        id: 77,
+        screen: &screen,
+        position: Vec2::new(pad, -pad),
+        z: 1.0,
+        scale: 1.0,
+        focused: true,
+        panel_opacity: Some(1.0),
+        border_color: Some(term_cells::rgb(0x6e, 0xe7, 0xa0)),
+        selection: None,
+        hover_link: None,
+        square_top: false,
+        frame_size: None,
+        frame_pad_scale: None,
+    };
+    let px_term = render_rgba_bytes(
+        &ctx,
+        &mut renderer,
+        &cam,
+        &WallFrame {
+            paper: Some(&paper),
+            terminals: &[draw],
+            ..Default::default()
+        },
+        w,
+        h,
+    );
+    let tl_term = pixel(&px_term, gx, gy);
+    assert!(
+        tl_term[1] > 150,
+        "terminal panel top-left at world (0,0) must land on exact grid crossing pixel ({gx},{gy}), got {tl_term:?}"
+    );
+    assert!(
+        is_bg(pixel(&px_term, gx - 1, gy + 10)),
+        "no 1px grid bleed left of terminal edge at ({},{}), got {:?}",
+        gx - 1,
+        gy + 10,
+        pixel(&px_term, gx - 1, gy + 10)
+    );
+    assert!(
+        is_bg(pixel(&px_term, gx + 10, gy - 1)),
+        "no 1px grid bleed above terminal edge at ({},{}), got {:?}",
+        gx + 10,
+        gy - 1,
+        pixel(&px_term, gx + 10, gy - 1)
+    );
+}

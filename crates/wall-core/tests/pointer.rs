@@ -2315,7 +2315,8 @@ fn split_divider_outer_border_pane_rearrange_and_map_label_gestures() {
         },
     );
     assert_eq!(pointer.active_gesture(), Some(GestureKind::SplitResize));
-    // +13 px at zoom 4 = +3.25 world -> 83.25 snaps to 84.0.
+    // +13 px at zoom 4 = +3.25 world -> inner 83.25 has drawn outer edge at
+    // 83.25 + group_pad (3.0) = 86.25, which snaps to 88.0 -> inner max_x = 85.0.
     pointer.on_move(
         &mut wall,
         &PointerEvent {
@@ -2327,7 +2328,7 @@ fn split_divider_outer_border_pane_rearrange_and_map_label_gestures() {
     );
     assert_eq!(
         wall.split_resizes.last(),
-        Some(&("split-1".to_owned(), Rect::new(0.0, -40.0, 84.0, 0.0)))
+        Some(&("split-1".to_owned(), Rect::new(0.0, -40.0, 85.0, 0.0)))
     );
     pointer.on_up(&mut wall, &PointerEvent::default());
 

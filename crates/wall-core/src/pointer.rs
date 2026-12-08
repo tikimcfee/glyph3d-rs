@@ -364,6 +364,8 @@ pub struct PointerConfig {
     pub snap: bool,
     /// Drafting-grid spacing and visibility floor.
     pub grid: GridSpec,
+    /// World-unit backdrop padding around a group's inner split/tile rect (`groupPad`).
+    pub group_pad: f64,
     /// Maximum gap in milliseconds between clicks in a double/triple-click sequence.
     pub click_repeat_ms: f64,
     /// Modifiers that make a wheel event zoom the camera instead of panning/scrolling.
@@ -380,6 +382,7 @@ impl Default for PointerConfig {
             platform: Platform::host(),
             snap: true,
             grid: GridSpec::new(4.0, 5, 6.0),
+            group_pad: 3.0,
             click_repeat_ms: 500.0,
             zoom_keys: ZoomKeys::DEFAULT,
             scroll_multiplier: 1.0,
@@ -3101,17 +3104,21 @@ impl WallPointer {
             snap_step(config.grid, host.camera_zoom())
         };
         if step > 0.0 {
+            // Snap the group's drawn outer outline (`frame_rect = pad_rect(split_rect, group_pad)`)
+            // onto grid lines, then unpad back to the inner split rect so the drawn backdrop
+            // aligns 1:1 with the backing grid on every dragged edge.
+            let pad = config.group_pad;
             if edges.left {
-                rect.min_x = snap_to(rect.min_x, step);
+                rect.min_x = snap_to(rect.min_x - pad, step) + pad;
             }
             if edges.right {
-                rect.max_x = snap_to(rect.max_x, step);
+                rect.max_x = snap_to(rect.max_x + pad, step) - pad;
             }
             if edges.top {
-                rect.max_y = snap_to(rect.max_y, step);
+                rect.max_y = snap_to(rect.max_y + pad, step) - pad;
             }
             if edges.bottom {
-                rect.min_y = snap_to(rect.min_y, step);
+                rect.min_y = snap_to(rect.min_y - pad, step) + pad;
             }
         }
         rect
@@ -3188,12 +3195,20 @@ impl WallPointer {
             )
         });
         if needs_corner {
-            let member_rects: Vec<Rect> = host
-                .shown_group_members(group)
-                .into_iter()
-                .filter_map(|id| host.terminal_rect(&id))
-                .collect();
-            let corner = union_rect(&member_rects).map(|u| Point::new(u.min_x, u.max_y));
+            // Snap the group's drawn outer frame rect (`Groups::frame_rect`) — the single
+            // source of truth for the group's outline — falling back to member body union
+            // only for minimal test hosts that do not supply `group_frame_rect`.
+            let corner = host
+                .group_frame_rect(group)
+                .map(|frame| Point::new(frame.min_x, frame.max_y))
+                .or_else(|| {
+                    let member_rects: Vec<Rect> = host
+                        .shown_group_members(group)
+                        .into_iter()
+                        .filter_map(|id| host.terminal_rect(&id))
+                        .collect();
+                    union_rect(&member_rects).map(|u| Point::new(u.min_x, u.max_y))
+                });
             if let Some(drag) = self.drag.as_mut() {
                 if let DragPayload::Group { group_corner, .. } = &mut drag.payload {
                     *group_corner = Some(corner);

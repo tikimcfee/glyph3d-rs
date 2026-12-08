@@ -364,7 +364,8 @@ pub fn describe_frame_chrome_full(
     // 1. Group frames & headers (behind member terminals), culled to visible world bounds.
     for group in &described.groups {
         let backdrop_rect = to_world_rect(group.frame_rect);
-        let group_bounds = backdrop_rect.union(to_world_rect(group.header_rect));
+        let header_rect = to_world_rect(group.header_rect);
+        let group_bounds = backdrop_rect.union(header_rect);
         if !group_bounds.intersects(visible) {
             continue;
         }
@@ -376,6 +377,7 @@ pub fn describe_frame_chrome_full(
             view,
             &GroupFrameDesc {
                 backdrop_rect,
+                header_rect: Some(header_rect),
                 z: group.z as f32,
                 name: &group.name,
                 focused: group.focused,
@@ -440,6 +442,7 @@ pub fn describe_frame_chrome_full(
             ),
         };
         let mut desc = TitleBarDesc::new(body_rect, bar.z as f32, &bar.name);
+        desc.strip_rect = Some(strip_world);
         desc.agent_status = bar.agent_status;
         desc.focused = bar.focused;
         desc.hovered = bar.hovered;
