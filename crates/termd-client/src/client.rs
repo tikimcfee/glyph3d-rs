@@ -2314,7 +2314,7 @@ fn reconnect_and_restore(
                 tracked.transient = false;
                 tracked.lease = None;
 
-                if want_recall {
+                if want_recall && reply.role != Role::Watch {
                     if let Some(ref token) = saved_lease {
                         let take_op = WireOp::Take {
                             handle: reply.handle,
@@ -5548,6 +5548,166 @@ mod tests {
             }
         }
         client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reconnect_restore_skips_recall_take_when_resubscribe_returns_watch() {
+        let scratch = ScratchDir::new("p19-rec-watch");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let saw_take_on_restore = Arc::new(AtomicBool::new(false));
+        let saw_take_srv = Arc::clone(&saw_take_on_restore);
+
+        let server = thread::spawn(move || {
+            let w = Welcome {
+                proto: [1, 9],
+                daemon: "mock-termd/1.9".into(),
+                engine: "direct".into(),
+                ns: Some("test".into()),
+                pid: Some(1),
+                features: vec![
+                    "raw".into(),
+                    "take_if_vacant".into(),
+                    "release".into(),
+                    "transient_take".into(),
+                    "lease_recall".into(),
+                ],
+                max_frame: 1 << 20,
+                instance: Some("inst-rec-watch".into()),
+                generation: Some(1),
+                holder: None,
+            };
+
+            // Session 1: subscribe(attach) -> transient take(own, lease L1) -> planned restart.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+
+            let f1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v1["req"], "ok": true, "handle": 3, "role": "attach",
+                    "seq": 1, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+
+            let f2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
+            assert_eq!(v2["op"], "take");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v2["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "lease": "lease-rec-watch"
+                }),
+            ))
+            .unwrap();
+
+            // Wait for ping, then trigger planned restart with same instance + generation.
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &serde_json::json!({"code": "restart", "message": "brain restarting"}),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Session 2: same instance & generation, but subscribe now downgrades to `watch`:
+            // reconnect_and_restore must NOT send a doomed `take { recall: true }`.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            while let Some(f) = read_raw_frame(&mut s2, &mut dec2) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        s2.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": true, "handle": 3, "role": "watch",
+                                "seq": 1, "cols": 80, "rows": 24
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                    Some("take") => {
+                        saw_take_srv.store(true, Ordering::Release);
+                        s2.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "read_only", "message": "watch handle"}
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                    _ => {
+                        s2.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "test", Box::new(|| {})).unwrap();
+        let sub = client.subscribe("t1", Role::Attach, None, 0).unwrap();
+        let _ = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        let err = client.ping().unwrap_err();
+        assert!(matches!(err, Error::Disconnected { restart: true, .. }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_role_watch = false;
+        while !saw_role_watch {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect role watch");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Role {
+                    role: Role::Watch,
+                    ..
+                }
+            ) {
+                saw_role_watch = true;
+            }
+        }
+        client.ping().unwrap();
+        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
+        assert!(
+            !saw_take_on_restore.load(Ordering::Acquire),
+            "reconnect_and_restore must skip recall take when resubscribe returns Role::Watch"
+        );
         drop(client);
         server.join().unwrap();
     }

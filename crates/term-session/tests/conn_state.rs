@@ -7296,18 +7296,16 @@ fn watch_session_blocks_pty_input_and_alt_wheel_while_allowing_view_and_repaint(
                     send_reply(&mut s, req, serde_json::json!({}));
                     send_repaint(&mut s, 22, 80, 24, format!("WBLK-REPAINT-{n}").as_bytes());
                     if n == 1 {
-                        // Put terminal into alt-screen to prove alt-screen wheel mouse is blocked,
-                        // then wait for restore_attach.
+                        // Put terminal into alt-screen to prove alt-screen wheel mouse is blocked.
                         s.write_all(&frame::encode_output(22, 2, b"\x1b[?1049hALT-SCREEN"))
                             .unwrap();
-                        if step_rx.recv().ok() == Some("restore_attach") {
-                            s.write_all(&frame::encode_json(
-                                ty::EVENT,
-                                22,
-                                &serde_json::json!({"ev": "role", "role": "attach"}),
-                            ))
-                            .unwrap();
-                        }
+                    } else if n == 2 && step_rx.recv().ok() == Some("restore_attach") {
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            22,
+                            &serde_json::json!({"ev": "role", "role": "attach"}),
+                        ))
+                        .unwrap();
                     }
                 }
                 Some(op @ ("key" | "paste" | "mouse" | "take" | "resize")) => {
@@ -7382,18 +7380,24 @@ fn watch_session_blocks_pty_input_and_alt_wheel_while_allowing_view_and_repaint(
     }));
 
     // Alt-screen wheel emits `send_mouse`, which MUST also be blocked while Watch!
+    // Flush the async command queue with a second `repaint` barrier before checking `input_ops`.
     sessions.scroll(tid, -3, 1.0, 1.0);
-    // Restore Attach and verify zero blocked input ever reached the server.
-    step_tx.send("restore_attach").unwrap();
+    sessions.repaint(tid);
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
-        sessions.role(tid) == Some(Role::Attach)
+        repaint_calls.load(Ordering::Acquire) == 2
     }));
     assert!(
         input_ops.lock().unwrap().is_empty(),
         "live Watch session must send ZERO key/paste/mouse/take/resize ops: {:?}",
         *input_ops.lock().unwrap()
     );
+    // Restore Attach and confirm key/paste flow again.
+    step_tx.send("restore_attach").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Attach)
+    }));
 
     // Once restored to Attach, key and paste flow immediately!
     sessions.key(tid, &key);
@@ -7405,6 +7409,7 @@ fn watch_session_blocks_pty_input_and_alt_wheel_while_allowing_view_and_repaint(
     }));
 
     drop(sessions);
+    drop(step_tx);
     let _ = mux_server.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
@@ -7780,6 +7785,341 @@ fn same_write_link_live_and_role_watch_cancels_pending_recall_without_take() {
 
     let _ = drop2_tx.send(());
     drop(sessions);
+    drop(step_tx);
+    let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+#[test]
+fn offline_watch_resubscribe_and_read_only_recall_refusal_clear_cached_lease() {
+    let scratch = ScratchDir::new("wrec2");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let recorded_gen2_takes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (drop1_tx, drop1_rx) = mpsc::channel::<()>();
+    let (drop2_tx, drop2_rx) = mpsc::channel::<()>();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+
+    // Gen 1: both `t-off-watch` and `t-race-ro` acquire transient leases at generation 7.
+    let listener1 = UnixListener::bind(&mux_sock).unwrap();
+    let mux1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "mux-ro-rec-1",
+            1,
+            &["mux", "take", "release", "transient_take", "lease_recall"],
+        );
+        let mut next_h = 30u32;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap_or(0);
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    let h = next_h;
+                    next_h += 1;
+                    let id = v["id"].as_str().unwrap_or("").to_owned();
+                    let term_name = id.rsplit('/').next().unwrap_or("").to_owned();
+                    handles.insert(h, id);
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": h, "role": "attach", "seq": 1,
+                            "cols": 80, "rows": 24, "generation": 7
+                        }),
+                    );
+                    send_link(
+                        &mut s,
+                        h,
+                        serde_json::json!({
+                            "ev": "link", "state": "live", "host": "peer-a",
+                            "ns": "rs-wall", "terminal": term_name, "generation": 7
+                        }),
+                    );
+                    send_repaint(&mut s, h, 80, 24, b"G1-LIVE");
+                }
+                Some("take") => {
+                    let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                    let id = handles.get(&h).cloned().unwrap_or_default();
+                    let lease = if id.ends_with("t-off-watch") {
+                        "lease-off-watch"
+                    } else {
+                        "lease-race-ro"
+                    };
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 60, "rows": 20,
+                            "transient": true, "lease": lease
+                        }),
+                    );
+                    if id.ends_with("t-race-ro") {
+                        let _ = drop1_rx.recv();
+                        return;
+                    }
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock.clone());
+    let tid_off = "peer-a/rs-wall/t-off-watch";
+    let tid_race = "peer-a/rs-wall/t-race-ro";
+    let _ = sessions.attach_remote(tid_off).unwrap();
+    let _ = sessions.attach_remote(tid_race).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .conn_state(tid_off)
+            .is_some_and(PanelConnState::is_live)
+            && sessions
+                .conn_state(tid_race)
+                .is_some_and(PanelConnState::is_live)
+    }));
+
+    for tid in [tid_off, tid_race] {
+        sessions.take(
+            tid,
+            TakeOptions {
+                size: Some((60, 20)),
+                transient: true,
+                ..TakeOptions::default()
+            },
+        );
+    }
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .cached_lease(tid_off)
+            .is_some_and(|l| l.lease == "lease-off-watch")
+            && sessions
+                .cached_lease(tid_race)
+                .is_some_and(|l| l.lease == "lease-race-ro")
+    }));
+
+    // Drop gen-1 mux so both panels enter BusDown and preserve `prev_lease`.
+    let _ = drop1_tx.send(());
+    let _ = mux1.join();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        !sessions
+            .conn_state(tid_off)
+            .is_some_and(PanelConnState::is_live)
+            && !sessions
+                .conn_state(tid_race)
+                .is_some_and(PanelConnState::is_live)
+    }));
+
+    // Gen 2:
+    // - `t-off-watch` subscribes offline (`cols: 0, rows: 0`) with `role: "watch"`:
+    //   `arm_lease_recall` must drop `cached_lease` immediately (`already_stale`), so a later
+    //   reopen as `Attach` dispatches ZERO recall `take`.
+    // - `t-race-ro` subscribes as live `Attach`, dispatches recall `take`, and receives
+    //   `code: "read_only"` with NO separate `EVENT role watch`: `AsyncCmd::Take` must still
+    //   clear `cached_lease`.
+    let _ = std::fs::remove_file(&mux_sock);
+    let listener2 = UnixListener::bind(&mux_sock).unwrap();
+    let takes_srv = Arc::clone(&recorded_gen2_takes);
+    let mux2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(
+            &mut s,
+            "mux-ro-rec-2",
+            2,
+            &["mux", "take", "release", "transient_take", "lease_recall"],
+        );
+        let mut next_h = 40u32;
+        let mut handles: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut off_handle = 0u32;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if drop2_rx.try_recv().is_ok() {
+                return;
+            }
+            if off_handle != 0 && step_rx.try_recv().ok() == Some("reopen_off_as_attach") {
+                let mut burst = frame::encode_json(
+                    ty::EVENT,
+                    off_handle,
+                    &serde_json::json!({
+                        "ev": "link", "state": "live", "host": "peer-a",
+                        "ns": "rs-wall", "terminal": "t-off-watch", "generation": 7
+                    }),
+                );
+                burst.extend_from_slice(&frame::encode_json(
+                    ty::EVENT,
+                    off_handle,
+                    &serde_json::json!({ "ev": "role", "role": "attach" }),
+                ));
+                burst.extend_from_slice(&frame::encode_repaint(
+                    off_handle,
+                    RepaintHead {
+                        seq: 2,
+                        cols: 80,
+                        rows: 24,
+                        flags: 0,
+                    },
+                    b"G2-OFF-REOPEN-ATTACH",
+                ));
+                burst.extend_from_slice(&frame::encode_json(
+                    ty::EVENT,
+                    off_handle,
+                    &serde_json::json!({ "ev": "title", "title": "OFF-ATTACH-DONE" }),
+                ));
+                s.write_all(&burst).unwrap();
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        let h = next_h;
+                        next_h += 1;
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        handles.insert(h, id.clone());
+                        if id.ends_with("t-off-watch") {
+                            off_handle = h;
+                            // Offline subscribe returning `role: "watch"`.
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": "watch", "seq": 0
+                                }),
+                            );
+                        } else {
+                            send_reply(
+                                &mut s,
+                                req,
+                                serde_json::json!({
+                                    "handle": h, "role": "attach", "seq": 1,
+                                    "cols": 80, "rows": 24, "generation": 7
+                                }),
+                            );
+                            send_link(
+                                &mut s,
+                                h,
+                                serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "rs-wall", "terminal": "t-race-ro", "generation": 7
+                                }),
+                            );
+                            send_repaint(&mut s, h, 80, 24, b"G2-RACE-RO");
+                        }
+                    }
+                    Some("take") => {
+                        let h = v["handle"].as_u64().unwrap_or(0) as u32;
+                        let id = handles.get(&h).cloned().unwrap_or_default();
+                        takes_srv.lock().unwrap().push(id);
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "read_only", "message": "host no longer serves input"}
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    // 1. `t-off-watch` must already have `cached_lease == None` while still Reconnecting/Watch,
+    //    AND `t-race-ro` must clear `cached_lease` upon `code::READ_ONLY` refusal with no
+    //    separate `EVENT role watch`.
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(tid_off),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                ..
+            })
+        ) && sessions.role(tid_off) == Some(Role::Watch)
+            && sessions.cached_lease(tid_off).is_none()
+            && sessions
+                .conn_state(tid_race)
+                .is_some_and(PanelConnState::is_live)
+            && recorded_gen2_takes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == tid_race)
+            && sessions.cached_lease(tid_race).is_none()
+    }));
+
+    // 2. Now reopen `t-off-watch` as live `Attach` at the same generation (7): ZERO recall `take`
+    //    may be dispatched because `arm_lease_recall` already discarded the stale Watch lease.
+    step_tx.send("reopen_off_as_attach").unwrap();
+    let mut saw_off_attach = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        if news.iter().any(|n| {
+            matches!(n, News::Title { id, title } if id == tid_off && title == "OFF-ATTACH-DONE")
+        }) {
+            saw_off_attach = true;
+        }
+        saw_off_attach
+            && sessions
+                .conn_state(tid_off)
+                .is_some_and(PanelConnState::is_live)
+            && sessions.role(tid_off) == Some(Role::Attach)
+            && sessions.cached_lease(tid_off).is_none()
+    }));
+
+    assert!(
+        !recorded_gen2_takes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == tid_off),
+        "offline Watch resubscribe must never carry or recall cached_lease when later reopened as Attach: {:?}",
+        *recorded_gen2_takes.lock().unwrap()
+    );
+
+    let _ = drop2_tx.send(());
+    drop(sessions);
+    drop(step_tx);
     let _ = mux2.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();

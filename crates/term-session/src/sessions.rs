@@ -2523,25 +2523,31 @@ impl Sessions {
                             let rows = session.screen().rows;
                             let conn_state = session.conn_state().clone();
                             let role = session.role();
-                            self.live.insert(
-                                req.id.clone(),
-                                TrackedSession::new(
-                                    session,
-                                    SessionOrigin::Remote {
-                                        host: req.host,
-                                        ns: req.ns,
-                                        terminal: req.terminal,
-                                    },
-                                ),
+                            let mut tracked = TrackedSession::new(
+                                session,
+                                SessionOrigin::Remote {
+                                    host: req.host,
+                                    ns: req.ns,
+                                    terminal: req.terminal,
+                                },
                             );
+                            let early_title = (!tracked.session.osc_title().is_empty())
+                                .then(|| tracked.session.osc_title().to_owned());
+                            if let Some(ref title) = early_title {
+                                tracked.reported_osc_title = title.clone();
+                            }
+                            self.live.insert(req.id.clone(), tracked);
                             news.push(News::RemoteAttached {
-                                id: req.id,
+                                id: req.id.clone(),
                                 cols,
                                 rows,
                                 conn_state,
                                 role,
                                 restored,
                             });
+                            if let Some(title) = early_title {
+                                news.push(News::Title { id: req.id, title });
+                            }
                         }
                         Err(err) => {
                             news.push(News::RemoteAttachFailed {
@@ -2570,6 +2576,7 @@ impl Sessions {
                                     t.reported_owner.clone(),
                                     t.reported_writer.clone(),
                                     t.reported_size,
+                                    t.reported_osc_title.clone(),
                                     t.session.cached_lease().cloned(),
                                     t.session.is_visible(),
                                     t.session.is_repaint_unsupported(),
@@ -2589,6 +2596,7 @@ impl Sessions {
                                 prev_owner,
                                 prev_writer,
                                 prev_size,
+                                prev_title,
                                 prev_lease,
                                 prev_visible,
                                 prev_repaint_unsupported,
@@ -2657,6 +2665,16 @@ impl Sessions {
                                     });
                                 } else {
                                     next.reported_writer = prev_writer;
+                                }
+                                let next_title = next.session.osc_title().to_owned();
+                                if !next_title.is_empty() && next_title != prev_title {
+                                    next.reported_osc_title = next_title.clone();
+                                    news.push(News::Title {
+                                        id: req.id.clone(),
+                                        title: next_title,
+                                    });
+                                } else {
+                                    next.reported_osc_title = prev_title;
                                 }
                             }
                             self.live.insert(req.id, next);

@@ -6680,6 +6680,17 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 Some(n) => n,
                 None => return Ok(CommandReply::err("lines must be an integer or 'live'")),
             };
+            if lines != 0
+                && core
+                    .model
+                    .terminal(id)
+                    .is_some_and(|e| e.role == PanelRole::Watch && e.modes.alt_screen)
+            {
+                return Ok(CommandReply::ok(
+                    format!("ignored alt-screen scroll for read-only terminal {id}"),
+                    Some(json!({ "id": id, "ignored": true })),
+                ));
+            }
             let cx: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             let cy: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             core.model.push_effect(WallEffect::ScrollTerminal {

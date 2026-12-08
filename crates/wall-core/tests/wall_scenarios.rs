@@ -10602,15 +10602,34 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
         .iter()
         .any(|e| matches!(e, WallEffect::RefreshTerminal { id } if id == &tid)));
 
-    // Program mouse tracking is also suppressed while Watch: left-click/drag does not emit
-    // `SendMouse` (text selection still works) and right-click opens the wall context menu rather
-    // than yielding to the read-only program.
-    let mouse_modes = term_cells::Modes {
+    // Program mouse tracking and alt-screen wheel scrolling are also suppressed while Watch:
+    // left-click/drag does not emit `SendMouse` (text selection still works), right-click opens
+    // the wall context menu rather than yielding to the read-only program, and non-zero
+    // `terminal.scroll` on the alt-screen emits ZERO `WallEffect::ScrollTerminal` (while
+    // `terminal.scroll live` still works).
+    let mouse_alt_modes = term_cells::Modes {
         mouse: term_cells::MouseTracking::Normal,
+        alt_screen: true,
         ..term_cells::Modes::default()
     };
-    h.wall.terminal_modes(&tid, mouse_modes);
+    h.wall.terminal_modes(&tid, mouse_alt_modes);
     h.wall.drain_effects();
+    let alt_scroll_reply = h.wall.run(format!("terminal.scroll {tid} -3"));
+    assert!(!alt_scroll_reply.is_err());
+    assert!(
+        !h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::ScrollTerminal { .. })),
+        "alt-screen Watch terminal must not emit WallEffect::ScrollTerminal"
+    );
+    assert!(!h.wall.run(format!("terminal.scroll {tid} live")).is_err());
+    assert!(h
+        .wall
+        .drain_effects()
+        .iter()
+        .any(|e| matches!(e, WallEffect::ScrollTerminalLive { id } if id == &tid)));
+
     let rect = h.wall.model().terminal_rect(&tid).expect("t1 rect");
     let body_center = h.screen_pt(Point::new(
         (rect.min_x + rect.max_x) * 0.5,
@@ -10670,11 +10689,13 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
     );
     assert!(h.wall.model().menu().is_none());
 
-    // Transition Watch -> Attach (input returns): key, paste, and mouse reporting flow again.
+    // Transition Watch -> Attach (input returns): key, paste, alt-screen scroll, and mouse
+    // reporting all flow again.
     assert!(h.wall.terminal_role(&tid, PanelRole::Attach));
     h.wall.drain_effects();
     let _ = h.wall.key(&key_a, &empty_screens);
     h.wall.paste("resumed-paste");
+    assert!(!h.wall.run(format!("terminal.scroll {tid} -3")).is_err());
     h.wall.pointer_down(
         &PointerEvent {
             pointer_id: 1,
@@ -10696,11 +10717,36 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
     ));
     assert!(effs_resumed
         .iter()
+        .any(|e| matches!(e, WallEffect::ScrollTerminal { id, lines: -3, .. } if id == &tid)));
+    assert!(effs_resumed
+        .iter()
         .any(|e| matches!(e, WallEffect::SendMouse { id, .. } if id == &tid)));
     let ctx_attach = h.wall.context_menu(body_center.x, body_center.y, MODS_NONE);
     assert_eq!(
         ctx_attach.verdict,
         wall_core::menu::Verdict::Program,
         "right-click on focused Attach terminal with mouse tracking yields to program again"
+    );
+
+    // Own -> Watch during an in-flight user resize clears any pending rollback record so a later
+    // Watch -> Attach + resize rejection never surfaces a stale confirm card.
+    assert!(h.wall.terminal_role(&tid, PanelRole::Own));
+    h.wall.drain_effects();
+    assert!(!h.wall.run(format!("terminal.resize {tid} 120 35")).is_err());
+    assert!(h.wall.terminal_role(&tid, PanelRole::Watch));
+    assert!(h.wall.terminal_role(&tid, PanelRole::Attach));
+    h.wall.terminal_owner(
+        &tid,
+        Some(wall_core::conn::PanelOwnerInfo {
+            conn: 2,
+            client: "handset".into(),
+            transient: false,
+        }),
+    );
+    h.wall
+        .terminal_resize_rejected(&tid, wall_core::conn::ResizeRejectReason::NotOwner);
+    assert!(
+        h.wall.model().pending_resize_confirm().is_none(),
+        "in-flight resize before Own -> Watch must not leave stale demoted_user_resize for a later Attach"
     );
 }

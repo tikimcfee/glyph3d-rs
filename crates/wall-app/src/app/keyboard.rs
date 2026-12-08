@@ -105,8 +105,16 @@ impl App {
             .or(self.ime_preedit.as_deref())
     }
 
+    fn focused_accepts_terminal_input(&self) -> bool {
+        self.wall.as_ref().is_some_and(|wall| {
+            wall.model()
+                .focused_id()
+                .is_some_and(|id| wall.model().accepts_terminal_input(id))
+        })
+    }
+
     fn is_ime_composing(&self) -> bool {
-        self.active_ime_preedit().is_some()
+        self.active_ime_preedit().is_some() && self.focused_accepts_terminal_input()
     }
 
     pub(super) fn sync_ime_cursor_area(&mut self, described: &Described) {
@@ -294,7 +302,8 @@ impl App {
         match ime {
             Ime::Enabled => {}
             Ime::Preedit(text, _) => {
-                let next = (!text.is_empty()).then(|| text.clone());
+                let next = (!text.is_empty() && self.focused_accepts_terminal_input())
+                    .then(|| text.clone());
                 if self.ime_preedit != next {
                     self.ime_preedit = next;
                     self.redraw();

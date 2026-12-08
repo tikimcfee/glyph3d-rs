@@ -852,16 +852,18 @@ impl TerminalSession {
                 .published
                 .lock()
                 .expect("published mutex poisoned");
-            // If this resubscribed session has already reached `Live` at a different generation
-            // (or ended / lost), the carried lease is already stale: drop it immediately rather
-            // than exposing a transient stale `cached_lease` before the worker wakes.
-            let already_stale = match &slot.meta.conn_state {
-                PanelConnState::Live { generation, .. } => {
-                    *generation > 0 && *generation != lease.generation
-                }
-                PanelConnState::Lost { .. } | PanelConnState::Ended { .. } => true,
-                PanelConnState::Reconnecting { .. } => false,
-            };
+            // If this resubscribed session is read-only (`Role::Watch`) or has already reached
+            // `Live` at a different generation (or ended / lost), the carried lease is already
+            // stale: drop it immediately rather than exposing a transient stale `cached_lease`
+            // before the worker wakes (or across a second bus drop / offline Watch reopen).
+            let already_stale = slot.meta.role == Role::Watch
+                || match &slot.meta.conn_state {
+                    PanelConnState::Live { generation, .. } => {
+                        *generation > 0 && *generation != lease.generation
+                    }
+                    PanelConnState::Lost { .. } | PanelConnState::Ended { .. } => true,
+                    PanelConnState::Reconnecting { .. } => false,
+                };
             if already_stale {
                 if slot.meta.cached_lease.take().is_some() {
                     slot.meta.meta_gen += 1;
@@ -3296,6 +3298,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                                 Some(
                                     code::NO_LEASE
                                         | code::OWNED
+                                        | code::READ_ONLY
                                         | code::BAD_REQUEST
                                         | code::UNSUPPORTED
                                 )

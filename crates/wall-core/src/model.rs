@@ -1193,7 +1193,10 @@ impl WallModel {
             self.resize_asks.remove(id);
             self.deferred_resizes.remove(id);
             self.pending_take_resizes.remove(id);
-            if let Some(rb) = self.rollback_pending_resize(id) {
+            if role == PanelRole::Watch {
+                self.demoted_user_resize.remove(id);
+                let _ = self.rollback_pending_resize(id);
+            } else if let Some(rb) = self.rollback_pending_resize(id) {
                 if rb.user_initiated {
                     self.demoted_user_resize.insert(id.to_owned(), rb.asked);
                 }

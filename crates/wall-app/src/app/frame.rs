@@ -361,11 +361,7 @@ impl App {
             );
             if !ime_in_panel {
                 if let Some(preedit_text) = ime_preedit.as_deref() {
-                    if let Some(focused) = described
-                        .terminals
-                        .iter()
-                        .find(|t| t.focused && t.conn_state.is_live())
-                    {
+                    if let Some(focused) = ime_preedit_target(&described) {
                         if let Some(screen) = terms.screen(&focused.id) {
                             let (cursor_top_left, cell_size) = ime_preedit_geometry(
                                 focused,
@@ -1015,6 +1011,56 @@ mod pointer_fidelity_tests {
             "IME cursor y must follow letterboxed cell_origin - row * scaled cell_h"
         );
     }
+
+    #[test]
+    fn ime_preedit_target_skips_focused_watch_and_non_live_panels() {
+        use wall_core::conn::{PanelConnState, PanelRole, ReconnectReason};
+
+        let mut wall = Wall::in_memory(RulesOptions {
+            viewport: Size::new(1600.0, 1000.0),
+            scale_factor: 2.0,
+            ..RulesOptions::default()
+        });
+        let tid = "peer-a/rs-wall/t1";
+        wall.terminal_appeared(TerminalAppeared::new(tid, 80, 24).with_role(PanelRole::Attach));
+        assert!(!wall.run(format!("terminal.focus {tid}")).is_err());
+
+        let f_attach = wall.frame();
+        assert_eq!(
+            ime_preedit_target(&f_attach).map(|t| t.id.as_str()),
+            Some(tid),
+            "focused live Attach panel accepts inline IME preedit"
+        );
+
+        assert!(wall.terminal_role(tid, PanelRole::Watch));
+        let f_watch = wall.frame();
+        assert!(
+            ime_preedit_target(&f_watch).is_none(),
+            "focused live Watch panel must not draw inline IME preedit"
+        );
+
+        assert!(wall.terminal_role(tid, PanelRole::Attach));
+        assert!(wall.terminal_conn_state(
+            tid,
+            PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                host: Some("peer-a".into()),
+            },
+        ));
+        let f_reconn = wall.frame();
+        assert!(
+            ime_preedit_target(&f_reconn).is_none(),
+            "focused non-live panel must not draw inline IME preedit"
+        );
+    }
+}
+
+/// Returns the focused terminal that may render inline IME preedit composition: it must be live
+/// and not read-only (`PanelRole::Watch`).
+pub(super) fn ime_preedit_target(described: &Described) -> Option<&wall_core::wall::TerminalFrame> {
+    described.terminals.iter().find(|t| {
+        t.focused && t.conn_state.is_live() && t.role != wall_core::conn::PanelRole::Watch
+    })
 }
 
 /// Computes the world-space cursor top-left and cell size for inline IME preedit composition,
