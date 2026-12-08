@@ -5003,15 +5003,17 @@ fn remote_mux_non_live_release_release_fail_close_and_resize_refusals() {
 }
 
 #[test]
-fn mux_panel_hidden_then_shown_keeps_feeding_without_repaint_op() {
+fn mux_panel_hidden_then_shown_uses_repaint_op_and_ignores_unavailable() {
     use std::sync::atomic::AtomicUsize;
 
-    let scratch = ScratchDir::new("muxhid");
+    let scratch = ScratchDir::new("muxrep");
     let primary_sock = scratch.socket("primary.sock");
     let mux_sock = scratch.socket("mux.sock");
     let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
     let listener = UnixListener::bind(&mux_sock).unwrap();
 
+    let sub_count = Arc::new(AtomicUsize::new(0));
+    let sub_count_srv = Arc::clone(&sub_count);
     let repaint_calls = Arc::new(AtomicUsize::new(0));
     let repaint_calls_srv = Arc::clone(&repaint_calls);
     let (step_tx, step_rx) = mpsc::channel::<&'static str>();
@@ -5020,8 +5022,9 @@ fn mux_panel_hidden_then_shown_keeps_feeding_without_repaint_op() {
         let (mut s, _) = listener.accept().unwrap();
         let mut dec = FrameDecoder::default();
         let _ = read_frame(&mut s, &mut dec).unwrap();
-        // Real rmuxai mux welcomes with `"mux"` and NO `"repaint"` feature.
-        send_welcome_with_features(&mut s, "mux-no-repaint", 1, &["mux", "take", "release"]);
+        // Matches real rmuxai mux (t141): supports per-handle `op: "repaint"` without adding a
+        // separate `"repaint"` token to WELCOME.features.
+        send_welcome_with_features(&mut s, "mux-repaint-ok", 1, &["mux", "take", "release"]);
         let mut handle = 0u32;
         while let Some(f) = read_frame(&mut s, &mut dec) {
             if f.ty != ty::REQUEST {
@@ -5031,6 +5034,7 @@ fn mux_panel_hidden_then_shown_keeps_feeding_without_repaint_op() {
             let req = v["req"].as_u64().unwrap_or(0);
             match v["op"].as_str() {
                 Some("subscribe") => {
+                    sub_count_srv.fetch_add(1, Ordering::AcqRel);
                     handle = 11;
                     send_reply(
                         &mut s,
@@ -5049,61 +5053,75 @@ fn mux_panel_hidden_then_shown_keeps_feeding_without_repaint_op() {
                         }),
                     );
                     send_repaint(&mut s, handle, 80, 24, b"INIT-VISIBLE");
-                    break;
+                    if step_rx.recv().ok() == Some("send_hidden_1") {
+                        s.write_all(&frame::encode_output(
+                            handle,
+                            2,
+                            b"\r\nDROPPED-WHILE-HIDDEN",
+                        ))
+                        .unwrap();
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            handle,
+                            &serde_json::json!({"ev": "title", "title": "HIDDEN-1-DONE"}),
+                        ))
+                        .unwrap();
+                    }
                 }
                 Some("repaint") => {
-                    repaint_calls_srv.fetch_add(1, Ordering::AcqRel);
-                    s.write_all(&frame::encode_json(
-                        ty::REPLY,
-                        0,
-                        &serde_json::json!({
-                            "req": req, "ok": false,
-                            "error": {"code": "unsupported", "message": "mux has no repaint"}
-                        }),
-                    ))
-                    .unwrap();
+                    let n = repaint_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        send_reply(&mut s, req, serde_json::json!({}));
+                        send_repaint(&mut s, handle, 96, 30, b"FRESH-MUX-REPAINT-96x30");
+                        s.write_all(&frame::encode_output(handle, 3, b"\r\nPOST-SHOW-OK"))
+                            .unwrap();
+                        if step_rx.recv().ok() == Some("send_hidden_2") {
+                            s.write_all(&frame::encode_output(
+                                handle,
+                                4,
+                                b"\r\nHIDDEN-2-BEFORE-DROP",
+                            ))
+                            .unwrap();
+                            s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                handle,
+                                &serde_json::json!({"ev": "title", "title": "HIDDEN-2-DONE"}),
+                            ))
+                            .unwrap();
+                        }
+                    } else {
+                        // Second repaint races a transient non-live handle (`unavailable`): must
+                        // NOT trigger a resubscribe or latch `repaint_unsupported`; link recovery
+                        // `EVENT link live` + `REPAINT` restores it cleanly.
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "unavailable", "message": "terminal handle is not live"}
+                            }),
+                        ))
+                        .unwrap();
+                        send_link(
+                            &mut s,
+                            handle,
+                            serde_json::json!({
+                                "ev": "link", "state": "reconnecting", "reason": "host_offline",
+                                "host": "peer-a", "ns": "rs-wall", "terminal": "t1"
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            handle,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t1", "generation": 1
+                            }),
+                        );
+                        send_repaint(&mut s, handle, 96, 30, b"RECOVERED-AFTER-UNAVAILABLE");
+                    }
                 }
                 _ => send_reply(&mut s, req, serde_json::json!({})),
-            }
-        }
-        // Wait for hidden phase, emit hidden output + size + title sentinel (deterministic FIFO
-        // marker so the test never sleeps), then wait for shown phase and emit live output.
-        for step in step_rx {
-            match step {
-                "hidden_burst" => {
-                    s.write_all(&frame::encode_json(
-                        ty::EVENT,
-                        handle,
-                        &serde_json::json!({"ev": "size", "cols": 96, "rows": 30, "seq": 2}),
-                    ))
-                    .unwrap();
-                    s.write_all(&frame::encode_output(handle, 2, b"\r\nHIDDEN-UPDATE-96x30"))
-                        .unwrap();
-                    s.write_all(&frame::encode_json(
-                        ty::EVENT,
-                        handle,
-                        &serde_json::json!({"ev": "title", "title": "HIDDEN-DONE"}),
-                    ))
-                    .unwrap();
-                }
-                "shown_output" => {
-                    s.write_all(&frame::encode_output(handle, 3, b"\r\nPOST-SHOW-OK"))
-                        .unwrap();
-                }
-                _ => break,
-            }
-        }
-        while let Some(f) = read_frame(&mut s, &mut dec) {
-            if f.ty == ty::REQUEST {
-                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
-                if v["op"].as_str() == Some("repaint") {
-                    repaint_calls_srv.fetch_add(1, Ordering::AcqRel);
-                }
-                send_reply(
-                    &mut s,
-                    v["req"].as_u64().unwrap_or(0),
-                    serde_json::json!({}),
-                );
             }
         }
     });
@@ -5125,62 +5143,62 @@ fn mux_panel_hidden_then_shown_keeps_feeding_without_repaint_op() {
             .is_some_and(|s| screen_text(s).contains("INIT-VISIBLE"))
     }));
 
-    // Hide the remote panel and stream resize + output while hidden.
+    // 1. Hide -> output is skipped while hidden -> show sends `op: "repaint"` -> fresh REPAINT
+    //    and live output arrive with zero resubscribe.
     sessions.set_panel_visible(tid, false);
-    step_tx.send("hidden_burst").unwrap();
-    let mut saw_hidden_title = false;
+    step_tx.send("send_hidden_1").unwrap();
+    let mut saw_t1 = false;
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
-        if news
-            .iter()
-            .any(|n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-DONE"))
-        {
-            saw_hidden_title = true;
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-1-DONE"),
+        ) {
+            saw_t1 = true;
         }
-        saw_hidden_title
+        saw_t1
     }));
-    // While hidden, GPU screen must stay paused (still shows old 80x24 screen without HIDDEN-UPDATE).
-    let hidden_screen = sessions.screen(tid).unwrap();
-    assert!(!screen_text(hidden_screen).contains("HIDDEN-UPDATE-96x30"));
-
-    // Show the panel again: worker publishes the accumulated Vt immediately with zero `repaint` RPC.
     sessions.set_panel_visible(tid, true);
-    let mut saw_resized_96_30 = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.screen(tid).is_some_and(|s| {
+            let txt = screen_text(s);
+            s.cols == 96
+                && s.rows == 30
+                && txt.contains("FRESH-MUX-REPAINT-96x30")
+                && txt.contains("POST-SHOW-OK")
+        })
+    }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 1);
+    assert_eq!(sub_count.load(Ordering::Acquire), 1);
+
+    // 2. Second hide/show where `op: "repaint"` returns `unavailable` (handle briefly non-live):
+    //    recovers via `EVENT link live` + `REPAINT` with zero resubscribe.
+    sessions.set_panel_visible(tid, false);
+    step_tx.send("send_hidden_2").unwrap();
+    let mut saw_t2 = false;
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
-        if news.iter().any(|n| {
-            matches!(
-                n,
-                News::Resized {
-                    id,
-                    cols: 96,
-                    rows: 30
-                } if id == tid
-            )
-        }) {
-            saw_resized_96_30 = true;
+        if news.iter().any(
+            |n| matches!(n, News::Title { id, title } if id == tid && title == "HIDDEN-2-DONE"),
+        ) {
+            saw_t2 = true;
         }
-        saw_resized_96_30
-            && sessions.screen(tid).is_some_and(|s| {
-                s.cols == 96 && s.rows == 30 && screen_text(s).contains("HIDDEN-UPDATE-96x30")
-            })
+        saw_t2
     }));
-
-    // Subsequent output must stream live without freezing.
-    step_tx.send("shown_output").unwrap();
+    sessions.set_panel_visible(tid, true);
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
         sessions
             .screen(tid)
-            .is_some_and(|s| screen_text(s).contains("POST-SHOW-OK"))
+            .is_some_and(|s| screen_text(s).contains("RECOVERED-AFTER-UNAVAILABLE"))
     }));
+    assert_eq!(repaint_calls.load(Ordering::Acquire), 2);
     assert_eq!(
-        repaint_calls.load(Ordering::Acquire),
-        0,
-        "mux peer without repaint feature must never be sent op:repaint"
+        sub_count.load(Ordering::Acquire),
+        1,
+        "unavailable reply on non-live repaint must not trigger redundant resubscribe"
     );
 
-    step_tx.send("quit").unwrap();
     drop(sessions);
     let _ = mux_server.join();
     primary_stop.store(true, Ordering::Release);
@@ -5207,10 +5225,8 @@ fn refused_repaint_on_panel_shown_recovers_via_resubscribe_and_unfreezes() {
         let (mut s, _) = listener.accept().unwrap();
         let mut dec = FrameDecoder::default();
         let _ = read_frame(&mut s, &mut dec).unwrap();
-        // Server advertises `"repaint"` in WELCOME, then refuses `op: "repaint"` with `unsupported`
-        // (tests defensive fallback even when feature negotiation lies or a bridge partially
-        // implements repaint).
-        send_welcome_with_features(&mut s, "mux-refuse-repaint", 1, &["mux", "repaint", "take"]);
+        // Older mux or older serving host behind mux refuses `op: "repaint"` with `unsupported`.
+        send_welcome_with_features(&mut s, "mux-refuse-repaint", 1, &["mux", "take", "release"]);
         while let Some(f) = read_frame(&mut s, &mut dec) {
             if f.ty != ty::REQUEST {
                 continue;
