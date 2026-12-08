@@ -413,6 +413,11 @@ pub struct Groups {
     groups: HashMap<String, Group>,
     group_z: HashMap<String, f64>,
     fit_memo: HashMap<String, FitMemo>,
+    /// Allocated column count that each top-level tile group's `split.w` is currently sized for.
+    /// Kept intact across hides and explicit `set_columns` reflows so hiding/showing or reflowing
+    /// never ratchets `split.w`; updated inside [`Groups::tile_grid`] when member/child count
+    /// grows past or drops below the allocated columns.
+    tile_cols: HashMap<String, usize>,
     /// Groups that held a group since deleted, whose cells are laid out again
     /// at the end of the change ([`Groups::relayout_stale`]).
     stale: Vec<String>,
@@ -458,10 +463,26 @@ impl Groups {
                 }
             }
         }
+        let mut tile_cols = HashMap::new();
+        for (gid, group) in &groups {
+            if group.layout == GroupLayout::Tile && group.parent.is_none() {
+                if let Some(split) = group.split.as_ref() {
+                    let child_count = groups
+                        .values()
+                        .filter(|c| c.parent.as_deref() == Some(gid.as_str()))
+                        .count();
+                    let total_cells = group.members.len() + child_count;
+                    let target = group.columns.min(total_cells).max(1);
+                    let cols = Self::tile_tree_cols(&split.tree).max(target);
+                    tile_cols.insert(gid.clone(), cols);
+                }
+            }
+        }
         Groups {
             groups,
             group_z: HashMap::new(),
             fit_memo: HashMap::new(),
+            tile_cols,
             stale: Vec::new(),
         }
     }
@@ -915,24 +936,8 @@ impl Groups {
 
         let mut members = group.members.clone();
         members.extend(more.iter().cloned());
-        let mut next = Group { members, ..group };
-        if next.layout == GroupLayout::Tile && !more.is_empty() {
-            if let Some(ref mut split) = next.split {
-                let old_cols = Self::tile_tree_cols(&split.tree);
-                let more_shown = more.iter().filter(|id| wall.is_shown(id)).count();
-                let new_shown = self.cells(wall, gid)?.len() + more_shown;
-                let new_cols = next.columns.min(new_shown).max(1);
-                Self::resize_tile_width_for_added_cols(
-                    split,
-                    next.parent.as_deref(),
-                    next.gap,
-                    old_cols,
-                    new_cols,
-                );
-            }
-        }
         let touched = self.groups_of(&more);
-        self.commit(wall, gid, next, &touched)
+        self.commit(wall, gid, Group { members, ..group }, &touched)
     }
 
     /// Remove terminals `ids` from whichever groups they belong to, leaving
@@ -992,6 +997,25 @@ impl Groups {
                                 old_rows,
                                 new_rows,
                             );
+                            let total_cells = members.len() + children.len();
+                            let target_cols = group.columns.min(total_cells).max(1);
+                            let alloc_cols =
+                                self.tile_cols.get(&gid).copied().unwrap_or_else(|| {
+                                    Self::tile_tree_cols(&split.tree).max(target_cols)
+                                });
+                            if group.parent.is_none()
+                                && target_cols < alloc_cols
+                                && group.columns >= alloc_cols
+                            {
+                                Self::resize_tile_width_for_cols(
+                                    &mut split,
+                                    group.parent.as_deref(),
+                                    group.gap,
+                                    alloc_cols,
+                                    target_cols,
+                                );
+                                self.tile_cols.insert(gid.clone(), target_cols);
+                            }
                             split.tree = next_tree;
                         }
                         split
@@ -1092,6 +1116,7 @@ impl Groups {
         }
         let was = c.parent.clone();
         let c = self.get(child)?.clone();
+        self.tile_cols.remove(child);
         self.groups.insert(
             child.to_string(),
             Group {
@@ -1102,22 +1127,6 @@ impl Groups {
         if let Some(was) = was.filter(|w| self.groups.contains_key(w)) {
             self.relayout(wall, &was)?;
             self.prune_empty(&was);
-        }
-        let new_shown = self.cells(wall, parent)?.len();
-        if let Some(pg) = self.groups.get_mut(parent) {
-            if pg.layout == GroupLayout::Tile {
-                if let Some(ref mut split) = pg.split {
-                    let old_cols = Self::tile_tree_cols(&split.tree);
-                    let new_cols = pg.columns.min(new_shown).max(1);
-                    Self::resize_tile_width_for_added_cols(
-                        split,
-                        pg.parent.as_deref(),
-                        pg.gap,
-                        old_cols,
-                        new_cols,
-                    );
-                }
-            }
         }
         self.relayout(wall, parent)?;
         self.relayout_stale(wall)?;
@@ -1298,6 +1307,9 @@ impl Groups {
             };
         }
         Self::check_group(&next)?;
+        if layout != GroupLayout::Tile {
+            self.tile_cols.remove(gid);
+        }
         if layout == GroupLayout::Freeform && current.layout != GroupLayout::Freeform {
             for id in &next.members {
                 wall.restore_terminal_box(id);
@@ -1706,6 +1718,11 @@ impl Groups {
         };
         if x == origin.x && y == origin.y && w == split.w && h == split.h {
             return Ok(());
+        }
+        if group.layout == GroupLayout::Tile && group.parent.is_none() {
+            let total_cells = group.members.len() + self.children(gid).len();
+            let cols = group.columns.min(total_cells).max(1);
+            self.tile_cols.insert(gid.to_owned(), cols);
         }
         self.commit(
             wall,
@@ -2194,6 +2211,7 @@ impl Groups {
         self.groups.remove(gid);
         self.fit_memo.remove(gid);
         self.group_z.remove(gid);
+        self.tile_cols.remove(gid);
         for group in self.groups.values_mut() {
             if group.parent.as_deref() == Some(gid) {
                 group.parent = parent.clone();
@@ -2760,17 +2778,17 @@ impl Groups {
         }
     }
 
-    /// Grow a top-level tile group's `split.w` proportionally when newly added or nested cells
-    /// fill out additional columns (`old_cols < new_cols`), preserving each cell's world width
-    /// and `gap`. Nested tile groups take their rect from their parent cell.
-    fn resize_tile_width_for_added_cols(
+    /// Resize a top-level tile group's `split.w` proportionally when its allocated column count
+    /// changes (`old_cols` -> `new_cols`), preserving each cell's world width and `gap`.
+    /// Nested tile groups take their rect from their parent cell.
+    fn resize_tile_width_for_cols(
         split: &mut GroupSplit,
         parent: Option<&str>,
         gap: f64,
         old_cols: usize,
         new_cols: usize,
     ) {
-        if parent.is_some() || new_cols <= old_cols || old_cols == 0 {
+        if parent.is_some() || new_cols == old_cols || old_cols == 0 || new_cols == 0 {
             return;
         }
         let gap = gap.max(0.0);
@@ -2800,9 +2818,9 @@ impl Groups {
         }
     }
 
-    /// Reconcile a top-level tile group's `split.h` after `WallStore::prune` drops dead
-    /// members before boot adoption (its `split::remove` can collapse the bottom row in
-    /// `split.tree` without scaling `split.h`). Returns `true` if `pruned.split.h` changed.
+    /// Reconcile a top-level tile group's `split.h` and `split.w` after `WallStore::prune` drops
+    /// dead members before boot adoption (its `split::remove` can collapse a row or column in
+    /// `split.tree` without scaling `split.h`/`split.w`). Returns `true` if `pruned.split` changed.
     pub(crate) fn reconcile_pruned_tile(&self, gid: &str, pruned: &mut Group) -> bool {
         if pruned.layout != GroupLayout::Tile || pruned.parent.is_some() {
             return false;
@@ -2813,19 +2831,36 @@ impl Groups {
         let Some(new_split) = pruned.split.as_mut() else {
             return false;
         };
+        let mut changed = false;
         let old_rows = Self::tile_tree_rows(&old_split.tree);
         let new_rows = Self::tile_tree_rows(&new_split.tree);
-        if old_rows == new_rows {
-            return false;
+        if old_rows != new_rows {
+            Self::resize_tile_height_for_rows(
+                new_split,
+                pruned.parent.as_deref(),
+                pruned.gap,
+                old_rows,
+                new_rows,
+            );
+            changed = true;
         }
-        Self::resize_tile_height_for_rows(
-            new_split,
-            pruned.parent.as_deref(),
-            pruned.gap,
-            old_rows,
-            new_rows,
-        );
-        true
+        let old_cols = self
+            .tile_cols
+            .get(gid)
+            .copied()
+            .unwrap_or_else(|| Self::tile_tree_cols(&old_split.tree));
+        let new_cols = Self::tile_tree_cols(&new_split.tree);
+        if new_cols < old_cols && pruned.columns >= old_cols {
+            Self::resize_tile_width_for_cols(
+                new_split,
+                pruned.parent.as_deref(),
+                pruned.gap,
+                old_cols,
+                new_cols,
+            );
+            changed = true;
+        }
+        changed
     }
 
     /// Tile group `group` as an even grid over its shown members: its rect
@@ -2833,9 +2868,11 @@ impl Groups {
     /// it, the last row's cells spread across its width. Tile is a split whose
     /// tree is this grid, made again on every layout. When a top-level tile's
     /// row count changes (members or nested groups added/removed, or column
-    /// count changed), `split.h` scales proportionally to preserve cell height.
+    /// count changed), `split.h` scales proportionally to preserve cell height;
+    /// when its member/child count grows past or drops below its allocated column
+    /// count, `split.w` scales symmetrically so repeated remove/add cycles stay stable.
     fn tile_grid<W: WallHost>(
-        &self,
+        &mut self,
         wall: &W,
         gid: &str,
         group: Group,
@@ -2869,6 +2906,29 @@ impl Groups {
                 old_rows,
                 new_rows,
             );
+            if group.parent.is_none() {
+                let total_cells = group.members.len() + self.children(gid).len();
+                let target_cols = group.columns.min(total_cells).max(1);
+                let alloc_cols = self
+                    .tile_cols
+                    .get(gid)
+                    .copied()
+                    .unwrap_or_else(|| Self::tile_tree_cols(&split.tree).max(target_cols));
+                if target_cols > alloc_cols
+                    || (target_cols < alloc_cols && group.columns >= alloc_cols)
+                {
+                    Self::resize_tile_width_for_cols(
+                        &mut next_split,
+                        group.parent.as_deref(),
+                        group.gap,
+                        alloc_cols,
+                        target_cols,
+                    );
+                    self.tile_cols.insert(gid.to_owned(), target_cols);
+                } else {
+                    self.tile_cols.entry(gid.to_owned()).or_insert(alloc_cols);
+                }
+            }
             return Ok(Group {
                 split: Some(next_split),
                 ..group
@@ -2879,6 +2939,9 @@ impl Groups {
         let rect = self
             .packed_extent(wall, &group, shown)
             .ok_or_else(|| GroupError::new("a tile needs its terminals on the wall"))?;
+        if group.parent.is_none() {
+            self.tile_cols.insert(gid.to_owned(), columns);
+        }
         Ok(Group {
             origin: Some(Point::new(rect.min_x, rect.max_y)),
             split: Some(GroupSplit {

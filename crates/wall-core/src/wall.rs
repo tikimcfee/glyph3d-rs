@@ -76,9 +76,9 @@ use crate::layout::{
 use crate::links::{is_allowed_url_scheme, link_at_cell, HoveredLink, ScreenView};
 use crate::menu::{self, ContextDecision, ContextEvent, MenuTarget, TerminalPart, Verdict};
 use crate::model::{
-    CellGeometry, LandedAs, MemoryStorage, OpenMenu, ResizeAnswer, SplitAxis, TerminalEntry,
-    TerminalSpec, UserResizeOutcome, WallEffect, WallModel, WallSnapshot, EDGE_GRAB_PX,
-    FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
+    CellGeometry, GroupSnapshot, LandedAs, MemoryStorage, OpenMenu, ResizeAnswer, SplitAxis,
+    TerminalEntry, TerminalSpec, UserResizeOutcome, WallEffect, WallModel, WallSnapshot,
+    EDGE_GRAB_PX, FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
 };
 use crate::mouse::MouseTracking;
 use crate::names::{self, NamedTerminal, NamesFrame, TitleBarModel, WallNames, GROUP_HEADER_STYLE};
@@ -1278,7 +1278,12 @@ impl FullscreenHost for FullscreenBridge<'_> {
     }
 
     fn apply_canvas(&mut self, elevated_ids: &[String]) {
-        let depths = self.model.apply_z_order_with(elevated_ids);
+        let groups_ref = &*self.groups;
+        let depths = self.model.apply_z_order_with(
+            elevated_ids,
+            |id| groups_ref.group_of(id),
+            |gid| groups_ref.parent_of(gid).map(str::to_owned),
+        );
         self.groups.set_depths(depths);
     }
 
@@ -2057,7 +2062,12 @@ impl WallCore {
 
     fn apply_z_order(&mut self) {
         let elevated = self.fullscreen.elevated_ids(&self.read_fs_view());
-        let depths = self.model.apply_z_order_with(&elevated);
+        let groups_ref = &self.groups;
+        let depths = self.model.apply_z_order_with(
+            &elevated,
+            |id| groups_ref.group_of(id),
+            |gid| groups_ref.parent_of(gid).map(str::to_owned),
+        );
         self.groups.set_depths(depths);
     }
 
@@ -2648,7 +2658,18 @@ impl WallCore {
     }
 
     fn restore_focus_after(&mut self, gone_id: &str, preferred_group: Option<&str>) {
-        if let Some(next_id) = self.model.pick_focus_fallback(gone_id, preferred_group) {
+        let preferred_members: Vec<String> = preferred_group
+            .map(|gid| {
+                let view = self.read_groups_view();
+                self.groups
+                    .shown_members(&view, gid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m != gone_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(next_id) = self.model.pick_focus_fallback(gone_id, &preferred_members) {
             self.focus(Some(&next_id), false);
         } else {
             self.model.clear_focused_raw();
@@ -7256,7 +7277,22 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn bring_group_to_front(&mut self, group_id: &str) {
-        self.router.context.model.bring_group_to_front(group_id);
+        let members: Vec<String> = self
+            .router
+            .context
+            .groups
+            .subtree(group_id)
+            .into_iter()
+            .filter_map(|gid| {
+                self.router
+                    .context
+                    .groups
+                    .group(&gid)
+                    .map(|g| g.members.clone())
+            })
+            .flatten()
+            .collect();
+        self.router.context.model.bring_members_to_front(&members);
         self.router.context.apply_z_order();
     }
 
@@ -8082,10 +8118,9 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
             .filter(|m| before.terminals.contains_key(*m))
             .collect();
         let split_dims_unchanged = if had_closed && g_after.layout == GroupLayout::Tile {
-            // Closing a tile member may drop a row and shrink `split.h` automatically;
-            // width and bars stay unchanged.
-            g_before.split.as_ref().map(|s| (s.w, s.bars))
-                == g_after.split.as_ref().map(|s| (s.w, s.bars))
+            // Closing a tile member may drop a row (`split.h`) or drop below the allocated
+            // column count (`split.w`) automatically; only `bars` stays invariant.
+            g_before.split.as_ref().map(|s| s.bars) == g_after.split.as_ref().map(|s| s.bars)
         } else {
             g_before.split.as_ref().map(|s| (s.w, s.h, s.bars))
                 == g_after.split.as_ref().map(|s| (s.w, s.h, s.bars))
@@ -8253,8 +8288,16 @@ impl Wall {
         if old == geometry {
             return;
         }
+        let managed_group_members: HashSet<String> = core
+            .groups
+            .ids()
+            .into_iter()
+            .filter_map(|gid| core.groups.group(&gid))
+            .filter(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
+            .flat_map(|g| g.members.iter().cloned())
+            .collect();
         core.model
-            .set_geometry_preserving_panels_for_groups(geometry);
+            .set_geometry_preserving_panels_for_groups(geometry, &managed_group_members);
         let _ = core.with_groups(|g, host| g.relayout_all(host));
         core.apply_z_order();
         if core.fullscreen.active() {
@@ -9890,10 +9933,38 @@ impl Wall {
     }
 
     /// Immutable state snapshot for egui chrome panels (`WallModel::snapshot` shape,
-    /// reflecting live fullscreen state).
+    /// reflecting live fullscreen state and group state from [`Groups`]).
     pub fn snapshot(&self) -> WallSnapshot {
-        let mut snap = self.router.context.model.snapshot();
-        snap.fullscreen = self.router.context.fullscreen.target().map(str::to_owned);
+        let core = &self.router.context;
+        let mut snap = core.model.snapshot();
+        snap.fullscreen = core.fullscreen.target().map(str::to_owned);
+        for t in &mut snap.terminals {
+            t.group = core.groups.group_of(&t.id);
+        }
+        snap.groups = core
+            .groups
+            .ids()
+            .into_iter()
+            .filter_map(|gid| {
+                let g = core.groups.group(&gid)?;
+                let name = core.groups.name_of(&gid).ok()?;
+                Some(GroupSnapshot {
+                    id: gid,
+                    name,
+                    named: !g.name.is_empty(),
+                    layout: g.layout,
+                    columns: g.columns as u32,
+                    gap: g.gap,
+                    bars: g.split.as_ref().map(|s| s.bars),
+                    members: g
+                        .members
+                        .iter()
+                        .filter(|id| core.model.terminal(id).is_some())
+                        .cloned()
+                        .collect(),
+                })
+            })
+            .collect();
         snap
     }
 }
