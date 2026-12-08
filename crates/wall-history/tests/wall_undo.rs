@@ -1122,3 +1122,47 @@ fn a_clip_drag_cancelled_after_a_mid_drag_step_is_recorded_put_back() {
         "the put-back was recorded"
     );
 }
+
+#[test]
+fn rejected_optimistic_terminal_resize_records_rollback_so_undo_stays_in_sync() {
+    use wall_core::conn::ResizeRejectReason;
+
+    let mut wall = wall_with(&["t1"]);
+    assert_eq!(
+        wall.model().terminal("t1").unwrap().durable_size(),
+        (80, 24)
+    );
+
+    // Optimistic `terminal.resize` records 140x42 in history, then termd rejects it with too_large.
+    ok(&mut wall, "terminal.resize t1 140 42");
+    wall.drain_effects();
+    assert!(wall.terminal_resize_rejected("t1", ResizeRejectReason::TooLarge));
+    assert_eq!(
+        wall.model().terminal("t1").unwrap().durable_size(),
+        (80, 24)
+    );
+
+    // Perform an unrelated move and undo it: undo MUST restore position while keeping t1 at 80x24
+    // (never jumping back to the rejected 140x42!).
+    let orig_pos = wall.model().terminal("t1").unwrap().position;
+    ok(&mut wall, "terminal.move t1 250 120");
+    wall.drain_effects();
+    ok(&mut wall, "wall.undo");
+    let undo_effs = wall.drain_effects();
+    assert_eq!(wall.model().terminal("t1").unwrap().position, orig_pos);
+    assert_eq!(
+        wall.model().terminal("t1").unwrap().durable_size(),
+        (80, 24)
+    );
+    assert!(
+        !undo_effs.iter().any(|e| matches!(
+            e,
+            wall_core::model::WallEffect::ResizeTerminal {
+                cols: 140,
+                rows: 42,
+                ..
+            }
+        )),
+        "undo after a rejected resize must never replay the rejected 140x42 size: {undo_effs:?}"
+    );
+}

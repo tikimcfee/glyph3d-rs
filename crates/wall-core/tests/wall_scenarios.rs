@@ -10282,3 +10282,254 @@ fn fullscreen_exit_after_mid_fullscreen_demotion_restores_durable_box_without_st
     assert_eq!(after.box_size(), (100, 30));
     assert_eq!(after.pty_size(), (48, 28));
 }
+
+#[test]
+fn no_size_change_take_never_leaves_stale_pending_take_resize_for_fullscreen() {
+    use std::sync::{Arc, Mutex};
+    use wall_core::conn::PanelRole;
+    use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
+
+    #[derive(Clone, Default)]
+    struct LogHistory {
+        steps: Arc<Mutex<Vec<(String, Actor)>>>,
+    }
+    impl LayoutHistory for LogHistory {
+        fn record(&mut self, _layout: &LayoutProjection, what: &str, actor: &Actor) -> bool {
+            self.steps
+                .lock()
+                .unwrap()
+                .push((what.to_owned(), actor.clone()));
+            true
+        }
+        fn undo(&mut self) -> Result<Option<Undone>, String> {
+            Ok(None)
+        }
+        fn redo(&mut self) -> Result<Option<Undone>, String> {
+            Ok(None)
+        }
+        fn begin(&mut self, _actor: &Actor) -> Result<(), String> {
+            Ok(())
+        }
+        fn end(&mut self) {}
+        fn depth(&self) -> (usize, usize) {
+            (self.steps.lock().unwrap().len(), 0)
+        }
+        fn log(&self, _n: usize, _by: Option<&str>) -> Vec<HistoryEntry> {
+            Vec::new()
+        }
+    }
+
+    let mut h = Harness::new();
+    let hist = LogHistory::default();
+    h.wall.set_history(Box::new(hist.clone()));
+
+    let tid = "t1";
+    // Attach panel already at its durable size 127x40.
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+
+    // User clicks Take (`terminal.take t1 --force`). Because PTY is already 127x40, termd emits
+    // `EVENT role own` and NO `EVENT size`.
+    let reply = h.wall.take_terminal(tid, true);
+    assert!(!reply.is_err(), "{}", reply.text);
+    h.wall.drain_effects();
+    assert!(h.wall.terminal_role(tid, PanelRole::Own));
+
+    let steps_before = hist.steps.lock().unwrap().len();
+    // Enter fullscreen (emits fullscreen refit) and answer with its cols/rows, then exit
+    // fullscreen (emits restore to 127x40) and answer with 127x40.
+    let fs_on = h.wall.run("wall.fullscreen on t1");
+    assert!(!fs_on.is_err(), "{}", fs_on.text);
+    let fs_effs = h.wall.drain_effects();
+    let (fs_cols, fs_rows) = fs_effs
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, rows, .. } if id == tid => Some((*cols, *rows)),
+            _ => None,
+        })
+        .expect("fullscreen on emits ResizeTerminal");
+    h.wall.terminal_resized(tid, fs_cols, fs_rows);
+
+    // Durable size must stay 127x40 (NOT overwritten by the fullscreen fit), and zero
+    // bogus `Person` `"terminal.resize"` history steps may be recorded!
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (127, 40)
+    );
+    let fs_off = h.wall.run("wall.fullscreen off");
+    assert!(!fs_off.is_err(), "{}", fs_off.text);
+    h.wall.drain_effects();
+    h.wall.terminal_resized(tid, 127, 40);
+
+    let new_steps: Vec<_> = hist.steps.lock().unwrap()[steps_before..].to_vec();
+    assert!(
+        !new_steps
+            .iter()
+            .any(|(what, actor)| what == "terminal.resize" && matches!(actor, Actor::Person(_))),
+        "fullscreen resize after no-size-change take must not record a bogus user terminal.resize: {new_steps:?}"
+    );
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (127, 40)
+    );
+}
+
+#[test]
+fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
+    use wall_core::conn::ResizeRejectReason;
+    use wall_core::model::CellGeometry;
+
+    let mut h = Harness::new();
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+    h.wall.drain_effects();
+
+    // 1. `set_geometry_preserving_panels` mutates optimistically via `push_effect`, and refusal
+    //    rolls back all of `pty`, `durable`, and `box_size` to (80, 24).
+    let old_geom = h.wall.model().geometry();
+    let bigger = CellGeometry {
+        stride: Point::new(old_geom.stride.x * 2.0, old_geom.stride.y * 2.0),
+        ..old_geom
+    };
+    h.wall.set_geometry_preserving_panels(bigger);
+    let opt = h.wall.model().terminal("t1").unwrap().durable_size();
+    assert_ne!(opt, (80, 24));
+    h.wall.drain_effects();
+
+    assert!(h
+        .wall
+        .terminal_resize_rejected("t1", ResizeRejectReason::TooLarge));
+    let after_geom = h.wall.model().terminal("t1").unwrap();
+    assert_eq!(after_geom.pty_size(), (80, 24));
+    assert_eq!(after_geom.durable_size(), (80, 24));
+    assert_eq!(after_geom.box_size(), (80, 24));
+
+    // 2. `push_fullscreen_resize` records rollback too: refusal restores pre-ask `pty` and `box`
+    //    while keeping `durable` intact.
+    let fs_on = h.wall.run("wall.fullscreen on t1");
+    assert!(!fs_on.is_err(), "{}", fs_on.text);
+    h.wall.drain_effects();
+    assert_ne!(h.wall.model().terminal("t1").unwrap().box_size(), (80, 24));
+    assert!(h
+        .wall
+        .terminal_resize_rejected("t1", ResizeRejectReason::NotOwner));
+    let after_fs = h.wall.model().terminal("t1").unwrap();
+    assert_eq!(after_fs.pty_size(), (80, 24));
+    assert_eq!(after_fs.box_size(), (80, 24));
+    assert_eq!(after_fs.durable_size(), (80, 24));
+    let _ = h.wall.run("wall.fullscreen off");
+    h.wall.drain_effects();
+
+    // 3. `relayout_group` (split pane) records rollback before optimistic resize: refusal restores
+    //    pre-split size.
+    let split = h.wall.run("wall.split right t1");
+    assert!(!split.is_err(), "{}", split.text);
+    h.wall.drain_effects();
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+    let split_effs = h.wall.drain_effects();
+    assert!(
+        split_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "t1")),
+        "split should emit ResizeTerminal for t1: {split_effs:?}"
+    );
+    assert_ne!(h.wall.model().terminal("t1").unwrap().pty_size(), (80, 24));
+    assert!(h
+        .wall
+        .terminal_resize_rejected("t1", ResizeRejectReason::TooLarge));
+    let after_split = h.wall.model().terminal("t1").unwrap();
+    assert_eq!(after_split.pty_size(), (80, 24));
+    assert_eq!(after_split.durable_size(), (80, 24));
+    assert_eq!(after_split.box_size(), (80, 24));
+}
+
+#[test]
+fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
+    use wall_core::conn::{PanelConnState, PanelRole, ReconnectReason};
+
+    let mut h = Harness::new();
+    let tid = "t1";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 100, 30));
+    h.wall.drain_effects();
+
+    // User resizes Own panel from 100x30 -> 120x40 (optimistic mutation + resize_asks).
+    let r = h.wall.run("terminal.resize t1 120 40");
+    assert!(!r.is_err(), "{}", r.text);
+    h.wall.drain_effects();
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (120, 40));
+
+    // Connection drops before termd answers -> rolls back to 100x30 and queues deferred 120x40.
+    assert!(h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::TermdRestart,
+            host: None,
+        }
+    ));
+    let disconnected = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(disconnected.pty_size(), (100, 30));
+    assert_eq!(disconnected.durable_size(), (100, 30));
+    assert_eq!(disconnected.box_size(), (100, 30));
+    assert_eq!(h.wall.model().pending_resize(tid), None);
+
+    // Case A: returns to Live still as Own -> re-emits ResizeTerminal(120, 40) cleanly!
+    h.wall.drain_effects();
+    assert!(h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Live {
+            instance: "inst-2".into(),
+            generation: 2,
+        }
+    ));
+    let effs = h.wall.drain_effects();
+    assert!(
+        effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal {
+                id,
+                cols: 120,
+                rows: 40,
+                ..
+            } if id == tid
+        )),
+        "returning to Live as Own must re-send deferred mid-disconnect resize: {effs:?}"
+    );
+    h.wall.terminal_resized(tid, 120, 40);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (120, 40));
+
+    // Case B: another resize 120x40 -> 150x50 drops, then peer preempts role -> Attach before Live:
+    // deferred resize is cleared and panel stays cleanly at 120x40 with fit_ratio=1.0 (zero drift).
+    let r2 = h.wall.run("terminal.resize t1 150 50");
+    assert!(!r2.is_err(), "{}", r2.text);
+    h.wall.drain_effects();
+    assert!(h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Reconnecting {
+            reason: ReconnectReason::TermdRestart,
+            host: None,
+        }
+    ));
+    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    h.wall.drain_effects();
+    assert!(h.wall.terminal_conn_state(
+        tid,
+        PanelConnState::Live {
+            instance: "inst-3".into(),
+            generation: 3,
+        }
+    ));
+    let effs2 = h.wall.drain_effects();
+    assert!(
+        !effs2
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { .. })),
+        "demoted Attach panel must not replay deferred resize: {effs2:?}"
+    );
+    let final_entry = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(final_entry.pty_size(), (120, 40));
+    assert_eq!(final_entry.durable_size(), (120, 40));
+    assert!((final_entry.fit_ratio() - 1.0).abs() < 1e-9);
+}

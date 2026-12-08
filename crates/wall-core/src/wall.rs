@@ -3118,15 +3118,27 @@ impl WallCore {
     }
 
     fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
-        let prev = self
-            .model
-            .terminal(id)
-            .map(|t| (t.conn_state.is_live(), t.conn_state.generation()));
-        let was_live = prev.is_some_and(|(live, _)| live);
-        let prev_gen = prev.and_then(|(_, g)| g);
+        let prev = self.model.terminal(id).map(|t| {
+            (
+                t.conn_state.is_live(),
+                t.conn_state.generation(),
+                t.durable_size(),
+            )
+        });
+        let was_live = prev.is_some_and(|(live, _, _)| live);
+        let prev_gen = prev.and_then(|(_, g, _)| g);
+        let prev_durable = prev.map(|(_, _, d)| d);
         let next_gen = state.generation();
         let leaving_live = !state.is_live();
         let changed = self.model.set_terminal_conn_state(id, state);
+        let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
+        if leaving_live && prev_durable != next_durable {
+            if let Some(d) = next_durable {
+                self.durable_sizes.insert(id.to_owned(), d);
+            }
+            self.relayout_tile_group_of(id);
+            self.apply_z_order();
+        }
         if leaving_live {
             self.clear_text_selection(id);
             if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
@@ -3215,13 +3227,30 @@ impl WallCore {
         changed
     }
 
-    fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
+    /// Re-lays out `id`'s group only when it is a `Tile` group (a `Split` group's relayout would
+    /// re-emit `ResizeTerminal` for the pane size that was just rolled back or rejected).
+    fn relayout_tile_group_of(&mut self, id: &str) {
+        if let Some(gid) = self.groups.group_of(id) {
+            if self
+                .groups
+                .group(&gid)
+                .is_some_and(|g| g.layout == GroupLayout::Tile)
+            {
+                let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+            }
+        }
+    }
+
+    fn terminal_role(&mut self, id: &str, role: PanelRole) -> (bool, bool) {
         let prev_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
         let changed = self.model.set_terminal_role(id, role);
         let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
-        if prev_durable != next_durable {
-            let owned = id.to_owned();
-            let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+        let durable_changed = prev_durable != next_durable;
+        if durable_changed {
+            if let Some(d) = next_durable {
+                self.durable_sizes.insert(id.to_owned(), d);
+            }
+            self.relayout_tile_group_of(id);
             self.apply_z_order();
         }
         if changed && !role.is_owner() {
@@ -3236,7 +3265,7 @@ impl WallCore {
                 }
             }
         }
-        changed
+        (changed, durable_changed)
     }
 
     fn terminal_owner(&mut self, id: &str, owner: Option<PanelOwnerInfo>) -> bool {
@@ -3252,8 +3281,10 @@ impl WallCore {
         let changed = self.model.reject_terminal_resize(id, reason);
         let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
         if prev_durable != next_durable {
-            let owned = id.to_owned();
-            let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+            if let Some(d) = next_durable {
+                self.durable_sizes.insert(id.to_owned(), d);
+            }
+            self.relayout_tile_group_of(id);
             self.apply_z_order();
         }
         changed
@@ -8857,13 +8888,32 @@ impl Wall {
     /// Leaving `Live` clears text selection, hovered link, and preview while keeping the panel
     /// mounted at its durable position and box size.
     pub fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
-        self.router.context.terminal_conn_state(id, state)
+        let leaving_live = !state.is_live();
+        let changed = self.router.context.terminal_conn_state(id, state);
+        if leaving_live && changed {
+            self.router
+                .context
+                .record_layout("termd disconnected", Source::System("termd"));
+        }
+        changed
     }
 
     /// Update terminal `id`'s subscription ownership role (`Own`, `Attach`, `Watch`) as reported
     /// by `termd` (`News::Role`).
     pub fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
-        self.router.context.terminal_role(id, role)
+        let (changed, durable_changed) = self.router.context.terminal_role(id, role);
+        if changed || durable_changed {
+            if role.is_owner() && durable_changed {
+                self.router
+                    .context
+                    .record_layout("terminal.resize", Source::Input);
+            } else {
+                self.router
+                    .context
+                    .record_layout("termd changed role", Source::System("termd"));
+            }
+        }
+        changed
     }
 
     /// Update terminal `id`'s active PTY owner metadata (`EVENT owner` / `News::Owner`).
@@ -8880,16 +8930,20 @@ impl Wall {
     /// owned (`News::TakeRefused`), clearing pending resize asks and opening the symmetric
     /// `"Owned by <device> · Take & resize?"` confirmation when an owner is reported.
     pub fn terminal_take_refused(&mut self, id: &str, owner: Option<PanelOwnerInfo>) -> bool {
-        self.router
-            .context
-            .terminal_resize_rejected(id, ResizeRejectReason::Owned(owner))
+        self.terminal_resize_rejected(id, ResizeRejectReason::Owned(owner))
     }
 
     /// Notify the wall that a resize or `if_vacant` take request on `id` was rejected by
     /// `termd` (`not_owner`, `too_large`, `owned`, or `read_only`), immediately clearing pending
-    /// `resize_asks[id]`.
+    /// `resize_asks[id]` and recording any durable size rollback in layout history.
     pub fn terminal_resize_rejected(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
-        self.router.context.terminal_resize_rejected(id, reason)
+        let changed = self.router.context.terminal_resize_rejected(id, reason);
+        if changed {
+            self.router
+                .context
+                .record_layout("termd refused a size", Source::System("termd"));
+        }
+        changed
     }
 
     /// Take durable PTY ownership of terminal `id` at its durable box size (`terminal.take`).

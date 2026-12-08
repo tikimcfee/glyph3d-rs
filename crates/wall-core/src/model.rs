@@ -905,12 +905,6 @@ impl WallModel {
                 || entry.durable_cols != new_cols
                 || entry.durable_rows != new_rows
             {
-                entry.cols = new_cols;
-                entry.rows = new_rows;
-                entry.durable_cols = new_cols;
-                entry.durable_rows = new_rows;
-                entry.box_cols = new_cols;
-                entry.box_rows = new_rows;
                 resizes.push((id.clone(), new_cols, new_rows));
             }
         }
@@ -1206,6 +1200,21 @@ impl WallModel {
             }
         } else {
             self.demoted_user_resize.remove(id);
+            if let Some(entry) = self.terminals.get_mut(id) {
+                let pty = (entry.cols, entry.rows);
+                if self.pending_take_resizes.get(id) == Some(&pty) {
+                    self.pending_take_resizes.remove(id);
+                    if (entry.durable_cols, entry.durable_rows) != pty
+                        || (entry.box_cols, entry.box_rows) != pty
+                    {
+                        entry.durable_cols = pty.0;
+                        entry.durable_rows = pty.1;
+                        entry.box_cols = pty.0;
+                        entry.box_rows = pty.1;
+                        self.dirty = true;
+                    }
+                }
+            }
         }
         if role != PanelRole::Attach
             && self
@@ -1690,7 +1699,10 @@ impl WallModel {
     /// Queue an explicit [`WallEffect::TakeTerminal`] for terminal `id` at its durable canvas box
     /// size (`durable_cols × durable_rows`), recording the ask in `pending_take_resizes`.
     pub(crate) fn push_take_durable(&mut self, id: &str, if_vacant: bool) -> Option<(u32, u32)> {
-        let (cols, rows) = self.terminals.get(id).map(TerminalEntry::durable_size)?;
+        let (cols, rows, pty) = self
+            .terminals
+            .get(id)
+            .map(|e| (e.durable_cols, e.durable_rows, e.pty_size()))?;
         if self
             .pending_resize_confirm
             .as_ref()
@@ -1699,8 +1711,14 @@ impl WallModel {
             self.pending_resize_confirm = None;
         }
         self.demoted_user_resize.remove(id);
-        self.pending_take_resizes
-            .insert(id.to_owned(), (cols, rows));
+        if pty != (cols, rows) {
+            self.pending_take_resizes
+                .insert(id.to_owned(), (cols, rows));
+        } else {
+            // No-size-change take emits `EVENT role own` with no `EVENT size` (PROTOCOL.md);
+            // never leave a dangling `pending_take_resizes` that could misclassify later resizes.
+            self.pending_take_resizes.remove(id);
+        }
         self.effects.push(WallEffect::TakeTerminal {
             id: id.to_owned(),
             cols,
@@ -1725,8 +1743,24 @@ impl WallModel {
                 self.deferred_resizes.insert(id.to_owned(), (cols, rows));
                 return;
             }
+            let entry_pty = (entry.cols, entry.rows);
+            let entry_durable = (entry.durable_cols, entry.durable_rows);
+            let entry_box = (entry.box_cols, entry.box_rows);
+            let rb = self
+                .resize_rollback
+                .entry(id.to_owned())
+                .or_insert(ResizeRollback {
+                    pty: entry_pty,
+                    durable: entry_durable,
+                    box_size: entry_box,
+                    asked: (cols, rows),
+                    user_initiated: false,
+                });
+            rb.asked = (cols, rows);
         }
         self.deferred_resizes.remove(id);
+        self.pending_take_resizes.remove(id);
+        self.demoted_user_resize.remove(id);
         self.note_resize_ask(id, cols, rows, true);
         if let Some(entry) = self.terminals.get_mut(id) {
             if (entry.cols, entry.rows) != (cols, rows)
@@ -1923,14 +1957,27 @@ impl WallModel {
     /// Update terminal `id`'s connection lifecycle state ([`PanelConnState`]). Returns `true`
     /// when `id` exists and its state changed.
     pub fn set_terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
-        let Some(entry) = self.terminals.get_mut(id) else {
+        let Some((same_state, is_owner)) = self
+            .terminals
+            .get(id)
+            .map(|e| (e.conn_state == state, e.role.is_owner()))
+        else {
             return false;
         };
-        if entry.conn_state == state {
+        if same_state {
             return false;
         }
         if !state.is_live() {
+            let pending_canvas = self.pending_canvas_resize(id);
+            self.resize_asks.remove(id);
             self.pending_take_resizes.remove(id);
+            self.demoted_user_resize.remove(id);
+            let _ = self.rollback_pending_resize(id);
+            if is_owner {
+                if let Some(asked) = pending_canvas {
+                    self.deferred_resizes.insert(id.to_owned(), asked);
+                }
+            }
             if self
                 .pending_resize_confirm
                 .as_ref()
@@ -1939,7 +1986,9 @@ impl WallModel {
                 self.pending_resize_confirm = None;
             }
         }
-        entry.conn_state = state;
+        if let Some(entry) = self.terminals.get_mut(id) {
+            entry.conn_state = state;
+        }
         self.emit_change();
         true
     }
@@ -3828,12 +3877,6 @@ impl WallModel {
                             || entry.durable_cols != cols
                             || entry.durable_rows != rows
                         {
-                            entry.cols = cols;
-                            entry.rows = rows;
-                            entry.durable_cols = cols;
-                            entry.durable_rows = rows;
-                            entry.box_cols = cols;
-                            entry.box_rows = rows;
                             resizes.push((id.to_owned(), cols, rows));
                         }
                     }
@@ -4735,5 +4778,23 @@ mod tests {
         assert_eq!(confirm.terminal_id, "t1");
         assert_eq!((confirm.cols, confirm.rows), (90, 30));
         assert_eq!(confirm.owner, peer);
+    }
+
+    #[test]
+    fn split_relayout_group_records_pre_mutation_resize_rollback() {
+        let mut wall = make_wall();
+        wall.add_terminal(TerminalSpec::new("a", 80, 24), true, None);
+        wall.set_terminal_role("a", PanelRole::Own);
+        wall.drain_effects();
+        wall.request_split(SplitAxis::Right, Some("a")).unwrap();
+        let _ = wall.add_terminal(TerminalSpec::new("b", 80, 24), true, None);
+        wall.drain_effects();
+        // `relayout_group` shrank `a` into its split half, snapshotting (80, 24) before mutating.
+        assert_ne!(wall.terminal("a").unwrap().pty_size(), (80, 24));
+        assert!(wall.reject_terminal_resize("a", ResizeRejectReason::TooLarge));
+        let a = wall.terminal("a").unwrap();
+        assert_eq!(a.pty_size(), (80, 24));
+        assert_eq!(a.durable_size(), (80, 24));
+        assert_eq!(a.box_size(), (80, 24));
     }
 }
