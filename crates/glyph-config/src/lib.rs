@@ -179,6 +179,12 @@ pub struct AgentCardSettings {
     pub mind_page: [f32; 4],
     pub impact_page: [f32; 4],
     pub spine: [f32; 4],
+    /// Sliding window limit for Agent Carrel turn/beat deck (`--deck-window-limit`, >= 1).
+    pub deck_window_limit: usize,
+    /// Sliding window limit for Agent Carrel workdesk file revisions (`--desk-revision-limit`, >= 1).
+    pub desk_revision_limit: usize,
+    /// Maximum number of file stacks placed on the Agent Carrel workdesk (`--max-file-stacks`, >= 1).
+    pub max_file_stacks: usize,
     pub banners: CardBanners,
     pub workdesk: WorkdeskAccents,
 }
@@ -489,11 +495,30 @@ impl GpuSettings {
     }
 }
 
-/// The terminal wall cell renderer (`native/src/wall/`, 2026-11-26).
+/// The terminal wall cell renderer and user settings (`native/src/wall/`, 2026-11-26).
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WallSettings {
-    /// Canvas background clear colour (sRGB 0..1 RGBA).
+    /// Primary `g3d-termd` namespace (restart required; `--wall-ns` overrides one run).
+    pub namespace: String,
+    /// Extra `g3d-termd` namespaces attached alongside `namespace` (live; `--wall-extra-ns`
+    /// overrides one run; pass `[]` or `["none"]` to disable).
+    pub extra_namespaces: Vec<String>,
+    /// Fleet hosts listed in the wall (live): `"all"`, `"h1,h2"`, or `""` (this host only).
+    pub agent_hosts: String,
+    /// Optional custom colour-emoji sheet path (restart required; `""` = built-in).
+    pub emoji_sheet: String,
+    /// Gather each agent and the agents it spawned into nested team groups (live; mirrors
+    /// `WallConfig.agentTeams`).
+    pub agent_teams: bool,
+    /// Maximum nesting depth for tile and team groups, `1..=8` (live; mirrors
+    /// `WallConfig.groupNestDepth`).
+    pub group_nest_depth: u32,
+    /// Optional `[wall.knobs]` subtable carrying any `WallConfig` knob (camelCase or snake_case;
+    /// validated against `wall_core::live_config::parse_config_knob` and live-applied).
+    #[serde(default)]
+    pub knobs: toml::Table,
+    /// Canvas background clear colour (sRGB 0..1 RGBA; live).
     pub clear_color: [f32; 4],
     /// Default terminal panel background opacity (0..1).
     pub panel_opacity: f32,
@@ -608,6 +633,21 @@ impl Settings {
         {
             return Err("[library] region_pad, region_z_pad, region_pad_step, region_pad_min, region_min_thickness and region_edge_px must be >= 0".into());
         }
+        if s.agent_cards.deck_window_limit == 0
+            || s.agent_cards.desk_revision_limit == 0
+            || s.agent_cards.max_file_stacks == 0
+        {
+            return Err(
+                "[agent_cards] deck_window_limit, desk_revision_limit and max_file_stacks must be >= 1"
+                    .into(),
+            );
+        }
+        if s.wall.namespace.trim().is_empty() {
+            return Err("[wall] namespace must not be empty".into());
+        }
+        if !(1..=8).contains(&s.wall.group_nest_depth) {
+            return Err("[wall] group_nest_depth must be 1..=8".into());
+        }
         Ok(s)
     }
 }
@@ -620,6 +660,9 @@ impl Settings {
 const RENAMED_SETTINGS_KEYS: &[(&str, &str, &str)] = &[
     // C26 (2026-10-10): "Show glyphs" got its plain name.
     ("lod", "min_px", "show_glyphs_px"),
+    // t120: accept WallConfig camelCase aliases cleanly in `[wall]`.
+    ("wall", "agentTeams", "agent_teams"),
+    ("wall", "groupNestDepth", "group_nest_depth"),
 ];
 
 fn rename_old_keys(overrides: &mut toml::Table) {
