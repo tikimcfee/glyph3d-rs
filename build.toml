@@ -118,7 +118,8 @@
 # tests (focus history and group focus cycling + spawn snap) were ported to `wall_scenarios.rs`
 # on `Wall` + `Groups` and 1 tile width-stability test was added (-5 + 3 = -2; the other 3
 # old-engine tests were already covered on `Wall` + `Groups`).
-test_floor = 1748
+# 1748 -> 1749 (2026-12-08): boot-restore row-1 prune tile-width preservation test.
+test_floor = 1749
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
