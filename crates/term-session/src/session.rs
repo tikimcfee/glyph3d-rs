@@ -1415,18 +1415,11 @@ pub(crate) fn daemon_repaints_after_grow(proto: [u32; 2]) -> bool {
 }
 
 /// Whether this session may safely pause `Vt::feed` while hidden and catch up via `op: "repaint"`
-/// on `panel_shown`. Local `g3d-termd` supports `repaint` since 1.0; `mux` bridges only support
-/// `repaint` when advertising `"repaint"` in `WELCOME.features`. Latched off if `repaint` is ever
-/// refused with `unsupported` or `unknown_op`.
-fn can_pause_vt_while_hidden(hub_weak: &std::sync::Weak<HubInner>, shared: &SessionShared) -> bool {
-    if shared.repaint_unsupported.load(Ordering::Acquire) {
-        return false;
-    }
-    let Some(hub) = hub_weak.upgrade() else {
-        return false;
-    };
-    let welcome = hub.termd_handle().welcome();
-    !welcome.has_feature("mux") || welcome.has_feature("repaint")
+/// on `panel_shown`. Enabled by default for both local `g3d-termd` and `mux.sock` (which supports
+/// per-handle `op: "repaint"`), and latched off per-session if a peer or older serving host ever
+/// refuses `repaint` with `unsupported` or `unknown_op`.
+fn can_pause_vt_while_hidden(shared: &SessionShared) -> bool {
+    !shared.repaint_unsupported.load(Ordering::Acquire)
 }
 
 /// Evaluates an armed same-generation transient `lease` recall on the worker thread once the
@@ -1662,12 +1655,12 @@ fn session_worker_loop(
                             continue;
                         }
                         if !visible {
-                            if can_pause_vt_while_hidden(&hub_weak, &shared) {
+                            if can_pause_vt_while_hidden(&shared) {
                                 skipped_while_hidden = true;
                                 continue;
                             }
-                            // Peer lacks `repaint` (e.g. `mux.sock`): keep feeding `Vt` silently
-                            // while pausing `vt.fill` / GPU publishes until `panel_shown`.
+                            // Peer refused `repaint` (`unsupported`/`unknown_op`): keep feeding
+                            // `Vt` silently while pausing `vt.fill` / GPU publishes until `panel_shown`.
                             crate::trace::note(&session_id, || {
                                 crate::trace::describe_output(&bytes)
                             });
@@ -1737,7 +1730,7 @@ fn session_worker_loop(
                             continue;
                         }
                         if !visible {
-                            if can_pause_vt_while_hidden(&hub_weak, &shared) {
+                            if can_pause_vt_while_hidden(&shared) {
                                 skipped_while_hidden = true;
                                 if let Some((instance, generation)) = pending_live.take() {
                                     shared.pending_live.store(false, Ordering::Release);
@@ -1750,7 +1743,7 @@ fn session_worker_loop(
                                 }
                                 continue;
                             }
-                            // Peer lacks `repaint`: apply `REPAINT` into `Vt` while hidden so
+                            // Peer refused `repaint`: apply `REPAINT` into `Vt` while hidden so
                             // `panel_shown` can publish the live screen immediately via `vt.fill`.
                             crate::trace::note(&session_id, || {
                                 format!(
@@ -3089,7 +3082,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     if !id.is_empty() {
                         log::warn!("terminal {id}: repaint was refused: {e}");
                     }
-                    if !matches!(e, Error::Disconnected { .. }) {
+                    if !matches!(e, Error::Disconnected { .. }) && !e.is_code(code::UNAVAILABLE) {
                         if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
                             shared.repaint_unsupported.store(true, Ordering::Release);
                         }
