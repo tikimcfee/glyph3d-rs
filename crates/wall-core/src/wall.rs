@@ -8737,7 +8737,7 @@ impl Wall {
             None => FocusTarget::Nothing,
             Some(id) => match c.title_parts(id).1 {
                 Some(agent) => FocusTarget::Agent(agent),
-                None => FocusTarget::Terminal(id.to_string()),
+                None => FocusTarget::for_terminal(id),
             },
         }
     }
