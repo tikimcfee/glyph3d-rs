@@ -690,7 +690,7 @@ impl App {
                 }
                 self.apply_effects();
                 if let Some(wall) = &mut self.wall {
-                    wall.run("wall.fit");
+                    fit_wall_after_boot(wall);
                 }
                 self.apply_effects();
                 self.refresh_termd_status();
@@ -825,6 +825,14 @@ impl App {
         self.sync_agents_visibility();
         self.apply_effects();
         self.redraw();
+    }
+}
+
+/// Run the post-attach initial camera fit only when startup did not adopt a saved
+/// fullscreen view (`WallCore::fit_all` exits active fullscreen and clears `store.fullscreen`).
+pub(super) fn fit_wall_after_boot(wall: &mut Wall) {
+    if !wall.fullscreen().active() {
+        wall.run("wall.fit");
     }
 }
 
@@ -1073,5 +1081,96 @@ mod boot_extra_ns_tests {
         let _ = p_srv.join();
         let _ = e_srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod boot_fit_tests {
+    use super::fit_wall_after_boot;
+    use wall_core::input::Platform;
+    use wall_core::layout::Size;
+    use wall_core::model::{CellGeometry, MemoryStorage};
+    use wall_core::store::WallStore;
+    use wall_core::wall::{TerminalAppeared, Wall, WallOptions};
+
+    #[test]
+    fn boot_fit_preserves_adopted_group_fullscreen_and_saved_store_state() {
+        let opts = || WallOptions {
+            platform: Platform::Mac,
+            geometry: CellGeometry::with_padding(0.6, 1.2, 0.4, 0.4),
+            viewport: Size::new(1600.0, 1000.0),
+            ..Default::default()
+        };
+
+        // 1. Session 1: create a 2-member Tile group and enter group fullscreen (persisted to store).
+        let mem = MemoryStorage::new();
+        let (gid, fs_sizes) = {
+            let store = WallStore::with_storage(Box::new(mem.clone()), "boot-fs");
+            let mut wall1 = Wall::new(store, opts());
+            wall1.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+            wall1.terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+            wall1.run("wall.group t1 t2");
+            let gid = wall1.groups().group_of("t1").expect("g1");
+            wall1.run(format!("wall.fullscreen on {gid}"));
+            assert!(wall1.fullscreen().active());
+            assert_eq!(wall1.fullscreen().group_id(), Some(gid.as_str()));
+            assert!(wall1.store().fullscreen().is_some());
+            let s1 = (
+                wall1.terminal("t1").unwrap().cols,
+                wall1.terminal("t1").unwrap().rows,
+            );
+            let s2 = (
+                wall1.terminal("t2").unwrap().cols,
+                wall1.terminal("t2").unwrap().rows,
+            );
+            (gid, (s1, s2))
+        };
+
+        // 2. Session 2 (restart): replay lifecycle.rs boot attach + fit_wall_after_boot.
+        let store2 = WallStore::with_storage(Box::new(mem.clone()), "boot-fs");
+        let mut wall2 = Wall::new(store2, opts());
+        wall2.set_live_terminals(&["t1", "t2"]);
+        wall2.terminal_appeared(TerminalAppeared::adopted(
+            "t1",
+            fs_sizes.0 .0,
+            fs_sizes.0 .1,
+        ));
+        wall2.terminal_appeared(TerminalAppeared::adopted(
+            "t2",
+            fs_sizes.1 .0,
+            fs_sizes.1 .1,
+        ));
+        wall2.set_connected(true);
+        let _ = wall2.drain_effects();
+
+        fit_wall_after_boot(&mut wall2);
+
+        assert!(
+            wall2.fullscreen().active(),
+            "boot fit must not exit adopted group fullscreen"
+        );
+        assert_eq!(wall2.fullscreen().group_id(), Some(gid.as_str()));
+        let persisted = wall2
+            .store()
+            .fullscreen()
+            .expect("boot fit must not wipe saved fullscreen in store");
+        assert_eq!(persisted.group_id.as_deref(), Some(gid.as_str()));
+        // Re-reading storage confirms durable JSON still carries the fullscreen block.
+        let reloaded = WallStore::with_storage(Box::new(mem), "boot-fs");
+        assert_eq!(
+            reloaded.fullscreen().and_then(|f| f.group_id.as_deref()),
+            Some(gid.as_str())
+        );
+
+        // 3. Control: without saved fullscreen, boot fit still eases camera to frame terminals.
+        let mut wall3 = Wall::in_memory(opts());
+        wall3.terminal_appeared(TerminalAppeared::adopted("t1", 80, 24));
+        let _ = wall3.drain_effects();
+        assert!(!wall3.fullscreen().active());
+        fit_wall_after_boot(&mut wall3);
+        assert!(
+            wall3.model().camera().moving(),
+            "boot fit should still run wall.fit when not in fullscreen"
+        );
     }
 }

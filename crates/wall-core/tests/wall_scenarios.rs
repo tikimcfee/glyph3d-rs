@@ -12121,3 +12121,105 @@ fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
         frame_c.height()
     );
 }
+
+#[test]
+fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() {
+    // Case A: 1-member Tile group saved in group fullscreen -> adopting t1 at its saved
+    // fullscreen grid must adopt fullscreen BEFORE Groups::relayout runs, emitting zero
+    // spurious canvas-size ResizeTerminal effects.
+    let storage_a = SharedStorage::default();
+    let (canvas_a, fs_a) = {
+        let mut h1 = Harness::with_storage(storage_a.clone(), "boot-fs-1", WallOptions::default());
+        let t1 = h1.spawn();
+        let canvas = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        h1.run_ok(&format!("wall.group {t1}"));
+        let gid = h1.wall.groups().group_of(&t1).expect("gid");
+        h1.run_ok(&format!("wall.fullscreen on {gid}"));
+        assert!(h1.wall.fullscreen().active());
+        let fs = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        assert_ne!(fs, canvas, "fullscreen should resize t1 beyond canvas size");
+        (canvas, fs)
+    };
+    let mut h_a = Harness::with_storage(storage_a, "boot-fs-1", WallOptions::default());
+    h_a.wall.set_live_terminals(&["t1"]);
+    h_a.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", fs_a.0, fs_a.1));
+    let effects_a = h_a.wall.drain_effects();
+    let canvas_resizes_a: Vec<_> = effects_a
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                WallEffect::ResizeTerminal { id, cols, rows, .. }
+                    if id == "t1" && (*cols, *rows) != fs_a
+            )
+        })
+        .collect();
+    assert!(
+        canvas_resizes_a.is_empty(),
+        "boot adopt of 1-member fullscreen group must not emit canvas resize before fs.adopt (canvas={canvas_a:?}, fs={fs_a:?}): {canvas_resizes_a:?}"
+    );
+    assert!(h_a.wall.fullscreen().active());
+    assert_eq!(h_a.wall.fullscreen().solo_id(), Some("t1"));
+
+    // Case B: 2-member Tile group [t1, t2] where t2 (adopted second) was saved in single-pane
+    // fullscreen (`wall.fullscreen.pane`) -> adopting t1 then t2 must adopt solo fullscreen
+    // BEFORE Groups::relayout runs so t2 receives zero spurious canvas-size ResizeTerminal.
+    let storage_b = SharedStorage::default();
+    let (canvas_t1, fs_t2) = {
+        let mut h1 = Harness::with_storage(storage_b.clone(), "boot-fs-2", WallOptions::default());
+        let t1 = h1.spawn();
+        let t2 = h1.spawn();
+        h1.run_ok(&format!("wall.group {t1} {t2}"));
+        let c1 = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        let c2 = (
+            h1.wall.terminal(&t2).unwrap().cols,
+            h1.wall.terminal(&t2).unwrap().rows,
+        );
+        h1.run_ok(&format!("wall.fullscreen.pane on {t2}"));
+        assert!(h1.wall.fullscreen().active());
+        assert_eq!(h1.wall.fullscreen().solo_id(), Some(t2.as_str()));
+        let f2 = (
+            h1.wall.terminal(&t2).unwrap().cols,
+            h1.wall.terminal(&t2).unwrap().rows,
+        );
+        assert_ne!(
+            f2, c2,
+            "solo fullscreen should resize t2 beyond canvas size"
+        );
+        (c1, f2)
+    };
+    let mut h_b = Harness::with_storage(storage_b, "boot-fs-2", WallOptions::default());
+    h_b.wall.set_live_terminals(&["t1", "t2"]);
+    h_b.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", canvas_t1.0, canvas_t1.1));
+    let _ = h_b.wall.drain_effects();
+    h_b.wall
+        .terminal_appeared(TerminalAppeared::adopted("t2", fs_t2.0, fs_t2.1));
+    let effects_b = h_b.wall.drain_effects();
+    let canvas_resizes_b: Vec<_> = effects_b
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                WallEffect::ResizeTerminal { id, cols, rows, .. }
+                    if id == "t2" && (*cols, *rows) != fs_t2
+            )
+        })
+        .collect();
+    assert!(
+        canvas_resizes_b.is_empty(),
+        "boot adopt of solo-fullscreen group member t2 must not emit canvas resize before fs.adopt (fs={fs_t2:?}): {canvas_resizes_b:?}"
+    );
+    assert!(h_b.wall.fullscreen().active());
+    assert_eq!(h_b.wall.fullscreen().solo_id(), Some("t2"));
+}

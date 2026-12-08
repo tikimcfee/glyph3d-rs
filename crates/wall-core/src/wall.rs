@@ -2939,20 +2939,24 @@ impl WallCore {
         }
 
         self.adopt_failed.remove(&id);
-        if let Some(gid) = self.groups.group_of(&id) {
-            if !(info.adopted && self.has_awaiting_siblings(&gid)) {
-                let _ = self.with_groups(|g, host| g.relayout(host, &gid));
-            }
-        }
-        self.apply_z_order();
-
         if info.adopted {
+            // Adopt saved fullscreen BEFORE group relayout so `Groups::relayout` sees an active
+            // fullscreen group/terminal and does not clobber it to canvas size on boot/reconnect.
             let owned = id.clone();
             self.with_fullscreen(|fs, host| fs.adopt(host, &owned));
+            if let Some(gid) = self.groups.group_of(&id) {
+                if !self.has_awaiting_siblings(&gid) {
+                    let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+                }
+            }
             self.apply_z_order();
             self.model.notify_changed();
             return LandedAs::Canvas;
         }
+        if let Some(gid) = self.groups.group_of(&id) {
+            let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+        }
+        self.apply_z_order();
 
         if let Some(PendingSpawn {
             split: Some((at, dir)),

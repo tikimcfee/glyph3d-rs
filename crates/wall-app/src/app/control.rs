@@ -490,9 +490,7 @@ impl App {
             self.apply_effects();
             self.refresh_termd_status();
             if let Some(wall) = &mut self.wall {
-                if wall.frame().fullscreen_backdrop.is_none() {
-                    wall.run("wall.fit");
-                }
+                super::lifecycle::fit_wall_after_boot(wall);
             }
         }
         report.summary_text()
