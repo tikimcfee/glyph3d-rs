@@ -269,6 +269,10 @@ pub trait WallHost {
     /// Resize terminal `id` to `cols × rows` character cells (`terminal.resize`).
     fn resize_terminal(&mut self, _id: &str, _cols: u32, _rows: u32) {}
 
+    /// Restore terminal `id`'s visual box size after leaving a group (no-op for owned
+    /// terminals; restores non-owner `Attach`/`Watch` panels to their durable canvas size).
+    fn restore_terminal_box(&mut self, _id: &str) {}
+
     /// Set or clear the capped title-bar world height on terminal `id`
     /// (`wall.names?.setBarRoom(id, room)`).
     fn set_bar_room(&mut self, _id: &str, _room: Option<f64>) {}
@@ -864,28 +868,51 @@ impl Groups {
                 .filter(|id| !out.contains(id))
                 .cloned()
                 .collect();
-            if members.is_empty() && self.children(&gid).is_empty() {
+            let children = self.children(&gid);
+            if members.is_empty() && children.is_empty() {
                 self.delete_group_from_store(&gid);
+                for id in &out {
+                    wall.restore_terminal_box(id);
+                }
                 continue;
             }
-            let tile_tree = (group.layout == GroupLayout::Tile)
-                .then(|| {
-                    split::from_members(&members, group.columns.min(members.len()).max(1)).ok()
-                })
-                .flatten();
-            let next_split = group.split.map(|split| {
-                // A tile's tree is its grid, made from who is left (taking
-                // leaves out one by one left the last one in).
-                let next_tree = tile_tree.unwrap_or_else(|| {
-                    out.iter().fold(split.tree, |tree, id| {
-                        split::remove(&tree, id).unwrap_or(tree)
+            let any_shown = members.iter().any(|id| wall.is_shown(id))
+                || children.iter().any(|c| self.has_shown(wall, c));
+            let next_split = if group.layout == GroupLayout::Tile {
+                if any_shown {
+                    // Let `tile_grid` (the single owner of tile geometry) diff `old_rows -> new_rows`
+                    // from the previous `split.tree` and resize `split.h` cleanly on `commit`.
+                    group.split
+                } else {
+                    let tile_tree =
+                        split::from_members(&members, group.columns.min(members.len()).max(1)).ok();
+                    group.split.map(|mut split| {
+                        if let Some(next_tree) = tile_tree {
+                            let old_rows = Self::tile_tree_rows(&split.tree);
+                            let new_rows = Self::tile_tree_rows(&next_tree);
+                            Self::resize_tile_height_for_rows(
+                                &mut split,
+                                group.parent.as_deref(),
+                                group.gap,
+                                old_rows,
+                                new_rows,
+                            );
+                            split.tree = next_tree;
+                        }
+                        split
                     })
-                });
-                GroupSplit {
-                    tree: next_tree,
-                    ..split
                 }
-            });
+            } else {
+                group.split.map(|split| {
+                    let next_tree = out.iter().fold(split.tree, |tree, id| {
+                        split::remove(&tree, id).unwrap_or(tree)
+                    });
+                    GroupSplit {
+                        tree: next_tree,
+                        ..split
+                    }
+                })
+            };
             self.commit(
                 wall,
                 &gid,
@@ -896,6 +923,9 @@ impl Groups {
                 },
                 &[],
             )?;
+            for id in &out {
+                wall.restore_terminal_box(id);
+            }
         }
         self.relayout_stale(wall)?;
         self.sync_bars(wall);
@@ -912,6 +942,10 @@ impl Groups {
         // not pruned with it.
         if let Some(up) = group.parent.as_deref().and_then(|p| self.groups.get_mut(p)) {
             up.members.extend(group.members.iter().cloned());
+        } else {
+            for id in &group.members {
+                wall.restore_terminal_box(id);
+            }
         }
         self.delete_group_from_store(gid);
         self.relayout_stale(wall)?;
@@ -2077,21 +2111,17 @@ impl Groups {
         };
         group.members.retain(|id| !drop_ids.contains(id));
         let tile = group.layout == GroupLayout::Tile;
-        let columns = group.columns.min(group.members.len()).max(1);
         if let Some(split) = group.split.as_mut() {
-            if tile {
-                // A tile's tree is its grid, made again from who is left
-                // (removing leaves one by one could leave the last one in).
-                if let Ok(tree) = split::from_members(&group.members, columns) {
-                    split.tree = tree;
-                }
-            } else {
+            if !tile {
                 for id in drop_ids {
                     if let Some(next_tree) = split::remove(&split.tree, id) {
                         split.tree = next_tree;
                     }
                 }
             }
+            // For `GroupLayout::Tile`, leave `split.tree` for `tile_grid` (the single owner of
+            // tile geometry) so the next `relayout` sees the previous row count and resizes
+            // `split.h` cleanly when rows drop.
         }
         if group.members.is_empty() {
             self.prune_empty(gid);
@@ -2574,10 +2604,72 @@ impl Groups {
         })
     }
 
+    /// Number of horizontal rows in a tile group's right-leaning `SplitDir::Col` grid tree.
+    fn tile_tree_rows(node: &SplitNode) -> usize {
+        match node {
+            SplitNode::Branch {
+                dir: SplitDir::Col,
+                b,
+                ..
+            } => 1 + Self::tile_tree_rows(b),
+            _ => 1,
+        }
+    }
+
+    /// Resize a top-level tile group's `split.h` proportionally when its row count
+    /// changes (`old_rows` -> `new_rows`), preserving each cell's world height and `gap`.
+    /// Nested tile groups take their rect from their parent cell.
+    fn resize_tile_height_for_rows(
+        split: &mut GroupSplit,
+        parent: Option<&str>,
+        gap: f64,
+        old_rows: usize,
+        new_rows: usize,
+    ) {
+        if parent.is_some() || old_rows == new_rows || old_rows == 0 || new_rows == 0 {
+            return;
+        }
+        let gap = gap.max(0.0);
+        let cell_h = (split.h - (old_rows.saturating_sub(1) as f64) * gap) / (old_rows as f64);
+        if cell_h > 0.0 {
+            split.h = (new_rows as f64) * cell_h + (new_rows.saturating_sub(1) as f64) * gap;
+        }
+    }
+
+    /// Reconcile a top-level tile group's `split.h` after `WallStore::prune` drops dead
+    /// members before boot adoption (its `split::remove` can collapse the bottom row in
+    /// `split.tree` without scaling `split.h`). Returns `true` if `pruned.split.h` changed.
+    pub(crate) fn reconcile_pruned_tile(&self, gid: &str, pruned: &mut Group) -> bool {
+        if pruned.layout != GroupLayout::Tile || pruned.parent.is_some() {
+            return false;
+        }
+        let Some(old_split) = self.groups.get(gid).and_then(|g| g.split.as_ref()) else {
+            return false;
+        };
+        let Some(new_split) = pruned.split.as_mut() else {
+            return false;
+        };
+        let old_rows = Self::tile_tree_rows(&old_split.tree);
+        let new_rows = Self::tile_tree_rows(&new_split.tree);
+        if old_rows == new_rows {
+            return false;
+        }
+        Self::resize_tile_height_for_rows(
+            new_split,
+            pruned.parent.as_deref(),
+            pruned.gap,
+            old_rows,
+            new_rows,
+        );
+        true
+    }
+
     /// Tile group `group` as an even grid over its shown members: its rect
     /// (its members' union, the first time), rows of `columns` cells filling
     /// it, the last row's cells spread across its width. Tile is a split whose
-    /// tree is this grid, made again on every layout.
+    /// tree is this grid, made again on every layout. When a top-level tile's
+    /// row count changes (members or nested groups added/removed, or column
+    /// count changed), `split.h` scales proportionally to preserve cell height.
     fn tile_grid<W: WallHost>(
         &self,
         wall: &W,
@@ -2600,11 +2692,21 @@ impl Groups {
             {
                 return Ok(group);
             }
+            let old_rows = Self::tile_tree_rows(&split.tree);
+            let new_rows = Self::tile_tree_rows(&tree);
+            let mut next_split = GroupSplit {
+                tree,
+                ..split.clone()
+            };
+            Self::resize_tile_height_for_rows(
+                &mut next_split,
+                group.parent.as_deref(),
+                group.gap,
+                old_rows,
+                new_rows,
+            );
             return Ok(Group {
-                split: Some(GroupSplit {
-                    tree,
-                    ..split.clone()
-                }),
+                split: Some(next_split),
                 ..group
             });
         }
@@ -4085,11 +4187,14 @@ mod tests {
         );
         assert_filled(&wall, &groups, "g-1");
         assert_nested_in_cell(&wall, &groups, "g-2");
-        // The parent keeps its rect: the cells are cut from it.
+        // Adding a 2nd row grows the parent's height proportionally (preserving
+        // each cell's row height and the parent's width) rather than crushing its members.
+        let grown = groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap();
         assert_eq!(
-            groups.frame_rect(&wall, "g-1", 1.0, None).unwrap().unwrap(),
-            outer
+            (grown.min_x, grown.max_x, grown.max_y),
+            (outer.min_x, outer.max_x, outer.max_y)
         );
+        assert!(grown.height() > outer.height(), "{outer:?} -> {grown:?}");
         assert_eq!(groups.nest_level("g-2"), 1);
         assert_eq!(groups.nest_level("g-1"), 0);
     }

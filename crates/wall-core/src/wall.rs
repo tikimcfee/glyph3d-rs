@@ -1057,6 +1057,15 @@ impl WallHost for GroupsBridge<'_> {
     fn resize_terminal(&mut self, id: &str, cols: u32, rows: u32) {
         if self.allow_non_owner_take {
             self.model.push_user_resize(id, cols, rows);
+        } else if self
+            .model
+            .terminal(id)
+            .is_some_and(|entry| !entry.role.is_owner())
+        {
+            // Passive group layout fits non-owner (`Attach`/`Watch`) panels inside their
+            // assigned visual box (letterboxed via `fit_ratio()`) without touching live PTY
+            // `(cols, rows)` or durable size and without emitting `ResizeTerminal`/`TakeTerminal`.
+            self.model.set_terminal_box_size(id, cols, rows);
         } else {
             self.model.push_effect(WallEffect::ResizeTerminal {
                 id: id.to_owned(),
@@ -1064,6 +1073,16 @@ impl WallHost for GroupsBridge<'_> {
                 rows,
                 take: false,
             });
+        }
+    }
+
+    fn restore_terminal_box(&mut self, id: &str) {
+        if self
+            .model
+            .terminal(id)
+            .is_some_and(|entry| !entry.role.is_owner())
+        {
+            self.model.restore_box_to_durable(id);
         }
     }
 
@@ -2893,7 +2912,19 @@ impl WallCore {
         }
 
         if let Some(gid) = self.groups.group_of(&id) {
-            let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+            let awaiting_siblings = info.adopted && {
+                let root = self.groups.root_of(&gid);
+                self.groups.subtree(&root).into_iter().any(|g| {
+                    self.groups.group(&g).is_some_and(|grp| {
+                        grp.members.iter().any(|m| {
+                            !self.model.store().hidden(m) && self.model.terminal(m).is_none()
+                        })
+                    })
+                })
+            };
+            if !awaiting_siblings {
+                let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+            }
         }
         self.apply_z_order();
 
@@ -3529,13 +3560,18 @@ impl WallCore {
         keep.extend(self.model.order().iter().cloned());
         let gone = self.model.store_mut().prune(keep);
         if !gone.is_empty() {
-            let map: HashMap<String, Group> = self
+            let mut map: HashMap<String, Group> = self
                 .model
                 .store()
                 .groups()
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            for (gid, g) in &mut map {
+                if self.groups.reconcile_pruned_tile(gid, g) {
+                    self.model.store_mut().set_group(gid, g.clone());
+                }
+            }
             self.groups = Groups::from_map(map);
             let _ = self.with_groups(|g, host| g.relayout_all(host));
             self.apply_z_order();
@@ -4628,11 +4664,6 @@ impl WallCore {
             Some(gid) => gid,
             None => {
                 let name = lead.split('@').next().unwrap_or(&lead).to_owned();
-                let options = CreateGroupOptions {
-                    name: Some(name),
-                    layout: Some(GroupLayout::Tile),
-                    ..CreateGroupOptions::default()
-                };
                 let mut first = Vec::new();
                 let promoted_lt = promote_from_team
                     .as_ref()
@@ -4641,6 +4672,21 @@ impl WallCore {
                     first.push(lt.clone());
                 }
                 first.extend(place.iter().cloned());
+                let cfg_cols = self.model.config().group_columns.max(0.0) as usize;
+                let total_cells = first.len() + nest.len();
+                let columns = if cfg_cols > 0 {
+                    Some(cfg_cols)
+                } else if total_cells > first.len() {
+                    Some(((total_cells as f64).sqrt().ceil() as usize).max(1))
+                } else {
+                    None
+                };
+                let options = CreateGroupOptions {
+                    name: Some(name),
+                    layout: Some(GroupLayout::Tile),
+                    columns,
+                    ..CreateGroupOptions::default()
+                };
                 let made = self.with_groups(|g, host| {
                     if let Some(ref lt) = promoted_lt {
                         let _ = g.remove(host, &[lt.as_str()]);
@@ -7513,7 +7559,11 @@ impl PointerHost for PointerBridge<'_, '_> {
         let (id, gid) = (id.to_owned(), group_id.to_owned());
         let core = &mut self.router.context;
         match core.with_groups(|g, host| g.add(host, &gid, &[id.as_str()])) {
-            Ok(()) => true,
+            Ok(()) => {
+                core.apply_z_order();
+                core.model.notify_changed();
+                true
+            }
             Err(err) => {
                 core.notify(&format!("couldn't move {id} into {gid}: {}", err.message()));
                 false
@@ -8009,14 +8059,21 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
             .iter()
             .filter(|m| before.terminals.contains_key(*m))
             .collect();
-        let split_dims_before = g_before.split.as_ref().map(|s| (s.w, s.h, s.bars));
-        let split_dims_after = g_after.split.as_ref().map(|s| (s.w, s.h, s.bars));
+        let split_dims_unchanged = if had_closed && g_after.layout == GroupLayout::Tile {
+            // Closing a tile member may drop a row and shrink `split.h` automatically;
+            // width and bars stay unchanged.
+            g_before.split.as_ref().map(|s| (s.w, s.bars))
+                == g_after.split.as_ref().map(|s| (s.w, s.bars))
+        } else {
+            g_before.split.as_ref().map(|s| (s.w, s.h, s.bars))
+                == g_after.split.as_ref().map(|s| (s.w, s.h, s.bars))
+        };
         let unchanged = g_after.name == g_before.name
             && g_after.layout == g_before.layout
             && g_after.columns == g_before.columns
             && g_after.gap == g_before.gap
             && g_after.origin == g_before.origin
-            && split_dims_before == split_dims_after
+            && split_dims_unchanged
             && after_surv == surv_members
             && (had_closed || g_after.split == g_before.split);
         if !unchanged {
@@ -8166,20 +8223,25 @@ impl Wall {
     }
 
     /// Update cell stride/padding after a font family, size, or line-height change,
-    /// re-wrapping every terminal's grid to keep its panel footprint and re-laying out groups.
+    /// re-wrapping every terminal's grid to keep its panel footprint and re-laying out groups
+    /// through [`Groups`] (the sole owner of group layout).
     pub fn set_geometry_preserving_panels(&mut self, geometry: CellGeometry) {
         let core = &mut self.router.context;
         let old = core.model.geometry();
         if old == geometry {
             return;
         }
-        core.model.set_geometry_preserving_panels(geometry);
+        core.model
+            .set_geometry_preserving_panels_for_groups(geometry);
+        let _ = core.with_groups(|g, host| g.relayout_all(host));
+        core.apply_z_order();
         if core.fullscreen.active() {
             core.with_fullscreen(|fs, host| {
                 fs.rescale_saved_canvas_for_geometry(host, old, geometry);
                 fs.refit(host);
             });
         }
+        core.model.notify_changed();
         // Every terminal re-wraps to keep its panel under the new font: the
         // font's doing, not a step anyone would undo.
         core.record_layout("the font changed", Source::System("font"));

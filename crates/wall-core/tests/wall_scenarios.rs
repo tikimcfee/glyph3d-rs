@@ -2334,6 +2334,9 @@ fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer
     h.run_ok("wall.snap off");
     h.run_ok(&format!("wall.group.frame {g1}"));
     h.settle();
+    // Zoom in slightly so the 2-row group's title bars stay taller than the edge-grab band.
+    h.wall.pinch(640.0, 400.0, 1.4);
+    h.settle();
 
     // Plain drags into the outer frame and outside every frame keep t3 in g2.
     let t1_center = rect_center(h.wall.terminal_rect(&t1).unwrap());
@@ -2376,6 +2379,8 @@ fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer
     let g3 = h.wall.groups().group_of(&t3).unwrap();
     h.run_ok(&format!("wall.group.nest {g3} {g1}"));
     h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    h.wall.pinch(640.0, 400.0, 1.4);
     h.settle();
 
     let outer_frame = h
@@ -10915,5 +10920,381 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
     assert!(
         h.wall.model().pending_resize_confirm().is_none(),
         "in-flight resize before Own -> Watch must not leave stale demoted_user_resize for a later Attach"
+    );
+}
+
+// ── Bug 1 & Bug 2 regression tests (2026-12-08) ─────────────────────────────
+
+#[test]
+fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    let t4 = h.spawn();
+    let t5 = h.spawn();
+    let t6 = h.spawn();
+
+    // 1. 2-terminal Tile group: adding t3 via `wall.group.add` adds a 2nd row and grows height
+    //    proportionally without crushing t1/t2's row count; adding t4 fills row 2 without extra
+    //    growth; removing t3 & t4 shrinks back to exact 1-row height.
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).expect("g1");
+    let frame_of = |h: &mut Harness, gid: &str| {
+        h.frame()
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .expect("group frame")
+            .clone()
+    };
+    let rows_before = h.wall.terminal(&t1).unwrap().rows;
+    let f_two = frame_of(&mut h, &g1).frame_rect;
+
+    h.run_ok(&format!("wall.group.add {g1} {t3}"));
+    let f_three = frame_of(&mut h, &g1).frame_rect;
+    assert!(
+        f_three.height() > f_two.height() * 1.5,
+        "adding 3rd terminal to 2-col tile must grow group height: {f_two:?} -> {f_three:?}"
+    );
+    assert_eq!(
+        h.wall.terminal(&t1).unwrap().rows,
+        rows_before,
+        "existing member rows must not be crushed when a new row is added"
+    );
+    assert_eq!(h.wall.terminal(&t3).unwrap().rows, rows_before);
+
+    // 2. Ctrl+Alt drag (`move_into_group`): adds t4 into g1, keeps it inside frame_rect, AND
+    //    raises its Z above g1's backdrop (`apply_z_order`).
+    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.settle();
+    h.wall.pinch(640.0, 400.0, 1.4);
+    h.settle();
+    let g1_center = rect_center(frame_of(&mut h, &g1).frame_rect);
+    drag_title_bar_mods(&mut h, &t4, g1_center, MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(&t4).as_deref(), Some(g1.as_str()));
+    let g1_four = frame_of(&mut h, &g1);
+    let r4 = h.wall.terminal_rect(&t4).unwrap();
+    assert!(
+        g1_four.frame_rect.contains(Point::new(r4.min_x, r4.max_y))
+            && g1_four.frame_rect.contains(Point::new(r4.max_x, r4.min_y)),
+        "dragged-in t4 {r4:?} must lie inside g1 frame {:?}",
+        g1_four.frame_rect
+    );
+    assert!(
+        h.wall.terminal(&t4).unwrap().z > g1_four.z,
+        "move_into_group must run apply_z_order so t4 renders above group backdrop"
+    );
+    assert_eq!(h.wall.terminal(&t4).unwrap().rows, rows_before);
+
+    // Removing t3 & t4 shrinks g1 cleanly back to 1-row height.
+    h.run_ok(&format!("wall.group.remove {t3} {t4}"));
+    let f_back = frame_of(&mut h, &g1).frame_rect;
+    assert!(
+        (f_back.height() - f_two.height()).abs() < 1e-6,
+        "removing row-2 members must restore 1-row height: {f_two:?} vs {f_back:?}"
+    );
+
+    // 3. 1-terminal Tile group: adding t6 grows height to 2 rows instead of crushing both.
+    h.run_ok(&format!("wall.group {t5}"));
+    let g2 = h.wall.groups().group_of(&t5).expect("g2");
+    let f_one = frame_of(&mut h, &g2).frame_rect;
+    let rows_t5 = h.wall.terminal(&t5).unwrap().rows;
+    h.run_ok(&format!("wall.group.add {g2} {t6}"));
+    let f_one_plus = frame_of(&mut h, &g2).frame_rect;
+    assert!(
+        f_one_plus.height() > f_one.height() * 1.5,
+        "adding 2nd terminal to 1-term tile must grow height: {f_one:?} -> {f_one_plus:?}"
+    );
+    assert_eq!(h.wall.terminal(&t5).unwrap().rows, rows_t5);
+    assert_eq!(h.wall.terminal(&t6).unwrap().rows, rows_t5);
+}
+
+#[test]
+fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or_take() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    assert!(h.wall.config().agent_teams);
+    let fleet = [("lead", ""), ("w1", "lead"), ("w2", "lead"), ("w3", "lead")];
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+
+    let appear_attach = |h: &mut Harness, name: &str| {
+        let id = format!("gx-{name}");
+        h.screens.insert(id.clone(), Screen::new(80, 24));
+        h.wall
+            .terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_role(PanelRole::Attach));
+        h.wall.drain_effects();
+        id
+    };
+
+    let lead = appear_attach(&mut h, "lead");
+    let w1 = appear_attach(&mut h, "w1");
+    let gid = team_group(&h, "lead").expect("lead team group formed");
+    let f2 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("g1 frame")
+        .frame_rect;
+
+    // Adding 3rd and 4th Attach agents must grow g1 to 2 rows, never overlap members, never
+    // overflow g1's frame_rect, and never mutate PTY cols/rows or emit Resize/Take effects.
+    let w2 = appear_attach(&mut h, "w2");
+    let w3 = appear_attach(&mut h, "w3");
+    let effs = h.wall.drain_effects();
+    assert!(
+        !effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal { .. } | WallEffect::TakeTerminal { .. }
+        )),
+        "passive team layout must never emit ResizeTerminal/TakeTerminal for Attach agents: {effs:?}"
+    );
+
+    let f4 = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("g1 frame after 4 agents")
+        .frame_rect;
+    assert!(
+        f4.height() > f2.height() * 1.5,
+        "team tile group must grow for 2nd row of Attach agents: {f2:?} -> {f4:?}"
+    );
+
+    let ids = [&lead, &w1, &w2, &w3];
+    let rects: Vec<Rect> = ids
+        .iter()
+        .map(|id| h.wall.terminal_rect(id).unwrap())
+        .collect();
+    for (id, r) in ids.iter().zip(&rects) {
+        let entry = h.wall.model().terminal(id).unwrap();
+        assert_eq!(entry.pty_size(), (80, 24), "{id} live PTY size untouched");
+        assert!(
+            f4.contains(Point::new(r.min_x, r.max_y)) && f4.contains(Point::new(r.max_x, r.min_y)),
+            "{id} rect {r:?} must lie strictly inside group frame {f4:?}"
+        );
+    }
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            assert!(
+                !rects_overlap(rects[i], rects[j]),
+                "Attach team members {} ({:?}) and {} ({:?}) must not overlap",
+                ids[i],
+                rects[i],
+                ids[j],
+                rects[j]
+            );
+        }
+    }
+
+    // Adding an Attach panel into a smaller Split pane fits its visual box (`fit_ratio < 1.0`)
+    // without touching PTY size or emitting Resize/Take, and removing it restores its durable box.
+    let own = h.spawn();
+    let att = "gx-split-attach";
+    h.screens.insert(att.to_owned(), Screen::new(100, 30));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+    h.run_ok(&format!("wall.group {own}"));
+    let sgid = h.wall.groups().group_of(&own).expect("split seed");
+    h.run_ok(&format!("wall.group.layout {sgid} split"));
+    h.wall.drain_effects();
+    h.run_ok(&format!("wall.group.add {sgid} {att}"));
+    let split_effs = h.wall.drain_effects();
+    assert!(
+        !split_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal { id, .. } | WallEffect::TakeTerminal { id, .. } if id == att
+        )),
+        "adding Attach panel to split must never emit Resize/Take: {split_effs:?}"
+    );
+    let att_entry = h.wall.model().terminal(att).unwrap();
+    assert_eq!(att_entry.pty_size(), (100, 30));
+    assert_eq!(att_entry.durable_size(), (100, 30));
+    assert!(
+        att_entry.box_size().0 < 100 && att_entry.fit_ratio() < 1.0,
+        "Attach panel in split half must fit its visual box via fit_ratio: box={:?} fit={}",
+        att_entry.box_size(),
+        att_entry.fit_ratio()
+    );
+    let r_own = h.wall.terminal_rect(&own).unwrap();
+    let r_att = h.wall.terminal_rect(att).unwrap();
+    assert!(
+        !rects_overlap(r_own, r_att),
+        "split panes {r_own:?} and {r_att:?} must not overlap"
+    );
+
+    // Leaving the split group restores the non-owner panel's visual box back to durable (100, 30).
+    h.run_ok(&format!("wall.group.remove {att}"));
+    let att_after = h.wall.model().terminal(att).unwrap();
+    assert_eq!(att_after.box_size(), (100, 30));
+    assert_eq!(att_after.fit_ratio(), 1.0);
+}
+
+#[test]
+fn boot_restore_adopted_tile_group_keeps_rect_until_all_siblings_adopt() {
+    let storage = SharedStorage::default();
+    let (gid, saved_frame, saved_size) = {
+        let mut h1 = Harness::with_storage(storage.clone(), "boot-tile", WallOptions::default());
+        h1.run_ok("wall.snap off");
+        let t1 = h1.spawn();
+        let t2 = h1.spawn();
+        let t3 = h1.spawn();
+        h1.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+        let gid = h1.wall.groups().group_of(&t1).expect("gid");
+        let f = h1
+            .frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .expect("saved group frame")
+            .frame_rect;
+        let sz = (
+            h1.wall.terminal(&t1).unwrap().cols,
+            h1.wall.terminal(&t1).unwrap().rows,
+        );
+        (gid, f, sz)
+    };
+
+    let mut h2 = Harness::with_storage(storage.clone(), "boot-tile", WallOptions::default());
+    h2.wall.set_live_terminals(&["t1", "t2", "t3"]);
+    h2.wall.drain_effects();
+
+    // Adopt t1 alone: siblings t2 and t3 are still adopting, so g1 must NOT shrink to 1 row
+    // or spuriously resize t1 to fill the entire group.
+    h2.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
+    let effs_partial = h2.wall.drain_effects();
+    assert!(
+        !effs_partial
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "t1")),
+        "partial boot adopt must not spuriously resize t1 before siblings arrive: {effs_partial:?}"
+    );
+    let f_partial = h2
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("partial frame")
+        .frame_rect;
+    assert!(
+        (f_partial.height() - saved_frame.height()).abs() < 1e-6,
+        "partial boot adopt must preserve saved 2-row height: {saved_frame:?} vs {f_partial:?}"
+    );
+
+    // Adopt remaining siblings t2 and t3 -> full relayout runs once cleanly.
+    h2.wall
+        .terminal_appeared(TerminalAppeared::adopted("t2", saved_size.0, saved_size.1));
+    h2.wall
+        .terminal_appeared(TerminalAppeared::adopted("t3", saved_size.0, saved_size.1));
+    h2.pump();
+    let f_done = h2
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("restored frame")
+        .frame_rect;
+    assert!(
+        (f_done.height() - saved_frame.height()).abs() < 1e-6
+            && (f_done.width() - saved_frame.width()).abs() < 1e-6,
+        "restored tile frame {f_done:?} must match saved {saved_frame:?}"
+    );
+    for id in ["t1", "t2", "t3"] {
+        let r = h2.wall.terminal_rect(id).unwrap();
+        assert!(
+            f_done.contains(Point::new(r.min_x, r.max_y))
+                && f_done.contains(Point::new(r.max_x, r.min_y)),
+            "restored {id} {r:?} must lie inside {f_done:?}"
+        );
+    }
+
+    // Now reboot with the entire bottom row (`t3`) dead: `set_live_terminals(&["t1", "t2"])`
+    // must reconcile the pruned tile's height from 2 rows down to 1 row so `t1` and `t2` keep
+    // their original row height instead of stretching to 2x height.
+    let mut h3 = Harness::with_storage(storage, "boot-tile", WallOptions::default());
+    h3.wall.set_live_terminals(&["t1", "t2"]);
+    h3.wall.drain_effects();
+    h3.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
+    h3.wall
+        .terminal_appeared(TerminalAppeared::adopted("t2", saved_size.0, saved_size.1));
+    h3.pump();
+    let f_pruned = h3
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("pruned frame")
+        .frame_rect;
+    assert!(
+        f_pruned.height() < saved_frame.height() * 0.75,
+        "rebooting with bottom row dead must shrink tile height to 1 row: saved={saved_frame:?} pruned={f_pruned:?}"
+    );
+    assert_eq!(
+        h3.wall.terminal("t1").unwrap().rows,
+        saved_size.1,
+        "surviving t1 must keep original row height rather than stretching to 2x"
+    );
+}
+
+#[test]
+fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    h.run_ok("wall.snap off");
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let att = "gx-font-attach";
+    h.screens.insert(att.to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(att, 80, 24).with_role(PanelRole::Attach));
+    h.wall.drain_effects();
+    h.run_ok(&format!("wall.group {t1} {t2} {att}"));
+    let gid = h.wall.groups().group_of(&t1).expect("gid");
+    h.wall.drain_effects();
+
+    // Grow font cell stride by 1.4x: `Wall::set_geometry_preserving_panels` must lay out the
+    // tile group through `Groups` (not legacy `WallModel::relayout_all_groups`), keeping every
+    // member inside `frame_rect` and never emitting `ResizeTerminal` for `att`.
+    let mut larger = h.wall.model().geometry();
+    larger.stride = Point::new(larger.stride.x * 1.4, larger.stride.y * 1.4);
+    h.wall.set_geometry_preserving_panels(larger);
+    let effs = h.wall.drain_effects();
+    assert!(
+        !effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == att)),
+        "font change must never emit ResizeTerminal for Attach member in tile: {effs:?}"
+    );
+    assert_eq!(h.wall.model().terminal(att).unwrap().pty_size(), (80, 24));
+
+    let f = h
+        .frame()
+        .groups
+        .into_iter()
+        .find(|g| g.id == gid)
+        .expect("tile frame")
+        .frame_rect;
+    for id in [&t1, &t2, &att.to_owned()] {
+        let r = h.wall.terminal_rect(id).unwrap();
+        assert!(
+            f.contains(Point::new(r.min_x, r.max_y)) && f.contains(Point::new(r.max_x, r.min_y)),
+            "after font change, tile member {id} {r:?} must remain inside frame {f:?}"
+        );
+    }
+    assert!(
+        !rects_overlap(
+            h.wall.terminal_rect(&t1).unwrap(),
+            h.wall.terminal_rect(&t2).unwrap()
+        ),
+        "t1 and t2 must not overlap after font geometry change"
     );
 }

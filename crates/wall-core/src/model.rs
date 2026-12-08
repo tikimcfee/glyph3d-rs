@@ -860,23 +860,42 @@ impl WallModel {
     /// resize every terminal's `(cols, rows)` grid to keep its world panel footprint,
     /// emitting [`WallEffect::ResizeTerminal`] for every terminal whose grid changed.
     pub fn set_geometry_preserving_panels(&mut self, geometry: CellGeometry) {
+        self.set_geometry_preserving_panels_inner(geometry, true);
+    }
+
+    /// Same as [`Self::set_geometry_preserving_panels`], but skips `Split` and `Tile`
+    /// group members and leaves group relayout to [`crate::groups::Groups`] (the sole
+    /// owner of group layout in [`crate::wall::Wall`]).
+    pub(crate) fn set_geometry_preserving_panels_for_groups(&mut self, geometry: CellGeometry) {
+        self.set_geometry_preserving_panels_inner(geometry, false);
+    }
+
+    fn set_geometry_preserving_panels_inner(
+        &mut self,
+        geometry: CellGeometry,
+        relayout_groups: bool,
+    ) {
         if self.geometry == geometry {
             return;
         }
         let old = self.geometry;
-        let split_members: std::collections::HashSet<String> = self
+        let managed_group_members: std::collections::HashSet<String> = self
             .store
             .groups()
             .values()
-            .filter(|g| g.layout == GroupLayout::Split)
+            .filter(|g| {
+                g.layout == GroupLayout::Split
+                    || (!relayout_groups && g.layout == GroupLayout::Tile)
+            })
             .flat_map(|g| g.members.iter().cloned())
             .collect();
 
         let mut resizes: Vec<(String, u32, u32)> = Vec::new();
         let mut deferred: Vec<(String, u32, u32)> = Vec::new();
         for (id, entry) in &mut self.terminals {
-            // Split panes are re-wrapped against their exact split rect in `relayout_all_groups`.
-            if split_members.contains(id) {
+            // Split (and Tile when laid out by `Groups`) panes are re-wrapped against their exact
+            // group rect during group relayout.
+            if managed_group_members.contains(id) {
                 continue;
             }
             let panel_w = f64::from(entry.durable_cols) * old.stride.x + 2.0 * old.padding.x;
@@ -921,7 +940,9 @@ impl WallModel {
                 take: false,
             });
         }
-        self.relayout_all_groups();
+        if relayout_groups {
+            self.relayout_all_groups();
+        }
         self.apply_z_order();
         self.emit_change();
     }
@@ -2119,6 +2140,25 @@ impl WallModel {
         }
         entry.box_cols = entry.durable_cols;
         entry.box_rows = entry.durable_rows;
+        self.emit_change();
+        true
+    }
+
+    /// Update terminal `id`'s visual box `(box_cols, box_rows)` ONLY (drawn uniformly scaled /
+    /// letterboxed via `fit_ratio()`), leaving live PTY `(cols, rows)` and durable canvas size
+    /// `(durable_cols, durable_rows)` untouched and emitting no wire resize/take effects.
+    ///
+    /// Used by passive group layout (`Groups::layout_split`) so non-owner (`Attach` / `Watch`)
+    /// panels fit cleanly inside their assigned pane without overflowing or stealing ownership.
+    pub fn set_terminal_box_size(&mut self, id: &str, cols: u32, rows: u32) -> bool {
+        let Some(entry) = self.terminals.get_mut(id) else {
+            return false;
+        };
+        if entry.box_cols == cols && entry.box_rows == rows {
+            return false;
+        }
+        entry.box_cols = cols;
+        entry.box_rows = rows;
         self.emit_change();
         true
     }
