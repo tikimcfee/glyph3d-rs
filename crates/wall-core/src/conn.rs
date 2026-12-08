@@ -29,6 +29,160 @@ impl PanelRole {
     }
 }
 
+/// Active PTY owner metadata projected onto `wall-core` from `g3d-termd` 1.9 `EVENT owner`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PanelOwnerInfo {
+    pub conn: u64,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub transient: bool,
+}
+
+impl PanelOwnerInfo {
+    /// Short human-facing device/client label stripped of rmuxai transport prefixes
+    /// (e.g. `"rmuxai-input/phone-a"` -> `"phone-a"`).
+    pub fn display_label(&self) -> &str {
+        strip_client_transport_prefix(&self.client)
+    }
+}
+
+/// Most recent interactive writer metadata projected onto `wall-core` from `g3d-termd` 1.9
+/// `EVENT writer`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PanelWriterInfo {
+    pub conn: u64,
+    #[serde(default)]
+    pub client: String,
+}
+
+impl PanelWriterInfo {
+    /// Short human-facing device/client label stripped of rmuxai transport prefixes.
+    pub fn display_label(&self) -> &str {
+        strip_client_transport_prefix(&self.client)
+    }
+}
+
+fn strip_client_transport_prefix(client: &str) -> &str {
+    let trimmed = client.trim();
+    for prefix in [
+        "rmuxai-input/",
+        "rmuxai-screen/",
+        "rmuxai-attach/",
+        "rmuxai-auto/",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
+/// Compact title-bar ownership badge projected onto [`crate::wall::TitleBarFrame`]
+/// whenever a `Live` panel is not owned by this wall (`role != PanelRole::Own`).
+///
+/// Computed purely in `wall-core` so every frontend (`wall-render`, Makepad, etc.)
+/// shows identical copy (`"48×28 · device"`, `"127×40 · shared"`) and Take hit semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelOwnerBadge {
+    /// Formatted badge text (e.g. `"48×28 · device"` or `"127×40 · shared"`).
+    pub text: String,
+    /// Active live PTY dimensions rendered inside the panel.
+    pub pty_cols: u32,
+    pub pty_rows: u32,
+    /// Current owner's display label when known (`None` when vacant or unknown).
+    pub owner_label: Option<String>,
+    /// Whether the active owner holds a transient lease (`true`) vs durable (`false`).
+    pub owner_transient: bool,
+    /// Whether clicking the badge can take durable ownership (`role == PanelRole::Attach`).
+    pub can_take: bool,
+}
+
+impl PanelOwnerBadge {
+    /// Builds the non-owner title-bar badge for a live non-owner panel, or `None` when
+    /// the panel is owned by this wall or non-`Live`.
+    pub fn for_panel(
+        live: bool,
+        role: PanelRole,
+        pty_cols: u32,
+        pty_rows: u32,
+        owner: Option<&PanelOwnerInfo>,
+    ) -> Option<Self> {
+        if !live || role.is_owner() {
+            return None;
+        }
+        let owner_label = owner
+            .map(PanelOwnerInfo::display_label)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let owner_transient = owner.is_some_and(|o| o.transient);
+        let suffix = owner_label.as_deref().unwrap_or("shared");
+        let text = format!("{pty_cols}×{pty_rows} · {suffix}");
+        Some(Self {
+            text,
+            pty_cols,
+            pty_rows,
+            owner_label,
+            owner_transient,
+            can_take: role == PanelRole::Attach,
+        })
+    }
+}
+
+/// Pending 2-step confirmation shown when the user tries to resize a non-owner panel that
+/// is actively owned by another device (or whose `if_vacant: true` take was refused with
+/// `code: "owned"`). Zero timers: remains until confirmed, cancelled, ownership vacates or
+/// transfers to this wall, or the panel leaves `Live`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResizeTakeConfirm {
+    pub terminal_id: String,
+    pub cols: u32,
+    pub rows: u32,
+    pub owner: PanelOwnerInfo,
+    /// Prompt copy: `"Owned by <device> · Take & resize?"`.
+    pub prompt: String,
+}
+
+impl ResizeTakeConfirm {
+    pub fn new(
+        terminal_id: impl Into<String>,
+        cols: u32,
+        rows: u32,
+        owner: PanelOwnerInfo,
+    ) -> Self {
+        let prompt = Self::format_prompt(&owner);
+        Self {
+            terminal_id: terminal_id.into(),
+            cols,
+            rows,
+            owner,
+            prompt,
+        }
+    }
+
+    pub fn format_prompt(owner: &PanelOwnerInfo) -> String {
+        let label = owner.display_label();
+        let who = if label.is_empty() {
+            "another viewer"
+        } else {
+            label
+        };
+        format!("Owned by {who} · Take & resize?")
+    }
+}
+
+/// Reason a resize or `if_vacant` take request was refused by `g3d-termd` / `mux`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResizeRejectReason {
+    NotOwner,
+    TooLarge,
+    Owned(Option<PanelOwnerInfo>),
+    ReadOnly,
+}
+
 /// Why a panel's transport is currently reconnecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -695,5 +849,55 @@ mod tests {
             );
         }
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
+    }
+
+    #[test]
+    fn owner_badge_and_resize_confirm_format_device_and_shared_copy() {
+        let phone = PanelOwnerInfo {
+            conn: 4,
+            client: "rmuxai-input/handset".into(),
+            transient: true,
+        };
+        assert_eq!(phone.display_label(), "handset");
+
+        let badge = PanelOwnerBadge::for_panel(true, PanelRole::Attach, 48, 28, Some(&phone))
+            .expect("attach badge");
+        assert_eq!(badge.text, "48×28 · handset");
+        assert_eq!(badge.owner_label.as_deref(), Some("handset"));
+        assert!(badge.owner_transient);
+        assert!(badge.can_take);
+
+        let vacant =
+            PanelOwnerBadge::for_panel(true, PanelRole::Attach, 127, 40, None).expect("shared");
+        assert_eq!(vacant.text, "127×40 · shared");
+        assert_eq!(vacant.owner_label, None);
+        assert!(!vacant.owner_transient);
+        assert!(vacant.can_take);
+
+        let watch = PanelOwnerBadge::for_panel(true, PanelRole::Watch, 127, 40, Some(&phone))
+            .expect("watch badge");
+        assert!(!watch.can_take);
+
+        assert_eq!(
+            PanelOwnerBadge::for_panel(true, PanelRole::Own, 127, 40, Some(&phone)),
+            None
+        );
+        assert_eq!(
+            PanelOwnerBadge::for_panel(false, PanelRole::Attach, 48, 28, Some(&phone)),
+            None
+        );
+
+        let confirm = ResizeTakeConfirm::new("peer-a/rs-wall/t1", 120, 36, phone);
+        assert_eq!(confirm.prompt, "Owned by handset · Take & resize?");
+
+        let anon = PanelOwnerInfo {
+            conn: 9,
+            client: String::new(),
+            transient: false,
+        };
+        assert_eq!(
+            ResizeTakeConfirm::format_prompt(&anon),
+            "Owned by another viewer · Take & resize?"
+        );
     }
 }

@@ -220,6 +220,9 @@ impl Harness {
                         self.screens.remove(&id);
                     }
                     WallEffect::RetryTerminal { .. }
+                    | WallEffect::TakeTerminal { .. }
+                    | WallEffect::ReleaseTerminal { .. }
+                    | WallEffect::SetViewport { .. }
                     | WallEffect::RefreshTerminal { .. }
                     | WallEffect::Redraw => {}
                 }
@@ -9022,22 +9025,23 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
     h.wall.drain_effects();
     assert_eq!(h.wall.model().terminal(t1).unwrap().role, PanelRole::Attach);
 
-    // 1. Explicit `terminal.resize` emits ResizeTerminal (so host can `take` + `resize`),
-    //    but NEVER mutates `t1.cols`/`t1.rows` before `termd` confirms via `terminal_resized`.
+    // 1. Explicit `terminal.resize` emits TakeTerminal (seamless `if_vacant: true` when vacant),
+    //    and NEVER mutates `t1.cols`/`t1.rows` before `termd` confirms via `terminal_resized`.
     let reply = h.wall.run(format!("terminal.resize {t1} 120 40"));
     assert!(!reply.is_err(), "{}", reply.text);
     let effs = h.wall.drain_effects();
     assert!(
         effs.iter().any(|e| matches!(
             e,
-            WallEffect::ResizeTerminal {
+            WallEffect::TakeTerminal {
                 id,
                 cols: 120,
                 rows: 40,
-                take: true,
+                if_vacant: true,
+                transient: false,
             } if id == t1
         )),
-        "explicit resize on Attach panel must ask host to take+resize: {effs:?}"
+        "explicit resize on vacant Attach panel must emit TakeTerminal(if_vacant=true): {effs:?}"
     );
     assert_eq!(
         (
@@ -9066,10 +9070,16 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
     h.wall.pointer_up(&up, &lookup);
     let drag_effs = h.wall.drain_effects();
     assert!(
-        drag_effs
-            .iter()
-            .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == t1)),
-        "border drag on Attach panel should emit ResizeTerminal for take+resize: {drag_effs:?}"
+        drag_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::TakeTerminal {
+                id,
+                if_vacant: true,
+                transient: false,
+                ..
+            } if id == t1
+        )),
+        "border drag on vacant Attach panel should emit TakeTerminal(if_vacant=true): {drag_effs:?}"
     );
     assert_eq!(
         (
@@ -9245,20 +9255,21 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
         (90, 28)
     );
 
-    // 5. Direct user `terminal.resize` DOES emit `ResizeTerminal` (for host `take` + `resize`).
+    // 5. Direct user `terminal.resize` DOES emit `TakeTerminal` (seamless `if_vacant: true`).
     let _ = wall.run("terminal.resize gx-agent 100 32");
     let user_effs = wall.drain_effects();
     assert!(
         user_effs.iter().any(|e| matches!(
             e,
-            WallEffect::ResizeTerminal {
+            WallEffect::TakeTerminal {
                 id,
                 cols: 100,
                 rows: 32,
-                take: true,
+                if_vacant: true,
+                transient: false,
             } if id == "gx-agent"
         )),
-        "explicit user resize must still emit ResizeTerminal for Attach pane: {user_effs:?}"
+        "explicit user resize must emit TakeTerminal for vacant Attach pane: {user_effs:?}"
     );
 }
 
@@ -9599,4 +9610,675 @@ fn wall_list_and_panel_snapshot_expose_termd_generation_and_live_upgrade_notice(
         "live-to-live generation bump must raise upgrade notice: {:?}",
         h.wall.snapshot().notice
     );
+}
+
+#[test]
+fn take_resize_answer_three_way_and_clear_on_reject_or_demotion() {
+    use wall_core::conn::{PanelOwnerInfo, PanelRole, ResizeRejectReason};
+
+    let mut h = Harness::new();
+    let tid = "t1";
+    h.wall.terminal_appeared(TerminalAppeared::new(tid, 80, 24));
+    h.wall.drain_effects();
+
+    // Two canvas asks in flight: older answer is ignored (StaleAsk), foreign size updates PTY
+    // only while preserving durable size (Unsolicited), newest rounded answer confirms durable
+    // size (MatchedNewest).
+    let _ = h.wall.run("terminal.resize t1 100 30");
+    let _ = h.wall.run("terminal.resize t1 110 34");
+    h.wall.drain_effects();
+    h.wall.terminal_resized(tid, 100, 30);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (110, 34));
+    assert_eq!(h.wall.model().pending_resize(tid), Some((110, 34)));
+
+    h.wall.terminal_resized(tid, 48, 28);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (48, 28));
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (110, 34)
+    );
+    assert_eq!(h.wall.model().pending_resize(tid), Some((110, 34)));
+
+    h.wall.terminal_resized(tid, 109, 34);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (109, 34)
+    );
+    assert_eq!(h.wall.model().pending_resize(tid), None);
+
+    // `not_owner` / `too_large` / `owned` rejection immediately clears pending resize_asks.
+    for reason in [
+        ResizeRejectReason::NotOwner,
+        ResizeRejectReason::TooLarge,
+        ResizeRejectReason::Owned(Some(PanelOwnerInfo {
+            conn: 7,
+            client: "rmuxai-input/handset".into(),
+            transient: true,
+        })),
+    ] {
+        let _ = h.wall.run("terminal.resize t1 120 36");
+        h.wall.drain_effects();
+        assert_eq!(h.wall.model().pending_resize(tid), Some((120, 36)));
+        assert!(h.wall.terminal_resize_rejected(tid, reason));
+        assert_eq!(h.wall.model().pending_resize(tid), None);
+    }
+
+    // Demoting role away from Own also clears pending resize_asks immediately.
+    let _ = h.wall.run("terminal.resize t1 130 38");
+    h.wall.drain_effects();
+    assert_eq!(h.wall.model().pending_resize(tid), Some((130, 38)));
+    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    assert_eq!(h.wall.model().pending_resize(tid), None);
+}
+
+#[test]
+fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_badge() {
+    use wall_core::conn::{PanelOwnerInfo, PanelRole};
+    use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
+
+    #[derive(Clone, Default)]
+    struct CountingHistory {
+        steps: Arc<Mutex<Vec<(String, LayoutProjection)>>>,
+    }
+    impl LayoutHistory for CountingHistory {
+        fn record(&mut self, layout: &LayoutProjection, what: &str, _by: &Actor) -> bool {
+            let mut s = self.steps.lock().unwrap();
+            if s.last().map(|(_, l)| l) == Some(layout) {
+                return false;
+            }
+            s.push((what.to_owned(), layout.clone()));
+            true
+        }
+        fn undo(&mut self) -> Result<Option<Undone>, String> {
+            Err("unused".into())
+        }
+        fn redo(&mut self) -> Result<Option<Undone>, String> {
+            Err("unused".into())
+        }
+        fn begin(&mut self, _by: &Actor) -> Result<(), String> {
+            Ok(())
+        }
+        fn end(&mut self) {}
+        fn depth(&self) -> (usize, usize) {
+            (self.steps.lock().unwrap().len(), 0)
+        }
+        fn log(&self, _n: usize, _by: Option<&str>) -> Vec<HistoryEntry> {
+            Vec::new()
+        }
+    }
+
+    let mut h = Harness::new();
+    let hist = CountingHistory::default();
+    h.wall.set_history(Box::new(hist.clone()));
+
+    let t1 = "t1";
+    let t2 = "t2";
+    h.wall.terminal_appeared(TerminalAppeared::new(t1, 127, 40));
+    h.wall.terminal_appeared(TerminalAppeared::new(t2, 80, 24));
+    h.run_ok("wall.group t1 t2");
+    h.wall.drain_effects();
+
+    let (durable_cols, durable_rows) = h.wall.model().terminal(t1).unwrap().durable_size();
+    let t1_rect_before = h.wall.model().terminal_rect(t1).unwrap();
+    let t2_pos_before = h.wall.model().terminal(t2).unwrap().position;
+    let hist_len_before = hist.steps.lock().unwrap().len();
+
+    // Another device (handset) takes transient ownership at 48x28.
+    let handset = PanelOwnerInfo {
+        conn: 9,
+        client: "rmuxai-input/handset".into(),
+        transient: true,
+    };
+    assert!(h.wall.terminal_role(t1, PanelRole::Attach));
+    assert!(h.wall.terminal_owner(t1, Some(handset.clone())));
+    h.wall.terminal_resized(t1, 48, 28);
+    let effs = h.wall.drain_effects();
+    assert!(
+        effs.iter().any(|e| matches!(
+            e,
+            WallEffect::SetViewport { id, cols, rows }
+                if id == t1 && (*cols, *rows) == (durable_cols, durable_rows)
+        )),
+        "demoting to Attach should report advisory durable viewport {durable_cols}x{durable_rows}: {effs:?}"
+    );
+
+    let entry = h.wall.model().terminal(t1).unwrap();
+    assert_eq!(entry.pty_size(), (48, 28));
+    assert_eq!(entry.durable_size(), (durable_cols, durable_rows));
+    assert_eq!(entry.box_size(), (durable_cols, durable_rows));
+    assert_eq!(
+        h.wall.model().terminal_rect(t1).unwrap(),
+        t1_rect_before,
+        "foreign resize must keep durable body_rect unchanged"
+    );
+    assert_eq!(
+        h.wall.model().terminal(t2).unwrap().position,
+        t2_pos_before,
+        "foreign resize must cause zero group relayout"
+    );
+    assert_eq!(
+        hist.steps.lock().unwrap().len(),
+        hist_len_before,
+        "foreign resize must record zero wall-history steps"
+    );
+
+    let expected_fit = (f64::from(durable_cols) / 48.0).min(f64::from(durable_rows) / 28.0);
+    let frame = h.frame();
+    let tf = frame.terminals.iter().find(|t| t.id == t1).unwrap();
+    assert_eq!((tf.pty_cols, tf.pty_rows), (48, 28));
+    assert_eq!(
+        (tf.durable_cols, tf.durable_rows),
+        (durable_cols, durable_rows)
+    );
+    assert_eq!((tf.box_cols, tf.box_rows), (durable_cols, durable_rows));
+    assert!(tf.is_letterboxed());
+    assert!((tf.fit_ratio - expected_fit).abs() < 1e-9);
+    assert!((tf.render_scale() - tf.scale * expected_fit).abs() < 1e-9);
+    assert_eq!(tf.owner.as_ref(), Some(&handset));
+
+    let bar = frame
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap();
+    let badge = bar.owner_badge.as_ref().expect("non-owner badge");
+    assert_eq!(badge.text, "48×28 · handset");
+    assert_eq!(badge.owner_label.as_deref(), Some("handset"));
+    assert!(badge.owner_transient);
+    assert!(badge.can_take);
+
+    // Vacant Attach shows "48×28 · shared"; Watch sets can_take=false; Own hides the badge.
+    assert!(h.wall.terminal_owner(t1, None));
+    let bar_shared = h
+        .frame()
+        .title_bars
+        .into_iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap();
+    assert_eq!(
+        bar_shared.owner_badge.as_ref().map(|b| b.text.as_str()),
+        Some("48×28 · shared")
+    );
+    assert!(h.wall.terminal_role(t1, PanelRole::Watch));
+    let bar_watch = h
+        .frame()
+        .title_bars
+        .into_iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap();
+    assert!(!bar_watch.owner_badge.as_ref().unwrap().can_take);
+
+    // Returning to Own and restoring durable size clears the badge and restores fit_ratio=1.0.
+    assert!(h.wall.terminal_role(t1, PanelRole::Own));
+    h.wall.terminal_resized(t1, durable_cols, durable_rows);
+    let frame_back = h.frame();
+    let tf_back = frame_back.terminals.iter().find(|t| t.id == t1).unwrap();
+    assert!(!tf_back.is_letterboxed());
+    assert!((tf_back.fit_ratio - 1.0).abs() < 1e-9);
+    let bar_back = frame_back
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .unwrap();
+    assert_eq!(bar_back.owner_badge, None);
+}
+
+#[test]
+fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
+    use term_cells::{Cell, Modes, MouseTracking, Screen};
+    use wall_core::conn::PanelRole;
+
+    struct LinkedScreenLookup {
+        id: String,
+        screen: Screen,
+        link_url: String,
+        link_row: usize,
+        link_col_start: usize,
+        link_col_end: usize,
+    }
+    impl wall_core::links::ScreenView for LinkedScreenLookup {
+        fn cells_screen(&self) -> &Screen {
+            &self.screen
+        }
+        fn hyperlink_at(&self, row: usize, col: usize) -> Option<&str> {
+            (row == self.link_row && col >= self.link_col_start && col < self.link_col_end)
+                .then_some(self.link_url.as_str())
+        }
+    }
+    impl wall_core::wall::ScreenLookup for LinkedScreenLookup {
+        fn screen(&self, id: &str) -> Option<&Screen> {
+            (id == self.id).then_some(&self.screen)
+        }
+        fn screen_view(&self, id: &str) -> Option<&dyn wall_core::links::ScreenView> {
+            (id == self.id).then_some(self as &dyn wall_core::links::ScreenView)
+        }
+    }
+
+    let mut h = Harness::new();
+    let tid = "peer-a/rs-wall/t1";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+    h.wall.terminal_resized(tid, 48, 28);
+    h.wall.run(format!("wall.frame {tid}"));
+    h.wall.tick(1.0, 100.0);
+    h.wall.drain_effects();
+
+    // Build a 48x28 screen with "hello world" at row 5, cols 10..21.
+    let mut screen = Screen::new(48, 28);
+    for (i, ch) in "hello world".chars().enumerate() {
+        screen.cells[5 * 48 + 10 + i] = Cell {
+            content: ch as u32,
+            ..Cell::BLANK
+        };
+    }
+    let lookup = LinkedScreenLookup {
+        id: tid.to_owned(),
+        screen,
+        link_url: "https://example.com/scaled".into(),
+        link_row: 5,
+        link_col_start: 10,
+        link_col_end: 21,
+    };
+
+    let geom = h.wall.model().geometry();
+    let entry = h.wall.model().terminal(tid).unwrap().clone();
+    let expected_fit = (127.0_f64 / 48.0).min(40.0 / 28.0);
+    assert!((entry.fit_ratio() - expected_fit).abs() < 1e-9);
+    let rscale = entry.render_scale();
+    let origin = entry.cell_origin(geom);
+
+    let cell_center_world = |col: u32, row: u32| {
+        Point::new(
+            origin.x + (f64::from(col) + 0.5) * geom.stride.x * rscale,
+            origin.y - (f64::from(row) + 0.5) * geom.stride.y * rscale,
+        )
+    };
+    let body = entry.body_rect(geom);
+    // Point inside the right-hand letterbox margin (strictly inside body_rect, past col 48).
+    let letterbox_world = Point::new(body.max_x - 1.0, origin.y - 5.5 * geom.stride.y * rscale);
+    assert!(body.contains(letterbox_world));
+
+    // 1. Direct inverse hit-test checks (both inside scaled grid and in letterbox margin).
+    let hit_cell = entry.world_to_cell(geom, cell_center_world(10, 5));
+    assert_eq!((hit_cell.col, hit_cell.row), (10, 5));
+    assert_eq!(
+        entry.world_to_exact_cell(geom, cell_center_world(10, 5)),
+        Some((5, 10))
+    );
+    let clamped = entry.world_to_cell(geom, letterbox_world);
+    assert_eq!(clamped.col, 47);
+    assert_eq!(clamped.x, 48.0);
+    assert_eq!(entry.world_to_exact_cell(geom, letterbox_world), None);
+
+    // 2. OSC 8 link hover hits at scaled coordinates and returns None in letterbox margin.
+    let link_mods = Mods {
+        meta: h.wall.platform() == wall_core::input::Platform::Mac,
+        ctrl: h.wall.platform() != wall_core::input::Platform::Mac,
+        ..MODS_NONE
+    };
+    let s_link = h.screen_pt(cell_center_world(12, 5));
+    let mv_link = h.ptr(s_link, None, Buttons::NONE, link_mods);
+    h.wall.pointer_move(&mv_link, &lookup);
+    let hovered = h
+        .frame()
+        .terminals
+        .into_iter()
+        .find(|t| t.id == tid)
+        .unwrap()
+        .hovered_link;
+    assert_eq!(
+        hovered.as_ref().map(|l| l.url.as_str()),
+        Some("https://example.com/scaled"),
+        "OSC 8 hover must hit scaled cell (5, 12)"
+    );
+    let s_letterbox = h.screen_pt(letterbox_world);
+    let mv_margin = h.ptr(s_letterbox, None, Buttons::NONE, link_mods);
+    h.wall.pointer_move(&mv_margin, &lookup);
+    let hovered_margin = h
+        .frame()
+        .terminals
+        .into_iter()
+        .find(|t| t.id == tid)
+        .unwrap()
+        .hovered_link;
+    assert_eq!(
+        hovered_margin, None,
+        "OSC 8 hover in letterbox margin must not match last column"
+    );
+
+    // 3. Text selection drag at scaled coordinates selects exact substring "hello".
+    let cell_left_world = |col: u32, row: u32| {
+        Point::new(
+            origin.x + (f64::from(col) + 0.1) * geom.stride.x * rscale,
+            origin.y - (f64::from(row) + 0.5) * geom.stride.y * rscale,
+        )
+    };
+    let s_start = h.screen_pt(cell_left_world(10, 5));
+    let s_end = h.screen_pt(cell_left_world(15, 5));
+    let sel_down = h.ptr(s_start, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let sel_mv = h.ptr(s_end, None, Buttons::LEFT, MODS_NONE);
+    let sel_up = h.ptr(s_end, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_down(&sel_down, &lookup);
+    h.wall.pointer_move(&sel_mv, &lookup);
+    h.wall.pointer_up(&sel_up, &lookup);
+    assert_eq!(
+        h.wall.selection_text(tid, &lookup),
+        "hello",
+        "text selection on scaled non-owner panel must map through 1 / render_scale"
+    );
+
+    // 4. DECSET mouse tracking forwards scaled coordinates clamped to 0..pty_cols, 0..pty_rows.
+    let modes = Modes {
+        mouse: MouseTracking::Normal,
+        ..Modes::default()
+    };
+    h.wall.terminal_modes(tid, modes);
+    h.wall.drain_effects();
+    let s_mouse = h.screen_pt(cell_center_world(12, 5));
+    let m_down = h.ptr(s_mouse, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let m_up = h.ptr(s_mouse, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_down(&m_down, &lookup);
+    h.wall.pointer_up(&m_up, &lookup);
+    let mouse_effs = h.wall.drain_effects();
+    let press = mouse_effs
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::SendMouse { id, event } if id == tid => Some(event),
+            _ => None,
+        })
+        .expect("mouse press emitted");
+    assert!((press.col - 12.5).abs() < 0.25, "got col {}", press.col);
+    assert!((press.row - 5.5).abs() < 0.25, "got row {}", press.row);
+
+    // Mouse press in right letterbox margin clamps cleanly to pty_cols (48.0).
+    let lb_down = h.ptr(s_letterbox, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let lb_up = h.ptr(s_letterbox, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_down(&lb_down, &lookup);
+    h.wall.pointer_up(&lb_up, &lookup);
+    let margin_effs = h.wall.drain_effects();
+    let margin_press = margin_effs
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::SendMouse { id, event } if id == tid => Some(event),
+            _ => None,
+        })
+        .expect("clamped letterbox mouse press emitted");
+    assert_eq!(margin_press.col, 48.0);
+    assert!(margin_press.row >= 0.0 && margin_press.row <= 28.0);
+
+    // 5. Larger foreign PTY scaled down (`fit_ratio < 1.0`): 160x48 inside 80x24 box.
+    let t2 = "peer-a/rs-wall/t2";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(PanelRole::Attach));
+    h.wall.terminal_resized(t2, 160, 48);
+    let e2 = h.wall.model().terminal(t2).unwrap();
+    assert!((e2.fit_ratio() - 0.5).abs() < 1e-9);
+    let o2 = e2.cell_origin(geom);
+    let p2 = Point::new(
+        o2.x + 100.5 * geom.stride.x * e2.render_scale(),
+        o2.y - 30.5 * geom.stride.y * e2.render_scale(),
+    );
+    assert_eq!(e2.world_to_exact_cell(geom, p2), Some((30, 100)));
+}
+
+#[test]
+fn take_release_verbs_and_symmetric_two_step_border_drag_confirm() {
+    use wall_core::conn::{PanelOwnerInfo, PanelRole};
+
+    let mut h = Harness::new();
+    let tid = "peer-a/rs-wall/t1";
+    let handset = PanelOwnerInfo {
+        conn: 4,
+        client: "rmuxai-input/handset".into(),
+        transient: true,
+    };
+
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+    // Foreign take shrunk PTY to 48x28 while durable box stays 127x40.
+    h.wall.terminal_resized(tid, 48, 28);
+    h.wall.run(format!("wall.frame {tid}"));
+    h.wall.tick(1.0, 100.0);
+    h.wall.drain_effects();
+
+    // 1. Vacant Attach panel: border drag starts from durable 127x40 and takes seamlessly
+    //    via `if_vacant: true` without any confirm prompt.
+    let rect = h.wall.model().terminal_rect(tid).unwrap();
+    let right_mid = Point::new(rect.max_x, 0.5 * (rect.min_y + rect.max_y));
+    let from_s = h.screen_pt(right_mid);
+    let to_s = h.screen_pt(Point::new(right_mid.x + 10.0, right_mid.y));
+    let lookup = wall_core::wall::screen_lookup(|_| None);
+    let drag_down = h.ptr(from_s, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let drag_mv = h.ptr(to_s, None, Buttons::LEFT, MODS_NONE);
+    let drag_up = h.ptr(to_s, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_down(&drag_down, &lookup);
+    h.wall.pointer_move(&drag_mv, &lookup);
+    h.wall.pointer_up(&drag_up, &lookup);
+    let vacant_drag_effs = h.wall.drain_effects();
+    let (drag_cols, drag_rows) = vacant_drag_effs
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            WallEffect::TakeTerminal {
+                id,
+                cols,
+                rows,
+                if_vacant: true,
+                transient: false,
+            } if id == tid => Some((*cols, *rows)),
+            _ => None,
+        })
+        .expect("vacant border drag must emit TakeTerminal(if_vacant=true)");
+    assert!(
+        drag_cols > 127,
+        "border drag must measure from durable box 127x40, not foreign pty 48x28 (got {drag_cols}x{drag_rows})"
+    );
+    assert!(h.frame().resize_confirm.is_none());
+
+    // Simulate a wire race where handset owned it: `terminal_take_refused` opens the exact
+    // same 2-step confirm prompt for the dragged size!
+    assert!(h.wall.terminal_take_refused(tid, Some(handset.clone())));
+    let race_confirm = h.frame().resize_confirm.expect("race confirm prompt");
+    assert_eq!(race_confirm.terminal_id, tid);
+    assert_eq!(
+        (race_confirm.cols, race_confirm.rows),
+        (drag_cols, drag_rows)
+    );
+    assert_eq!(race_confirm.prompt, "Owned by handset · Take & resize?");
+
+    // Escape dismisses the confirm prompt without sending any wire effect.
+    let esc = KeyEvent {
+        key: "Escape".into(),
+        code: "Escape".into(),
+        text: None,
+        mods: MODS_NONE,
+        repeat: false,
+        pressed: true,
+    };
+    let _ = h.wall.key(&esc, &lookup);
+    assert!(h.frame().resize_confirm.is_none());
+    let esc_effs = h.wall.drain_effects();
+    assert!(
+        !esc_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::TakeTerminal { .. }
+                | WallEffect::ResizeTerminal { .. }
+                | WallEffect::SendKey { .. }
+        )),
+        "Escape cancelling confirm must emit no wire effects: {esc_effs:?}"
+    );
+
+    // 2. Actively owned Attach panel (`owner = Some(handset)`):
+    //    - `terminal.take` without `--force` refuses cleanly without stealing.
+    let refused = h.wall.run(format!("terminal.take {tid}"));
+    assert!(
+        refused.is_err(),
+        "expected refusal without --force: {}",
+        refused.text
+    );
+    assert!(refused.text.contains("handset"));
+    let refused_effs = h.wall.drain_effects();
+    assert!(
+        !refused_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::TakeTerminal { .. } | WallEffect::ResizeTerminal { .. }
+        )),
+        "refused terminal.take without --force must emit no take/resize effect: {refused_effs:?}"
+    );
+
+    //    - `terminal.take --force` (or badge click `wall.take_terminal(tid, true)`) takes at
+    //      durable_cols x durable_rows (127x40) with `if_vacant: false`.
+    let forced = h.wall.take_terminal(tid, true);
+    assert!(!forced.is_err(), "{}", forced.text);
+    let take_effs = h.wall.drain_effects();
+    assert!(
+        take_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::TakeTerminal {
+                id,
+                cols: 127,
+                rows: 40,
+                if_vacant: false,
+                transient: false,
+            } if id == tid
+        )),
+        "forced terminal.take must take durable 127x40 with if_vacant=false: {take_effs:?}"
+    );
+
+    //    - Border drag on actively owned panel emits ZERO TakeTerminal and opens 2-step confirm!
+    let drag_down2 = h.ptr(from_s, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    let drag_mv2 = h.ptr(to_s, None, Buttons::LEFT, MODS_NONE);
+    let drag_up2 = h.ptr(to_s, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_down(&drag_down2, &lookup);
+    h.wall.pointer_move(&drag_mv2, &lookup);
+    h.wall.pointer_up(&drag_up2, &lookup);
+    let blocked_effs = h.wall.drain_effects();
+    assert!(
+        !blocked_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::TakeTerminal { .. } | WallEffect::ResizeTerminal { .. })),
+        "dragging an actively owned non-owner border must prompt before sending TakeTerminal: {blocked_effs:?}"
+    );
+    let frame_confirm = h.frame();
+    let confirm = frame_confirm
+        .resize_confirm
+        .as_ref()
+        .expect("active owner drag must open resize_confirm");
+    assert_eq!(confirm.prompt, "Owned by handset · Take & resize?");
+    assert_eq!(confirm.cols, drag_cols);
+    let tf_confirm = frame_confirm
+        .terminals
+        .iter()
+        .find(|t| t.id == tid)
+        .unwrap();
+    assert_eq!(tf_confirm.resize_confirm.as_ref(), Some(confirm));
+
+    //    - Confirming `confirm_resize_take` clears the prompt and emits `TakeTerminal(if_vacant=false)`.
+    let ok_confirm = h.wall.confirm_resize_take(tid);
+    assert!(!ok_confirm.is_err(), "{}", ok_confirm.text);
+    assert!(h.frame().resize_confirm.is_none());
+    let confirmed_effs = h.wall.drain_effects();
+    assert!(
+        confirmed_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::TakeTerminal {
+                id,
+                cols,
+                rows,
+                if_vacant: false,
+                transient: false,
+            } if id == tid && *cols == drag_cols && *rows == drag_rows
+        )),
+        "confirming resize_take must emit TakeTerminal(if_vacant=false): {confirmed_effs:?}"
+    );
+
+    //    - Daemon confirms Role::Own + EVENT size(drag_cols, drag_rows): durable & pty sync!
+    assert!(h.wall.terminal_role(tid, PanelRole::Own));
+    h.wall.terminal_resized(tid, drag_cols, drag_rows);
+    let owned = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(owned.durable_size(), (drag_cols, drag_rows));
+    assert_eq!(owned.pty_size(), (drag_cols, drag_rows));
+    assert!((owned.fit_ratio() - 1.0).abs() < 1e-9);
+
+    // 3. `terminal.release` emits ReleaseTerminal without closing the panel, and is idempotent
+    //    once demoted to Attach.
+    let rel = h.wall.release_ownership(tid);
+    assert!(!rel.is_err(), "{}", rel.text);
+    let rel_effs = h.wall.drain_effects();
+    assert!(
+        rel_effs
+            .iter()
+            .any(|e| matches!(e, WallEffect::ReleaseTerminal { id } if id == tid)),
+        "terminal.release on Own panel must emit ReleaseTerminal: {rel_effs:?}"
+    );
+    assert!(h.wall.model().terminal(tid).is_some());
+    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    h.wall.drain_effects();
+    let rel_again = h.wall.run(format!("terminal.release {tid}"));
+    assert!(!rel_again.is_err(), "{}", rel_again.text);
+    assert!(
+        !h.wall
+            .drain_effects()
+            .iter()
+            .any(|e| matches!(e, WallEffect::ReleaseTerminal { .. })),
+        "terminal.release on already-Attach panel must be a no-op"
+    );
+}
+
+#[test]
+fn fullscreen_exit_after_mid_fullscreen_demotion_restores_durable_box_without_stealing_pty() {
+    use wall_core::conn::PanelRole;
+
+    let mut h = Harness::new();
+    let tid = "t1";
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(tid, 100, 30));
+    h.wall.drain_effects();
+
+    let fs_reply = h.wall.run("wall.fullscreen on t1");
+    assert!(!fs_reply.is_err(), "{}", fs_reply.text);
+    let fs_asks = h.wall.drain_effects();
+    let (fs_cols, fs_rows) = fs_asks
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::ResizeTerminal { id, cols, rows, .. } if id == tid => Some((*cols, *rows)),
+            _ => None,
+        })
+        .expect("entering fullscreen resizes Own terminal");
+    h.wall.terminal_resized(tid, fs_cols, fs_rows);
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (100, 30)
+    );
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().box_size(),
+        (fs_cols, fs_rows)
+    );
+
+    // Mid-fullscreen, another device takes ownership at 48x28.
+    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    h.wall.terminal_resized(tid, 48, 28);
+    h.wall.drain_effects();
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (48, 28));
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().box_size(),
+        (fs_cols, fs_rows)
+    );
+
+    // Exiting fullscreen restores box_size to durable 100x30 with zero ResizeTerminal/TakeTerminal!
+    let off_reply = h.wall.run("wall.fullscreen off");
+    assert!(!off_reply.is_err(), "{}", off_reply.text);
+    let exit_effs = h.wall.drain_effects();
+    assert!(
+        !exit_effs.iter().any(|e| matches!(
+            e,
+            WallEffect::ResizeTerminal { .. } | WallEffect::TakeTerminal { .. }
+        )),
+        "exiting fullscreen on demoted Attach panel must never steal PTY: {exit_effs:?}"
+    );
+    let after = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after.durable_size(), (100, 30));
+    assert_eq!(after.box_size(), (100, 30));
+    assert_eq!(after.pty_size(), (48, 28));
 }

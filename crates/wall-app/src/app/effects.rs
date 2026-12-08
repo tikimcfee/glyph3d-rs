@@ -343,6 +343,27 @@ impl App {
                         rows.min(u32::from(u16::MAX)) as u16,
                         take,
                     ),
+                    WallEffect::TakeTerminal {
+                        id,
+                        cols,
+                        rows,
+                        if_vacant,
+                        transient,
+                    } => {
+                        sessions.take(
+                            &id,
+                            term_session::TakeOptions {
+                                size: Some((
+                                    cols.min(u32::from(u16::MAX)) as u16,
+                                    rows.min(u32::from(u16::MAX)) as u16,
+                                )),
+                                if_vacant,
+                                transient,
+                                lease: None,
+                                recall: false,
+                            },
+                        );
+                    }
                     WallEffect::SendKey { id, key } => {
                         if key.action != wall_core::keymap::TerminalKeyAction::Release {
                             if let Some(screen) = sessions.screen(&id) {

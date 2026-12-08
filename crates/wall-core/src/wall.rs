@@ -51,7 +51,10 @@ use crate::commands::{
     WallSnapshot as CmdWallSnapshot,
 };
 use crate::config::{AgentSide, GroupLayout, WallConfig, WALL_CONFIG_KEYS};
-use crate::conn::{PanelConnState, PanelRole};
+use crate::conn::{
+    PanelConnState, PanelOwnerBadge, PanelOwnerInfo, PanelRole, PanelWriterInfo,
+    ResizeRejectReason, ResizeTakeConfirm,
+};
 use crate::dock::{dock_layout, DockLayout, DockSide, DockState, PanelSize};
 use crate::fullscreen::{
     dock_state_from_store, EnterOptions, FullscreenArea, FullscreenConfig, FullscreenHost,
@@ -73,15 +76,16 @@ use crate::layout::{
 use crate::links::{is_allowed_url_scheme, link_at_cell, HoveredLink, ScreenView};
 use crate::menu::{self, ContextDecision, ContextEvent, MenuTarget, TerminalPart, Verdict};
 use crate::model::{
-    CellGeometry, LandedAs, MemoryStorage, OpenMenu, SplitAxis, TerminalEntry, TerminalSpec,
-    WallEffect, WallModel, WallSnapshot, EDGE_GRAB_PX, FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
+    CellGeometry, LandedAs, MemoryStorage, OpenMenu, ResizeAnswer, SplitAxis, TerminalEntry,
+    TerminalSpec, UserResizeOutcome, WallEffect, WallModel, WallSnapshot, EDGE_GRAB_PX,
+    FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
 };
 use crate::mouse::MouseTracking;
 use crate::names::{self, NamedTerminal, NamesFrame, TitleBarModel, WallNames, GROUP_HEADER_STYLE};
 use crate::pointer::{
-    cell_at_point, CanvasHit, CellPoint, CursorIcon, DropPreview,
-    FullscreenState as PointerFullscreenState, PointerConfig, PointerEvent, PointerHost,
-    SelectionMode, SplitEdge, TerminalMouseEvent, WallPointer, WheelEvent, ZoomKeys, DRAG_SLOP_PX,
+    CanvasHit, CellPoint, CursorIcon, DropPreview, FullscreenState as PointerFullscreenState,
+    PointerConfig, PointerEvent, PointerHost, SelectionMode, SplitEdge, TerminalMouseEvent,
+    WallPointer, WheelEvent, ZoomKeys, DRAG_SLOP_PX,
 };
 use crate::router::{CommandInput, CommandMeta, CommandReply, CommandRouter, RegisterMeta};
 use crate::selection::TerminalSelection;
@@ -289,12 +293,18 @@ pub struct TerminalAppeared {
     pub id: String,
     pub cols: u32,
     pub rows: u32,
+    /// Optional durable canvas box size when distinct from the initial live PTY grid.
+    pub durable_size: Option<(u32, u32)>,
     pub title: String,
     pub modes: Modes,
     /// Initial connection lifecycle state (defaults to [`PanelConnState::Live`]).
     pub conn_state: PanelConnState,
     /// Subscription ownership role (defaults to [`PanelRole::Own`]).
     pub role: PanelRole,
+    /// Initial active PTY owner from `g3d-termd` 1.9 (`None` when vacant/unknown).
+    pub owner: Option<PanelOwnerInfo>,
+    /// Initial most recent interactive writer from `g3d-termd` 1.9.
+    pub last_writer: Option<PanelWriterInfo>,
     /// `false` for a newly spawned terminal (consumes a pending spawn/split and
     /// lands focused + framed); `true` for a pre-existing session adopted on
     /// connect or restart (restores its saved spot and fullscreen state).
@@ -308,10 +318,13 @@ impl TerminalAppeared {
             id: id.into(),
             cols,
             rows,
+            durable_size: None,
             title: String::new(),
             modes: Modes::default(),
             conn_state: PanelConnState::default(),
             role: PanelRole::Own,
+            owner: None,
+            last_writer: None,
             adopted: false,
         }
     }
@@ -322,6 +335,11 @@ impl TerminalAppeared {
             adopted: true,
             ..Self::new(id, cols, rows)
         }
+    }
+
+    pub fn with_durable_size(mut self, cols: u32, rows: u32) -> Self {
+        self.durable_size = Some((cols, rows));
+        self
     }
 
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
@@ -341,6 +359,16 @@ impl TerminalAppeared {
 
     pub fn with_role(mut self, role: PanelRole) -> Self {
         self.role = role;
+        self
+    }
+
+    pub fn with_owner(mut self, owner: Option<PanelOwnerInfo>) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    pub fn with_last_writer(mut self, last_writer: Option<PanelWriterInfo>) -> Self {
+        self.last_writer = last_writer;
         self
     }
 }
@@ -456,11 +484,28 @@ pub struct TerminalFrame {
     pub id: String,
     /// Top-left corner of cell `(0, 0)` in world units (+X right, +Y up).
     pub cell_origin: Point,
-    /// World-space rectangle of the terminal's body panel (cells + padding).
+    /// World-space rectangle of the terminal's body panel (visual box cells + padding).
     pub body_rect: Rect,
+    /// Live PTY columns (`pty_cols`).
     pub cols: u32,
+    /// Live PTY rows (`pty_rows`).
     pub rows: u32,
+    /// Live PTY columns (same as `cols`, named explicitly for multi-viewer callers).
+    pub pty_cols: u32,
+    /// Live PTY rows (same as `rows`, named explicitly for multi-viewer callers).
+    pub pty_rows: u32,
+    /// Durable canvas box columns (canvas footprint & `wall-history`).
+    pub durable_cols: u32,
+    /// Durable canvas box rows (canvas footprint & `wall-history`).
+    pub durable_rows: u32,
+    /// Active visual panel box columns (`durable_cols` on canvas, fullscreen width in fullscreen).
+    pub box_cols: u32,
+    /// Active visual panel box rows (`durable_rows` on canvas, fullscreen height in fullscreen).
+    pub box_rows: u32,
+    /// Per-terminal user scale factor (`1.0` default).
     pub scale: f64,
+    /// Uniform scale ratio fitting `(pty_cols, pty_rows)` inside `(box_cols, box_rows)`.
+    pub fit_ratio: f64,
     pub z: f64,
     pub focused: bool,
     pub hovered: bool,
@@ -476,6 +521,24 @@ pub struct TerminalFrame {
     pub conn_state: PanelConnState,
     /// Subscription ownership role (`Own`, `Attach`, `Watch`).
     pub role: PanelRole,
+    /// Active PTY owner metadata from `g3d-termd` 1.9 (`None` when vacant/unknown).
+    pub owner: Option<PanelOwnerInfo>,
+    /// Most recent interactive writer metadata from `g3d-termd` 1.9.
+    pub last_writer: Option<PanelWriterInfo>,
+    /// Active 2-step `"Owned by <device> · Take & resize?"` prompt targeting this panel, if any.
+    pub resize_confirm: Option<ResizeTakeConfirm>,
+}
+
+impl TerminalFrame {
+    /// Effective per-terminal render scale (`scale * fit_ratio`) applied to the live PTY grid.
+    pub fn render_scale(&self) -> f64 {
+        self.scale * self.fit_ratio
+    }
+
+    /// Whether the live PTY grid differs from the visual panel box and renders scaled/letterboxed.
+    pub const fn is_letterboxed(&self) -> bool {
+        self.pty_cols != self.box_cols || self.pty_rows != self.box_rows
+    }
 }
 
 /// One terminal title bar in world space.
@@ -493,6 +556,13 @@ pub struct TitleBarFrame {
     pub agent_status: Option<AgentStatus>,
     /// Per-panel connection lifecycle state (`Live`, `Reconnecting`, `Lost`, `Ended`).
     pub conn_state: PanelConnState,
+    /// Subscription ownership role (`Own`, `Attach`, `Watch`).
+    pub role: PanelRole,
+    /// Active PTY owner metadata from `g3d-termd` 1.9 (`None` when vacant/unknown).
+    pub owner: Option<PanelOwnerInfo>,
+    /// Compact non-owner ownership badge (`"48×28 · device"` / `"127×40 · shared"`), present
+    /// when `conn_state.is_live() && role != PanelRole::Own`.
+    pub owner_badge: Option<PanelOwnerBadge>,
     /// `false` when the terminal's name has been handed off to its map label.
     pub text_visible: bool,
     pub text_left: f64,
@@ -699,6 +769,8 @@ pub struct WallFrame {
     pub tie_marks: Vec<TieMarkFrame>,
     /// The tie line being drawn, if one is.
     pub tie_line: Option<TieLineFrame>,
+    /// Active 2-step `"Owned by <device> · Take & resize?"` prompt, if any.
+    pub resize_confirm: Option<ResizeTakeConfirm>,
 }
 
 /// The graph as drawn this frame ([`WallFrame::graph_edges`] and the rest).
@@ -956,8 +1028,8 @@ impl WallHost for GroupsBridge<'_> {
         Some(TerminalGeometry {
             position: entry.position,
             rect: entry.body_rect(geom),
-            cols: entry.cols,
-            rows: entry.rows,
+            cols: entry.box_cols,
+            rows: entry.box_rows,
             cell_stride: Point::new(geom.stride.x * entry.scale, geom.stride.y * entry.scale),
         })
     }
@@ -1115,8 +1187,8 @@ impl FullscreenHost for FullscreenBridge<'_> {
         let entry = self.model.terminal(id)?;
         let geom = self.model.geometry();
         Some(FullscreenTerminal {
-            cols: entry.cols,
-            rows: entry.rows,
+            cols: entry.box_cols,
+            rows: entry.box_rows,
             position: entry.position,
             cell_stride: Point::new(geom.stride.x * entry.scale, geom.stride.y * entry.scale),
         })
@@ -1257,8 +1329,8 @@ impl FullscreenHost for ReadFullscreenView<'_> {
         let entry = self.model.terminal(id)?;
         let geom = self.model.geometry();
         Some(FullscreenTerminal {
-            cols: entry.cols,
-            rows: entry.rows,
+            cols: entry.box_cols,
+            rows: entry.box_rows,
             position: entry.position,
             cell_stride: Point::new(geom.stride.x * entry.scale, geom.stride.y * entry.scale),
         })
@@ -1389,8 +1461,8 @@ impl WallHost for ReadGroupsView<'_> {
         Some(TerminalGeometry {
             position: entry.position,
             rect: entry.body_rect(geom),
-            cols: entry.cols,
-            rows: entry.rows,
+            cols: entry.box_cols,
+            rows: entry.box_rows,
             cell_stride: Point::new(geom.stride.x * entry.scale, geom.stride.y * entry.scale),
         })
     }
@@ -1854,21 +1926,37 @@ impl WallCore {
         };
         let out = f(&mut self.fullscreen, &mut bridge);
         let relayout_gids = bridge.relayout_gids;
+        let now_in_fs: HashSet<String> = if self.fullscreen.active() {
+            self.fullscreen
+                .elevated_ids(&self.read_fs_view())
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // Carry any unanswered canvas resize ask into `durable_sizes` for
         // terminals that just entered fullscreen, so fullscreen's refit resize
         // neither drops the pending canvas ask nor replaces it.
-        if self.fullscreen.active() && !pre_pending.is_empty() {
-            let now_in_fs = self.fullscreen.elevated_ids(&self.read_fs_view());
-            for id in now_in_fs {
-                if !was_in_fs.contains(&id) {
-                    if let Some(size) = pre_pending.get(&id).copied() {
-                        self.durable_sizes.insert(id, size);
+        if !pre_pending.is_empty() {
+            for id in &now_in_fs {
+                if !was_in_fs.contains(id) {
+                    if let Some(size) = pre_pending.get(id).copied() {
+                        self.durable_sizes.insert(id.clone(), size);
                     }
                 }
             }
         }
         if !relayout_gids.is_empty() {
             self.flush_cross_effects(false, relayout_gids);
+        }
+        // Any non-owner terminal leaving fullscreen (e.g. one demoted to Attach while in
+        // fullscreen) restores its visual panel box back to its durable canvas footprint without
+        // emitting a ResizeTerminal to steal the PTY. (`Own` terminals are restored above via
+        // `fs.exit` / `flush_cross_effects` so their PTY resize is emitted.)
+        for id in &was_in_fs {
+            if !now_in_fs.contains(id) && self.model.terminal(id).is_some_and(|t| !t.is_owner()) {
+                self.model.restore_box_to_durable(id);
+            }
         }
         out
     }
@@ -2185,19 +2273,7 @@ impl WallCore {
         let entry = self.model.terminal(id)?;
         let geom = self.model.geometry();
         let world = self.model.camera().to_world(Point::new(screen_x, screen_y));
-        let origin = entry.cell_origin(geom);
-        let scale = entry.scale.max(1e-9);
-        // `cell_at_point` places row 0's vertical centre at local_y = 0, whereas
-        // `cell_origin` sits at row 0's top edge (+stride.y * 0.5 above centre).
-        let local_x = (world.x - origin.x) / scale;
-        let local_y = (world.y - origin.y) / scale + geom.stride.y * 0.5;
-        Some(cell_at_point(
-            entry.cols,
-            entry.rows,
-            geom.stride,
-            local_x,
-            local_y,
-        ))
+        Some(entry.world_to_cell(geom, world))
     }
 
     fn hit(&self, point: Point) -> Option<CanvasHit> {
@@ -2755,13 +2831,18 @@ impl WallCore {
             .model
             .flow_anchor_id()
             .and_then(|aid| self.frame_target(aid));
+        let durable_size = info.durable_size.unwrap_or((info.cols, info.rows));
+        let non_owner_live = !info.role.is_owner() && info.conn_state.is_live();
         let spec = TerminalSpec {
             id: id.clone(),
             cols: info.cols,
             rows: info.rows,
+            durable_size: info.durable_size,
             shell_title: info.title,
             conn_state: info.conn_state,
             role: info.role,
+            owner: info.owner,
+            last_writer: info.last_writer,
         };
         self.model.mount_terminal_with_taken(
             spec,
@@ -2771,6 +2852,13 @@ impl WallCore {
             Some(&taken_rects),
             anchor_ft,
         );
+        if non_owner_live {
+            self.model.push_effect(WallEffect::SetViewport {
+                id: id.clone(),
+                cols: durable_size.0,
+                rows: durable_size.1,
+            });
+        }
         self.names.attach(&id);
         let word_chars = self.model.config().selection_word_chars.clone();
         self.selections
@@ -2879,59 +2967,73 @@ impl WallCore {
         LandedAs::Canvas
     }
 
-    fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) -> bool {
-        // Only an answer to the wall's own canvas ask moves the durable size the
-        // history keeps; another viewer's take and fullscreen refits do not
-        // (multiview SPEC §3.2). termd may round or clamp an ask, so a size
-        // within a cell or two of the newest canvas ask answers it; any other
-        // size while a canvas ask is out is another viewer's, and the wall's
-        // ask stays the durable size.
-        let newest_ask = self.model.pending_canvas_resize(id);
-        let answers_an_ask = newest_ask.is_some_and(|(c, r)| {
-            self.model.canvas_resize_asked(id, cols, rows)
-                || (c.abs_diff(cols) <= ASK_ROUNDING_CELLS
-                    && r.abs_diff(rows) <= ASK_ROUNDING_CELLS)
-        });
-        let answers_take_ask = self.model.terminal(id).is_some_and(TerminalEntry::is_owner)
-            && self.model.pending_take_resize(id).is_some_and(|(c, r)| {
-                c.abs_diff(cols) <= ASK_ROUNDING_CELLS && r.abs_diff(rows) <= ASK_ROUNDING_CELLS
-            });
-        if answers_take_ask {
-            self.model.take_pending_take_resize(id);
-        }
-        let in_fullscreen =
-            self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
-        // A late answer to an older ask: the newer ask is on its way, and
-        // taking this one would undo it with nothing left to ask again.
-        if !self.model.take_resize_answer(id, cols, rows) {
-            return false;
-        }
-        let prev = self.model.terminal(id).map(|t| (t.cols, t.rows));
-        if !self.model.set_terminal_size_raw(id, cols, rows) {
-            return false;
-        }
-        if !in_fullscreen {
-            if answers_an_ask || answers_take_ask {
-                self.durable_sizes.insert(id.to_owned(), (cols, rows));
-            } else if let Some(ask) = newest_ask {
-                self.durable_sizes.insert(id.to_owned(), ask);
+    fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) -> ResizeOutcome {
+        let answer = self.model.take_resize_answer(id, cols, rows);
+        match answer {
+            ResizeAnswer::StaleAsk => ResizeOutcome::Ignored,
+            ResizeAnswer::MatchedNewest {
+                fullscreen,
+                from_take,
+            } => {
+                let prev_pty = self.model.terminal(id).map(|t| (t.cols, t.rows));
+                let currently_in_fs =
+                    self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
+                let ok = if fullscreen || currently_in_fs {
+                    if currently_in_fs
+                        || self
+                            .model
+                            .terminal(id)
+                            .is_some_and(|t| t.durable_size() == (cols, rows))
+                    {
+                        self.model.set_terminal_fullscreen_size_raw(id, cols, rows)
+                    } else {
+                        // A late fullscreen resize answer after fullscreen already exited:
+                        // keep the canvas box at durable size and update live PTY only.
+                        self.model.set_terminal_pty_size_raw(id, cols, rows)
+                    }
+                } else {
+                    self.model.set_terminal_size_raw(id, cols, rows)
+                };
+                if !ok {
+                    return ResizeOutcome::Ignored;
+                }
+                if !fullscreen && !currently_in_fs {
+                    self.durable_sizes.insert(id.to_owned(), (cols, rows));
+                }
+                if prev_pty != Some((cols, rows)) {
+                    self.clear_text_selection(id);
+                }
+                if currently_in_fs {
+                    self.with_fullscreen(|fs, host| {
+                        fs.refit(host);
+                    });
+                } else if !fullscreen {
+                    let owned = id.to_owned();
+                    let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+                }
+                self.apply_z_order();
+                self.model.notify_changed();
+                if !fullscreen && !currently_in_fs && from_take {
+                    ResizeOutcome::ConfirmedTake
+                } else {
+                    ResizeOutcome::Matched
+                }
+            }
+            ResizeAnswer::Unsolicited => {
+                // Foreign / unsolicited resize (e.g. another device took ownership at 48x28):
+                // update live PTY size ONLY; keep durable box intact with zero group relayout
+                // and zero `wall-history` step.
+                let prev_pty = self.model.terminal(id).map(|t| (t.cols, t.rows));
+                if !self.model.set_terminal_pty_size_raw(id, cols, rows) {
+                    return ResizeOutcome::Ignored;
+                }
+                if prev_pty != Some((cols, rows)) {
+                    self.clear_text_selection(id);
+                }
+                self.model.notify_changed();
+                ResizeOutcome::Unsolicited
             }
         }
-        if prev != Some((cols, rows)) {
-            self.clear_text_selection(id);
-        }
-        let in_fs = self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
-        if in_fs {
-            self.with_fullscreen(|fs, host| {
-                fs.refit(host);
-            });
-        } else {
-            let owned = id.to_owned();
-            let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
-        }
-        self.apply_z_order();
-        self.model.notify_changed();
-        !in_fullscreen && answers_take_ask
     }
 
     fn terminal_screen_filled(
@@ -3048,7 +3150,22 @@ impl WallCore {
                     );
                 }
             }
-        } else if !was_live && self.model.terminal(id).is_some_and(TerminalEntry::is_owner) {
+        } else if !was_live {
+            if let Some(entry) = self.model.terminal(id) {
+                if !entry.is_owner() {
+                    let (cols, rows) = entry.durable_size();
+                    self.model.push_effect(WallEffect::SetViewport {
+                        id: id.to_owned(),
+                        cols,
+                        rows,
+                    });
+                }
+            }
+        }
+        if !leaving_live
+            && !was_live
+            && self.model.terminal(id).is_some_and(TerminalEntry::is_owner)
+        {
             // Returning to `Live` as PTY owner: reapply any fullscreen fit, split relayout, or
             // deferred canvas resize that was suppressed while this panel was non-`Live`.
             let in_fs = self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
@@ -3099,7 +3216,141 @@ impl WallCore {
     }
 
     fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
-        self.model.set_terminal_role(id, role)
+        let changed = self.model.set_terminal_role(id, role);
+        if changed && !role.is_owner() {
+            if let Some(entry) = self.model.terminal(id) {
+                if entry.is_live() {
+                    let (cols, rows) = entry.durable_size();
+                    self.model.push_effect(WallEffect::SetViewport {
+                        id: id.to_owned(),
+                        cols,
+                        rows,
+                    });
+                }
+            }
+        }
+        changed
+    }
+
+    fn terminal_owner(&mut self, id: &str, owner: Option<PanelOwnerInfo>) -> bool {
+        self.model.set_terminal_owner(id, owner)
+    }
+
+    fn terminal_writer(&mut self, id: &str, writer: Option<PanelWriterInfo>) -> bool {
+        self.model.set_terminal_writer(id, writer)
+    }
+
+    fn terminal_resize_rejected(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
+        self.model.reject_terminal_resize(id, reason)
+    }
+
+    fn take_terminal(&mut self, id: &str, force: bool, explicit_if_vacant: bool) -> CommandReply {
+        let Some(entry) = self.model.terminal(id) else {
+            return CommandReply::err(format!("no terminal '{id}'"));
+        };
+        if !entry.is_live() {
+            return CommandReply::err(format!("terminal '{id}' is not live"));
+        }
+        if entry.role == PanelRole::Watch {
+            return CommandReply::err(format!("terminal '{id}' is read-only (watch)"));
+        }
+        let (durable_cols, durable_rows) = entry.durable_size();
+        if entry.is_owner() {
+            let pty = entry.pty_size();
+            self.model.cancel_resize_take(Some(id));
+            if pty != (durable_cols, durable_rows) {
+                self.model
+                    .push_user_resize_with_force(id, durable_cols, durable_rows, true);
+            }
+            return CommandReply::ok(
+                format!("already own {id}"),
+                Some(json!({
+                    "id": id,
+                    "already_owner": true,
+                    "cols": durable_cols,
+                    "rows": durable_rows,
+                })),
+            );
+        }
+        if !force && !explicit_if_vacant {
+            if let Some(owner) = entry.owner.clone() {
+                let label = owner.display_label();
+                let who = if label.is_empty() {
+                    "another viewer"
+                } else {
+                    label
+                };
+                return CommandReply::err(format!(
+                    "terminal '{id}' is owned by {who}; pass --force to take"
+                ));
+            }
+        }
+        let if_vacant = !force;
+        let _ = self.model.push_take_durable(id, if_vacant);
+        CommandReply::ok(
+            format!("taking {id} at {durable_cols}x{durable_rows}"),
+            Some(json!({
+                "id": id,
+                "cols": durable_cols,
+                "rows": durable_rows,
+                "if_vacant": if_vacant,
+                "forced": force,
+            })),
+        )
+    }
+
+    fn release_ownership(&mut self, id: &str) -> CommandReply {
+        let Some(entry) = self.model.terminal(id) else {
+            return CommandReply::err(format!("no terminal '{id}'"));
+        };
+        if !entry.is_live() {
+            return CommandReply::err(format!("terminal '{id}' is not live"));
+        }
+        if !entry.is_owner() {
+            return CommandReply::ok(
+                format!("terminal '{id}' is already not owned"),
+                Some(json!({ "id": id, "already_attached": true })),
+            );
+        }
+        self.model.clear_pending_resizes(id);
+        self.model.cancel_resize_take(Some(id));
+        self.model
+            .push_effect(WallEffect::ReleaseTerminal { id: id.to_owned() });
+        self.model.notify_changed();
+        CommandReply::ok(format!("releasing {id}"), Some(json!({ "id": id })))
+    }
+
+    fn confirm_resize_take(&mut self, id: &str) -> CommandReply {
+        let Some(confirm) = self
+            .model
+            .pending_resize_confirm()
+            .filter(|c| c.terminal_id == id)
+            .cloned()
+        else {
+            return CommandReply::err(format!("no pending resize confirmation for '{id}'"));
+        };
+        match self.model.push_user_resize_with_force(
+            &confirm.terminal_id,
+            confirm.cols,
+            confirm.rows,
+            true,
+        ) {
+            UserResizeOutcome::Sent | UserResizeOutcome::Deferred => CommandReply::ok(
+                format!(
+                    "taking and resizing {} to {}x{}",
+                    confirm.terminal_id, confirm.cols, confirm.rows
+                ),
+                Some(json!({
+                    "id": confirm.terminal_id,
+                    "cols": confirm.cols,
+                    "rows": confirm.rows,
+                    "confirmed": true,
+                })),
+            ),
+            UserResizeOutcome::ConfirmRequired(_) | UserResizeOutcome::Ignored => {
+                CommandReply::err(format!("could not resize '{id}'"))
+            }
+        }
     }
 
     /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
@@ -3436,14 +3687,7 @@ impl WallCore {
         let entry = self.model.terminal(id)?;
         let geom = self.model.geometry();
         let world = self.model.camera().to_world(Point::new(screen_x, screen_y));
-        let origin = entry.cell_origin(geom);
-        let scale = entry.scale.max(1e-9);
-        let cx = (world.x - origin.x) / (scale * geom.stride.x.max(1e-9));
-        let cy = (origin.y - world.y) / (scale * geom.stride.y.max(1e-9));
-        if cx < 0.0 || cy < 0.0 || cx >= f64::from(entry.cols) || cy >= f64::from(entry.rows) {
-            return None;
-        }
-        Some((cy.floor() as usize, cx.floor() as usize))
+        entry.world_to_exact_cell(geom, world)
     }
 
     fn link_at_screen_point(
@@ -3857,13 +4101,25 @@ impl WallCore {
                         let dur = self.model.config().close_hold_ms.max(1e-6);
                         ((self.now_ms - h.started_ms) / dur).clamp(0.0, 1.0)
                     });
+                let resize_confirm = self
+                    .model
+                    .pending_resize_confirm()
+                    .filter(|c| c.terminal_id == *id)
+                    .cloned();
                 Some(TerminalFrame {
                     id: id.clone(),
                     cell_origin: entry.cell_origin(geom),
                     body_rect: entry.body_rect(geom),
                     cols: entry.cols,
                     rows: entry.rows,
+                    pty_cols: entry.cols,
+                    pty_rows: entry.rows,
+                    durable_cols: entry.durable_cols,
+                    durable_rows: entry.durable_rows,
+                    box_cols: entry.box_cols,
+                    box_rows: entry.box_rows,
                     scale: entry.scale,
+                    fit_ratio: entry.fit_ratio(),
                     z: entry.z,
                     focused,
                     hovered,
@@ -3883,6 +4139,9 @@ impl WallCore {
                     close_hold_progress,
                     conn_state: entry.conn_state.clone(),
                     role: entry.role,
+                    owner: entry.owner.clone(),
+                    last_writer: entry.last_writer.clone(),
+                    resize_confirm,
                 })
             })
             .collect();
@@ -3897,12 +4156,19 @@ impl WallCore {
             let Some(layout) = bar.layout else {
                 continue;
             };
-            let (z, conn_state) = self
-                .model
-                .terminal(&bar.id)
-                .map_or((0.0, PanelConnState::default()), |t| {
-                    (t.z, t.conn_state.clone())
-                });
+            let (z, conn_state, role, owner, owner_badge) = self.model.terminal(&bar.id).map_or(
+                (0.0, PanelConnState::default(), PanelRole::Own, None, None),
+                |t| {
+                    let badge = PanelOwnerBadge::for_panel(
+                        t.is_live(),
+                        t.role,
+                        t.cols,
+                        t.rows,
+                        t.owner.as_ref(),
+                    );
+                    (t.z, t.conn_state.clone(), t.role, t.owner.clone(), badge)
+                },
+            );
             let (fill_color, text_color) = self.names.bar(&bar.id).map_or(
                 (
                     names::TERMINAL_BAR_STYLE.fill_idle,
@@ -3922,6 +4188,9 @@ impl WallCore {
                 attached_agent,
                 agent_status,
                 conn_state,
+                role,
+                owner,
+                owner_badge,
                 text_visible: bar.name_visible,
                 text_left: layout.text_left,
                 text_height: layout.line_height,
@@ -4126,6 +4395,7 @@ impl WallCore {
             clips,
             tie_marks,
             tie_line,
+            resize_confirm: self.model.pending_resize_confirm().cloned(),
         }
     }
 
@@ -6221,21 +6491,30 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
         "terminal.resize",
         RegisterMeta {
             description: "Request a terminal resize in character cells",
-            usage: "<id> <cols> <rows>",
+            usage: "<id> <cols> <rows> [--force]",
             returns: "",
         },
         |args, core, _meta| {
-            let Some(id) = args.first().filter(|s| !s.is_empty()) else {
+            let mut force = false;
+            let mut pos = Vec::new();
+            for arg in args {
+                if arg == "--force" {
+                    force = true;
+                } else {
+                    pos.push(arg.as_str());
+                }
+            }
+            let Some(id) = pos.first().copied().filter(|s| !s.is_empty()) else {
                 return Ok(CommandReply::err("name a terminal"));
             };
             if core.model.terminal(id).is_none() {
                 return Ok(CommandReply::err(format!("no terminal '{id}'")));
             }
-            let cols: u32 = match args.get(1).and_then(|s| s.parse().ok()) {
+            let cols: u32 = match pos.get(1).and_then(|s| s.parse().ok()) {
                 Some(c) if c >= 1 => c,
                 _ => return Ok(CommandReply::err("cols must be a positive integer")),
             };
-            let rows: u32 = match args.get(2).and_then(|s| s.parse().ok()) {
+            let rows: u32 = match pos.get(2).and_then(|s| s.parse().ok()) {
                 Some(r) if r >= 1 => r,
                 _ => return Ok(CommandReply::err("rows must be a positive integer")),
             };
@@ -6245,12 +6524,80 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                     Some(json!({ "id": id, "ignored": true })),
                 ));
             }
-            core.model.push_user_resize(id, cols, rows);
-            core.model.notify_changed();
-            Ok(CommandReply::ok(
-                format!("resized {id} to {cols}x{rows}"),
-                Some(json!({ "id": id, "cols": cols, "rows": rows })),
-            ))
+            match core
+                .model
+                .push_user_resize_with_force(id, cols, rows, force)
+            {
+                UserResizeOutcome::ConfirmRequired(confirm) => Ok(CommandReply::ok(
+                    confirm.prompt.clone(),
+                    Some(json!({
+                        "id": id,
+                        "cols": cols,
+                        "rows": rows,
+                        "confirm_required": true,
+                        "prompt": confirm.prompt,
+                        "owner": confirm.owner,
+                    })),
+                )),
+                UserResizeOutcome::Ignored => Ok(CommandReply::ok(
+                    format!("ignored resize for {id}"),
+                    Some(json!({ "id": id, "ignored": true })),
+                )),
+                UserResizeOutcome::Sent | UserResizeOutcome::Deferred => {
+                    core.model.notify_changed();
+                    Ok(CommandReply::ok(
+                        format!("resized {id} to {cols}x{rows}"),
+                        Some(json!({ "id": id, "cols": cols, "rows": rows })),
+                    ))
+                }
+            }
+        },
+    );
+
+    router.register(
+        "terminal.take",
+        RegisterMeta {
+            description: "Take durable PTY ownership of a terminal at its durable box size",
+            usage: "[id] [--force] [--if-vacant]",
+            returns: "",
+        },
+        |args, core, _meta| {
+            let mut force = false;
+            let mut explicit_if_vacant = false;
+            let mut target: Option<String> = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--force" => force = true,
+                    "--if-vacant" => explicit_if_vacant = true,
+                    s if !s.is_empty() && target.is_none() => target = Some(arg.clone()),
+                    _ => {}
+                }
+            }
+            let target = target.or_else(|| core.model.focused_id().map(str::to_owned));
+            let Some(id) = target else {
+                return Ok(CommandReply::err("name a terminal"));
+            };
+            Ok(core.take_terminal(&id, force, explicit_if_vacant))
+        },
+    );
+
+    router.register(
+        "terminal.release",
+        RegisterMeta {
+            description: "Release PTY ownership of a terminal in-place without closing it",
+            usage: "[id]",
+            returns: "",
+        },
+        |args, core, _meta| {
+            let target = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| core.model.focused_id().map(str::to_owned));
+            let Some(id) = target else {
+                return Ok(CommandReply::err("name a terminal"));
+            };
+            Ok(core.release_ownership(&id))
         },
     );
 
@@ -6597,7 +6944,7 @@ impl PointerHost for PointerBridge<'_, '_> {
             .context
             .model
             .terminal(id)
-            .map(|t| GridSize::new(t.cols, t.rows))
+            .map(|t| GridSize::new(t.box_cols, t.box_rows))
     }
 
     fn terminal_stride(&self, id: &str) -> Option<Point> {
@@ -7167,7 +7514,10 @@ impl WallCore {
     /// shows. A fullscreen member keeps the size it had on the canvas (its
     /// fullscreen size is the fullscreen's, not a layout step).
     fn durable_size(&self, id: &str) -> (u32, u32) {
-        let shown = self.model.terminal(id).map_or((0, 0), |t| (t.cols, t.rows));
+        let entry_durable = self
+            .model
+            .terminal(id)
+            .map_or((0, 0), TerminalEntry::durable_size);
         let in_fullscreen =
             self.fullscreen.active() && self.fullscreen.has(&self.read_fs_view(), id);
         let pending = (!in_fullscreen)
@@ -7175,7 +7525,7 @@ impl WallCore {
             .flatten();
         pending
             .or_else(|| self.durable_sizes.get(id).copied())
-            .unwrap_or(shown)
+            .unwrap_or(entry_durable)
     }
 
     /// Hand the layout to the history as the state after `what`, made by
@@ -7636,9 +7986,18 @@ enum Source<'a> {
     Agent(&'a str),
 }
 
-/// How far termd's answer may be from the wall's ask and still answer it
-/// (rounding, a minimum or maximum size).
-const ASK_ROUNDING_CELLS: u32 = 2;
+/// Result of applying an incoming `EVENT size` in [`WallCore::terminal_resized`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeOutcome {
+    /// Confirmed an explicit non-owner `take+resize` request (`Source::Input` history step).
+    ConfirmedTake,
+    /// Confirmed our own `Own` resize or fullscreen fit/restore (`Source::System("termd")`).
+    Matched,
+    /// Foreign / unsolicited PTY resize: updated `pty_size` only (zero history / zero relayout).
+    Unsolicited,
+    /// Stale answer or unknown terminal: ignored completely.
+    Ignored,
+}
 
 // ── Public Wall composition root ─────────────────────────────────────────────
 
@@ -8227,6 +8586,13 @@ impl Wall {
                     release_close_hold: true,
                 };
             }
+            if self.router.context.model.cancel_resize_take(None) {
+                return KeyDecision::Chord {
+                    command: None,
+                    blur_field: false,
+                    release_close_hold: true,
+                };
+            }
         }
 
         let decision = {
@@ -8403,7 +8769,8 @@ impl Wall {
 
     /// Notify the wall that a terminal has appeared (either spawned or adopted).
     pub fn terminal_appeared(&mut self, info: TerminalAppeared) -> LandedAs {
-        let (id, size) = (info.id.clone(), (info.cols, info.rows));
+        let id = info.id.clone();
+        let size = info.durable_size.unwrap_or((info.cols, info.rows));
         let landed = self.router.context.terminal_appeared(info);
         self.router.context.durable_sizes.entry(id).or_insert(size);
         self.sync_pointer_flags();
@@ -8417,16 +8784,20 @@ impl Wall {
 
     /// Notify the wall that terminal `id`'s grid size changed (`EVENT size` / `Repaint`).
     pub fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) {
-        let confirmed_take = self.router.context.terminal_resized(id, cols, rows);
+        let outcome = self.router.context.terminal_resized(id, cols, rows);
         self.sync_pointer_flags();
-        if confirmed_take {
-            self.router
-                .context
-                .record_layout("terminal.resize", Source::Input);
-        } else {
-            self.router
-                .context
-                .record_layout("termd answered a size", Source::System("termd"));
+        match outcome {
+            ResizeOutcome::ConfirmedTake => {
+                self.router
+                    .context
+                    .record_layout("terminal.resize", Source::Input);
+            }
+            ResizeOutcome::Matched => {
+                self.router
+                    .context
+                    .record_layout("termd answered a size", Source::System("termd"));
+            }
+            ResizeOutcome::Unsolicited | ResizeOutcome::Ignored => {}
         }
     }
 
@@ -8478,6 +8849,58 @@ impl Wall {
     /// by `termd` (`News::Role`).
     pub fn terminal_role(&mut self, id: &str, role: PanelRole) -> bool {
         self.router.context.terminal_role(id, role)
+    }
+
+    /// Update terminal `id`'s active PTY owner metadata (`EVENT owner` / `News::Owner`).
+    pub fn terminal_owner(&mut self, id: &str, owner: Option<PanelOwnerInfo>) -> bool {
+        self.router.context.terminal_owner(id, owner)
+    }
+
+    /// Update terminal `id`'s most recent interactive writer metadata (`EVENT writer` / `News::Writer`).
+    pub fn terminal_writer(&mut self, id: &str, writer: Option<PanelWriterInfo>) -> bool {
+        self.router.context.terminal_writer(id, writer)
+    }
+
+    /// Notify the wall that a `take` (`if_vacant: true`) request on `id` was refused as actively
+    /// owned (`News::TakeRefused`), clearing pending resize asks and opening the symmetric
+    /// `"Owned by <device> · Take & resize?"` confirmation when an owner is reported.
+    pub fn terminal_take_refused(&mut self, id: &str, owner: Option<PanelOwnerInfo>) -> bool {
+        self.router
+            .context
+            .terminal_resize_rejected(id, ResizeRejectReason::Owned(owner))
+    }
+
+    /// Notify the wall that a resize or `if_vacant` take request on `id` was rejected by
+    /// `termd` (`not_owner`, `too_large`, `owned`, or `read_only`), immediately clearing pending
+    /// `resize_asks[id]`.
+    pub fn terminal_resize_rejected(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
+        self.router.context.terminal_resize_rejected(id, reason)
+    }
+
+    /// Take durable PTY ownership of terminal `id` at its durable box size (`terminal.take`).
+    /// Pass `force = true` for explicit UI Take clicks (badge click) or `--force`.
+    pub fn take_terminal(&mut self, id: &str, force: bool) -> CommandReply {
+        if force {
+            self.run(["terminal.take", id, "--force"])
+        } else {
+            self.run(["terminal.take", id])
+        }
+    }
+
+    /// Release PTY ownership of terminal `id` in-place without closing it (`terminal.release`).
+    pub fn release_ownership(&mut self, id: &str) -> CommandReply {
+        self.run(["terminal.release", id])
+    }
+
+    /// Confirm an active 2-step `"Owned by <device> · Take & resize?"` prompt for terminal `id`,
+    /// emitting `TakeTerminal { if_vacant: false }` at the dragged `(cols, rows)`.
+    pub fn confirm_resize_take(&mut self, id: &str) -> CommandReply {
+        self.router.context.confirm_resize_take(id)
+    }
+
+    /// Cancel an active 2-step resize-take confirmation prompt (`None` cancels any terminal).
+    pub fn cancel_resize_take(&mut self, id: Option<&str>) -> bool {
+        self.router.context.model.cancel_resize_take(id)
     }
 
     /// Dismiss a non-live (`Ended` or `Lost`) terminal card without sending `kill`, recording
