@@ -9,8 +9,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,10 +38,122 @@ fn require_termd_bin() -> Option<PathBuf> {
     }
 }
 
+/// Event-driven guardian that tears down a scratch `g3d-termd` namespace if the test process
+/// exits abruptly (e.g. `SIGKILL`, OOM, or `nextest` killing the test's process group).
+///
+/// The guardian runs in its own session (`setsid`) blocked on a single `read()` from a private
+/// pipe (zero timers, zero polling while the test is alive). Normal [`ScratchDaemon::drop`]
+/// writes `"ok\n"` and waits for the guardian to exit cleanly; abrupt death closes the write end
+/// (bare EOF), immediately waking the guardian to `SIGTERM` (escalating to `SIGKILL`) the holder
+/// recorded in `<sock>.lock` and remove the `/tmp/g3d-*` scratch directory.
+struct ParentDeathGuard {
+    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+}
+
+const DEATH_GUARD_SCRIPT: &str = r#"
+dir=$1
+sock=$2
+lock="$sock.lock"
+status=""
+IFS= read -r status || true
+[ "$status" = "ok" ] && exit 0
+read_pid() {
+    [ -f "$lock" ] || return 1
+    p=$(tr -cd '0-9' < "$lock" 2>/dev/null || true)
+    [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null || return 1
+    printf '%s\n' "$p"
+}
+stop_pid() {
+    p=$1
+    kill -TERM "$p" 2>/dev/null || return 0
+    i=0
+    while [ "$i" -lt 250 ]; do
+        kill -0 "$p" 2>/dev/null || return 0
+        sleep 0.02
+        i=$((i + 1))
+    done
+    kill -KILL "$p" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 50 ]; do
+        kill -0 "$p" 2>/dev/null || return 0
+        sleep 0.02
+        i=$((i + 1))
+    done
+}
+last=""
+for _ in 1 2 3; do
+    pid=$(read_pid || true)
+    if [ -n "$pid" ] && [ "$pid" != "$last" ]; then
+        stop_pid "$pid"
+        last="$pid"
+    else
+        break
+    fi
+done
+case "$dir" in
+    /tmp/g3d-*) rm -rf "$dir" 2>/dev/null || true ;;
+esac
+"#;
+
+extern "C" {
+    fn setsid() -> std::ffi::c_int;
+    fn setpgid(pid: std::ffi::c_int, pgid: std::ffi::c_int) -> std::ffi::c_int;
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+const SIGKILL_NUM: std::ffi::c_int = 9;
+
+impl ParentDeathGuard {
+    fn spawn(dir: &Path, sock: &Path) -> Self {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(DEATH_GUARD_SCRIPT)
+            .arg("g3d-scratch-guard")
+            .arg(dir)
+            .arg(sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid(2)` is async-signal-safe (POSIX) and puts the guardian in its own
+        // session/process group so killing the test's process group still delivers pipe EOF.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .expect("spawn scratch daemon parent-death guard");
+        let stdin = child.stdin.take();
+        Self {
+            stdin,
+            child: Some(child),
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"ok\n");
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ParentDeathGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 struct ScratchDaemon {
     dir: PathBuf,
     ns: String,
     bin: PathBuf,
+    guard: ParentDeathGuard,
 }
 
 impl ScratchDaemon {
@@ -65,7 +178,13 @@ impl ScratchDaemon {
             "scratch socket {} exceeds 100 bytes",
             sock.display()
         );
-        Self { dir, ns, bin }
+        let guard = ParentDeathGuard::spawn(&dir, &sock);
+        Self {
+            dir,
+            ns,
+            bin,
+            guard,
+        }
     }
 
     fn target(&self) -> Target {
@@ -129,6 +248,7 @@ impl Drop for ScratchDaemon {
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+        self.guard.disarm();
     }
 }
 
@@ -1193,4 +1313,185 @@ fn target_namespace_honours_g3d_termd_dir_env_in_subprocess() {
         cols: None,
         rows: None,
     };
+}
+
+/// Regression test (`t123`): if a test process (or its entire process group, as when `nextest`
+/// kills a timed-out test) is `SIGKILL`ed so `ScratchDaemon::drop` never runs, the event-driven
+/// pipe-EOF guardian still stops the `g3d-termd` holder (and its terminal children) and removes
+/// the scratch directory.
+#[test]
+fn scratch_daemon_exits_when_test_process_is_sigkilled() {
+    const READY_ENV: &str = "TERMD_SIGKILL_VICTIM_READY";
+
+    if let Ok(ready_path) = std::env::var(READY_ENV) {
+        let Some(bin) = require_termd_bin() else {
+            return;
+        };
+        let scratch = ScratchDaemon::new("victim", bin);
+        let client = scratch.start_client(Box::new(|| {}));
+        client
+            .create(&fast_create(
+                "t-victim",
+                80,
+                24,
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    "printf 'VICTIM_PID=%s:VICTIM_UP\\n' \"$$\"; exec sleep 300",
+                ],
+            ))
+            .expect("create terminal inside victim scratch daemon");
+        let sub = client
+            .subscribe("t-victim", Role::Own, Some((80, 24)), 0)
+            .expect("subscribe to victim terminal");
+        let raw = collect_output_until(&client, sub.handle, b":VICTIM_UP", Duration::from_secs(5));
+        let text = String::from_utf8_lossy(&raw);
+        let term_pid: u32 = text
+            .split("VICTIM_PID=")
+            .nth(1)
+            .and_then(|rest| rest.split(":VICTIM_UP").next())
+            .and_then(|s| s.trim().parse().ok())
+            .expect("parse victim terminal pid");
+        let sock = scratch.dir.join(format!("termd-{}.sock", scratch.ns));
+        let holder = holder_pid(&sock).expect("victim lock file holds holder pid");
+        let tmp = format!("{ready_path}.tmp");
+        std::fs::write(
+            &tmp,
+            format!(
+                "{}\n{}\n{holder}\n{term_pid}\n",
+                scratch.dir.display(),
+                scratch.ns
+            ),
+        )
+        .expect("write victim ready file");
+        std::fs::rename(&tmp, &ready_path).expect("publish victim ready file");
+        loop {
+            std::thread::park();
+        }
+    }
+
+    if require_termd_bin().is_none() {
+        return;
+    }
+    let idx = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let ready_path = PathBuf::from(format!(
+        "/tmp/g3d-victim-ready-{}-{idx}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&ready_path);
+
+    let current_test_exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(current_test_exe);
+    cmd.args([
+        "--exact",
+        "scratch_daemon_exits_when_test_process_is_sigkilled",
+        "--nocapture",
+    ])
+    .env(READY_ENV, &ready_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    // Put the victim in its own process group so we can kill the entire process group with
+    // SIGKILL (mirroring `cargo nextest` timeout/Ctrl-C teardown).
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe (POSIX).
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut victim = cmd.spawn().expect("spawn sigkill victim test subprocess");
+    let victim_pid = victim.id() as std::ffi::c_int;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ready_text = loop {
+        if let Ok(text) = std::fs::read_to_string(&ready_path) {
+            break text;
+        }
+        if let Some(status) = victim.try_wait().expect("poll victim") {
+            let mut err = String::new();
+            if let Some(mut pipe) = victim.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
+            }
+            let _ = std::fs::remove_file(&ready_path);
+            panic!("victim exited prematurely ({status}): {err}");
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: killing the child process group this test started.
+            unsafe {
+                let _ = kill(-victim_pid, SIGKILL_NUM);
+            }
+            let _ = victim.wait();
+            let _ = std::fs::remove_file(&ready_path);
+            panic!("timed out waiting for sigkill victim to start scratch daemon");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&ready_path);
+
+    let mut lines = ready_text.lines();
+    let dir = PathBuf::from(lines.next().expect("victim dir line"));
+    let ns = lines.next().expect("victim ns line").to_string();
+    let holder: u32 = lines
+        .next()
+        .expect("victim holder pid line")
+        .parse()
+        .expect("parse holder pid");
+    let term_pid: u32 = lines
+        .next()
+        .expect("victim terminal pid line")
+        .parse()
+        .expect("parse term pid");
+    let sock = dir.join(format!("termd-{ns}.sock"));
+
+    assert!(
+        process_exists(holder) && process_exists(term_pid) && sock.exists(),
+        "expected live victim holder={holder} term={term_pid} sock={}",
+        sock.display()
+    );
+
+    // Kill the victim's entire process group with SIGKILL so `ScratchDaemon::drop` never runs.
+    // SAFETY: `-victim_pid` is the process group created by `setpgid(0, 0)` in our child.
+    let rc = unsafe { kill(-victim_pid, SIGKILL_NUM) };
+    assert_eq!(rc, 0, "kill(-pgid, SIGKILL) failed");
+    let status = victim.wait().expect("wait for sigkilled victim");
+    assert_eq!(
+        status.signal(),
+        Some(SIGKILL_NUM),
+        "victim must die by SIGKILL (got {status})"
+    );
+
+    // Event-driven pipe-EOF guardian must tear down the holder, terminal child, socket, and dir.
+    let cleanup_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < cleanup_deadline
+        && (process_exists(holder) || process_exists(term_pid) || sock.exists() || dir.exists())
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let holder_alive = process_exists(holder);
+    let term_alive = process_exists(term_pid);
+    let sock_left = sock.exists();
+    let dir_left = dir.exists();
+    if holder_alive || term_alive || dir_left {
+        // Best-effort safety cleanup so a failing assertion never leaves processes behind.
+        if holder_alive {
+            // SAFETY: signaling the holder pid created by this test's victim.
+            unsafe {
+                let _ = kill(holder as std::ffi::c_int, SIGKILL_NUM);
+            }
+        }
+        if term_alive {
+            // SAFETY: signaling the terminal pid created by this test's victim.
+            unsafe {
+                let _ = kill(term_pid as std::ffi::c_int, SIGKILL_NUM);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        !holder_alive && !term_alive && !sock_left && !dir_left,
+        "scratch daemon leaked after SIGKILL: holder_alive={holder_alive} (pid {holder}) term_alive={term_alive} (pid {term_pid}) sock_left={sock_left} dir_left={dir_left} ({})",
+        dir.display()
+    );
 }
