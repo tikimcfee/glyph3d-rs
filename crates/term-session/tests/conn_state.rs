@@ -9010,6 +9010,41 @@ fn news_filled_reports_vt_errors_and_news_role_carries_wire_reason() {
                                 }),
                             ));
                         }
+                        "bad_utf8_then_drop" => {
+                            seq += 1;
+                            let mut burst =
+                                frame::encode_output(h_term, seq, &[0x80, 0xe2, 0x82, b'Y']);
+                            burst.extend_from_slice(&frame::encode_json(
+                                ty::EVENT,
+                                h_term,
+                                &serde_json::json!({
+                                    "ev": "link", "state": "reconnecting",
+                                    "reason": "host_offline", "host": "peer-a"
+                                }),
+                            ));
+                            let _ = s.write_all(&burst);
+                        }
+                        "reopen_clean" => {
+                            let mut burst = frame::encode_json(
+                                ty::EVENT,
+                                h_term,
+                                &serde_json::json!({
+                                    "ev": "link", "state": "live", "host": "peer-a",
+                                    "ns": "rs-wall", "terminal": "t-vt", "generation": 2
+                                }),
+                            );
+                            burst.extend_from_slice(&frame::encode_repaint(
+                                h_term,
+                                RepaintHead {
+                                    seq: seq + 1,
+                                    cols: 80,
+                                    rows: 24,
+                                    flags: 0,
+                                },
+                                b"POST-RECON-CLEAN",
+                            ));
+                            let _ = s.write_all(&burst);
+                        }
                         "stop" => return,
                         _ => {}
                     }
@@ -9260,6 +9295,77 @@ fn news_filled_reports_vt_errors_and_news_role_carries_wire_reason() {
         }
         saw_same_role_upgrade
     }));
+
+    // 10. A second consecutive `EVENT role { role: "attach", reason: "upgrade" }` with no
+    //     intervening `take` or plain `EVENT role` must also wake and emit `News::Role` immediately.
+    step_tx.send("role_same_upgrade").unwrap();
+    let mut saw_repeat_upgrade = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Attach,
+                reason,
+                ..
+            } = n
+            {
+                if id == rid && reason.as_deref() == Some("upgrade") {
+                    saw_repeat_upgrade = true;
+                }
+            }
+        }
+        saw_repeat_upgrade
+    }));
+
+    // 11. Malformed UTF-8 followed immediately by `EVENT link reconnecting` in the same burst must
+    //     drain `vt_errors == 2` on the leave-live `News::Filled` (never lost or misattributed to
+    //     the clean post-reconnect `REPAINT`).
+    step_tx.send("bad_utf8_then_drop").unwrap();
+    let mut drop_vt_errs = 0u64;
+    let mut saw_reconnecting = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            match n {
+                News::Filled { id, vt_errors, .. } if id == rid => {
+                    drop_vt_errs += vt_errors;
+                }
+                News::ConnState {
+                    id,
+                    state: PanelConnState::Reconnecting { .. },
+                } if id == rid => {
+                    saw_reconnecting = true;
+                }
+                _ => {}
+            }
+        }
+        saw_reconnecting && drop_vt_errs == 2
+    }));
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 5);
+
+    step_tx.send("reopen_clean").unwrap();
+    let mut post_recon_errs = None;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Filled { id, vt_errors, .. } = n {
+                if id == rid {
+                    post_recon_errs = Some(vt_errors);
+                }
+            }
+        }
+        post_recon_errs.is_some()
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("POST-RECON-CLEAN"))
+    }));
+    assert_eq!(
+        post_recon_errs,
+        Some(0),
+        "pre-disconnect vt_errors must not leak into clean post-reconnect REPAINT"
+    );
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 5);
 
     let _ = step_tx.send("stop");
     drop(sessions);

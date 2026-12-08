@@ -2679,16 +2679,18 @@ fn publish_snapshot(
         (changed, Some(vt.cursor_color()))
     } else {
         // Disconnected or remote-ended panels stay completely blank (no ghost text, cursor hidden)
-        // until `REPAINT` returns them to `Live`.
+        // until `REPAINT` returns them to `Live`. Still drain any VT errors parsed before the
+        // leave-live transition so they are never lost on `Ended` or misattributed after reconnect.
         let cleared = std::mem::take(cleared_for_delta);
-        if cleared {
+        let vt_errors = std::mem::take(vt_errors_since_publish);
+        if cleared || vt_errors > 0 {
             fill_scratch.has_fill = true;
             fill_scratch.delta = ScreenFillDelta {
-                resized: true,
+                resized: cleared,
                 scrolled_top: 0,
                 within_margins: false,
                 rewritten_cols: Vec::new(),
-                vt_errors: 0,
+                vt_errors,
             };
         }
         let cursor_color = vt_mutex.lock().expect("vt mutex poisoned").cursor_color();
@@ -2770,13 +2772,14 @@ fn publish_snapshot(
     }
     if let Some((new_role, reason, ev_seq)) = role_override.take() {
         if ev_seq >= slot.meta.role_seq {
+            let prev_seq = slot.meta.role_seq;
             slot.meta.role_seq = ev_seq;
             let prev_role = slot.meta.role;
             if prev_role != new_role {
                 slot.meta.role = new_role;
                 metadata_updated = true;
             }
-            if slot.meta.role_reason != reason {
+            if slot.meta.role_reason != reason || (ev_seq > prev_seq && reason.is_some()) {
                 slot.meta.role_reason = reason;
                 metadata_updated = true;
             }
@@ -4032,5 +4035,115 @@ mod tests {
             assert!(!slot.meta.transient_own);
             assert!(slot.meta.cached_lease.is_none());
         }
+    }
+
+    #[test]
+    fn publish_snapshot_drains_vt_errors_on_screen_cleared_and_bumps_meta_on_repeat_role_reason() {
+        let shared = dummy_shared();
+        {
+            let mut slot = shared.published.lock().unwrap();
+            slot.meta.role = Role::Attach;
+            slot.meta.role_reason = Some("upgrade".into());
+            slot.meta.role_seq = 10;
+            slot.meta.meta_gen = 5;
+        }
+
+        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &Theme::default())));
+        let mut screen = Screen::new(80, 24);
+        let mut fill_scratch = PendingFillDelta::default();
+        let mut osc_title = String::new();
+        let mut prev_vt_title = String::new();
+        let mut view_offset_zeroed = false;
+        let mut bell_delta = 0u64;
+        let mut vt_errors_since_publish = 2u64;
+        let mut owner_override = None;
+        let mut writer_override = None;
+        let mut clear_cached_lease = false;
+        let mut lease_check_gen = None;
+        let mut cleared_for_delta = true;
+        let mut meta_dirty = false;
+        let recon = PanelConnState::Reconnecting {
+            reason: ReconnectReason::HostOffline,
+            host: Some("peer-a".into()),
+        };
+
+        // 1. `screen_cleared == true` with pending `vt_errors_since_publish == 2` must drain
+        //    `vt_errors_since_publish` back to 0 and attach `vt_errors == 2` to `pending_delta`.
+        let mut no_role = None;
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut vt_errors_since_publish,
+            &mut no_role,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &recon,
+            true,
+            true,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        assert_eq!(vt_errors_since_publish, 0);
+        {
+            let mut slot = shared.published.lock().unwrap();
+            let d = slot.pending_delta.take().expect("cleared delta");
+            assert!(d.resized);
+            assert_eq!(d.vt_errors, 2);
+        }
+
+        // 2. Second identical `EVENT role { Attach, Some("upgrade") }` with higher `wire_seq`
+        //    must still bump `meta_gen` and wake so `Sessions::pump` emits the second `News::Role`.
+        let gen_before = shared.published.lock().unwrap().meta.meta_gen;
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        let mut repeat_upgrade = Some((Role::Attach, Some("upgrade".into()), 20u64));
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut vt_errors_since_publish,
+            &mut repeat_upgrade,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &recon,
+            true,
+            true,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &move || woke_cb.store(true, Ordering::Release),
+        );
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.meta.role_seq, 20);
+        assert_eq!(slot.meta.role_reason.as_deref(), Some("upgrade"));
+        assert!(slot.meta.meta_gen > gen_before);
+        assert!(woke.load(Ordering::Acquire));
     }
 }
