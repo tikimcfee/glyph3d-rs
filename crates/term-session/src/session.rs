@@ -1105,22 +1105,46 @@ impl TerminalSession {
     /// (1.9, feature `release`) Gives up ownership synchronously, demoting in place to `attach`
     /// (`lossy`) and clearing any cached transient lease token.
     pub fn release(&mut self, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        let reply = self.hub.termd_handle().release(self.handle, restore)?;
-        {
-            let mut guard = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            guard.meta.role = reply.role;
-            guard.meta.transient_own = false;
-            guard.meta.cached_lease = None;
-            guard.meta.meta_gen += 1;
-            self.meta = guard.meta.clone();
-            self.seen_meta_gen = guard.meta.meta_gen;
-        }
         self.shared.recall_on_live.store(false, Ordering::Release);
-        Ok(reply)
+        match self.hub.termd_handle().release(self.handle, restore) {
+            Ok(reply) => {
+                let mut guard = self
+                    .shared
+                    .published
+                    .lock()
+                    .expect("published mutex poisoned");
+                guard.meta.role = reply.role;
+                guard.meta.transient_own = false;
+                guard.meta.cached_lease = None;
+                guard.meta.meta_gen += 1;
+                self.meta = guard.meta.clone();
+                self.seen_meta_gen = guard.meta.meta_gen;
+                Ok(reply)
+            }
+            Err(err) => {
+                let mut guard = self
+                    .shared
+                    .published
+                    .lock()
+                    .expect("published mutex poisoned");
+                let mut changed = false;
+                if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
+                    guard.meta.transient_own = false;
+                    guard.meta.cached_lease = None;
+                    changed = true;
+                }
+                if err.is_code(code::NOT_OWNER) && guard.meta.role == Role::Own {
+                    guard.meta.role = Role::Attach;
+                    changed = true;
+                }
+                if changed {
+                    guard.meta.meta_gen += 1;
+                    self.meta = guard.meta.clone();
+                    self.seen_meta_gen = guard.meta.meta_gen;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// (1.9, feature `viewport`) Reports advisory viewer dimensions `(cols, rows)` synchronously
@@ -1321,8 +1345,11 @@ impl TerminalSession {
 
     /// Queues an explicit `release` (protocol 1.9) on the background IO worker without blocking
     /// the window thread, immediately clearing any armed lease recall.
+    ///
+    /// Sent even while `Reconnecting` (only skipped once `Ended`/closed) so `mux.sock` clears any
+    /// stored `saved_lease` / `owed_attach` on non-live remote handles before a reconnect recalls.
     pub fn send_release(&self, restore: Option<(u16, u16)>) {
-        if !self.is_live() && !self.is_pending_live() {
+        if self.meta.closed || self.meta.conn_state.is_ended() {
             return;
         }
         self.shared.recall_on_live.store(false, Ordering::Release);
@@ -2781,6 +2808,37 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.resize(handle, cols, rows) {
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
+                    let mut notify = false;
+                    let mut guard = shared.published.lock().expect("published mutex poisoned");
+                    if e.is_code(code::NOT_OWNER) {
+                        if guard.meta.role == Role::Own {
+                            guard.meta.role = Role::Attach;
+                            guard.meta.meta_gen += 1;
+                            notify = true;
+                        }
+                        if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
+                            guard.meta.transient_own = false;
+                            guard.meta.cached_lease = None;
+                            guard.meta.meta_gen += 1;
+                            notify = true;
+                        }
+                    }
+                    if matches!(
+                        e.code(),
+                        Some(code::NOT_OWNER | code::TOO_LARGE | code::READ_ONLY | code::OWNED)
+                    ) {
+                        guard.pending_take_refusals.push(TakeRefusal {
+                            code: e.code().unwrap_or("error").to_owned(),
+                            message: e.to_string(),
+                            owner: e.owner().cloned(),
+                        });
+                        notify = true;
+                    }
+                    drop(guard);
+                    if notify {
+                        shared.has_news.store(true, Ordering::Release);
+                        wake();
+                    }
                 }
             }
             AsyncCmd::View {
@@ -2890,24 +2948,24 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     wake();
                 }
                 Err(e) => {
-                    if e.is_code(code::NOT_OWNER) {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
-                        let mut changed = false;
-                        if guard.meta.role == Role::Own {
-                            guard.meta.role = Role::Attach;
-                            changed = true;
-                        }
-                        if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
-                            guard.meta.transient_own = false;
-                            guard.meta.cached_lease = None;
-                            changed = true;
-                        }
-                        if changed {
-                            guard.meta.meta_gen += 1;
-                            drop(guard);
-                            shared.has_news.store(true, Ordering::Release);
-                            wake();
-                        }
+                    let mut guard = shared.published.lock().expect("published mutex poisoned");
+                    let mut changed = false;
+                    // Explicit release always drops any cached transient lease so neither a local
+                    // bus-restart recall nor a mux release-fail-close can ever re-take it.
+                    if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
+                        guard.meta.transient_own = false;
+                        guard.meta.cached_lease = None;
+                        changed = true;
+                    }
+                    if e.is_code(code::NOT_OWNER) && guard.meta.role == Role::Own {
+                        guard.meta.role = Role::Attach;
+                        changed = true;
+                    }
+                    if changed {
+                        guard.meta.meta_gen += 1;
+                        drop(guard);
+                        shared.has_news.store(true, Ordering::Release);
+                        wake();
                     }
                     log::debug!("terminal {id}: release was refused: {e}");
                 }

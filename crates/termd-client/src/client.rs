@@ -710,20 +710,45 @@ impl TermdHandle {
     /// (1.9, feature `release`) Gives up ownership on `handle` in place, demoting to `attach`
     /// (`lossy`), optionally restoring `restore` (or `pre_lease_size` for a transient lease).
     pub fn release(&self, handle: u32, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        let reply: ReleaseReply = self.request(WireOp::Release {
-            handle,
-            restore: restore.map(|(cols, rows)| Size { cols, rows }),
-        })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        if let Some(tracked) = table.by_handle.get_mut(&handle) {
-            tracked.role = reply.role;
-            if reply.role != Role::Own {
-                tracked.size = None;
+        // Explicit release always drops any cached transient lease on this handle so a subsequent
+        // reconnect never recalls a lease the caller asked to give up (even if the release reply
+        // fails, e.g. mux release-fail-close or `not_owner`).
+        {
+            let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+            if let Some(tracked) = table.by_handle.get_mut(&handle) {
                 tracked.transient = false;
                 tracked.lease = None;
             }
         }
-        Ok(reply)
+        match self.request::<ReleaseReply>(WireOp::Release {
+            handle,
+            restore: restore.map(|(cols, rows)| Size { cols, rows }),
+        }) {
+            Ok(reply) => {
+                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.role = reply.role;
+                    if reply.role != Role::Own {
+                        tracked.size = None;
+                        tracked.transient = false;
+                        tracked.lease = None;
+                    }
+                }
+                Ok(reply)
+            }
+            Err(err) => {
+                if err.is_code(code::NOT_OWNER) {
+                    let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                        tracked.role = Role::Attach;
+                        tracked.size = None;
+                        tracked.transient = false;
+                        tracked.lease = None;
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// (1.9, feature `viewport`) Reports this subscriber's advisory viewport dimensions `(cols,
@@ -745,14 +770,29 @@ impl TermdHandle {
 
     /// Resizes `handle` (requires [`Role::Own`]).
     pub fn resize(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Resize { handle, cols, rows })?;
-        let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-        if let Some(tracked) = table.by_handle.get_mut(&handle) {
-            if tracked.role == Role::Own {
-                tracked.size = Some((cols, rows));
+        match self.request::<EmptyReply>(WireOp::Resize { handle, cols, rows }) {
+            Ok(_) => {
+                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    if tracked.role == Role::Own {
+                        tracked.size = Some((cols, rows));
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if err.is_code(code::NOT_OWNER) {
+                    let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                        tracked.role = Role::Attach;
+                        tracked.size = None;
+                        tracked.transient = false;
+                        tracked.lease = None;
+                    }
+                }
+                Err(err)
             }
         }
-        Ok(())
     }
 
     /// Requests a fresh `REPAINT` frame on `handle` (`mode: "raw"` subscriptions only).
@@ -4309,6 +4349,196 @@ mod tests {
                     reason,
                 } if reason.as_deref() == Some("upgrade") => saw_upgrade_demote = true,
                 _ => {}
+            }
+        }
+        client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_release_and_not_owner_resize_clear_tracked_ownership_and_lease() {
+        let scratch = ScratchDir::new("p19-rel-err");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let w = Welcome {
+                proto: [1, 9],
+                daemon: "mock-mux/1.9".into(),
+                engine: "relay".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec![
+                    "raw".into(),
+                    "take_if_vacant".into(),
+                    "release".into(),
+                    "transient_take".into(),
+                    "lease_recall".into(),
+                ],
+                max_frame: 1 << 20,
+                instance: Some("inst-rel".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+
+            // 1. subscribe -> attach
+            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v1["req"], "ok": true, "handle": 9, "role": "attach",
+                    "seq": 1, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+
+            // 2. transient take -> lease "L-DROP"
+            let f2 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
+            assert_eq!(v2["op"], "take");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v2["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-DROP"
+                }),
+            ))
+            .unwrap();
+
+            // 3. release fails with non-not_owner error (round-4 release-fail-close: emits
+            //    EVENT role attach, then replies with error).
+            let f3 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
+            assert_eq!(v3["op"], "release");
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                9,
+                &serde_json::json!({"ev": "role", "role": "attach"}),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v3["req"], "ok": false,
+                    "error": {"code": "unavailable", "message": "release failed"}
+                }),
+            ))
+            .unwrap();
+
+            // 4. take again, then resize fails with not_owner (no EVENT role attach).
+            let f4 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
+            assert_eq!(v4["op"], "take");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v4["req"], "ok": true, "role": "own",
+                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-NOOWN"
+                }),
+            ))
+            .unwrap();
+
+            let f5 = read_raw_frame(&mut s1, &mut dec).unwrap();
+            let v5: serde_json::Value = serde_json::from_slice(&f5.payload).unwrap();
+            assert_eq!(v5["op"], "resize");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v5["req"], "ok": false,
+                    "error": {"code": "not_owner", "message": "not owner"}
+                }),
+            ))
+            .unwrap();
+
+            // 5. Planned restart in same generation: reconnect must subscribe(attach) and NOT
+            //    attempt any lease recall take because not_owner cleared tracked role/lease.
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "restart"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f6 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v6: serde_json::Value = serde_json::from_slice(&f6.payload).unwrap();
+            assert_eq!(v6["op"], "subscribe");
+            assert_eq!(v6["role"], "attach");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v6["req"], "ok": true, "handle": 9, "role": "attach",
+                    "seq": 2, "cols": 80, "rows": 24
+                }),
+            ))
+            .unwrap();
+            // Next op must be ping (proving zero spurious recall take).
+            let f7 = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let v7: serde_json::Value = serde_json::from_slice(&f7.payload).unwrap();
+            assert_eq!(v7["op"], "ping");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": v7["req"], "ok": true}),
+            ))
+            .unwrap();
+        });
+
+        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
+            .expect("connect");
+        let sub = client
+            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
+            .unwrap();
+        let _ = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        let err = client.release(sub.handle, None).unwrap_err();
+        assert!(err.is_code(code::UNAVAILABLE));
+        let _ = client
+            .take_with(
+                sub.handle,
+                &TakeOptions {
+                    size: Some((48, 20)),
+                    transient: true,
+                    ..TakeOptions::default()
+                },
+            )
+            .unwrap();
+        let err = client.resize(sub.handle, 90, 30).unwrap_err();
+        assert!(err.is_code(code::NOT_OWNER));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("wait reconnect");
+            if matches!(
+                client.events().recv_timeout(rem).unwrap(),
+                Event::Reconnected { .. }
+            ) {
+                break;
             }
         }
         client.ping().unwrap();

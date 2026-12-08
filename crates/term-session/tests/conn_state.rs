@@ -4740,3 +4740,246 @@ fn viewport_unsupported_on_1_8_peer_is_ignored_silently() {
     drop(sessions);
     let _ = server.join();
 }
+
+/// Verifies alignment with `rmuxai` `acd2146` rounds 3–4 mux behavior:
+/// 1. `release` sent while a remote handle is `Reconnecting` still reaches `mux.sock` (canceling
+///    mux's stored `saved_lease`/`owed_attach` and demoting to `Attach` without `cols`/`rows`).
+/// 2. A live `release` failing with a non-`not_owner` error (release-fail-close: mux emits
+///    `EVENT role attach` + error reply) drops `cached_lease` and demotes to `Attach`.
+/// 3. Refused `resize` (`too_large` and `not_owner`) emits `News::TakeRefused` (and demotes
+///    `Role::Attach` on `not_owner`) so `wall-core` immediately clears pending resize asks.
+#[test]
+fn remote_mux_non_live_release_release_fail_close_and_resize_refusals() {
+    let scratch = ScratchDir::new("mux-r4");
+    let primary_sock = scratch.socket("primary.sock");
+    let mux_sock = scratch.socket("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+    let saw_offline_release = Arc::new(AtomicBool::new(false));
+    let saw_offline_release_srv = Arc::clone(&saw_offline_release);
+
+    let mux_server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_1_9(&mut s, "mux-r4", 1, true);
+        let mut take_count = 0u32;
+        let mut release_count = 0u32;
+        let mut resize_count = 0u32;
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap();
+            match v["op"].as_str() {
+                Some("subscribe") => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 1, "role": "attach", "seq": 1, "cols": 100, "rows": 30,
+                            "instance": "r4-inst", "generation": 1
+                        }),
+                    );
+                    send_repaint(&mut s, 1, 100, 30, b"MUX-R4");
+                }
+                Some("take") => {
+                    take_count += 1;
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "role": "own", "cols": 48, "rows": 20,
+                            "transient": true, "generation": 1,
+                            "lease": format!("L-{take_count}")
+                        }),
+                    );
+                    if take_count == 1 {
+                        // Drop handle to Reconnecting right after take #1 so the client tests
+                        // non-live release against a Reconnecting handle.
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            1,
+                            &serde_json::json!({
+                                "ev": "link", "state": "reconnecting",
+                                "reason": "host_offline", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t1"
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("release") => {
+                    release_count += 1;
+                    if release_count == 1 {
+                        // Non-live release reply omits cols/rows (`acd2146`).
+                        saw_offline_release_srv.store(true, Ordering::Release);
+                        send_reply(&mut s, req, serde_json::json!({"role": "attach"}));
+                        // Bring handle back live with fresh REPAINT.
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            1,
+                            &serde_json::json!({
+                                "ev": "link", "state": "live",
+                                "host": "peer-a", "ns": "rs-wall", "terminal": "t1",
+                                "instance": "r4-inst", "generation": 1
+                            }),
+                        ))
+                        .unwrap();
+                        send_repaint(&mut s, 1, 100, 30, b"BACK-LIVE");
+                    } else {
+                        // Round-4 release-fail-close: emits EVENT role attach AND error reply.
+                        s.write_all(&frame::encode_json(
+                            ty::EVENT,
+                            1,
+                            &serde_json::json!({"ev": "role", "role": "attach"}),
+                        ))
+                        .unwrap();
+                        s.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &serde_json::json!({
+                                "req": req, "ok": false,
+                                "error": {"code": "unavailable", "message": "release failed; reopened attach"}
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                }
+                Some("resize") => {
+                    resize_count += 1;
+                    let (code_s, msg) = if resize_count == 1 {
+                        ("too_large", "grid exceeds limit")
+                    } else {
+                        ("not_owner", "another viewer owns this terminal")
+                    };
+                    s.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req, "ok": false,
+                            "error": {"code": code_s, "message": msg}
+                        }),
+                    ))
+                    .unwrap();
+                }
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&primary_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_mux_socket(mux_sock);
+    let tid = "peer-a/rs-wall/t1";
+    let _ = sessions.attach_remote(tid).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(tid)
+            .is_some_and(|s| screen_text(s).contains("MUX-R4"))
+    }));
+
+    // 1. Transient take #1 -> server immediately drops link to Reconnecting.
+    sessions.take(
+        tid,
+        TakeOptions {
+            size: Some((48, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Own)
+            && sessions.cached_lease(tid).is_some()
+            && matches!(
+                sessions.conn_state(tid),
+                Some(PanelConnState::Reconnecting { .. })
+            )
+    }));
+
+    // Explicit release while Reconnecting MUST reach mux, demote to Attach, and clear cached_lease.
+    sessions.release(tid, None);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        saw_offline_release.load(Ordering::Acquire)
+            && sessions.role(tid) == Some(Role::Attach)
+            && sessions.cached_lease(tid).is_none()
+            && sessions
+                .screen(tid)
+                .is_some_and(|s| screen_text(s).contains("BACK-LIVE"))
+    }));
+
+    // 2. Transient take #2 while live, then release-fail-close (EVENT role attach + Err).
+    sessions.take(
+        tid,
+        TakeOptions {
+            size: Some((48, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Own) && sessions.cached_lease(tid).is_some()
+    }));
+    sessions.release(tid, None);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Attach) && sessions.cached_lease(tid).is_none()
+    }));
+
+    // 3. Take #3, then refused resizes (`too_large`, then `not_owner`) emit News::TakeRefused
+    //    and `not_owner` demotes role -> Attach and clears cached_lease.
+    sessions.take(
+        tid,
+        TakeOptions {
+            size: Some((48, 20)),
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.role(tid) == Some(Role::Own)
+    }));
+
+    sessions.resize(tid, 400, 200);
+    let mut saw_too_large = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if matches!(n, News::TakeRefused { ref code, .. } if code == termd_client::code::TOO_LARGE)
+            {
+                saw_too_large = true;
+            }
+        }
+        saw_too_large
+    }));
+    assert_eq!(sessions.role(tid), Some(Role::Own));
+
+    sessions.resize(tid, 90, 30);
+    let mut saw_not_owner = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if matches!(n, News::TakeRefused { ref code, .. } if code == termd_client::code::NOT_OWNER)
+            {
+                saw_not_owner = true;
+            }
+        }
+        saw_not_owner
+            && sessions.role(tid) == Some(Role::Attach)
+            && sessions.cached_lease(tid).is_none()
+    }));
+
+    drop(sessions);
+    let _ = mux_server.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
