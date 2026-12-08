@@ -1633,7 +1633,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.close",
         "<id>",
-        "Kill a terminal — its program in termd — and forget it",
+        "Close a terminal and forget it — detaches remote and agent panels, kills local shells in termd",
         |args, wall| {
             let first_slice = &args[..args.len().min(1)];
             let ids = terminal_ids(wall, first_slice, 1)?;
