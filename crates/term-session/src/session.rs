@@ -111,6 +111,8 @@ pub struct SessionStats {
     pub resizes_sent: u64,
     /// Total explicit `repaint` RPCs actually sent over the wire for this session.
     pub repaints_sent: u64,
+    /// Total malformed UTF-8 and malformed/aborted VT escape sequence errors observed by `Vt`.
+    pub vt_errors: u64,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
@@ -133,6 +135,9 @@ pub struct ScreenFillDelta {
     /// the post-scroll row indices of the published [`Screen`] and trimmed of
     /// trailing `(0, 0)` rows (empty when no cells were rewritten in place).
     pub rewritten_cols: Vec<(u16, u16)>,
+    /// Malformed UTF-8 and malformed/aborted VT escape sequence errors observed
+    /// across all fills accumulated since the previous drain.
+    pub vt_errors: u64,
 }
 
 /// Worker-to-window accumulator for [`ScreenFillDelta`] stored inside [`PublishedSlot`].
@@ -143,11 +148,12 @@ struct PendingFillDelta {
 }
 
 impl PendingFillDelta {
-    fn capture_from_vt(&mut self, d: &glyph_vt::FillDelta) {
+    fn capture_from_vt(&mut self, d: &glyph_vt::FillDelta, vt_errors: u64) {
         self.has_fill = true;
         self.delta.resized = d.resized;
         self.delta.scrolled_top = d.scrolled_top;
         self.delta.within_margins = d.within_margins();
+        self.delta.vt_errors = vt_errors;
         self.delta.rewritten_cols.clear();
         if !d.resized {
             let rw = d.rewritten_cols();
@@ -167,6 +173,7 @@ impl PendingFillDelta {
             self.delta.resized = next.resized;
             self.delta.scrolled_top = next.scrolled_top;
             self.delta.within_margins = next.within_margins;
+            self.delta.vt_errors = next.vt_errors;
             self.delta.rewritten_cols.clear();
             if !next.resized && !next.rewritten_cols.is_empty() {
                 self.delta
@@ -175,6 +182,7 @@ impl PendingFillDelta {
             }
             return;
         }
+        self.delta.vt_errors = self.delta.vt_errors.saturating_add(next.vt_errors);
         if self.delta.resized || next.resized {
             self.delta.resized = true;
             self.delta.scrolled_top = 0;
@@ -261,6 +269,7 @@ struct PublishedMeta {
     scrollback: ScrollbackState,
     bell_total: u64,
     role: Role,
+    role_reason: Option<String>,
     role_seq: u64,
     owner: Option<OwnerInfo>,
     last_writer: Option<WriterInfo>,
@@ -288,6 +297,7 @@ pub(crate) struct SessionShared {
     publishes: AtomicU64,
     resizes_sent: AtomicU64,
     repaints_sent: AtomicU64,
+    vt_errors: AtomicU64,
     /// Set when the window asks for a resize, taken by the session thread: the program's
     /// redraw can reach the session before termd's `size` does, so the redraw hold
     /// ([`crate::coalesce::Coalescer::note_resize`]) starts at the ask.
@@ -581,6 +591,7 @@ impl TerminalSession {
             scrollback: ScrollbackState::default(),
             bell_total: 0,
             role,
+            role_reason: None,
             role_seq: initial_role_seq,
             owner: None,
             last_writer: None,
@@ -606,6 +617,7 @@ impl TerminalSession {
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
+            vt_errors: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
@@ -751,6 +763,16 @@ impl TerminalSession {
     /// Current subscription role (`Own`, `Attach`, or `Watch`).
     pub fn role(&self) -> Role {
         self.meta.role
+    }
+
+    /// Wire reason carried by the most recent authoritative `EVENT role` transition (for example
+    /// `Some("upgrade")`), or `None` when the role came from subscribe or a local RPC.
+    pub fn role_reason(&self) -> Option<&str> {
+        self.meta.role_reason.as_deref()
+    }
+
+    pub(crate) fn role_seq(&self) -> u64 {
+        self.meta.role_seq
     }
 
     /// Current terminal owner reported by `EVENT owner` (protocol 1.9, `None` when vacant or 1.8).
@@ -997,13 +1019,14 @@ impl TerminalSession {
             .map(|(c, m)| (c.as_str(), m.as_str()))
     }
 
-    /// Live byte-parse, screen-publish, and outbound resize/repaint RPC counters.
+    /// Live byte-parse, screen-publish, VT error, and outbound resize/repaint RPC counters.
     pub fn stats(&self) -> SessionStats {
         SessionStats {
             bytes_parsed: self.shared.bytes_parsed.load(Ordering::Relaxed),
             publishes: self.shared.publishes.load(Ordering::Relaxed),
             resizes_sent: self.shared.resizes_sent.load(Ordering::Relaxed),
             repaints_sent: self.shared.repaints_sent.load(Ordering::Relaxed),
+            vt_errors: self.shared.vt_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -1044,6 +1067,7 @@ impl TerminalSession {
         if has_refusals {
             self.last_take_refusals.extend(refusals);
         }
+        let has_fill_delta = fill_delta.is_some();
         if let Some(next) = fill_delta {
             match &mut self.last_fill_delta {
                 Some(existing) => {
@@ -1057,7 +1081,7 @@ impl TerminalSession {
                 None => self.last_fill_delta = Some(next),
             }
         }
-        screen_changed || meta_changed || has_notices || has_refusals
+        screen_changed || meta_changed || has_notices || has_refusals || has_fill_delta
     }
 
     /// Takes the accumulated [`ScreenFillDelta`] from every worker fill drained by [`Self::pump`]
@@ -1164,6 +1188,7 @@ impl TerminalSession {
                 if is_role_reply_current(&termd, self.handle, reply_seq, guard.meta.role_seq) {
                     guard.meta.role_seq = reply_seq;
                     guard.meta.role = reply.role;
+                    guard.meta.role_reason = None;
                     guard.meta.transient_own = false;
                     guard.meta.cached_lease = None;
                     guard.meta.meta_gen += 1;
@@ -1543,6 +1568,7 @@ fn session_worker_loop(
     let mut viewing_scrollback = false;
     let mut view_offset_zeroed = false;
     let mut bell_delta = 0u64;
+    let mut vt_errors_since_publish = 0u64;
     let mut role_override: Option<(Role, Option<String>, u64)> = None;
     let mut owner_override: Option<Option<OwnerInfo>> = None;
     let mut writer_override: Option<Option<WriterInfo>> = None;
@@ -1671,7 +1697,12 @@ fn session_worker_loop(
                                 .synchronized_output();
                             for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                                 let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                                vt.feed(slice);
+                                feed_vt_slice(
+                                    &mut vt,
+                                    slice,
+                                    &mut vt_errors_since_publish,
+                                    &shared,
+                                );
                             }
                             screen_dirty_while_hidden = true;
                             output_since_resize_ask = true;
@@ -1697,7 +1728,7 @@ fn session_worker_loop(
                             .synchronized_output();
                         for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                            vt.feed(slice);
+                            feed_vt_slice(&mut vt, slice, &mut vt_errors_since_publish, &shared);
                         }
                         coalescer.note_output(Instant::now());
                         output_since_resize_ask = true;
@@ -1756,7 +1787,12 @@ fn session_worker_loop(
                                 let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                                 *vt = Vt::new(cols, rows, &theme);
                                 for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
-                                    vt.feed(slice);
+                                    feed_vt_slice(
+                                        &mut vt,
+                                        slice,
+                                        &mut vt_errors_since_publish,
+                                        &shared,
+                                    );
                                 }
                             }
                             skipped_while_hidden = false;
@@ -1796,7 +1832,12 @@ fn session_worker_loop(
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             *vt = Vt::new(cols, rows, &theme);
                             for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
-                                vt.feed(slice);
+                                feed_vt_slice(
+                                    &mut vt,
+                                    slice,
+                                    &mut vt_errors_since_publish,
+                                    &shared,
+                                );
                             }
                         }
                         skipped_while_hidden = false;
@@ -2389,6 +2430,7 @@ fn session_worker_loop(
                     viewing_scrollback,
                     &mut view_offset_zeroed,
                     &mut bell_delta,
+                    &mut vt_errors_since_publish,
                     &mut role_override,
                     &mut owner_override,
                     &mut writer_override,
@@ -2428,6 +2470,7 @@ fn session_worker_loop(
                         viewing_scrollback,
                         &mut view_offset_zeroed,
                         &mut bell_delta,
+                        &mut vt_errors_since_publish,
                         &mut role_override,
                         &mut owner_override,
                         &mut writer_override,
@@ -2566,6 +2609,21 @@ fn vt_text_weight(vt: &Vt) -> usize {
         .count()
 }
 
+#[inline]
+fn feed_vt_slice(
+    vt: &mut Vt,
+    slice: &[u8],
+    vt_errors_since_publish: &mut u64,
+    shared: &SessionShared,
+) {
+    vt.feed(slice);
+    let errs = vt.take_parse_errors();
+    if errs > 0 {
+        *vt_errors_since_publish = vt_errors_since_publish.saturating_add(errs);
+        shared.vt_errors.fetch_add(errs, Ordering::Relaxed);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "borrows worker local state fields cleanly without allocating an intermediate struct per frame"
@@ -2582,6 +2640,7 @@ fn publish_snapshot(
     viewing_scrollback: bool,
     view_offset_zeroed: &mut bool,
     bell_delta: &mut u64,
+    vt_errors_since_publish: &mut u64,
     role_override: &mut Option<(Role, Option<String>, u64)>,
     owner_override: &mut Option<Option<OwnerInfo>>,
     writer_override: &mut Option<Option<WriterInfo>>,
@@ -2604,8 +2663,18 @@ fn publish_snapshot(
     } else if !screen_cleared {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         let changed = vt.fill(working_screen);
+        let vt_errors = std::mem::take(vt_errors_since_publish);
         if changed {
-            fill_scratch.capture_from_vt(vt.last_fill_delta());
+            fill_scratch.capture_from_vt(vt.last_fill_delta(), vt_errors);
+        } else if vt_errors > 0 {
+            fill_scratch.has_fill = true;
+            fill_scratch.delta = ScreenFillDelta {
+                resized: false,
+                scrolled_top: 0,
+                within_margins: false,
+                rewritten_cols: Vec::new(),
+                vt_errors,
+            };
         }
         (changed, Some(vt.cursor_color()))
     } else {
@@ -2619,6 +2688,7 @@ fn publish_snapshot(
                 scrolled_top: 0,
                 within_margins: false,
                 rewritten_cols: Vec::new(),
+                vt_errors: 0,
             };
         }
         let cursor_color = vt_mutex.lock().expect("vt mutex poisoned").cursor_color();
@@ -2698,12 +2768,16 @@ fn publish_snapshot(
         *bell_delta = 0;
         metadata_updated = true;
     }
-    if let Some((new_role, _reason, ev_seq)) = role_override.take() {
+    if let Some((new_role, reason, ev_seq)) = role_override.take() {
         if ev_seq >= slot.meta.role_seq {
             slot.meta.role_seq = ev_seq;
             let prev_role = slot.meta.role;
             if prev_role != new_role {
                 slot.meta.role = new_role;
+                metadata_updated = true;
+            }
+            if slot.meta.role_reason != reason {
+                slot.meta.role_reason = reason;
                 metadata_updated = true;
             }
             if new_role != Role::Own {
@@ -2777,7 +2851,7 @@ fn publish_snapshot(
     *meta_dirty = false;
     drop(slot);
 
-    if screen_changed || copied || metadata_updated {
+    if screen_changed || copied || metadata_updated || fill_scratch.has_fill {
         shared.publishes.fetch_add(1, Ordering::Relaxed);
         shared.has_news.store(true, Ordering::Release);
         wake();
@@ -2827,6 +2901,7 @@ fn apply_release_error(
             let mut changed = meta.cached_lease.take().is_some();
             if meta.role == Role::Own || meta.transient_own {
                 meta.role = Role::Attach;
+                meta.role_reason = None;
                 meta.transient_own = false;
                 changed = true;
             }
@@ -2862,6 +2937,7 @@ fn apply_release_error(
 
 fn apply_take_reply(meta: &mut PublishedMeta, opts: &TakeOptions, reply: &TakeReply) {
     meta.role = reply.role;
+    meta.role_reason = None;
     if reply.role == Role::Own {
         let is_transient = reply.transient.unwrap_or(opts.transient);
         meta.transient_own = is_transient;
@@ -3111,6 +3187,10 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                             if is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq)
                             {
                                 guard.meta.role_seq = reply_seq;
+                                if guard.meta.role_reason.take().is_some() {
+                                    guard.meta.meta_gen += 1;
+                                    notify_window = true;
+                                }
                                 if guard.meta.role != new_role {
                                     guard.meta.role = new_role;
                                     guard.meta.meta_gen += 1;
@@ -3168,6 +3248,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         guard.meta.role_seq = reply_seq;
                         if guard.meta.role == Role::Own {
                             guard.meta.role = Role::Attach;
+                            guard.meta.role_reason = None;
                             guard.meta.meta_gen += 1;
                             notify = true;
                         }
@@ -3349,6 +3430,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         if applied {
                             guard.meta.role_seq = reply_seq;
                             guard.meta.role = reply.role;
+                            guard.meta.role_reason = None;
                             guard.meta.transient_own = false;
                             guard.meta.cached_lease = None;
                             guard.meta.meta_gen += 1;
@@ -3513,6 +3595,7 @@ mod tests {
                     scrollback: ScrollbackState::default(),
                     bell_total: 0,
                     role: Role::Own,
+                    role_reason: None,
                     role_seq: 0,
                     owner: None,
                     last_writer: None,
@@ -3533,6 +3616,7 @@ mod tests {
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
+            vt_errors: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
@@ -3639,6 +3723,7 @@ mod tests {
             scrolled_top,
             within_margins,
             rewritten_cols,
+            vt_errors: 0,
         }
     }
 
@@ -3713,14 +3798,21 @@ mod tests {
         assert!(d.within_margins);
         assert_eq!(d.rewritten_cols, vec![(0, 20); 4]);
 
-        // Resize ORs in either order and clears rewritten_cols.
+        // Resize ORs in either order, clears rewritten_cols, and still sums vt_errors.
         let mut resized = PendingFillDelta::default();
-        resized.merge(&delta(false, 1, false, vec![(1, 5)]), 20, 4);
-        resized.merge(&delta(true, 0, false, Vec::new()), 30, 8);
-        resized.merge(&delta(false, 0, false, vec![(0, 10)]), 30, 8);
+        let mut d1 = delta(false, 1, false, vec![(1, 5)]);
+        d1.vt_errors = 2;
+        let mut d2 = delta(true, 0, false, Vec::new());
+        d2.vt_errors = 3;
+        let mut d3 = delta(false, 0, false, vec![(0, 10)]);
+        d3.vt_errors = 4;
+        resized.merge(&d1, 20, 4);
+        resized.merge(&d2, 30, 8);
+        resized.merge(&d3, 30, 8);
         let d = resized.take().expect("resized");
         assert!(d.resized);
         assert!(d.rewritten_cols.is_empty());
+        assert_eq!(d.vt_errors, 9);
     }
 
     #[test]
@@ -3801,6 +3893,7 @@ mod tests {
         let mut prev_vt_title = String::new();
         let mut view_offset_zeroed = false;
         let mut bell_delta = 0u64;
+        let mut vt_errors_since_publish = 0u64;
         let mut owner_override = None;
         let mut writer_override = None;
         let mut clear_cached_lease = false;
@@ -3827,6 +3920,7 @@ mod tests {
             false,
             &mut view_offset_zeroed,
             &mut bell_delta,
+            &mut vt_errors_since_publish,
             &mut stale_role,
             &mut owner_override,
             &mut writer_override,
@@ -3845,6 +3939,7 @@ mod tests {
         {
             let slot = shared.published.lock().unwrap();
             assert_eq!(slot.meta.role, Role::Own);
+            assert_eq!(slot.meta.role_reason, None);
             assert_eq!(slot.meta.role_seq, 10);
             assert!(slot.meta.transient_own);
             assert_eq!(
@@ -3874,6 +3969,7 @@ mod tests {
             false,
             &mut view_offset_zeroed,
             &mut bell_delta,
+            &mut vt_errors_since_publish,
             &mut same_own,
             &mut owner_override,
             &mut writer_override,
@@ -3912,6 +4008,7 @@ mod tests {
             false,
             &mut view_offset_zeroed,
             &mut bell_delta,
+            &mut vt_errors_since_publish,
             &mut newer_demote,
             &mut owner_override,
             &mut writer_override,
@@ -3930,6 +4027,7 @@ mod tests {
         {
             let slot = shared.published.lock().unwrap();
             assert_eq!(slot.meta.role, Role::Attach);
+            assert_eq!(slot.meta.role_reason.as_deref(), Some("taken"));
             assert_eq!(slot.meta.role_seq, 12);
             assert!(!slot.meta.transient_own);
             assert!(slot.meta.cached_lease.is_none());

@@ -32,6 +32,8 @@ const REJECT_STATE: u8 = 12;
 pub struct Utf8Decoder {
     accumulator: u32,
     state: u8,
+    /// Cumulative count of ill-formed UTF-8 sequences replaced with U+FFFD.
+    pub errors: u64,
 }
 
 impl Utf8Decoder {
@@ -69,6 +71,7 @@ impl Utf8Decoder {
         } else if self.state == REJECT_STATE {
             self.accumulator = 0;
             self.state = ACCEPT_STATE;
+            self.errors = self.errors.saturating_add(1);
             // If we rejected the first byte in a sequence it was consumed,
             // otherwise it was not.
             (Some(0xfffd), initial_state == ACCEPT_STATE)

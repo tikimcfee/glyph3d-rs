@@ -24,6 +24,12 @@ impl Stream {
         }
     }
 
+    /// Cumulative UTF-8 and VT escape sequence parse errors observed by this stream.
+    #[inline]
+    pub fn errors(&self) -> u64 {
+        self.utf8.errors.saturating_add(self.parser.errors)
+    }
+
     pub fn process(&mut self, bytes: &[u8], terminal: &mut Terminal) {
         let mut i = 0;
         let len = bytes.len();

@@ -213,6 +213,7 @@ pub struct Vt {
     last_filled: Option<(usize, u64)>,
     last_delta: FillDelta,
     last_delta_has_rewrites: bool,
+    reported_parse_errors: u64,
 }
 
 impl Vt {
@@ -241,6 +242,7 @@ impl Vt {
                 ..FillDelta::default()
             },
             last_delta_has_rewrites: false,
+            reported_parse_errors: 0,
         }
     }
 
@@ -345,6 +347,22 @@ impl Vt {
     pub fn feed(&mut self, bytes: &[u8]) {
         self.stream.process(bytes, &mut self.terminal);
         self.terminal.outbound.clear();
+    }
+
+    /// Cumulative malformed UTF-8 and malformed/aborted VT escape sequence
+    /// errors observed by this [`Vt`] instance since creation.
+    pub fn parse_errors(&self) -> u64 {
+        self.stream.errors()
+    }
+
+    /// Drains the count of malformed UTF-8 and malformed/aborted VT escape
+    /// sequence errors observed since the previous call (or [`Vt::new`]),
+    /// while keeping [`Self::parse_errors`] cumulative.
+    pub fn take_parse_errors(&mut self) -> u64 {
+        let total = self.stream.errors();
+        let delta = total.saturating_sub(self.reported_parse_errors);
+        self.reported_parse_errors = total;
+        delta
     }
 
     /// Resize the visible grid to `cols` by `rows` (each clamped to at least
@@ -1234,5 +1252,40 @@ fn push_row_slice(row: &term::page::Row, lo: usize, hi: usize, out: &mut String)
             Some(cell) => cell.content.push_text(out),
             None => out.push(' '),
         }
+    }
+}
+
+#[cfg(test)]
+mod parse_error_tests {
+    use super::*;
+
+    #[test]
+    fn well_formed_vt_and_utf8_report_zero_parse_errors() {
+        let mut vt = Vt::new(80, 24, &Theme::default());
+        vt.feed(b"plain ascii\r\n");
+        vt.feed("utf-8 café € 𐍈 \u{fffd} 👨‍👩‍👧‍👦\r\n".as_bytes());
+        // Split multi-byte UTF-8 and CSI across feed boundaries.
+        let emoji = "🚀".as_bytes();
+        vt.feed(&emoji[..2]);
+        vt.feed(&emoji[2..]);
+        vt.feed(b"\x1b[38:2::255:128:0;4:3");
+        vt.feed(b"mcolored\x1b[0m\x1b]0;title\x07\x1b]7;file:///tmp\x1b\\\x1b[?2026hhi\x1b[?2026l");
+        assert_eq!(vt.parse_errors(), 0);
+        assert_eq!(vt.take_parse_errors(), 0);
+    }
+
+    #[test]
+    fn malformed_utf8_and_vt_sequences_increment_and_drain_parse_errors() {
+        let mut vt = Vt::new(80, 24, &Theme::default());
+        // Ill-formed UTF-8: lone continuation + truncated 3-byte sequence.
+        vt.feed(&[0x80, 0xe2, 0x82, b'x']);
+        assert_eq!(vt.parse_errors(), 2);
+        assert_eq!(vt.take_parse_errors(), 2);
+        assert_eq!(vt.take_parse_errors(), 0);
+
+        // Malformed CSI entering CsiIgnore + colon separator mismatch on non-SGR + truncated CSI.
+        vt.feed(b"\x1b[:1m\x1b[1:2H\x1b[31\x1b[0m");
+        assert_eq!(vt.take_parse_errors(), 3);
+        assert_eq!(vt.parse_errors(), 5);
     }
 }

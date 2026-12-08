@@ -53,13 +53,15 @@ pub enum News {
     /// Its screen was refilled by its emulator thread since the last [`Sessions::pump`].
     /// `rewritten_cols` holds per-row `(lo, hi)` in-place rewritten spans aligned to the
     /// published screen's row indices and trimmed of trailing `(0, 0)` rows (empty when no
-    /// cells were rewritten in place).
+    /// cells were rewritten in place). `vt_errors` counts malformed UTF-8 and malformed/aborted
+    /// VT escape sequences parsed across the fills accumulated into this event.
     Filled {
         id: String,
         resized: bool,
         scrolled_top: u32,
         within_margins: bool,
         rewritten_cols: Vec<(u16, u16)>,
+        vt_errors: u64,
     },
     /// The terminal is now this size (its owner resized it).
     Resized { id: String, cols: u16, rows: u16 },
@@ -69,11 +71,13 @@ pub enum News {
     Modes { id: String, modes: Modes },
     /// Per-panel connection state transitioned (`Live`, `Reconnecting`, `Lost`, or `Ended`).
     ConnState { id: String, state: PanelConnState },
-    /// The subscription's role (and optional owner label) changed.
+    /// The subscription's role (and optional owner label / wire reason such as `"upgrade"`)
+    /// changed.
     Role {
         id: String,
         role: Role,
         owner: Option<String>,
+        reason: Option<String>,
     },
     /// (1.9, feature `owner_meta`) Current terminal owner changed (`None` when vacant).
     Owner {
@@ -160,6 +164,7 @@ struct TrackedSession {
     reported_osc_title: String,
     reported_modes: Modes,
     reported_role: Role,
+    reported_role_seq: u64,
     reported_owner: Option<OwnerInfo>,
     reported_writer: Option<WriterInfo>,
     reported_conn_state: PanelConnState,
@@ -172,6 +177,7 @@ impl TrackedSession {
         let reported_size = (session.screen().cols, session.screen().rows);
         let reported_modes = session.modes();
         let reported_role = session.role();
+        let reported_role_seq = session.role_seq();
         let reported_owner = session.owner().cloned();
         let reported_writer = session.last_writer().cloned();
         let reported_conn_state = session.conn_state().clone();
@@ -182,6 +188,7 @@ impl TrackedSession {
             reported_osc_title: String::new(),
             reported_modes,
             reported_role,
+            reported_role_seq,
             reported_owner,
             reported_writer,
             reported_conn_state,
@@ -1011,15 +1018,30 @@ impl Sessions {
                     next.reported_conn_state = prev_conn_state;
                 }
                 let next_role = next.session.role();
-                if next_role != prev_reported_role {
+                let next_role_seq = next.session.role_seq();
+                let next_role_reason = next.session.role_reason().map(str::to_owned);
+                if next_role != prev_reported_role || next_role_reason.is_some() {
                     next.reported_role = next_role;
+                    next.reported_role_seq = next_role_seq;
                     news.push(News::Role {
                         id: id.to_owned(),
                         role: next_role,
                         owner: next.session.owner().map(|o| o.client.clone()),
+                        reason: next_role_reason,
                     });
                 } else {
                     next.reported_role = prev_reported_role;
+                    next.reported_role_seq = next_role_seq;
+                }
+                if let Some(delta) = next.session.take_fill_delta() {
+                    news.push(News::Filled {
+                        id: id.to_owned(),
+                        resized: delta.resized,
+                        scrolled_top: delta.scrolled_top,
+                        within_margins: delta.within_margins,
+                        rewritten_cols: delta.rewritten_cols,
+                        vt_errors: delta.vt_errors,
+                    });
                 }
                 if next.session.owner() != prev_owner.as_ref() {
                     let next_owner = next.session.owner().cloned();
@@ -2563,13 +2585,21 @@ impl Sessions {
             }
 
             let role = tracked.session.role();
-            if role != tracked.reported_role {
+            let role_seq = tracked.session.role_seq();
+            let role_reason = tracked.session.role_reason().map(str::to_owned);
+            if role != tracked.reported_role
+                || (role_reason.is_some() && role_seq != tracked.reported_role_seq)
+            {
                 tracked.reported_role = role;
+                tracked.reported_role_seq = role_seq;
                 news.push(News::Role {
                     id: id.clone(),
                     role,
                     owner: tracked.session.owner().map(|o| o.client.clone()),
+                    reason: role_reason,
                 });
+            } else {
+                tracked.reported_role_seq = role_seq;
             }
 
             if tracked.session.owner() != tracked.reported_owner.as_ref() {
@@ -2616,6 +2646,7 @@ impl Sessions {
                     scrolled_top: delta.scrolled_top,
                     within_margins: delta.within_margins,
                     rewritten_cols: delta.rewritten_cols,
+                    vt_errors: delta.vt_errors,
                 });
             }
 
@@ -2733,6 +2764,7 @@ impl Sessions {
                             if let Some(ref title) = early_title {
                                 tracked.reported_osc_title = title.clone();
                             }
+                            let initial_fill = tracked.session.take_fill_delta();
                             self.live.insert(req.id.clone(), tracked);
                             news.push(News::RemoteAttached {
                                 id: req.id.clone(),
@@ -2742,6 +2774,16 @@ impl Sessions {
                                 role,
                                 restored,
                             });
+                            if let Some(delta) = initial_fill {
+                                news.push(News::Filled {
+                                    id: req.id.clone(),
+                                    resized: delta.resized,
+                                    scrolled_top: delta.scrolled_top,
+                                    within_margins: delta.within_margins,
+                                    rewritten_cols: delta.rewritten_cols,
+                                    vt_errors: delta.vt_errors,
+                                });
+                            }
                             if let Some(title) = early_title {
                                 news.push(News::Title { id: req.id, title });
                             }
@@ -2832,15 +2874,31 @@ impl Sessions {
                                     next.reported_conn_state = prev_state;
                                 }
                                 let next_role = next.session.role();
-                                if next_role != prev_role {
+                                let next_role_seq = next.session.role_seq();
+                                let next_role_reason =
+                                    next.session.role_reason().map(str::to_owned);
+                                if next_role != prev_role || next_role_reason.is_some() {
                                     next.reported_role = next_role;
+                                    next.reported_role_seq = next_role_seq;
                                     news.push(News::Role {
                                         id: req.id.clone(),
                                         role: next_role,
                                         owner: next.session.owner().map(|o| o.client.clone()),
+                                        reason: next_role_reason,
                                     });
                                 } else {
                                     next.reported_role = prev_role;
+                                    next.reported_role_seq = next_role_seq;
+                                }
+                                if let Some(delta) = next.session.take_fill_delta() {
+                                    news.push(News::Filled {
+                                        id: req.id.clone(),
+                                        resized: delta.resized,
+                                        scrolled_top: delta.scrolled_top,
+                                        within_margins: delta.within_margins,
+                                        rewritten_cols: delta.rewritten_cols,
+                                        vt_errors: delta.vt_errors,
+                                    });
                                 }
                                 if next.session.owner() != prev_owner.as_ref() {
                                     let next_owner = next.session.owner().cloned();

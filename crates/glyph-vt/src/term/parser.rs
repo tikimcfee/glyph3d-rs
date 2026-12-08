@@ -588,6 +588,9 @@ pub struct Parser {
     pub param_acc: u16,
     pub param_acc_idx: u8,
     pub osc_parser: OscParser,
+    /// Cumulative count of malformed or aborted escape sequences (CsiIgnore/DcsIgnore entry,
+    /// truncated CSI/DCS header, parameter/intermediate overflow, or colon-separator mismatch).
+    pub errors: u64,
 }
 
 impl Default for Parser {
@@ -608,6 +611,27 @@ impl Parser {
             param_acc: 0,
             param_acc_idx: 0,
             osc_parser: OscParser::new(),
+            errors: 0,
+        }
+    }
+
+    #[inline]
+    fn note_transition_error(&mut self, from: State, to: State, action: TransitionAction) {
+        let entered_ignore = matches!(to, State::CsiIgnore | State::DcsIgnore);
+        let aborted_csi = matches!(
+            from,
+            State::CsiEntry | State::CsiParam | State::CsiIntermediate
+        ) && !matches!(to, State::CsiParam | State::CsiIntermediate)
+            && action != TransitionAction::CsiDispatch;
+        let aborted_dcs = matches!(
+            from,
+            State::DcsEntry | State::DcsParam | State::DcsIntermediate
+        ) && !matches!(
+            to,
+            State::DcsParam | State::DcsIntermediate | State::DcsPassthrough
+        );
+        if entered_ignore || aborted_csi || aborted_dcs {
+            self.errors = self.errors.saturating_add(1);
         }
     }
 
@@ -627,6 +651,7 @@ impl Parser {
 
         // State transition: exit action from old state, transition action,
         // then entry action into new state.
+        self.note_transition_error(self.state, next_state, effect.action);
         let exit = match self.state {
             State::OscString => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
             State::DcsPassthrough => Some(Action::DcsUnhook),
@@ -652,6 +677,7 @@ impl Parser {
             }
             State::DcsPassthrough => {
                 if self.params_idx >= MAX_PARAMS {
+                    self.errors = self.errors.saturating_add(1);
                     None
                 } else {
                     if self.param_acc_idx > 0 {
@@ -687,6 +713,7 @@ impl Parser {
             return out;
         }
         let next_state = effect.state;
+        self.note_transition_error(self.state, next_state, effect.action);
         out[0] = match self.state {
             State::OscString => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
             State::DcsPassthrough => Some(Action::DcsUnhook),
@@ -705,6 +732,7 @@ impl Parser {
             }
             State::DcsPassthrough => {
                 if self.params_idx >= MAX_PARAMS {
+                    self.errors = self.errors.saturating_add(1);
                     None
                 } else {
                     if self.param_acc_idx > 0 {
@@ -770,6 +798,7 @@ impl Parser {
                 let (idx, overflow) = self.param_acc_idx.overflowing_add(1);
                 self.param_acc_idx = idx;
                 if overflow {
+                    self.errors = self.errors.saturating_add(1);
                     return None;
                 }
 
@@ -783,6 +812,7 @@ impl Parser {
             TransitionAction::CsiDispatch => {
                 // Ignore too many parameters
                 if self.params_idx >= MAX_PARAMS {
+                    self.errors = self.errors.saturating_add(1);
                     return None;
                 }
 
@@ -795,6 +825,7 @@ impl Parser {
                 // We only allow colon or mixed separators for the 'm'
                 // command (ghostty warnCsiSepMismatch).
                 if c != b'm' && self.params_sep != 0 {
+                    self.errors = self.errors.saturating_add(1);
                     return None;
                 }
 
@@ -820,6 +851,7 @@ impl Parser {
     #[inline]
     fn collect(&mut self, c: u8) {
         if self.intermediates_idx >= MAX_INTERMEDIATE {
+            self.errors = self.errors.saturating_add(1);
             return;
         }
         self.intermediates[self.intermediates_idx] = c;

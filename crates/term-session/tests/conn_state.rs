@@ -801,6 +801,7 @@ fn sessions_local_restart_clears_restores_and_emits_news_conn_state_and_role() {
                     id,
                     role: Role::Attach,
                     owner: None,
+                    ..
                 } if id == "t1" => saw_role = true,
                 News::Reconnecting { planned: true, .. } => saw_daemon_reconnecting = true,
                 News::ConnState {
@@ -8934,6 +8935,335 @@ fn attach_remote_accepts_agent_shorthand_verbatim_and_recovers_host_across_recon
     let _ = drop2_tx.send(());
     drop(sessions);
     let _ = mux2.join();
+    primary_stop.store(true, Ordering::Release);
+    let _ = primary_server.join();
+}
+
+/// `News::Filled` reports per-drain `vt_errors` (while `SessionStats::vt_errors` tracks the
+/// cumulative total, including pure malformed CSI sequences that change no cells), and
+/// `News::Role` carries the wire `reason` (e.g. `Some("upgrade")`) without leaking it onto
+/// subsequent RPC role transitions (`t152`).
+#[test]
+fn news_filled_reports_vt_errors_and_news_role_carries_wire_reason() {
+    use std::sync::mpsc;
+    use termd_client::TakeOptions;
+
+    let scratch = ScratchDir::new("vtrole");
+    let primary_sock = scratch.0.join("termd-prim.sock");
+    let mux_sock = scratch.0.join("mux.sock");
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock.clone());
+
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let listener = UnixListener::bind(&mux_sock).unwrap();
+    let mux = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_with_features(&mut s, "mux-vtrole", 1, &["mux", "take", "release"]);
+        let mut h_term = 0u32;
+        let mut seq = 2u64;
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        loop {
+            if h_term != 0 {
+                while let Ok(step) = step_rx.try_recv() {
+                    match step {
+                        "bad_utf8" => {
+                            seq += 1;
+                            let _ = s.write_all(&frame::encode_output(
+                                h_term,
+                                seq,
+                                &[0x80, 0xe2, 0x82, b'X'],
+                            ));
+                        }
+                        "clean_after" => {
+                            seq += 1;
+                            let _ = s.write_all(&frame::encode_output(h_term, seq, b"-AFTER"));
+                        }
+                        "bad_csi_only" => {
+                            seq += 1;
+                            let _ = s.write_all(&frame::encode_output(h_term, seq, b"\x1b[:1m"));
+                        }
+                        "role_upgrade" => {
+                            let _ = s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                h_term,
+                                &serde_json::json!({
+                                    "ev": "role", "role": "attach", "reason": "upgrade"
+                                }),
+                            ));
+                        }
+                        "role_plain_attach" => {
+                            let _ = s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                h_term,
+                                &serde_json::json!({
+                                    "ev": "role", "role": "attach"
+                                }),
+                            ));
+                        }
+                        "role_same_upgrade" => {
+                            let _ = s.write_all(&frame::encode_json(
+                                ty::EVENT,
+                                h_term,
+                                &serde_json::json!({
+                                    "ev": "role", "role": "attach", "reason": "upgrade"
+                                }),
+                            ));
+                        }
+                        "stop" => return,
+                        _ => {}
+                    }
+                }
+            }
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+            while let Ok(Some(f)) = dec.next_frame() {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap_or(0);
+                match v["op"].as_str() {
+                    Some("subscribe") => {
+                        h_term = 11;
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": h_term, "role": "attach", "seq": 1,
+                                "cols": 80, "rows": 24, "generation": 1
+                            }),
+                        );
+                        send_link(
+                            &mut s,
+                            h_term,
+                            serde_json::json!({
+                                "ev": "link", "state": "live", "host": "peer-a",
+                                "ns": "rs-wall", "terminal": "t-vt", "generation": 1
+                            }),
+                        );
+                        send_repaint(&mut s, h_term, 80, 24, b"CLEAN-OK");
+                    }
+                    Some("take") => {
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({ "role": "own", "cols": 80, "rows": 24 }),
+                        );
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_target(&Target::socket(&primary_sock), wake.waker()).unwrap();
+    sessions.connect_remote_socket(mux_sock).unwrap();
+
+    let rid = "peer-a/rs-wall/t-vt";
+    assert_eq!(
+        sessions.attach_remote(rid).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+
+    // 1. Clean initial repaint -> vt_errors == 0.
+    let mut initial_filled = None;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Filled { id, vt_errors, .. } = n {
+                if id == rid {
+                    initial_filled = Some(vt_errors);
+                }
+            }
+        }
+        initial_filled.is_some()
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("CLEAN-OK"))
+    }));
+    assert_eq!(initial_filled, Some(0));
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 0);
+
+    // 2. Malformed UTF-8 output -> News::Filled reports vt_errors == 2.
+    step_tx.send("bad_utf8").unwrap();
+    let mut bad_utf8_errs = 0u64;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Filled { id, vt_errors, .. } = n {
+                if id == rid {
+                    bad_utf8_errs += vt_errors;
+                }
+            }
+        }
+        bad_utf8_errs == 2
+    }));
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 2);
+
+    // 3. Subsequent clean output -> per-drain vt_errors resets to 0; cumulative stats stays 2.
+    step_tx.send("clean_after").unwrap();
+    let mut clean_after_errs = None;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Filled { id, vt_errors, .. } = n {
+                if id == rid {
+                    clean_after_errs = Some(vt_errors);
+                }
+            }
+        }
+        clean_after_errs.is_some()
+            && sessions
+                .screen(rid)
+                .is_some_and(|s| screen_text(s).contains("-AFTER"))
+    }));
+    assert_eq!(clean_after_errs, Some(0));
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 2);
+
+    // 4. Pure malformed CSI that draws no cells still emits News::Filled with vt_errors == 1.
+    step_tx.send("bad_csi_only").unwrap();
+    let mut csi_errs = 0u64;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Filled { id, vt_errors, .. } = n {
+                if id == rid {
+                    csi_errs += vt_errors;
+                }
+            }
+        }
+        csi_errs == 1
+    }));
+    assert_eq!(sessions.session(rid).unwrap().stats().vt_errors, 3);
+
+    // 5. `take_sync` -> Own with reason: None.
+    sessions.take_sync(rid, &TakeOptions::default()).unwrap();
+    let mut saw_own_none = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Own,
+                reason: None,
+                ..
+            } = n
+            {
+                if id == rid {
+                    saw_own_none = true;
+                }
+            }
+        }
+        saw_own_none
+    }));
+    assert_eq!(sessions.session(rid).unwrap().role_reason(), None);
+
+    // 6. Wire `EVENT role { role: "attach", reason: "upgrade" }` -> News::Role carries Some("upgrade").
+    step_tx.send("role_upgrade").unwrap();
+    let mut saw_upgrade = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Attach,
+                reason,
+                ..
+            } = n
+            {
+                if id == rid && reason.as_deref() == Some("upgrade") {
+                    saw_upgrade = true;
+                }
+            }
+        }
+        saw_upgrade
+    }));
+    assert_eq!(
+        sessions.session(rid).unwrap().role_reason(),
+        Some("upgrade")
+    );
+
+    // 7. Subsequent `take_sync` clears `role_reason` so `"upgrade"` never leaks onto `Own`.
+    sessions.take_sync(rid, &TakeOptions::default()).unwrap();
+    let mut saw_own_cleared = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Own,
+                reason: None,
+                ..
+            } = n
+            {
+                if id == rid {
+                    saw_own_cleared = true;
+                }
+            }
+        }
+        saw_own_cleared
+    }));
+    assert_eq!(sessions.session(rid).unwrap().role_reason(), None);
+
+    // 8. Wire `EVENT role { role: "attach" }` without reason -> reason: None.
+    step_tx.send("role_plain_attach").unwrap();
+    let mut saw_plain_attach = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Attach,
+                reason: None,
+                ..
+            } = n
+            {
+                if id == rid {
+                    saw_plain_attach = true;
+                }
+            }
+        }
+        saw_plain_attach
+    }));
+
+    // 9. Same-role `EVENT role { role: "attach", reason: "upgrade" }` still delivers reason: Some("upgrade").
+    step_tx.send("role_same_upgrade").unwrap();
+    let mut saw_same_role_upgrade = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::Role {
+                id,
+                role: Role::Attach,
+                reason,
+                ..
+            } = n
+            {
+                if id == rid && reason.as_deref() == Some("upgrade") {
+                    saw_same_role_upgrade = true;
+                }
+            }
+        }
+        saw_same_role_upgrade
+    }));
+
+    let _ = step_tx.send("stop");
+    drop(sessions);
+    let _ = mux.join();
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }

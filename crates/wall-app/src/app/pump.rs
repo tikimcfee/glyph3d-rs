@@ -753,6 +753,7 @@ fn apply_session_news<'a>(
                 scrolled_top,
                 within_margins,
                 rewritten_cols,
+                vt_errors: _,
             } => {
                 wall_render::startup::mark_once("first_repaint_applied");
                 if let Some(screen) = screen_for(&id) {
@@ -800,8 +801,13 @@ fn apply_session_news<'a>(
                     out.ui_heard = true;
                 }
             }
-            News::Role { id, role, owner } => {
-                log::debug!("terminal {id} role -> {role:?} (owner={owner:?})");
+            News::Role {
+                id,
+                role,
+                owner,
+                reason,
+            } => {
+                log::debug!("terminal {id} role -> {role:?} (owner={owner:?}, reason={reason:?})");
                 if wall.terminal_role(&id, map_panel_role(role)) {
                     out.heard = true;
                     out.ui_heard = true;
@@ -1746,6 +1752,7 @@ mod tests {
                 id: "t1".into(),
                 role: term_session::Role::Attach,
                 owner: None,
+                reason: None,
             }],
             7_000,
             no_screen,
