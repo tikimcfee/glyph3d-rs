@@ -956,10 +956,26 @@ fn apply_session_news<'a>(
     out
 }
 
+/// Collapses a drained batch of OS wake/network events into at most one probe reason, preferring
+/// [`OsEventReason::Wake`] when wake and network notifications arrive together.
+fn collapse_os_events(
+    reasons: &[crate::os_events::OsEventReason],
+) -> Option<crate::os_events::OsEventReason> {
+    if reasons.is_empty() {
+        return None;
+    }
+    if reasons.contains(&crate::os_events::OsEventReason::Wake) {
+        Some(crate::os_events::OsEventReason::Wake)
+    } else {
+        Some(crate::os_events::OsEventReason::Network)
+    }
+}
+
 impl App {
     /// Drains any OS wake (`PrepareForSleep` / IOKit) or network-change (`AF_NETLINK` /
     /// `NWPathMonitor`) events queued by [`crate::os_events::OsEventListeners`], aborting any
-    /// blocked dials, sending an immediate stream-0 `probe`, and nudging an active fleet feed.
+    /// blocked dials, sending one immediate stream-0 `probe` (preferring `"wake"` over
+    /// `"network"`), and nudging an active fleet feed.
     fn drain_os_events(&mut self) {
         let reasons: Vec<crate::os_events::OsEventReason> = {
             let Ok(mut guard) = self.os_event_queue.lock() else {
@@ -970,22 +986,136 @@ impl App {
             }
             guard.drain(..).collect()
         };
-        for reason in reasons {
-            let tag = reason.as_probe_str();
-            log::info!("OS {tag} event: probing terminal links and fleet");
-            if let Some(Terminals::Live(sessions)) = &self.terms {
-                sessions.probe_with_reason(Some(tag));
+        let Some(reason) = collapse_os_events(&reasons) else {
+            return;
+        };
+        let tag = reason.as_probe_str();
+        log::info!("OS {tag} event: probing terminal links and fleet");
+        if let Some(Terminals::Live(sessions)) = &self.terms {
+            sessions.probe_with_reason(Some(tag));
+        }
+        if let Some(agents) = &mut self.agents {
+            agents.probe_refresh();
+        }
+    }
+
+    /// Drains any pending live config-file reload signaled by [`crate::config_watch::ConfigWatcher`],
+    /// re-reading the layered config files and applying live-applicable changes immediately while
+    /// keeping previous state intact on parse/validation errors (`t120`).
+    fn drain_config_reload(&mut self) {
+        if !self
+            .config_reload_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(reloader) = self.config_reloader.as_ref() else {
+            return;
+        };
+        let next = match reloader() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                log::warn!("wall config reload ignored ({err})");
+                if let Some(wall) = &mut self.wall {
+                    wall.notify(&format!("config reload error: {err}"));
+                }
+                self.ui_epoch += 1;
+                self.redraw();
+                return;
             }
-            if let Some(agents) = &mut self.agents {
-                agents.probe_refresh();
+        };
+        self.apply_live_config(next);
+    }
+
+    /// Diff `next` against [`Self::runtime_config`] and live-apply knobs, style, extra namespaces,
+    /// and `agent_hosts` while reporting any restart-required setting changes.
+    fn apply_live_config(&mut self, mut next: wall_core::live_config::WallRuntimeConfig) -> bool {
+        if self.cli_overrides.show_glyphs_px {
+            next.style.show_glyphs_px = self.runtime_config.style.show_glyphs_px;
+        }
+        let delta = wall_core::live_config::diff_live_config(
+            &self.runtime_config,
+            &next,
+            &self.cli_overrides,
+        );
+        if delta.is_empty() {
+            self.runtime_config = next;
+            return false;
+        }
+
+        // 1. Live `WallConfig` knobs (`agentTeams`, `groupNestDepth`, paper colours, etc.).
+        if !delta.knobs_set.is_empty() || !delta.knobs_removed.is_empty() {
+            if let Some(wall) = &mut self.wall {
+                let _ = wall.apply_live_config_delta(&delta);
             }
         }
+
+        // 2. Live renderer visual style (borders, cursor, clear colour, LOD thresholds).
+        if delta.style_changed {
+            if let Some(g) = &mut self.gfx {
+                self.win
+                    .apply_style_config(&next.style, g.renderer.style_mut());
+            }
+        }
+
+        // 3. Live extra `g3d-termd` namespaces (attach new, detach removed without killing PTYs).
+        if !delta.extra_namespaces_detach.is_empty() || !delta.extra_namespaces_attach.is_empty() {
+            if let Some(Terminals::Live(sessions)) = &mut self.terms {
+                for ns in &delta.extra_namespaces_detach {
+                    let detached_ids = sessions.detach_extra_namespace(ns);
+                    for id in detached_ids {
+                        if let Some(wall) = &mut self.wall {
+                            wall.terminal_ended(&id);
+                        }
+                        self.render_ids
+                            .remove_from(&id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                    }
+                }
+                for ns in &delta.extra_namespaces_attach {
+                    let role_name = ns
+                        .split_once('=')
+                        .map_or(ns.as_str(), |(role, _)| role.trim());
+                    let saved = if role_name == "agents" {
+                        self.wall.as_ref().map(|w| w.store().known_terminal_ids())
+                    } else {
+                        None
+                    };
+                    sessions.attach_extra_namespace(ns, saved);
+                }
+                if let Some(wall) = &mut self.wall {
+                    wall.set_agents_extra_connected(sessions.is_extra_connected("agents"));
+                }
+                self.refresh_termd_status();
+            }
+        }
+
+        // 4. Live `agent_hosts` fleet host filter.
+        if let Some(new_hosts) = &delta.agent_hosts_changed {
+            if let Some(agents) = &mut self.agents {
+                agents.set_host_filter(agent_feed::HostFilter::parse(new_hosts.as_deref()));
+            }
+        }
+
+        let summary = delta.summary();
+        if !summary.is_empty() {
+            log::info!("{summary}");
+            if let Some(wall) = &mut self.wall {
+                wall.notify(&summary);
+            }
+        }
+
+        self.runtime_config = next;
+        self.apply_effects();
+        self.ui_epoch += 1;
+        self.redraw();
+        true
     }
 
     /// Take in what the terminals' reader thread queued.
     pub(super) fn pump(&mut self, request_redraw: bool) {
         let _perf = self.perf.pump_scope();
         self.drain_os_events();
+        self.drain_config_reload();
         let mut changed = false;
         let mut heard = false;
         let mut ui_heard = false;
@@ -3390,6 +3520,25 @@ mod tests {
         assert!(
             wall2.store().group_of("gx-saved").is_some(),
             "saved group containing gx-saved must remain intact across boot prune"
+        );
+    }
+
+    #[test]
+    fn collapse_os_events_emits_one_probe_preferring_wake() {
+        use crate::os_events::OsEventReason;
+
+        assert_eq!(collapse_os_events(&[]), None);
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Network, OsEventReason::Network]),
+            Some(OsEventReason::Network)
+        );
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Network, OsEventReason::Wake]),
+            Some(OsEventReason::Wake)
+        );
+        assert_eq!(
+            collapse_os_events(&[OsEventReason::Wake, OsEventReason::Network]),
+            Some(OsEventReason::Wake)
         );
     }
 }

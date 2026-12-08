@@ -221,7 +221,11 @@ fi
 rm -f "$D/data/reject"
 ctl wall.focus.publish off >/dev/null
 ctl wall.focus.publish on >/dev/null
-for _ in $(seq 1 100); do tail -1 "$FOCUS_LOG" | grep -qx -- "--client wall --terminal t1 --ns focus" && break; sleep 0.05; done
+for _ in $(seq 1 100); do
+    tail -1 "$FOCUS_LOG" | grep -qx -- "--client wall --terminal t1 --ns focus" \
+        && where_focus | grep -q 'state=ok ' && break
+    sleep 0.05
+done
 PUBLISHED="$(tail -1 "$FOCUS_LOG")"
 PERSISTED="$(grep -o '"focusPublish": *true' "$D"/wall-*.json 2>/dev/null | head -1)"
 ctl app.quit >/dev/null 2>&1 || true

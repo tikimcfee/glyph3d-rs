@@ -1,28 +1,34 @@
-# Glyph3D Launch Configuration — EXAMPLE
+# Glyph3D Configuration — EXAMPLE
 #
-# Copy to `launch_config.toml` (gitignored; personal) and edit for this machine:
+# Per-user defaults (read automatically on every interactive run, and watched
+# live via inotify/kqueue while the wall is running):
+#
+#   Linux: ~/.config/glyph3d/config.toml        (or $XDG_CONFIG_HOME/glyph3d/config.toml)
+#   macOS: ~/Library/Application Support/glyph3d/config.toml
+#          (or ~/.config/glyph3d/config.toml if present)
+#
+# Project / per-checkout overrides (layered on top of user config.toml):
 #
 #     cp launch_config.example.toml launch_config.toml
 #
-# Startup defaults for interactive windowed runs, and the launcher's starting
-# point (`glyph3d-native --launcher` or `cargo glyph tui`). The renderer
-# reads it from the working directory or its parent, or from --launch-config
-# <path>. Any CLI flag overrides a setting here (a scene flag such as
-# --render-file overrides all of the scene keys), and a `--screenshot` run
-# (every gate) never reads the file. Unknown keys are errors, and so are
-# unknown values: a mode is spelled as its flag spells it (`--help` lists
-# them). Values below DIFFER from the CLI defaults where marked.
+# Precedence (lowest to highest):
+#   config/defaults.toml < user config.toml < launch_config.toml (or --launch-config)
+#   < per-namespace WallStore (at boot; live config edits supersede edited keys)
+#   < CLI flags (one-run override; never clobbered by live config reloads).
 #
-# The launcher writes this same format for each launch (every option you
-# picked, the scene's path made absolute) and starts the renderer on it, so
-# the status line's "Last launch" file repeats a launch by hand:
-#     glyph3d-native --launch-config <that file>
-# Each launch also SAVES what you changed in the launcher into this file (or
-# creates ./launch_config.toml): only the changed keys, in place, comments and
-# [sections] kept, and a repo launched from outside `repo_presets` joins it.
+# A `--screenshot` or check/gate run never reads user config.toml or
+# launch_config.toml. Unknown keys or invalid values are errors naming the key
+# (and on live reload, invalid edits are rejected cleanly while keeping the last
+# valid config active). See `out/WALL-CONFIG-2026-12-07.md` for the full list of
+# live vs restart-required settings and CLI flag classifications.
+#
+# The launcher (`glyph3d-native --launcher` or `cargo glyph tui`) writes this
+# same format for each launch and saves changed keys back into launch_config.toml
+# in place, keeping comments and [sections].
 #
 # Top-level keys below are launch options. [section] tables override the
-# compiled settings in config/defaults.toml, key by key — see the end of file.
+# compiled settings in config/defaults.toml, key by key — see `[wall]` and
+# `[wall.knobs]` at the end of this file.
 
 # Render file card background bounding surfaces behind glyph fields
 file_backgrounds = true
@@ -125,3 +131,32 @@ no_ui = false
 # form = "splay"           # volumes open laid out as a grid instead of a deck
 # page_w = 60.0
 # page_h = 80.0
+#
+# [agent_cards]            # Agent Carrel limits (restart required)
+# deck_window_limit = 20
+# desk_revision_limit = 20
+# max_file_stacks = 20
+#
+# [wall]                   # Terminal wall settings (watched live on save!)
+# namespace = "rs-wall"                      # (restart required; --wall-ns overrides one run)
+# extra_namespaces = ["agents"]              # (live: attach/detach without killing PTYs; [] = none)
+# agent_hosts = "all"                        # (live: "all", "host-a,host-b", or "" for local only)
+# emoji_sheet = ""                           # (restart required; "" = built-in sheet)
+# agent_teams = true                         # (live: gather spawned agents into nested teams)
+# group_nest_depth = 3                       # (live: 1..=8)
+# clear_color = [0.055, 0.063, 0.086, 1.0]   # (live: sRGB 0..1 RGBA)
+# border_focused_color = [0.431, 0.906, 0.627, 1.0]   # (live)
+# border_unfocused_color = [0.24, 0.28, 0.36, 0.85]   # (live)
+# cursor_color = [0.431, 0.906, 0.627, 1.0]           # (live)
+# paper_show = true                                    # (live)
+# paper_background = [0.02745, 0.03137, 0.04314, 1.0]  # (live)
+#
+# [wall.knobs]             # Any WallConfig knob (camelCase or snake_case; all live)
+# # snap = true
+# # background = "#07080b"
+# # font_family = "monospace"
+# # font_size = 14
+# # terminal_inset = 6
+# # close_hold_ms = 550
+# # focus_publish = false
+# # focus_for_bot = ""

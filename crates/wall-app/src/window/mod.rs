@@ -383,6 +383,19 @@ impl WindowLifecycle {
         self.scale_factor
     }
 
+    /// Hot-apply a live-reloaded [`wall_core::live_config::WallStyleConfig`] onto both the
+    /// logical-px `base_style` and the active physical-px `renderer_style`, preserving current
+    /// HiDPI scaling across future resizes and monitor moves (`t120`).
+    pub fn apply_style_config(
+        &mut self,
+        cfg: &wall_core::live_config::WallStyleConfig,
+        renderer_style: &mut WallStyle,
+    ) {
+        self.base_style.apply_style_config(cfg);
+        renderer_style.apply_style_config(cfg);
+        apply_scale_to_wall_style(renderer_style, &self.base_style, self.scale_factor as f32);
+    }
+
     /// Handle a window resize (or scale-factor resize), returning `None` when
     /// `width == 0 || height == 0` or the window is minimised so `app.rs` skips
     /// `0×0` surface reconfiguration.
@@ -985,5 +998,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn apply_style_config_updates_colours_and_preserves_hidpi_scaling_and_padding() {
+        let mut win = WindowLifecycle::new();
+        win.scale_factor = 2.0;
+        let mut renderer_style = WallStyle {
+            panel_padding: 0.42,
+            ..WallStyle::default()
+        };
+
+        let next = wall_core::live_config::WallStyleConfig {
+            clear_color: [0.1, 0.2, 0.3, 1.0],
+            border_focused_color: [0.9, 0.3, 0.1, 1.0],
+            border_width_px: 2.5,
+            cursor_border_px: 2.0,
+            show_glyphs_px: 1.5,
+            ..wall_core::live_config::WallStyleConfig::default()
+        };
+
+        win.apply_style_config(&next, &mut renderer_style);
+        assert_eq!(renderer_style.clear_color, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(renderer_style.border_focused_color, [0.9, 0.3, 0.1, 1.0]);
+        assert!((renderer_style.border_width_px - 5.0).abs() < 1e-6);
+        assert!((renderer_style.cursor_border_px - 4.0).abs() < 1e-6);
+        assert!((renderer_style.show_glyphs_px - 3.0).abs() < 1e-6);
+        assert!((renderer_style.panel_padding - 0.42).abs() < 1e-6);
+        assert!((win.base_style.border_width_px - 2.5).abs() < 1e-6);
     }
 }

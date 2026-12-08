@@ -3818,7 +3818,7 @@ impl WallCore {
     }
 
     fn apply_config_side_effects(&mut self, key: &str) {
-        if key == "agentTeams" {
+        if key == "agentTeams" || (key == "groupNestDepth" && self.model.config().agent_teams) {
             self.teams_due = true;
         }
         if matches!(key, "focusPublish" | "focusForBot") {
@@ -9267,7 +9267,7 @@ impl Wall {
             None => FocusTarget::Nothing,
             Some(id) => match c.title_parts(id).1 {
                 Some(agent) => FocusTarget::Agent(agent),
-                None => FocusTarget::Terminal(id.to_string()),
+                None => FocusTarget::for_terminal(id),
             },
         }
     }
@@ -9749,6 +9749,25 @@ impl Wall {
     /// Hit-test world point `world` against terminals, dividers, and group headers.
     pub fn hit(&self, world: Point) -> Option<CanvasHit> {
         self.router.context.hit(world)
+    }
+
+    /// Apply live-reloaded config-file knob changes (`t120`), running all knob side
+    /// effects (team re-formation, group relayout, fullscreen refit, focus publish epoch, and
+    /// pointer flags) immediately. Returns the canonical knob keys whose active value changed.
+    pub fn apply_live_config_delta(
+        &mut self,
+        delta: &crate::live_config::WallConfigDelta,
+    ) -> Vec<String> {
+        let changed = self.router.context.model.apply_live_config_delta(delta);
+        if changed.is_empty() {
+            return changed;
+        }
+        for key in &changed {
+            self.router.context.apply_config_side_effects(key);
+        }
+        self.sync_pointer_flags();
+        self.router.context.form_teams();
+        changed
     }
 
     /// Immutable state snapshot for egui chrome panels (`WallModel::snapshot` shape,

@@ -1450,4 +1450,103 @@ mod pointer_fidelity_tests {
             "higher-Z GroupHeader must block Take badge and ConfirmTakeResize click-through"
         );
     }
+
+    #[test]
+    fn hit_conn_action_at_blocks_click_through_higher_z_group_header() {
+        use glam::Vec2;
+        use wall_core::conn::{PanelConnState, PanelExitInfo};
+        use wall_render::metrics::WorldRect;
+
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        wall.set_viewport(1200.0, 800.0, 1.0);
+        wall.terminal_appeared(
+            TerminalAppeared::new("peer-a/agents/agent-done", 80, 24).with_conn_state(
+                PanelConnState::Ended {
+                    exit: Some(PanelExitInfo {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                    ended_at_ms: Some(1_796_662_800_000),
+                    ended_at_approx: false,
+                    dismissible: true,
+                },
+            ),
+        );
+        wall.terminal_appeared(TerminalAppeared::new("g-a", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("g-b", 80, 24));
+        assert!(wall.run("wall.group g-a g-b").text.starts_with("OK"));
+        let _ = wall.run("wall.fit");
+        for step in 1..=30 {
+            let _ = wall.tick(1.0 / 30.0, f64::from(step) * 33.3);
+        }
+
+        // Raise the group above the exited card and place the exited card's body directly beneath
+        // the group's header bar so `wall.hit(world)` returns `CanvasHit::GroupHeader`.
+        assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
+        let group_id = wall.model().store().group_of("g-a").unwrap().to_owned();
+        let zoom = wall.camera().zoom().max(1e-9);
+        let header = wall.model().group_header_rect(&group_id, zoom).unwrap();
+        let header_center = Point::new(
+            0.5 * (header.min_x + header.max_x),
+            0.5 * (header.min_y + header.max_y),
+        );
+        let card_body = wall
+            .model()
+            .terminal_rect("peer-a/agents/agent-done")
+            .unwrap();
+        let card_pos = wall
+            .model()
+            .terminal("peer-a/agents/agent-done")
+            .unwrap()
+            .position;
+        let dx = header_center.x - 0.5 * (card_body.min_x + card_body.max_x);
+        let dy = header_center.y - 0.5 * (card_body.min_y + card_body.max_y);
+        assert!(wall
+            .run(format!(
+                "terminal.move peer-a/agents/agent-done {} {}",
+                card_pos.x + dx,
+                card_pos.y + dy
+            ))
+            .text
+            .starts_with("OK"));
+        // Re-focus a member of the group so the group stays strictly higher-Z than the card.
+        assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
+        let hit_check = wall.hit(header_center);
+        assert!(
+            matches!(
+                hit_check,
+                Some(wall_core::pointer::CanvasHit::GroupHeader { .. })
+            ),
+            "expected GroupHeader at test point, got {hit_check:?}"
+        );
+
+        let screen = wall.camera().to_screen(header_center);
+        let hits = vec![ConnActionHit {
+            terminal_id: "peer-a/agents/agent-done".into(),
+            kind: ConnActionKind::Dismiss,
+            z: 1.0,
+            world_rect: WorldRect::new(
+                Vec2::new(header_center.x as f32 - 5.0, header_center.y as f32 - 2.0),
+                Vec2::new(header_center.x as f32 + 5.0, header_center.y as f32 + 2.0),
+            ),
+            screen_rect: [
+                screen.x - 40.0,
+                screen.y - 12.0,
+                screen.x + 40.0,
+                screen.y + 12.0,
+            ],
+        }];
+
+        // Empty `hits` returns None immediately.
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &[], screen.x, screen.y),
+            None
+        );
+        // GroupHeader over the Dismiss button must strictly block the click.
+        assert_eq!(
+            hit_conn_action_at(Some(&wall), &hits, screen.x, screen.y),
+            None,
+            "higher-Z GroupHeader must block clicks from reaching an occluded Dismiss button"
+        );
+    }
 }

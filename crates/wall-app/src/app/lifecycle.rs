@@ -312,13 +312,15 @@ impl App {
             (surface, format, config, depth)
         };
 
+        let mut initial_style = WallStyle::default();
+        initial_style.apply_style_config(&opts.initial_config.style);
         let mut renderer = if self.exit_after.is_some() {
             WallRenderer::new(
                 &self.ctx.device,
                 &self.ctx.queue,
                 &opts.emoji_sheet,
                 format,
-                WallStyle::default(),
+                initial_style.clone(),
             )
         } else {
             WallRenderer::new_fast(
@@ -327,7 +329,7 @@ impl App {
                 &self.ctx.adapter,
                 &opts.emoji_sheet,
                 format,
-                WallStyle::default(),
+                initial_style.clone(),
                 control_wake,
             )
         };
@@ -339,14 +341,20 @@ impl App {
         let linux_primary = LinuxPrimaryClipboard::new(&window);
         let sf = self
             .win
-            .finish_open(&window, WallStyle::default(), renderer.style_mut());
+            .finish_open(&window, initial_style, renderer.style_mut());
 
         // The rules, at the renderer's cell size and the window's viewport.
         let namespace = opts
             .namespace
             .clone()
             .unwrap_or_else(|| "pattern".to_string());
+        let mut born_config = wall_core::config::WallConfig::default();
+        wall_core::live_config::apply_knobs_to_wall_config(
+            &mut born_config,
+            &opts.initial_config.knobs,
+        );
         let rules = RulesOptions {
+            born_config,
             geometry: CellGeometry::with_padding(
                 f64::from(metrics.cell_width * cell_scale),
                 f64::from(metrics.cell_height * cell_scale),
@@ -454,6 +462,29 @@ impl App {
                 },
             )));
         }
+        self.runtime_config = opts.initial_config;
+        self.cli_overrides = opts.cli_overrides;
+        self.config_reloader = opts.reload_config;
+        if self.exit_after.is_none()
+            && self.config_reloader.is_some()
+            && !opts.watch_config_paths.is_empty()
+        {
+            let pending = Arc::clone(&self.config_reload_pending);
+            let proxy_cfg = self.proxy.clone();
+            let gate_cfg = Arc::clone(&self.wakes);
+            self.config_watcher = crate::config_watch::ConfigWatcher::start(
+                opts.watch_config_paths,
+                Arc::new(move || {
+                    pending.store(true, std::sync::atomic::Ordering::Release);
+                    if !gate_cfg
+                        .pending
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = proxy_cfg.send_event(Wake);
+                    }
+                }),
+            );
+        }
         self.agents = Some(wall_agents::WallAgents::with_options(
             agent_opts,
             session_wake,
@@ -513,10 +544,24 @@ impl App {
                         .sessions
                         .set_bold_is_bright(wall.config().bold_is_bright);
                 }
-                let agents_extra = ready.sessions.is_extra_connected("agents");
+                // Reconcile extra namespaces if a live config reload changed them while initial
+                // `g3d-termd` startup was still in flight, filtering any detached terminals out of
+                // `ready.adopted` and `ready.live_ids` so zero sessionless ghost panels mount.
                 let mut live_ids = ready.live_ids;
-                let mut appeared_list = Vec::with_capacity(ready.adopted.len());
-                for (id, cols, rows) in ready.adopted {
+                let mut adopted = ready.adopted;
+                if !self.cli_overrides.extra_namespaces {
+                    let saved_agents = self.wall.as_ref().map(|w| w.store().known_terminal_ids());
+                    reconcile_boot_extra_namespaces(
+                        &mut ready.sessions,
+                        &mut adopted,
+                        &mut live_ids,
+                        &self.runtime_config.extra_namespaces,
+                        saved_agents,
+                    );
+                }
+                let agents_extra = ready.sessions.is_extra_connected("agents");
+                let mut appeared_list = Vec::with_capacity(adopted.len());
+                for (id, cols, rows) in adopted {
                     let mut appeared =
                         TerminalAppeared::adopted(id.clone(), u32::from(cols), u32::from(rows));
                     if let Some(title) = ready.sessions.default_title_for(&id) {
@@ -777,5 +822,253 @@ impl App {
         self.sync_agents_visibility();
         self.apply_effects();
         self.redraw();
+    }
+}
+
+/// Reconciles `sessions`'s configured extra namespaces against `want_extra` right after initial
+/// `PendingTermd` boot finishes. Detaches removed (or retargeted `role=namespace`) extra
+/// namespaces and strips their unmounted terminal ids from `adopted` and `live_ids` so zero
+/// sessionless ghost panels can mount on the canvas.
+fn reconcile_boot_extra_namespaces(
+    sessions: &mut term_session::Sessions,
+    adopted: &mut Vec<(String, u16, u16)>,
+    live_ids: &mut Vec<String>,
+    want_extra: &[String],
+    saved_agents: Option<std::collections::BTreeSet<String>>,
+) {
+    let active_extra = sessions.extra_namespaces();
+    let mut detached: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for ns in &active_extra {
+        if !want_extra.contains(ns) {
+            detached.extend(sessions.detach_extra_namespace(ns));
+        }
+    }
+    if !detached.is_empty() {
+        adopted.retain(|(id, _, _)| !detached.contains(id));
+        live_ids.retain(|id| !detached.contains(id));
+    }
+    let remaining_extra = sessions.extra_namespaces();
+    for ns in want_extra {
+        if !remaining_extra.contains(ns) {
+            let role_name = ns
+                .split_once('=')
+                .map_or(ns.as_str(), |(role, _)| role.trim());
+            let saved = if role_name == "agents" {
+                saved_agents.clone()
+            } else {
+                None
+            };
+            sessions.attach_extra_namespace(ns, saved);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod boot_extra_ns_tests {
+    use super::reconcile_boot_extra_namespaces;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use term_session::{Sessions, Target};
+    use termd_client::frame::{self, ty, FrameDecoder, RepaintHead};
+    use termd_client::Welcome;
+
+    fn spawn_mock_termd(
+        sock: PathBuf,
+        ns: &'static str,
+        terminals: Vec<&'static str>,
+    ) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut stream: UnixStream = loop {
+                if stop_srv.load(Ordering::Acquire) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let mut got_hello = false;
+            let mut next_h = 10u32;
+            loop {
+                if stop_srv.load(Ordering::Acquire) {
+                    return;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => dec.feed(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+                while let Some(f) = dec.next_frame().unwrap() {
+                    if !got_hello {
+                        got_hello = true;
+                        let welcome = Welcome {
+                            proto: [1, 8],
+                            daemon: "g3d-termd/mock".into(),
+                            engine: "mock".into(),
+                            ns: Some(ns.into()),
+                            pid: Some(std::process::id()),
+                            features: vec!["raw".into(), "status".into()],
+                            max_frame: 16 << 20,
+                            instance: Some(format!("inst-{ns}")),
+                            generation: Some(1),
+                            holder: None,
+                        };
+                        stream
+                            .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                            .unwrap();
+                        continue;
+                    }
+                    if f.ty != ty::REQUEST {
+                        continue;
+                    }
+                    let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                    let req = v["req"].as_u64().unwrap_or(0);
+                    match v["op"].as_str() {
+                        Some("list") => {
+                            let list: Vec<_> = terminals
+                                .iter()
+                                .enumerate()
+                                .map(|(i, id)| {
+                                    serde_json::json!({
+                                        "id": id, "handle": i + 1, "pid": 1000 + i,
+                                        "argv": ["sh"], "cwd": "/", "cols": 80, "rows": 24,
+                                        "title": id, "alt": false, "seq": 1, "created_at": 1,
+                                        "subscribers": {"own": 0, "attach": 0, "watch": 0}
+                                    })
+                                })
+                                .collect();
+                            stream
+                                .write_all(&frame::encode_json(
+                                    ty::REPLY,
+                                    0,
+                                    &serde_json::json!({"req": req, "ok": true, "terminals": list}),
+                                ))
+                                .unwrap();
+                        }
+                        Some("subscribe") => {
+                            next_h += 1;
+                            let h = next_h;
+                            stream
+                                .write_all(&frame::encode_json(
+                                    ty::REPLY,
+                                    0,
+                                    &serde_json::json!({
+                                        "req": req, "ok": true, "handle": h,
+                                        "role": "attach", "seq": 1, "cols": 80, "rows": 24
+                                    }),
+                                ))
+                                .unwrap();
+                            stream
+                                .write_all(&frame::encode_repaint(
+                                    h,
+                                    RepaintHead {
+                                        seq: 1,
+                                        cols: 80,
+                                        rows: 24,
+                                        flags: 0,
+                                    },
+                                    b"READY",
+                                ))
+                                .unwrap();
+                        }
+                        _ => {
+                            stream
+                                .write_all(&frame::encode_json(
+                                    ty::REPLY,
+                                    0,
+                                    &serde_json::json!({"req": req, "ok": true}),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        (handle, stop)
+    }
+
+    #[test]
+    fn boot_reconcile_preserves_role_equals_ns_and_filters_detached_ghost_panels() {
+        let dir = PathBuf::from(format!("/tmp/g3d-bootex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+
+        let primary_t = Target::namespace_in(&dir, "prim");
+        let extra_t = Target::namespace_in(&dir, "agents-dev");
+        let (p_srv, p_stop) =
+            spawn_mock_termd(primary_t.resolve_socket().unwrap(), "prim", vec!["t1"]);
+        let (e_srv, e_stop) = spawn_mock_termd(
+            extra_t.resolve_socket().unwrap(),
+            "agents-dev",
+            vec!["agent-a"],
+        );
+
+        let mut sessions = Sessions::open_targets(
+            &primary_t,
+            &[("agents".to_owned(), extra_t)],
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        assert_eq!(sessions.extra_namespaces(), vec!["agents=agents-dev"]);
+        let _ = sessions.adopt("t1").unwrap();
+        let _ = sessions.adopt("gx-a").unwrap();
+
+        let mut adopted = vec![("t1".to_owned(), 80, 24), ("gx-a".to_owned(), 80, 24)];
+        let mut live_ids = vec!["t1".to_owned(), "gx-a".to_owned()];
+
+        // 1. Same `role=namespace` spec on boot must NOT detach or drop adopted sessions.
+        reconcile_boot_extra_namespaces(
+            &mut sessions,
+            &mut adopted,
+            &mut live_ids,
+            &["agents=agents-dev".to_owned()],
+            None,
+        );
+        assert_eq!(sessions.extra_namespaces(), vec!["agents=agents-dev"]);
+        assert!(sessions.session("gx-a").is_some());
+        assert_eq!(adopted.len(), 2);
+        assert_eq!(live_ids, vec!["t1", "gx-a"]);
+
+        // 2. Removing the extra namespace during startup MUST detach `gx-a` AND strip it from
+        //    `adopted` and `live_ids` so no sessionless ghost panel mounts.
+        reconcile_boot_extra_namespaces(&mut sessions, &mut adopted, &mut live_ids, &[], None);
+        assert!(sessions.extra_namespaces().is_empty());
+        assert!(sessions.session("gx-a").is_none());
+        assert_eq!(adopted, vec![("t1".to_owned(), 80, 24)]);
+        assert_eq!(live_ids, vec!["t1".to_owned()]);
+
+        drop(sessions);
+        p_stop.store(true, Ordering::Release);
+        e_stop.store(true, Ordering::Release);
+        let _ = p_srv.join();
+        let _ = e_srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

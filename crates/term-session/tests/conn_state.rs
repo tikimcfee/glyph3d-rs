@@ -8124,3 +8124,228 @@ fn offline_watch_resubscribe_and_read_only_recall_refusal_clear_cached_lease() {
     primary_stop.store(true, Ordering::Release);
     let _ = primary_server.join();
 }
+
+/// Live extra-namespace attach, detach (without killing PTYs), index shift across multiple extra
+/// namespaces, saved-only filter on `"agents"`, and clean re-attach (`t120`).
+#[test]
+fn live_attach_detach_and_reattach_extra_namespaces_preserves_ptys_and_indices() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicBool;
+
+    let scratch = ScratchDir::new("liveextra");
+    let primary_target = Target::namespace_in(&scratch.0, "prim");
+    let work_target = Target::namespace_in(&scratch.0, "work");
+    let agents_target = Target::namespace_in(&scratch.0, "agents");
+    let primary_sock = primary_target.resolve_socket().unwrap();
+    let work_sock = work_target.resolve_socket().unwrap();
+    let agents_sock = agents_target.resolve_socket().unwrap();
+
+    let (primary_server, primary_stop) = spawn_idle_primary(primary_sock);
+
+    let spawn_mock_extra = |sock: PathBuf,
+                            instance: &'static str,
+                            terms: Vec<&'static str>,
+                            killed: Arc<AtomicBool>| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            let mut clients = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let terms_c = terms.clone();
+                        let killed_c = Arc::clone(&killed);
+                        let stop_c = Arc::clone(&stop_bg);
+                        clients.push(thread::spawn(move || {
+                            let mut dec = FrameDecoder::default();
+                            while let Some(f) = read_frame(&mut s, &mut dec) {
+                                if stop_c.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if f.ty == ty::HELLO {
+                                    send_welcome(&mut s, instance, 1, false);
+                                    continue;
+                                }
+                                if f.ty != ty::REQUEST {
+                                    continue;
+                                }
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let req = v["req"].as_u64().unwrap_or(0);
+                                match v["op"].as_str() {
+                                    Some("status_follow") => {
+                                        send_reply(
+                                            &mut s,
+                                            req,
+                                            serde_json::json!({"interval_ms": 500}),
+                                        );
+                                    }
+                                    Some("list") => {
+                                        let list: Vec<_> = terms_c
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, id)| {
+                                                serde_json::json!({
+                                                    "id": id,
+                                                    "handle": (i + 1) as u32,
+                                                    "pid": 1000 + i as u32,
+                                                    "argv": ["/bin/sh"],
+                                                    "cwd": "/tmp",
+                                                    "cols": 80,
+                                                    "rows": 24,
+                                                    "title": "",
+                                                    "alt": false,
+                                                    "seq": 1,
+                                                    "created_at": 1,
+                                                    "subscribers": {"own": 0, "attach": 0, "watch": 0}
+                                                })
+                                            })
+                                            .collect();
+                                        send_reply(
+                                            &mut s,
+                                            req,
+                                            serde_json::json!({"terminals": list}),
+                                        );
+                                    }
+                                    Some("subscribe") => {
+                                        let tid = v["id"].as_str().unwrap_or("?");
+                                        let h = 10 + (req as u32 % 100);
+                                        send_reply(
+                                            &mut s,
+                                            req,
+                                            serde_json::json!({"handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                                        );
+                                        send_repaint(
+                                            &mut s,
+                                            h,
+                                            80,
+                                            24,
+                                            format!("LIVE:{instance}:{tid}").as_bytes(),
+                                        );
+                                    }
+                                    Some("kill") => {
+                                        killed_c.store(true, Ordering::Release);
+                                        send_reply(&mut s, req, serde_json::json!({}));
+                                    }
+                                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::yield_now();
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in clients {
+                let _ = c.join();
+            }
+        });
+        (handle, stop)
+    };
+
+    let work_killed = Arc::new(AtomicBool::new(false));
+    let agents_killed = Arc::new(AtomicBool::new(false));
+    let (work_srv, work_stop) = spawn_mock_extra(
+        work_sock,
+        "work-1",
+        vec!["t-work"],
+        Arc::clone(&work_killed),
+    );
+    let (agents_srv, agents_stop) = spawn_mock_extra(
+        agents_sock,
+        "agents-1",
+        vec!["agent-saved", "agent-unsaved"],
+        Arc::clone(&agents_killed),
+    );
+
+    let wake = Arc::new(WakeSignal::default());
+    // Boot with ZERO extra namespaces attached.
+    let mut sessions = Sessions::open_targets(&primary_target, &[], wake.waker()).unwrap();
+    assert!(sessions.extra_namespaces().is_empty());
+
+    // 1. Live-attach `work` (unfiltered) and `agents` (saved-only filter).
+    assert!(sessions.attach_extra_namespace("work", None));
+    assert!(
+        !sessions.attach_extra_namespace("work", None),
+        "duplicate attach must be a no-op"
+    );
+    assert!(
+        !sessions.attach_extra_namespace("prim", None),
+        "primary ns must not attach as extra"
+    );
+    let saved: BTreeSet<String> = ["gx-saved".to_owned()].into_iter().collect();
+    assert!(sessions.attach_extra_namespace("agents", Some(saved)));
+    assert_eq!(sessions.extra_namespaces(), vec!["work", "agents"]);
+
+    let mut appeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        appeared.extend(sessions.take_external_appeared());
+        sessions.is_extra_connected("work")
+            && sessions.is_extra_connected("agents")
+            && appeared.iter().any(|id| id == "work/t-work")
+            && appeared.iter().any(|id| id == "gx-saved")
+    }));
+    assert!(
+        !appeared.iter().any(|id| id == "gx-unsaved"),
+        "saved-only filter must hold unsaved agents detached on live attach: {appeared:?}"
+    );
+
+    sessions.adopt("work/t-work").unwrap();
+    sessions.adopt("gx-saved").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("work/t-work")
+            .is_some_and(|s| screen_text(s).contains("LIVE:work-1:t-work"))
+            && sessions
+                .screen("gx-saved")
+                .is_some_and(|s| screen_text(s).contains("LIVE:agents-1:agent-saved"))
+    }));
+
+    // 2. Live-detach `work` (index 0): must return `["work/t-work"]`, never kill its PTY, and
+    //    keep `agents` (shifted from index 1 -> index 0) healthy and connected.
+    let detached = sessions.detach_extra_namespace("work");
+    assert_eq!(detached, vec!["work/t-work".to_owned()]);
+    assert!(sessions.screen("work/t-work").is_none());
+    assert!(
+        !work_killed.load(Ordering::Acquire),
+        "detach must never kill PTYs"
+    );
+    assert_eq!(sessions.extra_namespaces(), vec!["agents"]);
+    assert!(sessions.is_extra_connected("agents"));
+    // Verify `gx-saved` still maps cleanly after index shift.
+    assert!(sessions.screen("gx-saved").is_some());
+
+    // 3. Re-attach `work` live: reconnects and surfaces `work/t-work` again.
+    assert!(sessions.attach_extra_namespace("work", None));
+    let mut reappeared = Vec::new();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        reappeared.extend(sessions.take_external_appeared());
+        sessions.is_extra_connected("work") && reappeared.iter().any(|id| id == "work/t-work")
+    }));
+    sessions.adopt("work/t-work").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("work/t-work")
+            .is_some_and(|s| screen_text(s).contains("LIVE:work-1:t-work"))
+    }));
+
+    // Clean teardown.
+    let _ = sessions.detach_extra_namespace("agents");
+    assert!(!agents_killed.load(Ordering::Acquire));
+    drop(sessions);
+    work_stop.store(true, Ordering::Release);
+    agents_stop.store(true, Ordering::Release);
+    primary_stop.store(true, Ordering::Release);
+    let _ = work_srv.join();
+    let _ = agents_srv.join();
+    let _ = primary_server.join();
+}

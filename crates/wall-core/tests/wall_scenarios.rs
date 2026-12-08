@@ -6955,6 +6955,83 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         .run("wall.focus.publish")
         .text
         .ends_with("last: agent focus --client wall --clear · ok"));
+
+    // Generic remote terminal (`<host>/<ns>/<id>`) splits into `--terminal`, `--ns`,
+    // and `--target-host`; remote agent panels still publish as `<name>@<host>`.
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("peer-a/rs-wall/clock-1", 80, 24));
+    h.run_ok("wall.focus peer-a/rs-wall/clock-1");
+    assert_eq!(
+        h.wall.focus_target(),
+        FocusTarget::ScopedTerminal {
+            host: Some("peer-a".into()),
+            ns: "rs-wall".into(),
+            terminal: "clock-1".into(),
+        }
+    );
+    assert_eq!(
+        focus_argv(&h.wall.focus_target(), "local-wall", "voicebot"),
+        [
+            "focus",
+            "--client",
+            "wall",
+            "--terminal",
+            "clock-1",
+            "--ns",
+            "rs-wall",
+            "--target-host",
+            "peer-a",
+            "--for-bot",
+            "voicebot",
+        ]
+    );
+
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("peer-a/agents/agent-lead", 80, 24));
+    h.run_ok("wall.focus peer-a/agents/agent-lead");
+    assert_eq!(
+        h.wall.focus_target(),
+        FocusTarget::Agent("lead@peer-a".into())
+    );
+    assert_eq!(
+        focus_argv(&h.wall.focus_target(), "local-wall", ""),
+        ["focus", "--client", "wall", "lead@peer-a"]
+    );
+
+    // Local extra-namespace non-agent terminal (`<ns>/<id>`) publishes with its own `--ns`.
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("extra-ns/t9", 80, 24));
+    h.run_ok("wall.focus extra-ns/t9");
+    assert_eq!(
+        h.wall.focus_target(),
+        FocusTarget::ScopedTerminal {
+            host: None,
+            ns: "extra-ns".into(),
+            terminal: "t9".into(),
+        }
+    );
+    assert_eq!(
+        focus_argv(&h.wall.focus_target(), "rs-wall", ""),
+        [
+            "focus",
+            "--client",
+            "wall",
+            "--terminal",
+            "t9",
+            "--ns",
+            "extra-ns",
+        ]
+    );
+
+    // `wall.close` help distinguishes detaching remote/agent panels from killing local shells.
+    let close_help = h.wall.run("help wall.close");
+    assert!(
+        !close_help.is_err()
+            && close_help.text.contains("detach")
+            && close_help.text.contains("kill"),
+        "expected wall.close help to name both detach and kill: {}",
+        close_help.text
+    );
 }
 
 /// termd answers a resize some frames after the wall asks. A fullscreen

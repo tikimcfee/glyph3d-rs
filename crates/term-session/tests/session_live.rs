@@ -7,9 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -23,9 +25,109 @@ use termd_client::Termd;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
+struct ParentDeathGuard {
+    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+}
+
+const DEATH_GUARD_SCRIPT: &str = r#"
+dir=$1
+sock=$2
+lock="$sock.lock"
+status=""
+IFS= read -r status || true
+[ "$status" = "ok" ] && exit 0
+read_pid() {
+    [ -f "$lock" ] || return 1
+    p=$(tr -cd '0-9' < "$lock" 2>/dev/null || true)
+    [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null || return 1
+    printf '%s\n' "$p"
+}
+stop_pid() {
+    p=$1
+    kill -TERM "$p" 2>/dev/null || return 0
+    i=0
+    while [ "$i" -lt 250 ]; do
+        kill -0 "$p" 2>/dev/null || return 0
+        sleep 0.02
+        i=$((i + 1))
+    done
+    kill -KILL "$p" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 50 ]; do
+        kill -0 "$p" 2>/dev/null || return 0
+        sleep 0.02
+        i=$((i + 1))
+    done
+}
+last=""
+for _ in 1 2 3; do
+    pid=$(read_pid || true)
+    if [ -n "$pid" ] && [ "$pid" != "$last" ]; then
+        stop_pid "$pid"
+        last="$pid"
+    else
+        break
+    fi
+done
+case "$dir" in
+    /tmp/g3d-*) rm -rf "$dir" 2>/dev/null || true ;;
+esac
+"#;
+
+extern "C" {
+    fn setsid() -> std::ffi::c_int;
+}
+
+impl ParentDeathGuard {
+    fn spawn(dir: &Path, sock: &Path) -> Self {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(DEATH_GUARD_SCRIPT)
+            .arg("g3d-scratch-guard")
+            .arg(dir)
+            .arg(sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid(2)` is async-signal-safe (POSIX) and detaches the guardian from the
+        // test's process group so group kills still trigger pipe EOF teardown.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .expect("spawn scratch daemon parent-death guard");
+        let stdin = child.stdin.take();
+        Self {
+            stdin,
+            child: Some(child),
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"ok\n");
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ParentDeathGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 struct ScratchDaemon {
     dir: PathBuf,
     ns: String,
+    guard: ParentDeathGuard,
 }
 
 impl ScratchDaemon {
@@ -41,7 +143,9 @@ impl ScratchDaemon {
             "socket path must stay under 100 bytes: {}",
             dir.display()
         );
-        Self { dir, ns }
+        let sock = dir.join(format!("termd-{ns}.sock"));
+        let guard = ParentDeathGuard::spawn(&dir, &sock);
+        Self { dir, ns, guard }
     }
 
     fn target(&self) -> Target {
@@ -63,6 +167,7 @@ impl Drop for ScratchDaemon {
         }
         wait_for_the_holder_to_go(&sock, holder);
         let _ = fs::remove_dir_all(&self.dir);
+        self.guard.disarm();
     }
 }
 

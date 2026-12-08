@@ -117,7 +117,7 @@ pub(super) fn card_edge_grip(
     if mine && resp.drag_stopped() {
         state.resize = None;
     }
-    if resp.double_clicked() {
+    if crate::panels::resize::grip_double_clicked(&resp) {
         state.resize = None;
         out.push(format!("wall.config {} default", edge_knob(side)));
     }
@@ -1144,5 +1144,60 @@ mod tests {
             &input,
         );
         assert_eq!(out, vec!["wall.agent.side t1 top"]);
+    }
+
+    #[test]
+    fn edge_grip_double_click_resets_after_prior_click_elsewhere() {
+        let ctx = egui::Context::default();
+        let vp = egui::vec2(1280.0, 900.0);
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut view = sample_descriptor("t1");
+        view.side = AgentSide::Right;
+        let input = AgentViewPanelInput {
+            cards: vec![AgentViewCardInput {
+                view,
+                placement: placement_at(400, 100, 448, 272, 1.0, true),
+                terminal_screen_rect: None,
+            }],
+            fullscreen: false,
+            units: PlacementUnits::Points,
+        };
+        let mut state = AgentViewPanelState::new();
+        let _ = run_frame(&ctx, vp, Vec::new(), &mut state, &input);
+        let grip = state.hit_rect("t1", "resize").unwrap().center();
+
+        // Click far away from the card's outer edge first.
+        let elsewhere = egui::pos2(20.0, 20.0);
+        let _ = run_frame(
+            &ctx,
+            vp,
+            vec![egui::Event::PointerMoved(elsewhere), press(elsewhere, true)],
+            &mut state,
+            &input,
+        );
+        let _ = run_frame(&ctx, vp, vec![press(elsewhere, false)], &mut state, &input);
+
+        // Single click on the edge grip must not reset.
+        let mut first = run_frame(
+            &ctx,
+            vp,
+            vec![egui::Event::PointerMoved(grip), press(grip, true)],
+            &mut state,
+            &input,
+        )
+        .0;
+        first.extend(run_frame(&ctx, vp, vec![press(grip, false)], &mut state, &input).0);
+        assert!(first.is_empty(), "single click must not reset: {first:?}");
+
+        // Second click on the edge grip (within 0.6 s of the click elsewhere -> egui count == 3)
+        // must still reset the width knob to default.
+        let mut second = run_frame(&ctx, vp, vec![press(grip, true)], &mut state, &input).0;
+        second.extend(run_frame(&ctx, vp, vec![press(grip, false)], &mut state, &input).0);
+        assert_eq!(second, vec!["wall.config agentViewWidth default"]);
     }
 }
