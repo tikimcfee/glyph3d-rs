@@ -197,6 +197,8 @@ pub enum Event {
         handle: u32,
         role: Role,
         reason: Option<String>,
+        /// Reader-thread monotonic wire sequence stamped when this role change was routed.
+        wire_seq: u64,
     },
     /// (1.9, feature `owner_meta`) Current terminal owner changed (`None` when vacant).
     Owner {
@@ -314,6 +316,9 @@ struct TrackedSub {
     /// reconnect restore), so callers synchronizing out-of-band state never clobber a newer wire
     /// event.
     role_seq: u64,
+    /// Reader-thread wire-ordered liveness of this handle's link (`false` after `EVENT link`
+    /// `reconnecting`/`lost`/`ended` or offline mux subscribe until `EVENT link live` arrives).
+    link_live: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -723,6 +728,19 @@ impl TermdHandle {
             .map(|t| t.role_seq)
     }
 
+    /// Returns whether `handle`'s link is currently `Live` as last observed on the reader thread
+    /// in wire order (`false` if `handle` closed, subscribed offline on a mux bridge before
+    /// `EVENT link live`, or received `EVENT link` `reconnecting`/`lost`/`ended`).
+    pub fn handle_link_is_live(&self, handle: u32) -> bool {
+        self.shared
+            .subs
+            .lock()
+            .expect("subs mutex poisoned")
+            .by_handle
+            .get(&handle)
+            .is_some_and(|t| t.link_live)
+    }
+
     /// Promotes an `attach` subscription on `handle` to `own` with protocol 1.9 options
     /// (`if_vacant`, `transient`, `lease`, `recall`, and optional atomic resize).
     pub fn take_with(&self, handle: u32, opts: &TakeOptions) -> Result<TakeReply, Error> {
@@ -811,7 +829,15 @@ impl TermdHandle {
 
     /// Resizes `handle` (requires [`Role::Own`]).
     pub fn resize(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        let _: EmptyReply = self.request_with_effect(
+        self.resize_with_seq(handle, cols, rows)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Same as [`Self::resize`], also returning the reader-thread monotonic wire sequence (`0` if
+    /// no wire reply arrived) so callers can guard `not_owner` demotion against racing `EVENT role`
+    /// frames.
+    pub fn resize_with_seq(&self, handle: u32, cols: u16, rows: u16) -> Result<(), (Error, u64)> {
+        let (_reply, _seq): (EmptyReply, u64) = self.request_with_effect_seq(
             WireOp::Resize { handle, cols, rows },
             PendingEffect::Resize { handle, cols, rows },
         )?;
@@ -1857,7 +1883,7 @@ fn reader_loop(
                         ) {
                             return;
                         }
-                        for (handle, role, reason) in role_changes {
+                        for (handle, role, reason, wire_seq) in role_changes {
                             if !push_event(
                                 &events_tx,
                                 wake.as_ref(),
@@ -1865,6 +1891,7 @@ fn reader_loop(
                                     handle,
                                     role,
                                     reason,
+                                    wire_seq,
                                 },
                             ) {
                                 return;
@@ -2017,7 +2044,7 @@ fn fail_all_pending(
     shared.conn_cv.notify_all();
 }
 
-type RoleChangeNotice = (u32, Role, Option<String>);
+type RoleChangeNotice = (u32, Role, Option<String>, u64);
 
 type RestoreOutcome = (
     UnixStream,
@@ -2253,13 +2280,15 @@ fn reconnect_and_restore(
                     tracked.lease = if tracked.transient { reply.lease } else { None };
                 }
 
+                let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
                 if tracked.role != prev_role {
                     let reason =
                         (was_transient && generation_changed && tracked.role == Role::Attach)
                             .then(|| "upgrade".to_owned());
-                    role_changes.push((reply.handle, tracked.role, reason));
+                    role_changes.push((reply.handle, tracked.role, reason, seq));
                 }
-                tracked.role_seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
+                tracked.role_seq = seq;
+                tracked.link_live = !is_mux || (reply.cols > 0 && reply.rows > 0);
                 updated_subs.insert(reply.handle, tracked);
             }
             Err(err) if err.is_code(code::NO_TERMINAL) => {
@@ -2395,6 +2424,11 @@ fn apply_pending_effect(
                         None
                     };
                     let is_transient = sub.role == Role::Own && sub.transient.unwrap_or(transient);
+                    let is_mux = shared
+                        .welcome
+                        .lock()
+                        .expect("welcome mutex poisoned")
+                        .has_feature("mux");
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     table.by_handle.insert(
                         sub.handle,
@@ -2410,6 +2444,7 @@ fn apply_pending_effect(
                             lease: if is_transient { sub.lease } else { None },
                             viewport,
                             role_seq: wire_seq,
+                            link_live: !is_mux || (sub.cols > 0 && sub.rows > 0),
                         },
                     );
                 }
@@ -2478,7 +2513,16 @@ fn apply_pending_effect(
                     tracked.lease = None;
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                // Non-`not_owner` error carries no authoritative role change: drop any cached
+                // recall token, preserve `tracked.transient` (so a transient lessee is never
+                // escalated to durable `Own` on reconnect), and leave `tracked.role_seq` at the
+                // last authoritative role transition (`<= wire_seq`).
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.lease = None;
+                }
+            }
         },
         PendingEffect::Viewport { handle, viewport } => {
             if outcome.is_ok() {
@@ -2738,8 +2782,8 @@ fn route_json_event(
         }
         "role" => {
             if let Ok(ev) = serde_json::from_slice::<RoleEv>(payload) {
+                let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
                 {
-                    let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     if let Some(tracked) = table.by_handle.get_mut(&handle) {
                         tracked.role = ev.role;
@@ -2758,6 +2802,7 @@ fn route_json_event(
                         handle,
                         role: ev.role,
                         reason: ev.reason,
+                        wire_seq: seq,
                     },
                 );
             }
@@ -2837,6 +2882,13 @@ fn route_json_event(
         }
         "link" => {
             if let Ok(link) = serde_json::from_slice::<LinkEvent>(payload) {
+                let is_live = matches!(link.state, LinkState::Live { .. });
+                {
+                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                        tracked.link_live = is_live;
+                    }
+                }
                 return push_event(events_tx, wake, Event::Link { handle, link });
             }
         }
@@ -4395,7 +4447,7 @@ mod tests {
                 writer: None,
             }
         );
-        assert_eq!(
+        assert!(matches!(
             client
                 .events()
                 .recv_timeout(Duration::from_secs(2))
@@ -4403,9 +4455,10 @@ mod tests {
             Event::Role {
                 handle: 4,
                 role: Role::Attach,
-                reason: Some("upgrade".into()),
-            }
-        );
+                reason: Some(ref r),
+                wire_seq,
+            } if r == "upgrade" && wire_seq > 0
+        ));
 
         drop(client);
         server.join().unwrap();
@@ -4577,6 +4630,7 @@ mod tests {
                     handle: 7,
                     role: Role::Attach,
                     reason,
+                    ..
                 } if reason.as_deref() == Some("upgrade") => saw_upgrade_demote = true,
                 _ => {}
             }

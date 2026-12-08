@@ -752,13 +752,22 @@ impl Sessions {
     }
 
     /// Resubscribes a session whose explicit `repaint` was refused so it receives a fresh
-    /// authoritative `REPAINT` without stealing ownership.
-    fn resubscribe_after_repaint_refusal(&mut self, id: &str) {
-        let Some(prev) = self.live.get(id) else {
-            return;
+    /// authoritative `REPAINT` without stealing or escalating ownership.
+    fn resubscribe_after_repaint_refusal(&mut self, id: &str, news: &mut Vec<News>) -> bool {
+        let Some(origin) = self.live.get(id).map(|t| t.origin.clone()) else {
+            return false;
         };
-        let origin = prev.origin.clone();
+        if let SessionOrigin::Remote { host, ns, terminal } = origin {
+            self.enqueue_mux_resub(id.to_owned(), host, ns, terminal);
+            return false;
+        }
+
+        let Some(mut prev) = self.live.remove(id) else {
+            return false;
+        };
         let prev_role = prev.session.role();
+        let prev_transient = prev.session.is_transient_owner();
+        let prev_lease = prev.session.cached_lease().cloned();
         let prev_visible = prev.session.is_visible();
         let prev_repaint_unsupported = prev.session.is_repaint_unsupported();
         let prev_conn_state = prev.reported_conn_state.clone();
@@ -767,75 +776,128 @@ impl Sessions {
         let prev_writer = prev.reported_writer.clone();
         let prev_size = prev.reported_size;
 
-        match origin {
-            SessionOrigin::Remote { host, ns, terminal } => {
-                self.enqueue_mux_resub(id.to_owned(), host, ns, terminal);
-            }
+        // Unsubscribe synchronously BEFORE re-subscribing: `g3d-termd` allows at most one
+        // subscription per terminal per connection and rejects an overlapping subscribe with
+        // `already_subscribed`.
+        prev.session.unsubscribe_sync();
+        drop(prev);
+
+        // Never escalate a transient lease into durable `Role::Own` across resubscribe.
+        let resub_role = if prev_transient {
+            Role::Attach
+        } else {
+            prev_role
+        };
+
+        let (res, next_origin, is_agents_extra) = match origin {
             SessionOrigin::Primary => {
-                let res = if prev_role == Role::Own {
+                let res = if resub_role == Role::Own {
                     self.hub.attach_owner(id, None)
                 } else {
-                    self.hub.attach_with_options(&Subscribe::raw(id, prev_role))
+                    self.hub
+                        .attach_with_options(&Subscribe::raw(id, resub_role))
                 };
-                match res {
-                    Ok(session) => {
-                        if prev_repaint_unsupported {
-                            session.mark_repaint_unsupported();
-                        }
-                        if !prev_visible {
-                            session.set_visible(false);
-                        }
-                        let mut next = TrackedSession::new(session, SessionOrigin::Primary);
-                        next.reported_conn_state = prev_conn_state;
-                        next.reported_role = prev_reported_role;
-                        next.reported_owner = prev_owner;
-                        next.reported_writer = prev_writer;
-                        next.reported_size = prev_size;
-                        self.live.insert(id.to_owned(), next);
-                    }
-                    Err(err) => {
-                        log::warn!("resubscribe {id} after refused repaint failed: {err}");
-                    }
-                }
+                (res, SessionOrigin::Primary, false)
             }
             SessionOrigin::Extra { idx, raw_id } => {
                 let Some(extra) = self.extras.get(idx) else {
-                    return;
+                    news.push(News::Ended { id: id.to_owned() });
+                    return false;
                 };
                 let ns_name = extra.name.clone();
                 let Some(ref ehub) = extra.hub else {
-                    return;
+                    news.push(News::Ended { id: id.to_owned() });
+                    return false;
                 };
                 let res = ehub.attach_with_options(&Subscribe {
                     flow: Some(Flow::Lossy),
-                    ..Subscribe::raw(&raw_id, prev_role)
+                    ..Subscribe::raw(&raw_id, resub_role)
                 });
-                match res {
-                    Ok(session) => {
-                        if ns_name == "agents" {
-                            session.set_dismissible_on_close(true);
-                        }
-                        if prev_repaint_unsupported {
-                            session.mark_repaint_unsupported();
-                        }
-                        if !prev_visible {
-                            session.set_visible(false);
-                        }
-                        let mut next =
-                            TrackedSession::new(session, SessionOrigin::Extra { idx, raw_id });
-                        next.reported_conn_state = prev_conn_state;
-                        next.reported_role = prev_reported_role;
-                        next.reported_owner = prev_owner;
-                        next.reported_writer = prev_writer;
-                        next.reported_size = prev_size;
-                        self.live.insert(id.to_owned(), next);
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "resubscribe {id} ({ns_name}) after refused repaint failed: {err}"
-                        );
+                (
+                    res,
+                    SessionOrigin::Extra { idx, raw_id },
+                    ns_name == "agents",
+                )
+            }
+            SessionOrigin::Remote { .. } => unreachable!("handled above"),
+        };
+
+        match res {
+            Ok(mut session) => {
+                if is_agents_extra {
+                    session.set_dismissible_on_close(true);
+                }
+                if prev_repaint_unsupported {
+                    session.mark_repaint_unsupported();
+                }
+                if !prev_visible {
+                    session.set_visible(false);
+                } else if prev_transient {
+                    if let Some(lease) = prev_lease {
+                        session.arm_lease_recall(lease);
                     }
                 }
+                let pumped = session.pump();
+                let mut next = TrackedSession::new(session, next_origin);
+                let next_size = (next.session.screen().cols, next.session.screen().rows);
+                if next_size != prev_size && next.session.conn_state().is_live() {
+                    next.reported_size = next_size;
+                    news.push(News::Resized {
+                        id: id.to_owned(),
+                        cols: next_size.0,
+                        rows: next_size.1,
+                    });
+                } else {
+                    next.reported_size = prev_size;
+                }
+                if next.session.conn_state() != &prev_conn_state {
+                    let next_state = next.session.conn_state().clone();
+                    next.reported_conn_state = next_state.clone();
+                    news.push(News::ConnState {
+                        id: id.to_owned(),
+                        state: next_state,
+                    });
+                } else {
+                    next.reported_conn_state = prev_conn_state;
+                }
+                let next_role = next.session.role();
+                if next_role != prev_reported_role {
+                    next.reported_role = next_role;
+                    news.push(News::Role {
+                        id: id.to_owned(),
+                        role: next_role,
+                        owner: next.session.owner().map(|o| o.client.clone()),
+                    });
+                } else {
+                    next.reported_role = prev_reported_role;
+                }
+                if next.session.owner() != prev_owner.as_ref() {
+                    let next_owner = next.session.owner().cloned();
+                    next.reported_owner = next_owner.clone();
+                    news.push(News::Owner {
+                        id: id.to_owned(),
+                        owner: next_owner,
+                    });
+                } else {
+                    next.reported_owner = prev_owner;
+                }
+                if next.session.last_writer() != prev_writer.as_ref() {
+                    let next_writer = next.session.last_writer().cloned();
+                    next.reported_writer = next_writer.clone();
+                    news.push(News::Writer {
+                        id: id.to_owned(),
+                        writer: next_writer,
+                    });
+                } else {
+                    next.reported_writer = prev_writer;
+                }
+                self.live.insert(id.to_owned(), next);
+                pumped
+            }
+            Err(err) => {
+                log::warn!("resubscribe {id} after refused repaint failed: {err}");
+                news.push(News::Ended { id: id.to_owned() });
+                false
             }
         }
     }
@@ -2427,7 +2489,9 @@ impl Sessions {
         }
 
         for id in resub_for_repaint {
-            self.resubscribe_after_repaint_refusal(&id);
+            if self.resubscribe_after_repaint_refusal(&id, &mut news) {
+                any_screen_changed = true;
+            }
         }
 
         // Drain completed off-thread mux subscribe / re-subscribe outcomes from the active mux hub.
@@ -2499,7 +2563,7 @@ impl Sessions {
                             if new_session.pump() {
                                 any_screen_changed = true;
                             }
-                            let prev = self.live.get(&req.id).map(|t| {
+                            let prev = self.live.remove(&req.id).map(|t| {
                                 (
                                     t.reported_conn_state.clone(),
                                     t.reported_role,
