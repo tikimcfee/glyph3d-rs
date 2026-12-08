@@ -844,22 +844,14 @@ impl WallModel {
         self.geometry
     }
 
-    /// Update cell stride/padding (for example after switching `fontFamily`),
-    /// re-laying out any tiled or split groups to match the new metrics.
-    pub fn set_geometry(&mut self, geometry: CellGeometry) {
-        if self.geometry == geometry {
-            return;
-        }
-        self.geometry = geometry;
-        self.relayout_all_groups();
-        self.apply_z_order();
-        self.emit_change();
-    }
-
     /// Update cell stride/padding after a font family, size, or line-height change and
     /// resize every terminal's `(cols, rows)` grid to keep its world panel footprint,
     /// emitting [`WallEffect::ResizeTerminal`] for every terminal whose grid changed.
-    pub fn set_geometry_preserving_panels(&mut self, geometry: CellGeometry) {
+    ///
+    /// Kept test-only: production callers go through [`crate::wall::Wall::set_geometry_preserving_panels`],
+    /// which routes group relayout through [`crate::groups::Groups`] (the sole group layouter).
+    #[cfg(test)]
+    fn set_geometry_preserving_panels(&mut self, geometry: CellGeometry) {
         self.set_geometry_preserving_panels_inner(geometry, true);
     }
 
@@ -3853,8 +3845,9 @@ impl WallModel {
         union_rect(&tile_boxes).map(|u| Point::new(u.min_x, u.max_y))
     }
 
-    /// Re-lay out group `gid` (either packing shown tiles or fitting split panes).
-    pub fn relayout_group(&mut self, gid: &str) {
+    /// Re-lay out group `gid` (internal legacy helper kept private to `WallModel` tests;
+    /// production code lays out groups solely through [`crate::groups::Groups`]).
+    fn relayout_group(&mut self, gid: &str) {
         let Some(group) = self.store.group(gid).cloned() else {
             return;
         };
@@ -3948,8 +3941,9 @@ impl WallModel {
         }
     }
 
-    /// Re-lay out every group in creation order.
-    pub fn relayout_all_groups(&mut self) {
+    /// Re-lay out every group in creation order (internal to `WallModel`; production code uses
+    /// [`crate::groups::Groups::relayout_all`]).
+    fn relayout_all_groups(&mut self) {
         for gid in self.ordered_group_ids() {
             self.relayout_group(&gid);
         }
@@ -3976,8 +3970,9 @@ impl WallModel {
         }
     }
 
-    /// Padded backdrop frame rectangle of group `gid` at `zoom` (`None` when no member is shown).
-    pub fn group_frame_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
+    /// Padded backdrop frame rectangle of group `gid` at `zoom` (internal to `WallModel`;
+    /// production callers read [`crate::groups::Groups::frame_rect`] / [`crate::wall::GroupFrame`]).
+    fn group_frame_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
         let shown = self.shown_group_members(gid);
         if !self.group_shows(gid, 0) {
             return None;
@@ -3999,8 +3994,9 @@ impl WallModel {
         union_rect(&rects).map(|u| pad_rect(u, self.config.group_pad))
     }
 
-    /// Header bar rectangle above group `gid`'s frame at `zoom`.
-    pub fn group_header_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
+    /// Header bar rectangle above group `gid`'s frame at `zoom` (internal to `WallModel`;
+    /// production callers read [`crate::groups::Groups::header_rect`] / [`crate::wall::GroupFrame`]).
+    fn group_header_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
         let frame = self.group_frame_rect(gid, zoom)?;
         let header_h = (TITLE_BAR_PX / zoom.max(1e-9)).min(BAR_ROOM);
         Some(Rect {
@@ -4011,8 +4007,8 @@ impl WallModel {
         })
     }
 
-    /// Combined frame + header bounding box of group `gid` at `zoom`.
-    pub fn group_box_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
+    /// Combined frame + header bounding box of group `gid` at `zoom` (internal to `WallModel`).
+    fn group_box_rect(&self, gid: &str, zoom: f64) -> Option<Rect> {
         let frame = self.group_frame_rect(gid, zoom)?;
         match self.group_header_rect(gid, zoom) {
             Some(header) => union_rect(&[frame, header]),
@@ -4020,8 +4016,9 @@ impl WallModel {
         }
     }
 
-    /// Hit-test a divider inside split group `gid` within `tol` world units of `point`.
-    pub fn group_divider_at(&self, gid: &str, point: Point, tol: f64) -> Option<Divider> {
+    /// Hit-test a divider inside split group `gid` within `tol` world units of `point`
+    /// (internal to `WallModel`; production callers use [`crate::groups::Groups::group_divider_at`]).
+    fn group_divider_at(&self, gid: &str, point: Point, tol: f64) -> Option<Divider> {
         let group = self.store.group(gid)?;
         if group.layout != GroupLayout::Split {
             return None;

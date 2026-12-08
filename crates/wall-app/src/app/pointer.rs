@@ -1401,8 +1401,13 @@ mod pointer_fidelity_tests {
         }
         assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
         let gid = wall.model().store().group_of("g-a").unwrap().to_owned();
-        let zoom = wall.camera().zoom().max(1e-9);
-        let header = wall.model().group_header_rect(&gid, zoom).unwrap();
+        let header = wall
+            .frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .header_rect;
         let hc = Point::new(
             0.5 * (header.min_x + header.max_x),
             0.5 * (header.min_y + header.max_y),
@@ -1484,8 +1489,13 @@ mod pointer_fidelity_tests {
         // the group's header bar so `wall.hit(world)` returns `CanvasHit::GroupHeader`.
         assert!(wall.run("terminal.focus g-a").text.starts_with("OK"));
         let group_id = wall.model().store().group_of("g-a").unwrap().to_owned();
-        let zoom = wall.camera().zoom().max(1e-9);
-        let header = wall.model().group_header_rect(&group_id, zoom).unwrap();
+        let header = wall
+            .frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == group_id)
+            .unwrap()
+            .header_rect;
         let header_center = Point::new(
             0.5 * (header.min_x + header.max_x),
             0.5 * (header.min_y + header.max_y),
