@@ -1028,6 +1028,37 @@ fn cmd_t_opens_a_terminal_and_cmd_w_closes_the_focused_one() {
     );
 }
 
+/// A terminal the wall didn't ask for (another agent's spawn, another client) joins the wall
+/// where it lands: focus and the camera stay where they were. One the wall asked for
+/// (Cmd+T here) still takes focus.
+#[test]
+fn a_terminal_that_arrives_unasked_leaves_focus_and_camera_alone() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+    let pose = h.wall.camera().pose();
+
+    let arrived = "gx-helper";
+    h.screens.insert(arrived.to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(arrived, 80, 24).with_title("helper"));
+    h.settle();
+    assert!(
+        h.wall.terminal(arrived).is_some(),
+        "the arrival is on the wall"
+    );
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()), "focus stays on t1");
+    assert_eq!(h.wall.camera().pose(), pose, "the camera stays put");
+
+    h.key_press("t", "KeyT", MODS_META);
+    h.settle();
+    assert_eq!(
+        h.wall.focused_id(),
+        Some("t2"),
+        "Cmd+T's terminal is focused"
+    );
+}
+
 /// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
 /// new split group's, a group's takes the new pane in, and leaving restores
 /// the panes' canvas sizes (halves of the canvas size, not of the fullscreen one).

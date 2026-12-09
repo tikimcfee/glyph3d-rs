@@ -1439,6 +1439,7 @@ mod tests {
     fn test_wall() -> Wall {
         let mut wall = Wall::in_memory(WallOptions::default());
         wall.terminal_appeared(TerminalAppeared::new("t1", 100, 30).with_title("zsh"));
+        let _ = wall.run("wall.focus t1");
         let _ = wall.run("wall.fit");
         let _ = wall.tick(5.0, 5000.0);
         let _ = wall.drain_effects();

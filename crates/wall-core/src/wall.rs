@@ -3012,7 +3012,11 @@ impl WallCore {
             }
         }
 
-        self.focus(Some(&id), true);
+        // Only a terminal this wall asked for takes focus and the camera. One that arrives on
+        // its own (another agent's spawn, another client) joins the wall where it lands.
+        if pending.is_some() {
+            self.focus(Some(&id), true);
+        }
         if let Some(PendingSpawn {
             window_top_left: Some(at),
             zoom_when_asked,
