@@ -7,11 +7,13 @@ use std::collections::HashSet;
 use agent_manager_core::commands::{
     agent_offers as manager_agent_offers, backup as manager_backup,
     decide_answer as manager_decide_answer, friction_resolve as manager_friction_resolve,
-    prune as manager_prune, prune_dry_run as manager_prune_dry_run,
-    task_block as manager_task_block, task_claim as manager_task_claim,
-    task_release as manager_task_release, task_update_state as manager_task_update_state,
-    track as manager_track, untrack_confirm as manager_untrack_confirm, Action, Command,
-    Offer as ManagerOffer,
+    practice_edit as manager_practice_edit,
+    practice_proposal_answer as manager_practice_proposal_answer,
+    practice_propose as manager_practice_propose, prune as manager_prune,
+    prune_dry_run as manager_prune_dry_run, task_block as manager_task_block,
+    task_claim as manager_task_claim, task_release as manager_task_release,
+    task_update_state as manager_task_update_state, track as manager_track,
+    untrack_confirm as manager_untrack_confirm, Action, Command, Offer as ManagerOffer,
 };
 use agent_manager_core::sessions::SessionLine;
 use agent_manager_core::{SessionState, Slice, View};
@@ -19,6 +21,7 @@ use serde_json::json;
 use wall_core::bus::is_bus_target;
 use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
+    PRACTICE_ANSWER_ACTIONS, PRACTICE_ANSWER_USAGE, PRACTICE_EDIT_USAGE, PRACTICE_PROPOSE_USAGE,
 };
 use wall_core::router::{
     decode_call_invocation, redact_relay_secrets, split_before_double_dash, split_first_verb_word,
@@ -505,6 +508,9 @@ fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
         "wall.task.done" => Some(("wall.task.done", 1)),
         "wall.decision.answer" => Some(("wall.decision.answer", 1)),
         "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
+        "wall.practice.edit" => Some(("wall.practice.edit", 1)),
+        "wall.practice.propose" => Some(("wall.practice.propose", 1)),
+        "wall.practice.answer" => Some(("wall.practice.answer", 1)),
         "wall.fleet.backup" => Some(("wall.fleet.backup", 1)),
         "wall.fleet.prune" => Some(("wall.fleet.prune", 1)),
         "wall.fleet.untrack" => Some(("wall.fleet.untrack", 1)),
@@ -523,6 +529,9 @@ fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
             (Some("task"), Some("done")) => Some(("wall.task.done", 3)),
             (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
             (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
+            (Some("practice"), Some("edit")) => Some(("wall.practice.edit", 3)),
+            (Some("practice"), Some("propose")) => Some(("wall.practice.propose", 3)),
+            (Some("practice"), Some("answer")) => Some(("wall.practice.answer", 3)),
             (Some("fleet"), Some("backup")) => Some(("wall.fleet.backup", 3)),
             (Some("fleet"), Some("prune")) => Some(("wall.fleet.prune", 3)),
             (Some("fleet"), Some("untrack")) => Some(("wall.fleet.untrack", 3)),
@@ -629,6 +638,24 @@ pub(crate) enum ParsedFleetAction {
         id: u64,
         note: String,
     },
+    PracticeEdit {
+        path: String,
+        content: String,
+        why: String,
+        base_blob: String,
+        proposal: i64,
+    },
+    PracticePropose {
+        path: String,
+        what: String,
+        why: String,
+        base_blob: String,
+    },
+    PracticeAnswer {
+        id: i64,
+        action: String,
+        note: String,
+    },
     FleetBackup,
     FleetPrune {
         days: u32,
@@ -656,6 +683,11 @@ impl ParsedFleetAction {
             }
             Self::DecisionAnswer { .. } => vec![Slice::Decisions],
             Self::FrictionResolve { .. } => vec![Slice::Friction],
+            Self::PracticeEdit { .. }
+            | Self::PracticePropose { .. }
+            | Self::PracticeAnswer { .. } => {
+                vec![Slice::Practice]
+            }
             Self::FleetUntrack { .. } | Self::FleetTrack { .. } => vec![Slice::Sessions],
         }
     }
@@ -684,6 +716,9 @@ impl ParsedFleetAction {
             Self::TaskDone { id, .. } => format!("task done {id}"),
             Self::DecisionAnswer { id, .. } => format!("stage decision answer {id}"),
             Self::FrictionResolve { id, .. } => format!("friction resolve #{id}"),
+            Self::PracticeEdit { path, .. } => format!("practice edit {path}"),
+            Self::PracticePropose { path, .. } => format!("practice propose {path}"),
+            Self::PracticeAnswer { id, action, .. } => format!("practice {action} #{id}"),
             Self::FleetBackup => "manage backup".to_string(),
             Self::FleetPrune {
                 days,
@@ -1166,6 +1201,65 @@ fn parse_fleet_action(
                 verbatim_text,
             })
         }
+        "wall.practice.edit" => {
+            let (pre, content) = split_practice_args(args, raw_after_verb, PRACTICE_EDIT_USAGE)?;
+            let content = content.ok_or_else(|| PRACTICE_EDIT_USAGE.to_string())?;
+            let (path, opts) = practice_path_and_opts(&pre, &["--base", "--why", "--proposal"])?;
+            let proposal = match opts.get("--proposal") {
+                Some(v) => v
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("wall.practice.edit: invalid proposal id '{v}'"))?,
+                None => 0,
+            };
+            Ok(ParsedFleetAction::PracticeEdit {
+                path,
+                content,
+                why: opts.get("--why").cloned().unwrap_or_default(),
+                base_blob: opts.get("--base").cloned().unwrap_or_default(),
+                proposal,
+            })
+        }
+        "wall.practice.propose" => {
+            let (pre, what) = split_practice_args(args, raw_after_verb, PRACTICE_PROPOSE_USAGE)?;
+            let what = what.ok_or_else(|| PRACTICE_PROPOSE_USAGE.to_string())?;
+            let (path, opts) = practice_path_and_opts(&pre, &["--base", "--why"])?;
+            Ok(ParsedFleetAction::PracticePropose {
+                path,
+                what,
+                why: opts.get("--why").cloned().unwrap_or_default(),
+                base_blob: opts.get("--base").cloned().unwrap_or_default(),
+            })
+        }
+        "wall.practice.answer" => {
+            let (pre, note) = split_practice_args(args, raw_after_verb, PRACTICE_ANSWER_USAGE)?;
+            let (id, action, rest) = match pre.as_slice() {
+                [id, action, rest @ ..] => (id, action, rest),
+                _ => return Err(PRACTICE_ANSWER_USAGE.to_string()),
+            };
+            let id = id
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| PRACTICE_ANSWER_USAGE.to_string())?;
+            if !PRACTICE_ANSWER_ACTIONS.contains(&action.as_str()) {
+                return Err(PRACTICE_ANSWER_USAGE.to_string());
+            }
+            // Without `--`, the words after the action are the note.
+            let note = match note {
+                Some(n) => n,
+                None => rest.join(" "),
+            };
+            if note.is_empty() && !rest.is_empty() {
+                return Err(PRACTICE_ANSWER_USAGE.to_string());
+            }
+            Ok(ParsedFleetAction::PracticeAnswer {
+                id,
+                action: action.clone(),
+                note,
+            })
+        }
         "wall.friction.resolve" => {
             // Preserve the note verbatim (keeping internal spaces, quotes, backslashes, and
             // leading `-` intact): supports `<id> -- <verbatim>`, `<id> <verbatim raw tail>`,
@@ -1487,6 +1581,39 @@ pub(crate) fn validate_parsed_fleet_action(
                 ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
         }
+        ParsedFleetAction::PracticeEdit {
+            path,
+            content,
+            why,
+            base_blob,
+            proposal,
+        } => match manager_practice_edit(path, content, why, base_blob, *proposal) {
+            ManagerOffer::Ready(cmd) => {
+                BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Practice])
+            }
+            ManagerOffer::Off(why) => Err(format!("wall.practice.edit {path}: {why}")),
+        },
+        ParsedFleetAction::PracticePropose {
+            path,
+            what,
+            why,
+            base_blob,
+        } => match manager_practice_propose(path, what, why, "", base_blob) {
+            ManagerOffer::Ready(cmd) => {
+                BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Practice])
+            }
+            ManagerOffer::Off(why) => Err(format!("wall.practice.propose {path}: {why}")),
+        },
+        ParsedFleetAction::PracticeAnswer { id, action, note } => {
+            match manager_practice_proposal_answer(*id, action, note) {
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
+                    parsed.human_label(),
+                    &cmd,
+                    vec![Slice::Practice],
+                ),
+                ManagerOffer::Off(why) => Err(format!("wall.practice.answer #{id}: {why}")),
+            }
+        }
         ParsedFleetAction::FrictionResolve { id, note } => {
             let view = require_slice(ctx, Slice::Friction, "friction")?;
             let id_i64 = i64::try_from(*id)
@@ -1606,6 +1733,61 @@ pub(crate) fn validate_parsed_fleet_action(
 
 /// Locate the `--` delimiter in a `DecodedVerb::Argv` `wall.decision.answer` argument slice,
 /// stepping past `--option <key>` when `<key>` is literal `"--"` and another `--` delimiter follows.
+/// A practice verb's words before `--` and its verbatim tail after it (`None` without `--`).
+/// A typed line keeps the tail's bytes; a `call` bundle passes it as one argument.
+fn split_practice_args(
+    args: &[String],
+    raw_after_verb: Option<&str>,
+    usage: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    if let Some(after_verb) = raw_after_verb {
+        return match split_before_double_dash(after_verb) {
+            Ok((pre, tail)) => Ok((pre, Some(tail.to_string()))),
+            Err(SplitDoubleDashError::MissingDelimiter) => {
+                let words = split_before_double_dash(&format!("{after_verb} --"))
+                    .map_err(|_| "unclosed quote".to_string())?
+                    .0;
+                Ok((words, None))
+            }
+            Err(SplitDoubleDashError::UnclosedQuote) => Err("unclosed quote".to_string()),
+        };
+    }
+    match args.iter().position(|a| a == "--") {
+        Some(i) => match &args[i + 1..] {
+            [] => Ok((args[..i].to_vec(), Some(String::new()))),
+            [tail] => Ok((args[..i].to_vec(), Some(tail.clone()))),
+            _ => Err(format!(
+                "{usage} (in a call bundle, pass the text after `--` as one argument)"
+            )),
+        },
+        None => Ok((args.to_vec(), None)),
+    }
+}
+
+/// `<path> [--opt value]...` with only `allowed` options, each at most once.
+fn practice_path_and_opts(
+    pre: &[String],
+    allowed: &[&str],
+) -> Result<(String, std::collections::BTreeMap<String, String>), String> {
+    let Some(path) = pre.first().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+        return Err("a practice store path comes first".to_string());
+    };
+    let mut opts = std::collections::BTreeMap::new();
+    let mut rest = pre[1..].iter();
+    while let Some(key) = rest.next() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unexpected argument '{key}' before `--`"));
+        }
+        let Some(value) = rest.next() else {
+            return Err(format!("{key} requires a value"));
+        };
+        if opts.insert(key.clone(), value.clone()).is_some() {
+            return Err(format!("{key} given twice"));
+        }
+    }
+    Ok((path.clone(), opts))
+}
+
 fn find_decision_answer_double_dash(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {

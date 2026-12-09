@@ -17,6 +17,7 @@ pub enum FleetTab {
     Decisions,
     Sessions,
     Friction,
+    Practice,
     History,
     Data,
     Usage,
@@ -24,11 +25,12 @@ pub enum FleetTab {
 
 impl FleetTab {
     /// Every tab in display order.
-    pub const ALL: [FleetTab; 7] = [
+    pub const ALL: [FleetTab; 8] = [
         FleetTab::Tasks,
         FleetTab::Decisions,
         FleetTab::Sessions,
         FleetTab::Friction,
+        FleetTab::Practice,
         FleetTab::History,
         FleetTab::Data,
         FleetTab::Usage,
@@ -41,6 +43,7 @@ impl FleetTab {
             "decisions" => Some(Self::Decisions),
             "sessions" => Some(Self::Sessions),
             "friction" => Some(Self::Friction),
+            "practice" => Some(Self::Practice),
             "history" => Some(Self::History),
             "data" => Some(Self::Data),
             "usage" => Some(Self::Usage),
@@ -55,6 +58,7 @@ impl FleetTab {
             Self::Decisions => "decisions",
             Self::Sessions => "sessions",
             Self::Friction => "friction",
+            Self::Practice => "practice",
             Self::History => "history",
             Self::Data => "data",
             Self::Usage => "usage",
@@ -561,6 +565,10 @@ pub struct FleetPanelData {
     pub sessions_omitted: i64,
     #[serde(default)]
     pub friction: Vec<FleetFrictionHost>,
+    /// The practice store, once the `practice` slice has been read (`None` when this bus
+    /// serves no store view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice: Option<crate::practice::FleetPractice>,
     #[serde(default)]
     pub history: Vec<FleetHistoryRow>,
     #[serde(default)]
@@ -569,6 +577,9 @@ pub struct FleetPanelData {
     pub data_local_host: String,
     #[serde(default)]
     pub usage: Vec<FleetUsageLine>,
+    /// Tabs the connected bus doesn't serve (its `hello` lacks the capability): hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_tabs: Vec<FleetTab>,
     /// Tabs whose backing slice has finished at least one read in the current session.
     #[serde(default)]
     pub loaded_tabs: Vec<FleetTab>,

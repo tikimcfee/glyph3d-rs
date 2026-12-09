@@ -71,8 +71,19 @@ pub(super) struct Rig {
 impl Rig {
     /// A rig whose bus is host `local` serving `view`, with `filter`.
     pub(super) fn new(local: &str, view: View, filter: HostFilter) -> Self {
+        Self::with_bus(local, view, filter, |_| {})
+    }
+
+    /// [`Self::new`], with `setup` run on the bus before the wall dials it.
+    pub(super) fn with_bus(
+        local: &str,
+        view: View,
+        filter: HostFilter,
+        setup: impl FnOnce(&FakeBus),
+    ) -> Self {
         let bus = FakeBus::start(local);
         bus.set_view(view);
+        setup(&bus);
         let wakes = Arc::new(Wakes::default());
         bus.observe(wakes.bus_callback());
         let agents = WallAgents::with_options(

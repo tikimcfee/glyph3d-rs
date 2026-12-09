@@ -10,6 +10,7 @@ mod data;
 mod decisions;
 mod logic;
 mod ops;
+mod practice;
 mod state;
 mod tasks;
 mod usage;
@@ -39,6 +40,7 @@ use data::show_data_tab;
 use decisions::show_decisions_tab;
 use logic::{clean_line, clean_text, confirm_still_valid, tab_label, ALL_TABS};
 use ops::{show_friction_tab, show_history_tab, show_sessions_tab};
+use practice::show_practice_tab;
 use state::{AMBER_BG, BLUE_ACCENT, GREEN_BG, RED_BG};
 use tasks::show_tasks_tab;
 use usage::show_usage_tab;
@@ -185,6 +187,7 @@ pub fn show(
             input.selected,
             input.work,
             input.data,
+            &state.practice,
             input.now_ms,
         ) {
             let expired_prune = matches!(
@@ -316,6 +319,9 @@ pub fn show(
                             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                             for &tab in ALL_TABS {
                                 let is_active = tab == active_tab;
+                                if !is_active && input.data.unavailable_tabs.contains(&tab) {
+                                    continue;
+                                }
                                 let label = if tab == FleetTab::Decisions && open_decisions > 0 {
                                     format!("Decisions ({open_decisions})")
                                 } else {
@@ -480,6 +486,30 @@ pub fn show(
                             }
                             FleetTab::Friction => {
                                 if let Some(id) = show_friction_tab(
+                                    ui,
+                                    state,
+                                    input,
+                                    inner_w,
+                                    body_h - 12.0,
+                                    &mut rendered_input_ids,
+                                    out,
+                                ) {
+                                    focused_id = Some(id);
+                                }
+                            }
+                            FleetTab::Practice
+                                if input.data.unavailable_tabs.contains(&FleetTab::Practice) =>
+                            {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "This bus doesn't serve the practice view (it needs a newer rmuxai).",
+                                    )
+                                    .font(egui::FontId::proportional(11.5))
+                                    .color(MUTED),
+                                );
+                            }
+                            FleetTab::Practice => {
+                                if let Some(id) = show_practice_tab(
                                     ui,
                                     state,
                                     input,

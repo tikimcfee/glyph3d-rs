@@ -42,6 +42,7 @@ pub mod mouse;
 pub mod names;
 pub mod palette;
 pub mod pointer;
+pub mod practice;
 pub mod router;
 pub mod run_mode;
 pub mod scroll;

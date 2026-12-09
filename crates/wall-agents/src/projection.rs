@@ -25,6 +25,11 @@ use wall_core::fleet::{
     FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote,
     FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
 };
+use wall_core::practice::{
+    FleetPractice, PracticeAgentStatus, PracticeBaseline, PracticeChangelogEntry, PracticeCommit,
+    PracticeFrictionCite, PracticeHostStatus, PracticeItem, PracticeProposal, PracticeProposalNote,
+    PracticeRenderedSet, PracticeRubbing,
+};
 use wall_core::sidebar::BusStale;
 
 use crate::hosts::HostFilter;
@@ -299,6 +304,155 @@ pub(crate) fn project_agent_offers(view: &View) -> HashMap<(String, String), Age
         }
     }
     out
+}
+
+/// The practice store view, from the host that serves it (`HostView.practice`), with every
+/// host's practice versions beside it. `None` when no host serves one.
+pub(crate) fn project_practice(view: &View) -> Option<FleetPractice> {
+    let store = view.hosts.iter().find(|h| h.practice.is_some())?;
+    let p = store.practice.as_ref()?;
+    Some(FleetPractice {
+        store_host: store.host.clone(),
+        store_id: p.store_id.clone(),
+        head: p.head.clone(),
+        proposals_seq: p.proposals_seq,
+        published_ver: p.published_ver,
+        published_rev: p.published_rev.clone(),
+        unpublished: p
+            .unpublished
+            .iter()
+            .map(|c| PracticeCommit {
+                sha: c.sha.clone(),
+                by: c.by.clone(),
+                at: c.at.clone(),
+                subject: c.subject.clone(),
+            })
+            .collect(),
+        editable: p.editable,
+        budget_bytes: p.budget_bytes,
+        rendered: p
+            .rendered
+            .iter()
+            .map(|r| PracticeRenderedSet {
+                set: r.set.clone(),
+                harness: r.harness.clone(),
+                bytes: r.bytes,
+            })
+            .collect(),
+        items: p
+            .items
+            .iter()
+            .map(|i| PracticeItem {
+                path: i.path.clone(),
+                kind: i.kind.clone(),
+                title: i.title.clone(),
+                scopes: i.scopes.clone(),
+                harnesses: i.harnesses.clone(),
+                priority: i.priority,
+                summary: i.summary.clone(),
+                bytes: i.bytes,
+                rendered_bytes: i.rendered_bytes,
+                content: i.content.clone(),
+                blob: i.blob.clone(),
+                boundary: i.boundary,
+                changed_since_baseline: i.changed_since_baseline,
+                editable: i.editable,
+            })
+            .collect(),
+        changelog: p
+            .changelog
+            .iter()
+            .map(|e| PracticeChangelogEntry {
+                heading: e.heading.clone(),
+                version: e.version.clone(),
+                date: e.date.clone(),
+                what: e.what.clone(),
+                why: e.why.clone(),
+                hypothesis: e.hypothesis.clone(),
+                measure: e.measure.clone(),
+                result: e.result.clone(),
+                measure_open: e.measure_open,
+                body: e.body.clone(),
+            })
+            .collect(),
+        baseline: PracticeBaseline {
+            tag: p.baseline.tag.clone(),
+            rev: p.baseline.rev.clone(),
+            changed_boundary_paths: p.baseline.changed_boundary_paths.clone(),
+        },
+        proposals: p
+            .proposals
+            .iter()
+            .map(|pr| PracticeProposal {
+                id: pr.id,
+                status: pr.status.clone(),
+                path: pr.path.clone(),
+                what: pr.what.clone(),
+                why: pr.why.clone(),
+                patch: pr.patch.clone(),
+                base_blob: pr.base_blob.clone(),
+                proposed_by: pr.proposed_by.clone(),
+                created_at: pr.created_at.clone(),
+                loosens_boundary_candidate: pr.loosens_boundary_candidate,
+                notes: pr
+                    .notes
+                    .iter()
+                    .map(|n| PracticeProposalNote {
+                        by: n.by.clone(),
+                        at: n.at.clone(),
+                        kind: n.kind.clone(),
+                        text: n.text.clone(),
+                    })
+                    .collect(),
+                commit: pr.commit.clone(),
+            })
+            .collect(),
+        rubbing: p
+            .rubbing
+            .iter()
+            .map(|r| PracticeRubbing {
+                path: r.path.clone(),
+                open: r.open,
+                items: r
+                    .items
+                    .iter()
+                    .map(|f| PracticeFrictionCite {
+                        id: f.id,
+                        host: f.host.clone(),
+                        summary: f.summary.clone(),
+                        status: f.status.clone(),
+                        votes: f.votes,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        hosts: view
+            .hosts
+            .iter()
+            .map(|h| PracticeHostStatus {
+                host: h.host.clone(),
+                reachable: h.reachable,
+                active_ver: h.practice_ver,
+                applied_ver: h.practice_applied_ver,
+                drift: h.practice_drift,
+            })
+            .collect(),
+        agents: view
+            .hosts
+            .iter()
+            .flat_map(|h| {
+                h.agents
+                    .iter()
+                    .filter(|a| a.live)
+                    .map(move |a| PracticeAgentStatus {
+                        host: h.host.clone(),
+                        name: a.name.clone(),
+                        ver: a.practice_ver,
+                        stale: a.practice_stale,
+                    })
+            })
+            .collect(),
+    })
 }
 
 /// Project `agent_manager_core::Model`'s view slices and loaded item details onto plain-data
@@ -639,6 +793,7 @@ pub(crate) fn project_fleet_panel_data(
             FleetTab::Decisions => loaded_slices.contains(&Slice::Decisions),
             FleetTab::Sessions => loaded_slices.contains(&Slice::Sessions),
             FleetTab::Friction => loaded_slices.contains(&Slice::Friction),
+            FleetTab::Practice => loaded_slices.contains(&Slice::Practice),
             FleetTab::History => loaded_slices.contains(&Slice::History),
             FleetTab::Data => loaded_slices.contains(&Slice::Data),
             FleetTab::Usage => loaded_slices.contains(&Slice::Usage),
@@ -657,10 +812,16 @@ pub(crate) fn project_fleet_panel_data(
         sessions,
         sessions_omitted,
         friction,
+        practice: if loaded_slices.contains(&Slice::Practice) {
+            project_practice(view)
+        } else {
+            None
+        },
         history,
         data,
         data_local_host: local_host,
         usage,
+        unavailable_tabs: Vec::new(),
         loaded_tabs,
         read_at: view.at.clone(),
         error: load_error.unwrap_or("").to_string(),

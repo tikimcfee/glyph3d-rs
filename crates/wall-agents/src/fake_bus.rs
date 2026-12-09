@@ -73,6 +73,7 @@ struct State {
     mute_dials: bool,
     /// Act as a bus from before `events_unsubscribe` (not offered, refused).
     no_unsubscribe: bool,
+    no_practice: bool,
 }
 
 struct Inner {
@@ -325,6 +326,11 @@ impl FakeBus {
         self.inner.lock().hellos
     }
 
+    /// Answer `hello` as a bus from before the practice view (no `practice` capability).
+    pub fn without_practice(&self) {
+        self.inner.lock().no_practice = true;
+    }
+
     /// Acts as a bus from before `events_unsubscribe`: `hello` doesn't offer it and the op is
     /// refused.
     pub fn without_unsubscribe(&self) {
@@ -511,11 +517,19 @@ fn handle_request(
                 bus_instance: st.bus_instance.clone(),
                 host_ver: st.host_ver,
                 stream_socket: st.stream_socket.clone(),
-                capabilities: ["rpc", "events", "focus", "transcript", "events_unsubscribe"]
-                    .into_iter()
-                    .filter(|c| !(st.no_unsubscribe && *c == "events_unsubscribe"))
-                    .map(str::to_string)
-                    .collect(),
+                capabilities: [
+                    "rpc",
+                    "events",
+                    "focus",
+                    "transcript",
+                    "events_unsubscribe",
+                    "practice",
+                ]
+                .into_iter()
+                .filter(|c| !(st.no_unsubscribe && *c == "events_unsubscribe"))
+                .filter(|c| !(st.no_practice && *c == "practice"))
+                .map(str::to_string)
+                .collect(),
             };
             let data = serde_json::to_value(&hello).expect("hello json");
             let line = reply_line(&ok(&st, Some(data)));

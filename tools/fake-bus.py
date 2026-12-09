@@ -24,8 +24,8 @@ import sys
 import threading
 import time
 
-HOST_SLICES = ("agents", "sessions", "friction", "history", "data", "usage")
-CAPABILITIES = ["rpc", "events", "focus", "transcript", "events_unsubscribe"]
+HOST_SLICES = ("agents", "sessions", "friction", "history", "data", "usage", "practice")
+CAPABILITIES = ["rpc", "events", "focus", "transcript", "events_unsubscribe", "practice"]
 
 
 def read_json_file(path):
@@ -106,6 +106,9 @@ def view_for(raw_view, local_host, payload):
             continue
         if req_hosts and hname not in req_hosts:
             continue
+        # `practice` is opt-in: served only when `only` names it.
+        if "practice" not in only:
+            hv.pop("practice", None)
         if not departed and "agents" in hv and isinstance(hv["agents"], list):
             hv["agents"] = [a for a in hv["agents"] if a.get("live", False)]
         if only:

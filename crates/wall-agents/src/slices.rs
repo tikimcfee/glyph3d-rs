@@ -2,7 +2,7 @@
 //! (`fleet_tab_slice`), and the bookkeeping of what has loaded.
 
 use agent_manager_core::Slice;
-use agent_wire::is_all_slices;
+use agent_wire::{is_all_slices, CAP_PRACTICE};
 use wall_core::fleet::FleetTab;
 
 use super::worker::WorkerState;
@@ -12,6 +12,7 @@ pub(super) fn fleet_tab_slice(tab: FleetTab) -> Option<Slice> {
         FleetTab::Tasks | FleetTab::Decisions => None,
         FleetTab::Sessions => Some(Slice::Sessions),
         FleetTab::Friction => Some(Slice::Friction),
+        FleetTab::Practice => Some(Slice::Practice),
         FleetTab::History => Some(Slice::History),
         FleetTab::Data => Some(Slice::Data),
         FleetTab::Usage => Some(Slice::Usage),
@@ -29,11 +30,22 @@ impl WorkerState {
             slices.push(Slice::Decisions);
         }
         if let Some(tab_slice) = self.active_tab_slice {
+            // An older bus can't parse a slice it doesn't offer.
+            if tab_slice == Slice::Practice && self.bus_offers(CAP_PRACTICE) != Some(true) {
+                return slices;
+            }
             if !slices.contains(&tab_slice) {
                 slices.push(tab_slice);
             }
         }
         slices
+    }
+
+    /// Whether the connected bus's `hello` offers `cap` (`None` while no bus is up).
+    pub(super) fn bus_offers(&self, cap: &str) -> Option<bool> {
+        self.hello
+            .as_ref()
+            .map(|h| h.capabilities.iter().any(|c| c == cap))
     }
 
     pub(super) fn record_loaded_slices(&mut self, slices: &[Slice]) {

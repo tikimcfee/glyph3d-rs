@@ -2907,18 +2907,18 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.fleet.open",
-        "<tasks|decisions|sessions|friction|history|data|usage> [id]",
+        "<tasks|decisions|sessions|friction|practice|history|data|usage> [id]",
         "Open the docked Fleet panel on a tab, optionally selecting an item id",
         |args, wall| {
             let Some(tab_raw) = args.first().filter(|s| !s.is_empty()) else {
                 return Err(
-                    "wall.fleet.open takes a tab (tasks|decisions|sessions|friction|history|data|usage) and optional id"
+                    "wall.fleet.open takes a tab (tasks|decisions|sessions|friction|practice|history|data|usage) and optional id"
                         .into(),
                 );
             };
             let Some(tab) = crate::fleet::FleetTab::parse(tab_raw) else {
                 return Err(format!(
-                    "wall.fleet.open takes tasks|decisions|sessions|friction|history|data|usage, not '{tab_raw}'"
+                    "wall.fleet.open takes tasks|decisions|sessions|friction|practice|history|data|usage, not '{tab_raw}'"
                 ));
             };
             if args.len() > 2 {
@@ -3096,6 +3096,66 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             }
             Err(format!(
                 "wall.friction.resolve {id}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.practice.edit",
+        "<path> --base <blob> --why <text> [--proposal <id>] -- <content...>",
+        "Save a practice store file: one commit on the store host with a CHANGELOG line (a person on the store host only)",
+        |args, _wall| {
+            let Some(path) = args.first().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                return Err(PRACTICE_EDIT_USAGE.into());
+            };
+            if !args.iter().any(|a| a == "--") {
+                return Err(PRACTICE_EDIT_USAGE.into());
+            }
+            Err(format!(
+                "wall.practice.edit {path}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.practice.propose",
+        "<path> --why <text> [--base <blob>] -- <what...>",
+        "Propose a change to a practice store file (it joins the Practice tab's proposals)",
+        |args, _wall| {
+            let Some(path) = args
+                .first()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return Err(PRACTICE_PROPOSE_USAGE.into());
+            };
+            Err(format!(
+                "wall.practice.propose {path}: requires the wall's live agent host"
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.practice.answer",
+        "<id> <accept|decline|comment|withdraw> [--] <note...>",
+        "Answer a practice proposal: accept (applies its patch in one commit), decline, comment or withdraw",
+        |args, _wall| {
+            let Some(id) = args
+                .first()
+                .filter(|s| s.parse::<u64>().ok().is_some_and(|n| n > 0))
+            else {
+                return Err(PRACTICE_ANSWER_USAGE.into());
+            };
+            if !args
+                .get(1)
+                .is_some_and(|a| PRACTICE_ANSWER_ACTIONS.contains(&a.as_str()))
+            {
+                return Err(PRACTICE_ANSWER_USAGE.into());
+            }
+            Err(format!(
+                "wall.practice.answer {id}: requires the wall's live agent host"
             ))
         },
     );
@@ -3943,6 +4003,18 @@ fn register_clip_verbs<W: WallApi + 'static>(router: &mut CommandRouter<W>) {
         },
     );
 }
+
+/// `wall.practice.edit` usage.
+pub const PRACTICE_EDIT_USAGE: &str =
+    "usage: wall.practice.edit <path> --base <blob> --why <text> [--proposal <id>] -- <content...>";
+/// `wall.practice.propose` usage.
+pub const PRACTICE_PROPOSE_USAGE: &str =
+    "usage: wall.practice.propose <path> --why <text> [--base <blob>] -- <what...>";
+/// `wall.practice.answer` usage.
+pub const PRACTICE_ANSWER_USAGE: &str =
+    "usage: wall.practice.answer <id> <accept|decline|comment|withdraw> [--] <note...>";
+/// What `wall.practice.answer` can do to a proposal.
+pub const PRACTICE_ANSWER_ACTIONS: [&str; 4] = ["accept", "decline", "comment", "withdraw"];
 
 #[cfg(test)]
 mod tests {
@@ -4837,8 +4909,8 @@ mod tests {
         // verbs + wall.fleet + wall.fleet.{open,close,tasks,decisions,backup,
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
         // + wall.task.{claim,update,done} + wall.decision.answer +
-        // wall.friction.resolve + call + help.
-        assert_eq!(cmds.len(), 104);
+        // wall.friction.resolve + wall.practice.{edit,propose,answer} + call + help.
+        assert_eq!(cmds.len(), 107);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

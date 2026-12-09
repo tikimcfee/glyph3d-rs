@@ -20,6 +20,7 @@ pub(super) const ALL_TABS: &[FleetTab] = &[
     FleetTab::Decisions,
     FleetTab::Sessions,
     FleetTab::Friction,
+    FleetTab::Practice,
     FleetTab::History,
     FleetTab::Data,
     FleetTab::Usage,
@@ -36,7 +37,12 @@ pub enum ConfirmItemKey {
     Task(String),
     Decision(String),
     Session(String),
-    Friction { host: String, id: i64 },
+    Friction {
+        host: String,
+        id: i64,
+    },
+    /// `edit:<path>` (the open draft) or `proposal:<id>`.
+    Practice(String),
     Prune(u32),
 }
 
@@ -154,6 +160,7 @@ pub(super) fn tab_label(tab: FleetTab) -> &'static str {
         FleetTab::Decisions => "Decisions",
         FleetTab::Sessions => "Sessions",
         FleetTab::Friction => "Friction",
+        FleetTab::Practice => "Practice",
         FleetTab::History => "History",
         FleetTab::Data => "Data",
         FleetTab::Usage => "Usage",
@@ -308,6 +315,7 @@ pub(super) fn confirm_still_valid(
     selected: Option<&str>,
     work: &FleetWork,
     data: &FleetPanelData,
+    practice_ui: &super::practice::PracticeUiState,
     now_ms: f64,
 ) -> bool {
     if confirm.tab != active_tab {
@@ -343,6 +351,9 @@ pub(super) fn confirm_still_valid(
         ConfirmItemKey::Friction { host, id } => data.friction.iter().any(|h| {
             h.local && h.host == *host && h.entries.iter().any(|e| e.id == *id && e.is_open())
         }),
+        ConfirmItemKey::Practice(key) => {
+            super::practice::practice_confirm_valid(data.practice.as_ref(), practice_ui, key)
+        }
         ConfirmItemKey::Prune(_) => !confirm.expires_at_ms.is_some_and(|exp| now_ms >= exp),
     }
 }

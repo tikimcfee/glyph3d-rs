@@ -200,6 +200,22 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
                 format_palette_verb_line(cmd)
             ),
         }),
+        "wall.practice.edit" => Some(DestructiveRoute::Confirm {
+            title: "Save practice file?".to_string(),
+            body: format!(
+                "Runs `{}` (one commit on the practice store, with a CHANGELOG line).",
+                format_verb_line(&cmd[..cmd.len().min(6)])
+            ),
+        }),
+        "wall.practice.answer" if args.get(1).is_some_and(|a| a == "accept") => {
+            Some(DestructiveRoute::Confirm {
+                title: "Accept practice proposal?".to_string(),
+                body: format!(
+                    "Runs `{}` (applies its patch in one commit on the practice store).",
+                    format_verb_line(cmd)
+                ),
+            })
+        }
         "wall.agent.cleanup" => Some(DestructiveRoute::Confirm {
             title: "Clean up agent?".to_string(),
             body: format!(

@@ -661,13 +661,18 @@ impl WorkerState {
         if work_changed {
             self.last_published_work = Some(work.clone());
         }
-        let panel_data = project_fleet_panel_data(
+        let mut panel_data = project_fleet_panel_data(
             &self.model.view,
             &self.model.task_details,
             &self.model.decision_details,
             &self.loaded_slices,
             self.model.load_error.as_deref(),
         );
+        if self.bus_offers(agent_wire::CAP_PRACTICE) == Some(false) {
+            panel_data
+                .unavailable_tabs
+                .push(wall_core::fleet::FleetTab::Practice);
+        }
         let panel_changed = self.last_published_panel_data.as_ref() != Some(&panel_data);
         if panel_changed {
             self.last_published_panel_data = Some(panel_data.clone());

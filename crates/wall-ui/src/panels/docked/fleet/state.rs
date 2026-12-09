@@ -121,6 +121,8 @@ pub struct FleetPanelState {
     /// fold is closed until opened.
     pub open_folds: BTreeSet<String>,
     pub pending_confirm: Option<PendingConfirm>,
+    /// The Practice tab's section, open file, draft and answer note.
+    pub practice: super::practice::PracticeUiState,
     /// When `Some(days)`, a `wall.fleet.prune <days> --dry-run` is in flight awaiting preview.
     pub waiting_prune_dry_run: Option<u32>,
     /// Set when a prune dry-run confirmation expired unattended (`A3`), prompting the user to
@@ -160,6 +162,7 @@ impl Default for FleetPanelState {
             collapsed_hosts: BTreeSet::new(),
             open_folds: BTreeSet::new(),
             pending_confirm: None,
+            practice: Default::default(),
             waiting_prune_dry_run: None,
             prune_preview_expired: false,
             last_promoted_prune_preview: None,

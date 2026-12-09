@@ -359,7 +359,7 @@ pub fn show(
                 } else if has_open_decisions {
                     "Open decisions — click to open Fleet Decisions"
                 } else {
-                    "Fleet tasks, decisions, sessions, friction, history, data, usage"
+                    "Fleet tasks, decisions, sessions, friction, practice, history, data, usage"
                 };
                 let (fleet_clicked, fleet_r) =
                     draw_topbar_button_styled(ui, &fleet_label, fleet_style, fleet_tip);
