@@ -3613,6 +3613,7 @@ mod tests {
     fn redial_aborts_blocked_holder_dial_and_reconnects_fresh() {
         let scratch = ScratchDir::new("redial-hung");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_s1_tx, drop_s1_rx) = mpsc::channel();
         let (hung_tx, hung_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
@@ -3624,12 +3625,16 @@ mod tests {
                 &mock_welcome("inst-redial", 1, 0),
             ))
             .unwrap();
+            // Hold `s1` open until the client finishes asserting `!redial()` while connected.
+            if drop_s1_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                return;
+            }
             drop(s1);
 
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            hung_tx.send(()).unwrap();
+            let _ = hung_tx.send(());
 
             let (mut s3, _) = listener.accept().unwrap();
             let mut dec3 = FrameDecoder::default();
@@ -3647,6 +3652,7 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         assert!(!client.handle().redial());
+        drop_s1_tx.send(()).unwrap();
 
         let ev1 = client
             .events()

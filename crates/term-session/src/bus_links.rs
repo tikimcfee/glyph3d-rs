@@ -275,6 +275,8 @@ pub(crate) struct BusLinkWatcher {
     active_ctl: Arc<Mutex<Option<UnixStream>>>,
     watch_wake: Arc<Mutex<Option<WatchWake>>>,
     stopped: Arc<AtomicBool>,
+    #[cfg(all(test, target_os = "linux"))]
+    watcher_tid: Arc<std::sync::atomic::AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -306,6 +308,10 @@ impl BusLinkWatcher {
         let active_ctl: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
         let watch_wake: Arc<Mutex<Option<WatchWake>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        #[cfg(all(test, target_os = "linux"))]
+        let watcher_tid = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(all(test, target_os = "linux"))]
+        let t_tid = Arc::clone(&watcher_tid);
 
         let t_path = Arc::clone(&path_slot);
         let t_events = Arc::clone(&events);
@@ -316,6 +322,16 @@ impl BusLinkWatcher {
         let thread = thread::Builder::new()
             .name("term-bus-links".into())
             .spawn(move || {
+                #[cfg(all(test, target_os = "linux"))]
+                if let Ok(stat) = std::fs::read_to_string("/proc/thread-self/stat") {
+                    if let Some(tid) = stat
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        t_tid.store(tid, Ordering::Release);
+                    }
+                }
                 watch_links_loop(
                     socket_path,
                     t_path,
@@ -334,6 +350,8 @@ impl BusLinkWatcher {
             active_ctl,
             watch_wake,
             stopped,
+            #[cfg(all(test, target_os = "linux"))]
+            watcher_tid,
             thread,
         }
     }
@@ -665,7 +683,7 @@ mod tests {
             }),
         );
 
-        // 1. Socket absent at boot -> fail loud `StreamUnavailable`.
+        // 1. Socket absent at boot -> fail loud `StreamUnavailable` ONCE, then park with 0 idle wakeups.
         let mut got_unavail = false;
         while !got_unavail {
             wake_rx
@@ -676,6 +694,49 @@ mod tests {
                     got_unavail = true;
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            fn read_vol_ctxt(tid: u64) -> Option<u64> {
+                let status =
+                    std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+                status.lines().find_map(|line| {
+                    line.strip_prefix("voluntary_ctxt_switches:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            }
+            fn is_sleeping(tid: u64) -> bool {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                    .ok()
+                    .and_then(|s| {
+                        s.rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            .map(|st| st == "S")
+                    })
+                    .unwrap_or(false)
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let tid = loop {
+                let tid = watcher.watcher_tid.load(Ordering::Acquire);
+                if tid != 0 && is_sleeping(tid) {
+                    break tid;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            };
+            let gate = (Mutex::new(false), std::sync::Condvar::new());
+            let before = read_vol_ctxt(tid).expect("voluntary_ctxt_switches before");
+            let _ = gate
+                .1
+                .wait_timeout(gate.0.lock().unwrap(), Duration::from_millis(200));
+            let after = read_vol_ctxt(tid).expect("voluntary_ctxt_switches after");
+            assert_eq!(
+                after - before,
+                0,
+                "absent-socket BusLinkWatcher must have 0 idle wakeups"
+            );
         }
 
         // 2. Bind `stream.sock`: passive `SocketWatcher` detects creation with zero timer/poll.
@@ -729,8 +790,53 @@ mod tests {
                     reason: Some("host_offline".into()),
                     ver: 6,
                 },
-            ]
+            ],
         );
+
+        // Connected `watch_links` thread also parks in blocking `read()` with 0 idle wakeups!
+        #[cfg(target_os = "linux")]
+        {
+            fn read_vol_ctxt(tid: u64) -> Option<u64> {
+                let status =
+                    std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+                status.lines().find_map(|line| {
+                    line.strip_prefix("voluntary_ctxt_switches:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            }
+            fn is_sleeping(tid: u64) -> bool {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                    .ok()
+                    .and_then(|s| {
+                        s.rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            .map(|st| st == "S")
+                    })
+                    .unwrap_or(false)
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let tid = loop {
+                let tid = watcher.watcher_tid.load(Ordering::Acquire);
+                if tid != 0 && is_sleeping(tid) {
+                    break tid;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            };
+            let gate = (Mutex::new(false), std::sync::Condvar::new());
+            let before = read_vol_ctxt(tid).expect("voluntary_ctxt_switches before");
+            let _ = gate
+                .1
+                .wait_timeout(gate.0.lock().unwrap(), Duration::from_millis(200));
+            let after = read_vol_ctxt(tid).expect("voluntary_ctxt_switches after");
+            assert_eq!(
+                after - before,
+                0,
+                "connected BusLinkWatcher must have 0 idle wakeups"
+            );
+        }
 
         let _ = done_tx.send(());
         drop(watcher);
