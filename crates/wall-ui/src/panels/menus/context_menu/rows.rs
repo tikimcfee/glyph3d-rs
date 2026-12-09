@@ -7,15 +7,64 @@ use wall_core::menu::{ChoiceOption, MenuItem, SizeEdit};
 use crate::panels::theme::BORDER_COLOR;
 
 use super::logic::{
-    emit_verb, fit_font_size, ADD_TO_CHIP_W, CAPTION_INSET, CAPTION_PX, MARK_BOX_SIZE,
-    MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
+    emit_verb, fit_font_size, ADD_TO_CHIP_W, CAPTION_INSET, CAPTION_PX, CHOICE_SCROLL_MAX_H,
+    MARK_BOX_SIZE, MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
 };
 use super::state::{
     pick_choice_option, set_active_row, ContextMenuState, HoldProgress, HoldSource, ACTIVE_ROW_BG,
     BOX_BG, CAPTION_COLOR, CHIP_ACTIVE_BORDER, CHIP_ON_BG, CHIP_ON_TEXT, CHIP_TEXT_COLOR,
     DETAIL_COLOR, MARK_COLOR, REFUSED_COLOR, SEP_COLOR, TEXT_COLOR,
 };
-use crate::panels::text::WrapText;
+use crate::panels::text::{elide_galley, WrapText};
+
+/// Horizontal inner margin of a menu row (`left: 6` + `right: 10`).
+const ROW_MARGIN_X: f32 = 16.0;
+/// Maximum content width inside a menu row so no row stretches past `MENU_MAX_WIDTH`.
+const ROW_MAX_CONTENT_W: f32 = MENU_MAX_WIDTH - ROW_MARGIN_X;
+/// Left indent matching the label column after the mark glyph box and its 6 px gap.
+const ROW_LABEL_INDENT: f32 = MARK_BOX_SIZE + 6.0;
+/// Horizontal padding inside a choice chip (`symmetric(6, 1)` margin = 12 px).
+const CHIP_PAD_X: f32 = 12.0;
+/// Horizontal spacing between chips on an inline choice row.
+const CHIP_INLINE_GAP: f32 = 2.0;
+/// Horizontal spacing between chips on a wrapped choice row.
+const CHIP_WRAP_GAP_X: f32 = 4.0;
+/// Vertical spacing between wrapped chip rows.
+const CHIP_WRAP_GAP_Y: f32 = 3.0;
+/// Approximate height of one wrapped chip line (12 px text + 2 px vertical padding + border).
+const CHIP_LINE_H: f32 = 18.0;
+/// Reserve for egui's vertical scrollbar when a wrapped chip list scrolls.
+const SCROLLBAR_RESERVE_X: f32 = 12.0;
+
+/// Paint a pre-elided galley on one structural menu line, returning its allocated rect.
+fn paint_structural_galley(ui: &mut egui::Ui, galley: std::sync::Arc<egui::Galley>) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter()
+        .galley(rect.min, galley, egui::Color32::PLACEHOLDER);
+    rect
+}
+
+/// Partition chip widths into left-to-right lines that each stay within `max_line_w`.
+fn wrap_chip_lines(chip_widths: &[f32], max_line_w: f32, gap: f32) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0f32;
+    for (idx, &w) in chip_widths.iter().enumerate() {
+        let next_w = if cur.is_empty() { w } else { cur_w + gap + w };
+        if !cur.is_empty() && next_w > max_line_w {
+            lines.push(std::mem::take(&mut cur));
+            cur.push(idx);
+            cur_w = w;
+        } else {
+            cur.push(idx);
+            cur_w = next_w;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
 
 /// The menu's area at `top_left` (`place_menu` flips it away from an edge by its size), kept
 /// on the screen by egui too: before the menu was drawn its size is an estimate, and a
@@ -100,6 +149,29 @@ pub(super) fn draw_plain_row(
     is_active: bool,
 ) -> egui::Response {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let detail_galley = detail.map(|detail_text| {
+        ui.painter().layout_no_wrap(
+            detail_text.to_string(),
+            egui::FontId::monospace(10.5),
+            DETAIL_COLOR,
+        )
+    });
+    let detail_reserve = detail_galley
+        .as_ref()
+        .map_or(0.0, |g| g.size().x + 12.0 + 6.0);
+    // Structural: a context menu action is one clickable row capped to `MENU_MAX_WIDTH`;
+    // long group/terminal names elide with `…` and show the whole label on hover.
+    let max_label_w = (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT - detail_reserve).max(48.0);
+    let (label_galley, label_cut) = elide_galley(
+        ui.painter(),
+        label,
+        egui::FontId::proportional(12.5),
+        TEXT_COLOR,
+        max_label_w,
+    );
+    let needed_w =
+        (ROW_LABEL_INDENT + label_galley.size().x + detail_reserve).min(ROW_MAX_CONTENT_W);
+
     let inner = egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 6,
@@ -108,7 +180,12 @@ pub(super) fn draw_plain_row(
             bottom: 3,
         })
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(MENU_MIN_WIDTH - 16.0));
+            let row_w = ui
+                .available_width()
+                .clamp(MENU_MIN_WIDTH - ROW_MARGIN_X, ROW_MAX_CONTENT_W)
+                .max(needed_w);
+            ui.set_min_width(row_w);
+            ui.set_max_width(ROW_MAX_CONTENT_W);
             ui.set_min_height(ROW_MIN_HEIGHT - 6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -125,25 +202,11 @@ pub(super) fn draw_plain_row(
                         color,
                     );
                 }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label)
-                            .font(egui::FontId::proportional(12.5))
-                            .color(TEXT_COLOR),
-                    )
-                    .selectable(false),
-                );
-                if let Some(detail_text) = detail {
+                paint_structural_galley(ui, label_galley);
+                if let Some(dg) = detail_galley {
                     ui.add_space(12.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(detail_text)
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(DETAIL_COLOR),
-                            )
-                            .selectable(false),
-                        );
+                        paint_structural_galley(ui, dg);
                     });
                 }
             });
@@ -171,7 +234,84 @@ pub(super) fn draw_plain_row(
     // rect replaces the row's for hovering and clicks.
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
-    ui.interact(full_rect, id, egui::Sense::click())
+    let resp = ui.interact(full_rect, id, egui::Sense::click());
+    if label_cut {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
+}
+
+struct MeasuredChip {
+    galley: std::sync::Arc<egui::Galley>,
+    cut: bool,
+    width: f32,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "choice chip paints one measured option with active/on visuals, hover tooltip, and click routing"
+)]
+fn draw_choice_chip(
+    ui: &mut egui::Ui,
+    state: &mut ContextMenuState,
+    non_sep: &[&MenuItem],
+    row_idx: usize,
+    item_id: &str,
+    opt_idx: usize,
+    opt: &ChoiceOption,
+    chip: MeasuredChip,
+    is_active: bool,
+    options_len: usize,
+    edit: Option<&SizeEdit>,
+    pointer_moved: bool,
+    clicked_chip: &mut bool,
+    out: &mut Vec<String>,
+) {
+    let opt_highlighted =
+        is_active && state.active_option.min(options_len.saturating_sub(1)) == opt_idx;
+    let chip_fill = if opt.on {
+        CHIP_ON_BG
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let chip_stroke = if opt_highlighted {
+        egui::Stroke::new(1.0, CHIP_ACTIVE_BORDER)
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
+    };
+    let chip_inner = egui::Frame::new()
+        .fill(chip_fill)
+        .stroke(chip_stroke)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            paint_structural_galley(ui, chip.galley);
+        });
+    let chip_resp = ui.interact(
+        chip_inner.response.rect,
+        egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
+        egui::Sense::click(),
+    );
+    // This response takes the hover from the label under it, so a cut label's whole text hovers here.
+    let chip_resp = if chip.cut {
+        chip_resp.on_hover_text(opt.label.as_str())
+    } else {
+        chip_resp
+    };
+    state
+        .chip_rects
+        .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
+    if pointer_moved && chip_resp.hovered() {
+        set_active_row(state, non_sep, row_idx);
+        state.active_option = opt_idx;
+    }
+    if chip_resp.clicked() {
+        *clicked_chip = true;
+        set_active_row(state, non_sep, row_idx);
+        state.active_option = opt_idx;
+        pick_choice_option(state, row_idx, item_id, opt, edit, out);
+    }
 }
 
 #[expect(
@@ -195,6 +335,68 @@ pub(super) fn draw_choice_row(
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let mut clicked_chip = false;
 
+    let detail_galley = detail.map(|detail_text| {
+        ui.painter().layout_no_wrap(
+            detail_text.to_string(),
+            egui::FontId::monospace(10.5),
+            DETAIL_COLOR,
+        )
+    });
+    let detail_w = detail_galley.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+    let max_label_w = (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT - detail_w).max(48.0);
+    // Structural: choice row title stays on one line capped to `MENU_MAX_WIDTH`.
+    let (label_galley, _) = elide_galley(
+        ui.painter(),
+        label,
+        egui::FontId::proportional(12.5),
+        TEXT_COLOR,
+        max_label_w,
+    );
+    let prefix_w = ROW_LABEL_INDENT + label_galley.size().x + detail_w + 10.0;
+
+    // Measure every option chip up front so we know whether the chips fit beside the
+    // label on one line or must wrap left-to-right below it (never pushing right-to-left
+    // chips past the left edge of the menu).
+    let chip_text_cap = if item_id == "add-to" {
+        ADD_TO_CHIP_W
+    } else {
+        (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT - CHIP_PAD_X - SCROLLBAR_RESERVE_X).max(48.0)
+    };
+    let mut measured: Vec<Option<MeasuredChip>> = options
+        .iter()
+        .map(|opt| {
+            // Structural: a choice chip is one line; add-to labels shrink (measured) then
+            // elide with `…` at `ADD_TO_CHIP_W`, and show the whole name on hover.
+            let font_px = if item_id == "add-to" {
+                fit_font_size(ui.painter(), &opt.label, 12.0, 9.0, chip_text_cap)
+            } else {
+                12.0
+            };
+            let color = if opt.on {
+                CHIP_ON_TEXT
+            } else {
+                CHIP_TEXT_COLOR
+            };
+            let (galley, cut) = elide_galley(
+                ui.painter(),
+                &opt.label,
+                egui::FontId::proportional(font_px),
+                color,
+                chip_text_cap,
+            );
+            // Frame margin (6 left + 6 right) + 2 px stroke safety.
+            let width = galley.size().x + CHIP_PAD_X + 2.0;
+            Some(MeasuredChip { galley, cut, width })
+        })
+        .collect();
+    let chip_widths: Vec<f32> = measured
+        .iter()
+        .map(|m| m.as_ref().map_or(0.0, |c| c.width))
+        .collect();
+    let inline_chips_w: f32 = chip_widths.iter().sum::<f32>()
+        + CHIP_INLINE_GAP * (options.len().saturating_sub(1) as f32);
+    let fits_inline = prefix_w + inline_chips_w <= ROW_MAX_CONTENT_W;
+
     // The row senses its click BELOW its chips (`UiBuilder::sense`): egui gives a
     // press to the last widget registered under it, and until 2026-11-28 the row
     // was registered after its chips, so it took every chip's hover and click and
@@ -213,127 +415,123 @@ pub(super) fn draw_choice_row(
                     bottom: 3,
                 })
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width().max(MENU_MIN_WIDTH - 16.0));
+                    ui.set_max_width(ROW_MAX_CONTENT_W);
                     ui.set_min_height(ROW_MIN_HEIGHT - 6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.allocate_exact_size(
-                            egui::vec2(MARK_BOX_SIZE, MARK_BOX_SIZE),
-                            egui::Sense::hover(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(label)
-                                    .font(egui::FontId::proportional(12.5))
-                                    .color(TEXT_COLOR),
-                            )
-                            .selectable(false),
-                        );
-                        if let Some(detail_text) = detail {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(detail_text)
-                                        .font(egui::FontId::monospace(10.5))
-                                        .color(DETAIL_COLOR),
-                                )
-                                .selectable(false),
+                    if fits_inline {
+                        let row_w = ui
+                            .available_width()
+                            .clamp(MENU_MIN_WIDTH - ROW_MARGIN_X, ROW_MAX_CONTENT_W)
+                            .max((prefix_w + inline_chips_w).min(ROW_MAX_CONTENT_W));
+                        ui.set_min_width(row_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.allocate_exact_size(
+                                egui::vec2(MARK_BOX_SIZE, MARK_BOX_SIZE),
+                                egui::Sense::hover(),
                             );
-                        }
-                        ui.add_space(10.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (opt_idx, opt) in options.iter().enumerate().rev() {
-                                let opt_highlighted = is_active
-                                    && state.active_option.min(options.len().saturating_sub(1))
-                                        == opt_idx;
-                                // Structural: an add-to option is a chip of at most
-                                // ADD_TO_CHIP_W; its label shrinks to fit (measured), and
-                                // past the smallest size it is cut, whole on hover.
-                                let font_px = if item_id == "add-to" {
-                                    fit_font_size(
-                                        ui.painter(),
-                                        &opt.label,
-                                        12.0,
-                                        9.0,
-                                        ADD_TO_CHIP_W,
-                                    )
-                                } else {
-                                    12.0
-                                };
-                                let chip_fill = if opt.on {
-                                    CHIP_ON_BG
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                };
-                                let chip_stroke = if opt_highlighted {
-                                    egui::Stroke::new(1.0, CHIP_ACTIVE_BORDER)
-                                } else {
-                                    egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
-                                };
-                                let chip_text_color = if opt.on {
-                                    CHIP_ON_TEXT
-                                } else {
-                                    CHIP_TEXT_COLOR
-                                };
-                                let chip_inner = egui::Frame::new()
-                                    .fill(chip_fill)
-                                    .stroke(chip_stroke)
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        let label = egui::Label::new(
-                                            egui::RichText::new(&opt.label)
-                                                .font(egui::FontId::proportional(font_px))
-                                                .color(chip_text_color),
-                                        )
-                                        .selectable(false);
-                                        if item_id == "add-to" {
-                                            // egui shows a truncated label whole on hover.
-                                            ui.set_max_width(ADD_TO_CHIP_W);
-                                            ui.add(label.truncate())
-                                        } else {
-                                            ui.add(label)
+                            paint_structural_galley(ui, label_galley);
+                            if let Some(dg) = detail_galley {
+                                paint_structural_galley(ui, dg);
+                            }
+                            ui.add_space(10.0);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = CHIP_INLINE_GAP;
+                                    for opt_idx in (0..options.len()).rev() {
+                                        let chip = measured[opt_idx]
+                                            .take()
+                                            .expect("each option chip drawn once");
+                                        draw_choice_chip(
+                                            ui,
+                                            state,
+                                            non_sep,
+                                            row_idx,
+                                            item_id,
+                                            opt_idx,
+                                            &options[opt_idx],
+                                            chip,
+                                            is_active,
+                                            options.len(),
+                                            edit,
+                                            pointer_moved,
+                                            &mut clicked_chip,
+                                            out,
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    } else {
+                        ui.set_min_width(ROW_MAX_CONTENT_W);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.allocate_exact_size(
+                                    egui::vec2(MARK_BOX_SIZE, MARK_BOX_SIZE),
+                                    egui::Sense::hover(),
+                                );
+                                paint_structural_galley(ui, label_galley);
+                                if let Some(dg) = detail_galley {
+                                    paint_structural_galley(ui, dg);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let base_wrap_w = (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT).max(60.0);
+                            let mut lines =
+                                wrap_chip_lines(&chip_widths, base_wrap_w, CHIP_WRAP_GAP_X);
+                            let est_h = lines.len() as f32 * CHIP_LINE_H
+                                + lines.len().saturating_sub(1) as f32 * CHIP_WRAP_GAP_Y;
+                            let needs_scroll = est_h > CHOICE_SCROLL_MAX_H;
+                            if needs_scroll {
+                                let scroll_wrap_w = (base_wrap_w - SCROLLBAR_RESERVE_X).max(60.0);
+                                lines =
+                                    wrap_chip_lines(&chip_widths, scroll_wrap_w, CHIP_WRAP_GAP_X);
+                            }
+                            let mut draw_lines = |ui: &mut egui::Ui| {
+                                ui.spacing_mut().item_spacing.y = CHIP_WRAP_GAP_Y;
+                                for line in &lines {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(ROW_LABEL_INDENT);
+                                        ui.spacing_mut().item_spacing.x = CHIP_WRAP_GAP_X;
+                                        for &opt_idx in line {
+                                            let chip = measured[opt_idx]
+                                                .take()
+                                                .expect("each option chip drawn once");
+                                            draw_choice_chip(
+                                                ui,
+                                                state,
+                                                non_sep,
+                                                row_idx,
+                                                item_id,
+                                                opt_idx,
+                                                &options[opt_idx],
+                                                chip,
+                                                is_active,
+                                                options.len(),
+                                                edit,
+                                                pointer_moved,
+                                                &mut clicked_chip,
+                                                out,
+                                            );
                                         }
                                     });
-                                let chip_resp = ui.interact(
-                                    chip_inner.response.rect,
-                                    egui::Id::new(("wall_menu_chip", item_id, &opt.id)),
-                                    egui::Sense::click(),
-                                );
-                                // This response takes the hover from the label under it, so a
-                                // cut label's whole text hovers here.
-                                let label_cut = item_id == "add-to"
-                                    && ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            opt.label.clone(),
-                                            egui::FontId::proportional(font_px),
-                                            chip_text_color,
-                                        )
-                                        .size()
-                                        .x
-                                        > ADD_TO_CHIP_W;
-                                let chip_resp = if label_cut {
-                                    chip_resp.on_hover_text(opt.label.as_str())
-                                } else {
-                                    chip_resp
-                                };
-                                state
-                                    .chip_rects
-                                    .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
-                                if pointer_moved && chip_resp.hovered() {
-                                    set_active_row(state, non_sep, row_idx);
-                                    state.active_option = opt_idx;
                                 }
-                                if chip_resp.clicked() {
-                                    clicked_chip = true;
-                                    set_active_row(state, non_sep, row_idx);
-                                    state.active_option = opt_idx;
-                                    pick_choice_option(state, row_idx, item_id, opt, edit, out);
-                                }
+                            };
+                            if needs_scroll {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("wall_menu_choice_scroll", item_id))
+                                    .max_height(CHOICE_SCROLL_MAX_H)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        draw_lines(ui);
+                                    });
+                            } else {
+                                draw_lines(ui);
                             }
                         });
-                    });
+                    }
                 });
         },
     );
@@ -376,6 +574,28 @@ pub(super) fn draw_hold_row(
 ) {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let mut mark_rect = egui::Rect::NOTHING;
+    let detail_galley = detail.map(|detail_text| {
+        ui.painter().layout_no_wrap(
+            detail_text.to_string(),
+            egui::FontId::monospace(10.5),
+            DETAIL_COLOR,
+        )
+    });
+    let detail_reserve = detail_galley
+        .as_ref()
+        .map_or(0.0, |g| g.size().x + 12.0 + 6.0);
+    // Structural: a hold row is one line capped to `MENU_MAX_WIDTH`; long names elide with `…`
+    // and show the whole label on hover.
+    let max_label_w = (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT - detail_reserve).max(48.0);
+    let (label_galley, label_cut) = elide_galley(
+        ui.painter(),
+        label,
+        egui::FontId::proportional(12.5),
+        TEXT_COLOR,
+        max_label_w,
+    );
+    let needed_w =
+        (ROW_LABEL_INDENT + label_galley.size().x + detail_reserve).min(ROW_MAX_CONTENT_W);
 
     let inner = egui::Frame::new()
         .inner_margin(egui::Margin {
@@ -385,7 +605,12 @@ pub(super) fn draw_hold_row(
             bottom: 3,
         })
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(MENU_MIN_WIDTH - 16.0));
+            let row_w = ui
+                .available_width()
+                .clamp(MENU_MIN_WIDTH - ROW_MARGIN_X, ROW_MAX_CONTENT_W)
+                .max(needed_w);
+            ui.set_min_width(row_w);
+            ui.set_max_width(ROW_MAX_CONTENT_W);
             ui.set_min_height(ROW_MIN_HEIGHT - 6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -394,25 +619,11 @@ pub(super) fn draw_hold_row(
                     egui::Sense::hover(),
                 );
                 mark_rect = mrect;
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label)
-                            .font(egui::FontId::proportional(12.5))
-                            .color(TEXT_COLOR),
-                    )
-                    .selectable(false),
-                );
-                if let Some(detail_text) = detail {
+                paint_structural_galley(ui, label_galley);
+                if let Some(dg) = detail_galley {
                     ui.add_space(12.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(detail_text)
-                                    .font(egui::FontId::monospace(10.5))
-                                    .color(DETAIL_COLOR),
-                            )
-                            .selectable(false),
-                        );
+                        paint_structural_galley(ui, dg);
                     });
                 }
             });
@@ -425,6 +636,11 @@ pub(super) fn draw_hold_row(
         egui::Id::new(("wall_menu_hold", item_id)),
         egui::Sense::click_and_drag(),
     );
+    let resp = if label_cut {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    };
     if pointer_moved && resp.hovered() {
         set_active_row(state, non_sep, row_idx);
     }

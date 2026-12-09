@@ -754,4 +754,299 @@ mod tests {
         // A label that fits has no extra hover.
         assert_eq!(count_on_hover(&mut state, "add-to.short", short, 2.0), 1);
     }
+
+    #[test]
+    fn many_add_to_groups_wrap_inside_menu_width_without_shifting_rows_and_remain_clickable() {
+        use super::logic::{CHOICE_SCROLL_MAX_H, MENU_MAX_WIDTH};
+        use wall_core::menu::{MenuGroup, MenuTerminal};
+
+        let mut wall_state = sample_wall_state();
+        wall_state.terminals.push(MenuTerminal {
+            id: "t-solo".to_owned(),
+            name: "standalone-shell".to_owned(),
+            named: true,
+            cols: 100,
+            rows: 30,
+            hidden: false,
+            group: None,
+            selected: false,
+            agent_view: None,
+        });
+        let group_names = [
+            "alpha-lead +1",
+            "beta-lead",
+            "gamma-ui-lead",
+            "delta-dream-lead +3",
+            "epsilon-lead",
+            "alpha-lead-practice",
+            "zeta-builder",
+            "alpha-lead-stage5c",
+        ];
+        wall_state.groups = group_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| MenuGroup {
+                id: format!("g-{}", i + 1),
+                name: (*name).to_owned(),
+                named: true,
+                layout: wall_core::menu::GroupLayout::Tile,
+                columns: 2,
+                bars: true,
+                members: vec!["t1".to_owned()],
+            })
+            .collect();
+
+        let open = OpenContextMenu::from_wall(
+            MenuTarget::Terminal {
+                id: "t-solo".to_owned(),
+                part: TerminalPart::Body,
+            },
+            Point::new(420.0, 120.0),
+            &wall_state,
+            &wall_state.config,
+            Platform::Mac,
+        );
+        let input = ContextMenuInput {
+            open: Some(open),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut state = ContextMenuState::default();
+        for frame in 0..4 {
+            let _ = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input((1200.0, 900.0), f64::from(frame) * 0.016, vec![]),
+            );
+        }
+
+        let menu_rect = state.last_rect().expect("menu laid out");
+        assert!(
+            menu_rect.width() <= MENU_MAX_WIDTH + 2.5,
+            "8 add-to groups must not stretch the menu past MENU_MAX_WIDTH ({MENU_MAX_WIDTH}): rect={menu_rect:?}"
+        );
+
+        // Every menu row above and below `add-to` stays inside `menu_rect` and shares the same left edge.
+        let paste_left = state.item_rects["paste"].left();
+        for (id, rect) in &state.item_rects {
+            assert!(
+                rect.left() >= menu_rect.left() - 0.5 && rect.right() <= menu_rect.right() + 0.5,
+                "row {id} overflowed menu rect {menu_rect:?}: {rect:?}"
+            );
+            assert!(
+                (rect.left() - paste_left).abs() <= 1.0,
+                "row {id} shifted horizontally (left={}, paste left={paste_left})",
+                rect.left()
+            );
+        }
+
+        // Every `add-to` chip stays strictly inside `menu_rect` and wraps across multiple lines.
+        let mut chip_tops = std::collections::BTreeSet::new();
+        for i in 1..=group_names.len() {
+            let key = format!("add-to.g-{i}");
+            let crect = state
+                .chip_rects
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing chip rect {key}"));
+            assert!(
+                crect.left() >= menu_rect.left() && crect.right() <= menu_rect.right(),
+                "chip {key} escaped menu rect {menu_rect:?}: {crect:?}"
+            );
+            chip_tops.insert(crect.top().round() as i32);
+        }
+        assert!(
+            chip_tops.len() >= 2,
+            "8 group chips must wrap onto multiple rows, tops={chip_tops:?}"
+        );
+
+        // Clicking both the first and last wrapped group chips runs their `wall.group.add` verb.
+        for target_gid in ["g-1", "g-8"] {
+            let click_pos = state.chip_rects[&format!("add-to.{target_gid}")].center();
+            let (_, out, _) = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input(
+                    (1200.0, 900.0),
+                    1.0,
+                    vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ),
+            );
+            assert_eq!(
+                out,
+                vec![
+                    format!("wall.group.add {target_gid} t-solo"),
+                    "wall.menu close".to_owned(),
+                ]
+            );
+        }
+
+        // With 24 groups, the wrapped chip list scrolls inside `CHOICE_SCROLL_MAX_H` so the
+        // menu height stays bounded and `close` stays reachable.
+        wall_state.groups = (1..=24)
+            .map(|i| MenuGroup {
+                id: format!("g-{i}"),
+                name: format!("team-group-name-{i:02}"),
+                named: true,
+                layout: wall_core::menu::GroupLayout::Tile,
+                columns: 2,
+                bars: true,
+                members: vec!["t1".to_owned()],
+            })
+            .collect();
+        let big_open = OpenContextMenu::from_wall(
+            MenuTarget::Terminal {
+                id: "t-solo".to_owned(),
+                part: TerminalPart::Body,
+            },
+            Point::new(420.0, 40.0),
+            &wall_state,
+            &wall_state.config,
+            Platform::Mac,
+        );
+        let big_input = ContextMenuInput {
+            open: Some(big_open),
+            ..Default::default()
+        };
+        let mut big_state = ContextMenuState::default();
+        for frame in 0..4 {
+            let _ = run_frame(
+                &ctx,
+                &mut big_state,
+                &big_input,
+                make_raw_input((1200.0, 900.0), 2.0 + f64::from(frame) * 0.016, vec![]),
+            );
+        }
+        let big_rect = big_state.last_rect().expect("big menu laid out");
+        assert!(
+            big_rect.width() <= MENU_MAX_WIDTH + 2.5,
+            "24 groups must stay within MENU_MAX_WIDTH: {big_rect:?}"
+        );
+        let gap_above_split =
+            big_state.item_rects["split-right"].top() - big_state.item_rects["group"].bottom();
+        assert!(
+            gap_above_split <= CHOICE_SCROLL_MAX_H + 56.0,
+            "24-group add-to row should scroll within CHOICE_SCROLL_MAX_H ({CHOICE_SCROLL_MAX_H}), got gap={gap_above_split}"
+        );
+        assert!(
+            big_state.item_rects["close"].bottom() <= big_rect.bottom(),
+            "close row must remain inside bounded menu"
+        );
+    }
+
+    #[test]
+    fn long_plain_and_hold_labels_stay_within_menu_max_width_and_hover_whole() {
+        use super::logic::MENU_MAX_WIDTH;
+        use wall_core::menu::{MenuAgent, MenuGroup, MenuTerminal};
+
+        let long_group = "very-long-workspace-group-name-that-would-otherwise-stretch-the-menu";
+        let long_agent = "very-long-worker-agent-identifier-that-would-otherwise-stretch-the-menu";
+        let mut wall_state = sample_wall_state();
+        wall_state.groups = vec![MenuGroup {
+            id: "g-long".to_owned(),
+            name: long_group.to_owned(),
+            named: true,
+            layout: wall_core::menu::GroupLayout::Freeform,
+            columns: 2,
+            bars: true,
+            members: vec!["t-long".to_owned()],
+        }];
+        wall_state.terminals.push(MenuTerminal {
+            id: "t-long".to_owned(),
+            name: "long-term".to_owned(),
+            named: true,
+            cols: 100,
+            rows: 30,
+            hidden: false,
+            group: Some("g-long".to_owned()),
+            selected: false,
+            agent_view: None,
+        });
+        wall_state.agents.push(MenuAgent {
+            target: long_agent.to_owned(),
+            name: long_agent.to_owned(),
+            attachable: true,
+            on_wall: Some("t-long".to_owned()),
+            status: "idle".to_owned(),
+            tool: String::new(),
+            offers: None,
+        });
+
+        let open = OpenContextMenu::from_wall(
+            MenuTarget::Terminal {
+                id: "t-long".to_owned(),
+                part: TerminalPart::Body,
+            },
+            Point::new(100.0, 100.0),
+            &wall_state,
+            &wall_state.config,
+            Platform::Mac,
+        );
+        let input = ContextMenuInput {
+            open: Some(open),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut state = ContextMenuState::default();
+        for frame in 0..4 {
+            let _ = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input((1000.0, 800.0), f64::from(frame) * 0.016, vec![]),
+            );
+        }
+
+        let menu_rect = state.last_rect().expect("menu rect");
+        assert!(
+            menu_rect.width() <= MENU_MAX_WIDTH + 2.5,
+            "long leave/cleanup labels must not overflow MENU_MAX_WIDTH: {menu_rect:?}"
+        );
+        let leave_rect = state.item_rects["leave"];
+        let cleanup_rect = state.item_rects["agent-cleanup"];
+        assert!(leave_rect.right() <= menu_rect.right() + 0.5);
+        assert!(cleanup_rect.right() <= menu_rect.right() + 0.5);
+
+        // Hovering the elided `leave` row shows the whole label in its tooltip.
+        let expected_leave = format!("take out of “{long_group}”");
+        let mut hover_found = false;
+        for frame in 0..3 {
+            let (_, _, full) = run_frame(
+                &ctx,
+                &mut state,
+                &input,
+                make_raw_input(
+                    (1000.0, 800.0),
+                    1.0 + f64::from(frame) * 0.1,
+                    vec![egui::Event::PointerMoved(leave_rect.center())],
+                ),
+            );
+            if crate::test_support::collect_shape_texts(&full.shapes)
+                .iter()
+                .any(|t| t == &expected_leave)
+            {
+                hover_found = true;
+            }
+        }
+        assert!(
+            hover_found,
+            "hovering elided leave row must display full label {expected_leave:?}"
+        );
+    }
 }
