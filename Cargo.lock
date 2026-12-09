@@ -36,7 +36,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-base"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=ae57b92f84910b2c435165434c8903a7617a4139#ae57b92f84910b2c435165434c8903a7617a4139"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=53385c94bb6babb1ab919ec35940f29f8060b25b#53385c94bb6babb1ab919ec35940f29f8060b25b"
 dependencies = [
  "anyhow",
  "libc",
@@ -49,7 +49,7 @@ dependencies = [
 [[package]]
 name = "agent-manage"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=ae57b92f84910b2c435165434c8903a7617a4139#ae57b92f84910b2c435165434c8903a7617a4139"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=53385c94bb6babb1ab919ec35940f29f8060b25b#53385c94bb6babb1ab919ec35940f29f8060b25b"
 dependencies = [
  "agent-base",
  "agent-wire",
@@ -59,7 +59,7 @@ dependencies = [
 [[package]]
 name = "agent-manager-core"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=ae57b92f84910b2c435165434c8903a7617a4139#ae57b92f84910b2c435165434c8903a7617a4139"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=53385c94bb6babb1ab919ec35940f29f8060b25b#53385c94bb6babb1ab919ec35940f29f8060b25b"
 dependencies = [
  "agent-manage",
  "agent-wire",
@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "agent-wire"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=ae57b92f84910b2c435165434c8903a7617a4139#ae57b92f84910b2c435165434c8903a7617a4139"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=53385c94bb6babb1ab919ec35940f29f8060b25b#53385c94bb6babb1ab919ec35940f29f8060b25b"
 dependencies = [
  "chrono",
  "serde",

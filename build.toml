@@ -150,7 +150,8 @@
 # 2026-12-09): the Stage 5 review fix round (Agent View cursors and merge rule +3, control.sock
 # client +3, event backlog +1, transcript session change +1).
 # Merged with main's context-menu tests (1759 -> 1765 there, +6): 1745 + 6 = 1751.
-test_floor = 1751
+# 1751 -> 1752 (2026-12-09): Agent View seam tool-result merge test (`wall-core::agent_views`).
+test_floor = 1752
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

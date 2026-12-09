@@ -165,6 +165,56 @@ impl AgentEventFrame {
         }
     }
 
+    /// `newer`, the held newer state of an event, with `older` (an older page's `add` or
+    /// update of the same id) folded under it (EVENTS.md seam rule). A slim `newer` only marks
+    /// `older`; a whole update of another kind is the newer state as it is. A `tool` update at a
+    /// page seam carries the settled result but not the call (empty `name`, no `input`): it keeps
+    /// its result side (`status`, `result`, `meta`, `file`, `sub_sessions`) and takes the call
+    /// fields it lacks from `older`, so an older add never overwrites a newer result.
+    pub fn under_newer(newer: AgentEventFrame, older: AgentEventFrame) -> AgentEventFrame {
+        if newer.slim {
+            let mut merged = older;
+            merged.merge_update(newer);
+            return merged;
+        }
+        if newer.record.event_kind != "tool" || older.record.event_kind != "tool" {
+            return newer;
+        }
+        let mut merged = newer;
+        let (rec, old) = (&mut merged.record, older.record);
+        if rec.name.as_deref().is_none_or(str::is_empty) {
+            rec.name = old.name;
+            // The action falls back to "tool" only when the call named nothing.
+            if rec.action == "tool" {
+                rec.action = old.action;
+            }
+        }
+        if rec.tag.is_none() {
+            rec.tag = old.tag;
+        }
+        if rec.target.is_empty() {
+            rec.target = old.target;
+        }
+        if rec.detail.is_empty() {
+            rec.detail = old.detail;
+        }
+        if rec.command.is_none() {
+            rec.command = old.command;
+        }
+        if rec.file.is_none() {
+            rec.file = old.file;
+        }
+        // As `event_record` shows a tool: a call with a target shows its result only on error.
+        if !rec.target.is_empty() && rec.status.as_deref() != Some("error") {
+            rec.result.clear();
+        }
+        merged.is_noise_tool |= older.is_noise_tool;
+        merged.protocol_terminal_line = merged
+            .protocol_terminal_line
+            .or(older.protocol_terminal_line);
+        merged
+    }
+
     /// This event's resume position, `(at, seq)` with `seq` `-1` when absent.
     fn cursor(&self) -> (i64, i64) {
         (
@@ -1057,11 +1107,11 @@ fn fold_newer_orphan(orphans: &mut HashMap<String, AgentEventFrame>, newer: Agen
 /// Holds `older`, an update from an earlier page, under any newer update already held: the
 /// newer state wins, and a slim newer update still marks the older one.
 fn fold_older_orphan(orphans: &mut HashMap<String, AgentEventFrame>, older: AgentEventFrame) {
-    let mut base = older;
-    if let Some(newer) = orphans.remove(&base.id) {
-        base.merge_update(newer);
-    }
-    orphans.insert(base.id.clone(), base);
+    let held = match orphans.remove(&older.id) {
+        Some(newer) => AgentEventFrame::under_newer(newer, older),
+        None => older,
+    };
+    orphans.insert(held.id.clone(), held);
 }
 
 #[derive(Clone, Debug)]
@@ -2184,10 +2234,10 @@ impl AgentViews {
             }
             // Fold any newer update held as an orphan onto this introducing `add`, keeping the
             // add's position: an older page's add never overwrites a newer result.
-            let mut adopted = frame.clone();
-            if let Some(newer) = stream.orphans.remove(eid) {
-                adopted.merge_update(newer);
-            }
+            let adopted = match stream.orphans.remove(eid) {
+                Some(newer) => AgentEventFrame::under_newer(newer, frame.clone()),
+                None => frame.clone(),
+            };
             stream.entries.insert(
                 eid.clone(),
                 StreamEntry {
@@ -5089,6 +5139,63 @@ mod tests {
         assert_eq!(got[0].0, "ev-0");
         assert!(got[0].1.contains("final"), "the newest state wins: {got:?}");
         assert!(!views.describe(&canvas, "t1").unwrap().has_earlier);
+    }
+
+    /// EVENTS.md seam rule: a tool result at a page seam arrives as an update without the call;
+    /// the older page's add brings the call (name, target) and never overwrites the result.
+    #[test]
+    fn an_older_add_brings_the_call_under_a_seam_tool_result() {
+        let (canvas, mut views) = opened_view();
+        let tool = |v: serde_json::Value| AgentStreamFrame::from_event_value(&v, "test").unwrap();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![
+                    tool(
+                        serde_json::json!({"op": "update", "id": "call-1", "seq": 0, "at": 500,
+                        "kind": "tool", "tool": {"name": "", "result": {"status": "ok",
+                        "output": "3 files"}, "sub_sessions": ["sub-1"]}}),
+                    ),
+                    say("add", "ev-1", 700, 0, "next"),
+                ],
+                None,
+                PageCursors {
+                    first_at: Some(500),
+                    has_earlier: Some(true),
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        views.request_load_earlier(&canvas, "t1").unwrap();
+        let _ = views.drain_effects();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![tool(
+                    serde_json::json!({"op": "add", "id": "call-1", "seq": 0, "at": 100,
+                    "kind": "tool", "tool": {"name": "Bash", "target": "ls -la",
+                    "input": {"command": "ls -la"}}}),
+                )],
+                Some(500),
+                PageCursors {
+                    first_at: Some(0),
+                    has_earlier: Some(false),
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        let d = views.describe(&canvas, "t1").unwrap();
+        let call = &d.rows[0].summary;
+        assert_eq!(call.id, "call-1");
+        assert_eq!(call.status, "ok", "the newer result is kept: {call:?}");
+        assert_eq!(
+            call.action, "bash",
+            "the older add's call is merged in: {call:?}"
+        );
+        assert!(call.summary.contains("ls -la"), "{call:?}");
+        assert_eq!(call.sub_sessions, vec!["sub-1".to_string()]);
     }
 
     /// EVENTS.md merge rule: an update without its payload (a slim abandon-only update, an
