@@ -152,7 +152,7 @@
 # Merged with main's context-menu tests (1759 -> 1765 there, +6): 1745 + 6 = 1751.
 # 1751 -> 1752 (2026-12-09): Agent View seam tool-result merge test (`wall-core::agent_views`).
 # 1752 -> 1753 (2026-12-09): control.sock `changed` event with a string record id.
-test_floor = 1755
+test_floor = 1756
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
