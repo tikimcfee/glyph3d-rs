@@ -3,7 +3,6 @@
 
 use wall_core::geom::Point;
 use wall_core::input::KeyEvent;
-#[cfg(feature = "egui-ui")]
 use wall_core::pointer::Buttons;
 use wall_core::wall::screen_lookup;
 use winit::dpi::PhysicalPosition;

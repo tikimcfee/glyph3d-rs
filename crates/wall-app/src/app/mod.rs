@@ -28,7 +28,6 @@ use term_cells::Screen;
 use wall_core::config::OptionAsAlt;
 use wall_core::geom::Point;
 use wall_core::input::Mods;
-#[cfg(feature = "egui-ui")]
 use wall_core::pointer::Buttons;
 #[cfg(feature = "egui-ui")]
 use wall_core::wall::WallFrame as Described;
