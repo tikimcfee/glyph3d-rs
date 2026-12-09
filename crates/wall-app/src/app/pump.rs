@@ -78,7 +78,54 @@ struct FleetPumpInput<'a> {
 }
 
 fn canonical_agent_target(name: &str, host: &str) -> String {
-    format!("{name}@{host}")
+    format!("{name}@{}", host.to_ascii_lowercase())
+}
+
+fn panel_id_eq_case_folded(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        wall_core::conn::parse_remote_terminal_id(a),
+        wall_core::conn::parse_remote_terminal_id(b),
+    ) {
+        (Some((ha, nsa, ta)), Some((hb, nsb, tb))) => {
+            ha.eq_ignore_ascii_case(hb) && nsa == nsb && ta == tb
+        }
+        _ => false,
+    }
+}
+
+/// Resolves a candidate canonical remote panel id against any already-mounted, stored, or pending
+/// remote panel whose host differs only in ASCII casing (e.g., saved `"Peer-Mix/agents/agent-..."`
+/// vs `rmuxai` event host `"peer-mix"`, M2), preventing duplicate panels and missed cleanups.
+fn resolve_existing_remote_panel_id(
+    candidate: &str,
+    wall: &Wall,
+    known_store: &BTreeSet<String>,
+    pending_remote_attaches: &HashMap<String, PendingRemoteFallback>,
+) -> String {
+    if wall.model().terminal(candidate).is_some()
+        || known_store.contains(candidate)
+        || pending_remote_attaches.contains_key(candidate)
+    {
+        return candidate.to_owned();
+    }
+    if wall_core::conn::is_remote_terminal_id(candidate) {
+        for existing in wall
+            .model()
+            .order()
+            .iter()
+            .map(String::as_str)
+            .chain(known_store.iter().map(String::as_str))
+            .chain(pending_remote_attaches.keys().map(String::as_str))
+        {
+            if panel_id_eq_case_folded(existing, candidate) {
+                return existing.to_owned();
+            }
+        }
+    }
+    candidate.to_owned()
 }
 
 /// Resolves remote agent `(host, agent)` to its validated canonical `<host>/<ns>/<session>` panel
@@ -200,7 +247,7 @@ fn run_legacy_ssh_conversions(
     let mut mutated = false;
     for (old_id, canonical_id) in conversions {
         let canonical_already_mounted = wall.model().terminal(&canonical_id).is_some();
-        let canonical_had_session = sessions.ids().any(|id| id == canonical_id);
+        let canonical_had_session = sessions.has_remote_pending_or_live(&canonical_id);
 
         // Step 1: start/confirm canonical attach BEFORE killing the legacy SSH shell or mutating
         // `WallStore`, so any synchronous failure keeps the working SSH panel intact.
@@ -319,14 +366,14 @@ fn plan_agent_change_events(
         if ev.host.is_empty() || ev.agent.is_empty() {
             continue;
         }
-        let is_local = ev.host == local_host;
+        let is_local = ev.host.eq_ignore_ascii_case(local_host);
         let panel_id = if is_local {
             local_agent_panel_id(&ev.agent)
         } else {
             let Some(pid) = canonical_remote_agent_panel_id(&ev.host, &ev.agent, snap) else {
                 continue;
             };
-            pid
+            resolve_existing_remote_panel_id(&pid, wall, &known_store, pending_remote_attaches)
         };
         let in_model = wall.model().terminal(&panel_id).is_some();
         let in_store = known_store.contains(&panel_id);
@@ -417,14 +464,15 @@ fn reconcile_fleet_liveness(
         if ev.host.is_empty() {
             continue;
         }
+        let host_key = ev.host.to_ascii_lowercase();
         if ev.up {
-            if sync.down_hosts.remove(&ev.host) {
+            if sync.down_hosts.remove(&host_key) {
                 actions.probe_alive = true;
-                sync.pending_host_seed.insert(ev.host.clone());
+                sync.pending_host_seed.insert(host_key);
             }
         } else {
-            sync.down_hosts.insert(ev.host.clone());
-            sync.pending_host_seed.remove(&ev.host);
+            sync.down_hosts.insert(host_key.clone());
+            sync.pending_host_seed.remove(&host_key);
         }
     }
 
@@ -450,25 +498,27 @@ fn reconcile_fleet_liveness(
     let mut unreachable_in_snap: BTreeSet<String> = BTreeSet::new();
 
     if !local_host.is_empty() {
-        known_hosts.insert(local_host.to_owned());
+        known_hosts.insert(local_host.to_ascii_lowercase());
     }
     for u in &snap.unreachable_hosts {
         if !u.host.is_empty() {
-            known_hosts.insert(u.host.clone());
-            errored_hosts.insert(u.host.clone());
-            unreachable_in_snap.insert(u.host.clone());
+            let h = u.host.to_ascii_lowercase();
+            known_hosts.insert(h.clone());
+            errored_hosts.insert(h.clone());
+            unreachable_in_snap.insert(h);
         }
     }
     for h in &snap.hosts {
         if h.host.is_empty() {
             continue;
         }
-        known_hosts.insert(h.host.clone());
+        let host_key = h.host.to_ascii_lowercase();
+        known_hosts.insert(host_key.clone());
         if !h.reachable {
-            errored_hosts.insert(h.host.clone());
-            unreachable_in_snap.insert(h.host.clone());
+            errored_hosts.insert(host_key.clone());
+            unreachable_in_snap.insert(host_key);
         } else if has_non_empty_err(h.error.as_deref()) {
-            errored_hosts.insert(h.host.clone());
+            errored_hosts.insert(host_key);
         }
     }
     for a in &snap.agents {
@@ -476,20 +526,22 @@ fn reconcile_fleet_liveness(
         if host.is_empty() {
             continue;
         }
-        known_hosts.insert(host.to_owned());
+        let host_key = host.to_ascii_lowercase();
+        known_hosts.insert(host_key.clone());
         if a.live && !a.name.is_empty() {
-            if host == local_host {
+            if host.eq_ignore_ascii_case(local_host) {
                 sync.spawned_awaiting_live
                     .remove(&local_agent_panel_id(&a.name));
             } else if let Some(pid) = canonical_remote_agent_panel_id(host, &a.name, Some(snap)) {
-                sync.spawned_awaiting_live.remove(&pid);
+                sync.spawned_awaiting_live
+                    .retain(|x| !panel_id_eq_case_folded(x, &pid));
             }
         }
         if !a.host_reachable {
-            errored_hosts.insert(host.to_owned());
-            unreachable_in_snap.insert(host.to_owned());
+            errored_hosts.insert(host_key.clone());
+            unreachable_in_snap.insert(host_key);
         } else if has_non_empty_err(a.host_error.as_deref()) {
-            errored_hosts.insert(host.to_owned());
+            errored_hosts.insert(host_key);
         }
     }
 
@@ -547,7 +599,7 @@ fn reconcile_fleet_liveness(
     let mut departed_with_ended_at: BTreeSet<String> = BTreeSet::new();
     for a in &snap.agents {
         let host = a.host.as_deref().unwrap_or(local_host);
-        if host.is_empty() || !seed_hosts.contains(host) {
+        if host.is_empty() || !seed_hosts.contains(&host.to_ascii_lowercase()) {
             continue;
         }
         let target = canonical_agent_target(&a.name, host);
@@ -561,13 +613,17 @@ fn reconcile_fleet_liveness(
     let mut candidate_panels: BTreeSet<String> = wall.model().order().iter().cloned().collect();
     candidate_panels.extend(wall.store().known_terminal_ids());
     for panel_id in &candidate_panels {
-        if sync.spawned_awaiting_live.contains(panel_id) {
+        if sync
+            .spawned_awaiting_live
+            .iter()
+            .any(|x| panel_id_eq_case_folded(x, panel_id))
+        {
             continue;
         }
         let Some((name, host)) = agent_identity_of_panel(panel_id, local_host) else {
             continue;
         };
-        if !seed_hosts.contains(&host) {
+        if !seed_hosts.contains(&host.to_ascii_lowercase()) {
             continue;
         }
         let target = canonical_agent_target(&name, &host);
@@ -1588,13 +1644,52 @@ impl App {
         }
         // Catch A3 legacy SSH conversions whose fleet snapshot arrived earlier (e.g. while
         // `Terminals::Connecting`, before `HostLink(up)`, or while local `termd` was reconnecting)
-        // as soon as `stream.sock` and the target host link are live.
+        // as soon as `stream.sock`, local `termd`, and the target host link are live.
+        // M3a: inspect `attached_entries` against the borrowed snapshot BEFORE cloning so local,
+        // unlinked, offline, or already-skipped invalid entries never clone or warn per pump.
         if let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &mut self.terms) {
-            if sessions.is_bus_stream_serving() && wall.bus_snapshot().is_some() {
-                let has_legacy_attached = wall.store().attached_entries().iter().any(|(id, _)| {
-                    !wall_core::conn::is_remote_terminal_id(id) && !is_local_agent_panel_id(id)
-                });
-                if has_legacy_attached {
+            if sessions.is_bus_stream_serving() && !sessions.primary_gone() {
+                let mut invalid_legacy: Vec<(String, String)> = Vec::new();
+                let mut has_ready_legacy_remote = false;
+                if let Some(snap) = wall.bus_snapshot() {
+                    let local_host = snap.host.as_deref().unwrap_or("");
+                    if !local_host.is_empty() {
+                        for (id, target) in wall.store().attached_entries() {
+                            if wall_core::conn::is_remote_terminal_id(&id)
+                                || is_local_agent_panel_id(&id)
+                                || self
+                                    .skipped_legacy_ssh_targets
+                                    .get(&id)
+                                    .is_some_and(|prev| prev == &target)
+                            {
+                                continue;
+                            }
+                            let Some((agent, host)) = target.split_once('@') else {
+                                continue;
+                            };
+                            let (agent, host) = (agent.trim(), host.trim());
+                            if agent.is_empty()
+                                || host.is_empty()
+                                || host.eq_ignore_ascii_case(local_host)
+                                || sessions.bus_host_link_up(host) != Some(true)
+                            {
+                                continue;
+                            }
+                            if canonical_remote_agent_panel_id(host, agent, Some(snap)).is_none() {
+                                log::warn!(
+                                    "skipping legacy SSH conversion for {id} ({target}): invalid canonical remote id"
+                                );
+                                invalid_legacy.push((id, target));
+                            } else {
+                                has_ready_legacy_remote = true;
+                            }
+                        }
+                    }
+                }
+                for (id, target) in invalid_legacy {
+                    self.skipped_legacy_ssh_targets.insert(id, target);
+                }
+                if has_ready_legacy_remote {
                     let snap = wall.bus_snapshot().cloned();
                     let local_host = snap.as_ref().and_then(|s| s.host.as_deref()).unwrap_or("");
                     if run_legacy_ssh_conversions(wall, sessions, local_host, snap.as_ref(), |id| {
@@ -4718,5 +4813,162 @@ mod tests {
         );
         assert_eq!((fresh.cols, fresh.rows), (96, 28));
         assert_eq!(fresh.shell_title, "fresh-own");
+    }
+
+    #[test]
+    fn m2_case_folded_remote_host_dedupes_spawned_and_cleans_up_mixed_case_saved_panel() {
+        // M2 regression: saved store has mixed-case `"Peer-Mix/agents/agent-worker"`, while
+        // `rmuxai` emits lowercase `"peer-mix"` in `BusAgentChange`, `BusHostAlive`, and
+        // `AgentsSnapshot` departed reads. Spawn must replace in-place (zero duplicate panel!)
+        // and cleanup / departed seed must release the exact saved panel id.
+        use wall_core::bus::{AgentRecord, BusHostStatus};
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "m2-case"),
+            WallOptions::default(),
+        );
+        let saved_id = "Peer-Mix/agents/agent-worker";
+        wall.terminal_appeared(TerminalAppeared::adopted(saved_id, 80, 24));
+        let mut sync = FleetHostSync::default();
+        let pending: HashMap<String, PendingRemoteFallback> = HashMap::new();
+
+        let actions_spawn = plan_agent_change_events(
+            &wall,
+            "local-host",
+            &mut sync,
+            &pending,
+            vec![BusAgentChange {
+                host: "peer-mix".into(),
+                agent: "worker".into(),
+                change: "spawned".into(),
+                reason: String::new(),
+            }],
+        );
+        assert!(
+            actions_spawn.auto_attach_remote.is_empty(),
+            "M2: lowercase spawned event must NOT auto-attach a duplicate panel: {actions_spawn:?}"
+        );
+        assert_eq!(
+            actions_spawn.replace_remote,
+            vec![(saved_id.to_owned(), false)]
+        );
+
+        let actions_cleanup = plan_agent_change_events(
+            &wall,
+            "local-host",
+            &mut sync,
+            &pending,
+            vec![BusAgentChange {
+                host: "peer-mix".into(),
+                agent: "worker".into(),
+                change: "removed".into(),
+                reason: "cleanup".into(),
+            }],
+        );
+        assert_eq!(
+            actions_cleanup.release_cleaned_up,
+            vec![saved_id.to_owned()]
+        );
+
+        // Also test `reconcile_fleet_liveness` with mixed-case alive + departed snapshot.
+        let mut live_sync = FleetHostSync::default();
+        let _ = reconcile_fleet_liveness(
+            &wall,
+            &mut live_sync,
+            None,
+            false,
+            true,
+            &DepartedReads::default(),
+            &[BusHostAlive {
+                host: "Peer-Mix".into(),
+                up: false,
+            }],
+        );
+        let snap = AgentsSnapshot {
+            host: Some("local-host".into()),
+            hosts: vec![BusHostStatus {
+                host: "peer-mix".into(),
+                reachable: true,
+                error: None,
+            }],
+            agents: vec![AgentRecord {
+                name: "worker".into(),
+                host: Some("peer-mix".into()),
+                host_reachable: true,
+                live: false,
+                ended_at: "2026-12-08T00:00:00Z".into(),
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        };
+        let mut departed = DepartedReads::default();
+        departed.hosts.insert("Peer-Mix".into());
+        let liveness = reconcile_fleet_liveness(
+            &wall,
+            &mut live_sync,
+            Some(&snap),
+            false,
+            false,
+            &departed,
+            &[BusHostAlive {
+                host: "peer-mix".into(),
+                up: true,
+            }],
+        );
+        assert_eq!(liveness.release_cleaned_up, vec![saved_id.to_owned()]);
+    }
+
+    #[test]
+    fn m3d_batch_rekey_preserves_original_focused_panel_pending_focus() {
+        // M3d regression: converting two legacy panels (`t4` focused, `t5` sibling) in one batch
+        // must keep `pending_rekey_focus` on `t4`'s canonical replacement rather than letting `t5`
+        // (which only received temporary fallback focus from `restore_focus_after`) steal it.
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut seed = WallStore::with_storage(Box::new(NullStorage), "m3d-focus");
+        seed.set_attached("t4", Some("alpha@peer-a"));
+        seed.set_attached("t5", Some("beta@peer-a"));
+        let mut wall = Wall::new(seed, WallOptions::default());
+        wall.terminal_appeared(TerminalAppeared::new("t4", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("t5", 80, 24));
+        wall.run("wall.focus t4");
+        assert_eq!(wall.model().focused_id(), Some("t4"));
+
+        let canon_a = "peer-a/agents/agent-alpha";
+        let canon_b = "peer-a/agents/agent-beta";
+        assert!(wall.rekey_legacy_ssh_panel("t4", canon_a));
+        assert!(wall.rekey_legacy_ssh_panel("t5", canon_b));
+
+        // Mount `canon_b` first, then `canon_a`: focus MUST end on `canon_a`!
+        wall.terminal_appeared(TerminalAppeared::adopted(canon_b, 80, 24));
+        wall.terminal_appeared(TerminalAppeared::adopted(canon_a, 80, 24));
+        assert_eq!(
+            wall.model().focused_id(),
+            Some(canon_a),
+            "M3d: focus must return to the originally focused panel's replacement"
+        );
     }
 }

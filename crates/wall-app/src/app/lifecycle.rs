@@ -633,7 +633,16 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
-                if !saved_remote_ids.is_empty() {
+                let has_legacy_remote_attached = self.wall.as_ref().is_some_and(|w| {
+                    w.store().attached_entries().iter().any(|(id, target)| {
+                        !wall_core::conn::is_remote_terminal_id(id)
+                            && !super::is_local_agent_panel_id(id)
+                            && target
+                                .split_once('@')
+                                .is_some_and(|(a, h)| !a.trim().is_empty() && !h.trim().is_empty())
+                    })
+                });
+                if !saved_remote_ids.is_empty() || has_legacy_remote_attached {
                     self.ensure_stream_discovered();
                 }
                 for remote_id in &saved_remote_ids {

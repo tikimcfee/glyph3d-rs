@@ -3520,7 +3520,8 @@ impl WallCore {
             let owned = old_id.to_owned();
             self.with_fullscreen(|fs, host| fs.gone(host, &owned));
         }
-        let had_pending_focus = self.pending_rekey_focus.as_deref() == Some(old_id);
+        let existing_pending_focus = self.pending_rekey_focus.clone();
+        let had_pending_focus = existing_pending_focus.as_deref() == Some(old_id);
         let (_, was_focused) = self.model.unmount_terminal_raw(old_id);
         self.durable_sizes.remove(old_id);
         self.carried_fullscreen_user_resize.remove(old_id);
@@ -3544,11 +3545,23 @@ impl WallCore {
 
         if was_focused || had_pending_focus {
             if self.model.terminal(new_id).is_some() {
-                self.focus(Some(new_id), false);
+                if existing_pending_focus.is_none() || had_pending_focus {
+                    self.focus(Some(new_id), false);
+                } else {
+                    let pref = new_gid.clone().or(gid);
+                    self.restore_focus_after(old_id, pref.as_deref());
+                    self.pending_rekey_focus = existing_pending_focus;
+                }
             } else {
                 let pref = new_gid.clone().or(gid);
                 self.restore_focus_after(old_id, pref.as_deref());
-                self.pending_rekey_focus = Some(new_id.to_owned());
+                // M3d: preserve an earlier batch item's `pending_rekey_focus` rather than letting
+                // a sibling that only received temporary fallback focus steal it.
+                if existing_pending_focus.is_none() || had_pending_focus {
+                    self.pending_rekey_focus = Some(new_id.to_owned());
+                } else {
+                    self.pending_rekey_focus = existing_pending_focus;
+                }
             }
         }
         self.apply_z_order();

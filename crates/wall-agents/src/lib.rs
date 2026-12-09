@@ -105,9 +105,9 @@ impl DepartedReads {
     }
 
     /// Returns `true` if `host` was covered by either a fleet-wide departed read or a per-host
-    /// departed read for `host`.
+    /// departed read for `host` (case-insensitive to match `rmuxai` host canonicalization, M2).
     pub fn covers_host(&self, host: &str) -> bool {
-        self.full || self.hosts.contains(host)
+        self.full || self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
     }
 
     /// Merges another [`DepartedReads`] batch into `self`.
@@ -1344,5 +1344,19 @@ impl WallAgents {
 impl Drop for WallAgents {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::DepartedReads;
+
+    #[test]
+    fn departed_reads_covers_host_is_case_insensitive() {
+        let mut reads = DepartedReads::default();
+        reads.hosts.insert("peer-mix".into());
+        assert!(reads.covers_host("peer-mix"));
+        assert!(reads.covers_host("Peer-Mix"));
+        assert!(!reads.covers_host("peer-other"));
     }
 }

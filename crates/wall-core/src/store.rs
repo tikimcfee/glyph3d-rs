@@ -1177,15 +1177,16 @@ impl WallStore {
             old_gids.first().cloned()
         };
 
-        let mut empty_groups = Vec::new();
+        let mut touched_groups = Vec::new();
         for (gid, group) in &mut self.groups {
+            let mut group_changed = false;
             let is_winner = winner_gid.as_deref() == Some(gid.as_str());
             if is_winner {
                 let had_old = group_contains_terminal(group, old_id);
                 let had_new = group_contains_terminal(group, new_id);
                 if had_old && had_new {
                     if remove_terminal_from_group(group, old_id) {
-                        changed = true;
+                        group_changed = true;
                     }
                 } else if had_old {
                     for m in &mut group.members {
@@ -1206,28 +1207,54 @@ impl WallStore {
                     if let Some(ref mut sp) = group.split {
                         let _ = rekey_split_node(&mut sp.tree, old_id, new_id);
                     }
-                    changed = true;
+                    group_changed = true;
                 }
             } else {
                 if remove_terminal_from_group(group, old_id) {
-                    changed = true;
+                    group_changed = true;
                 }
                 if remove_terminal_from_group(group, new_id) {
-                    changed = true;
+                    group_changed = true;
                 }
             }
-            if group.members.is_empty() {
-                empty_groups.push(gid.clone());
+            if group_changed {
+                changed = true;
+                if group.members.is_empty() {
+                    touched_groups.push(gid.clone());
+                }
             }
         }
-        for gid in empty_groups {
-            self.groups.remove(&gid);
-            for group in self.groups.values_mut() {
-                if group.parent.as_deref() == Some(gid.as_str()) {
-                    group.parent = None;
-                }
+        // Only prune groups actually touched by `old_id`/`new_id` that now hold neither remaining
+        // members nor any nested child group (`parent == Some(gid)`). When a group is pruned,
+        // lift any child to `removed.parent`, clean up `sidebar.collapsed`, and clear `fullscreen`
+        // if its `group_id` pointed at the pruned group (H6).
+        for gid in touched_groups {
+            let has_children = self
+                .groups
+                .values()
+                .any(|g| g.parent.as_deref() == Some(gid.as_str()));
+            let is_empty = self.groups.get(&gid).is_some_and(|g| g.members.is_empty());
+            if !is_empty || has_children {
+                continue;
             }
-            changed = true;
+            if let Some(removed) = self.groups.remove(&gid) {
+                let lifted_parent = removed.parent;
+                for group in self.groups.values_mut() {
+                    if group.parent.as_deref() == Some(gid.as_str()) {
+                        group.parent = lifted_parent.clone();
+                    }
+                }
+                self.uncollapse_in_memory(&gid);
+                if self
+                    .fullscreen
+                    .as_ref()
+                    .and_then(|fs| fs.group_id.as_deref())
+                    == Some(gid.as_str())
+                {
+                    self.fullscreen = None;
+                }
+                changed = true;
+            }
         }
 
         changed
@@ -2785,5 +2812,94 @@ mod tests {
         assert_eq!(reloaded.name(canonical), Some("Coder"));
         assert!(reloaded.hidden(canonical));
         assert_eq!(reloaded.group_of(canonical), Some("g1"));
+    }
+
+    #[test]
+    fn rekey_preserves_memberless_nested_parent_and_cleans_pruned_collapsed_and_fullscreen() {
+        // H6 regression: mirrors a live store with nested parent/child groups (memberless
+        // container `g-parent` -> `g-child`, and `g-touched-parent` whose sole direct member
+        // rekeys out while `g-touched-child` still has `parent: Some("g-touched-parent")`), plus
+        // a genuinely empty leaf group `g-loser` that is collapsed and fullscreened.
+        let dir = ScratchDir::new("h6-nested");
+        let mut s = WallStore::open(&dir.0, "h6");
+        let make_group = |name: &str, members: Vec<&str>, parent: Option<&str>| WallGroup {
+            name: name.into(),
+            layout: GroupLayout::Tile,
+            columns: 2,
+            gap: 1.0,
+            origin: Some(Point::new(0.0, 0.0)),
+            members: members.into_iter().map(str::to_owned).collect(),
+            split: None,
+            parent: parent.map(str::to_owned),
+            team: None,
+        };
+        s.set_group("g-parent", make_group("Outer", vec![], None));
+        s.set_group("g-child", make_group("Inner", vec!["t9"], Some("g-parent")));
+        s.set_group(
+            "g-touched-parent",
+            make_group("TouchedOuter", vec!["t-old"], None),
+        );
+        s.set_group(
+            "g-touched-child",
+            make_group("TouchedInner", vec!["t10"], Some("g-touched-parent")),
+        );
+        s.set_group(
+            "g-manual",
+            make_group("Manual", vec!["peer-a/agents/agent-a"], None),
+        );
+        s.set_group("g-loser", make_group("Loser", vec!["t-lose"], None));
+        s.set_group(
+            "g-winner",
+            make_group("Winner", vec!["peer-a/agents/agent-b"], None),
+        );
+        s.set_sidebar(SidebarPatch {
+            collapsed: Some(vec!["g-parent".into(), "g-loser".into()]),
+            ..SidebarPatch::default()
+        });
+        s.set_fullscreen(Some(FullscreenState {
+            mode: Some(FullscreenMode::Group),
+            id: None,
+            group_id: Some("g-loser".into()),
+            return_group: None,
+            solo_override: None,
+            canvas: None,
+            saved: None,
+            camera: CameraPose::new(0.0, 0.0, 1.0),
+            line_px: 14.0,
+            entry_line_px: 14.0,
+            zoom_scale: None,
+        }));
+
+        assert!(s.rekey_terminal("t-old", "peer-a/agents/agent-a"));
+        // Unrelated memberless parent `g-parent` and touched parent `g-touched-parent` (still
+        // referenced by child groups) MUST survive intact with parent links preserved!
+        assert!(
+            s.groups().contains_key("g-parent"),
+            "H6: unrelated memberless parent container must never be deleted"
+        );
+        assert_eq!(
+            s.groups().get("g-child").and_then(|g| g.parent.as_deref()),
+            Some("g-parent")
+        );
+        assert!(
+            s.groups().contains_key("g-touched-parent"),
+            "H6: touched parent container with living child group must never be deleted"
+        );
+        assert_eq!(
+            s.groups()
+                .get("g-touched-child")
+                .and_then(|g| g.parent.as_deref()),
+            Some("g-touched-parent")
+        );
+
+        // Touching and emptying leaf group `g-loser` (no remaining members, no children) MUST
+        // prune `g-loser`, clean `sidebar.collapsed`, and clear `fullscreen.group_id`.
+        assert!(s.rekey_terminal("t-lose", "peer-a/agents/agent-b"));
+        assert!(!s.groups().contains_key("g-loser"));
+        assert_eq!(s.sidebar().collapsed, vec!["g-parent".to_owned()]);
+        assert!(
+            s.fullscreen().is_none(),
+            "H6: fullscreen pointing at pruned group must be cleared"
+        );
     }
 }

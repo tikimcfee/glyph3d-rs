@@ -356,6 +356,9 @@ struct App {
     /// Deduplicates A2 `BusStreamUnavailable` user notices across batches until the bus stream
     /// recovers or the user explicitly retries a panel.
     bus_stream_unavailable_notified: bool,
+    /// Legacy `attached` entries (`panel_id -> target`) whose canonical remote id failed
+    /// validation so A3 catch-up logs once and skips per-pump snapshot clones until target changes (M3a).
+    skipped_legacy_ssh_targets: BTreeMap<String, String>,
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
     /// while `stream.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
@@ -1079,6 +1082,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         stream_socket_rx: None,
         stream_discovery_started: false,
         bus_stream_unavailable_notified: false,
+        skipped_legacy_ssh_targets: BTreeMap::new(),
         pending_remote_attaches: HashMap::new(),
         fleet_sync: pump::FleetHostSync::default(),
         agents: None,

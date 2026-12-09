@@ -3786,7 +3786,11 @@ fn h3_batch_transport_failed_tears_down_live_sibling_and_recovers_both() {
                     if v["op"].as_str() == Some("dial") {
                         let n = dial_num_bg.fetch_add(1, Ordering::AcqRel) + 1;
                         let gate = if n == 2 { allow_dial2_rx.take() } else { None };
-                        let dropped_notify = if n == 1 { dial1_dropped_tx.take() } else { None };
+                        let dropped_notify = if n == 1 {
+                            dial1_dropped_tx.take()
+                        } else {
+                            None
+                        };
                         let stop_d = Arc::clone(&stop_bg);
                         threads.push(thread::spawn(move || {
                             if let Some(rx) = gate {
@@ -3816,10 +3820,7 @@ fn h3_batch_transport_failed_tears_down_live_sibling_and_recovers_both() {
                                         let _ = s.write_all(&frame::encode_json(
                                             ty::ERROR,
                                             0,
-                                            &WireError::new(
-                                                code::RESTART,
-                                                "drop mid-p2-subscribe",
-                                            ),
+                                            &WireError::new(code::RESTART, "drop mid-p2-subscribe"),
                                         ));
                                         if let Some(tx) = dropped_notify {
                                             let _ = tx.send(());
@@ -3893,7 +3894,10 @@ fn h3_batch_transport_failed_tears_down_live_sibling_and_recovers_both() {
     // 1. Mount P1 live on dial 1.
     let p1 = "peer-h3/agents/p1";
     let p2 = "peer-h3/agents/p2";
-    assert_eq!(sessions.attach_remote(p1).unwrap(), RemoteAttachOutcome::Pending);
+    assert_eq!(
+        sessions.attach_remote(p1).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
         sessions
@@ -3903,7 +3907,10 @@ fn h3_batch_transport_failed_tears_down_live_sibling_and_recovers_both() {
 
     // 2. Attach P2 on the same `(peer-h3, agents)` hub; dial 1 drops mid-batch while dial 2 is
     //    gated so we observe P1's intermediate teardown state!
-    assert_eq!(sessions.attach_remote(p2).unwrap(), RemoteAttachOutcome::Pending);
+    assert_eq!(
+        sessions.attach_remote(p2).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
     dial1_dropped_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("dial 1 must drop on p2 subscribe");
@@ -4209,6 +4216,175 @@ fn h5_window_restore_racing_in_flight_batch_attach_never_wedges_awaiting_unsuspe
         );
         sessions.role(wid) == Some(Role::Own)
     }));
+
+    drop(link_tx);
+    drop(sessions);
+    stop.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
+/// Regression test for M2 (`RemotePool.hubs` keys case-folded so mixed-case saved ids share one
+/// stream hub) and M3b (`Sessions::has_remote_pending_or_live` tracks both pending and live).
+#[test]
+fn m2_m3b_mixed_case_hosts_share_single_ns_hub_and_track_pending_or_live() {
+    let scratch = ScratchDir::new("m2m3b");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let dial_count_bg = Arc::clone(&dial_count);
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+
+    let listener = UnixListener::bind(&stream_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stream_srv = thread::spawn(move || {
+        let mut link_rx = Some(link_rx);
+        let mut threads = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let v = read_json_line(&mut s).unwrap_or(serde_json::Value::Null);
+                    if v["op"].as_str() == Some("watch_links") {
+                        let _ = s.write_all(
+                            b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-mix\",\"up\":true,\"ver\":1}\n",
+                        );
+                        let rx = link_rx.take();
+                        let stop_w = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            if let Some(rx) = rx {
+                                while !stop_w.load(Ordering::Acquire) {
+                                    match rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(line) => {
+                                            if s.write_all(line.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                            }
+                        }));
+                        continue;
+                    }
+                    if v["op"].as_str() == Some("dial") {
+                        let n = dial_count_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                        let stop_d = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            let mut dec = FrameDecoder::default();
+                            let mut next_h = 1u32;
+                            while !stop_d.load(Ordering::Acquire) {
+                                let Some(f) = read_frame(&mut s, &mut dec) else {
+                                    break;
+                                };
+                                if f.ty == ty::HELLO {
+                                    send_welcome_1_10(&mut s, &format!("m2-{n}"), 1, n as u64);
+                                    continue;
+                                }
+                                if f.ty != ty::REQUEST {
+                                    continue;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let r = req["req"].as_u64().unwrap();
+                                if req["op"].as_str() == Some("subscribe") {
+                                    let tid = req["id"].as_str().unwrap_or("?");
+                                    let h = next_h;
+                                    next_h += 1;
+                                    send_reply(
+                                        &mut s,
+                                        r,
+                                        serde_json::json!({
+                                            "handle": h, "role": "attach",
+                                            "seq": 1, "cols": 80, "rows": 24,
+                                        }),
+                                    );
+                                    send_state(
+                                        &mut s,
+                                        h,
+                                        1,
+                                        1,
+                                        100,
+                                        80,
+                                        24,
+                                        "",
+                                        None,
+                                        n as u64,
+                                        Role::Attach,
+                                        false,
+                                        None,
+                                        false,
+                                        None,
+                                    );
+                                    send_repaint(&mut s, h, 80, 24, format!("OK:{tid}").as_bytes());
+                                } else {
+                                    send_reply(&mut s, r, serde_json::json!({}));
+                                }
+                            }
+                        }));
+                    } else {
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        for t in threads {
+            let _ = t.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_bus_stream_serving() && sessions.bus_host_link_up("Peer-Mix") == Some(true)
+    }));
+
+    let upper = "Peer-Mix/agents/agent-one";
+    let lower = "peer-mix/agents/agent-two";
+    assert!(!sessions.has_remote_pending_or_live(upper));
+    assert_eq!(
+        sessions.attach_remote(upper).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert_eq!(
+        sessions.attach_remote(lower).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    // M3b: both must report `has_remote_pending_or_live == true` BEFORE becoming live!
+    assert!(sessions.has_remote_pending_or_live(upper));
+    assert!(sessions.has_remote_pending_or_live(lower));
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(upper)
+            .is_some_and(|s| screen_text(s).contains("OK:agent-one"))
+            && sessions
+                .screen(lower)
+                .is_some_and(|s| screen_text(s).contains("OK:agent-two"))
+    }));
+    assert!(sessions.has_remote_pending_or_live(upper));
+    assert_eq!(
+        dial_count.load(Ordering::Acquire),
+        1,
+        "M2: mixed-case Peer-Mix and peer-mix must share ONE stream hub (1 dial total)"
+    );
 
     drop(link_tx);
     drop(sessions);
