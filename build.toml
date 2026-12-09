@@ -142,7 +142,7 @@
 # wall-core mirror type -1) and added 37 Stage 2 + Round 2/3 replacement & regression tests
 # (termd-client +2, term-session lib +7, stage2_protocols +14, conn_state +2, wall-core lib +5,
 # wall_scenarios +1, wall_undo +1, wall-agents +1, wall-app +4; -58 + 37 = -21).
-test_floor = 1763
+test_floor = 1765
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

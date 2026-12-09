@@ -41,6 +41,9 @@ pub struct ContextMenuState {
     pub(super) active_row: Option<usize>,
     /// Highlighted option index when `active_row` is a [`MenuItem::Choice`].
     pub(super) active_option: usize,
+    /// Set by keyboard left/right navigation on a choice row so a scrolled chip list
+    /// brings the newly highlighted chip into view.
+    pub(super) scroll_to_active_chip: bool,
     pub(super) renaming: Option<RenameEdit>,
     pub(super) sizing: Option<SizingEdit>,
     pub(super) hold: Option<HoldProgress>,

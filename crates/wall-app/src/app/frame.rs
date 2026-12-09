@@ -779,33 +779,17 @@ impl App {
             let mut changed = false;
             let mut status_opened = false;
             if let (Some(wall), Some(terms)) = (&mut self.wall, &self.terms) {
-                changed |= self.panels.sync_after_pass(wall, panel_egui_keys);
-                if !panel_verbs.is_empty() {
-                    let lookup = screen_lookup(|id| terms.screen(id));
-                    // The palette, menus and panels are a person's hands.
-                    {
-                        let mut person = wall.as_person();
-                        for verb in &panel_verbs {
-                            if verb.starts_with("wall.status") {
-                                status_opened = true;
-                            }
-                            let reply = match &mut self.agents {
-                                Some(agents) => agents.run_verb_with_screens(
-                                    &mut person,
-                                    verb.as_str(),
-                                    &lookup,
-                                ),
-                                None => person.run_with_screens(verb.as_str(), &lookup),
-                            };
-                            self.panels.record_verb_reply(verb, &reply.text);
-                        }
-                    }
-                    // Re-sync `field_focus` after panel verbs (e.g. `wall.menu close`) so
-                    // `Wall::context_menu` does not see stale `FieldFocus::Input` before the
-                    // next draw.
-                    let _ = self.panels.sync_after_pass(wall, panel_egui_keys);
-                    changed = true;
-                }
+                let lookup = screen_lookup(|id| terms.screen(id));
+                let (verbs_changed, opened_status) = apply_panel_verbs_and_sync(
+                    &mut self.panels,
+                    wall,
+                    self.agents.as_mut(),
+                    &panel_verbs,
+                    panel_egui_keys,
+                    &lookup,
+                );
+                changed |= verbs_changed;
+                status_opened |= opened_status;
                 if let Some(agents) = &mut self.agents {
                     changed |=
                         agents.apply_panel_outputs(wall, &mut self.agent_panel_state, &agent_verbs);
@@ -1088,4 +1072,87 @@ pub(super) fn ime_preedit_geometry(
         focused.cell_origin.y as f32 - f32::from(cursor_row) * cell_size.y,
     );
     (cursor_top_left, cell_size)
+}
+
+#[cfg(feature = "egui-ui")]
+fn apply_panel_verbs_and_sync(
+    panels: &mut wall_ui::mount::Panels,
+    wall: &mut wall_core::wall::Wall,
+    mut agents: Option<&mut wall_agents::WallAgents>,
+    panel_verbs: &[String],
+    panel_egui_keys: bool,
+    lookup: &dyn wall_core::wall::ScreenLookup,
+) -> (bool, bool) {
+    let mut changed = panels.sync_after_pass(wall, panel_egui_keys);
+    let mut status_opened = false;
+    if !panel_verbs.is_empty() {
+        // The palette, menus and panels are a person's hands.
+        {
+            let mut person = wall.as_person();
+            for verb in panel_verbs {
+                if verb.starts_with("wall.status") {
+                    status_opened = true;
+                }
+                let reply = match agents.as_deref_mut() {
+                    Some(agents) => {
+                        agents.run_verb_with_screens(&mut person, verb.as_str(), lookup)
+                    }
+                    None => person.run_with_screens(verb.as_str(), lookup),
+                };
+                panels.record_verb_reply(verb, &reply.text);
+            }
+        }
+        // Re-sync `field_focus` after panel verbs (e.g. `wall.menu close`) so
+        // `Wall::context_menu` and key routing do not see stale `FieldFocus::Input`
+        // before the next draw.
+        let _ = panels.sync_after_pass(wall, panel_egui_keys);
+        changed = true;
+    }
+    (changed, status_opened)
+}
+
+#[cfg(all(test, feature = "egui-ui"))]
+mod panel_sync_tests {
+    use super::*;
+    use wall_core::input::Mods;
+    use wall_core::layout::Size;
+    use wall_core::menu::Verdict;
+    use wall_core::wall::{TerminalAppeared, Wall, WallOptions};
+
+    #[test]
+    fn panel_verb_menu_close_resyncs_field_focus_immediately() {
+        let mut wall = Wall::in_memory(WallOptions {
+            viewport: Size::new(1400.0, 900.0),
+            ..WallOptions::default()
+        });
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        let mut panels = wall_ui::mount::Panels::new();
+        let lookup = screen_lookup(|_| None);
+
+        // Open a context menu on the canvas; `wall.menu()` is now Some.
+        let open_dec = wall.context_menu(40.0, 40.0, Mods::default());
+        assert_eq!(open_dec.verdict, Verdict::Ours);
+        assert!(wall.menu().is_some());
+
+        // Simulate a panel frame that emits `wall.menu close`: the first `sync_after_pass`
+        // sees the still-open menu and sets `FieldFocus::Input`, then the verb closes the
+        // menu, and the post-verb `sync_after_pass` must immediately clear `field_focus`
+        // back to `FieldFocus::None` before the next draw.
+        let verbs = vec!["wall.menu close".to_owned()];
+        let (changed, status_opened) =
+            apply_panel_verbs_and_sync(&mut panels, &mut wall, None, &verbs, false, &lookup);
+        assert!(changed);
+        assert!(!status_opened);
+        assert!(wall.menu().is_none());
+
+        // Without the post-verb `sync_after_pass`, `field_focus` would still be
+        // `FieldFocus::Input` and `wall.context_menu` would drop with `Verdict::Browser`.
+        let next_dec = wall.context_menu(40.0, 40.0, Mods::default());
+        assert_eq!(
+            next_dec.verdict,
+            Verdict::Ours,
+            "post-verb sync_after_pass must clear FieldFocus::Input after `wall.menu close`"
+        );
+        assert!(wall.menu().is_some());
+    }
 }

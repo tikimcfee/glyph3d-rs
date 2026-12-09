@@ -7,8 +7,8 @@ use wall_core::menu::{ChoiceOption, MenuItem, SizeEdit};
 use crate::panels::theme::BORDER_COLOR;
 
 use super::logic::{
-    emit_verb, fit_font_size, ADD_TO_CHIP_W, CAPTION_INSET, CAPTION_PX, CHOICE_SCROLL_MAX_H,
-    MARK_BOX_SIZE, MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
+    emit_verb, fit_font_size, ADD_TO_CHIP_W, ADD_TO_WRAP_CHIP_W, CAPTION_INSET, CAPTION_PX,
+    CHOICE_SCROLL_MAX_H, MARK_BOX_SIZE, MENU_MAX_WIDTH, MENU_MIN_WIDTH, ROW_MIN_HEIGHT,
 };
 use super::state::{
     pick_choice_option, set_active_row, ContextMenuState, HoldProgress, HoldSource, ACTIVE_ROW_BG,
@@ -76,6 +76,7 @@ pub(super) fn menu_area(ctx: &egui::Context, top_left: egui::Pos2) -> egui::Area
         .constrain(true)
         .constrain_to(ctx.content_rect())
         .interactable(true)
+        .fade_in(false)
 }
 
 pub(super) fn menu_frame(ui: &egui::Ui) -> egui::Frame {
@@ -302,6 +303,10 @@ fn draw_choice_chip(
     state
         .chip_rects
         .insert(format!("{item_id}.{}", opt.id), chip_resp.rect);
+    if opt_highlighted && state.scroll_to_active_chip {
+        ui.scroll_to_rect(chip_resp.rect, None);
+        state.scroll_to_active_chip = false;
+    }
     if pointer_moved && chip_resp.hovered() {
         set_active_row(state, non_sep, row_idx);
         state.active_option = opt_idx;
@@ -362,40 +367,50 @@ pub(super) fn draw_choice_row(
     } else {
         (ROW_MAX_CONTENT_W - ROW_LABEL_INDENT - CHIP_PAD_X - SCROLLBAR_RESERVE_X).max(48.0)
     };
-    let mut measured: Vec<Option<MeasuredChip>> = options
-        .iter()
-        .map(|opt| {
-            // Structural: a choice chip is one line; add-to labels shrink (measured) then
-            // elide with `…` at `ADD_TO_CHIP_W`, and show the whole name on hover.
-            let font_px = if item_id == "add-to" {
-                fit_font_size(ui.painter(), &opt.label, 12.0, 9.0, chip_text_cap)
-            } else {
-                12.0
-            };
-            let color = if opt.on {
-                CHIP_ON_TEXT
-            } else {
-                CHIP_TEXT_COLOR
-            };
-            let (galley, cut) = elide_galley(
-                ui.painter(),
-                &opt.label,
-                egui::FontId::proportional(font_px),
-                color,
-                chip_text_cap,
-            );
-            // Frame margin (6 left + 6 right) + 2 px stroke safety.
-            let width = galley.size().x + CHIP_PAD_X + 2.0;
-            Some(MeasuredChip { galley, cut, width })
-        })
-        .collect();
-    let chip_widths: Vec<f32> = measured
-        .iter()
-        .map(|m| m.as_ref().map_or(0.0, |c| c.width))
-        .collect();
+    let measure_chips =
+        |ui: &egui::Ui, shrink_add_to: bool, cap: f32| -> (Vec<Option<MeasuredChip>>, Vec<f32>) {
+            let chips: Vec<Option<MeasuredChip>> = options
+                .iter()
+                .map(|opt| {
+                    // Structural: a choice chip is one line; inline add-to labels shrink
+                    // (measured) then elide with `…` at `ADD_TO_CHIP_W`, while wrapped add-to
+                    // chips stay at a uniform 12 px and elide at `ADD_TO_WRAP_CHIP_W` (whole
+                    // name on hover).
+                    let font_px = if shrink_add_to {
+                        fit_font_size(ui.painter(), &opt.label, 12.0, 9.0, cap)
+                    } else {
+                        12.0
+                    };
+                    let color = if opt.on {
+                        CHIP_ON_TEXT
+                    } else {
+                        CHIP_TEXT_COLOR
+                    };
+                    let (galley, cut) = elide_galley(
+                        ui.painter(),
+                        &opt.label,
+                        egui::FontId::proportional(font_px),
+                        color,
+                        cap,
+                    );
+                    // Frame margin (6 left + 6 right) + 2 px stroke safety.
+                    let width = galley.size().x + CHIP_PAD_X + 2.0;
+                    Some(MeasuredChip { galley, cut, width })
+                })
+                .collect();
+            let widths: Vec<f32> = chips
+                .iter()
+                .map(|m| m.as_ref().map_or(0.0, |c| c.width))
+                .collect();
+            (chips, widths)
+        };
+    let (mut measured, mut chip_widths) = measure_chips(ui, item_id == "add-to", chip_text_cap);
     let inline_chips_w: f32 = chip_widths.iter().sum::<f32>()
         + CHIP_INLINE_GAP * (options.len().saturating_sub(1) as f32);
     let fits_inline = prefix_w + inline_chips_w <= ROW_MAX_CONTENT_W;
+    if !fits_inline && item_id == "add-to" {
+        (measured, chip_widths) = measure_chips(ui, false, ADD_TO_WRAP_CHIP_W);
+    }
 
     // The row senses its click BELOW its chips (`UiBuilder::sense`): egui gives a
     // press to the last widget registered under it, and until 2026-11-28 the row

@@ -776,7 +776,7 @@ mod tests {
             "alpha-lead +1",
             "beta-lead",
             "gamma-ui-lead",
-            "delta-dream-lead +3",
+            "delta-dream-lead-workspace +3",
             "epsilon-lead",
             "alpha-lead-practice",
             "zeta-builder",
@@ -812,20 +812,68 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut state = ContextMenuState::default();
+        let mut last_full = None;
         for frame in 0..4 {
-            let _ = run_frame(
+            let (_, _, full) = run_frame(
                 &ctx,
                 &mut state,
                 &input,
                 make_raw_input((1200.0, 900.0), f64::from(frame) * 0.016, vec![]),
             );
+            last_full = Some(full);
         }
+        let full = last_full.expect("rendered frame");
 
         let menu_rect = state.last_rect().expect("menu laid out");
         assert!(
             menu_rect.width() <= MENU_MAX_WIDTH + 2.5,
             "8 add-to groups must not stretch the menu past MENU_MAX_WIDTH ({MENU_MAX_WIDTH}): rect={menu_rect:?}"
         );
+
+        // Wrapped add-to chips use one uniform 12 px font size instead of mixed 9–12 px sizes.
+        fn collect_text_font_sizes(
+            shapes: &[egui::epaint::ClippedShape],
+            out: &mut Vec<(String, f32)>,
+        ) {
+            for clipped in shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(t) => {
+                        let size = t
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map_or(0.0, |s| s.format.font_id.size);
+                        out.push((t.galley.text().to_owned(), size));
+                    }
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            if let egui::Shape::Text(t) = child {
+                                let size = t
+                                    .galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map_or(0.0, |s| s.format.font_id.size);
+                                out.push((t.galley.text().to_owned(), size));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut text_sizes = Vec::new();
+        collect_text_font_sizes(&full.shapes, &mut text_sizes);
+        for name in &group_names {
+            let found = text_sizes.iter().find(|(t, _)| t == name);
+            let (_, sz) =
+                found.unwrap_or_else(|| panic!("expected wrapped chip text {name:?} in shapes"));
+            assert!(
+                (*sz - 12.0).abs() < 0.01,
+                "wrapped add-to chip {name:?} should use uniform 12 px font, got {sz}"
+            );
+        }
 
         // Every menu row above and below `add-to` stays inside `menu_rect` and shares the same left edge.
         let paste_left = state.item_rects["paste"].left();
@@ -946,6 +994,56 @@ mod tests {
         assert!(
             big_state.item_rects["close"].bottom() <= big_rect.bottom(),
             "close row must remain inside bounded menu"
+        );
+
+        // Keyboard left/right navigation inside a scrolled 24-group chip list must scroll
+        // the newly highlighted chip (`g-24`) into the visible scroll viewport.
+        let scroll_bottom_limit = big_state.item_rects["split-right"].top();
+        let g24_before = big_state.chip_rects["add-to.g-24"];
+        assert!(
+            g24_before.bottom() > scroll_bottom_limit,
+            "precondition: g-24 starts below the 132 px scroll viewport (g24={g24_before:?}, limit={scroll_bottom_limit})"
+        );
+        // Find the `add-to` non-separator row index and activate it, then press ArrowLeft
+        // to wrap from `g-1` to `g-24`.
+        let add_to_idx = big_input
+            .open
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|it| !matches!(it, MenuItem::Sep { .. }))
+            .position(|it| matches!(it, MenuItem::Choice { id, .. } if id == "add-to"))
+            .expect("add-to row index");
+        big_state.active_row = Some(add_to_idx);
+        big_state.active_option = 0;
+        let _ = run_frame(
+            &ctx,
+            &mut big_state,
+            &big_input,
+            make_raw_input(
+                (1200.0, 900.0),
+                2.5,
+                vec![
+                    super::test_support::key_down(egui::Key::ArrowLeft),
+                    super::test_support::key_up(egui::Key::ArrowLeft),
+                ],
+            ),
+        );
+        // Advance frames so egui's ScrollArea finishes animating `scroll_to_rect`.
+        for f in 1..=30 {
+            let _ = run_frame(
+                &ctx,
+                &mut big_state,
+                &big_input,
+                make_raw_input((1200.0, 900.0), 2.5 + f64::from(f) * 0.016, vec![]),
+            );
+        }
+        assert_eq!(big_state.active_option, 23);
+        let g24_after = big_state.chip_rects["add-to.g-24"];
+        assert!(
+            g24_after.bottom() <= scroll_bottom_limit + 2.0,
+            "ArrowLeft wrapping to g-24 must scroll it into the visible viewport (before={g24_before:?}, after={g24_after:?}, limit={scroll_bottom_limit})"
         );
     }
 

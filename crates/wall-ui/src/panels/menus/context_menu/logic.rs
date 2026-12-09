@@ -232,8 +232,11 @@ pub(super) fn estimate_menu_size_dims(
     (width.max(236.0), 24.0 + caption_h + row_h)
 }
 
-/// The widest an add-to option's chip gets (its label shrinks, then cuts, to fit).
+/// The widest an add-to option's chip gets when inline (its label shrinks, then cuts, to fit).
 pub(super) const ADD_TO_CHIP_W: f32 = 108.0;
+/// The widest an add-to option's chip text gets when wrapped onto its own lines (one uniform
+/// 12 px size, elided with `…` and whole on hover; two fit side-by-side even with a scrollbar).
+pub(super) const ADD_TO_WRAP_CHIP_W: f32 = 140.0;
 
 /// The sans size, between `min_px` and `max_px`, at which `text` fits `max_width` on one
 /// line, measured (glyph widths vary: an all-caps or W-heavy label is wider than its length

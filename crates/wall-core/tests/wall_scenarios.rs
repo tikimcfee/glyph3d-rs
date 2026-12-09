@@ -12370,6 +12370,7 @@ fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() 
 #[test]
 fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
     use wall_core::menu::MenuTarget;
+    use wall_core::model::EDGE_GRAB_PX;
     use wall_core::pointer::CanvasHit;
 
     let mut h = Harness::new();
@@ -12381,15 +12382,15 @@ fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
     h.run_ok("wall.fit");
     h.settle();
 
-    // Zoom out until `EDGE_GRAB_PX (6.0) / zoom > group_pad` (so a member terminal's outer top
+    // Zoom out until `EDGE_GRAB_PX / zoom > group_pad` (so a member terminal's outer top
     // edge-grab band would otherwise reach upward into its own group's header bar).
     h.wall.pinch(700.0, 450.0, 0.25);
     h.settle();
     let zoom = h.wall.camera().zoom();
     assert!(
-        6.0 / zoom > h.wall.config().group_pad,
+        EDGE_GRAB_PX / zoom > h.wall.config().group_pad,
         "test requires low zoom where EDGE_GRAB_PX/zoom ({}) > group_pad ({})",
-        6.0 / zoom,
+        EDGE_GRAB_PX / zoom,
         h.wall.config().group_pad
     );
 
@@ -12432,16 +12433,130 @@ fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
     );
     h.run_ok("wall.menu close");
 
-    // An unrelated higher-Z terminal overlapping the group's header must still win hits.
+    // (a) A point strictly INSIDE an unrelated higher-Z terminal's window over the group
+    // header must still hit that terminal.
+    let t3_size = h.wall.terminal_rect(&t3).expect("t3 rect");
     h.run_ok(&format!(
         "terminal.move {t3} {:.2} {:.2}",
-        g_frame.header_rect.min_x,
-        g_frame.header_rect.max_y + 10.0
+        click_world.x - 0.5 * t3_size.width(),
+        click_world.y + 0.5 * t3_size.height()
     ));
     h.run_ok(&format!("terminal.focus {t3}"));
-    let t3_hit = h.wall.hit(click_world);
+    let t3_overlap_win = h.wall.terminal_rect(&t3).expect("t3 overlap rect");
     assert!(
-        matches!(t3_hit, Some(CanvasHit::Terminal { ref id, .. }) if id == &t3),
-        "unrelated higher-Z terminal overlapping group header must keep its hit, got {t3_hit:?}"
+        t3_overlap_win.contains(click_world),
+        "part (a) requires click_world {click_world:?} inside t3's window {t3_overlap_win:?}"
+    );
+    let t3_overlap_hit = h.wall.hit(click_world);
+    assert!(
+        matches!(t3_overlap_hit, Some(CanvasHit::Terminal { ref id, .. }) if id == &t3),
+        "higher-Z terminal whose window covers the header must keep its hit, got {t3_overlap_hit:?}"
+    );
+
+    // (b) An unrelated higher-Z terminal positioned just outside `click_world` so only its
+    // invisible outer edge-grab halo reaches across the header must yield to `GroupHeader`.
+    let halo_tol = EDGE_GRAB_PX / zoom;
+    h.run_ok(&format!(
+        "terminal.move {t3} {:.2} {:.2}",
+        click_world.x - 0.5 * t3_size.width(),
+        click_world.y + t3_size.height() + 0.25 * halo_tol
+    ));
+    h.run_ok(&format!("terminal.focus {t3}"));
+    let t3_halo_win = h.wall.terminal_rect(&t3).expect("t3 halo rect");
+    assert!(
+        !t3_halo_win.contains(click_world),
+        "part (b) requires click_world {click_world:?} outside t3's window {t3_halo_win:?}"
+    );
+    let gap = t3_halo_win.min_y - click_world.y;
+    assert!(
+        gap > 0.0 && gap < halo_tol,
+        "part (b) requires click_world inside t3's outer bottom halo (0 < gap={gap} < tol={halo_tol})"
+    );
+    assert_eq!(
+        h.wall.hit(click_world),
+        Some(CanvasHit::GroupHeader { group: gid.clone() }),
+        "higher-Z terminal's outer resize halo must yield to a group header"
+    );
+}
+
+#[test]
+fn nested_group_header_beats_focused_outer_member_outer_edge_halo() {
+    use wall_core::menu::MenuTarget;
+    use wall_core::model::EDGE_GRAB_PX;
+    use wall_core::pointer::CanvasHit;
+
+    let mut h = Harness::new();
+    let (ids, outer_gid, inner_gid) = two_groups(&mut h, "tile", None);
+    h.run_ok(&format!("wall.group.nest {inner_gid} {outer_gid}"));
+    h.run_ok(&format!("wall.group.columns {outer_gid} 2"));
+    h.pump();
+    h.run_ok(&format!("wall.group.frame {outer_gid}"));
+    h.settle();
+
+    // Focus the outer group's direct member so it sits highest in z above the nested group.
+    let outer_member = &ids[0];
+    h.run_ok(&format!("terminal.focus {outer_member}"));
+    let factor = 0.5 / h.wall.camera().zoom();
+    h.wall.pinch(700.0, 450.0, factor);
+    h.settle();
+    let zoom = h.wall.camera().zoom();
+    assert!((zoom - 0.5).abs() < 1e-3, "expected zoom ~0.5, got {zoom}");
+
+    let frame = h.frame();
+    let inner = frame
+        .groups
+        .iter()
+        .find(|g| g.id == inner_gid)
+        .expect("nested group frame");
+    let outer_win = h
+        .wall
+        .terminal_rect(outer_member)
+        .expect("outer member rect");
+    let halo_tol = EDGE_GRAB_PX / zoom;
+
+    // Confirm the focused outer member sits directly above the nested header with its outer
+    // bottom edge-grab halo reaching into the nested header.
+    let probe_world = Point::new(
+        0.5 * (inner.header_rect.min_x.max(outer_win.min_x)
+            + inner.header_rect.max_x.min(outer_win.max_x)),
+        inner.header_rect.max_y - 1.0,
+    );
+    assert!(
+        inner.header_rect.contains(probe_world),
+        "probe {probe_world:?} must lie inside nested header {:?}",
+        inner.header_rect
+    );
+    assert!(
+        !outer_win.contains(probe_world) && outer_win.min_y - probe_world.y < halo_tol,
+        "focused outer member's outer bottom halo must reach probe {probe_world:?} (outer_win={outer_win:?}, tol={halo_tol})"
+    );
+
+    // Every sampled point across the nested header must resolve to `GroupHeader { inner_gid }`.
+    for ix in 1..=9 {
+        let tx = f64::from(ix) / 10.0;
+        let x = inner.header_rect.min_x + tx * inner.header_rect.width();
+        for iy in 1..=5 {
+            let ty = f64::from(iy) / 6.0;
+            let y = inner.header_rect.min_y + ty * inner.header_rect.height();
+            let p = Point::new(x, y);
+            assert_eq!(
+                h.wall.hit(p),
+                Some(CanvasHit::GroupHeader {
+                    group: inner_gid.clone()
+                }),
+                "nested header point {p:?} was stolen at zoom {zoom}"
+            );
+        }
+    }
+
+    // Right-clicking the nested header opens the nested group's context menu.
+    let probe_screen = h.wall.camera().to_screen(probe_world);
+    let dec = h
+        .wall
+        .context_menu(probe_screen.x, probe_screen.y, MODS_NONE);
+    assert_eq!(dec.verdict, Verdict::Ours);
+    assert_eq!(
+        h.wall.menu().map(|m| m.target.clone()),
+        Some(MenuTarget::Group { id: inner_gid })
     );
 }
