@@ -46,4 +46,16 @@ else
   echo "wt-start: the seed checkout differs from $seedrev; left mtimes as checked out (everything rebuilds once)"
 fi
 git grep -lE 'CARGO_MANIFEST_DIR|CARGO_TARGET_TMPDIR|CARGO_BIN_EXE' -- '*.rs' ':!experiments' | xargs -r touch
+AGENT_BIN=$(command -v agent 2>/dev/null || true)
+[ -x "$AGENT_BIN" ] || AGENT_BIN="$HOME/.local/bin/agent"
+if [ -x "$AGENT_BIN" ]; then
+  practice_help=$("$AGENT_BIN" practice apply --help 2>&1 || true)
+  if [[ "$practice_help" == *"--global"* ]]; then
+    if ! practice_out=$("$AGENT_BIN" practice apply --repo "$wt" --apply 2>&1); then
+      printf 'wt-start: warning: practice apply --repo failed: %s\n' "${practice_out%%$'\n'*}" >&2
+    fi
+  else
+    echo "wt-start: warning: installed agent lacks repo-only practice apply; skipping repo overlay" >&2
+  fi
+fi
 echo "wt-start: $wt on wt/$name off $(git log --oneline -1 HEAD); target/ cloned from the seed at ${seedrev:0:8}"
