@@ -18,9 +18,25 @@ pub const fn role_is_owner(role: Role) -> bool {
     matches!(role, Role::Own)
 }
 
-/// Short human-facing device/client label from `g3d-termd` `OwnerInfo.client` / `WriterInfo.client`.
+/// Short human-facing device/client label from `g3d-termd` `OwnerInfo.client` / `WriterInfo.client`,
+/// stripping legacy rmuxai transport prefixes (`rmuxai-input/`, `rmuxai-screen/`, `rmuxai-attach/`,
+/// `rmuxai-auto/`) when a non-empty device name follows.
 pub fn client_display_label(client: &str) -> &str {
-    client.trim()
+    let trimmed = client.trim();
+    for prefix in [
+        "rmuxai-input/",
+        "rmuxai-screen/",
+        "rmuxai-attach/",
+        "rmuxai-auto/",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
 }
 
 /// Compact title-bar ownership badge projected onto [`crate::wall::TitleBarFrame`]
@@ -574,6 +590,19 @@ pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
         .then_some((host, ns, terminal))
 }
 
+/// Reports whether `name` is a valid legacy rmuxai agent shorthand name
+/// (`^[A-Za-z0-9][A-Za-z0-9_-]*$`, `1..=58` bytes so `agent-<name>` fits in `g3d-termd`'s
+/// 64-byte terminal id limit).
+pub fn is_valid_remote_agent_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 58
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Reports whether `host` is a valid rmuxai bus host name (`^[A-Za-z0-9][A-Za-z0-9_-]*$`,
 /// `1..=64` bytes, matching `rmuxai`'s `agent_bus::validate_host` and
 /// `wall_core::bus::is_bus_target`).
@@ -585,6 +614,24 @@ pub fn is_valid_bus_host(host: &str) -> bool {
     host.len() <= 64
         && first.is_ascii_alphanumeric()
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Parses a legacy remote agent shorthand id `<name>@<host>` written by pre-Stage-2 `WallStore`s.
+pub fn parse_legacy_remote_shorthand_id(id: &str) -> Option<(&str, &str)> {
+    let (name, host) = id.split_once('@')?;
+    (is_valid_remote_agent_name(name) && is_valid_bus_host(host)).then_some((name, host))
+}
+
+/// Reports whether `id` is a legacy remote agent shorthand id `<name>@<host>`.
+pub fn is_legacy_remote_shorthand_id(id: &str) -> bool {
+    parse_legacy_remote_shorthand_id(id).is_some()
+}
+
+/// Migrates a legacy remote agent shorthand id `<name>@<host>` to its canonical
+/// `<host>/agents/agent-<name>` panel id.
+pub fn canonicalize_legacy_remote_shorthand_id(id: &str) -> Option<String> {
+    let (name, host) = parse_legacy_remote_shorthand_id(id)?;
+    remote_agent_terminal_id(host, name)
 }
 
 /// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
@@ -871,14 +918,33 @@ mod tests {
         assert_eq!(remote_terminal_host("peer-a/rs-wall/t1"), Some("peer-a"));
         assert_eq!(remote_terminal_host("coder@peer-a"), None);
         assert!(!is_remote_terminal_id("coder@peer-a"));
+        assert_eq!(
+            parse_legacy_remote_shorthand_id("coder@peer-a"),
+            Some(("coder", "peer-a"))
+        );
+        assert!(is_legacy_remote_shorthand_id("lead_2-dev@box_1"));
+        assert_eq!(
+            canonicalize_legacy_remote_shorthand_id("coder@peer-a").as_deref(),
+            Some("peer-a/agents/agent-coder")
+        );
+        assert_eq!(parse_legacy_remote_shorthand_id("peer-a/agents/agent-c"), None);
+        assert_eq!(parse_legacy_remote_shorthand_id(&format!("{}@peer-a", "a".repeat(59))), None);
+        assert_eq!(parse_legacy_remote_shorthand_id("coder@"), None);
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
     }
 
     #[test]
     fn owner_badge_and_resize_confirm_format_device_and_shared_copy() {
+        assert_eq!(client_display_label("rmuxai-input/handset"), "handset");
+        assert_eq!(client_display_label("rmuxai-screen/laptop"), "laptop");
+        assert_eq!(client_display_label("rmuxai-attach/mac"), "mac");
+        assert_eq!(client_display_label("rmuxai-auto/bot"), "bot");
+        assert_eq!(client_display_label("rmuxai-input/   "), "rmuxai-input/");
+        assert_eq!(client_display_label("  handset  "), "handset");
+
         let phone = OwnerInfo {
             conn: 4,
-            client: "handset".into(),
+            client: "rmuxai-input/handset".into(),
             transient: true,
         };
         assert_eq!(client_display_label(&phone.client), "handset");

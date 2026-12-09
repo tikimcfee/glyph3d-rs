@@ -843,6 +843,11 @@ impl SessionHub {
         });
     }
 
+    /// Reports whether this hub currently has a live writable socket (not reconnecting or gone).
+    pub fn is_writable(&self) -> bool {
+        !self.inner.is_closing() && self.inner.termd_handle().is_writable()
+    }
+
     /// Kills terminal `id` in `g3d-termd` synchronously.
     pub fn kill(&self, id: &str) -> Result<(), Error> {
         self.inner.termd_handle().kill(id)

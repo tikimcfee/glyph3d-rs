@@ -962,6 +962,10 @@ struct WallCore {
     pending_quench_wheel: bool,
     pending_cancel_scroll: bool,
     closing_group: Option<String>,
+    /// Canonical panel id that should inherit focus when its replacement mounts after an in-place
+    /// legacy SSH panel rekey ([`Self::rekey_legacy_ssh_panel`]). Cleared on any explicit focus
+    /// change or once the replacement panel mounts.
+    pending_rekey_focus: Option<String>,
     /// Saved group members whose `adopt()` failed during boot/reconnect so surviving
     /// siblings in the same group subtree do not defer relayout indefinitely.
     adopt_failed: HashSet<String>,
@@ -1832,6 +1836,7 @@ impl WallCore {
             pending_quench_wheel: false,
             pending_cancel_scroll: false,
             closing_group: None,
+            pending_rekey_focus: None,
             adopt_failed: HashSet::new(),
             history: None,
             history_group: None,
@@ -2439,6 +2444,7 @@ impl WallCore {
     }
 
     fn focus(&mut self, id: Option<&str>, frame: bool) -> bool {
+        self.pending_rekey_focus = None;
         let prev_focused = self.model.focused_id().map(str::to_owned);
         let Some(target_id) = id else {
             if prev_focused.is_some() {
@@ -2914,6 +2920,10 @@ impl WallCore {
                 if !self.has_awaiting_siblings(&gid) {
                     let _ = self.with_groups(|g, host| g.relayout(host, &gid));
                 }
+            }
+            if self.pending_rekey_focus.as_deref() == Some(id.as_str()) {
+                self.pending_rekey_focus = None;
+                self.focus(Some(&id), false);
             }
             self.apply_z_order();
             self.model.notify_changed();
@@ -3455,9 +3465,9 @@ impl WallCore {
         }
     }
 
-    /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
-    /// it was holding a dismissible `[exited]` card), collapsing empty nested groups cleanly
-    /// without emitting `KillTerminal` or `DismissTerminal`.
+    /// Atomically migrates a legacy local SSH panel (`old_id`) onto canonical remote id `new_id`
+    /// in `WallStore` and live `Groups`, unmounts `old_id`, relayouts affected groups, and
+    /// preserves focus onto `new_id` (immediately if already mounted, or upon adoption).
     fn rekey_legacy_ssh_panel(&mut self, old_id: &str, new_id: &str) -> bool {
         if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
             return false;
@@ -3505,13 +3515,48 @@ impl WallCore {
             let owned = old_id.to_owned();
             self.with_fullscreen(|fs, host| fs.gone(host, &owned));
         }
-        let _ = self.model.unmount_terminal_raw(old_id);
+        let had_pending_focus = self.pending_rekey_focus.as_deref() == Some(old_id);
+        let (_, was_focused) = self.model.unmount_terminal_raw(old_id);
         self.durable_sizes.remove(old_id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
+
+        let new_gid = self.groups.group_of(new_id);
+        if let Some(ref g) = new_gid {
+            if self.groups.group(g).is_some() && !self.has_awaiting_siblings(g) {
+                let _ = self.with_groups(|grps, host| grps.relayout(host, g));
+            }
+        }
+        if let Some(ref g) = gid {
+            if new_gid.as_deref() != Some(g.as_str())
+                && self.groups.group(g).is_some()
+                && !self.has_awaiting_siblings(g)
+            {
+                let _ = self.with_groups(|grps, host| grps.relayout(host, g));
+            }
+        }
+        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
+
+        if was_focused || had_pending_focus {
+            if self.model.terminal(new_id).is_some() {
+                self.focus(Some(new_id), false);
+            } else {
+                let pref = new_gid.clone().or(gid);
+                self.restore_focus_after(old_id, pref.as_deref());
+                self.pending_rekey_focus = Some(new_id.to_owned());
+            }
+        }
+        self.apply_z_order();
+        self.model.notify_changed();
         true
     }
 
+    /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
+    /// it was holding a dismissible `[exited]` card), collapsing empty nested groups cleanly
+    /// without emitting `KillTerminal` or `DismissTerminal`.
     fn release_terminal(&mut self, id: &str) -> bool {
+        if self.pending_rekey_focus.as_deref() == Some(id) {
+            self.pending_rekey_focus = None;
+        }
         let gid = self.groups.group_of(id);
         let existed = self.model.terminal(id).is_some();
         let in_store = self.model.store().known_terminal_ids().contains(id);
@@ -9284,6 +9329,31 @@ impl Wall {
                     .push_back((fallback_id.to_owned(), pending));
             }
         }
+    }
+
+    /// Migrates any legacy `<name>@<host>` shorthand keys in `WallStore` to canonical
+    /// `<host>/agents/agent-<name>` keys and refreshes live `Groups` membership (A1 / B7).
+    pub fn migrate_legacy_remote_shorthand_ids(&mut self) -> Vec<(String, String)> {
+        let migrated = self
+            .router
+            .context
+            .model
+            .store_mut()
+            .migrate_legacy_remote_shorthand_ids();
+        if !migrated.is_empty() {
+            self.router.context.groups = Groups::from_map(
+                self.router
+                    .context
+                    .model
+                    .store()
+                    .groups()
+                    .clone()
+                    .into_iter()
+                    .collect(),
+            );
+            self.sync_pointer_flags();
+        }
+        migrated
     }
 
     /// Converts a legacy local SSH agent panel `old_id` (e.g. `t3` with `attached = "x@host"`)

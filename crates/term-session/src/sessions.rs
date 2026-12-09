@@ -3488,6 +3488,40 @@ impl Sessions {
         (any_screen_changed, news)
     }
 
+    /// Synchronously kills a primary-namespace terminal `id` on the local daemon.
+    ///
+    /// Returns `Ok(())` when the local daemon confirms the kill or reports `no_terminal` (already
+    /// gone), and `Err(_)` immediately if the local primary hub is down or reconnecting so callers
+    /// (such as A3 legacy SSH conversion) never rekey persisted state while an SSH shell is still
+    /// alive in local `g3d-termd`.
+    pub fn kill_primary_sync(&mut self, id: &str) -> Result<(), termd_client::Error> {
+        if is_remote_terminal_id(id) || self.resolve_extra_id(id).is_some() {
+            return Err(termd_client::Error::Protocol(format!(
+                "kill_primary_sync called for non-primary terminal {id}"
+            )));
+        }
+        if self.primary_gone || !self.hub.is_writable() {
+            return Err(termd_client::Error::Disconnected {
+                restart: !self.primary_gone,
+                code: Some(code::RESTART.into()),
+                message: "primary termd hub is not currently writable".into(),
+            });
+        }
+        match self.hub.kill(id) {
+            Ok(()) => {
+                self.external_appeared.remove(id);
+                self.live.remove(id);
+                Ok(())
+            }
+            Err(err) if err.is_code(code::NO_TERMINAL) => {
+                self.external_appeared.remove(id);
+                self.live.remove(id);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Ends a primary-namespace terminal `id`, or detaches an extra-namespace / remote handle
     /// without killing the running process.
     pub fn kill(&mut self, id: &str) {

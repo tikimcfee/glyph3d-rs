@@ -752,7 +752,7 @@ impl WallStore {
             }
         }
 
-        WallStore {
+        let mut store = WallStore {
             scope,
             keys,
             file_path: None,
@@ -775,7 +775,9 @@ impl WallStore {
             teamed,
             clips,
             rejected_clips,
-        }
+        };
+        let _ = store.migrate_legacy_remote_shorthand_ids();
+        store
     }
 
     /// The scope name passed at construction.
@@ -1034,23 +1036,99 @@ impl WallStore {
 
     /// Atomically moves every persisted entry for `old_id` onto `new_id` (`positions`, `names`,
     /// `attached`, `hidden`, `teamed`, `groups` including split-tree leaves, `fullscreen`,
-    /// `fullscreen_text`, and `agent_views`), preserving existing `new_id` entries if already
-    /// present and persisting once when anything changed.
+    /// `fullscreen_text`, and `agent_views`), guaranteeing `new_id` belongs to at most one group
+    /// and one split tree across the entire store, and persisting once when anything changed.
+    ///
+    /// When `old_id` lives in a manual (hand-placed) group and `new_id` was only placed in
+    /// auto-formed agent-team group(s), `old_id`'s manual group cell, position, and custom name
+    /// take precedence over the auto-placed team copy. On any collision with an already-existing
+    /// `new_id`, `old_id`'s `hidden` bit is never OR'd onto a visible `new_id`.
     ///
     /// Used for idempotent in-place conversion of legacy local SSH panels (`t3` -> `<host>/<ns>/<session>`)
-    /// without losing layout position, group membership, custom name, or hidden state (A3).
+    /// and legacy shorthand ids (`<name>@<host>` -> `<host>/agents/agent-<name>`) without losing
+    /// layout position, group membership, custom name, or hidden state (A1/A3).
     pub fn rekey_terminal(&mut self, old_id: &str, new_id: &str) -> bool {
+        let changed = self.rekey_terminal_in_memory(old_id, new_id);
+        if changed {
+            self.persist();
+        }
+        changed
+    }
+
+    /// Migrates any legacy pre-Stage-2 remote agent shorthand ids (`<name>@<host>`) persisted in
+    /// this store into canonical `<host>/agents/agent-<name>` keys atomically, persisting once when
+    /// any key migrated (A1).
+    pub fn migrate_legacy_remote_shorthand_ids(&mut self) -> Vec<(String, String)> {
+        let migrations: Vec<(String, String)> = self
+            .known_terminal_ids()
+            .into_iter()
+            .filter_map(|old_id| {
+                let new_id = crate::conn::canonicalize_legacy_remote_shorthand_id(&old_id)?;
+                (new_id != old_id).then_some((old_id, new_id))
+            })
+            .collect();
+        if migrations.is_empty() {
+            return Vec::new();
+        }
+        let mut applied = Vec::new();
+        for (old_id, new_id) in migrations {
+            if self.rekey_terminal_in_memory(&old_id, &new_id) {
+                applied.push((old_id, new_id));
+            }
+        }
+        if !applied.is_empty() {
+            self.persist();
+        }
+        applied
+    }
+
+    fn rekey_terminal_in_memory(&mut self, old_id: &str, new_id: &str) -> bool {
         if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
             return false;
         }
         let mut changed = false;
 
+        let new_already_existed = self.known_terminal_ids().contains(new_id);
+        let old_gids: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| group_contains_terminal(g, old_id))
+            .map(|(gid, _)| gid.clone())
+            .collect();
+        let new_gids: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| group_contains_terminal(g, new_id))
+            .map(|(gid, _)| gid.clone())
+            .collect();
+
+        // When `old_id` lives in a manual (hand-placed) group and `new_id` was only placed in
+        // auto-formed agent-team group(s), preserve the user's manual group cell, position, and
+        // custom name instead of dropping them in favour of the auto-placed team copy.
+        let old_manual_gid = old_gids
+            .iter()
+            .find(|gid| self.groups.get(*gid).is_some_and(|g| g.team.is_none()))
+            .cloned();
+        let new_only_in_auto_team = !new_gids.is_empty()
+            && new_gids
+                .iter()
+                .all(|gid| self.groups.get(gid).is_some_and(|g| g.team.is_some()));
+        let prefer_old_layout = old_manual_gid.is_some() && new_only_in_auto_team;
+
         if let Some(pos) = self.positions.remove(old_id) {
-            self.positions.entry(new_id.to_owned()).or_insert(pos);
+            if prefer_old_layout {
+                self.positions.insert(new_id.to_owned(), pos);
+            } else {
+                self.positions.entry(new_id.to_owned()).or_insert(pos);
+            }
             changed = true;
         }
         if let Some(name) = self.names.remove(old_id) {
-            self.names.entry(new_id.to_owned()).or_insert(name);
+            if prefer_old_layout {
+                self.names.insert(new_id.to_owned(), name);
+            } else {
+                self.names.entry(new_id.to_owned()).or_insert(name);
+            }
             changed = true;
         }
         if let Some(target) = self.attached.remove(old_id) {
@@ -1058,7 +1136,9 @@ impl WallStore {
             changed = true;
         }
         if self.hidden.remove(old_id) {
-            self.hidden.insert(new_id.to_owned());
+            if !new_already_existed {
+                self.hidden.insert(new_id.to_owned());
+            }
             changed = true;
         }
         if !old_id.starts_with("team:") && self.teamed.remove(old_id) {
@@ -1087,34 +1167,52 @@ impl WallStore {
                 }
             }
         }
+
+        // Enforce strict global single-group / single-split-tree ownership for `new_id`.
+        let winner_gid: Option<String> = if prefer_old_layout {
+            old_manual_gid
+        } else if let Some(first_new) = new_gids.first() {
+            Some(first_new.clone())
+        } else {
+            old_gids.first().cloned()
+        };
+
         let mut empty_groups = Vec::new();
         for (gid, group) in &mut self.groups {
-            let had_old = group.members.iter().any(|m| m == old_id);
-            let had_new = group.members.iter().any(|m| m == new_id);
-            if had_old {
-                if had_new {
-                    group.members.retain(|m| m != old_id);
-                } else {
+            let is_winner = winner_gid.as_deref() == Some(gid.as_str());
+            if is_winner {
+                let had_old = group_contains_terminal(group, old_id);
+                let had_new = group_contains_terminal(group, new_id);
+                if had_old && had_new {
+                    if remove_terminal_from_group(group, old_id) {
+                        changed = true;
+                    }
+                } else if had_old {
                     for m in &mut group.members {
                         if m == old_id {
                             *m = new_id.to_owned();
                         }
                     }
-                }
-                changed = true;
-            }
-            if let Some(ref mut sp) = group.split {
-                let leaves = split::leaves(&sp.tree);
-                if leaves.iter().any(|id| id == old_id) {
-                    if leaves.iter().any(|id| id == new_id) {
-                        if let Some(pruned) = split::remove(&sp.tree, old_id) {
-                            sp.tree = pruned;
-                        } else {
-                            group.split = None;
+                    let mut seen_new = false;
+                    group.members.retain(|m| {
+                        if m == new_id {
+                            if seen_new {
+                                return false;
+                            }
+                            seen_new = true;
                         }
-                    } else if rekey_split_node(&mut sp.tree, old_id, new_id) {
-                        // Leaf updated in place.
+                        true
+                    });
+                    if let Some(ref mut sp) = group.split {
+                        let _ = rekey_split_node(&mut sp.tree, old_id, new_id);
                     }
+                    changed = true;
+                }
+            } else {
+                if remove_terminal_from_group(group, old_id) {
+                    changed = true;
+                }
+                if remove_terminal_from_group(group, new_id) {
                     changed = true;
                 }
             }
@@ -1124,12 +1222,14 @@ impl WallStore {
         }
         for gid in empty_groups {
             self.groups.remove(&gid);
+            for group in self.groups.values_mut() {
+                if group.parent.as_deref() == Some(gid.as_str()) {
+                    group.parent = None;
+                }
+            }
             changed = true;
         }
 
-        if changed {
-            self.persist();
-        }
         changed
     }
 
@@ -1714,6 +1814,34 @@ fn parse_fleet_panel(raw: Option<&serde_json::Value>) -> FleetPanelPlacement {
     }
     out.size = parse_panel_size(obj, PanelKind::Fleet);
     out
+}
+
+fn group_contains_terminal(group: &WallGroup, id: &str) -> bool {
+    group.members.iter().any(|m| m == id)
+        || group
+            .split
+            .as_ref()
+            .is_some_and(|sp| split::leaves(&sp.tree).iter().any(|leaf| leaf == id))
+}
+
+fn remove_terminal_from_group(group: &mut WallGroup, id: &str) -> bool {
+    let mut changed = false;
+    let before = group.members.len();
+    group.members.retain(|m| m != id);
+    if group.members.len() != before {
+        changed = true;
+    }
+    if let Some(ref mut sp) = group.split {
+        if split::leaves(&sp.tree).iter().any(|leaf| leaf == id) {
+            if let Some(pruned) = split::remove(&sp.tree, id) {
+                sp.tree = pruned;
+            } else {
+                group.split = None;
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
@@ -2464,5 +2592,198 @@ mod tests {
             split::leaves(&g.split.as_ref().unwrap().tree),
             vec![new.to_owned()]
         );
+    }
+
+    #[test]
+    fn rekey_terminal_deduplicates_across_groups_and_preserves_manual_group_over_auto_team() {
+        let dir = ScratchDir::new("rekey-cross-group");
+        let mut s = WallStore::open(&dir.0, "cross-group");
+        let old = "t5";
+        let new = "peer-a/agents/agent-x";
+        let peer_manual = "t4";
+        let peer_team = "peer-a/agents/agent-y";
+
+        // Manual split group `g1` holds legacy `t5` (with hand-placed pos, custom name, hidden);
+        // auto-team split group `g2` already holds visible canonical `new`.
+        s.set_position(old, Point::new(42.0, -18.0));
+        s.set_position(new, Point::new(500.0, 600.0));
+        s.set_name(old, "My X");
+        s.set_name(new, "Auto X");
+        s.set_hidden(old, true);
+        s.mark_teamed(&[new], None);
+        s.set_group(
+            "g1",
+            WallGroup {
+                name: "Workspace".into(),
+                layout: GroupLayout::Split,
+                columns: 2,
+                gap: 1.0,
+                origin: Some(Point::new(0.0, 0.0)),
+                members: vec![old.to_owned(), peer_manual.to_owned()],
+                split: Some(WallSplit {
+                    w: 100.0,
+                    h: 50.0,
+                    bars: true,
+                    tree: SplitNode::branch(
+                        SplitDir::Row,
+                        0.5,
+                        SplitNode::leaf(old),
+                        SplitNode::leaf(peer_manual),
+                    ),
+                }),
+                parent: None,
+                team: None,
+            },
+        );
+        s.set_group(
+            "g2",
+            WallGroup {
+                name: "Team".into(),
+                layout: GroupLayout::Split,
+                columns: 2,
+                gap: 1.0,
+                origin: Some(Point::new(200.0, 0.0)),
+                members: vec![new.to_owned(), peer_team.to_owned()],
+                split: Some(WallSplit {
+                    w: 100.0,
+                    h: 50.0,
+                    bars: true,
+                    tree: SplitNode::branch(
+                        SplitDir::Row,
+                        0.5,
+                        SplitNode::leaf(new),
+                        SplitNode::leaf(peer_team),
+                    ),
+                }),
+                parent: None,
+                team: Some("lead@peer-a".into()),
+            },
+        );
+
+        assert!(s.rekey_terminal(old, new));
+        // `new` must belong to strictly ONE group (`g1` manual wins over auto-team `g2`), and
+        // appear in strictly ONE split tree!
+        let groups_with_new: Vec<&str> = s
+            .groups()
+            .iter()
+            .filter(|(_, g)| group_contains_terminal(g, new))
+            .map(|(gid, _)| gid.as_str())
+            .collect();
+        assert_eq!(groups_with_new, vec!["g1"]);
+        let g1 = s.groups().get("g1").expect("manual group survives");
+        assert_eq!(g1.members, vec![new.to_owned(), peer_manual.to_owned()]);
+        assert_eq!(
+            split::leaves(&g1.split.as_ref().unwrap().tree),
+            vec![new.to_owned(), peer_manual.to_owned()]
+        );
+        let g2 = s.groups().get("g2").expect("team group keeps other member");
+        assert_eq!(g2.members, vec![peer_team.to_owned()]);
+        assert_eq!(
+            split::leaves(&g2.split.as_ref().unwrap().tree),
+            vec![peer_team.to_owned()]
+        );
+        // Manual position & custom name preserved; visible canonical panel NOT hidden by old flag!
+        assert_eq!(s.position(new), Some(Point::new(42.0, -18.0)));
+        assert_eq!(s.name(new), Some("My X"));
+        assert!(!s.hidden(new));
+        assert!(s.teamed(new));
+    }
+
+    #[test]
+    fn rekey_terminal_deduplicates_across_two_manual_groups_and_prunes_empty_group() {
+        let dir = ScratchDir::new("rekey-two-manual");
+        let mut s = WallStore::open(&dir.0, "two-manual");
+        let old = "t5";
+        let new = "peer-a/agents/agent-z";
+        let other = "t8";
+
+        s.set_group(
+            "g1",
+            WallGroup {
+                name: "OldManual".into(),
+                layout: GroupLayout::Tile,
+                columns: 1,
+                gap: 1.0,
+                origin: None,
+                members: vec![old.to_owned()],
+                split: None,
+                parent: None,
+                team: None,
+            },
+        );
+        s.set_group(
+            "g2",
+            WallGroup {
+                name: "NewManual".into(),
+                layout: GroupLayout::Split,
+                columns: 2,
+                gap: 1.0,
+                origin: None,
+                members: vec![new.to_owned(), other.to_owned()],
+                split: Some(WallSplit {
+                    w: 100.0,
+                    h: 50.0,
+                    bars: true,
+                    tree: SplitNode::branch(
+                        SplitDir::Row,
+                        0.5,
+                        SplitNode::leaf(new),
+                        SplitNode::leaf(other),
+                    ),
+                }),
+                parent: None,
+                team: None,
+            },
+        );
+
+        assert!(s.rekey_terminal(old, new));
+        // Empty `g1` is pruned; `new` stays strictly in `g2`.
+        assert!(s.groups().get("g1").is_none());
+        let g2 = s.groups().get("g2").expect("g2 kept");
+        assert_eq!(g2.members, vec![new.to_owned(), other.to_owned()]);
+        assert_eq!(
+            split::leaves(&g2.split.as_ref().unwrap().tree),
+            vec![new.to_owned(), other.to_owned()]
+        );
+    }
+
+    #[test]
+    fn open_migrates_legacy_shorthand_remote_ids_to_canonical_keys_atomically() {
+        let dir = ScratchDir::new("shorthand-migrate");
+        let legacy_json = serde_json::json!({
+            "positions": { "coder@peer-a": { "x": 14.0, "y": -9.0 }, "t1": { "x": 0.0, "y": 0.0 } },
+            "names": { "coder@peer-a": "Coder" },
+            "hidden": ["coder@peer-a"],
+            "groups": {
+                "g1": {
+                    "name": "Dev",
+                    "layout": "tile",
+                    "columns": 2,
+                    "gap": 1.0,
+                    "origin": null,
+                    "members": ["coder@peer-a", "t1"]
+                }
+            }
+        });
+        let path = dir.0.join("wall-shorthand.json");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let store = WallStore::open(&dir.0, "shorthand");
+        let canonical = "peer-a/agents/agent-coder";
+        assert!(!store.known_terminal_ids().contains("coder@peer-a"));
+        assert!(store.known_terminal_ids().contains(canonical));
+        assert_eq!(store.position(canonical), Some(Point::new(14.0, -9.0)));
+        assert_eq!(store.name(canonical), Some("Coder"));
+        assert!(store.hidden(canonical));
+        assert_eq!(store.group_of(canonical), Some("g1"));
+
+        // Second open is 100% idempotent with persisted canonical keys.
+        let mut reloaded = WallStore::open(&dir.0, "shorthand");
+        assert!(reloaded.migrate_legacy_remote_shorthand_ids().is_empty());
+        assert_eq!(reloaded.position(canonical), Some(Point::new(14.0, -9.0)));
+        assert_eq!(reloaded.name(canonical), Some("Coder"));
+        assert!(reloaded.hidden(canonical));
+        assert_eq!(reloaded.group_of(canonical), Some("g1"));
     }
 }

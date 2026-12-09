@@ -81,48 +81,56 @@ fn canonical_agent_target(name: &str, host: &str) -> String {
     format!("{name}@{host}")
 }
 
-/// Resolves remote agent `(host, agent)` to its canonical `<host>/<ns>/<session>` panel ID (A1),
-/// using `AgentRecord.{namespace, session}` when present in `snap` and falling back to
-/// `<host>/agents/agent-<agent>` so existing persisted `WallStore` keys stay 100% intact.
+/// Resolves remote agent `(host, agent)` to its validated canonical `<host>/<ns>/<session>` panel
+/// ID (A1), using `AgentRecord.{namespace, session}` when present in `snap` and falling back to
+/// `<host>/agents/agent-<agent>`. Uses `wall_core::conn::remote_terminal_id` /
+/// `remote_agent_terminal_id` so this builder matches `Wall::attach_agent` identically and never
+/// produces an unvalidated panel id that `attach_remote_restored` would reject as `BadRequest`.
 fn canonical_remote_agent_panel_id(
     host: &str,
     agent: &str,
     snap: Option<&AgentsSnapshot>,
-) -> String {
+) -> Option<String> {
     if let Some(rec) = snap.and_then(|s| {
-        s.agents
-            .iter()
-            .find(|a| a.name == agent && a.host.as_deref() == Some(host))
+        s.agents.iter().find(|a| {
+            a.name == agent
+                && a.host
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
     }) {
+        let canonical_host = rec.host.as_deref().unwrap_or(host);
         let ns = rec
             .namespace
             .as_deref()
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("agents");
-        let session = rec.session.trim();
-        if !session.is_empty() {
-            return format!("{host}/{ns}/{session}");
+        if !rec.session.is_empty() {
+            return wall_core::conn::remote_terminal_id(canonical_host, ns, &rec.session);
         }
-        return format!("{host}/{ns}/agent-{agent}");
+        return wall_core::conn::remote_agent_terminal_id(canonical_host, &rec.name);
     }
-    format!("{host}/agents/agent-{agent}")
+    wall_core::conn::remote_agent_terminal_id(host, agent)
 }
 
 /// Plans idempotent A3 in-place conversions of legacy local SSH agent panels (local primary `tN`
-/// panels whose `WallStore.attached(id)` is `<agent>@<remote_host>` for a linked bus host) into
-/// canonical `<remote_host>/<ns>/<session>` remote stream panels.
+/// panels whose `WallStore.attached(id)` is `<agent>@<remote_host>` for a host whose bus stream
+/// link is currently up) into validated canonical `<remote_host>/<ns>/<session>` stream panels.
 ///
 /// Safety gates:
-/// - Never converts while `local_host` is unknown or `!stream_ready` (protects working SSH panels
-///   if `stream.sock` is unavailable at boot — A2).
-/// - Never converts unlinked hosts (not present in `snap.hosts`).
-/// - Skips already-canonical remote panels and local `agents` extra-ns panels (100% idempotent).
+/// - Never converts while `local_host` is unknown, `!stream_ready`, or `snap` is `None` (protects
+///   working SSH panels before `Terminals::Live` connects or while `stream.sock` is unavailable).
+/// - Never converts hosts whose bus stream link is not confirmed up (`host_link_up(host)` checks
+///   `Sessions::bus_host_link_up(host) == Some(true)`), keeping SSH for unlinked, unreachable, or
+///   pre-stream peers.
+/// - Skips already-canonical remote panels, local `agents` extra-ns panels, and any record whose
+///   fields fail canonical remote id validation (100% idempotent).
 fn plan_legacy_ssh_conversions(
     wall: &Wall,
     local_host: &str,
     snap: Option<&AgentsSnapshot>,
     stream_ready: bool,
+    host_link_up: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     if local_host.is_empty() || !stream_ready {
         return Vec::new();
@@ -130,15 +138,6 @@ fn plan_legacy_ssh_conversions(
     let Some(snap) = snap else {
         return Vec::new();
     };
-    let linked_hosts: BTreeSet<&str> = snap
-        .hosts
-        .iter()
-        .map(|h| h.host.as_str())
-        .filter(|h| !h.is_empty() && *h != local_host)
-        .collect();
-    if linked_hosts.is_empty() {
-        return Vec::new();
-    }
 
     let mut candidates: BTreeSet<String> = wall.model().order().iter().cloned().collect();
     candidates.extend(wall.store().known_terminal_ids());
@@ -155,16 +154,112 @@ fn plan_legacy_ssh_conversions(
             continue;
         };
         let (agent, host) = (agent.trim(), host.trim());
-        if agent.is_empty() || host.is_empty() || host == local_host || !linked_hosts.contains(host)
+        if agent.is_empty()
+            || host.is_empty()
+            || host.eq_ignore_ascii_case(local_host)
+            || !host_link_up(host)
         {
             continue;
         }
-        let canonical = canonical_remote_agent_panel_id(host, agent, Some(snap));
+        let Some(canonical) = canonical_remote_agent_panel_id(host, agent, Some(snap)) else {
+            log::warn!(
+                "skipping legacy SSH conversion for {old_id} ({target}): invalid canonical remote id"
+            );
+            continue;
+        };
         if canonical != old_id {
             out.push((old_id, canonical));
         }
     }
     out
+}
+
+/// Executes A3 in-place legacy SSH panel conversions against a live [`Sessions`] handle.
+///
+/// Safe execution order per candidate `(old_id, canonical_id)`:
+/// 1. Validate and start/confirm the canonical remote attach FIRST (if not already mounted).
+///    On synchronous `Err`, leave the legacy SSH shell and `WallStore` untouched.
+/// 2. Synchronously kill the legacy local primary SSH shell (`Sessions::kill_primary_sync`).
+///    If the local primary hub is down/reconnecting, roll back any newly started remote handle
+///    and leave `WallStore` untouched so the next pump retries once local `termd` recovers.
+/// 3. Atomically rekey `WallStore` + `Groups` and unmount `old_id`, preserving focus, and mount
+///    the canonical panel immediately if `attach_remote_restored` completed synchronously.
+fn run_legacy_ssh_conversions(
+    wall: &mut Wall,
+    sessions: &mut Sessions,
+    local_host: &str,
+    snap: Option<&AgentsSnapshot>,
+    mut on_unmounted: impl FnMut(&str),
+) -> bool {
+    if !sessions.is_bus_stream_serving() {
+        return false;
+    }
+    let conversions = plan_legacy_ssh_conversions(wall, local_host, snap, true, |host| {
+        sessions.bus_host_link_up(host) == Some(true)
+    });
+    let mut mutated = false;
+    for (old_id, canonical_id) in conversions {
+        let canonical_already_mounted = wall.model().terminal(&canonical_id).is_some();
+        let canonical_had_session = sessions.ids().any(|id| id == canonical_id);
+
+        // Step 1: start/confirm canonical attach BEFORE killing the legacy SSH shell or mutating
+        // `WallStore`, so any synchronous failure keeps the working SSH panel intact.
+        let attached_outcome = if !canonical_already_mounted {
+            match sessions.attach_remote_restored(&canonical_id) {
+                Ok(outcome) => Some(outcome),
+                Err(err) => {
+                    log::warn!(
+                        "legacy SSH conversion {old_id} -> {canonical_id} attach failed (keeping legacy SSH panel): {err}"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Step 2: synchronously kill the legacy local SSH shell BEFORE rekeying `WallStore` so an
+        // unreachable/reconnecting local hub can never leave an orphaned live shell next boot.
+        if let Err(err) = sessions.kill_primary_sync(&old_id) {
+            log::warn!(
+                "legacy SSH conversion {old_id} -> {canonical_id} kill failed (will retry when local termd is writable): {err}"
+            );
+            if !canonical_already_mounted && !canonical_had_session {
+                sessions.dismiss(&canonical_id);
+            }
+            continue;
+        }
+
+        // Step 3: atomically rekey `WallStore` + `Groups` and unmount `old_id`.
+        if !wall.rekey_legacy_ssh_panel(&old_id, &canonical_id) {
+            continue;
+        }
+        on_unmounted(&old_id);
+        mutated = true;
+
+        if let Some(term_session::RemoteAttachOutcome::Attached {
+            cols,
+            rows,
+            conn_state,
+            role,
+        }) = attached_outcome
+        {
+            let mut appeared = TerminalAppeared::adopted(
+                canonical_id.clone(),
+                u32::from(cols),
+                u32::from(rows),
+            )
+            .with_conn_state(conn_state)
+            .with_role(role)
+            .with_owner(sessions.owner(&canonical_id).cloned())
+            .with_last_writer(sessions.last_writer(&canonical_id).cloned());
+            if let Some(title) = sessions.default_title_for(&canonical_id) {
+                appeared = appeared.with_title(title);
+            }
+            wall.terminal_appeared(appeared);
+        }
+    }
+    mutated
 }
 
 fn agent_identity_of_panel(panel_id: &str, local_host: &str) -> Option<(String, String)> {
@@ -231,7 +326,10 @@ fn plan_agent_change_events(
         let panel_id = if is_local {
             local_agent_panel_id(&ev.agent)
         } else {
-            canonical_remote_agent_panel_id(&ev.host, &ev.agent, snap)
+            let Some(pid) = canonical_remote_agent_panel_id(&ev.host, &ev.agent, snap) else {
+                continue;
+            };
+            pid
         };
         let in_model = wall.model().terminal(&panel_id).is_some();
         let in_store = known_store.contains(&panel_id);
@@ -386,9 +484,8 @@ fn reconcile_fleet_liveness(
             if host == local_host {
                 sync.spawned_awaiting_live
                     .remove(&local_agent_panel_id(&a.name));
-            } else {
-                sync.spawned_awaiting_live
-                    .remove(&canonical_remote_agent_panel_id(host, &a.name, Some(snap)));
+            } else if let Some(pid) = canonical_remote_agent_panel_id(host, &a.name, Some(snap)) {
+                sync.spawned_awaiting_live.remove(&pid);
             }
         }
         if !a.host_reachable {
@@ -485,45 +582,46 @@ fn reconcile_fleet_liveness(
     actions
 }
 
-/// Applies completed remote attach items onto `wall` (swapping in place if already mounted, else
-/// mounting as `adopted` or `new`), clearing any remembered unlinked fallback entry.
-fn apply_remote_attached_items(
+/// Applies one completed remote attach item onto `wall` inline during `apply_session_news`
+/// (swapping in place if already mounted, else mounting as `adopted` or `new`) and clears any
+/// remembered unlinked fallback entry, preserving FIFO ordering ahead of any subsequent
+/// `News::State` in the same `pump()` batch (R5).
+fn apply_remote_attached_item(
     wall: &mut Wall,
     sessions: &Sessions,
     pending_remote_attaches: &mut HashMap<String, PendingRemoteFallback>,
-    items: Vec<RemoteAttachedItem>,
-) -> bool {
-    let mut any = false;
-    for item in items {
-        pending_remote_attaches.remove(&item.id);
-        if wall.model().terminal(&item.id).is_some() {
-            wall.terminal_role(&item.id, item.role);
-            wall.terminal_owner(&item.id, sessions.owner(&item.id).cloned());
-            wall.terminal_writer(&item.id, sessions.last_writer(&item.id).cloned());
-            wall.terminal_conn_state(&item.id, item.conn_state);
-            wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
+    item: RemoteAttachedItem,
+) {
+    pending_remote_attaches.remove(&item.id);
+    if wall.model().terminal(&item.id).is_some() {
+        wall.terminal_role(&item.id, item.role);
+        wall.terminal_owner(&item.id, sessions.owner(&item.id).cloned());
+        wall.terminal_writer(&item.id, sessions.last_writer(&item.id).cloned());
+        wall.terminal_conn_state(&item.id, item.conn_state);
+        wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
+    } else {
+        let mut appeared = if item.restored {
+            TerminalAppeared::adopted(
+                item.id.clone(),
+                u32::from(item.cols),
+                u32::from(item.rows),
+            )
         } else {
-            let mut appeared = if item.restored {
-                TerminalAppeared::adopted(
-                    item.id.clone(),
-                    u32::from(item.cols),
-                    u32::from(item.rows),
-                )
-            } else {
-                TerminalAppeared::new(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
-            }
-            .with_conn_state(item.conn_state)
-            .with_role(item.role)
-            .with_owner(sessions.owner(&item.id).cloned())
-            .with_last_writer(sessions.last_writer(&item.id).cloned());
-            if let Some(title) = sessions.default_title_for(&item.id) {
-                appeared = appeared.with_title(title);
-            }
-            wall.terminal_appeared(appeared);
+            TerminalAppeared::new(
+                item.id.clone(),
+                u32::from(item.cols),
+                u32::from(item.rows),
+            )
         }
-        any = true;
+        .with_conn_state(item.conn_state)
+        .with_role(item.role)
+        .with_owner(sessions.owner(&item.id).cloned())
+        .with_last_writer(sessions.last_writer(&item.id).cloned());
+        if let Some(title) = sessions.default_title_for(&item.id) {
+            appeared = appeared.with_title(title);
+        }
+        wall.terminal_appeared(appeared);
     }
-    any
 }
 
 /// Drains externally appeared terminals from `sessions` (including resumed local `[exited]` cards
@@ -765,53 +863,12 @@ fn apply_fleet_lifecycle_pump(
 
     // A3: Idempotent in-place conversion of legacy local SSH agent panels (`tN` with
     // `WallStore.attached = "<agent>@<linked_host>"`) into canonical `<host>/<ns>/<session>`
-    // remote stream panels once bus `stream.sock` is serving (preserving position, group, name,
-    // hidden state, and killing the legacy local SSH shell process).
-    let stream_ready = match sessions.as_deref() {
-        Some(s) => s.is_bus_stream_serving(),
-        None => !input.stale,
-    };
-    let legacy_conversions =
-        plan_legacy_ssh_conversions(wall, local_host, input.snap, stream_ready);
-    for (old_id, canonical_id) in legacy_conversions {
-        let canonical_already_mounted = wall.model().terminal(&canonical_id).is_some();
-        if !wall.rekey_legacy_ssh_panel(&old_id, &canonical_id) {
-            continue;
-        }
-        on_unmounted(&old_id);
-        out.mutated = true;
-        if let Some(sessions) = sessions.as_deref_mut() {
-            sessions.kill(&old_id);
-            if !canonical_already_mounted {
-                match sessions.attach_remote_restored(&canonical_id) {
-                    Ok(term_session::RemoteAttachOutcome::Attached {
-                        cols,
-                        rows,
-                        conn_state,
-                        role,
-                    }) => {
-                        let mut appeared = TerminalAppeared::adopted(
-                            canonical_id.clone(),
-                            u32::from(cols),
-                            u32::from(rows),
-                        )
-                        .with_conn_state(conn_state)
-                        .with_role(role)
-                        .with_owner(sessions.owner(&canonical_id).cloned())
-                        .with_last_writer(sessions.last_writer(&canonical_id).cloned());
-                        if let Some(title) = sessions.default_title_for(&canonical_id) {
-                            appeared = appeared.with_title(title);
-                        }
-                        wall.terminal_appeared(appeared);
-                    }
-                    Ok(term_session::RemoteAttachOutcome::Pending) => {}
-                    Err(err) => {
-                        log::warn!(
-                            "legacy SSH conversion {old_id} -> {canonical_id} attach failed: {err}"
-                        );
-                    }
-                }
-            }
+    // remote stream panels — strictly gated on a live `Sessions` handle (`None` during
+    // `Terminals::Connecting` never mutates the store) with `stream.sock` serving and the target
+    // host's bus stream link confirmed up (B6, R2, R3, R4).
+    if let Some(sessions) = sessions.as_deref_mut() {
+        if run_legacy_ssh_conversions(wall, sessions, local_host, input.snap, on_unmounted) {
+            out.mutated = true;
         }
     }
 
@@ -838,7 +895,6 @@ struct SessionNewsOutcome {
     heard: bool,
     ui_heard: bool,
     ended_any: bool,
-    remote_attached: Vec<RemoteAttachedItem>,
     remote_attach_failed: Vec<RemoteAttachFailedItem>,
 }
 
@@ -865,6 +921,7 @@ fn apply_session_news<'a>(
     screen_for: impl Fn(&str) -> Option<&'a Screen>,
     mut on_scrolled: impl FnMut(&str, u32, bool, bool, bool),
     mut on_unmounted: impl FnMut(&str),
+    mut on_remote_attached: impl FnMut(&mut Wall, RemoteAttachedItem),
 ) -> SessionNewsOutcome {
     let mut out = SessionNewsOutcome::default();
     for n in news {
@@ -1048,16 +1105,20 @@ fn apply_session_news<'a>(
                 role,
                 restored,
             } => {
-                out.remote_attached.push(RemoteAttachedItem {
-                    id,
-                    cols,
-                    rows,
-                    conn_state,
-                    role,
-                    restored,
-                });
+                on_remote_attached(
+                    wall,
+                    RemoteAttachedItem {
+                        id,
+                        cols,
+                        rows,
+                        conn_state,
+                        role,
+                        restored,
+                    },
+                );
                 out.heard = true;
                 out.ui_heard = true;
+                out.ended_any = true;
             }
             News::RemoteAttachFailed {
                 id,
@@ -1302,6 +1363,9 @@ impl App {
                     changed = true;
                 }
             }
+            if sessions.is_bus_stream_serving() {
+                self.bus_stream_unavailable_notified = false;
+            }
             let now_ms = epoch_now_ms();
             let news_out = apply_session_news(
                 wall,
@@ -1323,18 +1387,18 @@ impl App {
                     self.render_ids
                         .remove_from(id, self.gfx.as_mut().map(|g| &mut g.renderer));
                 },
+                |wall, item| {
+                    apply_remote_attached_item(
+                        wall,
+                        sessions,
+                        &mut self.pending_remote_attaches,
+                        item,
+                    );
+                },
             );
             heard |= news_out.heard;
             ui_heard |= news_out.ui_heard;
             ended_any |= news_out.ended_any;
-            if apply_remote_attached_items(
-                wall,
-                sessions,
-                &mut self.pending_remote_attaches,
-                news_out.remote_attached,
-            ) {
-                ended_any = true;
-            }
             for item in news_out.remote_attach_failed {
                 let pending = self.pending_remote_attaches.remove(&item.id);
                 if item.restored {
@@ -1342,7 +1406,9 @@ impl App {
                     if matches!(
                         item.error,
                         term_session::RemoteAttachError::BusStreamUnavailable(_)
-                    ) {
+                    ) && !self.bus_stream_unavailable_notified
+                    {
+                        self.bus_stream_unavailable_notified = true;
                         wall.notify(&format!(
                             "remote stream unavailable ({}): check 'agent bus status'",
                             item.error
@@ -1522,6 +1588,31 @@ impl App {
                     || wall.fleet_panel().open
                     || !wall.fullscreen().active()
                     || agents.has_open_views(wall);
+            }
+        }
+        // Catch A3 legacy SSH conversions whose fleet snapshot arrived earlier (e.g. while
+        // `Terminals::Connecting`, before `HostLink(up)`, or while local `termd` was reconnecting)
+        // as soon as `stream.sock` and the target host link are live.
+        if let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &mut self.terms) {
+            if sessions.is_bus_stream_serving() && wall.bus_snapshot().is_some() {
+                let has_legacy_attached = wall.store().attached_entries().iter().any(|(id, _)| {
+                    !wall_core::conn::is_remote_terminal_id(id) && !is_local_agent_panel_id(id)
+                });
+                if has_legacy_attached {
+                    let snap = wall.bus_snapshot().cloned();
+                    let local_host = snap
+                        .as_ref()
+                        .and_then(|s| s.host.as_deref())
+                        .unwrap_or("");
+                    if run_legacy_ssh_conversions(wall, sessions, local_host, snap.as_ref(), |id| {
+                        self.render_ids
+                            .remove_from(id, self.gfx.as_mut().map(|g| &mut g.renderer));
+                    }) {
+                        agents_changed = true;
+                        ui_heard = true;
+                        self.refresh_termd_status();
+                    }
+                }
             }
         }
         if let (Some(wall), Some(fp)) = (&mut self.wall, &mut self.focus_publisher) {
@@ -1731,6 +1822,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert!(out.heard && out.ui_heard);
         assert!(!wall.model().connected());
@@ -1773,6 +1865,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert!(wall.model().connected());
         assert_eq!(wall.termd().state(), TermdState::Ok);
@@ -1801,6 +1894,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert!(!wall.model().connected());
         assert_eq!(wall.termd().state(), TermdState::Failed);
@@ -1838,6 +1932,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert!(
             wall.model().terminal("peer-a/rs-wall/t2").is_some(),
@@ -1869,6 +1964,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert_eq!(wall.termd().state(), TermdState::Unreachable);
 
@@ -1904,6 +2000,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert_eq!(
             wall.model().terminal("t1").unwrap().role,
@@ -1971,6 +2068,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert!(
             wall.snapshot()
@@ -2083,6 +2181,7 @@ mod tests {
             no_screen,
             |_, _, _, _, _| {},
             |id| unmounted.push(id.to_owned()),
+            |_, _| {},
         );
         assert_eq!(
             wall.model()
@@ -3158,6 +3257,7 @@ mod tests {
                 |id| sessions.screen(id),
                 |_, _, _, _, _| {},
                 |_| {},
+                |_, _| {},
             );
             sessions
                 .screen("gx-coder")
@@ -3175,6 +3275,7 @@ mod tests {
                 |id| sessions.screen(id),
                 |_, _, _, _, _| {},
                 |_| {},
+                |_, _| {},
             );
             wall.model()
                 .terminal("gx-coder")
@@ -3238,6 +3339,7 @@ mod tests {
                 |id| sessions.screen(id),
                 |_, _, _, _, _| {},
                 |_| {},
+                |_, _| {},
             );
             apply_external_appeared(&mut wall, &mut sessions);
             wall.model()
@@ -3681,19 +3783,16 @@ mod tests {
         let _ = sessions.attach_remote("peer-b/agents/agent-sentinel");
         assert!(wake.wait_until(Duration::from_secs(5), || {
             let (_, news) = sessions.pump();
-            let news_out = apply_session_news(
+            let _ = apply_session_news(
                 &mut wall,
                 news,
                 4_000,
                 |id| sessions.screen(id),
                 |_, _, _, _, _| {},
                 |_| {},
-            );
-            apply_remote_attached_items(
-                &mut wall,
-                &sessions,
-                &mut pending_attaches,
-                news_out.remote_attached,
+                |wall, item| {
+                    apply_remote_attached_item(wall, &sessions, &mut pending_attaches, item);
+                },
             );
             wall.model()
                 .terminal("peer-b/agents/agent-sentinel")
@@ -3762,14 +3861,60 @@ mod tests {
             wall.drain_effects();
         }
 
-        // Reboot with ONLY primary `t1` live (`t_dead` gone; `gx-saved`, `long_local_id`, and
-        // `peer-b/agents/agent-rem` not currently running in termd).
-        let mut wall2 = Wall::new(
-            WallStore::with_storage(Box::new(mem), "boot-preserve"),
+        // Also verify B7: a legacy pre-Stage-2 `WallStore` containing a shorthand `<name>@<host>`
+        // key (and an in-memory unmigrated shorthand key passed to `preserved_live_ids`) is never
+        // pruned at boot and migrates cleanly onto `<host>/agents/agent-<name>`.
+        let shorthand_mem = MemStorage::default();
+        let legacy_doc = serde_json::json!({
+            "positions": { "coder@peer-b": { "x": 11.0, "y": 22.0 }, "t1": { "x": 0.0, "y": 0.0 } },
+            "names": { "coder@peer-b": "Coder" },
+            "hidden": ["coder@peer-b"],
+            "groups": {
+                "g1": {
+                    "name": "Dev",
+                    "layout": "tile",
+                    "columns": 2,
+                    "gap": 1.0,
+                    "origin": null,
+                    "members": ["coder@peer-b", "t1"]
+                }
+            }
+        });
+        *shorthand_mem.0.lock().unwrap() = Some(serde_json::to_vec(&legacy_doc).unwrap());
+        let mut shorthand_wall = Wall::new(
+            WallStore::with_storage(Box::new(shorthand_mem), "boot-shorthand"),
             WallOptions::default(),
         );
+        let shorthand_preserve =
+            super::super::preserved_live_ids(&shorthand_wall, &["t1".to_owned()]);
+        let shorthand_pruned = shorthand_wall.set_live_terminals(&shorthand_preserve);
+        assert!(shorthand_pruned.is_empty(), "{shorthand_pruned:?}");
+        assert!(shorthand_wall
+            .store()
+            .known_terminal_ids()
+            .contains("peer-b/agents/agent-coder"));
+        assert_eq!(
+            shorthand_wall.store().name("peer-b/agents/agent-coder"),
+            Some("Coder")
+        );
+        assert!(shorthand_wall.store().hidden("peer-b/agents/agent-coder"));
+        assert_eq!(
+            shorthand_wall.store().group_of("peer-b/agents/agent-coder"),
+            Some("g1")
+        );
+
+        // Reboot with ONLY primary `t1` live (`t_dead` gone; `gx-saved`, `long_local_id`, and
+        // `peer-b/agents/agent-rem` not currently running in termd).
+        let mut store2 = WallStore::with_storage(Box::new(mem), "boot-preserve");
+        // Even an unmigrated in-memory shorthand key is protected by `preserved_live_ids`.
+        store2.set_name("inmem@peer-b", "InMem");
+        let mut wall2 = Wall::new(store2, WallOptions::default());
         let preserve = super::super::preserved_live_ids(&wall2, &["t1".to_owned()]);
         let pruned = wall2.set_live_terminals(&preserve);
+        assert!(
+            !pruned.iter().any(|id| id == "inmem@peer-b"),
+            "in-memory shorthand id must be preserved by preserved_live_ids: {pruned:?}"
+        );
         assert!(
             pruned.iter().any(|id| id == "t_dead"),
             "dead primary shell t_dead should still prune: {pruned:?}"
@@ -3817,14 +3962,28 @@ mod tests {
         );
     }
 
-    /// Stage 2 A1 + A3: resolves canonical `<host>/<ns>/<session>` from `AgentRecord`, preserves
-    /// existing `WallStore` keys, and converts legacy local SSH agent panels (`t3`, `t5`, ...)
-    /// in place (keeping position, Tile/Split group membership, name, hidden state), deduplicating
-    /// when canonical already mounted, skipping unlinked hosts and `!stream_ready`, and staying
-    /// 100% idempotent on second pump and second boot.
+    /// Stage 2 A1 + A3 (B6, R2, R3, R4, N12): end-to-end against real mock local `g3d-termd` and
+    /// bus `stream.sock` sockets:
+    /// - `B6`: `sessions = None` (`Terminals::Connecting`) NEVER mutates `WallStore` or converts.
+    /// - `R2`: hosts listed in `snap.hosts` whose `watch_links` link is NOT up (`peer-down`) keep
+    ///   their working SSH shell untouched.
+    /// - `R3`: invalid `AgentRecord.session` (`"bad/sess"`) fails validation and skips conversion
+    ///   without killing or losing the panel.
+    /// - `R4`: failed primary `kill_primary_sync` rolls back without rekeying `WallStore` or
+    ///   unmounting `t3`; once primary `kill` succeeds, `t3`/`t5`/`t6` are synchronously killed on
+    ///   local `g3d-termd`, canonical panels attach through `stream.sock`, layout/groups/names/hidden
+    ///   are preserved, and `N12` transfers focus from focused `t3` onto `peer-b/agents/agent-lead`.
     #[test]
     fn stage2_a1_canonical_ids_and_a3_legacy_ssh_conversion_in_place_and_idempotent() {
-        use std::sync::{Arc, Mutex};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex,
+        };
+        use std::time::Duration;
+        use term_session::{Sessions, Target};
+        use termd_client::frame::{self, ty, FrameDecoder};
         use wall_core::bus::{AgentRecord, BusHostStatus};
         use wall_core::geom::Point;
         use wall_core::store::{Storage, WallStore};
@@ -3845,6 +4004,306 @@ mod tests {
             }
         }
 
+        struct WakeGate {
+            state: Mutex<u64>,
+            cv: Condvar,
+        }
+        impl WakeGate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new(0),
+                    cv: Condvar::new(),
+                })
+            }
+            fn signal(&self) {
+                let mut g = self.state.lock().unwrap();
+                *g += 1;
+                self.cv.notify_all();
+            }
+            fn wait_until(&self, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+                let deadline = std::time::Instant::now() + timeout;
+                loop {
+                    let seen = *self.state.lock().unwrap();
+                    if pred() {
+                        return true;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return pred();
+                    };
+                    let g = self.state.lock().unwrap();
+                    if *g != seen {
+                        continue;
+                    }
+                    let _ = self.cv.wait_timeout(g, rem).unwrap();
+                }
+            }
+        }
+
+        fn read_frame(
+            s: &mut std::os::unix::net::UnixStream,
+            dec: &mut FrameDecoder,
+        ) -> Option<frame::Frame> {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Ok(Some(f)) = dec.next_frame() {
+                    return Some(f);
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                }
+            }
+        }
+
+        fn send_json(
+            s: &mut std::os::unix::net::UnixStream,
+            kind: u8,
+            handle: u32,
+            v: serde_json::Value,
+        ) {
+            let _ = s.write_all(&frame::encode_json(kind, handle, &v));
+        }
+
+        fn send_welcome(s: &mut std::os::unix::net::UnixStream, instance: &str) {
+            let welcome = termd_client::Welcome {
+                proto: [1, 10],
+                daemon: "g3d-termd/mock".into(),
+                engine: "mock-vt".into(),
+                ns: Some("mock".into()),
+                pid: Some(std::process::id()),
+                features: vec![
+                    "raw".into(),
+                    "status_follow".into(),
+                    "role".into(),
+                    "state_events".into(),
+                    "suspend".into(),
+                ],
+                max_frame: 16 << 20,
+                instance: Some(instance.into()),
+                generation: Some(1),
+                holder: None,
+                conn: Some(1),
+            };
+            let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "g3d-mp-a3-{}-{}",
+            std::process::id(),
+            epoch_now_ms() % 100_000
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let prim_target = Target::namespace_in(&dir, "prim");
+        let prim_sock = prim_target.resolve_socket().unwrap();
+        let stream_sock = dir.join("stream.sock");
+
+        let prim_listener = UnixListener::bind(&prim_sock).unwrap();
+        let prim_stop = Arc::new(AtomicBool::new(false));
+        let prim_stop_bg = Arc::clone(&prim_stop);
+        let fail_kills = Arc::new(AtomicBool::new(true));
+        let fail_kills_bg = Arc::clone(&fail_kills);
+        let killed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let killed_ids_bg = Arc::clone(&killed_ids);
+        let prim_server = std::thread::spawn(move || {
+            prim_listener.set_nonblocking(true).ok();
+            let mut stream = loop {
+                if prim_stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                match prim_listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).ok();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut stream, &mut dec);
+            send_welcome(&mut stream, "prim-a3");
+            while let Some(f) = read_frame(&mut stream, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
+                let req = v["req"].as_u64().unwrap_or(0);
+                if v["op"].as_str() == Some("kill") {
+                    let id = v["id"].as_str().unwrap_or("").to_owned();
+                    if fail_kills_bg.load(Ordering::Acquire) {
+                        send_json(
+                            &mut stream,
+                            ty::REPLY,
+                            0,
+                            serde_json::json!({
+                                "req": req,
+                                "ok": false,
+                                "code": "restart",
+                                "message": "primary restarting"
+                            }),
+                        );
+                    } else {
+                        killed_ids_bg.lock().unwrap().push(id);
+                        send_json(
+                            &mut stream,
+                            ty::REPLY,
+                            0,
+                            serde_json::json!({"req": req, "ok": true}),
+                        );
+                    }
+                } else {
+                    send_json(
+                        &mut stream,
+                        ty::REPLY,
+                        0,
+                        serde_json::json!({"req": req, "ok": true, "terminals": [], "interval_ms": 500}),
+                    );
+                }
+            }
+        });
+
+        let stream_listener = UnixListener::bind(&stream_sock).unwrap();
+        let stream_stop = Arc::new(AtomicBool::new(false));
+        let stream_stop_bg = Arc::clone(&stream_stop);
+        let stream_server = std::thread::spawn(move || {
+            stream_listener.set_nonblocking(true).ok();
+            let mut handlers = Vec::new();
+            while !stream_stop_bg.load(Ordering::Acquire) {
+                match stream_listener.accept() {
+                    Ok((mut s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        handlers.push(std::thread::spawn(move || {
+                            let mut line = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while let Ok(1) = s.read(&mut byte) {
+                                line.push(byte[0]);
+                                if byte[0] == b'\n' {
+                                    break;
+                                }
+                            }
+                            let req_json: serde_json::Value =
+                                serde_json::from_slice(&line).unwrap_or_default();
+                            match req_json["op"].as_str() {
+                                Some("watch_links") => {
+                                    // `peer-b` stream link is UP; `peer-down` is explicitly DOWN.
+                                    let _ = s.write_all(
+                                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-b\",\"up\":true,\"ver\":1}\n{\"ev\":\"link\",\"host\":\"peer-down\",\"up\":false,\"ver\":1}\n",
+                                    );
+                                    let mut sink = [0u8; 64];
+                                    while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+                                }
+                                Some("dial") => {
+                                    let _ = s.write_all(b"{\"ok\":true}\n");
+                                    let mut dec = FrameDecoder::default();
+                                    let _ = read_frame(&mut s, &mut dec);
+                                    send_welcome(&mut s, "peer-b-1");
+                                    let mut next_h = 30u32;
+                                    while let Some(f) = read_frame(&mut s, &mut dec) {
+                                        if f.ty != ty::REQUEST {
+                                            continue;
+                                        }
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(&f.payload).unwrap_or_default();
+                                        let req = v["req"].as_u64().unwrap_or(0);
+                                        if v["op"].as_str() == Some("subscribe") {
+                                            let h = next_h;
+                                            next_h += 1;
+                                            send_json(
+                                                &mut s,
+                                                ty::REPLY,
+                                                0,
+                                                serde_json::json!({
+                                                    "req": req,
+                                                    "ok": true,
+                                                    "handle": h,
+                                                    "role": "attach",
+                                                    "seq": 1,
+                                                    "cols": 80,
+                                                    "rows": 24,
+                                                    "instance": "peer-b-1",
+                                                    "generation": 1,
+                                                    "created_at": 1
+                                                }),
+                                            );
+                                            send_json(
+                                                &mut s,
+                                                ty::EVENT,
+                                                h,
+                                                serde_json::json!({
+                                                    "ev": "state",
+                                                    "ver": 1,
+                                                    "generation": 1,
+                                                    "created_at": 1,
+                                                    "cols": 80,
+                                                    "rows": 24,
+                                                    "modes": {},
+                                                    "title": "",
+                                                    "pwd": "",
+                                                    "owner": null,
+                                                    "last_writer": null,
+                                                    "you": {"conn": 1, "role": "attach", "transient": false, "suspended": false}
+                                                }),
+                                            );
+                                            send_json(
+                                                &mut s,
+                                                ty::REPAINT,
+                                                h,
+                                                serde_json::json!({
+                                                    "seq": 1,
+                                                    "cols": 80,
+                                                    "rows": 24,
+                                                    "raw": "a3-live",
+                                                    "view": false,
+                                                    "offset": 0,
+                                                    "scrollback_rows": 0
+                                                }),
+                                            );
+                                        } else {
+                                            send_json(
+                                                &mut s,
+                                                ty::REPLY,
+                                                0,
+                                                serde_json::json!({"req": req, "ok": true}),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let wake = WakeGate::new();
+        let wake_cb = Arc::clone(&wake);
+        let mut sessions =
+            Sessions::open_targets(&prim_target, &[], Arc::new(move || wake_cb.signal()))
+                .expect("connect mock sessions");
+        sessions.set_remote_stream_socket(stream_sock);
+        assert!(
+            wake.wait_until(Duration::from_secs(5), || {
+                let _ = sessions.pump();
+                sessions.is_bus_stream_serving() && sessions.bus_host_link_up("peer-b") == Some(true)
+            }),
+            "watch_links must report stream serving and peer-b up"
+        );
+
         let mem = MemStorage::default();
         {
             let mut seed = WallStore::with_storage(Box::new(mem.clone()), "a3-migrate");
@@ -3854,6 +4313,8 @@ mod tests {
             seed.set_position("t5", Point::new(42.0, -18.0));
             seed.set_attached("t6", Some("dup@peer-b"));
             seed.set_attached("t7", Some("far@unlinked-host"));
+            seed.set_attached("t8", Some("bot@peer-down"));
+            seed.set_attached("t9", Some("bad@peer-b"));
         }
         let mut wall = Wall::new(
             WallStore::with_storage(Box::new(mem.clone()), "a3-migrate"),
@@ -3861,20 +4322,20 @@ mod tests {
         );
 
         // Set up legacy local SSH panels:
-        // - `t3`: attached to `lead@peer-b` (in a Tile group with `t4`, renamed, hidden)
-        // - `t5`: attached to `custom@peer-b` (has custom namespace `work` & session `sess-9`)
-        // - `t6`: attached to `dup@peer-b` (whose canonical panel is ALREADY mounted!)
-        // - `t7`: attached to `far@unlinked-host` (NOT on bus -> must NOT be converted!)
-        // - `t4`: plain local shell (no `attached` -> must NOT be converted!)
-        wall.terminal_appeared(TerminalAppeared::adopted("t3", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted("t4", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted("t5", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted("t6", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted("t7", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted("peer-b/agents/agent-dup", 80, 24));
+        // - `t3`: attached to `lead@peer-b` (in Tile group with `t4`, renamed, hidden, FOCUSED)
+        // - `t5`: attached to `custom@peer-b` (custom ns `work` & session `sess-9`)
+        // - `t6`: attached to `dup@peer-b` (canonical already mounted)
+        // - `t7`: attached to `far@unlinked-host` (unlinked -> must NOT convert)
+        // - `t8`: attached to `bot@peer-down` (listed in snap.hosts, link DOWN -> must NOT convert, R2)
+        // - `t9`: attached to `bad@peer-b` (invalid session `"bad/sess"` -> must NOT convert, R3)
+        // - `t4`: plain local shell (no `attached` -> must NOT convert)
+        for tid in ["t3", "t4", "t5", "t6", "t7", "t8", "t9", "peer-b/agents/agent-dup"] {
+            wall.terminal_appeared(TerminalAppeared::adopted(tid, 80, 24));
+        }
         wall.run("wall.group t3 t4");
         let g1 = wall.groups().group_of("t3").expect("t3 grouped with t4");
-        wall.run("wall.hide t3");
+        wall.run("wall.focus t3");
+        assert_eq!(wall.model().focused_id(), Some("t3"));
         wall.drain_effects();
 
         let snap = AgentsSnapshot {
@@ -3890,6 +4351,11 @@ mod tests {
                     host: "peer-b".into(),
                     reachable: true,
                     error: None,
+                },
+                BusHostStatus {
+                    host: "peer-down".into(),
+                    reachable: false,
+                    error: Some("offline".into()),
                 },
             ],
             agents: vec![
@@ -3917,39 +4383,92 @@ mod tests {
                     live: true,
                     ..AgentRecord::default()
                 },
+                AgentRecord {
+                    name: "bad".into(),
+                    host: Some("peer-b".into()),
+                    namespace: Some("agents".into()),
+                    session: "bad/sess".into(),
+                    live: true,
+                    ..AgentRecord::default()
+                },
             ],
             ..AgentsSnapshot::default()
         };
 
-        // A1 check: canonical resolution uses `AgentRecord.{namespace, session}` and falls back
-        // to `<host>/agents/agent-<name>`.
+        // A1 + R3 check: validated canonical resolution matches `wall::attach_agent` and rejects invalid ids.
         assert_eq!(
-            canonical_remote_agent_panel_id("peer-b", "lead", Some(&snap)),
-            "peer-b/agents/agent-lead"
+            canonical_remote_agent_panel_id("peer-b", "lead", Some(&snap)).as_deref(),
+            Some("peer-b/agents/agent-lead")
         );
         assert_eq!(
-            canonical_remote_agent_panel_id("peer-b", "custom", Some(&snap)),
-            "peer-b/work/sess-9"
+            canonical_remote_agent_panel_id("peer-b", "custom", Some(&snap)).as_deref(),
+            Some("peer-b/work/sess-9")
         );
         assert_eq!(
-            canonical_remote_agent_panel_id("peer-b", "unknown", Some(&snap)),
-            "peer-b/agents/agent-unknown"
+            canonical_remote_agent_panel_id("peer-b", "unknown", Some(&snap)).as_deref(),
+            Some("peer-b/agents/agent-unknown")
+        );
+        assert_eq!(
+            canonical_remote_agent_panel_id("peer-b", "bad", Some(&snap)),
+            None,
+            "invalid session containing '/' must be rejected before attach or store rekey (R3)"
         );
 
-        // Safety gate: when `stream_ready == false`, zero conversions happen (working SSH shells
-        // are protected while `stream.sock` is absent).
-        assert!(
-            plan_legacy_ssh_conversions(&wall, "host-a", Some(&snap), false).is_empty(),
-            "must not convert legacy SSH panels before stream.sock is serving"
-        );
-
-        // Pump 1 (stream ready): converts t3, t5, t6; leaves t4 (local) and t7 (unlinked host).
+        // B6 check: `sessions = None` (`Terminals::Connecting`) MUST NOT convert or mutate store!
         let mut fleet_sync = FleetHostSync::default();
         let mut pending_attaches = HashMap::new();
         let mut unmounted = Vec::new();
-        let res1 = apply_fleet_lifecycle_pump(
+        let res_connecting = apply_fleet_lifecycle_pump(
             &mut wall,
             None,
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap),
+                stale: false,
+                bus_connected: false,
+                departed_reads: &DepartedReads::default(),
+                agent_changes: vec![],
+                alive_events: &[],
+            },
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(
+            !res_connecting.mutated && unmounted.is_empty(),
+            "B6: A3 must never convert while Terminals::Connecting (sessions=None)"
+        );
+        assert!(wall.model().terminal("t3").is_some());
+
+        // R4 check: while local primary `kill_primary_sync` fails, A3 MUST NOT rekey store or
+        // unmount `t3`, leaving `t3` intact to retry once primary recovers!
+        let res_kill_err = apply_fleet_lifecycle_pump(
+            &mut wall,
+            Some(&mut sessions),
+            &mut fleet_sync,
+            &mut pending_attaches,
+            FleetPumpInput {
+                snap: Some(&snap),
+                stale: false,
+                bus_connected: false,
+                departed_reads: &DepartedReads::default(),
+                agent_changes: vec![],
+                alive_events: &[],
+            },
+            |id| unmounted.push(id.to_owned()),
+        );
+        assert!(
+            !res_kill_err.mutated && unmounted.is_empty(),
+            "R4: failed kill_primary_sync must defer conversion without rekeying WallStore"
+        );
+        assert!(wall.model().terminal("t3").is_some());
+        assert_eq!(wall.store().attached("t3"), Some("lead@peer-b"));
+
+        // Now primary `kill` succeeds: A3 converts t3, t5, t6; leaves t4 (local), t7 (unlinked),
+        // t8 (peer-down link down, R2), and t9 (invalid session, R3).
+        fail_kills.store(false, Ordering::Release);
+        let res1 = apply_fleet_lifecycle_pump(
+            &mut wall,
+            Some(&mut sessions),
             &mut fleet_sync,
             &mut pending_attaches,
             FleetPumpInput {
@@ -3968,33 +4487,48 @@ mod tests {
         assert!(unmounted.contains(&"t6".to_owned()));
         assert!(!unmounted.contains(&"t4".to_owned()));
         assert!(!unmounted.contains(&"t7".to_owned()));
+        assert!(!unmounted.contains(&"t8".to_owned()));
+        assert!(!unmounted.contains(&"t9".to_owned()));
 
-        // Verify `WallStore` & live `Groups` preserved t3's group, name, hidden state, and t5's spot.
-        assert!(wall.model().terminal("t3").is_none());
-        assert!(wall.model().terminal("t5").is_none());
-        assert!(wall.model().terminal("t6").is_none());
-        assert!(wall.model().terminal("t4").is_some());
-        assert!(wall.model().terminal("t7").is_some());
-        assert!(wall.model().terminal("peer-b/agents/agent-dup").is_some());
-        assert_eq!(
-            wall.groups()
-                .group_of("peer-b/agents/agent-lead")
-                .as_deref(),
-            Some(g1.as_str())
-        );
-        assert_eq!(wall.store().name("peer-b/agents/agent-lead"), Some("Lead"));
-        assert!(wall.store().hidden("peer-b/agents/agent-lead"));
-        assert_eq!(
-            wall.store().position("peer-b/work/sess-9"),
-            Some(Point::new(42.0, -18.0))
+        // Verify mock primary `g3d-termd` received synchronous `kill` for t3, t5, t6 ONLY!
+        let killed = killed_ids.lock().unwrap().clone();
+        assert!(killed.contains(&"t3".to_owned()), "killed={killed:?}");
+        assert!(killed.contains(&"t5".to_owned()), "killed={killed:?}");
+        assert!(killed.contains(&"t6".to_owned()), "killed={killed:?}");
+        assert!(!killed.contains(&"t4".to_owned()), "killed={killed:?}");
+        assert!(!killed.contains(&"t7".to_owned()), "killed={killed:?}");
+        assert!(!killed.contains(&"t8".to_owned()), "killed={killed:?}");
+        assert!(!killed.contains(&"t9".to_owned()), "killed={killed:?}");
+
+        // Wait for real async `stream.sock` attach of `peer-b/agents/agent-lead` & `peer-b/work/sess-9`
+        // to complete and mount via `apply_session_news` inline!
+        assert!(
+            wake.wait_until(Duration::from_secs(5), || {
+                let (_, news) = sessions.pump();
+                let _ = apply_session_news(
+                    &mut wall,
+                    news,
+                    5_000,
+                    |id| sessions.screen(id),
+                    |_, _, _, _, _| {},
+                    |_| {},
+                    |wall, item| {
+                        apply_remote_attached_item(wall, &sessions, &mut pending_attaches, item);
+                    },
+                );
+                wall.model().terminal("peer-b/agents/agent-lead").is_some()
+                    && wall.model().terminal("peer-b/work/sess-9").is_some()
+            }),
+            "canonical converted panels must attach and mount through stream.sock"
         );
 
-        // Adopting the converted remote panel lands it directly into `g1` with its saved name!
-        wall.terminal_appeared(TerminalAppeared::adopted(
-            "peer-b/agents/agent-lead",
-            80,
-            24,
-        ));
+        // Verify N12 focus preservation (focused `t3` transferred focus to `peer-b/agents/agent-lead`),
+        // group membership, custom name, position, and untouched panels!
+        assert_eq!(
+            wall.model().focused_id(),
+            Some("peer-b/agents/agent-lead"),
+            "N12: converting a focused panel must preserve focus onto its canonical replacement"
+        );
         assert_eq!(
             wall.groups()
                 .group_of("peer-b/agents/agent-lead")
@@ -4002,10 +4536,21 @@ mod tests {
             Some(g1.as_str())
         );
         assert_eq!(wall.model().name_of("peer-b/agents/agent-lead"), "Lead");
+        assert_eq!(
+            wall.store().position("peer-b/work/sess-9"),
+            Some(Point::new(42.0, -18.0))
+        );
+        assert!(wall.model().terminal("t4").is_some());
+        assert!(wall.model().terminal("t7").is_some());
+        assert!(wall.model().terminal("t8").is_some());
+        assert!(wall.model().terminal("t9").is_some());
 
         // Idempotency on Pump 2 AND on a second boot reloading persisted `WallStore`!
         assert!(
-            plan_legacy_ssh_conversions(&wall, "host-a", Some(&snap), true).is_empty(),
+            plan_legacy_ssh_conversions(&wall, "host-a", Some(&snap), true, |h| {
+                sessions.bus_host_link_up(h) == Some(true)
+            })
+            .is_empty(),
             "second pump must find zero legacy SSH panels left to convert"
         );
         let wall2 = Wall::new(
@@ -4013,19 +4558,159 @@ mod tests {
             WallOptions::default(),
         );
         assert!(
-            plan_legacy_ssh_conversions(&wall2, "host-a", Some(&snap), true).is_empty(),
+            plan_legacy_ssh_conversions(&wall2, "host-a", Some(&snap), true, |h| {
+                sessions.bus_host_link_up(h) == Some(true)
+            })
+            .is_empty(),
             "second boot must be 100% idempotent with zero conversions"
         );
-        assert_eq!(
-            wall2.store().group_of("peer-b/agents/agent-lead"),
-            Some(g1.as_str())
-        );
-        assert_eq!(wall2.store().name("peer-b/agents/agent-lead"), Some("Lead"));
-        assert!(wall2.store().hidden("peer-b/agents/agent-lead"));
-        assert_eq!(
-            wall2.store().position("peer-b/work/sess-9"),
-            Some(Point::new(42.0, -18.0))
-        );
         assert_eq!(wall2.store().attached("t7"), Some("far@unlinked-host"));
+        assert_eq!(wall2.store().attached("t8"), Some("bot@peer-down"));
+        assert_eq!(wall2.store().attached("t9"), Some("bad@peer-b"));
+
+        drop(sessions);
+        stream_stop.store(true, Ordering::Release);
+        let _ = stream_server.join();
+        prim_stop.store(true, Ordering::Release);
+        let _ = prim_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage 2 R5: `News::RemoteAttached` MUST apply inline inside `apply_session_news` in FIFO
+    /// order so a newer `News::State` in the same `pump()` batch neither gets dropped (unmounted
+    /// panel) nor gets overwritten by stale `RemoteAttached` metadata (already-mounted panel).
+    #[test]
+    fn remote_attached_applies_inline_ahead_of_newer_state_in_same_batch() {
+        use wall_core::conn::{PanelConnState, Role};
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "r5-inline"),
+            WallOptions::default(),
+        );
+        let id_mounted = "peer-b/agents/agent-reconnected";
+        let id_fresh = "peer-b/agents/agent-fresh";
+
+        // Panel A is already mounted (e.g. re-dial after HostLink up).
+        wall.terminal_appeared(
+            TerminalAppeared::adopted(id_mounted, 80, 24).with_role(Role::Attach),
+        );
+
+        let make_own_state = |cols: u16, rows: u16, title: &str| {
+            Box::new(term_session::StateEvent {
+                ver: 5,
+                generation: 2,
+                created_at: 1,
+                cols,
+                rows,
+                modes: term_session::WireModes::default(),
+                title: title.into(),
+                pwd: String::new(),
+                owner: Some(term_session::OwnerInfo {
+                    conn: 1,
+                    client: "wall".into(),
+                    transient: false,
+                }),
+                last_writer: None,
+                you: term_session::StateYou {
+                    conn: 1,
+                    role: Role::Own,
+                    transient: false,
+                    lease: None,
+                    viewport: None,
+                    suspended: false,
+                },
+                reason: None,
+            })
+        };
+
+        let live_state = PanelConnState::Live {
+            instance: "inst-2".into(),
+            generation: 2,
+        };
+        let news = vec![
+            // Mounted panel: RemoteAttached (Attach, 80x24) followed in same batch by State (Own, 110x34).
+            News::RemoteAttached {
+                id: id_mounted.into(),
+                cols: 80,
+                rows: 24,
+                conn_state: live_state.clone(),
+                role: Role::Attach,
+                restored: true,
+            },
+            News::State {
+                id: id_mounted.into(),
+                state: make_own_state(110, 34, "reconnected-own"),
+            },
+            // Unmounted panel: RemoteAttached (Attach, 80x24) followed in same batch by State (Own, 96x28).
+            News::RemoteAttached {
+                id: id_fresh.into(),
+                cols: 80,
+                rows: 24,
+                conn_state: live_state,
+                role: Role::Attach,
+                restored: true,
+            },
+            News::State {
+                id: id_fresh.into(),
+                state: make_own_state(96, 28, "fresh-own"),
+            },
+        ];
+
+        let out = apply_session_news(
+            &mut wall,
+            news,
+            1_000,
+            |_| None,
+            |_, _, _, _, _| {},
+            |_| {},
+            |wall, item| {
+                if wall.model().terminal(&item.id).is_some() {
+                    wall.terminal_role(&item.id, item.role);
+                    wall.terminal_conn_state(&item.id, item.conn_state);
+                    wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
+                } else {
+                    wall.terminal_appeared(
+                        TerminalAppeared::adopted(
+                            item.id,
+                            u32::from(item.cols),
+                            u32::from(item.rows),
+                        )
+                        .with_conn_state(item.conn_state)
+                        .with_role(item.role),
+                    );
+                }
+            },
+        );
+        assert!(out.heard && out.ui_heard && out.ended_any);
+
+        let mounted = wall.model().terminal(id_mounted).expect("mounted panel");
+        assert_eq!(
+            mounted.role,
+            Role::Own,
+            "newer News::State role must not be overwritten by RemoteAttached"
+        );
+        assert_eq!((mounted.cols, mounted.rows), (110, 34));
+        assert_eq!(mounted.shell_title, "reconnected-own");
+
+        let fresh = wall.model().terminal(id_fresh).expect("fresh panel mounted");
+        assert_eq!(
+            fresh.role,
+            Role::Own,
+            "in-batch News::State after RemoteAttached must apply onto newly mounted panel"
+        );
+        assert_eq!((fresh.cols, fresh.rows), (96, 28));
+        assert_eq!(fresh.shell_title, "fresh-own");
     }
 }

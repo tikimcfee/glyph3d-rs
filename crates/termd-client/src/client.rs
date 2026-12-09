@@ -1168,6 +1168,26 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// Reports whether the transport currently has an active writable socket (not reconnecting,
+    /// not fatally disconnected, and not closed by the client).
+    pub fn is_writable(&self) -> bool {
+        if self.shared.closed_by_client.load(Ordering::Acquire) {
+            return false;
+        }
+        let conn_ok = {
+            let Ok(state) = self.shared.conn.lock() else {
+                return false;
+            };
+            !state.reconnecting && state.fatal.is_none()
+        };
+        conn_ok
+            && self
+                .shared
+                .writer
+                .lock()
+                .is_ok_and(|guard| guard.is_some())
+    }
+
     /// Kills terminal `id` by the daemon's process-tree close rule.
     pub fn kill(&self, id: &str) -> Result<(), Error> {
         let _: Empty = self.request(Op::Kill(Kill {

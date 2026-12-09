@@ -224,16 +224,19 @@ pub(super) fn restored_local_exited_appeared(
     appeared
 }
 
-/// Extends `base_live_ids` with every saved remote `<host>/<ns>/<terminal>` and saved local agent
-/// (`gx-*` / `agents/agent-*`) panel id in `wall.store()` so `Wall::set_live_terminals` never
-/// prunes saved agent or remote layout, groups, or `[exited]` cards by absence.
+/// Extends `base_live_ids` with every saved remote `<host>/<ns>/<terminal>`, legacy shorthand
+/// `<name>@<host>`, and saved local agent (`gx-*` / `agents/agent-*`) panel id in `wall.store()`
+/// so `Wall::set_live_terminals` never prunes saved agent or remote layout, groups, or `[exited]`
+/// cards by absence.
 pub(super) fn preserved_live_ids(
     wall: &wall_core::wall::Wall,
     base_live_ids: &[String],
 ) -> Vec<String> {
     let mut out = base_live_ids.to_vec();
     for id in wall.store().known_terminal_ids() {
-        if (wall_core::conn::is_remote_terminal_id(&id) || is_local_agent_panel_id(&id))
+        if (wall_core::conn::is_remote_terminal_id(&id)
+            || wall_core::conn::is_legacy_remote_shorthand_id(&id)
+            || is_local_agent_panel_id(&id))
             && !out.iter().any(|existing| existing == &id)
         {
             out.push(id);
@@ -350,6 +353,9 @@ struct App {
     /// (started lazily on first remote attach/restore so an idle wall spawns zero `agent` commands).
     stream_socket_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     stream_discovery_started: bool,
+    /// Deduplicates A2 `BusStreamUnavailable` user notices across batches until the bus stream
+    /// recovers or the user explicitly retries a panel.
+    bus_stream_unavailable_notified: bool,
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
     /// while `stream.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
@@ -1072,6 +1078,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         agent_program: None,
         stream_socket_rx: None,
         stream_discovery_started: false,
+        bus_stream_unavailable_notified: false,
         pending_remote_attaches: HashMap::new(),
         fleet_sync: pump::FleetHostSync::default(),
         agents: None,

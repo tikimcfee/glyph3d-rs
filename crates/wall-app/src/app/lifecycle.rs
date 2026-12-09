@@ -605,6 +605,18 @@ impl App {
                         restore_now_ms,
                     ));
                 }
+                // Migrate any legacy `<name>@<host>` shorthand keys persisted before Stage 2 onto
+                // canonical `<host>/agents/agent-<name>` keys before collecting `saved_remote_ids`
+                // so boot restores them instead of pruning their layout (A1 / B7).
+                if let Some(wall) = &mut self.wall {
+                    let migrated = wall.migrate_legacy_remote_shorthand_ids();
+                    if !migrated.is_empty() {
+                        log::info!(
+                            "migrated {} legacy shorthand remote panel id(s) to canonical keys",
+                            migrated.len()
+                        );
+                    }
+                }
                 // Restore any saved remote `<host>/<ns>/<terminal>` panels non-blockingly through
                 // `rmuxai` `stream.sock` (`1 RTT` pipelined `attach_batch` per `(host, ns)`).
                 // Always include saved remote ids in `live_ids` so `store.prune` never deletes

@@ -339,6 +339,7 @@ impl App {
                         self.refresh_termd_status();
                     }
                     WallEffect::RetryTerminal { id } => {
+                        self.bus_stream_unavailable_notified = false;
                         sessions.retry_terminal(&id);
                     }
                     WallEffect::ResizeTerminal {
