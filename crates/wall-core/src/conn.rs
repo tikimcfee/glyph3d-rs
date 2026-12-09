@@ -6,83 +6,25 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Subscription ownership role of a mounted terminal panel (`g3d-termd` `Role`).
-///
-/// Kept in `wall-core` so resize/layout rules stay free of transport types and portable to Makepad.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelRole {
-    /// This wall owns the PTY size and may update its model grid immediately when asking to resize.
-    #[default]
-    Own,
-    /// Attached non-owner (`agents` extra-ns or remote bus terminal): `wall-core` never mutates
-    /// `cols`/`rows` optimistically; an explicit resize asks the host to `take` then `resize` and
-    /// follows `termd`'s confirmed `EVENT size`.
-    Attach,
-    /// Read-only watcher: never takes ownership or resizes.
-    Watch,
+/// Subscription ownership role (`g3d-wire` canonical type: `Watch | Attach | Own`).
+pub use g3d_wire::Role;
+/// Active PTY owner metadata (`g3d-wire` canonical type).
+pub use g3d_wire::OwnerInfo;
+/// Most recent interactive writer metadata (`g3d-wire` canonical type).
+pub use g3d_wire::WriterInfo;
+
+/// Reports whether `role` owns the terminal's PTY size (`Role::Own`).
+pub const fn role_is_owner(role: Role) -> bool {
+    matches!(role, Role::Own)
 }
 
-impl PanelRole {
-    pub const fn is_owner(self) -> bool {
-        matches!(self, Self::Own)
-    }
-}
-
-/// Active PTY owner metadata projected onto `wall-core` from `g3d-termd` 1.9 `EVENT owner`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PanelOwnerInfo {
-    pub conn: u64,
-    #[serde(default)]
-    pub client: String,
-    #[serde(default)]
-    pub transient: bool,
-}
-
-impl PanelOwnerInfo {
-    /// Short human-facing device/client label stripped of rmuxai transport prefixes
-    /// (e.g. `"rmuxai-input/phone-a"` -> `"phone-a"`).
-    pub fn display_label(&self) -> &str {
-        strip_client_transport_prefix(&self.client)
-    }
-}
-
-/// Most recent interactive writer metadata projected onto `wall-core` from `g3d-termd` 1.9
-/// `EVENT writer`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PanelWriterInfo {
-    pub conn: u64,
-    #[serde(default)]
-    pub client: String,
-}
-
-impl PanelWriterInfo {
-    /// Short human-facing device/client label stripped of rmuxai transport prefixes.
-    pub fn display_label(&self) -> &str {
-        strip_client_transport_prefix(&self.client)
-    }
-}
-
-fn strip_client_transport_prefix(client: &str) -> &str {
-    let trimmed = client.trim();
-    for prefix in [
-        "rmuxai-input/",
-        "rmuxai-screen/",
-        "rmuxai-attach/",
-        "rmuxai-auto/",
-    ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let rest = rest.trim();
-            if !rest.is_empty() {
-                return rest;
-            }
-        }
-    }
-    trimmed
+/// Short human-facing device/client label from `g3d-termd` `OwnerInfo.client` / `WriterInfo.client`.
+pub fn client_display_label(client: &str) -> &str {
+    client.trim()
 }
 
 /// Compact title-bar ownership badge projected onto [`crate::wall::TitleBarFrame`]
-/// whenever a `Live` panel is not owned by this wall (`role != PanelRole::Own`).
+/// whenever a `Live` panel is not owned by this wall (`role != Role::Own`).
 ///
 /// Computed purely in `wall-core` so every frontend (`wall-render`, Makepad, etc.)
 /// shows identical copy (`"48×28 · device"`, `"127×40 · shared"`) and Take hit semantics.
@@ -97,9 +39,9 @@ pub struct PanelOwnerBadge {
     pub owner_label: Option<String>,
     /// Whether the active owner holds a transient lease (`true`) vs durable (`false`).
     pub owner_transient: bool,
-    /// Whether clicking the badge can take durable ownership (`role == PanelRole::Attach`).
+    /// Whether clicking the badge can take durable ownership (`role == Role::Attach`).
     pub can_take: bool,
-    /// Whether this viewer is read-only (`role == PanelRole::Watch`).
+    /// Whether this viewer is read-only (`role == Role::Watch`).
     pub read_only: bool,
 }
 
@@ -108,20 +50,20 @@ impl PanelOwnerBadge {
     /// the panel is owned by this wall or non-`Live`.
     pub fn for_panel(
         live: bool,
-        role: PanelRole,
+        role: Role,
         pty_cols: u32,
         pty_rows: u32,
-        owner: Option<&PanelOwnerInfo>,
+        owner: Option<&OwnerInfo>,
     ) -> Option<Self> {
-        if !live || role.is_owner() {
+        if !live || role_is_owner(role) {
             return None;
         }
         let owner_label = owner
-            .map(PanelOwnerInfo::display_label)
+            .map(|o| client_display_label(&o.client))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let owner_transient = owner.is_some_and(|o| o.transient);
-        let read_only = role == PanelRole::Watch;
+        let read_only = role == Role::Watch;
         let text = if read_only {
             match owner_label.as_deref() {
                 Some(label) => format!("{pty_cols}×{pty_rows} · {label} · read-only"),
@@ -137,7 +79,7 @@ impl PanelOwnerBadge {
             pty_rows,
             owner_label,
             owner_transient,
-            can_take: role == PanelRole::Attach,
+            can_take: role == Role::Attach,
             read_only,
         })
     }
@@ -152,18 +94,13 @@ pub struct ResizeTakeConfirm {
     pub terminal_id: String,
     pub cols: u32,
     pub rows: u32,
-    pub owner: PanelOwnerInfo,
+    pub owner: OwnerInfo,
     /// Prompt copy: `"Owned by <device> · Take & resize?"`.
     pub prompt: String,
 }
 
 impl ResizeTakeConfirm {
-    pub fn new(
-        terminal_id: impl Into<String>,
-        cols: u32,
-        rows: u32,
-        owner: PanelOwnerInfo,
-    ) -> Self {
+    pub fn new(terminal_id: impl Into<String>, cols: u32, rows: u32, owner: OwnerInfo) -> Self {
         let prompt = Self::format_prompt(&owner);
         Self {
             terminal_id: terminal_id.into(),
@@ -174,8 +111,8 @@ impl ResizeTakeConfirm {
         }
     }
 
-    pub fn format_prompt(owner: &PanelOwnerInfo) -> String {
-        let label = owner.display_label();
+    pub fn format_prompt(owner: &OwnerInfo) -> String {
+        let label = client_display_label(&owner.client);
         let who = if label.is_empty() {
             "another viewer"
         } else {
@@ -185,12 +122,12 @@ impl ResizeTakeConfirm {
     }
 }
 
-/// Reason a resize or `if_vacant` take request was refused by `g3d-termd` / `mux`.
+/// Reason a resize or `if_vacant` take request was refused by `g3d-termd`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResizeRejectReason {
     NotOwner,
     TooLarge,
-    Owned(Option<PanelOwnerInfo>),
+    Owned(Option<OwnerInfo>),
     ReadOnly,
 }
 
@@ -207,12 +144,12 @@ pub enum ReconnectReason {
 }
 
 impl ReconnectReason {
-    /// Parses the wire `reason` string from `EVENT link { state: "reconnecting" }`.
+    /// Parses the wire `reason` string from `stream.sock` `watch_links` or reconnect notices.
     /// Unknown reasons map to [`Self::BusDropped`] for forward compatibility.
     pub fn from_wire(reason: Option<&str>) -> Self {
         match reason {
             Some("termd_restart") => Self::TermdRestart,
-            Some("host_offline") => Self::HostOffline,
+            Some("host_offline" | "not_ready") => Self::HostOffline,
             Some("bus_down" | "bus_dropped") => Self::BusDropped,
             Some("waking" | "wake") => Self::Waking,
             Some("network_changed" | "network") => Self::NetworkChanged,
@@ -240,12 +177,14 @@ pub enum LostReason {
     NamespaceReset,
     HostUnreachable,
     BridgeFailed,
+    BusStreamUnavailable,
+    Timeout,
     Refused,
     Failed,
 }
 
 impl LostReason {
-    /// Parses the wire `reason` string from `EVENT link { state: "lost" }`.
+    /// Parses a wire `reason` string for a non-auto-recovering panel loss.
     /// Unknown reasons map to [`Self::Failed`] for forward compatibility.
     pub fn from_wire(reason: Option<&str>) -> Self {
         match reason {
@@ -254,6 +193,8 @@ impl LostReason {
             Some("namespace_reset") => Self::NamespaceReset,
             Some("host_unreachable" | "unavailable") => Self::HostUnreachable,
             Some("bridge_failed") => Self::BridgeFailed,
+            Some("bus_stream_unavailable" | "stream_unavailable") => Self::BusStreamUnavailable,
+            Some("timeout") => Self::Timeout,
             Some("refused") => Self::Refused,
             _ => Self::Failed,
         }
@@ -266,6 +207,8 @@ impl LostReason {
             Self::NamespaceReset => "namespace_reset",
             Self::HostUnreachable => "host_unreachable",
             Self::BridgeFailed => "bridge_failed",
+            Self::BusStreamUnavailable => "bus_stream_unavailable",
+            Self::Timeout => "timeout",
             Self::Refused => "refused",
             Self::Failed => "failed",
         }
@@ -433,6 +376,14 @@ impl PanelConnState {
                 reason: LostReason::BrainFailed,
                 ..
             } => Some("brain failed"),
+            Self::Lost {
+                reason: LostReason::BusStreamUnavailable,
+                ..
+            } => Some("bus stream"),
+            Self::Lost {
+                reason: LostReason::Timeout,
+                ..
+            } => Some("timeout"),
             Self::Lost { .. } => Some("lost"),
             Self::Ended { .. } => Some("exited"),
         }
@@ -509,6 +460,8 @@ impl PanelConnState {
                     LostReason::NamespaceReset => format!("{prefix}namespace restarted"),
                     LostReason::HostUnreachable => format!("{prefix}host unreachable"),
                     LostReason::BridgeFailed => format!("{prefix}bridge failed"),
+                    LostReason::BusStreamUnavailable => format!("{prefix}bus stream unavailable"),
+                    LostReason::Timeout => format!("{prefix}dial timed out"),
                     LostReason::Refused => format!("{prefix}connection refused"),
                     LostReason::Failed => format!("{prefix}connection lost"),
                 };
@@ -520,6 +473,12 @@ impl PanelConnState {
                             "Shells are alive, frozen · run g3d upgrade --rescue".into()
                         }
                         LostReason::NamespaceReset => "Previous terminals are gone".into(),
+                        LostReason::BusStreamUnavailable => {
+                            "Local bus stream.sock unavailable · run `agent bus restart`".into()
+                        }
+                        LostReason::Timeout => {
+                            "Remote stream dial timed out · click Retry to try again".into()
+                        }
                         _ => "Link could not recover automatically".into(),
                     }
                 };
@@ -615,19 +574,6 @@ pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
         .then_some((host, ns, terminal))
 }
 
-/// Reports whether `name` is a valid rmuxai agent name (`^[A-Za-z0-9][A-Za-z0-9_-]*$`,
-/// `1..=58` bytes so `agent-<name>` fits in `g3d-termd`'s 64-byte terminal id limit,
-/// matching `rmuxai`'s `parse_mux_id` and `wall_core::bus::is_bus_target`).
-pub fn is_valid_remote_agent_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    name.len() <= 58
-        && first.is_ascii_alphanumeric()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 /// Reports whether `host` is a valid rmuxai bus host name (`^[A-Za-z0-9][A-Za-z0-9_-]*$`,
 /// `1..=64` bytes, matching `rmuxai`'s `agent_bus::validate_host` and
 /// `wall_core::bus::is_bus_target`).
@@ -641,61 +587,14 @@ pub fn is_valid_bus_host(host: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Parses a remote agent shorthand id `<name>@<host>` accepted by `agent bus run`'s mux socket.
-pub fn parse_remote_agent_id(id: &str) -> Option<(&str, &str)> {
-    let (name, host) = id.split_once('@')?;
-    (is_valid_remote_agent_name(name) && is_valid_bus_host(host)).then_some((name, host))
-}
-
-/// Parsed remote mux identifier: either canonical `<host>/<ns>/<terminal>` or agent shorthand
-/// `<name>@<host>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteId<'a> {
-    Terminal {
-        host: &'a str,
-        ns: &'a str,
-        terminal: &'a str,
-    },
-    Agent {
-        name: &'a str,
-        host: &'a str,
-    },
-}
-
-impl<'a> RemoteId<'a> {
-    /// Remote host segment named by this identifier.
-    pub fn host(&self) -> &'a str {
-        match *self {
-            Self::Terminal { host, .. } | Self::Agent { host, .. } => host,
-        }
-    }
-}
-
-/// Parses either a canonical `<host>/<ns>/<terminal>` remote terminal id or an agent shorthand
-/// `<name>@<host>`.
-pub fn parse_remote_id(id: &str) -> Option<RemoteId<'_>> {
-    if let Some((host, ns, terminal)) = parse_remote_terminal_id(id) {
-        return Some(RemoteId::Terminal { host, ns, terminal });
-    }
-    if let Some((name, host)) = parse_remote_agent_id(id) {
-        return Some(RemoteId::Agent { name, host });
-    }
-    None
-}
-
-/// Reports whether `id` is a valid remote mux id (`<host>/<ns>/<terminal>` or `<name>@<host>`).
-pub fn is_remote_id(id: &str) -> bool {
-    parse_remote_id(id).is_some()
-}
-
-/// Extracts the remote host segment from `<host>/<ns>/<terminal>` or `<name>@<host>`.
-pub fn remote_id_host(id: &str) -> Option<&str> {
-    parse_remote_id(id).map(|r| r.host())
-}
-
 /// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
 pub fn is_remote_terminal_id(id: &str) -> bool {
     parse_remote_terminal_id(id).is_some()
+}
+
+/// Extracts the remote host segment from a canonical `<host>/<ns>/<terminal>` id.
+pub fn remote_terminal_host(id: &str) -> Option<&str> {
+    parse_remote_terminal_id(id).map(|(host, _, _)| host)
 }
 
 /// Builds a validated `<host>/<ns>/<terminal>` remote terminal id.
@@ -769,11 +668,23 @@ mod tests {
             LostReason::from_wire(Some("bridge_failed")),
             LostReason::BridgeFailed
         );
+        assert_eq!(
+            LostReason::from_wire(Some("bus_stream_unavailable")),
+            LostReason::BusStreamUnavailable
+        );
+        assert_eq!(
+            LostReason::from_wire(Some("timeout")),
+            LostReason::Timeout
+        );
         assert_eq!(LostReason::from_wire(Some("refused")), LostReason::Refused);
         assert_eq!(LostReason::from_wire(Some("failed")), LostReason::Failed);
         assert_eq!(
             LostReason::from_wire(Some("future_lost_reason")),
             LostReason::Failed
+        );
+        assert_eq!(
+            ReconnectReason::from_wire(Some("not_ready")),
+            ReconnectReason::HostOffline
         );
     }
 
@@ -865,6 +776,29 @@ mod tests {
         assert!(ov.detail.contains("g3d upgrade --rescue"));
         assert_eq!(ov.action, Some(PanelOverlayAction::Retry));
 
+        let stream_err = PanelConnState::Lost {
+            reason: LostReason::BusStreamUnavailable,
+            host: Some("peer-a".into()),
+            detail: String::new(),
+        };
+        assert_eq!(stream_err.title_pill(), Some("bus stream"));
+        let ov = stream_err.overlay("peer-a/rs-wall/t1", None).unwrap();
+        assert_eq!(ov.tone, PanelOverlayTone::Red);
+        assert!(ov.heading.contains("bus stream unavailable"));
+        assert!(ov.detail.contains("agent bus restart"));
+        assert_eq!(ov.action, Some(PanelOverlayAction::Retry));
+
+        let timeout_err = PanelConnState::Lost {
+            reason: LostReason::Timeout,
+            host: Some("peer-a".into()),
+            detail: String::new(),
+        };
+        assert_eq!(timeout_err.title_pill(), Some("timeout"));
+        let ov = timeout_err.overlay("peer-a/rs-wall/t1", None).unwrap();
+        assert_eq!(ov.tone, PanelOverlayTone::Red);
+        assert!(ov.heading.contains("timed out"));
+        assert_eq!(ov.action, Some(PanelOverlayAction::Retry));
+
         // 10:42:00 UTC on epoch day 0 = 38520s * 1000
         let exact = PanelConnState::Ended {
             exit: Some(PanelExitInfo {
@@ -937,95 +871,25 @@ mod tests {
                 "expected invalid remote id: {bad:?}"
             );
         }
+        assert_eq!(
+            remote_terminal_host("peer-a/rs-wall/t1"),
+            Some("peer-a")
+        );
+        assert_eq!(remote_terminal_host("coder@peer-a"), None);
+        assert!(!is_remote_terminal_id("coder@peer-a"));
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
     }
 
     #[test]
-    fn remote_agent_shorthand_id_parses_valid_and_rejects_bad_inputs() {
-        assert_eq!(
-            parse_remote_agent_id("coder@peer-a"),
-            Some(("coder", "peer-a"))
-        );
-        assert_eq!(
-            parse_remote_agent_id("lead_2-dev@box_1"),
-            Some(("lead_2-dev", "box_1"))
-        );
-        // Exact upper-length boundaries: 58-byte agent name (`agent-<name>` == 64 bytes) and
-        // 64-byte bus host are accepted; 59-byte agent name and 65-byte host are rejected.
-        let max_name = "a".repeat(58);
-        let over_name = "a".repeat(59);
-        let max_host = "h".repeat(64);
-        let over_host = "h".repeat(65);
-        let max_valid = format!("{max_name}@{max_host}");
-        assert_eq!(
-            parse_remote_agent_id(&max_valid),
-            Some((max_name.as_str(), max_host.as_str()))
-        );
-        assert_eq!(parse_remote_agent_id(&format!("{over_name}@peer-a")), None);
-        assert_eq!(parse_remote_agent_id(&format!("coder@{over_host}")), None);
-
-        assert_eq!(
-            parse_remote_id("coder@peer-a"),
-            Some(RemoteId::Agent {
-                name: "coder",
-                host: "peer-a",
-            })
-        );
-        assert_eq!(
-            parse_remote_id("peer-a/rs-wall/t1"),
-            Some(RemoteId::Terminal {
-                host: "peer-a",
-                ns: "rs-wall",
-                terminal: "t1",
-            })
-        );
-        assert!(is_remote_id("coder@peer-a"));
-        assert!(is_remote_id("peer-a/rs-wall/t1"));
-        assert!(!is_remote_terminal_id("coder@peer-a"));
-        assert_eq!(remote_id_host("coder@peer-a"), Some("peer-a"));
-        assert_eq!(remote_id_host("peer-a/rs-wall/t1"), Some("peer-a"));
-
-        for bad in [
-            "",
-            "@peer-a",
-            "coder@",
-            "coder@@peer-a",
-            "a@b@c",
-            "--clear@peer-a",
-            "-x@peer-a",
-            "_foo@peer-a",
-            ".foo@peer-a",
-            "lead.dev@peer-a",
-            "coder@box.1",
-            ".@peer-a",
-            "..@peer-a",
-            "coder@-badhost",
-            "coder@_badhost",
-            "coder@peer-a/extra",
-            "ns/coder@peer-a",
-            "coder@peer a",
-            "coder;x@peer-a",
-            "plain-term",
-        ] {
-            assert_eq!(
-                parse_remote_agent_id(bad),
-                None,
-                "expected invalid remote agent id: {bad:?}"
-            );
-            assert!(!is_remote_id(bad), "expected !is_remote_id: {bad:?}");
-        }
-    }
-
-    #[test]
     fn owner_badge_and_resize_confirm_format_device_and_shared_copy() {
-        let phone = PanelOwnerInfo {
+        let phone = OwnerInfo {
             conn: 4,
-            client: "rmuxai-input/handset".into(),
+            client: "handset".into(),
             transient: true,
         };
-        assert_eq!(phone.display_label(), "handset");
+        assert_eq!(client_display_label(&phone.client), "handset");
 
-        let badge = PanelOwnerBadge::for_panel(true, PanelRole::Attach, 48, 28, Some(&phone))
+        let badge = PanelOwnerBadge::for_panel(true, Role::Attach, 48, 28, Some(&phone))
             .expect("attach badge");
         assert_eq!(badge.text, "48×28 · handset");
         assert_eq!(badge.owner_label.as_deref(), Some("handset"));
@@ -1034,38 +898,38 @@ mod tests {
         assert!(!badge.read_only);
 
         let vacant =
-            PanelOwnerBadge::for_panel(true, PanelRole::Attach, 127, 40, None).expect("shared");
+            PanelOwnerBadge::for_panel(true, Role::Attach, 127, 40, None).expect("shared");
         assert_eq!(vacant.text, "127×40 · shared");
         assert_eq!(vacant.owner_label, None);
         assert!(!vacant.owner_transient);
         assert!(vacant.can_take);
         assert!(!vacant.read_only);
 
-        let watch = PanelOwnerBadge::for_panel(true, PanelRole::Watch, 127, 40, Some(&phone))
+        let watch = PanelOwnerBadge::for_panel(true, Role::Watch, 127, 40, Some(&phone))
             .expect("watch badge");
         assert_eq!(watch.text, "127×40 · handset · read-only");
         assert!(!watch.can_take);
         assert!(watch.read_only);
 
         let watch_vacant =
-            PanelOwnerBadge::for_panel(true, PanelRole::Watch, 80, 24, None).expect("watch vacant");
+            PanelOwnerBadge::for_panel(true, Role::Watch, 80, 24, None).expect("watch vacant");
         assert_eq!(watch_vacant.text, "80×24 · read-only");
         assert!(!watch_vacant.can_take);
         assert!(watch_vacant.read_only);
 
         assert_eq!(
-            PanelOwnerBadge::for_panel(true, PanelRole::Own, 127, 40, Some(&phone)),
+            PanelOwnerBadge::for_panel(true, Role::Own, 127, 40, Some(&phone)),
             None
         );
         assert_eq!(
-            PanelOwnerBadge::for_panel(false, PanelRole::Attach, 48, 28, Some(&phone)),
+            PanelOwnerBadge::for_panel(false, Role::Attach, 48, 28, Some(&phone)),
             None
         );
 
         let confirm = ResizeTakeConfirm::new("peer-a/rs-wall/t1", 120, 36, phone);
         assert_eq!(confirm.prompt, "Owned by handset · Take & resize?");
 
-        let anon = PanelOwnerInfo {
+        let anon = OwnerInfo {
             conn: 9,
             client: String::new(),
             transient: false,

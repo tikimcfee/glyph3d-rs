@@ -39,7 +39,7 @@ version = "0.2.0"
 source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
 dependencies = [
  "anyhow",
- "g3d-wire",
+ "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d)",
  "libc",
  "regex",
  "serde",
@@ -1706,6 +1706,15 @@ dependencies = [
 name = "g3d-wire"
 version = "0.1.0"
 source = "git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d#cd7e1f6fcca4858fd006556d29c9fce91fc8f46d"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "g3d-wire"
+version = "0.1.0"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=e09c492fae82c517974ac4b19c28e8ac31234ccd#e09c492fae82c517974ac4b19c28e8ac31234ccd"
 dependencies = [
  "serde",
  "serde_json",
@@ -4844,6 +4853,7 @@ dependencies = [
 name = "wall-core"
 version = "0.1.0"
 dependencies = [
+ "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=e09c492fae82c517974ac4b19c28e8ac31234ccd)",
  "glyph-vt",
  "serde",
  "serde_json",

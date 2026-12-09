@@ -1242,15 +1242,15 @@ mod pointer_fidelity_tests {
 
     #[test]
     fn clicking_owner_badge_takes_durable_size_and_confirm_buttons_confirm_or_cancel() {
-        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_core::conn::{OwnerInfo, Role};
         use wall_core::model::WallEffect;
 
         let mut wall = Wall::in_memory(RulesOptions::default());
         let tid = "peer-a/rs-wall/t1";
         wall.terminal_appeared(
             TerminalAppeared::new(tid, 127, 40)
-                .with_role(PanelRole::Attach)
-                .with_owner(Some(PanelOwnerInfo {
+                .with_role(Role::Attach)
+                .with_owner(Some(OwnerInfo {
                     conn: 5,
                     client: "rmuxai-input/handset".into(),
                     transient: true,
@@ -1317,7 +1317,7 @@ mod pointer_fidelity_tests {
     #[test]
     fn hit_conn_action_at_blocks_group_header_occlusion_and_consumes_confirm_backdrop() {
         use glam::Vec2;
-        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_core::conn::{OwnerInfo, Role};
         use wall_render::metrics::WorldRect;
 
         let mut wall = Wall::in_memory(RulesOptions::default());
@@ -1325,8 +1325,8 @@ mod pointer_fidelity_tests {
         let tid = "peer-a/rs-wall/t1";
         wall.terminal_appeared(
             TerminalAppeared::new(tid, 127, 40)
-                .with_role(PanelRole::Attach)
-                .with_owner(Some(PanelOwnerInfo {
+                .with_role(Role::Attach)
+                .with_owner(Some(OwnerInfo {
                     conn: 5,
                     client: "g3d".into(),
                     transient: true,

@@ -1253,7 +1253,7 @@ impl App {
                         wall.terminal_conn_state(&item.id, fail_state);
                     } else {
                         let mut appeared = TerminalAppeared::adopted(item.id.clone(), 80, 24)
-                            .with_role(wall_core::conn::PanelRole::Attach)
+                            .with_role(wall_core::conn::Role::Attach)
                             .with_conn_state(fail_state);
                         if let Some(title) = sessions.default_title_for(&item.id) {
                             appeared = appeared.with_title(title);
@@ -1305,7 +1305,7 @@ impl App {
                         // Direct `terminal.attach <host>/<ns>/<terminal>` while `agent bus run` is
                         // down: missing `mux.sock` is a link state, never a dead failure. Mount in
                         // `Reconnecting(BusDropped)` and keep queued on `SocketWatcher`.
-                        let host = wall_core::conn::remote_id_host(&item.id).map(str::to_owned);
+                        let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);
                         let recon = wall_core::conn::PanelConnState::Reconnecting {
                             reason: wall_core::conn::ReconnectReason::BusDropped,
                             host,
@@ -1314,7 +1314,7 @@ impl App {
                             wall.terminal_conn_state(&item.id, recon);
                         } else {
                             let mut appeared = TerminalAppeared::new(item.id.clone(), 80, 24)
-                                .with_role(wall_core::conn::PanelRole::Attach)
+                                .with_role(wall_core::conn::Role::Attach)
                                 .with_conn_state(recon);
                             if let Some(title) = sessions.default_title_for(&item.id) {
                                 appeared = appeared.with_title(title);
@@ -1788,7 +1788,7 @@ mod tests {
         );
         assert_eq!(
             wall.model().terminal("t1").unwrap().role,
-            wall_core::conn::PanelRole::Attach
+            wall_core::conn::Role::Attach
         );
         assert!(matches!(
             restored_remote_failure_state(
@@ -1862,7 +1862,7 @@ mod tests {
                 generation: 1,
             },
         );
-        wall.terminal_role("t1", wall_core::conn::PanelRole::Attach);
+        wall.terminal_role("t1", wall_core::conn::Role::Attach);
         wall.terminal_owner("t1", None);
         let _ = wall.run("terminal.resize t1 90 30");
         let _ = wall.drain_effects();
@@ -1934,7 +1934,7 @@ mod tests {
     #[test]
     fn multi_pump_replaced_across_pumps_bus_reconnect_early_events_and_deduped_probe() {
         use wall_core::bus::{AgentRecord, BusHostStatus, HostUnreachable};
-        use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+        use wall_core::conn::{PanelConnState, PanelExitInfo, Role};
         use wall_core::model::WallEffect;
         use wall_core::store::{Storage, WallStore};
         use wall_core::wall::{Wall, WallOptions};
@@ -1962,17 +1962,17 @@ mod tests {
         );
         wall.terminal_appeared(
             TerminalAppeared::adopted("peer-b/agents/agent-saved-gone", 80, 24)
-                .with_role(PanelRole::Attach),
+                .with_role(Role::Attach),
         );
         wall.terminal_appeared(
-            TerminalAppeared::adopted("gx-saved-gone", 80, 24).with_role(PanelRole::Attach),
+            TerminalAppeared::adopted("gx-saved-gone", 80, 24).with_role(Role::Attach),
         );
         wall.terminal_appeared(
-            TerminalAppeared::adopted("gx-coder", 80, 24).with_role(PanelRole::Attach),
+            TerminalAppeared::adopted("gx-coder", 80, 24).with_role(Role::Attach),
         );
         wall.terminal_appeared(
             TerminalAppeared::adopted("peer-b/agents/agent-worker", 80, 24)
-                .with_role(PanelRole::Attach),
+                .with_role(Role::Attach),
         );
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
         assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
@@ -2202,7 +2202,7 @@ mod tests {
         // of `auto_attach_remote`.
         wall.terminal_appeared(
             TerminalAppeared::adopted("peer-b/agents/agent-pending-boot", 80, 24)
-                .with_role(PanelRole::Attach),
+                .with_role(Role::Attach),
         );
         wall.terminal_ended("peer-b/agents/agent-pending-boot"); // unmounts from model, keeps store
         assert!(wall
@@ -2225,49 +2225,6 @@ mod tests {
             vec![("peer-b/agents/agent-pending-boot".to_owned(), true)]
         );
         assert!(a_pending.auto_attach_remote.is_empty());
-
-        // Shorthand `<name>@<host>` panel reconciliation (`t152`): when a remote agent was
-        // mounted under its shorthand id `"short@peer-b"`, `spawned` replaces `"short@peer-b"`
-        // in place (no duplicate canonical panel) and `removed(cleanup)` / `removed(failed_spawn)`
-        // release `"short@peer-b"`.
-        wall.terminal_appeared(
-            TerminalAppeared::adopted("short@peer-b", 80, 24).with_role(PanelRole::Attach),
-        );
-        let a_short_spawn = plan_agent_change_events(
-            &wall,
-            "host-a",
-            &mut fleet_sync,
-            &pending_attaches,
-            vec![agent_ev("peer-b", "short", "spawned", "")],
-        );
-        assert_eq!(
-            a_short_spawn.replace_remote,
-            vec![("short@peer-b".to_owned(), false)]
-        );
-        assert!(a_short_spawn.auto_attach_remote.is_empty());
-        let a_short_cleanup = plan_agent_change_events(
-            &wall,
-            "host-a",
-            &mut fleet_sync,
-            &pending_attaches,
-            vec![agent_ev("peer-b", "short", "removed", "cleanup")],
-        );
-        assert_eq!(
-            a_short_cleanup.release_cleaned_up,
-            vec!["short@peer-b".to_owned()]
-        );
-        let a_short_failed = plan_agent_change_events(
-            &wall,
-            "host-a",
-            &mut fleet_sync,
-            &pending_attaches,
-            vec![agent_ev("peer-b", "short", "removed", "failed_spawn")],
-        );
-        assert_eq!(
-            a_short_failed.close_failed_spawn,
-            vec!["short@peer-b".to_owned()]
-        );
-        wall.release_terminal("short@peer-b");
 
         // Pump 4 & 5 (Nit 2 + host-back seed): `peer-b` goes down (`Alive { up: false }` +
         // unreachable snapshot), then returns via `Alive { up: true }` BEFORE its fresh host read
@@ -2555,7 +2512,7 @@ mod tests {
         // departed seed arrives must NOT be released by the old departed row.
         wall.terminal_appeared(
             TerminalAppeared::new("peer-b/agents/agent-reused", 80, 24)
-                .with_role(PanelRole::Attach),
+                .with_role(Role::Attach),
         );
         let _ = apply_fleet_lifecycle_pump(
             &mut wall,
@@ -3528,7 +3485,7 @@ mod tests {
     #[test]
     fn preserved_live_ids_never_prunes_saved_local_agents_or_remote_panels() {
         use std::sync::{Arc, Mutex};
-        use wall_core::conn::PanelRole;
+        use wall_core::conn::Role;
         use wall_core::store::{Storage, WallStore};
         use wall_core::wall::{Wall, WallOptions};
 
@@ -3554,14 +3511,14 @@ mod tests {
             wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
             wall.terminal_appeared(TerminalAppeared::new("t_dead", 80, 24));
             wall.terminal_appeared(
-                TerminalAppeared::new("gx-saved", 80, 24).with_role(PanelRole::Attach),
+                TerminalAppeared::new("gx-saved", 80, 24).with_role(Role::Attach),
             );
             wall.terminal_appeared(
-                TerminalAppeared::new(&long_local_id, 80, 24).with_role(PanelRole::Attach),
+                TerminalAppeared::new(&long_local_id, 80, 24).with_role(Role::Attach),
             );
             wall.terminal_appeared(
                 TerminalAppeared::new("peer-b/agents/agent-rem", 80, 24)
-                    .with_role(PanelRole::Attach),
+                    .with_role(Role::Attach),
             );
             assert!(wall.run("wall.group gx-saved t1").text.starts_with("OK"));
             wall.drain_effects();

@@ -157,18 +157,31 @@ fn another_viewers_take_never_reaches_the_history() {
 }
 
 #[test]
-fn a_take_arriving_before_termds_answer_never_becomes_the_durable_size() {
+fn a_foreign_take_never_becomes_the_durable_size_and_unconfirmed_resize_never_enters_history() {
     let mut wall = wall_with(&["t1"]);
     asked(&mut wall);
+    // Unconfirmed resize preempted by a foreign take (48x28) never enters wall-history.
     ok(&mut wall, "terminal.resize t1 100 30");
     asked(&mut wall);
-    // A phone's take lands before termd answers the wall's ask...
     wall.terminal_resized("t1", 48, 28);
-    // ...then a person's move, undone: nothing of the phone's is asked for.
+    assert_eq!(wall.model().terminal("t1").unwrap().durable_size(), (80, 24));
     ok(&mut wall, "terminal.move t1 9 9");
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), []);
-    // Undoing the resize asks for the size before it, and redo for the wall's ask.
+    assert!(
+        wall.run("wall.undo").is_err(),
+        "unconfirmed resize must not create a speculative history step"
+    );
+
+    // Once termd confirms 100x30, a later foreign take (48x28) still never becomes durable;
+    // undoing a subsequent move asks for no size, and undoing the confirmed resize restores 80x24.
+    ok(&mut wall, "terminal.resize t1 100 30");
+    asked(&mut wall);
+    wall.terminal_resized("t1", 100, 30);
+    wall.terminal_resized("t1", 48, 28);
+    ok(&mut wall, "terminal.move t1 9 9");
+    ok(&mut wall, "wall.undo");
+    assert_eq!(asked(&mut wall), []);
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
     wall.terminal_resized("t1", 80, 24);
@@ -218,11 +231,10 @@ fn a_font_change_is_no_ones_step() {
     wall.set_geometry_preserving_panels(g);
     let rewrapped = asked(&mut wall);
     assert!(!rewrapped.is_empty(), "the font change re-wraps t1");
-    // A person's move lands before termd has answered the re-wrap.
-    ok(&mut wall, "terminal.move t1 5 5");
     for (id, c, r) in &rewrapped {
         wall.terminal_resized(id, *c, *r);
     }
+    ok(&mut wall, "terminal.move t1 5 5");
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
     assert!(
@@ -472,27 +484,32 @@ fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
         .iter()
         .map(|e| e["what"].as_str().unwrap())
         .collect();
+    // History records only confirmed sizes: `terminal.resize` lands once `termd` confirms 100x30
+    // after fullscreen exit, and neither fullscreen entry/exit nor the late fs_cols-1 answer is recorded.
     assert_eq!(
         whats,
-        ["wall.rename t1 focus", "terminal.resize t1 100 30"],
+        ["terminal.resize", "wall.rename t1 focus"],
         "entering/exiting fullscreen must not record layout steps: {whats:?}"
     );
 
-    // First undo undoes the rename and asks for no resize.
-    ok(&mut wall, "wall.undo");
-    assert_eq!(wall.store().name("t1"), None);
-    assert_eq!(asked(&mut wall), []);
-
-    // Second undo undoes the 100x30 canvas resize back to 80x24.
+    // First undo undoes the confirmed 100x30 canvas resize back to 80x24.
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [("t1".to_string(), 80, 24)]);
     wall.terminal_resized("t1", 80, 24);
+
+    // Second undo undoes the rename and asks for no resize.
+    ok(&mut wall, "wall.undo");
+    assert_eq!(wall.store().name("t1"), None);
+    assert_eq!(asked(&mut wall), []);
     assert!(
         wall.run("wall.undo").is_err(),
         "no fullscreen step left to undo"
     );
 
-    // Redo asks for 100x30, never the fullscreen size.
+    // Redo restores the rename, then the confirmed 100x30 size (never the fullscreen size).
+    ok(&mut wall, "wall.redo");
+    assert_eq!(wall.store().name("t1").as_deref(), Some("focus"));
+    assert_eq!(asked(&mut wall), []);
     ok(&mut wall, "wall.redo");
     assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);
 }
@@ -1169,10 +1186,10 @@ fn rejected_optimistic_terminal_resize_records_rollback_so_undo_stays_in_sync() 
 
 #[test]
 fn undo_and_redo_group_add_restores_non_owner_box_without_resize() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut wall = wall_with(&["own"]);
-    wall.terminal_appeared(TerminalAppeared::adopted("att", 100, 30).with_role(PanelRole::Attach));
+    wall.terminal_appeared(TerminalAppeared::adopted("att", 100, 30).with_role(Role::Attach));
     wall.set_history(Box::new(LinearHistory::new()));
     wall.drain_effects();
 

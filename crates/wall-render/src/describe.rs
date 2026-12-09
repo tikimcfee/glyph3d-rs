@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn owner_badge_and_resize_confirm_card_emit_expected_chrome_and_hit_targets() {
-        use wall_core::conn::{PanelOwnerInfo, PanelRole};
+        use wall_core::conn::{OwnerInfo, Role};
         use wall_core::wall::TerminalAppeared;
 
         let (metrics, mut atlas, family) = load_test_fonts();
@@ -1402,10 +1402,10 @@ mod tests {
         wall.terminal_appeared(
             TerminalAppeared::new("peer-a/rs-wall/t1", 127, 40)
                 .with_title("shell")
-                .with_role(PanelRole::Attach)
-                .with_owner(Some(PanelOwnerInfo {
+                .with_role(Role::Attach)
+                .with_owner(Some(OwnerInfo {
                     conn: 5,
-                    client: "rmuxai-input/handset".into(),
+                    client: "handset".into(),
                     transient: true,
                 })),
         );
@@ -1413,7 +1413,7 @@ mod tests {
         wall.terminal_appeared(
             TerminalAppeared::new("peer-a/rs-wall/watch1", 80, 24)
                 .with_title("watch")
-                .with_role(PanelRole::Watch),
+                .with_role(Role::Watch),
         );
         let _ = wall.run("wall.fit");
         for step in 1..=30 {
@@ -1557,7 +1557,7 @@ mod tests {
             "Amber and Muted pill label colors must differ"
         );
 
-        assert!(wall.terminal_role("peer-a/rs-wall/t1", PanelRole::Watch));
+        assert!(wall.terminal_role("peer-a/rs-wall/t1", Role::Watch));
         let frame3 = wall.frame();
         assert!(
             frame3.resize_confirm.is_none(),
@@ -1597,7 +1597,7 @@ mod tests {
             "downgraded Watch panel must not register a Take hit target"
         );
 
-        assert!(wall.terminal_role("peer-a/rs-wall/t1", PanelRole::Attach));
+        assert!(wall.terminal_role("peer-a/rs-wall/t1", Role::Attach));
         let frame4 = wall.frame();
         let (mut shapes4, mut labels4, mut pills4, mut hits4) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());

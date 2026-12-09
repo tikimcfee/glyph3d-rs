@@ -31,7 +31,7 @@ use termd_client::{
     WriterInfo,
 };
 use wall_core::conn::{
-    is_remote_id, parse_remote_id, LostReason, PanelConnState, ReconnectReason, RemoteId,
+    is_remote_terminal_id, parse_remote_terminal_id, LostReason, PanelConnState, ReconnectReason,
 };
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
 use wall_core::mouse::MouseAction as WallMouseAction;
@@ -1381,7 +1381,7 @@ impl Sessions {
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
         let parsed = validate_remote_attach_target(remote_id, role)?;
-        let host = parsed.host();
+        let host = parsed.0;
         if let Some(tracked) = self.live.get(remote_id) {
             if !tracked.session.conn_state().is_ended() {
                 let s = tracked.session.screen();
@@ -1540,7 +1540,7 @@ impl Sessions {
             }
             return;
         }
-        if origin.is_none() && is_remote_id(id) {
+        if origin.is_none() && is_remote_terminal_id(id) {
             let role = self
                 .remote
                 .pending_attaches
@@ -1631,7 +1631,7 @@ impl Sessions {
             None => {
                 if let Some((idx, raw_id)) = self.resolve_extra_id(id) {
                     self.extras[idx].detached_raw_ids.insert(raw_id);
-                } else if !is_remote_id(id) {
+                } else if !is_remote_terminal_id(id) {
                     self.primary_detached_ids.insert(id.to_owned());
                 }
                 self.external_appeared.remove(id);
@@ -3306,7 +3306,7 @@ impl Sessions {
             self.extras[idx].detached_raw_ids.insert(raw_id);
             self.external_appeared.remove(id);
             return;
-        } else if is_remote_id(id) {
+        } else if is_remote_terminal_id(id) {
             self.external_appeared.remove(id);
             return;
         }
@@ -3516,33 +3516,28 @@ impl Sessions {
 fn validate_remote_attach_target(
     remote_id: &str,
     role: Role,
-) -> Result<RemoteId<'_>, RemoteAttachError> {
+) -> Result<(&str, &str, &str), RemoteAttachError> {
     if role == Role::Own {
         return Err(RemoteAttachError::BadRequest(
-            "remote mux subscribe only accepts Attach or Watch (call take after attaching to own)"
+            "remote subscribe only accepts Attach or Watch (call take after attaching to own)"
                 .into(),
         ));
     }
-    parse_remote_id(remote_id).ok_or_else(|| {
+    parse_remote_terminal_id(remote_id).ok_or_else(|| {
         RemoteAttachError::BadRequest(format!(
-            "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal> or <name>@<host>)"
+            "invalid remote terminal id '{remote_id}' (expected <host>/<ns>/<terminal>)"
         ))
     })
 }
 
 fn default_title_for_remote_id(id: &str) -> Option<String> {
-    match parse_remote_id(id)? {
-        RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
-        RemoteId::Terminal { host, ns, terminal } => {
-            if ns == "agents" {
-                if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty())
-                {
-                    return Some(format!("{agent_name}@{host}"));
-                }
-            }
-            Some(format!("{terminal}@{host}"))
+    let (host, ns, terminal) = parse_remote_terminal_id(id)?;
+    if ns == "agents" {
+        if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty()) {
+            return Some(format!("{agent_name}@{host}"));
         }
     }
+    Some(format!("{terminal}@{host}"))
 }
 
 fn resolve_extra_id_in(extras: &[ExtraNamespace], wall_id: &str) -> Option<(usize, String)> {

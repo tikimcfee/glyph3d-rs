@@ -1032,6 +1032,107 @@ impl WallStore {
         changed
     }
 
+    /// Atomically moves every persisted entry for `old_id` onto `new_id` (`positions`, `names`,
+    /// `attached`, `hidden`, `teamed`, `groups` including split-tree leaves, `fullscreen`,
+    /// `fullscreen_text`, and `agent_views`), preserving existing `new_id` entries if already
+    /// present and persisting once when anything changed.
+    ///
+    /// Used for idempotent in-place conversion of legacy local SSH panels (`t3` -> `<host>/<ns>/<session>`)
+    /// without losing layout position, group membership, custom name, or hidden state (A3).
+    pub fn rekey_terminal(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return false;
+        }
+        let mut changed = false;
+
+        if let Some(pos) = self.positions.remove(old_id) {
+            self.positions.entry(new_id.to_owned()).or_insert(pos);
+            changed = true;
+        }
+        if let Some(name) = self.names.remove(old_id) {
+            self.names.entry(new_id.to_owned()).or_insert(name);
+            changed = true;
+        }
+        if let Some(target) = self.attached.remove(old_id) {
+            self.attached.entry(new_id.to_owned()).or_insert(target);
+            changed = true;
+        }
+        if self.hidden.remove(old_id) {
+            self.hidden.insert(new_id.to_owned());
+            changed = true;
+        }
+        if !old_id.starts_with("team:") && self.teamed.remove(old_id) {
+            self.teamed.insert(new_id.to_owned());
+            changed = true;
+        }
+        if let Some(fs_text) = self.fullscreen_text.remove(old_id) {
+            self.fullscreen_text
+                .entry(new_id.to_owned())
+                .or_insert(fs_text);
+            changed = true;
+        }
+        if let Some(view) = self.agent_views.remove(old_id) {
+            self.agent_views.entry(new_id.to_owned()).or_insert(view);
+            changed = true;
+        }
+        if let Some(ref mut fs) = self.fullscreen {
+            if fs.id.as_deref() == Some(old_id) {
+                fs.id = Some(new_id.to_owned());
+                changed = true;
+            }
+            if let Some(ref mut saved) = fs.saved {
+                if let Some(pane) = saved.remove(old_id) {
+                    saved.entry(new_id.to_owned()).or_insert(pane);
+                    changed = true;
+                }
+            }
+        }
+        let mut empty_groups = Vec::new();
+        for (gid, group) in &mut self.groups {
+            let had_old = group.members.iter().any(|m| m == old_id);
+            let had_new = group.members.iter().any(|m| m == new_id);
+            if had_old {
+                if had_new {
+                    group.members.retain(|m| m != old_id);
+                } else {
+                    for m in &mut group.members {
+                        if m == old_id {
+                            *m = new_id.to_owned();
+                        }
+                    }
+                }
+                changed = true;
+            }
+            if let Some(ref mut sp) = group.split {
+                let leaves = split::leaves(&sp.tree);
+                if leaves.iter().any(|id| id == old_id) {
+                    if leaves.iter().any(|id| id == new_id) {
+                        if let Some(pruned) = split::remove(&sp.tree, old_id) {
+                            sp.tree = pruned;
+                        } else {
+                            group.split = None;
+                        }
+                    } else if rekey_split_node(&mut sp.tree, old_id, new_id) {
+                        // Leaf updated in place.
+                    }
+                    changed = true;
+                }
+            }
+            if group.members.is_empty() {
+                empty_groups.push(gid.clone());
+            }
+        }
+        for gid in empty_groups {
+            self.groups.remove(&gid);
+            changed = true;
+        }
+
+        if changed {
+            self.persist();
+        }
+        changed
+    }
+
     /// Every terminal id referenced by any persisted map (positions, names, attached targets,
     /// groups, fullscreen, agent views, etc.).
     pub fn known_terminal_ids(&self) -> BTreeSet<String> {
@@ -2191,5 +2292,177 @@ mod tests {
         let mut s = WallStore::with_storage(Box::new(BlockedStorage), "blocked");
         s.set_name("term-1", "ephemeral");
         assert_eq!(s.name("term-1"), Some("ephemeral"));
+    }
+
+    #[test]
+    fn rekey_terminal_moves_every_section_atomically_and_is_idempotent() {
+        let dir = ScratchDir::new("rekey");
+        let mut s = WallStore::open(&dir.0, "rekey-scope");
+        let old = "t3";
+        let new = "peer-a/agents/agent-lead";
+        let peer = "t4";
+
+        s.set_position(old, Point::new(12.5, -4.0));
+        s.set_name(old, "Lead");
+        s.set_attached(old, Some("lead@peer-a"));
+        s.set_hidden(old, true);
+        s.mark_teamed(&[old], None);
+        s.set_fullscreen_text(old, Some(18.0));
+        s.set_agent_view(
+            old,
+            Some(AgentViewState {
+                open: true,
+                side: AgentSide::Right,
+                session: "auto".into(),
+                filters: None,
+            }),
+        );
+        let mut saved = BTreeMap::new();
+        saved.insert(
+            old.to_owned(),
+            SavedCanvasPane {
+                x: 12.5,
+                y: -4.0,
+                cols: 100,
+                rows: 30,
+            },
+        );
+        s.set_fullscreen(Some(FullscreenState {
+            mode: Some(FullscreenMode::Group),
+            id: Some(old.to_owned()),
+            group_id: Some("g1".into()),
+            return_group: None,
+            solo_override: None,
+            canvas: None,
+            saved: Some(saved),
+            camera: CameraPose {
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+            line_px: 14.0,
+            entry_line_px: 14.0,
+            zoom_scale: None,
+        }));
+        s.set_group(
+            "g1",
+            WallGroup {
+                name: "Team".into(),
+                layout: GroupLayout::Split,
+                columns: 2,
+                gap: 1.0,
+                origin: Some(Point::new(0.0, 0.0)),
+                members: vec![old.to_owned(), peer.to_owned()],
+                split: Some(WallSplit {
+                    w: 100.0,
+                    h: 50.0,
+                    bars: true,
+                    tree: SplitNode::branch(
+                        crate::split::SplitDir::Row,
+                        0.5,
+                        SplitNode::leaf(old),
+                        SplitNode::leaf(peer),
+                    ),
+                }),
+                parent: None,
+                team: Some("lead@peer-a".into()),
+            },
+        );
+
+        assert!(s.rekey_terminal(old, new));
+        // Second call is an idempotent no-op.
+        assert!(!s.rekey_terminal(old, new));
+        assert!(!s.rekey_terminal(new, new));
+
+        let reloaded = WallStore::open(&dir.0, "rekey-scope");
+        assert_eq!(reloaded.position(old), None);
+        assert_eq!(reloaded.position(new), Some(Point::new(12.5, -4.0)));
+        assert_eq!(reloaded.name(old), None);
+        assert_eq!(reloaded.name(new), Some("Lead"));
+        assert_eq!(reloaded.attached(old), None);
+        assert_eq!(reloaded.attached(new), Some("lead@peer-a"));
+        assert!(!reloaded.hidden(old));
+        assert!(reloaded.hidden(new));
+        assert!(!reloaded.teamed(old));
+        assert!(reloaded.teamed(new));
+        assert_eq!(reloaded.fullscreen_text(old), None);
+        assert_eq!(reloaded.fullscreen_text(new), Some(18.0));
+        assert!(reloaded.agent_view(old).is_none());
+        assert!(reloaded.agent_view(new).is_some_and(|v| v.open));
+        let fs = reloaded.fullscreen().expect("fullscreen preserved");
+        assert_eq!(fs.id.as_deref(), Some(new));
+        assert!(fs.saved.as_ref().unwrap().contains_key(new));
+        assert!(!fs.saved.as_ref().unwrap().contains_key(old));
+        let g = reloaded.groups().get("g1").expect("group preserved");
+        assert_eq!(g.members, vec![new.to_owned(), peer.to_owned()]);
+        assert_eq!(
+            split::leaves(&g.split.as_ref().unwrap().tree),
+            vec![new.to_owned(), peer.to_owned()]
+        );
+    }
+
+    #[test]
+    fn rekey_terminal_deduplicates_when_canonical_key_already_exists() {
+        let dir = ScratchDir::new("rekey-dedup");
+        let mut s = WallStore::open(&dir.0, "dedup");
+        let old = "t5";
+        let new = "peer-a/agents/agent-a";
+        s.set_position(old, Point::new(1.0, 2.0));
+        s.set_position(new, Point::new(9.0, 10.0));
+        s.set_name(old, "OldName");
+        s.set_name(new, "NewName");
+        s.set_group(
+            "g1",
+            WallGroup {
+                name: "Team".into(),
+                layout: GroupLayout::Split,
+                columns: 2,
+                gap: 1.0,
+                origin: None,
+                members: vec![old.to_owned(), new.to_owned()],
+                split: Some(WallSplit {
+                    w: 100.0,
+                    h: 50.0,
+                    bars: true,
+                    tree: SplitNode::branch(
+                        crate::split::SplitDir::Row,
+                        0.5,
+                        SplitNode::leaf(old),
+                        SplitNode::leaf(new),
+                    ),
+                }),
+                parent: None,
+                team: None,
+            },
+        );
+
+        assert!(s.rekey_terminal(old, new));
+        assert_eq!(s.position(old), None);
+        assert_eq!(s.position(new), Some(Point::new(9.0, 10.0)));
+        assert_eq!(s.name(new), Some("NewName"));
+        let g = s.groups().get("g1").unwrap();
+        assert_eq!(g.members, vec![new.to_owned()]);
+        assert_eq!(
+            split::leaves(&g.split.as_ref().unwrap().tree),
+            vec![new.to_owned()]
+        );
+    }
+}
+
+fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
+    match node {
+        SplitNode::Leaf { id } => {
+            if id == old_id {
+                *id = new_id.to_owned();
+                true
+            } else {
+                false
+            }
+        }
+        SplitNode::Branch { a, b, .. } => {
+            let ca = rekey_split_node(a, old_id, new_id);
+            let cb = rekey_split_node(b, old_id, new_id);
+            ca || cb
+        }
     }
 }

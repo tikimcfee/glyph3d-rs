@@ -7091,11 +7091,13 @@ fn a_late_resize_answer_does_not_undo_a_newer_ask() {
         "leaving asks for the canvas size again: {asked:?}"
     );
     assert_eq!(asked[1], canvas);
-    // The answers arrive late, in order: the first is stale, the second stands.
+    // The answers arrive late, in order: the stale fullscreen answer updates read-only PTY only
+    // without touching the durable or visual canvas box; the second confirms canvas size.
     let (id, c, r) = held[0].clone();
     h.wall.terminal_resized(&id, c, r);
     let t = h.wall.terminal(&t1).expect("t1");
-    assert_eq!((t.cols, t.rows), canvas, "the stale answer is not taken");
+    assert_eq!(t.durable_size(), canvas, "the stale answer does not change durable size");
+    assert_eq!(t.box_size(), canvas, "the stale answer does not change canvas box");
     let (id, c, r) = held[1].clone();
     h.wall.terminal_resized(&id, c, r);
     let t = h.wall.terminal(&t1).expect("t1");
@@ -8912,9 +8914,10 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
         "remote agent attach should emit AttachTerminal with fallback argv: {agent_effs:?}"
     );
 
-    // Shorthand `<name>@<host>` validation & deduplication (`t152`):
-    // 1. Flag-like or dotted names are rejected at the command boundary.
+    // Raw `<name>@<host>` shorthand is rejected as a panel id by `terminal.attach`;
+    // `wall.attach <name>@<host>` resolves to canonical `<host>/agents/agent-<name>`.
     for bad in [
+        "coder@peer-a",
         "--clear@peer-a",
         "-x@peer-a",
         "_foo@peer-a",
@@ -8924,21 +8927,19 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
         let rep = h.wall.attach_terminal(bad);
         assert!(
             rep.is_err(),
-            "expected {bad:?} to be rejected: {}",
+            "expected {bad:?} to be rejected by terminal.attach: {}",
             rep.text
         );
     }
-    // 2. Mounting `"coder@peer-a"` via `terminal.attach` deduplicates against both
-    //    `wall.attach coder@peer-a` and `terminal.attach peer-a/agents/agent-coder`.
-    let short_ok = h.wall.attach_terminal("coder@peer-a");
+    let canon_ok = h.wall.attach_terminal("peer-a/agents/agent-coder");
     assert!(
-        !short_ok.is_err(),
-        "terminal.attach coder@peer-a failed: {}",
-        short_ok.text
+        !canon_ok.is_err(),
+        "terminal.attach peer-a/agents/agent-coder failed: {}",
+        canon_ok.text
     );
     h.wall.drain_effects();
     h.wall
-        .terminal_appeared(TerminalAppeared::new("coder@peer-a", 80, 24));
+        .terminal_appeared(TerminalAppeared::new("peer-a/agents/agent-coder", 80, 24));
     h.wall.drain_effects();
 
     let via_wall = h.wall.run("wall.attach coder@peer-a");
@@ -8952,9 +8953,9 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
             .drain_effects()
             .iter()
             .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
-        "wall.attach coder@peer-a must focus mounted shorthand panel instead of opening a duplicate"
+        "wall.attach coder@peer-a must focus mounted canonical panel instead of opening a duplicate"
     );
-    assert_eq!(h.wall.focused_id(), Some("coder@peer-a"));
+    assert_eq!(h.wall.focused_id(), Some("peer-a/agents/agent-coder"));
 
     let via_canon = h.wall.attach_terminal("peer-a/agents/agent-coder");
     assert!(!via_canon.is_err());
@@ -8963,23 +8964,22 @@ fn remote_plain_shell_attach_dedup_sidebar_and_reusable_path() {
             .drain_effects()
             .iter()
             .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
-        "terminal.attach canonical id must focus mounted shorthand panel instead of opening a duplicate"
+        "terminal.attach canonical id must focus mounted canonical panel instead of opening a duplicate"
     );
-    assert_eq!(h.wall.focused_id(), Some("coder@peer-a"));
+    assert_eq!(h.wall.focused_id(), Some("peer-a/agents/agent-coder"));
 
-    // 3. Reverse direction: mounting canonical `"peer-b/agents/agent-lead"` deduplicates against
-    //    `terminal.attach lead@peer-b`.
+    // 3. Mounting canonical `"peer-b/agents/agent-lead"` deduplicates against `wall.attach lead@peer-b`.
     h.wall
         .terminal_appeared(TerminalAppeared::new("peer-b/agents/agent-lead", 80, 24));
     h.wall.drain_effects();
-    let via_short = h.wall.attach_terminal("lead@peer-b");
-    assert!(!via_short.is_err());
+    let via_wall_lead = h.wall.run("wall.attach lead@peer-b");
+    assert!(!via_wall_lead.is_err());
     assert!(
         !h.wall
             .drain_effects()
             .iter()
             .any(|e| matches!(e, WallEffect::AttachTerminal { .. })),
-        "terminal.attach shorthand id must focus mounted canonical panel instead of opening a duplicate"
+        "wall.attach lead@peer-b must focus mounted canonical panel instead of opening a duplicate"
     );
     assert_eq!(h.wall.focused_id(), Some("peer-b/agents/agent-lead"));
 
@@ -9186,17 +9186,17 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
 
 #[test]
 fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     let t1 = "gx-alpha";
     let t2 = "t2";
     h.wall
-        .terminal_appeared(TerminalAppeared::new(t1, 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(t1, 80, 24).with_role(Role::Attach));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(PanelRole::Own));
+        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(Role::Own));
     h.wall.drain_effects();
-    assert_eq!(h.wall.model().terminal(t1).unwrap().role, PanelRole::Attach);
+    assert_eq!(h.wall.model().terminal(t1).unwrap().role, Role::Attach);
 
     // 1. Explicit `terminal.resize` emits TakeTerminal (seamless `if_vacant: true` when vacant),
     //    and NEVER mutates `t1.cols`/`t1.rows` before `termd` confirms via `terminal_resized`.
@@ -9308,7 +9308,7 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
     );
 
     // 5. Once `termd` confirms `EVENT role(own)` + `EVENT size(120, 40)`, wall-core follows it.
-    assert!(h.wall.terminal_role(t1, PanelRole::Own));
+    assert!(h.wall.terminal_role(t1, Role::Own));
     h.wall.terminal_resized(t1, 120, 40);
     assert_eq!(
         (
@@ -9317,12 +9317,12 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
         ),
         (120, 40)
     );
-    assert_eq!(h.wall.model().terminal(t1).unwrap().role, PanelRole::Own);
+    assert_eq!(h.wall.model().terminal(t1).unwrap().role, Role::Own);
 
     // 6. Watch-only panels never emit ResizeTerminal at all.
     let w1 = "peer-a/rs-wall/watch1";
     h.wall
-        .terminal_appeared(TerminalAppeared::new(w1, 80, 24).with_role(PanelRole::Watch));
+        .terminal_appeared(TerminalAppeared::new(w1, 80, 24).with_role(Role::Watch));
     h.wall.drain_effects();
     let _ = h.wall.run(format!("terminal.resize {w1} 100 30"));
     let watch_effs = h.wall.drain_effects();
@@ -9336,15 +9336,15 @@ fn non_owner_attach_panel_never_drifts_and_follows_confirmed_termd_size() {
 
 #[test]
 fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     // 1. Build a split group holding `t1` (Own) and `gx-agent` (Attach), then persist its store.
     let storage = SharedStorage::default();
     let mut h1 = Harness::with_storage(storage.clone(), "split-attach", WallOptions::default());
     h1.wall
-        .terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_role(PanelRole::Own));
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_role(Role::Own));
     h1.wall
-        .terminal_appeared(TerminalAppeared::new("gx-agent", 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new("gx-agent", 80, 24).with_role(Role::Attach));
     h1.wall.drain_effects();
     let reply = h1.wall.run("wall.group t1 gx-agent");
     assert!(!reply.is_err(), "{}", reply.text);
@@ -9366,9 +9366,9 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
     let wall = &mut h2.wall;
     wall.set_viewport(1400.0, 900.0, 1.0);
     wall.set_live_terminals(&["t1", "gx-agent"]);
-    wall.terminal_appeared(TerminalAppeared::adopted("t1", 80, 24).with_role(PanelRole::Own));
+    wall.terminal_appeared(TerminalAppeared::adopted("t1", 80, 24).with_role(Role::Own));
     wall.terminal_appeared(
-        TerminalAppeared::adopted("gx-agent", 90, 28).with_role(PanelRole::Attach),
+        TerminalAppeared::adopted("gx-agent", 90, 28).with_role(Role::Attach),
     );
     let boot_effs = wall.drain_effects();
     assert!(
@@ -9448,7 +9448,7 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
 
 #[test]
 fn confirmed_take_resize_updates_durable_size_and_undo_history() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
     use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
 
     struct RecordedUndo {
@@ -9494,7 +9494,7 @@ fn confirmed_take_resize_updates_durable_size_and_undo_history() {
         .set_history(Box::new(RecordedUndo { steps: Vec::new() }));
     let id = "gx-alpha";
     h.wall
-        .terminal_appeared(TerminalAppeared::new(id, 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(id, 80, 24).with_role(Role::Attach));
     h.wall.drain_effects();
 
     // User asks to resize Attach panel: no premature undo step before termd confirms take+resize.
@@ -9508,7 +9508,7 @@ fn confirmed_take_resize_updates_durable_size_and_undo_history() {
     );
 
     // termd confirms ownership (`Role::Own`) + confirmed size (`110x34`).
-    assert!(h.wall.terminal_role(id, PanelRole::Own));
+    assert!(h.wall.terminal_role(id, Role::Own));
     h.wall.terminal_resized(id, 110, 34);
     h.wall.drain_effects();
     assert_eq!(
@@ -9539,7 +9539,7 @@ fn confirmed_take_resize_updates_durable_size_and_undo_history() {
 
 #[test]
 fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     h.wall.set_bus_snapshot(
@@ -9577,7 +9577,7 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
 
     // Now deliver the remote panel: it must receive its own `open_agent_view` metadata!
     h.wall.terminal_appeared(
-        TerminalAppeared::new("host-b/agents/agent-worker", 80, 24).with_role(PanelRole::Attach),
+        TerminalAppeared::new("host-b/agents/agent-worker", 80, 24).with_role(Role::Attach),
     );
     assert!(
         h.wall
@@ -9603,7 +9603,7 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
 
 #[test]
 fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group() {
-    use wall_core::conn::{PanelConnState, PanelExitInfo, PanelRole};
+    use wall_core::conn::{PanelConnState, PanelExitInfo, Role};
 
     let mut h = Harness::new();
     assert!(h.wall.config().agent_teams);
@@ -9647,12 +9647,12 @@ fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group()
     );
 
     h.wall
-        .terminal_appeared(TerminalAppeared::new(lead_id, 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(lead_id, 80, 24).with_role(Role::Attach));
     h.wall.terminal_appeared(
-        TerminalAppeared::new(remote_sub_id, 80, 24).with_role(PanelRole::Attach),
+        TerminalAppeared::new(remote_sub_id, 80, 24).with_role(Role::Attach),
     );
     h.wall.terminal_appeared(
-        TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(PanelRole::Attach),
+        TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(Role::Attach),
     );
     h.wall.drain_effects();
 
@@ -9786,68 +9786,77 @@ fn wall_list_and_panel_snapshot_expose_termd_generation_and_live_upgrade_notice(
 }
 
 #[test]
-fn take_resize_answer_three_way_and_clear_on_reject_or_demotion() {
-    use wall_core::conn::{PanelOwnerInfo, PanelRole, ResizeRejectReason};
+fn read_only_pty_resize_previews_box_confirms_durable_and_snaps_on_reject_or_demotion() {
+    use wall_core::conn::{OwnerInfo, ResizeRejectReason, Role};
 
     let mut h = Harness::new();
     let tid = "t1";
     h.wall.terminal_appeared(TerminalAppeared::new(tid, 80, 24));
     h.wall.drain_effects();
 
-    // Two canvas asks in flight: older answer is ignored (StaleAsk), foreign size updates PTY
-    // only while preserving durable size (Unsolicited), newest rounded answer confirms durable
-    // size (MatchedNewest).
+    // Two canvas asks in flight: `box_size` previews immediately (`fit_ratio()`), while live PTY
+    // and durable sizes stay read-only at `(80, 24)` until `termd` confirms the latest ask.
     let _ = h.wall.run("terminal.resize t1 100 30");
     let _ = h.wall.run("terminal.resize t1 110 34");
     h.wall.drain_effects();
+    let mid = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(mid.pty_size(), (80, 24));
+    assert_eq!(mid.durable_size(), (80, 24));
+    assert_eq!(mid.box_size(), (110, 34));
+
+    // Intermediate answer (100x30) updates live PTY only; box stays at preview (110x34) and
+    // durable stays at (80x24).
     h.wall.terminal_resized(tid, 100, 30);
-    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (110, 34));
-    assert_eq!(h.wall.model().pending_resize(tid), Some((110, 34)));
+    let after_inter = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_inter.pty_size(), (100, 30));
+    assert_eq!(after_inter.durable_size(), (80, 24));
+    assert_eq!(after_inter.box_size(), (110, 34));
 
+    // Foreign size (48x28) updates live PTY only while preserving durable size.
     h.wall.terminal_resized(tid, 48, 28);
-    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (48, 28));
-    assert_eq!(
-        h.wall.model().terminal(tid).unwrap().durable_size(),
-        (110, 34)
-    );
-    assert_eq!(h.wall.model().pending_resize(tid), Some((110, 34)));
+    let after_foreign = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_foreign.pty_size(), (48, 28));
+    assert_eq!(after_foreign.durable_size(), (80, 24));
 
+    // Rounded newest answer (109x34) confirms durable + box size cleanly.
     h.wall.terminal_resized(tid, 109, 34);
-    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
-    assert_eq!(
-        h.wall.model().terminal(tid).unwrap().durable_size(),
-        (109, 34)
-    );
-    assert_eq!(h.wall.model().pending_resize(tid), None);
+    let confirmed = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(confirmed.pty_size(), (109, 34));
+    assert_eq!(confirmed.durable_size(), (109, 34));
+    assert_eq!(confirmed.box_size(), (109, 34));
 
-    // `not_owner` / `too_large` / `owned` rejection immediately clears pending resize_asks.
+    // `not_owner` / `too_large` / `owned` rejection snaps preview `box_size` back to confirmed
+    // durable size (`109x34`) without ever touching live PTY size.
     for reason in [
         ResizeRejectReason::NotOwner,
         ResizeRejectReason::TooLarge,
-        ResizeRejectReason::Owned(Some(PanelOwnerInfo {
+        ResizeRejectReason::Owned(Some(OwnerInfo {
             conn: 7,
-            client: "rmuxai-input/handset".into(),
+            client: "handset".into(),
             transient: true,
         })),
     ] {
         let _ = h.wall.run("terminal.resize t1 120 36");
         h.wall.drain_effects();
-        assert_eq!(h.wall.model().pending_resize(tid), Some((120, 36)));
+        assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (120, 36));
+        assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
         assert!(h.wall.terminal_resize_rejected(tid, reason));
-        assert_eq!(h.wall.model().pending_resize(tid), None);
+        assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (109, 34));
+        assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
     }
 
-    // Demoting role away from Own also clears pending resize_asks immediately.
+    // Demoting role away from Own snaps preview `box_size` back to confirmed durable size.
     let _ = h.wall.run("terminal.resize t1 130 38");
     h.wall.drain_effects();
-    assert_eq!(h.wall.model().pending_resize(tid), Some((130, 38)));
-    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
-    assert_eq!(h.wall.model().pending_resize(tid), None);
+    assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (130, 38));
+    assert!(h.wall.terminal_role(tid, Role::Attach));
+    assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (109, 34));
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
 }
 
 #[test]
 fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_badge() {
-    use wall_core::conn::{PanelOwnerInfo, PanelRole};
+    use wall_core::conn::{OwnerInfo, Role};
     use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
 
     #[derive(Clone, Default)]
@@ -9898,12 +9907,12 @@ fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_bad
     let hist_len_before = hist.steps.lock().unwrap().len();
 
     // Another device (handset) takes transient ownership at 48x28.
-    let handset = PanelOwnerInfo {
+    let handset = OwnerInfo {
         conn: 9,
-        client: "rmuxai-input/handset".into(),
+        client: "handset".into(),
         transient: true,
     };
-    assert!(h.wall.terminal_role(t1, PanelRole::Attach));
+    assert!(h.wall.terminal_role(t1, Role::Attach));
     assert!(h.wall.terminal_owner(t1, Some(handset.clone())));
     h.wall.terminal_resized(t1, 48, 28);
     let effs = h.wall.drain_effects();
@@ -9973,7 +9982,7 @@ fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_bad
         bar_shared.owner_badge.as_ref().map(|b| b.text.as_str()),
         Some("48×28 · shared")
     );
-    assert!(h.wall.terminal_role(t1, PanelRole::Watch));
+    assert!(h.wall.terminal_role(t1, Role::Watch));
     let bar_watch = h
         .frame()
         .title_bars
@@ -9983,7 +9992,7 @@ fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_bad
     assert!(!bar_watch.owner_badge.as_ref().unwrap().can_take);
 
     // Returning to Own and restoring durable size clears the badge and restores fit_ratio=1.0.
-    assert!(h.wall.terminal_role(t1, PanelRole::Own));
+    assert!(h.wall.terminal_role(t1, Role::Own));
     h.wall.terminal_resized(t1, durable_cols, durable_rows);
     let frame_back = h.frame();
     let tf_back = frame_back.terminals.iter().find(|t| t.id == t1).unwrap();
@@ -10000,7 +10009,7 @@ fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_bad
 #[test]
 fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
     use term_cells::{Cell, Modes, MouseTracking, Screen};
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     struct LinkedScreenLookup {
         id: String,
@@ -10031,7 +10040,7 @@ fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
     let mut h = Harness::new();
     let tid = "peer-a/rs-wall/t1";
     h.wall
-        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(Role::Attach));
     h.wall.terminal_resized(tid, 48, 28);
     h.wall.run(format!("wall.frame {tid}"));
     h.wall.tick(1.0, 100.0);
@@ -10182,7 +10191,7 @@ fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
     // 5. Larger foreign PTY scaled down (`fit_ratio < 1.0`): 160x48 inside 80x24 box.
     let t2 = "peer-a/rs-wall/t2";
     h.wall
-        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(t2, 80, 24).with_role(Role::Attach));
     h.wall.terminal_resized(t2, 160, 48);
     let e2 = h.wall.model().terminal(t2).unwrap();
     assert!((e2.fit_ratio() - 0.5).abs() < 1e-9);
@@ -10196,18 +10205,18 @@ fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
 
 #[test]
 fn take_release_verbs_and_symmetric_two_step_border_drag_confirm() {
-    use wall_core::conn::{PanelOwnerInfo, PanelRole};
+    use wall_core::conn::{OwnerInfo, Role};
 
     let mut h = Harness::new();
     let tid = "peer-a/rs-wall/t1";
-    let handset = PanelOwnerInfo {
+    let handset = OwnerInfo {
         conn: 4,
-        client: "rmuxai-input/handset".into(),
+        client: "handset".into(),
         transient: true,
     };
 
     h.wall
-        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(Role::Attach));
     // Foreign take shrunk PTY to 48x28 while durable box stays 127x40.
     h.wall.terminal_resized(tid, 48, 28);
     h.wall.run(format!("wall.frame {tid}"));
@@ -10366,7 +10375,7 @@ fn take_release_verbs_and_symmetric_two_step_border_drag_confirm() {
     );
 
     //    - Daemon confirms Role::Own + EVENT size(drag_cols, drag_rows): durable & pty sync!
-    assert!(h.wall.terminal_role(tid, PanelRole::Own));
+    assert!(h.wall.terminal_role(tid, Role::Own));
     h.wall.terminal_resized(tid, drag_cols, drag_rows);
     let owned = h.wall.model().terminal(tid).unwrap();
     assert_eq!(owned.durable_size(), (drag_cols, drag_rows));
@@ -10385,7 +10394,7 @@ fn take_release_verbs_and_symmetric_two_step_border_drag_confirm() {
         "terminal.release on Own panel must emit ReleaseTerminal: {rel_effs:?}"
     );
     assert!(h.wall.model().terminal(tid).is_some());
-    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    assert!(h.wall.terminal_role(tid, Role::Attach));
     h.wall.drain_effects();
     let rel_again = h.wall.run(format!("terminal.release {tid}"));
     assert!(!rel_again.is_err(), "{}", rel_again.text);
@@ -10400,7 +10409,7 @@ fn take_release_verbs_and_symmetric_two_step_border_drag_confirm() {
 
 #[test]
 fn fullscreen_exit_after_mid_fullscreen_demotion_restores_durable_box_without_stealing_pty() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     let tid = "t1";
@@ -10429,7 +10438,7 @@ fn fullscreen_exit_after_mid_fullscreen_demotion_restores_durable_box_without_st
     );
 
     // Mid-fullscreen, another device takes ownership at 48x28.
-    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    assert!(h.wall.terminal_role(tid, Role::Attach));
     h.wall.terminal_resized(tid, 48, 28);
     h.wall.drain_effects();
     assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (48, 28));
@@ -10458,7 +10467,7 @@ fn fullscreen_exit_after_mid_fullscreen_demotion_restores_durable_box_without_st
 #[test]
 fn no_size_change_take_never_leaves_stale_pending_take_resize_for_fullscreen() {
     use std::sync::{Arc, Mutex};
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
     use wall_core::history::{Actor, HistoryEntry, LayoutHistory, LayoutProjection, Undone};
 
     #[derive(Clone, Default)]
@@ -10498,7 +10507,7 @@ fn no_size_change_take_never_leaves_stale_pending_take_resize_for_fullscreen() {
     let tid = "t1";
     // Attach panel already at its durable size 127x40.
     h.wall
-        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(tid, 127, 40).with_role(Role::Attach));
     h.wall.drain_effects();
 
     // User clicks Take (`terminal.take t1 --force`). Because PTY is already 127x40, termd emits
@@ -10506,7 +10515,7 @@ fn no_size_change_take_never_leaves_stale_pending_take_resize_for_fullscreen() {
     let reply = h.wall.take_terminal(tid, true);
     assert!(!reply.is_err(), "{}", reply.text);
     h.wall.drain_effects();
-    assert!(h.wall.terminal_role(tid, PanelRole::Own));
+    assert!(h.wall.terminal_role(tid, Role::Own));
 
     let steps_before = hist.steps.lock().unwrap().len();
     // Enter fullscreen (emits fullscreen refit) and answer with its cols/rows, then exit
@@ -10557,16 +10566,18 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
         .terminal_appeared(TerminalAppeared::new("t1", 80, 24));
     h.wall.drain_effects();
 
-    // 1. `set_geometry_preserving_panels` mutates optimistically via `push_effect`, and refusal
-    //    rolls back all of `pty`, `durable`, and `box_size` to (80, 24).
+    // 1. `set_geometry_preserving_panels` previews `box_size` via `push_effect` while keeping
+    //    `pty` and `durable` read-only; refusal snaps `box_size` cleanly back to (80, 24).
     let old_geom = h.wall.model().geometry();
     let bigger = CellGeometry {
         stride: Point::new(old_geom.stride.x * 2.0, old_geom.stride.y * 2.0),
         ..old_geom
     };
     h.wall.set_geometry_preserving_panels(bigger);
-    let opt = h.wall.model().terminal("t1").unwrap().durable_size();
-    assert_ne!(opt, (80, 24));
+    let preview = h.wall.model().terminal("t1").unwrap();
+    assert_ne!(preview.box_size(), (80, 24));
+    assert_eq!(preview.pty_size(), (80, 24));
+    assert_eq!(preview.durable_size(), (80, 24));
     h.wall.drain_effects();
 
     assert!(h
@@ -10577,12 +10588,13 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
     assert_eq!(after_geom.durable_size(), (80, 24));
     assert_eq!(after_geom.box_size(), (80, 24));
 
-    // 2. `push_fullscreen_resize` records rollback too: refusal restores pre-ask `pty` and `box`
-    //    while keeping `durable` intact.
+    // 2. `push_fullscreen_resize` previews `box_size` while keeping `pty` and `durable` read-only;
+    //    refusal snaps `box_size` back to durable (80, 24).
     let fs_on = h.wall.run("wall.fullscreen on t1");
     assert!(!fs_on.is_err(), "{}", fs_on.text);
     h.wall.drain_effects();
     assert_ne!(h.wall.model().terminal("t1").unwrap().box_size(), (80, 24));
+    assert_eq!(h.wall.model().terminal("t1").unwrap().pty_size(), (80, 24));
     assert!(h
         .wall
         .terminal_resize_rejected("t1", ResizeRejectReason::NotOwner));
@@ -10593,8 +10605,8 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
     let _ = h.wall.run("wall.fullscreen off");
     h.wall.drain_effects();
 
-    // 3. `relayout_group` (split pane) records rollback before optimistic resize: refusal restores
-    //    pre-split size.
+    // 3. Split pane layout previews `box_size` while keeping `pty` read-only; refusal snaps
+    //    `box_size` cleanly back to confirmed durable (80, 24).
     let split = h.wall.run("wall.split right t1");
     assert!(!split.is_err(), "{}", split.text);
     h.wall.drain_effects();
@@ -10607,7 +10619,8 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
             .any(|e| matches!(e, WallEffect::ResizeTerminal { id, .. } if id == "t1")),
         "split should emit ResizeTerminal for t1: {split_effs:?}"
     );
-    assert_ne!(h.wall.model().terminal("t1").unwrap().pty_size(), (80, 24));
+    assert_ne!(h.wall.model().terminal("t1").unwrap().box_size(), (80, 24));
+    assert_eq!(h.wall.model().terminal("t1").unwrap().pty_size(), (80, 24));
     assert!(h
         .wall
         .terminal_resize_rejected("t1", ResizeRejectReason::TooLarge));
@@ -10618,8 +10631,8 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
 }
 
 #[test]
-fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
-    use wall_core::conn::{PanelConnState, PanelRole, ReconnectReason};
+fn leaving_live_mid_resize_snaps_preview_and_defers_for_reconnect_without_drift() {
+    use wall_core::conn::{PanelConnState, ReconnectReason, Role};
 
     let mut h = Harness::new();
     let tid = "t1";
@@ -10627,13 +10640,14 @@ fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
         .terminal_appeared(TerminalAppeared::new(tid, 100, 30));
     h.wall.drain_effects();
 
-    // User resizes Own panel from 100x30 -> 120x40 (optimistic mutation + resize_asks).
+    // User resizes Own panel from 100x30 -> 120x40 (`box_size` previews; PTY stays read-only).
     let r = h.wall.run("terminal.resize t1 120 40");
     assert!(!r.is_err(), "{}", r.text);
     h.wall.drain_effects();
-    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (120, 40));
+    assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (100, 30));
+    assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (120, 40));
 
-    // Connection drops before termd answers -> rolls back to 100x30 and queues deferred 120x40.
+    // Connection drops before termd answers -> snaps preview box to 100x30 and queues deferred 120x40.
     assert!(h.wall.terminal_conn_state(
         tid,
         PanelConnState::Reconnecting {
@@ -10645,7 +10659,6 @@ fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
     assert_eq!(disconnected.pty_size(), (100, 30));
     assert_eq!(disconnected.durable_size(), (100, 30));
     assert_eq!(disconnected.box_size(), (100, 30));
-    assert_eq!(h.wall.model().pending_resize(tid), None);
 
     // Case A: returns to Live still as Own -> re-emits ResizeTerminal(120, 40) cleanly!
     h.wall.drain_effects();
@@ -10684,7 +10697,7 @@ fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
             host: None,
         }
     ));
-    assert!(h.wall.terminal_role(tid, PanelRole::Attach));
+    assert!(h.wall.terminal_role(tid, Role::Attach));
     h.wall.drain_effects();
     assert!(h.wall.terminal_conn_state(
         tid,
@@ -10708,7 +10721,7 @@ fn leaving_live_mid_resize_rolls_back_and_defers_for_reconnect_without_drift() {
 
 #[test]
 fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
     use wall_core::input::{KeyEvent, Mods};
     use wall_core::model::WallEffect;
     use wall_core::wall::screen_lookup;
@@ -10720,7 +10733,7 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
 
     // Transition live Own -> Watch: typing, paste chord, paste/drop delivery, and take/resize
     // must emit ZERO PTY input effects, while scrollback view and refresh/repaint still work.
-    assert!(h.wall.terminal_role(&tid, PanelRole::Watch));
+    assert!(h.wall.terminal_role(&tid, Role::Watch));
     h.wall.drain_effects();
 
     let key_a = KeyEvent {
@@ -10863,7 +10876,7 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
 
     // Transition Watch -> Attach (input returns): key, paste, alt-screen scroll, and mouse
     // reporting all flow again.
-    assert!(h.wall.terminal_role(&tid, PanelRole::Attach));
+    assert!(h.wall.terminal_role(&tid, Role::Attach));
     h.wall.drain_effects();
     let _ = h.wall.key(&key_a, &empty_screens);
     h.wall.paste("resumed-paste");
@@ -10902,14 +10915,14 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
 
     // Own -> Watch during an in-flight user resize clears any pending rollback record so a later
     // Watch -> Attach + resize rejection never surfaces a stale confirm card.
-    assert!(h.wall.terminal_role(&tid, PanelRole::Own));
+    assert!(h.wall.terminal_role(&tid, Role::Own));
     h.wall.drain_effects();
     assert!(!h.wall.run(format!("terminal.resize {tid} 120 35")).is_err());
-    assert!(h.wall.terminal_role(&tid, PanelRole::Watch));
-    assert!(h.wall.terminal_role(&tid, PanelRole::Attach));
+    assert!(h.wall.terminal_role(&tid, Role::Watch));
+    assert!(h.wall.terminal_role(&tid, Role::Attach));
     h.wall.terminal_owner(
         &tid,
-        Some(wall_core::conn::PanelOwnerInfo {
+        Some(wall_core::conn::OwnerInfo {
             conn: 2,
             client: "handset".into(),
             transient: false,
@@ -11013,7 +11026,7 @@ fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
 
 #[test]
 fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or_take() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     assert!(h.wall.config().agent_teams);
@@ -11025,7 +11038,7 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
         let id = format!("gx-{name}");
         h.screens.insert(id.clone(), Screen::new(80, 24));
         h.wall
-            .terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_role(PanelRole::Attach));
+            .terminal_appeared(TerminalAppeared::new(&id, 80, 24).with_role(Role::Attach));
         h.wall.drain_effects();
         id
     };
@@ -11098,7 +11111,7 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
     let att = "gx-split-attach";
     h.screens.insert(att.to_owned(), Screen::new(100, 30));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(Role::Attach));
     h.wall.drain_effects();
     h.run_ok(&format!("wall.group {own}"));
     let sgid = h.wall.groups().group_of(&own).expect("split seed");
@@ -11246,7 +11259,7 @@ fn boot_restore_adopted_tile_group_keeps_rect_until_all_siblings_adopt() {
 
 #[test]
 fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
@@ -11256,7 +11269,7 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
     let att = "gx-font-attach";
     h.screens.insert(att.to_owned(), Screen::new(80, 24));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(att, 80, 24).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(att, 80, 24).with_role(Role::Attach));
     h.wall.drain_effects();
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.groups().group_of(&t1).expect("outer gid");
@@ -11483,7 +11496,7 @@ fn group_header_drag_and_frame_resize_snap_drawn_frame_rect_to_grid() {
 
 #[test]
 fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non_owner() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
@@ -11491,7 +11504,7 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
     let att = "gx-fs-attach";
     h.screens.insert(att.to_owned(), Screen::new(100, 30));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(Role::Attach));
     h.wall.drain_effects();
 
     h.run_ok(&format!("wall.group {own}"));
@@ -11542,7 +11555,7 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
     let solo = "gx-fs-solo";
     h.screens.insert(solo.to_owned(), Screen::new(100, 30));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(solo, 100, 30).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(solo, 100, 30).with_role(Role::Attach));
     h.run_ok(&format!("wall.fullscreen on {solo}"));
     assert!(h.wall.fullscreen().active());
     h.run_ok("wall.fullscreen off");
@@ -11554,7 +11567,7 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
 
 #[test]
 fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
-    use wall_core::conn::PanelRole;
+    use wall_core::conn::Role;
 
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
@@ -11564,7 +11577,7 @@ fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
     let att = "gx-transfer-attach";
     h.screens.insert(att.to_owned(), Screen::new(100, 30));
     h.wall
-        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(PanelRole::Attach));
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(Role::Attach));
     h.wall.drain_effects();
     let durable_w = h.wall.terminal_rect(att).unwrap().width();
 

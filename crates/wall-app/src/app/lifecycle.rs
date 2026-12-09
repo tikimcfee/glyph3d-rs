@@ -616,7 +616,7 @@ impl App {
                         w.store()
                             .known_terminal_ids()
                             .into_iter()
-                            .filter(|id| wall_core::conn::is_remote_id(id))
+                            .filter(|id| wall_core::conn::is_remote_terminal_id(id))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -658,7 +658,7 @@ impl App {
                                 "mounting saved remote terminal {remote_id} as Lost on restore: {err}"
                             );
                             let mut appeared = TerminalAppeared::adopted(remote_id.clone(), 80, 24)
-                                .with_role(wall_core::conn::PanelRole::Attach)
+                                .with_role(wall_core::conn::Role::Attach)
                                 .with_conn_state(restored_remote_failure_state(
                                     remote_id,
                                     &err,

@@ -30,6 +30,8 @@ exclude = ["experiments"]
 #   agent-manage = { path = "../rmuxai/crates/agent-manage" }
 agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031", default-features = false }
 agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031" }
+# Canonical g3d-termd wire protocol 1.10 crate (zero I/O, serde-only; g3d-termd main e09c492).
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e09c492fae82c517974ac4b19c28e8ac31234ccd" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning

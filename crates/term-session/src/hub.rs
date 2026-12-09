@@ -610,7 +610,7 @@ impl SessionHub {
         } else {
             // Mux subscribe while the remote host is offline omits cols/rows; start blank in
             // `Reconnecting(HostOffline)` with a safe placeholder grid until `EVENT link` + `REPAINT`.
-            let host = wall_core::conn::remote_id_host(id).map(str::to_owned);
+            let host = wall_core::conn::remote_terminal_host(id).map(str::to_owned);
             (
                 80,
                 24,

@@ -188,29 +188,27 @@ impl Gfx {
 }
 
 /// Maps a `term-session` subscription [`term_session::Role`] onto `wall-core`'s transport-free
-/// [`wall_core::conn::PanelRole`].
-pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn::PanelRole {
+/// [`wall_core::conn::Role`].
+pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn::Role {
     match role {
-        term_session::Role::Own => wall_core::conn::PanelRole::Own,
-        term_session::Role::Attach => wall_core::conn::PanelRole::Attach,
-        term_session::Role::Watch => wall_core::conn::PanelRole::Watch,
+        term_session::Role::Own => wall_core::conn::Role::Own,
+        term_session::Role::Attach => wall_core::conn::Role::Attach,
+        term_session::Role::Watch => wall_core::conn::Role::Watch,
     }
 }
 
-/// Maps a `term-session` [`term_session::OwnerInfo`] onto `wall-core`'s [`wall_core::conn::PanelOwnerInfo`].
-pub(super) fn map_panel_owner(owner: &term_session::OwnerInfo) -> wall_core::conn::PanelOwnerInfo {
-    wall_core::conn::PanelOwnerInfo {
+/// Maps a `term-session` [`term_session::OwnerInfo`] onto `wall-core`'s [`wall_core::conn::OwnerInfo`].
+pub(super) fn map_panel_owner(owner: &term_session::OwnerInfo) -> wall_core::conn::OwnerInfo {
+    wall_core::conn::OwnerInfo {
         conn: owner.conn,
         client: owner.client.clone(),
         transient: owner.transient,
     }
 }
 
-/// Maps a `term-session` [`term_session::WriterInfo`] onto `wall-core`'s [`wall_core::conn::PanelWriterInfo`].
-pub(super) fn map_panel_writer(
-    writer: &term_session::WriterInfo,
-) -> wall_core::conn::PanelWriterInfo {
-    wall_core::conn::PanelWriterInfo {
+/// Maps a `term-session` [`term_session::WriterInfo`] onto `wall-core`'s [`wall_core::conn::WriterInfo`].
+pub(super) fn map_panel_writer(writer: &term_session::WriterInfo) -> wall_core::conn::WriterInfo {
+    wall_core::conn::WriterInfo {
         conn: writer.conn,
         client: writer.client.clone(),
     }
@@ -240,7 +238,7 @@ pub(super) fn restored_local_exited_appeared(
     now_ms: u64,
 ) -> wall_core::wall::TerminalAppeared {
     let mut appeared = wall_core::wall::TerminalAppeared::adopted(id.to_owned(), 80, 24)
-        .with_role(wall_core::conn::PanelRole::Attach)
+        .with_role(wall_core::conn::Role::Attach)
         .with_conn_state(wall_core::conn::PanelConnState::Ended {
             exit: None,
             ended_at_ms: Some(now_ms),
@@ -262,7 +260,7 @@ pub(super) fn preserved_live_ids(
 ) -> Vec<String> {
     let mut out = base_live_ids.to_vec();
     for id in wall.store().known_terminal_ids() {
-        if (wall_core::conn::is_remote_id(&id) || is_local_agent_panel_id(&id))
+        if (wall_core::conn::is_remote_terminal_id(&id) || is_local_agent_panel_id(&id))
             && !out.iter().any(|existing| existing == &id)
         {
             out.push(id);
@@ -291,7 +289,7 @@ pub(super) fn restored_remote_failure_state(
     err: &term_session::RemoteAttachError,
     now_ms: u64,
 ) -> wall_core::conn::PanelConnState {
-    let host = wall_core::conn::remote_id_host(remote_id).map(str::to_owned);
+    let host = wall_core::conn::remote_terminal_host(remote_id).map(str::to_owned);
     match err {
         term_session::RemoteAttachError::NoTerminal(_) => wall_core::conn::PanelConnState::Ended {
             exit: None,

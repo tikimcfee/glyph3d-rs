@@ -1053,7 +1053,7 @@ pub fn build_sidebar(input: &SidebarInput) -> SidebarModel {
         let host = match (agent, t.attached.as_deref()) {
             (Some(a), _) => norm_host(&a.host),
             (None, Some(target)) => norm_host(target.split_once('@').map_or("", |(_, h)| h)),
-            (None, None) => crate::conn::remote_id_host(&t.id)
+            (None, None) => crate::conn::remote_terminal_host(&t.id)
                 .map(norm_host)
                 .unwrap_or_else(|| local_host.to_string()),
         };

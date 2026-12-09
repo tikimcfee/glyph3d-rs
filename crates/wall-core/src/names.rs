@@ -110,13 +110,16 @@ pub fn agent_of_terminal_id(id: &str) -> Option<String> {
     {
         return (!name.is_empty()).then(|| name.to_owned());
     }
-    match crate::conn::parse_remote_id(id)? {
-        crate::conn::RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
-        crate::conn::RemoteId::Terminal { host, ns, terminal } => (ns == "agents")
+    if let Some((host, ns, terminal)) = crate::conn::parse_remote_terminal_id(id) {
+        return (ns == "agents")
             .then(|| terminal.strip_prefix("agent-").filter(|s| !s.is_empty()))
             .flatten()
-            .map(|name| format!("{name}@{host}")),
+            .map(|name| format!("{name}@{host}"));
     }
+    if let Some((name, host)) = crate::conn::parse_legacy_remote_shorthand_id(id) {
+        return Some(format!("{name}@{host}"));
+    }
+    None
 }
 
 /// Resolve a terminal's display name (`TerminalWall.nameOf`): custom store
