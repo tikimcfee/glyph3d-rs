@@ -2137,14 +2137,24 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
     // No wait needed: termd publishes a terminal's subscriber stats before it sends the
     // subscribe reply (protocol 1.10, `owner.rs` `*_published`), and `adopt` above returned
     // on that reply, so this status read already lists `Sessions`' subscription. A missing
-    // subscriber here is a termd ordering regression, not a slow daemon.
+    // subscriber here is a termd ordering regression, not a slow daemon. Select it by role,
+    // not by index: the spawn handle dropped above unsubscribes asynchronously on another
+    // connection, so its `own` entry may still be listed beside Sessions' subscription.
     let ag_status = agents_hub.status().expect("agents status");
-    let sub_json = &ag_status["terminals"][0]["subscribers"][0];
+    let attach_subs: Vec<&serde_json::Value> = ag_status["terminals"][0]["subscribers"]
+        .as_array()
+        .map(|subs| {
+            subs.iter()
+                .filter(|s| s["role"].as_str() == Some("attach"))
+                .collect()
+        })
+        .unwrap_or_default();
     assert_eq!(
-        sub_json["role"].as_str(),
-        Some("attach"),
-        "adopted extra-namespace terminal must list Sessions' attach subscription: {ag_status}"
+        attach_subs.len(),
+        1,
+        "adopted extra-namespace terminal must list exactly Sessions' attach subscription: {ag_status}"
     );
+    let sub_json = attach_subs[0];
     assert_eq!(
         sub_json["flow"].as_str(),
         Some("lossy"),
