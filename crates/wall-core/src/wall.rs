@@ -523,6 +523,9 @@ pub struct TerminalFrame {
     pub hovered: bool,
     pub selected: bool,
     pub border: BorderState,
+    /// Live rmuxai status of the agent this terminal runs or is attached to, when the bus
+    /// snapshot has it; [`AgentStatus::shows_border`] picks the ones drawn as a border.
+    pub agent_status: Option<AgentStatus>,
     pub text_selection: Option<TextSelectionFrame>,
     /// Active link span under the pointer when the link-open modifier (`⌘` / `Ctrl`) is held.
     pub hovered_link: Option<HoveredLink>,
@@ -4413,6 +4416,7 @@ impl WallCore {
                         focused,
                         hovered,
                     },
+                    agent_status: title_meta.get(id).and_then(|meta| meta.2),
                     text_selection,
                     hovered_link: self
                         .hovered_link

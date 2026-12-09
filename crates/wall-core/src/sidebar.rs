@@ -101,6 +101,13 @@ impl AgentStatus {
             Self::Ended => "ended",
         }
     }
+
+    /// Whether a terminal's window wears this status as a coloured border on the wall: the
+    /// states worth seeing at a glance (working, blocked on a prompt, failed). Idle and the
+    /// rest keep the plain border; an unreachable host already shows in the title bar.
+    pub const fn shows_border(self) -> bool {
+        matches!(self, Self::Waiting | Self::Error | Self::Processing)
+    }
 }
 
 fn is_bus_name_segment(s: &str) -> bool {

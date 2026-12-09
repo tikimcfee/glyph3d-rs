@@ -3712,6 +3712,16 @@ fn frame_title_bar_and_map_label_expose_structured_agent_status() {
     assert_eq!(bar.text, "build-bot@local · waiting");
     assert_eq!(bar.attached_agent.as_deref(), Some("build-bot@local"));
     assert_eq!(bar.agent_status, Some(AgentStatus::Waiting));
+    // The terminal frame carries the same status for its border; the plain one has none.
+    let term_status = |f: &wall_core::wall::WallFrame, id: &str| {
+        f.terminals
+            .iter()
+            .find(|t| t.id == id)
+            .expect("terminal frame")
+            .agent_status
+    };
+    assert_eq!(term_status(&f1, &attached_id), Some(AgentStatus::Waiting));
+    assert_eq!(term_status(&f1, &plain), None);
 
     // Even when a custom name itself contains ` · `, `name` stays distinct from `agent_status`.
     h.run_ok(&format!("wall.rename {attached_id} \"job · waiting\""));
@@ -3749,6 +3759,11 @@ fn frame_title_bar_and_map_label_expose_structured_agent_status() {
     assert_eq!(ml_proc.name, "job · waiting");
     assert_eq!(ml_proc.text, "job · waiting · processing");
     assert_eq!(ml_proc.agent_status, Some(AgentStatus::Processing));
+    // Zoomed out, the window still carries its status for the border.
+    assert_eq!(
+        term_status(&f_proc, &attached_id),
+        Some(AgentStatus::Processing)
+    );
 }
 
 #[test]

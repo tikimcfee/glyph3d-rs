@@ -15,12 +15,12 @@ use super::camera::WallCamera;
 use super::chrome::{
     push_clip, push_conn_overlay, push_drop_preview, push_fullscreen_veil, push_graph_edge,
     push_group_frame, push_lasso, push_map_label, push_message_flight, push_notice,
-    push_resize_confirm_card, push_scrollback_indicator, push_selection_outline, push_team_chips,
-    push_tie_line, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, ClipDesc,
-    ConnOverlayDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle,
-    GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc,
-    NoticeKind, ResizeConfirmCardDesc, ScrollbackIndicatorDesc, SelectionOutlineDesc, TeamChipDesc,
-    TitleBarDesc,
+    push_resize_confirm_card, push_scrollback_indicator, push_selection_outline,
+    push_status_border, push_team_chips, push_tie_line, push_tie_mark, push_title_bar, ChromeFonts,
+    ChromeStyle, ChromeView, ClipDesc, ConnOverlayDesc, DropPreviewDesc, FullscreenVeilDesc,
+    GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry,
+    MessageFlightDesc, NoticeDesc, NoticeKind, ResizeConfirmCardDesc, ScrollbackIndicatorDesc,
+    SelectionOutlineDesc, StatusBorderDesc, TeamChipDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -482,6 +482,39 @@ pub fn describe_frame_chrome_full(
                 screen_rect: project_screen_rect(world_rect),
             });
         }
+    }
+
+    // 2a. Agent-status borders: a coloured band around each window (body and title strip)
+    //     whose agent is working, blocked on a prompt, or failed. Idle draws nothing.
+    let strip_by_id: HashMap<&str, WorldRect> = described
+        .title_bars
+        .iter()
+        .filter(|b| b.rect.height() > 0.0)
+        .map(|b| (b.terminal_id.as_str(), to_world_rect(b.rect)))
+        .collect();
+    let status_pad = style.status_border_px * view.safe_scale() / camera.zoom.max(1e-3);
+    for term in &described.terminals {
+        let Some(status) = term.agent_status.filter(|s| s.shows_border()) else {
+            continue;
+        };
+        let body_rect = to_world_rect(term.body_rect);
+        let window_rect = strip_by_id
+            .get(term.id.as_str())
+            .map_or(body_rect, |strip| body_rect.union(*strip));
+        if !window_rect.expand(status_pad).intersects(visible) {
+            continue;
+        }
+        push_status_border(
+            shapes,
+            &style,
+            view,
+            StatusBorderDesc {
+                window_rect,
+                status,
+                z: term.z as f32,
+                window_corner_radius_px: described.corner_radius as f32,
+            },
+        );
     }
 
     // 2b. Per-terminal cleared non-`Live` overlays / `[exited]` cards, or scrolled-back indicators
