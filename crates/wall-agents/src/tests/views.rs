@@ -385,7 +385,11 @@ fn sessions_slice_drops_when_agent_view_closes() {
     // One pump hands the worker the new demand; it handles demand before any bus note, so the
     // events below meet a model that no longer wants sessions.
     rig.pump();
-    rig.wait_feed("reads settled", |st| st.in_flight_reads == 0);
+    // Settled only once the worker has taken that demand (before, a 0 here is the open's).
+    let seq = rig.agents.control.0.lock().unwrap().demand_seq;
+    rig.wait_feed("the close's demand taken, reads settled", |st| {
+        st.handled_demand_seq == seq && st.in_flight_reads == 0
+    });
     let before = rig.bus.requests_of("view").len();
 
     rig.bus.push_event(KindedEvent::Session(SessionEvent {
