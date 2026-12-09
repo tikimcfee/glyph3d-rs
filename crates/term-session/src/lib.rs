@@ -13,7 +13,7 @@
 //!   scrollback state, `OSC 7` pwd, bells, and throughput counters.
 
 pub mod coalesce;
-mod fs_watch;
+pub mod fs_watch;
 mod hub;
 mod inbox;
 pub mod remote;

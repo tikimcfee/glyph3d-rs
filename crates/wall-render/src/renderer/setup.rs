@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 
@@ -71,6 +70,9 @@ impl WallRenderer {
 
         let pipeline_cache = adapter.and_then(|a| crate::startup::open_pipeline_cache(device, a));
         let cache_ref = pipeline_cache.as_ref().map(|(c, _)| c.as_ref());
+        // Arm the event-driven shader watcher before loading initial WGSL so any edit saved
+        // during startup is never missed.
+        let shader_watcher = ShaderWatcher::from_env(deferred_wake.clone());
 
         let paper_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wall paper uniform"),
@@ -417,8 +419,6 @@ impl WallRenderer {
                 }
                 (Some(shape_pipes), None, Some(cell_pipes), None)
             };
-
-        let shader_watcher = ShaderWatcher::from_env(Instant::now());
 
         Self {
             glyphs,

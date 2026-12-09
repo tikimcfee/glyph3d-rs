@@ -233,10 +233,12 @@ documentation.
   `<terminal-id>`'s title bar right after `open()` so hovered title-bar chrome
   (`bar_buttons`) is active from frame 0.
 - `GLYPH_WALL_SHADER_DIR=<dir>` — `WallRenderer`: loads
-  `wall_{cells,paper,shapes}.wgsl` from `<dir>` and polls file mtimes every
-  250 ms, validating edits with `naga` and hot-swapping pipelines on the next
-  frame (on compile error, keeps the working pipeline and surfaces the error on
-  the wall notice banner; set automatically by `tools/wall-relax.sh`).
+  `wall_{cells,paper,shapes}.wgsl` from `<dir>` and watches them with the
+  shared `inotify`/`kqueue` `PathWatcher` (zero polling timers), waking the
+  event loop on changes, validating edits with `naga`, and hot-swapping
+  pipelines on the next frame (on compile error, keeps the working pipeline and
+  surfaces the error on the wall notice banner; set automatically by
+  `tools/wall-relax.sh`).
 - `GLYPH_WALL_EDGE_SHOT`, `GLYPH_WALL_LINK_SHOT`, `GLYPH_WALL_SCROLL_SHOT` —
   `crates/wall-render/src/renderer/tests/{cells,chrome}.rs` `#[cfg(test)]` only: optional PNG dump paths
   for the offscreen edge-glyph, OSC-8 link underline, and scroll-upload GPU

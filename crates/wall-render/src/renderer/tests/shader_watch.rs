@@ -1,9 +1,9 @@
 //! Shader hot-reload tests.
 
 use super::*;
-use std::time::Instant;
-
-use crate::renderer::shader_watch::SHADER_POLL_INTERVAL;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 #[test]
 fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
@@ -16,11 +16,8 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         WallStyle::default(),
     );
     // With watcher disabled, poll_shaders is a zero-work no-op.
-    renderer.set_shader_watch_dir(None);
-    assert_eq!(
-        renderer.poll_shaders(&ctx.device, Instant::now()),
-        (false, None)
-    );
+    renderer.set_shader_watch_dir(None, None);
+    assert!(!renderer.poll_shaders(&ctx.device));
     assert!(renderer.shader_error_notice().is_none());
 
     // Stage all three shaders in a temporary watch directory.
@@ -41,7 +38,33 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
     .unwrap();
     std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
 
-    renderer.set_shader_watch_dir(Some(tmp.clone()));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let (tx, rx) = mpsc::channel::<()>();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+        let _ = tx.send(());
+    });
+    renderer.set_shader_watch_dir(Some(tmp.clone()), Some(wake));
+
+    // Zero idle wakeups: sibling churn + identical rewrite + >2x the old 150 ms timer must not wake.
+    let sibling = tmp.join(".wall_cells.wgsl.swp");
+    std::fs::write(&sibling, b"swap noise").unwrap();
+    std::fs::remove_file(&sibling).unwrap();
+    std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "idle watcher and sibling churn must emit zero wakeups"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(
+        !renderer.poll_shaders(&ctx.device),
+        "idle poll_shaders must be a no-op"
+    );
+
     let mut screen = Screen::new(4, 2);
     screen.default_bg = rgb(0x10, 0x10, 0x20);
     let draws = [TerminalDraw {
@@ -82,7 +105,7 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
     let c0 = center_rgb(&px0);
     assert!(c0[2] > c0[1], "baseline should be dark blue, got {c0:?}");
 
-    // 1. Valid edit: force panel fragment output to bright green (0.0, 0.8, 0.2).
+    // 1. Valid in-place edit: force panel fragment output to bright green (0.0, 0.8, 0.2).
     let green_src = cells_src.replacen(
         "let final_rgb = mix(in.fill_color.rgb, in.border_color.rgb, rim);",
         "let final_rgb = mix(srgb_to_output(vec3<f32>(0.0, 0.8, 0.2)), in.border_color.rgb, rim);",
@@ -93,10 +116,18 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         "expected final_rgb line in wall_cells.wgsl"
     );
     std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
-    let (dirty, next) = renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL);
-    assert!(dirty, "valid edit must trigger reload");
-    assert!(next.is_some());
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("valid shader edit must fire wake callback");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(
+        renderer.poll_shaders(&ctx.device),
+        "valid edit must trigger reload"
+    );
     assert!(renderer.shader_error_notice().is_none());
+    assert!(
+        !renderer.poll_shaders(&ctx.device),
+        "repeat poll_shaders without further edits must be a no-op"
+    );
 
     let px1 = render_rgba_bytes(
         &ctx,
@@ -115,11 +146,14 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         "reloaded shader should draw green panel, got {c1:?}"
     );
 
-    // 2. Broken WGSL: keep green pipeline intact, expose error notice, and do not re-dirty on repeat poll.
+    // 2. Broken WGSL: keep green pipeline intact, expose error notice, and do not re-dirty when idle.
     std::fs::write(tmp.join("wall_cells.wgsl"), "fn broken( { !!!").unwrap();
-    let (dirty_err, _) =
-        renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 3);
-    assert!(dirty_err, "new shader error should dirty notice");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("broken shader edit must fire wake callback");
+    assert!(
+        renderer.poll_shaders(&ctx.device),
+        "new shader error should dirty notice"
+    );
     let notice = renderer
         .shader_error_notice()
         .expect("error notice should be set");
@@ -128,12 +162,19 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         "notice should name shader: {notice}"
     );
 
-    let (dirty_repeat, _) =
-        renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 5);
     assert!(
-        !dirty_repeat,
+        !renderer.poll_shaders(&ctx.device),
         "unchanged broken file must not spam redraws/errors"
     );
+    let wakes_after_err = wakes.load(Ordering::SeqCst);
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "idle broken shader must emit zero follow-up wakeups"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_after_err);
 
     let px2 = render_rgba_bytes(
         &ctx,
@@ -152,11 +193,16 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         "old green pipeline must stay active on error, got {c2:?}"
     );
 
-    // 3. Fix back to original: clears notice and restores dark blue panel.
-    std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
-    let (dirty_fix, _) =
-        renderer.poll_shaders(&ctx.device, Instant::now() + SHADER_POLL_INTERVAL * 7);
-    assert!(dirty_fix, "fixed shader must reload and clear notice");
+    // 3. Fix back to original via atomic rename (editor save pattern): clears notice and restores dark blue.
+    let staged = tmp.join(".wall_cells.wgsl.tmp");
+    std::fs::write(&staged, cells_src).unwrap();
+    std::fs::rename(&staged, tmp.join("wall_cells.wgsl")).unwrap();
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("atomic-rename fix must fire wake callback");
+    assert!(
+        renderer.poll_shaders(&ctx.device),
+        "fixed shader must reload and clear notice"
+    );
     assert!(renderer.shader_error_notice().is_none());
     let px3 = render_rgba_bytes(
         &ctx,
@@ -174,6 +220,17 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
         c3[2] > c3[1] && c3[1] < 40,
         "restored shader should draw dark blue again, got {c3:?}"
     );
+
+    // 4. Disabling watcher joins background thread and releases its wake callback cleanly.
+    renderer.set_shader_watch_dir(None, None);
+    let wakes_before_cleanup = wakes.load(Ordering::SeqCst);
+    std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
+    assert_eq!(
+        rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected),
+        "disabled watcher must join and drop its wake sender with zero queued wakes"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_cleanup);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

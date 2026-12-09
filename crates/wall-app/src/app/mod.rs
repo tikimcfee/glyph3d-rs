@@ -586,6 +586,13 @@ impl ApplicationHandler<Wake> for App {
         {
             self.redraw();
         }
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
+        {
+            self.redraw();
+        }
         self.serve_control();
         self.pump(true);
     }
@@ -878,6 +885,7 @@ impl ApplicationHandler<Wake> for App {
         // loop's display connection is still alive (see `Gfx`).
         timed("clearing the GPU probes", || self.perf.clear_gpu());
         timed("stopping OS event listeners", || self.os_events = None);
+        timed("stopping config watcher", || self.config_watcher = None);
         timed("stopping the agent feeds", || self.agents = None);
         timed("dropping the window and renderer", || self.gfx = None);
     }
@@ -892,6 +900,13 @@ impl ApplicationHandler<Wake> for App {
         {
             self.redraw();
         }
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
+        {
+            self.redraw();
+        }
         self.serve_control();
         self.flush_dropped_files();
         self.win.flush_save_if_due();
@@ -899,11 +914,11 @@ impl ApplicationHandler<Wake> for App {
             event_loop.exit();
             return;
         }
-        let (shader_dirty, shader_repaint_at) = match self.gfx.as_mut() {
-            Some(g) => g.renderer.poll_shaders(&self.ctx.device, Instant::now()),
-            None => (false, None),
-        };
-        if shader_dirty {
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
+        {
             self.redraw();
         }
         // Something is still moving (an eased camera, a glide), a counted run
@@ -951,7 +966,7 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         let now = Instant::now();
-        let mut next_repaint: Option<Instant> = shader_repaint_at;
+        let mut next_repaint: Option<Instant> = None;
         if let Some(deadline) = self.camera_gesture_until {
             if now >= deadline {
                 self.camera_gesture_until = None;

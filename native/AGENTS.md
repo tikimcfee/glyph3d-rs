@@ -114,13 +114,13 @@ and dispatches winit's events to the files beside it, one job each: `pointer`,
   `ApplicationHandler::exiting` while the Wayland display is still alive.
 - **On-demand draw loop**: `about_to_wait` parks on `ControlFlow::Wait` (zero
   idle redraws). It wakes only on winit events, `EventLoopProxy<Wake>` from
-  `Sessions` or `wall_control::Server` (`wallctl`), `ControlFlow::WaitUntil` at
+  `Sessions`, `wall_control::Server` (`wallctl`), live config/shader
+  `PathWatcher`s (`inotify`/`kqueue`), `ControlFlow::WaitUntil` at
   16 ms while `Wall::tick` / `WallFrame::animating` reports an active camera
   ease, wheel glide, or fullscreen settle (falling back to surface-free
   `draw(false)` when occluded so `app.shot` and animations still complete), and
-  bounded `WaitUntil` deadlines for cursor blink (`next_cursor_blink`), egui
-  `repaint_after` (such as the hold-to-close ring), and `GLYPH_WALL_SHADER_DIR`
-  hot-reload polling.
+  bounded `WaitUntil` deadlines for cursor blink (`next_cursor_blink`) and egui
+  `repaint_after` (such as the hold-to-close ring).
 
 ## Style discipline
 
