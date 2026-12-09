@@ -30,8 +30,8 @@ exclude = ["experiments"]
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-wire = { path = "../rmuxai/crates/agent-wire" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "6e5e85acc170f3ac41433add7de6a928868eeac7" }
-agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "6e5e85acc170f3ac41433add7de6a928868eeac7" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "fc23a225e5bfd3677777c4c60a7e8d3d82cab5c7" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "fc23a225e5bfd3677777c4c60a7e8d3d82cab5c7" }
 # Canonical g3d-termd wire protocol 1.10 crate (zero I/O, serde-only; g3d-termd main e09c492).
 g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e09c492fae82c517974ac4b19c28e8ac31234ccd" }
 
