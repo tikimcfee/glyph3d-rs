@@ -36,10 +36,10 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-base"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=e6589089ed8f2584dad19ca5de370d090b0e9e5a#e6589089ed8f2584dad19ca5de370d090b0e9e5a"
 dependencies = [
  "anyhow",
- "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d)",
+ "g3d-wire",
  "libc",
  "regex",
  "serde",
@@ -61,7 +61,7 @@ dependencies = [
 [[package]]
 name = "agent-manage"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=e6589089ed8f2584dad19ca5de370d090b0e9e5a#e6589089ed8f2584dad19ca5de370d090b0e9e5a"
 dependencies = [
  "agent-base",
  "agent-transcript",
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "agent-manager-core"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=e6589089ed8f2584dad19ca5de370d090b0e9e5a#e6589089ed8f2584dad19ca5de370d090b0e9e5a"
 dependencies = [
  "agent-manage",
  "chrono",
@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "agent-transcript"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=49495a3798474b55822ddb1708433b426ef82031#49495a3798474b55822ddb1708433b426ef82031"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=e6589089ed8f2584dad19ca5de370d090b0e9e5a#e6589089ed8f2584dad19ca5de370d090b0e9e5a"
 dependencies = [
  "agent-base",
  "anyhow",
@@ -1700,15 +1700,6 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "g3d-wire"
-version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=cd7e1f6fcca4858fd006556d29c9fce91fc8f46d#cd7e1f6fcca4858fd006556d29c9fce91fc8f46d"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4341,7 +4332,7 @@ dependencies = [
 name = "termd-client"
 version = "0.1.0"
 dependencies = [
- "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=e09c492fae82c517974ac4b19c28e8ac31234ccd)",
+ "g3d-wire",
  "glyph-vt",
  "serde",
  "serde_json",
@@ -4855,7 +4846,7 @@ dependencies = [
 name = "wall-core"
 version = "0.1.0"
 dependencies = [
- "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=e09c492fae82c517974ac4b19c28e8ac31234ccd)",
+ "g3d-wire",
  "glyph-vt",
  "serde",
  "serde_json",

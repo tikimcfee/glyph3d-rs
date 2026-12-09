@@ -3458,6 +3458,59 @@ impl WallCore {
     /// Releases a cleaned-up agent's terminal panel from the canvas, store, and any group (even if
     /// it was holding a dismissible `[exited]` card), collapsing empty nested groups cleanly
     /// without emitting `KillTerminal` or `DismissTerminal`.
+    fn rekey_legacy_ssh_panel(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return false;
+        }
+        let existed = self.model.terminal(old_id).is_some();
+        let in_store = self.model.store().known_terminal_ids().contains(old_id);
+        let gid = self.groups.group_of(old_id);
+        if !existed && !in_store && gid.is_none() {
+            return false;
+        }
+        // Persist live group state and live canvas position before rekeying `WallStore` so the
+        // converted remote panel lands at the exact spot and group cell of the legacy SSH panel.
+        self.sync_groups_to_store();
+        if let Some(pos) = self.model.terminal(old_id).map(|t| t.position) {
+            if self.model.store().position(old_id).is_none() {
+                self.model.store_mut().set_position(old_id, pos);
+            }
+        }
+        let _ = self.model.store_mut().rekey_terminal(old_id, new_id);
+        self.groups = Groups::from_map(self.model.store().groups().clone().into_iter().collect());
+
+        self.selections.remove(old_id);
+        self.selection_text_cache.remove(old_id);
+        self.last_screen_titles.remove(old_id);
+        self.agent_stick_bottom.remove(old_id);
+        if self.hovered_label_id.as_deref() == Some(old_id) {
+            self.hovered_label_id = None;
+        }
+        if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|(tid, _)| tid == old_id)
+        {
+            self.set_hovered_link(None);
+        }
+        if self
+            .pending_link_click
+            .as_ref()
+            .is_some_and(|(tid, _, _)| tid == old_id)
+        {
+            self.pending_link_click = None;
+        }
+        self.model.deselect_one_raw(old_id);
+        if self.fullscreen.active() {
+            let owned = old_id.to_owned();
+            self.with_fullscreen(|fs, host| fs.gone(host, &owned));
+        }
+        let _ = self.model.unmount_terminal_raw(old_id);
+        self.durable_sizes.remove(old_id);
+        self.names.prune(|tid| self.model.terminal(tid).is_some());
+        true
+    }
+
     fn release_terminal(&mut self, id: &str) -> bool {
         let gid = self.groups.group_of(id);
         let existed = self.model.terminal(id).is_some();
@@ -9231,6 +9284,23 @@ impl Wall {
                     .push_back((fallback_id.to_owned(), pending));
             }
         }
+    }
+
+    /// Converts a legacy local SSH agent panel `old_id` (e.g. `t3` with `attached = "x@host"`)
+    /// into canonical remote panel `new_id` (`<host>/<ns>/<session>`) in place: atomically rekeys
+    /// every `WallStore` section and live `Groups` membership (preserving spot, group, split leaf,
+    /// name, hidden state, and agent views) and unmounts `old_id` without deleting `new_id`'s
+    /// saved layout. Idempotent: returns `false` if `old_id` is absent or equals `new_id`.
+    pub fn rekey_legacy_ssh_panel(&mut self, old_id: &str, new_id: &str) -> bool {
+        let converted = self.router.context.rekey_legacy_ssh_panel(old_id, new_id);
+        if converted {
+            self.sync_pointer_flags();
+            self.router.context.record_layout(
+                "converted legacy SSH panel to stream",
+                Source::System("terminals"),
+            );
+        }
+        converted
     }
 
     /// Releases a cleaned-up agent's panel from the canvas, durable store, and any nested group

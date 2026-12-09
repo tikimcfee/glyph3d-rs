@@ -21,15 +21,15 @@ members = ["native", "glyph", "crates/glyph-text", "crates/glyph-config", "crate
 exclude = ["experiments"]
 
 [workspace.dependencies]
-# Shared rmuxai fleet model (Phase 4a, t7), pinned by git rev on rmuxai main (49495a3:
-# t41, the model re-reads a host's Usage on its `changed usage` bus event).
+# Shared rmuxai fleet model (Phase 4a, t7), pinned by git rev on rmuxai main (e658908:
+# Stage 1 stream.sock, AgentInfo.{namespace,session}, and g3d-wire 1.10 @ e09c492).
 # Note: the first `relax` run after a pin bump compiles git dependencies from source.
 # For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-manage = { path = "../rmuxai/crates/agent-manage" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031", default-features = false }
-agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "49495a3798474b55822ddb1708433b426ef82031" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "e6589089ed8f2584dad19ca5de370d090b0e9e5a", default-features = false }
+agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "e6589089ed8f2584dad19ca5de370d090b0e9e5a" }
 # Canonical g3d-termd wire protocol 1.10 crate (zero I/O, serde-only; g3d-termd main e09c492).
 g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e09c492fae82c517974ac4b19c28e8ac31234ccd" }
 
