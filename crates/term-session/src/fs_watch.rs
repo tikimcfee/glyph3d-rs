@@ -888,7 +888,8 @@ impl SocketWatcher {
                     changed = true;
                     if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
                         let ident = ev.ident;
-                        self.watches.retain(|(_, f)| f.as_raw_fd() as usize != ident);
+                        self.watches
+                            .retain(|(_, f)| f.as_raw_fd() as usize != ident);
                     }
                 }
             }

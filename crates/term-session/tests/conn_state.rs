@@ -759,7 +759,11 @@ fn sessions_fs_watch_recovers_when_socket_bound_before_listen() {
     fn bind_unlistening_unix_socket(path: &std::path::Path) -> libc::c_int {
         // SAFETY: creating an AF_UNIX stream socket via libc is standard and checked below.
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(fd >= 0, "socket failed: {}", std::io::Error::last_os_error());
+        assert!(
+            fd >= 0,
+            "socket failed: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: zero-initializing `sockaddr_un` is valid; path length is checked before copy.
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
